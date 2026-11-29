@@ -109,6 +109,13 @@ pub struct SidebarDropFailure {
     pub error: ClientError,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Confirmation {
+    Preferences,
+    Skip,
+    ArchivePanel,
+}
+
 pub type ConfirmationPort =
     Rc<dyn Fn(String, bool) -> LocalBoxFuture<'static, Result<bool, ClientError>>>;
 
@@ -266,6 +273,9 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
         &self,
         environment: &EnvironmentId,
     ) -> Option<Rc<OrchestrationV2ArchivedShellSnapshot>> {
+        if let Some(lease) = self.runtime.mounted_archived_snapshot(environment) {
+            return lease.resource().snapshot().value;
+        }
         self.state
             .actions
             .archived
@@ -275,6 +285,11 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
     }
 
     pub(super) async fn refresh_archived_shell(&self, environment: &EnvironmentId, sequence: u64) {
+        if let Some(lease) = self.runtime.mounted_archived_snapshot(environment) {
+            self.state.actions.archived.borrow_mut().remove(environment);
+            lease.resource().invalidate();
+            return;
+        }
         const METHOD: &str = "orchestration.getArchivedShellSnapshot";
         if self.unsupported(environment, METHOD) {
             return;
@@ -316,6 +331,23 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
             .cloned()
             .map(Rc::new)
     }
+
+    fn archived_thread_shell(&self, key: &ThreadKey) -> Option<Rc<OrchestrationV2ThreadShell>> {
+        let archived = self.archived_shell(&key.environment)?;
+        if self.shell(&key.environment).is_some_and(|shell| {
+            shell.snapshot_sequence >= archived.snapshot_sequence
+                && shell.threads.iter().any(|row| row.id == key.thread)
+        }) {
+            return None;
+        }
+        archived
+            .threads
+            .iter()
+            .find(|row| row.id == key.thread)
+            .cloned()
+            .map(Rc::new)
+    }
+
     pub fn thread_action_menu(&self, key: &ThreadKey) -> ThreadActionMenu {
         self.action_menu(key, None, MenuSurface::Header)
     }
@@ -712,7 +744,7 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
                     _ => "Failed to move thread",
                 };
                 service
-                    .dispatch_action(key, Action::Lifecycle(action), false, true)
+                    .dispatch_action(key, Action::Lifecycle(action), Confirmation::Skip, true)
                     .await
                     .map_err(|error| SidebarDropFailure { title, error })?;
             }
@@ -776,7 +808,7 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
                     }
                     Ok(_) => {}
                 }
-                match service.dispatch_action(key.clone(), action.clone(), false, true).await {
+                match service.dispatch_action(key.clone(), action.clone(), Confirmation::Skip, true).await {
                     Ok(()) => report.completed.push(key),
                     Err(error) => report.failed.push((key, error)),
                 }
@@ -866,25 +898,33 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
         action: Action,
         notices: bool,
     ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
-        self.dispatch_action(key, action, notices, notices)
+        let confirmation = if notices {
+            Confirmation::Preferences
+        } else {
+            Confirmation::Skip
+        };
+        self.dispatch_action(key, action, confirmation, notices)
     }
 
     fn dispatch_action(
         &self,
         key: ThreadKey,
         mut action: Action,
-        confirm_action: bool,
+        confirmation: Confirmation,
         notices: bool,
     ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
         let service = self.clone();
         async move {
-            let row = service.thread_shell(&key).ok_or_else(|| Self::refused("This thread is no longer available."))?;
+            let from_archive = confirmation == Confirmation::ArchivePanel;
+            let lookup_row = || if from_archive { service.archived_thread_shell(&key) } else { service.thread_shell(&key) };
+            let row = lookup_row().ok_or_else(|| Self::refused("This thread is no longer available."))?;
             if service.unsupported(&key.environment,"orchestration.dispatchCommand") { return Err(ClientError::Unsupported("orchestration.dispatchCommand")); }
             if !matches!(action,Action::MarkRead|Action::MarkUnread) && !service.can_operate(&key) {return Err(ClientError::PermissionDenied{method:"orchestration.dispatchCommand".into()});}
-            if confirm_action {
+            let confirmed_session = service.session_generation(&key.environment);
+            if confirmation != Confirmation::Skip {
                 let settings = service.runtime.composer_preferences().snapshot();
                 let request = match &action {
-                    Action::Delete if settings.confirm_thread_delete => Some((format!("Delete thread \"{}\"?\nThis permanently clears conversation history for this thread.",row.title),true)),
+                    Action::Delete if from_archive || settings.confirm_thread_delete => Some((format!("Delete thread \"{}\"?\nThis permanently clears conversation history for this thread.",row.title),true)),
                     Action::Archive if settings.confirm_thread_archive => Some((format!("Archive thread \"{}\"?",row.title),false)),
                     Action::Lifecycle(ThreadLifecycleAction::Unpin) if settings.confirm_thread_unpin => Some((format!("Unpin thread \"{}\"?\nThis will move the thread out of your pinned section.",row.title),false)),
                     _ => None,
@@ -893,6 +933,11 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
                     let confirm=service.state.confirmation.borrow().clone().ok_or(ClientError::Unsupported("thread action confirmation"))?;
                     if !confirm(message,destructive).await? {return Err(ClientError::Cancelled);}
                 }
+            }
+            if from_archive && (confirmed_session != service.session_generation(&key.environment)
+                || lookup_row().is_none_or(|current| current.archived_at != row.archived_at))
+            {
+                return Err(ClientError::Cancelled);
             }
             if let Action::Lifecycle(action) = &action {
                 let snapshot = service.runtime.store().snapshot();
@@ -937,8 +982,8 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
                 if !service.can_operate(&key) || session != service.session_generation(&key.environment) {
                     return Err(ClientError::PermissionDenied { method: "orchestration.dispatchCommand".into() });
                 }
-                let current = service.thread_shell(&key).ok_or_else(|| Self::refused("This thread is no longer available."))?;
-                if !confirm_action && current.archived_at != row.archived_at {
+                let current = lookup_row().ok_or_else(|| Self::refused("This thread is no longer available."))?;
+                if confirmation != Confirmation::Preferences && current.archived_at != row.archived_at {
                     return Err(ClientError::Cancelled);
                 }
                 Some(deletion)
@@ -1017,6 +1062,19 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
     ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
         self.perform(key, Action::Delete)
     }
+    pub fn manage_archived_thread(
+        &self,
+        key: ThreadKey,
+        delete: bool,
+    ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
+        let action = if delete {
+            Action::Delete
+        } else {
+            Action::Unarchive
+        };
+        self.dispatch_action(key, action, Confirmation::ArchivePanel, true)
+    }
+
     pub fn settle_thread(
         &self,
         key: ThreadKey,

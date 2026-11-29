@@ -4,6 +4,7 @@
 //! the threads screens have open, and the per-environment message delivery. Screens read the
 //! store and call these methods; they never touch connections, sessions or credentials. The
 //! crate owns no executor, so the UI supplies a spawner for the futures it must keep running.
+mod automation;
 mod composer;
 mod composer_attachments;
 mod composer_updates;
@@ -68,6 +69,7 @@ pub struct EnvironmentEntry {
 }
 
 pub use crate::services::storage_notice::StorageNotice;
+pub use automation::{ScheduledTaskAction, scheduled_task_link, without_scheduled_task_link};
 
 /// T3 Connect: the relay that reaches environments linked to the signed-in account.
 #[derive(Clone, Debug)]
@@ -1247,36 +1249,18 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         M::Input: Clone + serde::Serialize,
         M::Output: PartialEq + serde::Serialize + 'static,
     {
-        let identity = format!(
-            "{}\u{0}{}\u{0}{}",
-            environment.0,
-            M::NAME,
-            serde_json::to_string(&input).unwrap_or_default()
-        );
-        let existing = self
-            .inner
-            .queries
-            .borrow()
-            .get(&identity)
-            .and_then(std::rc::Weak::upgrade);
-        if let Some(shared) =
-            existing.and_then(|shared| shared.downcast::<QueryShared<M::Output>>().ok())
-        {
-            return QueryLease { shared };
-        }
-        let resource = Rc::new(Resource::new(policy, Generation(0)));
-        let connections = self.query_connections(environment);
-        let driver = {
-            let resource = resource.clone();
+        self.share_query::<M>(environment, &input, policy, |resource| {
+            let connections = self.query_connections(environment);
             let platform = self.inner.platform.clone();
-            let environment = environment.clone();
+            let target = environment.clone();
+            let request = input.clone();
             async move {
                 let _ = drive_query::<M, SessionEndpoint, P>(
                     &resource,
                     &platform,
-                    environment,
+                    target,
                     connections,
-                    input,
+                    request,
                     None,
                     |_| {},
                 )
@@ -1284,7 +1268,25 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                 resource.close();
             }
             .boxed_local()
-        };
+        })
+    }
+
+    fn share_query<M: RpcMethod>(
+        &self,
+        environment: &EnvironmentId,
+        input: &M::Input,
+        policy: ResourcePolicy,
+        drive: impl FnOnce(Rc<Resource<M::Output>>) -> LocalBoxFuture<'static, ()>,
+    ) -> QueryLease<M::Output>
+    where
+        M::Output: 'static,
+    {
+        let identity = query_identity::<M>(environment, input);
+        if let Some(lease) = self.mounted_query::<M::Output>(&identity) {
+            return lease;
+        }
+        let resource = Rc::new(Resource::new(policy, Generation(0)));
+        let driver = drive(resource.clone());
         let shared = Rc::new(QueryShared {
             resource,
             driver: self.spawn(driver),
@@ -1294,6 +1296,18 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         queries.retain(|_, query| query.strong_count() > 0);
         queries.insert(identity, Rc::downgrade(&erased));
         QueryLease { shared }
+    }
+
+    fn mounted_query<T: 'static>(&self, identity: &str) -> Option<QueryLease<T>> {
+        let shared = self
+            .inner
+            .queries
+            .borrow()
+            .get(identity)?
+            .upgrade()?
+            .downcast::<QueryShared<T>>()
+            .ok()?;
+        Some(QueryLease { shared })
     }
 
     /// The diff of a thread's turns, `orchestration.getTurnDiff`.
@@ -1869,6 +1883,15 @@ fn bind_sessions<P: Platform + 'static>(
 }
 
 pub use crate::services::command_output::CommandOutputLease;
+
+fn query_identity<M: RpcMethod>(environment: &EnvironmentId, input: &M::Input) -> String {
+    format!(
+        "{}\u{0}{}\u{0}{}",
+        environment.0,
+        M::NAME,
+        serde_json::to_string(input).unwrap_or_default()
+    )
+}
 
 struct QueryShared<T> {
     resource: Rc<Resource<T>>,

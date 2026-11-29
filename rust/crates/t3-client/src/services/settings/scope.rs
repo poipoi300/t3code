@@ -129,6 +129,15 @@ impl ResolvedSettingsScope {
             ScopeKind::Project { .. } | ScopeKind::Checkout { .. }
         )
     }
+    pub fn contains_project(&self, environment: &EnvironmentId, project: &ProjectId) -> bool {
+        self.environment_ids.contains(environment)
+            && (!self.is_project_scope()
+                || self
+                    .members
+                    .iter()
+                    .any(|member| &member.environment_id == environment && &member.id == project))
+    }
+
     pub fn unavailable_message(&self) -> Option<&'static str> {
         match self.kind {
             ScopeKind::Unavailable { message, .. } => Some(message),

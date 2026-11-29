@@ -1,9 +1,16 @@
 use crate::{
+    ClientStore,
+    services::settings::{hidden_thread_tags, service::SettingsScopeView},
     thread_views::tag_filter::{FilterEnvironment, FilterThread, hidden_keys},
     types::{EnvironmentId, QueryState, ThreadKey},
 };
-use std::{collections::BTreeSet, rc::Rc};
-use t3_contracts::orchestration_v2::OrchestrationV2ArchivedShellSnapshot;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
+use t3_contracts::orchestration_v2::{
+    OrchestrationV2ArchivedShellSnapshot, OrchestrationV2ThreadShell,
+};
 pub fn make_archived_threads_environment_key(ids: &[EnvironmentId]) -> String {
     let mut ids = ids.to_vec();
     ids.sort();
@@ -76,5 +83,164 @@ pub fn archived_thread_snapshots(
                 Some((e.id.clone(), Rc::new(filtered)))
             })
             .collect(),
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct ArchivedGroup {
+    pub title: String,
+    pub threads: Vec<(EnvironmentId, OrchestrationV2ThreadShell)>,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct ArchivedSettings {
+    pub groups: Vec<ArchivedGroup>,
+    pub loading: bool,
+    pub error: Option<&'static str>,
+    pub multiple_environments: bool,
+}
+
+pub fn archived_groups(
+    view: &SettingsScopeView,
+    queries: &[(
+        EnvironmentId,
+        QueryState<Rc<OrchestrationV2ArchivedShellSnapshot>>,
+    )],
+    store: &ClientStore,
+) -> ArchivedSettings {
+    let snapshot = store.snapshot();
+    let tags: BTreeMap<_, _> = view
+        .all_environments
+        .iter()
+        .filter_map(|environment| {
+            Some((
+                environment.environment_id.clone(),
+                hidden_thread_tags(&environment.config.as_ref()?.settings)?,
+            ))
+        })
+        .collect();
+    let (live, hidden) = if tags.is_empty() {
+        (BTreeSet::new(), BTreeSet::new())
+    } else {
+        let live_environments: Vec<_> = snapshot
+            .environments
+            .iter()
+            .map(|(id, state)| {
+                let threads = state
+                    .shell
+                    .snapshot
+                    .as_ref()
+                    .map_or_else(Vec::new, |shell| {
+                        shell.threads.iter().map(FilterThread::from).collect()
+                    });
+                FilterEnvironment {
+                    environment: id,
+                    threads,
+                    hidden_tags: tags.get(id).map(Vec::as_slice),
+                }
+            })
+            .collect();
+        let live = live_environments
+            .iter()
+            .flat_map(|environment| {
+                environment.threads.iter().map(|row| ThreadKey {
+                    environment: environment.environment.clone(),
+                    thread: row.id.clone(),
+                })
+            })
+            .collect::<BTreeSet<_>>();
+        let hidden = hidden_keys(&live_environments, &BTreeSet::new(), &BTreeSet::new(), true);
+        (live, hidden)
+    };
+    let queries: Vec<_> = queries
+        .iter()
+        .map(|(id, query)| ArchivedEnvironment {
+            id,
+            query,
+            hidden_tags: tags.get(id).map(Vec::as_slice),
+        })
+        .collect();
+    let archived = archived_thread_snapshots(&queries, &hidden, &live, !tags.is_empty());
+    let mut rows_by_project = BTreeMap::<_, Vec<_>>::new();
+    for (environment, shell) in &archived.snapshots {
+        for row in &shell.threads {
+            if view.scope.contains_project(environment, &row.project_id) {
+                rows_by_project
+                    .entry((environment, &row.project_id))
+                    .or_default()
+                    .push(row);
+            }
+        }
+    }
+    let multiple_machines = archived
+        .snapshots
+        .iter()
+        .filter(|(environment, shell)| {
+            shell
+                .projects
+                .iter()
+                .any(|project| rows_by_project.contains_key(&(environment, &project.id)))
+        })
+        .count()
+        > 1;
+    let mut groups = Vec::<ArchivedGroup>::new();
+    let mut group_indices = BTreeMap::new();
+    for (environment, shell) in &archived.snapshots {
+        for project in &shell.projects {
+            let Some(rows) = rows_by_project.remove(&(environment, &project.id)) else {
+                continue;
+            };
+            let logical = multiple_machines
+                .then(|| {
+                    view.groups.iter().find(|group| {
+                        group.members.iter().any(|member| {
+                            member.environment_id == *environment && member.id == project.id
+                        })
+                    })
+                })
+                .flatten();
+            let index = if let Some(logical) = logical {
+                *group_indices
+                    .entry(&logical.project_key)
+                    .or_insert_with(|| {
+                        let index = groups.len();
+                        groups.push(ArchivedGroup {
+                            title: logical.display_name.clone(),
+                            threads: Vec::new(),
+                        });
+                        index
+                    })
+            } else {
+                let index = groups.len();
+                groups.push(ArchivedGroup {
+                    title: project.title.0.clone(),
+                    threads: Vec::new(),
+                });
+                index
+            };
+            groups[index].threads.extend(
+                rows.into_iter()
+                    .map(|row| (environment.clone(), row.clone())),
+            );
+        }
+    }
+    for group in &mut groups {
+        group
+            .threads
+            .sort_by(|(left_environment, left), (right_environment, right)| {
+                let left_date = left.archived_at.as_ref().unwrap_or(&left.created_at);
+                let right_date = right.archived_at.as_ref().unwrap_or(&right.created_at);
+                right_date
+                    .0
+                    .cmp(&left_date.0)
+                    .then_with(|| right.id.cmp(&left.id))
+                    .then_with(|| left_environment.cmp(right_environment))
+            });
+    }
+    ArchivedSettings {
+        groups,
+        loading: archived.is_loading,
+        error: archived.error,
+        multiple_environments: multiple_machines,
     }
 }
