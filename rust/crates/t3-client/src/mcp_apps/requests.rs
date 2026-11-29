@@ -1,0 +1,283 @@
+use super::{AppFailure, AppOperation, GuestGeneration};
+use crate::{
+    ClientError,
+    composition::ClientRuntime,
+    platform::Platform,
+    rpc::{RpcEndpoint, SessionEndpoint},
+    types::ThreadKey,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use t3_contracts::{
+    auth::AuthEnvironmentScope::{self, OrchestrationOperate, OrchestrationRead},
+    base_schemas::{TrimmedNonEmptyString, TurnItemId},
+    mcp_apps::{
+        McpAppCallToolInput, McpAppCallToolResult, McpAppReadResourceInput,
+        McpAppReadResourceResult, McpAppToolInfo, McpAppToolInfoInput,
+        McpAppUpdateModelContextInput,
+    },
+    orchestration_v2::{OrchestrationV2GetTurnItemInput, OrchestrationV2TurnItem},
+    rpc::{
+        WsMcpAppsCallToolRpc, WsMcpAppsReadResourceRpc, WsMcpAppsToolInfoRpc,
+        WsMcpAppsUpdateModelContextRpc, WsOrchestrationV2GetTurnItemRpc,
+    },
+};
+
+/// The row, not the guest message, supplies the environment, source item and conversation.
+#[derive(Clone)]
+pub struct McpAppRequests<P: Platform + Clone + 'static> {
+    runtime: ClientRuntime<P>,
+    source: ThreadKey,
+    conversation: ThreadKey,
+    item: TurnItemId,
+    generation: GuestGeneration,
+}
+
+impl<P: Platform + Clone + 'static> McpAppRequests<P> {
+    pub fn new(
+        runtime: ClientRuntime<P>,
+        source: ThreadKey,
+        conversation: ThreadKey,
+        item: TurnItemId,
+        generation: GuestGeneration,
+    ) -> Result<Self, ClientError> {
+        if source.environment != conversation.environment {
+            return Err(ClientError::EnvironmentMismatch);
+        }
+        Ok(Self {
+            runtime,
+            source,
+            conversation,
+            item,
+            generation,
+        })
+    }
+
+    pub async fn tool_call(
+        &self,
+        revision: String,
+    ) -> Result<Option<(Value, Option<McpAppCallToolResult>)>, AppFailure> {
+        let endpoint = self.endpoint()?;
+        let result = self
+            .rpc::<WsOrchestrationV2GetTurnItemRpc>(
+                &endpoint,
+                OrchestrationRead,
+                OrchestrationV2GetTurnItemInput {
+                    thread_id: self.source.thread.clone(),
+                    item_id: self.item.clone(),
+                    revision: Some(Some(revision)),
+                },
+            )
+            .await?;
+        let Some(OrchestrationV2TurnItem::DynamicTool(item)) = result.item else {
+            return Ok(None);
+        };
+        let result = item
+            .output
+            .flatten()
+            .and_then(|output| serde_json::from_value(output.get("result")?.clone()).ok());
+        Ok(Some((item.input, result)))
+    }
+
+    pub async fn tool_info(&self, name: String) -> Result<McpAppToolInfo, AppFailure> {
+        let endpoint = self.endpoint()?;
+        self.info(&endpoint, TrimmedNonEmptyString(name)).await
+    }
+
+    pub async fn read_resource(&self, uri: String) -> Result<McpAppReadResourceResult, AppFailure> {
+        let endpoint = self.endpoint()?;
+        self.rpc::<WsMcpAppsReadResourceRpc>(
+            &endpoint,
+            OrchestrationRead,
+            McpAppReadResourceInput {
+                thread_id: self.source.thread.clone(),
+                item_id: self.item.clone(),
+                uri: TrimmedNonEmptyString(uri),
+            },
+        )
+        .await
+    }
+
+    pub async fn run<F: std::future::Future<Output = bool>>(
+        &self,
+        operation: AppOperation,
+        server: &str,
+        confirm: impl FnOnce(String) -> F,
+    ) -> Result<Value, AppFailure> {
+        self.live()?;
+        match operation {
+            AppOperation::CallTool { name, arguments } => {
+                let endpoint = self.endpoint()?;
+                let name = TrimmedNonEmptyString(name);
+                let tool = self.info(&endpoint, name.clone()).await?;
+                if !tool.callable {
+                    return Err(refused("This app cannot call that tool."));
+                }
+                self.check(&endpoint, OrchestrationOperate, "mcpApps.callTool")?;
+                if !tool.read_only {
+                    let title = tool.title.flatten().unwrap_or_else(|| name.0.clone());
+                    let args = serde_json::to_string_pretty(&arguments).map_err(failed)?;
+                    self.approve(confirm(format!("Allow {server} to run {title}?\n{args}")))
+                        .await?;
+                }
+                let arguments = serde_json::from_value(arguments).map_err(failed)?;
+                let result = self
+                    .rpc::<WsMcpAppsCallToolRpc>(
+                        &endpoint,
+                        OrchestrationOperate,
+                        McpAppCallToolInput {
+                            thread_id: self.source.thread.clone(),
+                            item_id: self.item.clone(),
+                            name,
+                            arguments,
+                        },
+                    )
+                    .await?;
+                serde_json::to_value(result).map_err(failed)
+            }
+            AppOperation::ReadResource(uri) => {
+                serde_json::to_value(self.read_resource(uri).await?).map_err(failed)
+            }
+            AppOperation::UpdateModelContext(context) => {
+                let endpoint = self.endpoint()?;
+                self.check(
+                    &endpoint,
+                    OrchestrationOperate,
+                    "mcpApps.updateModelContext",
+                )?;
+                let payload = serde_json::to_string_pretty(&context).map_err(failed)?;
+                self.approve(confirm(format!(
+                    "Allow {server} to update this conversation's model context?\n{payload}"
+                )))
+                .await?;
+                let content = context.get("content").and_then(Value::as_array).cloned();
+                let structured_content = context
+                    .get("structuredContent")
+                    .cloned()
+                    .map(serde_json::from_value::<BTreeMap<_, _>>)
+                    .transpose()
+                    .map_err(failed)?;
+                self.rpc::<WsMcpAppsUpdateModelContextRpc>(
+                    &endpoint,
+                    OrchestrationOperate,
+                    McpAppUpdateModelContextInput {
+                        thread_id: self.source.thread.clone(),
+                        item_id: self.item.clone(),
+                        conversation_thread_id: self.conversation.thread.clone(),
+                        content: content.map(Some),
+                        structured_content: structured_content.map(Some),
+                    },
+                )
+                .await?;
+                Ok(json!({}))
+            }
+            AppOperation::Message(text) => {
+                let endpoint = self.endpoint()?;
+                self.check(
+                    &endpoint,
+                    OrchestrationOperate,
+                    "orchestration.dispatchCommand",
+                )?;
+                self.approve(confirm(format!("Send this message from {server}?\n{text}")))
+                    .await?;
+                self.check(
+                    &endpoint,
+                    OrchestrationOperate,
+                    "orchestration.dispatchCommand",
+                )?;
+                let messages = self
+                    .runtime
+                    .messages(&self.conversation.environment)
+                    .ok_or_else(|| failed(ClientError::Disconnected))?;
+                messages
+                    .submit_app_message(&self.conversation, text)
+                    .await
+                    .map_err(failed)?;
+                self.live()?;
+                Ok(json!({}))
+            }
+            _ => Err(refused("This operation needs a document surface.")),
+        }
+    }
+
+    async fn info(
+        &self,
+        endpoint: &SessionEndpoint,
+        name: TrimmedNonEmptyString,
+    ) -> Result<McpAppToolInfo, AppFailure> {
+        self.rpc::<WsMcpAppsToolInfoRpc>(
+            endpoint,
+            OrchestrationRead,
+            McpAppToolInfoInput {
+                thread_id: self.source.thread.clone(),
+                item_id: self.item.clone(),
+                name,
+            },
+        )
+        .await
+    }
+
+    async fn rpc<M: t3_contracts::rpc::RpcMethod>(
+        &self,
+        endpoint: &SessionEndpoint,
+        scope: AuthEnvironmentScope,
+        input: M::Payload,
+    ) -> Result<M::Success, AppFailure> {
+        self.check(endpoint, scope, M::TAG)?;
+        let result = endpoint.call::<M>(input).await.map_err(failed)?;
+        self.live()?;
+        Ok(result)
+    }
+
+    fn endpoint(&self) -> Result<SessionEndpoint, AppFailure> {
+        self.live()?;
+        self.runtime
+            .client(&self.source.environment)
+            .and_then(|client| client.session())
+            .ok_or_else(|| failed(ClientError::Disconnected))
+    }
+
+    fn check(
+        &self,
+        endpoint: &SessionEndpoint,
+        scope: AuthEnvironmentScope,
+        method: &str,
+    ) -> Result<(), AppFailure> {
+        self.live()?;
+        if endpoint.environment() != self.source.environment {
+            return Err(failed(ClientError::EnvironmentMismatch));
+        }
+        if endpoint.grants_scope(scope) != Some(true) {
+            return Err(failed(ClientError::PermissionDenied {
+                method: method.into(),
+            }));
+        }
+        Ok(())
+    }
+
+    async fn approve(
+        &self,
+        answer: impl std::future::Future<Output = bool>,
+    ) -> Result<(), AppFailure> {
+        if !answer.await {
+            return Err(refused("Declined by the user."));
+        }
+        self.live()
+    }
+
+    fn live(&self) -> Result<(), AppFailure> {
+        if self.generation.is_live() {
+            Ok(())
+        } else {
+            Err(refused("The app document is closed."))
+        }
+    }
+}
+
+fn refused(message: &str) -> AppFailure {
+    AppFailure::Refused(message.into())
+}
+
+fn failed(error: impl std::fmt::Display) -> AppFailure {
+    AppFailure::Failed(error.to_string())
+}

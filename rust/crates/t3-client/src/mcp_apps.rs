@@ -1,11 +1,67 @@
 //! Pure MCP Apps bridge. Host effects are completed explicitly and cannot outlive disposal.
+mod requests;
+pub use requests::McpAppRequests;
+
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{cell::Cell, collections::BTreeMap, rc::Rc};
 use t3_contracts::mcp_apps::McpAppCallToolResult;
 
 pub const MCP_APP_PROTOCOL_VERSION: &str = "2026-01-26";
 pub const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 pub const MAX_PENDING_REQUESTS: usize = 16;
+pub const GUEST_MESSAGE_BURST: u64 = 32;
+pub const GUEST_MESSAGES_PER_SECOND: u64 = 60;
+const MESSAGE_COST: u64 = 1_000;
+
+/// The host creates this identity for each document. It never comes from a guest payload.
+#[derive(Clone, Default)]
+pub struct GuestGeneration(Rc<Cell<bool>>);
+
+impl GuestGeneration {
+    pub fn is_live(&self) -> bool {
+        !self.0.get()
+    }
+
+    pub fn close(&self) {
+        self.0.set(true);
+    }
+}
+
+pub struct GuestIngress {
+    generation: GuestGeneration,
+    credits: u64,
+    last_ms: u64,
+}
+
+impl GuestIngress {
+    pub fn new(generation: GuestGeneration) -> Self {
+        Self {
+            generation,
+            credits: GUEST_MESSAGE_BURST * MESSAGE_COST,
+            last_ms: 0,
+        }
+    }
+
+    pub fn accept(&mut self, sender: &GuestGeneration, now_ms: u64, text: &str) -> bool {
+        if !self.generation.is_live()
+            || !Rc::ptr_eq(&sender.0, &self.generation.0)
+            || text.len() > MAX_MESSAGE_BYTES
+        {
+            return false;
+        }
+        let elapsed = now_ms.saturating_sub(self.last_ms);
+        self.last_ms = self.last_ms.max(now_ms);
+        self.credits = self
+            .credits
+            .saturating_add(elapsed.saturating_mul(GUEST_MESSAGES_PER_SECOND))
+            .min(GUEST_MESSAGE_BURST * MESSAGE_COST);
+        if self.credits < MESSAGE_COST {
+            return false;
+        }
+        self.credits -= MESSAGE_COST;
+        true
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppResource {
@@ -27,6 +83,23 @@ pub enum AppDownload {
         mime_type: Option<String>,
     },
 }
+
+impl AppDownload {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Embedded { name, .. } | Self::Link { name, .. } => name,
+        }
+    }
+}
+
+/// Encode one approved file into bridge messages below the shared byte limit.
+pub fn download_chunks(bytes: &[u8]) -> impl Iterator<Item = String> + '_ {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    bytes
+        .chunks(MAX_MESSAGE_BYTES / 2)
+        .map(|chunk| STANDARD.encode(chunk))
+}
+
 pub fn mcp_resource_bytes(content: &Value) -> Option<Vec<u8>> {
     if let Some(text) = content.get("text").and_then(Value::as_str) {
         return Some(text.as_bytes().to_vec());
@@ -185,6 +258,7 @@ struct Pending {
     display_mode: bool,
 }
 pub struct McpAppHost {
+    ingress: GuestIngress,
     initialized: bool,
     disposed: bool,
     version: String,
@@ -211,8 +285,14 @@ fn is_id(value: &Value) -> bool {
     value.is_string() || value.is_number()
 }
 impl McpAppHost {
-    pub fn new(version: String, sandbox: Value, context: Value) -> Self {
+    pub fn new(
+        generation: GuestGeneration,
+        version: String,
+        sandbox: Value,
+        context: Value,
+    ) -> Self {
         Self {
+            ingress: GuestIngress::new(generation),
             initialized: false,
             disposed: false,
             version,
@@ -227,9 +307,13 @@ impl McpAppHost {
             teardown: None,
         }
     }
-    pub fn receive_json(&mut self, text: &str) -> Vec<AppEffect> {
-        if text.len() > MAX_MESSAGE_BYTES {
-            // Do not allocate a JSON tree for an oversized untrusted frame.
+    pub fn receive_json(
+        &mut self,
+        sender: &GuestGeneration,
+        now_ms: u64,
+        text: &str,
+    ) -> Vec<AppEffect> {
+        if !self.ingress.accept(sender, now_ms, text) {
             return vec![];
         }
         let Ok(value) = serde_json::from_str(text) else {
@@ -237,7 +321,7 @@ impl McpAppHost {
         };
         self.receive(value)
     }
-    pub fn receive(&mut self, value: Value) -> Vec<AppEffect> {
+    fn receive(&mut self, value: Value) -> Vec<AppEffect> {
         if self.disposed || value.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
             return vec![];
         }
@@ -455,7 +539,7 @@ impl McpAppHost {
         let Some(pending) = self.pending.remove(&token) else {
             return vec![];
         };
-        if self.disposed {
+        if self.disposed || !self.ingress.generation.is_live() {
             return vec![];
         }
         let effect = match result {
@@ -484,7 +568,12 @@ impl McpAppHost {
                 },
             ),
         };
-        vec![effect]
+        match &effect {
+            AppEffect::Post(message) if !fits_message(message) => {
+                vec![fail(message["id"].clone(), -32000, "Response too large.")]
+            }
+            _ => vec![effect],
+        }
     }
     pub fn set_tool_call(
         &mut self,
@@ -596,6 +685,7 @@ impl McpAppHost {
             return vec![];
         }
         self.disposed = true;
+        self.ingress.generation.close();
         self.pending.clear();
         self.teardown = None;
         vec![AppEffect::Disposed]
@@ -664,10 +754,36 @@ mod tests {
     }
     fn host() -> McpAppHost {
         McpAppHost::new(
+            GuestGeneration::default(),
             "1.0.0".into(),
             json!({"csp":{"connectDomains":["https://api.test"]}}),
             context(),
         )
+    }
+
+    #[test]
+    fn bridge_drops_oversized_flooded_foreign_and_closed_messages() {
+        let generation = GuestGeneration::default();
+        let mut host = McpAppHost::new(generation.clone(), "1".into(), json!({}), context());
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        assert!(
+            host.receive_json(&GuestGeneration::default(), 0, ping)
+                .is_empty()
+        );
+        let mut oversized = ping.to_owned();
+        oversized.extend(std::iter::repeat_n(' ', MAX_MESSAGE_BYTES));
+        assert!(host.receive_json(&generation, 0, &oversized).is_empty());
+        for _ in 0..GUEST_MESSAGE_BURST {
+            assert!(host.receive_json(&generation, 100, "not JSON").is_empty());
+        }
+        assert!(host.receive_json(&generation, 116, ping).is_empty());
+        assert_eq!(
+            host.receive_json(&generation, 117, ping),
+            vec![post(json!(1), json!({}))]
+        );
+        assert!(host.receive_json(&generation, 10, ping).is_empty());
+        generation.close();
+        assert!(host.receive_json(&generation, 1_000, ping).is_empty());
     }
     fn request(host: &mut McpAppHost, method: &str, params: Value) -> Vec<AppEffect> {
         host.receive(json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
@@ -772,8 +888,15 @@ mod tests {
         assert!(
             matches!(h.complete(tokens[0],Err(AppFailure::Refused("denied".into()))).as_slice(),[AppEffect::Post(v)] if v["error"]["message"]=="denied")
         );
+        assert_eq!(
+            h.complete(
+                tokens[1],
+                Ok(json!({"content":["x".repeat(MAX_MESSAGE_BYTES)]}))
+            ),
+            vec![fail(json!(1), -32000, "Response too large.")],
+        );
         h.dispose();
-        assert!(h.complete(tokens[1], Ok(json!({"content":[]}))).is_empty());
+        assert!(h.complete(tokens[2], Ok(json!({"content":[]}))).is_empty());
         assert!(request(&mut h, "ping", json!({})).is_empty());
     }
     #[test]

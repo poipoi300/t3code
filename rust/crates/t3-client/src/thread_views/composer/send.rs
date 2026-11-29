@@ -551,8 +551,32 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
         text: String,
         options: SendOptions,
     ) -> Result<MessageId, ClientError> {
-        self.enqueue_submission(key, text, options, None, None)
+        self.enqueue_submission(key, text, options, None, None, true)
             .await
+    }
+    pub(crate) async fn submit_app_message(
+        &self,
+        key: &ThreadKey,
+        text: String,
+    ) -> Result<MessageId, ClientError> {
+        let settings = self.thread_settings(key).map(|mut settings| {
+            settings.interaction_mode =
+                t3_contracts::provider_policy::ProviderInteractionMode::Default;
+            settings
+        });
+        self.enqueue_submission(
+            key,
+            text,
+            SendOptions {
+                settings,
+                dispatch_mode: Some(DispatchMode::Queue),
+                ..Default::default()
+            },
+            None,
+            None,
+            false,
+        )
+        .await
     }
     pub async fn edit_queued_run(
         &self,
@@ -567,7 +591,7 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
                 "Queued edits cannot create or restart a thread.".into(),
             ));
         }
-        self.enqueue_submission(key, text, options, Some((run, message)), None)
+        self.enqueue_submission(key, text, options, Some((run, message)), None, true)
             .await
     }
     pub async fn submit_multiple(
@@ -618,7 +642,7 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
                 let group = group.clone();
                 async move {
                     let message = self
-                        .enqueue_submission(&thread, target.text, options, None, Some(group))
+                        .enqueue_submission(&thread, target.text, options, None, Some(group), true)
                         .await;
                     FanoutSubmission {
                         thread,
@@ -637,6 +661,7 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
         options: SendOptions,
         edit: Option<(t3_contracts::base_schemas::RunId, MessageId)>,
         fanout_group: Option<String>,
+        capture_draft: bool,
     ) -> Result<MessageId, ClientError> {
         if key.environment != self.inner.environment {
             return Err(ClientError::EnvironmentMismatch);
@@ -649,7 +674,9 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
                 "Write a message or attach a file.".into(),
             ));
         }
-        let captured_draft = self.capture_web_draft(key, &text);
+        let captured_draft = capture_draft
+            .then(|| self.capture_web_draft(key, &text))
+            .flatten();
         if let Some(validation) =
             super::submission::get_composer_prompt_length_validation_message(&text)?
         {
