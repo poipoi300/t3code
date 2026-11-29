@@ -1,6 +1,10 @@
 //! Native-only SQLite persistence. This crate does not target wasm32-unknown-unknown.
 //! Run `open` and synchronous closures on a blocking thread, or use the async closure helpers.
 
+// A closed stdout or stderr makes `print!` and `eprint!` panic, which kills the task that called
+// them. Server code logs through `tracing` or writes with a result it ignores.
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+
 mod checkpoint;
 mod citations;
 mod error;

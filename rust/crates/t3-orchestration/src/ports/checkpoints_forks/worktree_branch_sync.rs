@@ -37,7 +37,7 @@ impl WorktreeBranchSync {
                 result = &mut reconcile => result,
             };
             if let Err(error) = result {
-                eprintln!("Worktree branch reconciliation failed: {error}");
+                tracing::warn!("Worktree branch reconciliation failed: {error}");
             }
         }
     }

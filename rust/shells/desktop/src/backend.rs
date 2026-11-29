@@ -120,7 +120,11 @@ pub fn start() -> Option<ShellBackend> {
     // which `ShellBackend` stops the server). Only the updater would be the shell's.
     let publisher: LocalBackendPublisher = install_local_backend(|action| {
         if action == RecoveryAction::Update {
-            eprintln!("t3-desktop: updates are not available yet");
+            // A closed stderr must not panic the shell.
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                b"t3-desktop: updates are not available yet\n",
+            );
         }
     });
     let source = LocalServer {

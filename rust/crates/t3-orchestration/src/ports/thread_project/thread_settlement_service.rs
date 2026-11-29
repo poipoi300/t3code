@@ -383,7 +383,7 @@ impl ThreadSettlementService {
                         if let Err(error) =
                             sweep(&services, lookups.as_deref(), thread, false).await
                         {
-                            eprintln!("automatic thread settlement sweep failed: {error}");
+                            tracing::warn!("automatic thread settlement sweep failed: {error}");
                         }
                     }
                 },
@@ -401,7 +401,7 @@ impl ThreadSettlementService {
                 let lookups = thread_lookups.clone();
                 async move {
                     if let Err(error) = sweep(&services, lookups.as_deref(), thread, false).await {
-                        eprintln!("automatic thread settlement sweep failed: {error}");
+                        tracing::warn!("automatic thread settlement sweep failed: {error}");
                     }
                 }
             },
@@ -476,7 +476,7 @@ impl ThreadSettlementService {
                             Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                 if let Err(error) = service.scope.run(sweep(&service.services, service.lookups.as_deref(), None, true)).await {
                                     if matches!(error, Error::Cancelled) { break; }
-                                    eprintln!("merge settlement sweep failed: {error}");
+                                    tracing::warn!("merge settlement sweep failed: {error}");
                                 }
                             },
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -509,7 +509,7 @@ impl ThreadSettlementService {
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     },
                 };
-                if let Err(error) = result { eprintln!("automatic thread settlement event failed: {error}"); }
+                if let Err(error) = result { tracing::warn!("automatic thread settlement event failed: {error}"); }
             }
         });
         Ok(())
@@ -528,7 +528,7 @@ impl ThreadSettlementService {
                     if matches!(error, Error::Cancelled) {
                         return Err(error);
                     }
-                    eprintln!("settled thread cleanup failed: {error}");
+                    tracing::warn!("settled thread cleanup failed: {error}");
                 }
             } else if event["type"] == "turn-item.updated"
                 && event["payload"]["type"] == "command_execution"
@@ -713,7 +713,7 @@ async fn sweep(
                 Ok(false) => {}
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(error) => {
-                    eprintln!("automatic thread settlement skipped: {error}");
+                    tracing::warn!("automatic thread settlement skipped: {error}");
                     continue;
                 }
             }
@@ -1008,14 +1008,14 @@ impl LookupState {
                                 if matches!(error, Error::Cancelled) {
                                     return Err(error);
                                 }
-                                eprintln!("automatic thread settlement skipped: {error}");
+                                tracing::warn!("automatic thread settlement skipped: {error}");
                             }
                         }
                     }
                     Ok(None) => {}
                     Err(Error::Cancelled) => return Err(Error::Cancelled),
                     Err(error) => {
-                        eprintln!("automatic thread settlement lookup failed: {error}")
+                        tracing::warn!("automatic thread settlement lookup failed: {error}")
                     }
                 }
                 Ok(())
@@ -1090,7 +1090,7 @@ impl LookupState {
                     _ = cancellation.cancelled() => {},
                     result = completion => match result {
                         Ok(Ok(())) => {},
-                        other => eprintln!("settle script completion failed: {other:?}"),
+                        other => tracing::warn!("settle script completion failed: {other:?}"),
                     }
                 }
             });

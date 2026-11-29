@@ -1,5 +1,9 @@
 //! Native, transport-neutral host services. This crate does not target wasm.
 
+// A closed stdout or stderr makes `print!` and `eprint!` panic, which kills the task that called
+// them. Server code logs through `tracing` or writes with a result it ignores.
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+
 pub mod background;
 pub mod database_storage;
 pub mod desktop_update;

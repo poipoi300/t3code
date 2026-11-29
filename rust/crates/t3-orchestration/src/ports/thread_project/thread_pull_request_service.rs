@@ -147,7 +147,7 @@ impl ThreadPullRequestService {
                     if let Err(error) = context.synchronize(request).await
                         && !matches!(error, Error::Cancelled)
                     {
-                        eprintln!("thread pull request refresh failed: {error}");
+                        tracing::warn!("thread pull request refresh failed: {error}");
                     }
                 }
             },
@@ -203,7 +203,7 @@ impl ThreadPullRequestService {
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
                     };
-                    if let Err(error) = result && !matches!(error,Error::Cancelled) { eprintln!("thread pull request event failed: {error}"); }
+                    if let Err(error) = result && !matches!(error,Error::Cancelled) { tracing::warn!("thread pull request event failed: {error}"); }
                 }
             });
             let service = self.clone();
@@ -211,7 +211,7 @@ impl ThreadPullRequestService {
                 let cancellation = service.scope.cancellation();
                 loop {
                     tokio::select! { biased; _ = cancellation.cancelled() => break, changed = reordered.changed() => {if changed.is_err(){break;} reordered.borrow_and_update();} }
-                    if let Err(error) = service.scope.run(service.context.services.pull_requests.notify_linked_threads_changed()).await && !matches!(error,Error::Cancelled) { eprintln!("linked thread reorder notification failed: {error}"); }
+                    if let Err(error) = service.scope.run(service.context.services.pull_requests.notify_linked_threads_changed()).await && !matches!(error,Error::Cancelled) { tracing::warn!("linked thread reorder notification failed: {error}"); }
                     tokio::select! { biased; _ = cancellation.cancelled() => break, _ = tokio::time::sleep(Duration::from_secs(10)) => {} }
                 }
             });
@@ -445,8 +445,10 @@ impl Context {
             match job.await {
                 Ok(Ok(())) => {}
                 Ok(Err(Error::Cancelled)) => return Err(Error::Cancelled),
-                Ok(Err(error)) => eprintln!("thread branch pull request lookup failed: {error}"),
-                Err(error) => eprintln!("thread pull request lookup task failed: {error}"),
+                Ok(Err(error)) => {
+                    tracing::warn!("thread branch pull request lookup failed: {error}")
+                }
+                Err(error) => tracing::error!("thread pull request lookup task failed: {error}"),
             }
         }
         if request.thread_id.is_none() {
@@ -625,7 +627,7 @@ impl Context {
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(error) => {
                     self.fail_backfill(std::slice::from_ref(thread)).await;
-                    eprintln!("thread pull request discovery failed: {error}");
+                    tracing::warn!("thread pull request discovery failed: {error}");
                 }
             }
         }
@@ -693,7 +695,7 @@ impl Context {
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(error) => {
                     self.fail_backfill(std::slice::from_ref(thread)).await;
-                    eprintln!("thread pull request update failed: {error}");
+                    tracing::warn!("thread pull request update failed: {error}");
                 }
             }
         }

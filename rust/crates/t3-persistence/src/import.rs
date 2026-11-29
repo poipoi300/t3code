@@ -21,11 +21,15 @@ fn initialize(destination: &Path, require_supported: bool) -> Result<()> {
     let directory = import_directory(destination);
     let source = directory.join("state.sqlite");
     // Startup cleanup is best-effort, including when V2 already exists.
+    // Tracing may not be initialised yet, so the line goes to stderr, whose failure is ignored: a
+    // closed stderr must not panic the opener.
     cleanup_abandoned_copies(directory, |error| {
-        eprintln!(
+        use std::io::Write;
+        let _ = writeln!(
+            io::stderr().lock(),
             "Could not remove abandoned V2 database copies in {}: {error}",
             directory.display()
-        )
+        );
     });
     let import = || -> Result<()> {
         if destination.try_exists()? || !source.try_exists()? {

@@ -239,7 +239,7 @@ impl PullRequestSyncReactor {
                 let context = work.clone();
                 async move {
                     if let Err(error) = context.synchronize(all).await {
-                        eprintln!("pull request sync sweep failed: {error}");
+                        tracing::warn!("pull request sync sweep failed: {error}");
                     }
                 }
             },
@@ -292,7 +292,7 @@ impl PullRequestSyncReactor {
                         Err(tokio::sync::broadcast::error::RecvError::Closed)=>break,
                     }
                 };
-                if let Err(error)=result {if matches!(error,Error::Cancelled){break;}eprintln!("pull request sync event failed: {error}");}
+                if let Err(error)=result {if matches!(error,Error::Cancelled){break;}tracing::warn!("pull request sync event failed: {error}");}
             }
         });
         Ok(())
@@ -427,7 +427,7 @@ impl PullRequestSyncReactor {
                     )?;
                     if let Err(error) = self.context.services.commands.dispatch(serde_json::from_value(json!({"type":"thread.pull-request.link","commandId":format!("server:pr-created-link:{}:{item}:{}",id.0,key(&created)),"threadId":id,"host":created.host,"repository":created.repository,"number":created.number,"url":url,"source":"created"}))?).await {
                         if matches!(error,Error::Cancelled) {return Err(error);}
-                        eprintln!("linking created pull request failed: {error}");
+                        tracing::warn!("linking created pull request failed: {error}");
                     }
                 }
                 if observation.pushes {
@@ -447,7 +447,7 @@ impl PullRequestSyncReactor {
                         });
                     if answered && let Err(error) = self.context.services.commands.dispatch(serde_json::from_value(json!({"type":"thread.pull-request-watch.checks-reopen","commandId":format!("server:pr-push-checks:{}:{item}",id.0),"threadId":id}))?).await {
                             if matches!(error,Error::Cancelled) {return Err(error);}
-                            eprintln!("reopening watch checks failed: {error}");
+                            tracing::warn!("reopening watch checks failed: {error}");
                     }
                 }
                 if observation.closes {
@@ -596,7 +596,7 @@ impl Context {
                                 let pause = state.pauses.entry(host.clone()).or_default();
                                 *pause = (*pause).max(at);
                             }
-                            eprintln!("pull request sync skipped: {key}: {error}");
+                            tracing::warn!("pull request sync skipped: {key}: {error}");
                         }
                         Ok(())
                     }));
@@ -755,7 +755,7 @@ impl Context {
                     return Err(error);
                 }
                 self.state.lock().await.retry_stacks.insert(key.into());
-                eprintln!("pull request sync persistence skipped: {error}");
+                tracing::warn!("pull request sync persistence skipped: {error}");
             }
         }
         Ok(())

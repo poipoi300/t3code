@@ -1398,6 +1398,38 @@ fn import_cleanup_failures_are_reported_and_do_not_prevent_open() {
     initialize_v2_database(&blocker).unwrap();
 }
 
+/// The cleanup warning goes to stderr before tracing exists. `eprintln!` panics when stderr is a
+/// closed pipe, which would take the opener down, so the test runs the failing cleanup in a child
+/// whose stderr nobody reads.
+#[cfg(unix)]
+#[test]
+fn a_closed_stderr_does_not_panic_the_import_cleanup_warning() {
+    const BLOCKER: &str = "T3_PERSISTENCE_CLOSED_STDERR_BLOCKER";
+    if let Some(blocker) = std::env::var_os(BLOCKER) {
+        // The folder to clean is a file, so the cleanup fails and warns.
+        let _ = initialize_v2_database(Path::new(&blocker).join("statev2.sqlite"));
+        return;
+    }
+    let temporary = TempDir::new().unwrap();
+    let blocker = temporary.path().join("file");
+    fs::write(&blocker, "not a directory").unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tests::a_closed_stderr_does_not_panic_the_import_cleanup_warning",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(BLOCKER, &blocker)
+        .stdout(std::process::Stdio::null())
+        .stderr(writer)
+        .status()
+        .unwrap();
+    assert!(status.success(), "the child panicked: {status:?}");
+}
+
 #[test]
 fn preview_history_error_is_actionable_without_conflicting_advice() {
     let mut connection = database_at(69);

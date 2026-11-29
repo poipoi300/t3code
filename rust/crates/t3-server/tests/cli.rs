@@ -1002,6 +1002,108 @@ async fn a_server_whose_stderr_reader_went_away_keeps_serving() {
     child.kill().await.unwrap();
 }
 
+/// `eprintln!` panics when stderr is a closed pipe. The effect worker's log lines ran on the task
+/// that processes the outbox, so a server whose stderr reader went away stopped running effects
+/// at the first line it wrote and kept answering requests. The server below starts with a stderr
+/// nobody reads, finds an effect it cannot decode ahead of one it can, and must still run the
+/// second.
+#[cfg(all(unix, feature = "orchestration"))]
+#[tokio::test]
+async fn the_effect_worker_keeps_processing_when_stderr_has_no_reader() {
+    use t3_persistence::{Database, OpenOptions, rusqlite::Connection};
+    let root = TempDir::new().unwrap();
+    let home = root.path().join("server");
+    let database = home.join("userdata/statev2.sqlite");
+    drop(Database::open_v2(&database, OpenOptions::default()).unwrap());
+    {
+        let seed = Connection::open(&database).unwrap();
+        for (id, created, payload) in [
+            (
+                "a-undecodable",
+                "2020-01-01T00:00:00.000Z",
+                r#"{"type":"no-such-effect"}"#,
+            ),
+            (
+                "b-cleanup",
+                "2020-01-01T00:00:01.000Z",
+                r#"{"type":"terminal.cleanup"}"#,
+            ),
+        ] {
+            seed.execute(
+                "INSERT INTO orchestration_v2_effect_outbox (effect_id, command_id, thread_id,
+                    effect_type, payload_json, status, attempt_count, available_at, created_at,
+                    updated_at) VALUES (?1, ?1, ?1, 'terminal.cleanup', ?2, 'pending', 0,
+                    ?3, ?3, ?3)",
+                (id, payload, created),
+            )
+            .unwrap();
+        }
+    }
+    // The read end is closed before the server exists: its first write to stderr fails.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let mut cmd = command(root.path());
+    cmd.args([
+        "serve",
+        "--home-dir",
+        home.to_str().unwrap(),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--no-browser",
+        "--log-ws-events=false",
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::from(writer));
+    let mut child = cmd.spawn().unwrap();
+    drop(cmd);
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if line.starts_with("App link: ") {
+                return;
+            }
+        }
+        panic!(
+            "the server stopped before it was ready: {:?}",
+            child.try_wait()
+        );
+    })
+    .await
+    .expect("server did not announce readiness");
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+    // The effect after the undecodable one (of another thread: a thread's effects run in order) is
+    // claimed and settled, whatever its outcome.
+    let status = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let (status, attempts): (String, i64) = Connection::open(&database)
+                .unwrap()
+                .query_row(
+                    "SELECT status, attempt_count FROM orchestration_v2_effect_outbox
+                     WHERE effect_id = 'b-cleanup'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            if matches!(status.as_str(), "succeeded" | "failed" | "cancelled")
+                || (status == "pending" && attempts > 0)
+            {
+                return status;
+            }
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "the server exited while its effects were waiting"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the effect worker stopped processing effects once stderr was closed");
+    assert_ne!(status, "running");
+    child.kill().await.unwrap();
+}
+
 /// The desktop reads these lines from the server's output to wait past its readiness budget
 /// while a large database migrates (`packages/shared/src/databaseMigrationLog.ts`, written by
 /// `Migrations.ts`). A new database runs the baseline, so the started line is followed by the
