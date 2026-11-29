@@ -255,6 +255,8 @@ pub struct McpAppHost {
     next: u64,
     pending: BTreeMap<u64, Pending>,
     teardown: Option<(String, u64)>,
+    open_links: bool,
+    download: bool,
 }
 fn post(id: Value, result: Value) -> AppEffect {
     AppEffect::Post(json!({"jsonrpc":"2.0","id":id,"result":result}))
@@ -289,7 +291,15 @@ impl McpAppHost {
             next: 0,
             pending: BTreeMap::new(),
             teardown: None,
+            open_links: true,
+            download: true,
         }
+    }
+
+    pub fn with_guest_capabilities(mut self, open_links: bool, download: bool) -> Self {
+        self.open_links = open_links;
+        self.download = download;
+        self
     }
     pub fn receive_json(
         &mut self,
@@ -374,13 +384,27 @@ impl McpAppHost {
                         .collect()
                 });
             self.sent_context = Some(self.context.clone());
+            let mut capabilities = json!({"serverTools":{},"serverResources":{},"logging":{},
+                "message":{"text":{}},"updateModelContext":{"text":{},"structuredContent":{}},
+                "sandbox":self.sandbox});
+            if self.open_links {
+                capabilities["openLinks"] = json!({});
+            }
+            if self.download {
+                capabilities["downloadFile"] = json!({});
+            }
             return vec![post(
                 id,
-                json!({"protocolVersion":MCP_APP_PROTOCOL_VERSION,"hostInfo":{"name":"t3-code","version":self.version},"hostCapabilities":{"openLinks":{},"serverTools":{},"serverResources":{},"logging":{},"message":{"text":{}},"updateModelContext":{"text":{},"structuredContent":{}},"downloadFile":{},"sandbox":self.sandbox},"hostContext":self.context}),
+                json!({"protocolVersion":MCP_APP_PROTOCOL_VERSION,"hostInfo":{"name":"t3-code","version":self.version},"hostCapabilities":capabilities,"hostContext":self.context}),
             )];
         }
         if method == "ping" {
             return vec![post(id, json!({}))];
+        }
+        if (method == "ui/open-link" && !self.open_links)
+            || (method == "ui/download-file" && !self.download)
+        {
+            return vec![fail(id, -32601, "Unavailable in this guest.")];
         }
         let operation = match self.operation(method, &params) {
             Ok(operation) => operation,
@@ -806,6 +830,25 @@ mod tests {
             h.receive(json!({"jsonrpc":"2.0","method":"ui/notifications/initialized"}))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn unavailable_guest_actions_are_not_advertised_or_dispatched() {
+        let mut host = host().with_guest_capabilities(false, false);
+        let effects = request(&mut host, "ui/initialize", json!({}));
+        let [AppEffect::Post(response)] = effects.as_slice() else {
+            panic!("initialize response");
+        };
+        let capabilities = &response["result"]["hostCapabilities"];
+        assert!(capabilities.get("openLinks").is_none());
+        assert!(capabilities.get("downloadFile").is_none());
+        for method in ["ui/open-link", "ui/download-file"] {
+            let effects = request(&mut host, method, json!({}));
+            let [AppEffect::Post(response)] = effects.as_slice() else {
+                panic!("unsupported action must not dispatch");
+            };
+            assert_eq!(response["error"]["code"], -32601);
+        }
     }
     #[test]
     fn running_call_receives_only_one_late_result() {

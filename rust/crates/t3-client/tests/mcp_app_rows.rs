@@ -125,7 +125,7 @@ fn document_mints_once_more_for_a_near_expiry_url_and_refresh_keeps_the_adopted_
             &harness,
             "assets.createUrl",
             json!({
-                "relativeUrl": format!("/api/assets/{name}/app.html"), "expiresAt": now + life
+                "relativeUrl": format!("/api/assets/{name}/app.html?t3-guest=1"), "expiresAt": now + life
             }),
         );
     }
@@ -137,7 +137,10 @@ fn document_mints_once_more_for_a_near_expiry_url_and_refresh_keeps_the_adopted_
             .run(async move { assets.first_document(env, resource).await })
             .unwrap()
     };
-    assert_eq!(first.src, format!("{ORIGIN}/api/assets/inline/app.html"));
+    assert_eq!(
+        first.src,
+        format!("{ORIGIN}/api/assets/inline/app.html?t3-guest=1")
+    );
     assert_eq!(calls(&harness, "assets.createUrl").len(), 2);
     let expanded = {
         let (assets, env, resource) = (assets.clone(), env.clone(), resource.clone());
@@ -147,22 +150,29 @@ fn document_mints_once_more_for_a_near_expiry_url_and_refresh_keeps_the_adopted_
     };
     assert_eq!(
         expanded.src,
-        format!("{ORIGIN}/api/assets/expanded/app.html")
+        format!("{ORIGIN}/api/assets/expanded/app.html?t3-guest=1")
     );
-    assert_eq!(first.src, format!("{ORIGIN}/api/assets/inline/app.html"));
-    respond(
-        &harness,
-        "assets.createUrl",
-        json!({
-            "relativeUrl":"https://unexpected.test/api/assets/expanded/app.html","expiresAt":now + 600_000
-        }),
+    assert_eq!(
+        first.src,
+        format!("{ORIGIN}/api/assets/inline/app.html?t3-guest=1")
     );
-    {
+    for relative in [
+        "https://unexpected.test/api/assets/expanded/app.html?t3-guest=1",
+        "/api/assets/expanded/app.html",
+        "/api/assets/expanded/app.html?t3-guest=1#nsh-guest=occupied",
+        "/redirect?t3-guest=1",
+    ] {
+        respond(
+            &harness,
+            "assets.createUrl",
+            json!({"relativeUrl": relative, "expiresAt": now + 600_000}),
+        );
         let (assets, env, resource) = (assets.clone(), env.clone(), resource.clone());
         assert!(
             harness
                 .run(async move { assets.refresh_document(&env, resource).await })
-                .is_err()
+                .is_err(),
+            "{relative}"
         );
     }
     let mints = calls(&harness, "assets.createUrl").len();

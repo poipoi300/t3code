@@ -15,7 +15,7 @@ use crate::{
 };
 use futures::{StreamExt, stream::LocalBoxStream};
 use t3_contracts::{
-    assets::{AssetCreateUrlInput, AssetCreateUrlResult, AssetResource},
+    assets::{AssetCreateUrlInput, AssetCreateUrlResult, AssetResource, GUEST_ASSET_QUERY},
     auth::AuthEnvironmentScope,
     rpc::WsAssetsCreateUrlRpc,
     speech::SpeechNumber,
@@ -89,6 +89,18 @@ impl<P: Platform + Clone + 'static> AssetUrls<P> {
 
     fn base(&self, environment: &EnvironmentId) -> Option<String> {
         self.runtime.client(environment)?.http_base_url()
+    }
+
+    pub fn now_epoch_ms(&self) -> u64 {
+        self.platform.now_epoch_ms()
+    }
+
+    pub fn monotonic_ms(&self) -> u64 {
+        self.platform.monotonic_ms()
+    }
+
+    pub async fn delay_ms(&self, duration: u64) {
+        self.platform.sleep(duration).await;
     }
 
     /// The asset's URL state now, then on every change of the minted URL, the connection or
@@ -194,6 +206,15 @@ fn live_document_url(
         || url.origin() != base.origin()
         || !url.username().is_empty()
         || url.password().is_some()
+        || url.fragment().is_some()
+        || url.query() != Some(GUEST_ASSET_QUERY)
+        || !url
+            .path()
+            .strip_prefix("/api/assets/")
+            .and_then(|suffix| suffix.split_once('/'))
+            .is_some_and(|(token, name)| {
+                !token.is_empty() && !name.is_empty() && !name.contains('/')
+            })
     {
         return Err(document_unavailable());
     }

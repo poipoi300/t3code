@@ -58,7 +58,7 @@ impl HtmlRenderReference {
             file_name: Some(TrimmedNonEmptyString(html_render_file_name(&self.title))),
             mime_type: Some(TrimmedNonEmptyString("text/html".into())),
             disposition: Some(AssetDisposition::Inline),
-            render_intent: None,
+            render_intent: Some(AssetRenderIntent::HtmlRender),
         }
     }
 }
@@ -347,7 +347,7 @@ mod tests {
         let resource = serde_json::to_value(reference().asset_resource()).expect("resource");
         assert_eq!(
             resource,
-            json!({"_tag":"attachment", "attachmentId":"page", "fileName":"Chart.html", "mimeType":"text/html", "disposition":"inline"})
+            json!({"_tag":"attachment", "attachmentId":"page", "fileName":"Chart.html", "mimeType":"text/html", "disposition":"inline", "renderIntent":"html-render"})
         );
     }
 
