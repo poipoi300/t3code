@@ -1055,8 +1055,16 @@ fn relay_rows(services: Services, tick: Signal<u64>) -> AnyElement {
                 .into_iter()
                 .filter_map(|(id, entry)| {
                     let existing = saved_envs.iter().find(|e| e.id == id);
-                    if existing.is_some_and(|e| {
-                        !saved(e) || e.routes.iter().any(|r| r.mode == ConnectionMode::Relay)
+                    if existing.is_some_and(|e| !saved(e)) {
+                        return None;
+                    }
+                    let review = services.get().relay_route_review(&id);
+                    let saved_relay = existing
+                        .and_then(|e| e.routes.iter().find(|r| r.mode == ConnectionMode::Relay));
+                    if saved_relay.is_some_and(|route| {
+                        review
+                            .as_ref()
+                            .is_none_or(|review| review.matches_saved_route(route))
                     }) {
                         return None;
                     }
@@ -1071,11 +1079,12 @@ fn relay_rows(services: Services, tick: Signal<u64>) -> AnyElement {
                         .as_ref()
                         .and_then(t3_client::relay::relay_offline_reason_message);
                     Some((
-                        id,
+                        review,
                         entry.environment.label.0,
                         entry.availability,
                         unsupported,
                         existing.is_some(),
+                        saved_relay.is_some(),
                         offline_reason,
                     ))
                 })
@@ -1094,7 +1103,16 @@ fn relay_rows(services: Services, tick: Signal<u64>) -> AnyElement {
                         })),
                 );
             }
-            for (id, label, availability, unsupported, fallback, offline_reason) in rows {
+            for (
+                review,
+                label,
+                availability,
+                unsupported,
+                fallback,
+                review_required,
+                offline_reason,
+            ) in rows
+            {
                 let status = if unsupported {
                     "Client not supported"
                 } else {
@@ -1105,7 +1123,6 @@ fn relay_rows(services: Services, tick: Signal<u64>) -> AnyElement {
                         Availability::Error => "Relay status unavailable",
                     }
                 };
-                let review = services.get().relay_route_review(&id);
                 let can_review = review.is_some();
                 let review = stored(review);
                 list = list.child(
@@ -1122,7 +1139,9 @@ fn relay_rows(services: Services, tick: Signal<u64>) -> AnyElement {
                                         format!(
                                             "{} · {} · {}",
                                             t("T3 Connect"),
-                                            t(if fallback {
+                                            t(if review_required {
+                                                "Review required"
+                                            } else if fallback {
                                                 "Saved without T3 Connect"
                                             } else {
                                                 "Not added"
@@ -1135,7 +1154,13 @@ fn relay_rows(services: Services, tick: Signal<u64>) -> AnyElement {
                             ),
                         )
                         .child(button(
-                            ButtonContent::Label(t(if fallback { "Add route" } else { "Add" })),
+                            ButtonContent::Label(t(if review_required {
+                                "Review route"
+                            } else if fallback {
+                                "Add route"
+                            } else {
+                                "Add"
+                            })),
                             ButtonVariant::Default,
                             ButtonSize::Sm,
                             move || !can_review || unsupported || commands.busy.get(),

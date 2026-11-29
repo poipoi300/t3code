@@ -354,9 +354,17 @@ fn forget_environment_phone() {
     forget_environment(PHONE);
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum SavedRelayFixture {
+    None,
+    Direct,
+    LegacyRelay,
+}
+
 #[derive(Clone, PartialEq, Props)]
 struct RelayFixtureProps {
     paired_directly: bool,
+    legacy_relay: bool,
 }
 
 #[component]
@@ -380,10 +388,49 @@ fn RelayFixture(props: RelayFixtureProps) -> impl IntoElement {
         FakeEnvironment::relay_config(),
     );
     provide_context(Rt::new(store, Rc::new(client.clone()), Choice::Client));
-    if props.paired_directly {
-        spawn(client.pair(server.pairing()));
-    }
-    spawn(client.restore());
+    let startup = client.clone();
+    spawn(async move {
+        match (props.paired_directly, props.legacy_relay) {
+            (false, false) => {}
+            (true, _) => {
+                startup
+                    .pair(server.pairing())
+                    .await
+                    .expect("direct pairing");
+            }
+            (false, true) => {
+                use t3_client::{
+                    connection::{ConnectionMode, Route, Time},
+                    environment::{EnvironmentRegistration, EnvironmentRegistry},
+                    types::EnvironmentId,
+                };
+                let platform = server.platform();
+                let environment = EnvironmentId("relay-env".into());
+                let mut registry = EnvironmentRegistry::<()>::default();
+                registry
+                    .register(
+                        EnvironmentRegistration {
+                            id: environment.clone(),
+                            label: "Fake host".into(),
+                            routes: vec![Route {
+                                id: "relay".into(),
+                                environment,
+                                mode: ConnectionMode::Relay,
+                                http_base: String::new(),
+                                ws_base: String::new(),
+                            }],
+                            enabled: true,
+                        },
+                        false,
+                        NetworkStatus::Unknown,
+                        Time::default(),
+                    )
+                    .expect("legacy registration");
+                registry.save(&platform).await.expect("legacy catalog");
+            }
+        }
+        startup.restore().await.expect("restore environments");
+    });
     view()
         .flex_1()
         .child(untracked(|| {
@@ -391,12 +438,13 @@ fn RelayFixture(props: RelayFixtureProps) -> impl IntoElement {
         }))
         .child(t3_ui::ui::confirm::confirm_dialog_host())
 }
-fn relay_app(window: (f32, f32), paired_directly: bool) -> Headless {
+fn relay_app(window: (f32, f32), saved: SavedRelayFixture) -> Headless {
     let mut config = EngineConfig {
         ui_sets: t3_ui::registries(),
         viewport: size(px(window.0), px(window.1)),
         ..EngineConfig::new(Root::new::<RelayFixture>(move || RelayFixtureProps {
-            paired_directly,
+            paired_directly: saved == SavedRelayFixture::Direct,
+            legacy_relay: saved == SavedRelayFixture::LegacyRelay,
         }))
     };
     config.environment.idiom = if window == PHONE {
@@ -412,6 +460,7 @@ fn assert_relay_review(app: &mut Headless) {
         .expect("confirm route");
     let rendered = app.screen().texts();
     for detail in [
+        "Name Fake host",
         "relay-env",
         "https://relay.test",
         "https://server.test",
@@ -425,7 +474,7 @@ fn assert_relay_review(app: &mut Headless) {
 }
 
 fn relay(window: (f32, f32)) {
-    let mut app = relay_app(window, false);
+    let mut app = relay_app(window, SavedRelayFixture::None);
     app.wait_for("T3 Connect · Not added · Relay online")
         .expect("relay identity available");
     app.wait_for("role:button[Add]").expect("account discovery");
@@ -478,7 +527,7 @@ fn relay_phone() {
 
 #[test]
 fn relay_fallback_from_the_add_route_dialog_requires_review() {
-    let mut app = relay_app(DESKTOP, true);
+    let mut app = relay_app(DESKTOP, SavedRelayFixture::Direct);
     app.wait_for("role:button[Routes]").expect("direct pairing");
     app.press("role:button[Routes]").expect("show direct route");
     app.press("role:list >> role:button[Add route]")
@@ -499,6 +548,20 @@ fn relay_fallback_from_the_add_route_dialog_requires_review() {
     app.press("role:button[Confirm]").expect("trust fallback");
     app.wait_for("role:button[2 routes]")
         .expect("direct route and relay fallback");
+}
+
+#[test]
+fn relay_legacy_route_can_be_reviewed_in_settings() {
+    let mut app = relay_app(DESKTOP, SavedRelayFixture::LegacyRelay);
+    app.wait_for("role:button[Review route]")
+        .expect("old route needs review");
+    assert!(!app.screen().shows("T3 Connect · Connected"));
+    app.press("role:button[Review route]")
+        .expect("review legacy route");
+    assert_relay_review(&mut app);
+    app.press("role:button[Confirm]").expect("trust route");
+    app.wait_for("T3 Connect · Connected")
+        .expect("reviewed route connects");
 }
 
 fn link_peer(window: (f32, f32)) {

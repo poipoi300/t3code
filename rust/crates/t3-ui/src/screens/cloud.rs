@@ -10,8 +10,9 @@ use t3_client::relay::RelayRouteReview;
 
 pub(crate) fn confirm_relay_route(review: &RelayRouteReview) -> Option<Confirmation> {
     let message = tr(
-        "Add this T3 Connect environment?\nEnvironment ID {environment}\nRelay {relay}\nHTTP endpoint {http}\nWebSocket endpoint {socket}",
+        "Add this T3 Connect environment?\nName {name}\nEnvironment ID {environment}\nRelay {relay}\nHTTP endpoint {http}\nWebSocket endpoint {socket}",
         &[
+            ("name", Value::Text(review.label().to_owned())),
             (
                 "environment",
                 Value::Text(review.environment_id().0.clone()),
