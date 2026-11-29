@@ -1002,6 +1002,17 @@ async fn a_server_whose_stderr_reader_went_away_keeps_serving() {
     child.kill().await.unwrap();
 }
 
+/// One row of the effect outbox, as the server left it.
+#[cfg(all(unix, feature = "orchestration"))]
+#[derive(Debug)]
+struct EffectRow {
+    id: String,
+    status: String,
+    attempts: i64,
+    owner: Option<String>,
+    completed_at: Option<String>,
+}
+
 /// `eprintln!` panics when stderr is a closed pipe. The effect worker's log lines ran on the task
 /// that processes the outbox, so a server whose stderr reader went away stopped running effects
 /// at the first line it wrote and kept answering requests. The server below starts with a stderr
@@ -1073,34 +1084,66 @@ async fn the_effect_worker_keeps_processing_when_stderr_has_no_reader() {
     .await
     .expect("server did not announce readiness");
     tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
-    // The effect after the undecodable one (of another thread: a thread's effects run in order) is
-    // claimed and settled, whatever its outcome.
-    let status = tokio::time::timeout(Duration::from_secs(60), async {
+    // Read both rows together. The wait ends once the effect behind the undecodable one (of
+    // another thread: a thread's effects run in order) has been claimed and run, whatever its
+    // outcome; each row is then asserted for the evidence it should hold. The undecodable row was
+    // claimed (one attempt, still `running` under the server's lease: a claim nobody can finish
+    // blocks only its own thread). A row that sits `cancelled` with no attempt, or `pending`
+    // untouched, shows no claim and no processing at all.
+    let rows = |database: &std::path::Path| {
+        Connection::open(database)
+            .unwrap()
+            .prepare(
+                "SELECT effect_id, status, attempt_count, lease_owner, completed_at
+                 FROM orchestration_v2_effect_outbox ORDER BY effect_id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok(EffectRow {
+                    id: row.get(0)?,
+                    status: row.get(1)?,
+                    attempts: row.get(2)?,
+                    owner: row.get(3)?,
+                    completed_at: row.get(4)?,
+                })
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let settled = |rows: &[EffectRow]| {
+        let [_, next] = rows else { return false };
+        next.attempts >= 1 && next.status != "running"
+    };
+    let rows = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
-            let (status, attempts): (String, i64) = Connection::open(&database)
-                .unwrap()
-                .query_row(
-                    "SELECT status, attempt_count FROM orchestration_v2_effect_outbox
-                     WHERE effect_id = 'b-cleanup'",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .unwrap();
-            if matches!(status.as_str(), "succeeded" | "failed" | "cancelled")
-                || (status == "pending" && attempts > 0)
-            {
-                return status;
+            let current = rows(&database);
+            if settled(&current) {
+                return current;
             }
             assert!(
                 child.try_wait().unwrap().is_none(),
-                "the server exited while its effects were waiting"
+                "the server exited while its effects were waiting: {current:?}"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
     .expect("the effect worker stopped processing effects once stderr was closed");
-    assert_ne!(status, "running");
+    let [poison, next] = &rows[..] else {
+        panic!("{rows:?}")
+    };
+    assert_eq!(poison.id, "a-undecodable");
+    assert_eq!(poison.status, "running", "{poison:?}");
+    assert_eq!(poison.attempts, 1, "{poison:?}");
+    assert!(
+        poison.owner.is_some(),
+        "the claim names its worker: {poison:?}"
+    );
+    assert!(poison.completed_at.is_none(), "{poison:?}");
+    assert_eq!(next.id, "b-cleanup");
+    assert!(next.attempts >= 1, "the next effect was claimed: {next:?}");
+    assert_ne!(next.status, "cancelled", "{next:?}");
     child.kill().await.unwrap();
 }
 
