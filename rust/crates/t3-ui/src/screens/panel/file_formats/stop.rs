@@ -133,11 +133,30 @@ mod tests {
     /// Turns a hang into a failure.
     const HANG_GUARD: Duration = Duration::from_secs(60);
 
-    fn runtime() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("runtime")
+    /// Dropping a runtime waits for its blocking tasks, which a failing test leaves spinning.
+    struct Runtime(Option<tokio::runtime::Runtime>);
+
+    impl Runtime {
+        fn new() -> Self {
+            Self(Some(
+                tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime"),
+            ))
+        }
+
+        fn enter(&self) -> tokio::runtime::EnterGuard<'_> {
+            self.0.as_ref().expect("runtime").enter()
+        }
+    }
+
+    impl Drop for Runtime {
+        fn drop(&mut self) {
+            if let Some(runtime) = self.0.take() {
+                runtime.shutdown_background();
+            }
+        }
     }
 
     #[test]
@@ -157,7 +176,7 @@ mod tests {
 
     #[test]
     fn dropping_the_task_cancels_the_work() {
-        let runtime = runtime();
+        let runtime = Runtime::new();
         let _enter = runtime.enter();
         let (finished, ended) = mpsc::channel();
         // One poll starts the work on the blocking pool; dropping the future is the viewer closing.
@@ -174,7 +193,7 @@ mod tests {
 
     #[test]
     fn work_that_ignores_the_deadline_is_interrupted_when_it_passes() {
-        let runtime = runtime();
+        let runtime = Runtime::new();
         let _enter = runtime.enter();
         let (finished, ended) = mpsc::channel();
         let outcome =
@@ -199,7 +218,7 @@ mod tests {
 
     #[test]
     fn finished_work_is_returned_and_not_cancelled() {
-        let runtime = runtime();
+        let runtime = Runtime::new();
         let _enter = runtime.enter();
         let was_cancelled = Arc::new(AtomicBool::new(false));
         let seen = was_cancelled.clone();
