@@ -77,7 +77,7 @@ pub(in crate::screens::settings) fn source_select(
         {
             items.push(SelectItem::new(id.clone(), id));
         }
-        items.into()
+        items
     });
     props.size = Size::Sm;
     props.value = Prop::bind(move || {
