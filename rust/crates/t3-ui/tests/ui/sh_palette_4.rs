@@ -582,6 +582,19 @@ fn build_workspace(scenario: Scenario) -> impl IntoElement {
         },
     );
 
+    let header = client.thread_header();
+    on_key_with(
+        "f10",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| {
+            let copy = header.perform_action(thread_key(), "copy-thread".into());
+            spawner(async move { copy.await.expect("copy thread from header") }.boxed_local());
+        },
+    );
+
     let app = app_tree(runtime, route, move || {
         provide_client_services(&client);
         provide_context(RowThreadActionsRuntime(Rc::new(client)));
@@ -1124,6 +1137,15 @@ fn thread_commands_are_hidden_on_a_draft() {
         assert!(!draft.screen().shows(option), "{option} hidden on a draft");
         draft.press_key("escape").expect("close palette");
     }
+}
+
+#[test]
+fn thread_menu_copy_uses_the_configured_hosted_app_url() {
+    let mut app = start(Root::of::<ThreadAtStaging>());
+    app.press_key("f10").expect("dispatch thread menu copy");
+    app.press_key("f9").expect("read clipboard");
+    app.wait_for("text:Clip: [[Alpha thread](https://staging.example.test/threads/remote/alpha)]")
+        .expect("thread menu uses the configured origin");
 }
 
 #[test]

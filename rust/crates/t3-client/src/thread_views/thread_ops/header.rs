@@ -4,8 +4,10 @@ use super::{
 };
 use crate::{
     ClientError,
+    navigation::prompt_links::HOSTED_APP_URL,
     platform::{MimeData, Platform},
     types::ThreadKey,
+    view_logic::session::markdown_link_presentation::format_hosted_thread_link,
     workspace::ProjectKey,
 };
 use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::LocalBoxStream};
@@ -197,16 +199,51 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
         }
         let service = self.clone();
         async move {
-            let row = service.thread_shell(&key).ok_or_else(|| Self::refused("This thread is no longer available."))?;
+            let row = service
+                .thread_shell(&key)
+                .ok_or_else(|| Self::refused("This thread is no longer available."))?;
             let text = match id.as_str() {
                 "copy-thread-id" => key.thread.0,
-                "copy-thread" => crate::view_logic::session::markdown_link_presentation::format_hosted_thread_link(&key,&row.title,"https://app.t3.codes").ok_or_else(||Self::refused("Unable to copy thread link."))?,
-                "copy-branch" => row.branch.as_ref().map(|b| b.0.clone()).ok_or_else(|| Self::refused("Branch is unavailable"))?,
-                "copy-path" => row.worktree_path.as_ref().map(|p| p.0.clone()).or_else(|| service.project(&ProjectKey { environment: key.environment, project: row.project_id.clone() }).map(|p| p.project.workspace_root.0.clone())).ok_or_else(|| Self::refused("Workspace path is unavailable"))?,
+                "copy-thread" => {
+                    let origin = service.runtime.hosted_app_url();
+                    let format = |origin| format_hosted_thread_link(&key, &row.title, origin);
+                    origin
+                        .as_deref()
+                        .map(str::trim)
+                        .and_then(format)
+                        .or_else(|| format(HOSTED_APP_URL))
+                        .ok_or_else(|| Self::refused("Unable to copy thread link."))?
+                }
+                "copy-branch" => row
+                    .branch
+                    .as_ref()
+                    .map(|b| b.0.clone())
+                    .ok_or_else(|| Self::refused("Branch is unavailable"))?,
+                "copy-path" => row
+                    .worktree_path
+                    .as_ref()
+                    .map(|p| p.0.clone())
+                    .or_else(|| {
+                        service
+                            .project(&ProjectKey {
+                                environment: key.environment,
+                                project: row.project_id.clone(),
+                            })
+                            .map(|p| p.project.workspace_root.0.clone())
+                    })
+                    .ok_or_else(|| Self::refused("Workspace path is unavailable"))?,
                 _ => return Err(ClientError::Unsupported("this thread menu action")),
             };
-            service.platform.clipboard_write(vec![MimeData { mime: "text/plain".into(), bytes: text.into_bytes() }]).await?; Ok(())
-        }.boxed_local()
+            service
+                .platform
+                .clipboard_write(vec![MimeData {
+                    mime: "text/plain".into(),
+                    bytes: text.into_bytes(),
+                }])
+                .await?;
+            Ok(())
+        }
+        .boxed_local()
     }
     pub fn close_guest_share(
         &self,
