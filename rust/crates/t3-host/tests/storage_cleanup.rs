@@ -2332,6 +2332,26 @@ async fn a_bind_mount_inside_a_checkout_is_kept_in_the_namespace() {
     );
     assert!(!path.exists());
     assert!(outside.join("precious.txt").exists());
+    // A mount that appears after the scan: the scan reports none, and the walk that deletes still
+    // stops at it.
+    let temp = base.join("late-case");
+    std::fs::create_dir_all(&temp).unwrap();
+    let (path, host, service) = scratch_folder(&temp).await;
+    std::fs::create_dir(path.join("data")).unwrap();
+    let outside = precious("outside-late");
+    mount_bind(&outside, &path.join("data"));
+    assert!(!host.processes.real.load(Ordering::SeqCst));
+    let kept = service.run_now().await.unwrap();
+    assert!(
+        kept.entries.iter().any(|e| e.reason == MOUNTED),
+        "{:?}",
+        reasons(&kept)
+    );
+    assert!(
+        outside.join("precious.txt").exists(),
+        "cleanup deleted a file outside the scratch folder through a late mount"
+    );
+    unmount(&path.join("data"));
     // A scratch folder.
     let temp = base.join("scratch-case");
     std::fs::create_dir_all(&temp).unwrap();
