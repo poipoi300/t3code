@@ -29,6 +29,26 @@ use super::{
     appearance, ask, guest_view, theme_variables, unavailable,
 };
 
+/// The `sandbox` host capability: what the app's metadata asked for, minus what the signed asset route
+/// refuses. That route answers with `frame-src 'none'`, so `frameDomains` would promise nested frames
+/// the document can never open.
+fn host_sandbox(csp: Option<Value>, permissions: Option<Value>) -> Value {
+    let mut csp = csp;
+    if let Some(Value::Object(csp)) = csp.as_mut() {
+        csp.remove("frameDomains");
+    }
+    Value::Object(
+        [("csp", csp), ("permissions", permissions)]
+            .into_iter()
+            .filter_map(|(key, value)| {
+                value
+                    .filter(Value::is_object)
+                    .map(|value| (key.into(), value))
+            })
+            .collect(),
+    )
+}
+
 pub(crate) fn mcp_app<P: Platform + Clone + 'static>(
     request: ReadSignal<McpAppRow>,
     client: ClientRuntime<P>,
@@ -138,6 +158,12 @@ impl<P: Platform + Clone + 'static> AppFrame<P> {
 
     fn apply(&self, effects: Vec<AppEffect>, generation: DocumentGeneration, active: bool) {
         for effect in effects {
+            // The host closes its generation before it reports `Disposed`, so a liveness check first
+            // would never let a cooperative teardown mark the frame closed.
+            if matches!(effect, AppEffect::Disposed) {
+                self.closed.set(true);
+                return;
+            }
             if !self.live(generation) {
                 return;
             }
@@ -176,7 +202,8 @@ impl<P: Platform + Clone + 'static> AppFrame<P> {
                         });
                     }
                 }
-                AppEffect::Disposed => self.closed.set(true),
+                // Handled above, before the liveness check.
+                AppEffect::Disposed => {}
             }
         }
     }
@@ -261,23 +288,13 @@ fn mcp_document<P: Platform + Clone + 'static>(
         }
         context
     };
-    let sandbox = [
-        ("csp", row.app.csp.clone()),
-        ("permissions", row.app.permissions.clone()),
-    ]
-    .into_iter()
-    .filter_map(|(key, value)| {
-        value
-            .filter(Value::is_object)
-            .map(|value| (key.into(), value))
-    })
-    .collect::<serde_json::Map<_, _>>();
+    let sandbox = host_sandbox(row.app.csp.clone(), row.app.permissions.clone());
     let open_links = use_context::<super::super::GuestAvailability>()
         .is_some_and(|availability| availability.0.get_untracked().activation);
     let host = McpAppHost::new(
         generation.clone(),
         env!("CARGO_PKG_VERSION").into(),
-        Value::Object(sandbox),
+        sandbox,
         context(),
     )
     .with_guest_capabilities(open_links, false);
@@ -357,4 +374,133 @@ fn mcp_document<P: Platform + Clone + 'static>(
             })
         }))
         .into_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_engine::{EngineConfig, Root};
+    use nsh_testing::Headless;
+    use std::rc::Rc;
+    use t3_client::{
+        ClientStore,
+        composition::Spawner,
+        testing::environment,
+        types::{EnvironmentId, ThreadId, ThreadKey},
+    };
+    use t3_contracts::{base_schemas::TurnItemId, orchestration_v2::OrchestrationV2CreationSource};
+
+    fn frame() -> AppFrame<impl Platform + Clone + 'static> {
+        let owner = TaskOwner::here();
+        let spawner: Spawner = Rc::new(move |future| owner.spawn(future));
+        let server = environment::FakeEnvironment::new("env", spawner.clone());
+        let client = ClientRuntime::new(
+            server.platform(),
+            ClientStore::default(),
+            OrchestrationV2CreationSource::Web,
+            spawner,
+        );
+        let thread = ThreadKey {
+            environment: EnvironmentId("env".into()),
+            thread: ThreadId("thread".into()),
+        };
+        let generation = GuestGeneration::default();
+        let requests = McpAppRequests::new(
+            client.clone(),
+            thread.clone(),
+            thread,
+            TurnItemId("item".into()),
+            generation.clone(),
+        )
+        .expect("one environment");
+        AppFrame {
+            host: Rc::new(RefCell::new(
+                McpAppHost::new(generation.clone(), "test".into(), json!({}), json!({}))
+                    .with_guest_capabilities(false, false),
+            )),
+            generation,
+            assets: client.asset_urls(),
+            client,
+            requests,
+            session: GuestSession::new(),
+            owner,
+            server: "weather".into(),
+            height: signal(MCP_APP_DEFAULT_HEIGHT),
+            closed: signal(false),
+            opening_link: signal(false),
+        }
+    }
+
+    #[test]
+    fn the_sandbox_capability_does_not_offer_frames_the_asset_route_refuses() {
+        let csp = json!({"connectDomains":["https://api.example"],"frameDomains":["https://embed.example"],
+            "baseUriDomains":["https://base.example"]});
+        let permissions = json!({"camera":{}});
+        assert_eq!(
+            host_sandbox(Some(csp), Some(permissions.clone())),
+            json!({"csp":{"connectDomains":["https://api.example"],"baseUriDomains":["https://base.example"]},
+                "permissions":permissions})
+        );
+        assert_eq!(host_sandbox(Some(json!("nope")), None), json!({}));
+        assert_eq!(host_sandbox(None, None), json!({}));
+    }
+
+    // The host closes its generation before it reports `Disposed`; the frame must still show that
+    // it was closed, whether the teardown ended before or after the app initialised.
+    #[component]
+    fn Teardown() -> impl IntoElement {
+        let first = DocumentGeneration::from_raw(1);
+
+        let before_init = frame();
+        assert!(before_init.session.bind(first));
+        let effects = before_init.host.borrow_mut().teardown(0);
+        assert_eq!(effects, vec![AppEffect::Disposed]);
+        before_init.apply(effects, first, false);
+        assert!(
+            before_init.closed.get_untracked(),
+            "closed before initialize"
+        );
+
+        let after_init = frame();
+        assert!(after_init.session.bind(first));
+        let receive = |data: Value| {
+            let effects = after_init.host.borrow_mut().receive_json(
+                &after_init.generation,
+                0,
+                &data.to_string(),
+            );
+            after_init.apply(effects, first, false);
+        };
+        receive(json!({"jsonrpc":"2.0","id":1,"method":"ui/initialize","params":{}}));
+        receive(json!({"jsonrpc":"2.0","method":"ui/notifications/initialized"}));
+        let effects = after_init.host.borrow_mut().teardown(0);
+        let [AppEffect::Post(request)] = effects.as_slice() else {
+            panic!("teardown asks the app to clean up first: {effects:?}");
+        };
+        let id = request["id"].clone();
+        after_init.apply(effects, first, false);
+        assert!(
+            !after_init.closed.get_untracked(),
+            "waiting for the app to answer"
+        );
+        receive(json!({"jsonrpc":"2.0","id":id,"result":{}}));
+        assert!(
+            after_init.closed.get_untracked(),
+            "closed after the app answered teardown"
+        );
+        text(SharedString::from("Teardown finished"))
+    }
+
+    #[test]
+    fn cooperative_teardown_marks_the_frame_closed() {
+        let mut registry = Registry::new();
+        registry.register::<Teardown>();
+        let mut app = Headless::start(EngineConfig {
+            ui_sets: vec![registry],
+            ..EngineConfig::new(Root::of::<Teardown>())
+        })
+        .expect("teardown probe starts");
+        app.wait_for("text:Teardown finished")
+            .expect("assertions passed");
+    }
 }
