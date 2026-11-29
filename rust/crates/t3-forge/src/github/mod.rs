@@ -53,6 +53,10 @@ impl GitHub {
         self.git_environment = environment;
         self
     }
+    pub fn with_git_driver(mut self, git: t3_git::Git) -> Self {
+        self.git_driver = git;
+        self
+    }
     pub fn with_repository_environment(
         mut self,
         host: Option<String>,

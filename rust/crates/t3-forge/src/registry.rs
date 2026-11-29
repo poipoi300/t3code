@@ -99,12 +99,12 @@ impl ForgeRegistry {
         cache.insert(cache_key, (Instant::now(), context.clone()));
         self.resolve_remotes(&[], context)
     }
+    /// Detect from the supplied Git handle without running forge-specific host probes.
     pub async fn resolve_fresh(&self, git: &t3_git::Git) -> Result<ForgeHandle> {
-        self.resolve_remotes(&[], self.detect(git).await?)
+        self.resolve_remotes(&Self::read_remotes(git).await?, None)
     }
 
-    async fn detect(&self, git: &t3_git::Git) -> Result<Option<CheckoutContext>> {
-        let cwd = git.cwd();
+    async fn read_remotes(git: &t3_git::Git) -> Result<Vec<(String, String)>> {
         let output = git
             .execute(&["remote", "-v"], t3_git::ExecuteOptions::default())
             .await
@@ -116,7 +116,12 @@ impl ForgeRegistry {
                     "Failed to detect source control provider.",
                 )
             })?;
-        let mut context = select_context(&parse_fetch_remotes(&output.stdout_text()));
+        Ok(parse_fetch_remotes(&output.stdout_text()))
+    }
+
+    async fn detect(&self, git: &t3_git::Git) -> Result<Option<CheckoutContext>> {
+        let cwd = git.cwd();
+        let mut context = select_context(&Self::read_remotes(git).await?);
         if let Some(unknown) = context.as_ref().filter(|c| c.provider.kind.0 == "unknown") {
             for forge in self.forges.values() {
                 if let Some(provider) = forge
