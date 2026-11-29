@@ -844,6 +844,164 @@ async fn a_server_whose_stdout_reader_went_away_keeps_serving() {
     child.kill().await.unwrap();
 }
 
+/// Runs `t3 <args>` after the reader of its stdout, its stderr or both has gone away, as in
+/// `t3 pair | head -n 1`: every write to that stream fails with a broken pipe. The reader is
+/// closed before the process has anything to say.
+#[cfg(unix)]
+async fn run_without_reader(
+    root: &Path,
+    args: &[&str],
+    stdout_closed: bool,
+    stderr_closed: bool,
+) -> std::process::ExitStatus {
+    let mut cmd = command(root);
+    cmd.args(args)
+        .stdout(if stdout_closed {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(if stderr_closed {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+    let mut child = cmd.spawn().unwrap();
+    drop(child.stdout.take());
+    drop(child.stderr.take());
+    tokio::time::timeout(Duration::from_secs(60), child.wait())
+        .await
+        .expect("CLI command did not finish")
+        .unwrap()
+}
+
+/// The TypeScript CLI drops what it cannot write to stdout (`apps/server/src/bin.ts`), so
+/// `t3 pair | head -n 1` and `t3 --help | head -n 1` end like any other run, with no panic.
+#[cfg(unix)]
+#[tokio::test]
+async fn commands_whose_stdout_reader_went_away_still_succeed() {
+    let root = TempDir::new().unwrap();
+    let home = root.path().join("server");
+    std::fs::create_dir(root.path().join("status-home")).unwrap();
+    let status_home = root.path().join("status-home");
+    for args in [
+        vec!["--help"],
+        vec!["--version"],
+        vec!["help"],
+        vec!["status", "--home-dir", status_home.to_str().unwrap()],
+        vec![
+            "status",
+            "--home-dir",
+            status_home.to_str().unwrap(),
+            "--json",
+        ],
+    ] {
+        let status = run_without_reader(root.path(), &args, true, false).await;
+        assert_eq!(status.code(), Some(0), "t3 {args:?}: {status:?}");
+    }
+    // `pair` mints its token through a running server of the same home.
+    let mut serve = command(root.path());
+    serve.args([
+        "serve",
+        "--home-dir",
+        home.to_str().unwrap(),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--no-browser",
+        "--log-ws-events=false",
+    ]);
+    let (mut server, _, _) = launch(serve).await;
+    let status = run_without_reader(
+        root.path(),
+        &["pair", "--home-dir", home.to_str().unwrap()],
+        true,
+        false,
+    )
+    .await;
+    assert_eq!(status.code(), Some(0), "t3 pair: {status:?}");
+    server.kill().await.unwrap();
+}
+
+/// A reader of stderr that went away does not change how a command ends: the error goes
+/// nowhere and the exit code says what happened.
+#[cfg(unix)]
+#[tokio::test]
+async fn commands_whose_stderr_reader_went_away_keep_their_exit_code() {
+    let root = TempDir::new().unwrap();
+    for (args, code) in [
+        (vec!["pair", "--scope", "everything"], 1),
+        (vec!["--wizard"], 69),
+        (vec!["status", "--home-dir", "/nonexistent/t3-home"], 0),
+    ] {
+        let status = run_without_reader(root.path(), &args, false, true).await;
+        assert_eq!(status.code(), Some(code), "t3 {args:?}: {status:?}");
+    }
+}
+
+/// A supervisor that closes the server's stderr, or `t3 serve 2>&1 >out | head -n 1`: the
+/// TypeScript server ignores stderr errors as it does stdout (`apps/server/src/bin.ts`), and the
+/// log layer must not panic and stop the server before it is ready.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_server_whose_stderr_reader_went_away_keeps_serving() {
+    let root = TempDir::new().unwrap();
+    let home = root.path().join("server");
+    let mut cmd = command(root.path());
+    cmd.args([
+        "serve",
+        "--home-dir",
+        home.to_str().unwrap(),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--no-browser",
+        "--log-ws-events=false",
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    // The reader is gone before the server logs anything: every write to stderr fails.
+    drop(child.stderr.take());
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut seen = Vec::new();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let ready = line.starts_with("App link: ");
+            seen.push(line);
+            if ready {
+                return;
+            }
+        }
+        panic!(
+            "the server stopped when stderr was closed ({:?}):\n{}",
+            child.try_wait(),
+            seen.join("\n")
+        );
+    })
+    .await
+    .expect("server did not announce readiness");
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the server exited after a failed write to stderr"
+    );
+    let runtime: Value =
+        serde_json::from_slice(&std::fs::read(home.join("userdata/server-runtime.json")).unwrap())
+            .unwrap();
+    let origin = runtime["origin"].as_str().unwrap();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let environment = http
+        .get(format!("{origin}/.well-known/t3/environment"))
+        .send()
+        .await
+        .unwrap();
+    assert!(environment.status().is_success());
+    child.kill().await.unwrap();
+}
+
 /// The desktop reads these lines from the server's output to wait past its readiness budget
 /// while a large database migrates (`packages/shared/src/databaseMigrationLog.ts`, written by
 /// `Migrations.ts`). A new database runs the baseline, so the started line is followed by the

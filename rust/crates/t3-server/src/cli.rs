@@ -5,6 +5,15 @@ use crate::adapters::config::{ConfigInputs, RuntimeMode, ServerFlags};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use std::{collections::BTreeMap, ffi::OsString, io::Write, path::PathBuf};
 
+/// Prints a line to stdout and drops a failed write. A reader that went away (`t3 pair | head -n 1`)
+/// is not a failure of the command: the TypeScript CLI ignores stdout errors (`apps/server/src/bin.ts`),
+/// and `println!` would panic with exit code 101.
+macro_rules! out {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(std::io::stdout().lock(), $($arg)*);
+    }};
+}
+
 pub const UNAVAILABLE: u8 = 69;
 /// `SERVER_EXIT_CODE_STATE_DIR_OWNED` in contracts' desktopBootstrap.ts.
 pub const STATE_DIR_OWNED: u8 = 78;
@@ -556,7 +565,7 @@ pub fn parse(
                     clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
                 ) =>
             {
-                error.print()?;
+                let _ = error.print();
                 return Ok(Invocation::Printed);
             }
             Err(error) => return Err(CliError::Usage(error.to_string())),
@@ -569,8 +578,8 @@ pub fn parse(
     }
     let (name, leaf) = matches.subcommand().unwrap_or(("t3", &matches));
     if name == "help" {
-        command().print_long_help()?;
-        println!();
+        let _ = command().print_long_help();
+        out!();
         return Ok(Invocation::Printed);
     }
     if !matches!(name, "t3" | "start" | "serve" | "pair" | "status") {
@@ -835,7 +844,7 @@ pub async fn run(invocation: Invocation) -> Result<(), CliError> {
                 .clone()
                 .unwrap_or_else(|| server_origin.clone());
             let pairing = pairing_url(&base, &paired.credential)?;
-            println!(
+            out!(
                 "Pairing with {} ({}).\n\n{}\n\nPairing URL: {pairing}\nApp link: {}\nToken: {}\nExpires: {}",
                 paired.label,
                 paired.origin,
@@ -848,7 +857,7 @@ pub async fn run(invocation: Invocation) -> Result<(), CliError> {
             // that reach the server through the dev URL's proxy. The desktop and mobile apps pair
             // with the server itself, so a dev server also prints its own origin.
             if paired.dev_url.is_some() {
-                println!(
+                out!(
                     "Server pairing URL: {}",
                     pairing_url(&server_origin, &paired.credential)?
                 );
@@ -863,17 +872,17 @@ pub async fn run(invocation: Invocation) -> Result<(), CliError> {
                         || host == "::1"
                 })
             {
-                println!(
+                out!(
                     "\nNote: This URL is only reachable from this machine. To reach it from your other devices, run `t3 up`, or re-run with --tailscale."
                 );
             }
-            println!();
+            out!();
             Ok(())
         }
         Invocation::Status { inputs, json } => {
             let status = local::status(*inputs)?;
             if json {
-                println!(
+                out!(
                     "{}",
                     serde_json::to_string_pretty(&status)
                         .map_err(|e| CliError::Usage(e.to_string()))?
@@ -891,16 +900,17 @@ pub async fn run(invocation: Invocation) -> Result<(), CliError> {
                             "off".into()
                         }
                     });
-                println!(
+                out!(
                     "This machine\n  {:15}unavailable\n  {:15}{access}",
-                    "Service", "Local network"
+                    "Service",
+                    "Local network"
                 );
                 if status.lan.host_override.is_none() && status.lan.enabled {
-                    println!(
+                    out!(
                         "\nAnyone on your LAN or tailnet can reach the port. A pairing code is the only lock."
                     );
                 }
-                println!("\nChange access: `t3 up`.");
+                out!("\nChange access: `t3 up`.");
             }
             Ok(())
         }

@@ -412,7 +412,10 @@ impl<S: tracing::Subscriber + for<'a> LookupSpan<'a>> Layer<S> for LogLayer {
             .and_then(Value::as_str)
             .unwrap_or(event.metadata().name());
         if self.console {
-            eprintln!(
+            // `eprintln!` panics when stderr is a closed pipe; the TypeScript server drops the
+            // line (`apps/server/src/bin.ts`).
+            let _ = writeln!(
+                std::io::stderr().lock(),
                 "{} {} {}",
                 crate::datetime(crate::unix_millis()).0,
                 event.metadata().level(),
