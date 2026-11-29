@@ -365,6 +365,10 @@ enum SavedRelayFixture {
 struct RelayFixtureProps {
     paired_directly: bool,
     legacy_relay: bool,
+    /// The relay lists the environment under another name than the direct pairing's.
+    relay_names_it_differently: bool,
+    /// `/connect` answers with another endpoint than the listing's.
+    connect_moves_endpoint: bool,
 }
 
 #[component]
@@ -379,6 +383,12 @@ fn RelayFixture(props: RelayFixtureProps) -> impl IntoElement {
     });
     let server = FakeEnvironment::new("relay-env", spawner.clone());
     server.sign_in(true);
+    if props.relay_names_it_differently {
+        server.set_relay_label("Relay label");
+    }
+    if props.connect_moves_endpoint {
+        server.move_relay_connect_endpoint("https://moved.test", "wss://moved.test");
+    }
     let store = ClientStore::default();
     let client = ClientRuntime::with_relay(
         server.platform(),
@@ -439,12 +449,23 @@ fn RelayFixture(props: RelayFixtureProps) -> impl IntoElement {
         .child(t3_ui::ui::confirm::confirm_dialog_host())
 }
 fn relay_app(window: (f32, f32), saved: SavedRelayFixture) -> Headless {
+    relay_app_with(window, saved, false, false)
+}
+
+fn relay_app_with(
+    window: (f32, f32),
+    saved: SavedRelayFixture,
+    relay_names_it_differently: bool,
+    connect_moves_endpoint: bool,
+) -> Headless {
     let mut config = EngineConfig {
         ui_sets: t3_ui::registries(),
         viewport: size(px(window.0), px(window.1)),
         ..EngineConfig::new(Root::new::<RelayFixture>(move || RelayFixtureProps {
             paired_directly: saved == SavedRelayFixture::Direct,
             legacy_relay: saved == SavedRelayFixture::LegacyRelay,
+            relay_names_it_differently,
+            connect_moves_endpoint,
         }))
     };
     config.environment.idiom = if window == PHONE {
@@ -724,4 +745,51 @@ fn desktop_without_ssh_provisioning_offers_remote_pairing() {
     app.press("role:button[Add route]").expect("add route");
     app.wait_for("label:Pairing code").expect("remote pairing");
     assert_eq!(app.screen().count("role:button[SSH]").unwrap(), 0);
+}
+
+#[test]
+fn relay_fallback_review_names_the_environment_by_its_saved_name() {
+    let mut app = relay_app_with(DESKTOP, SavedRelayFixture::Direct, true, false);
+    app.wait_for("role:button[Routes]").expect("direct pairing");
+    app.press("role:button[Routes]").expect("show direct route");
+    app.press("role:list >> role:button[Add route]")
+        .expect("open add route");
+    app.press("role:button[Add T3 Connect]")
+        .expect("open fallback review");
+    // The relay lists it as "Relay label", but the environment stays "Fake host".
+    assert_relay_review(&mut app);
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .all(|text| !text.contains("Name Relay label")),
+        "{:?}",
+        app.screen().texts()
+    );
+}
+
+#[test]
+fn relay_endpoint_changed_on_connect_is_offered_for_review_in_settings() {
+    let mut app = relay_app_with(DESKTOP, SavedRelayFixture::None, false, true);
+    app.wait_for("role:button[Add]").expect("account discovery");
+    app.press("role:button[Add]")
+        .expect("review the listed route");
+    assert_relay_review(&mut app);
+    app.press("role:button[Confirm]")
+        .expect("trust the listing");
+    // `/connect` answers with another endpoint: Settings shows what to review.
+    app.wait_for("role:button[Review route]")
+        .expect("returned endpoint offered for review");
+    assert!(!app.screen().shows("T3 Connect · Connected"));
+    app.press("role:button[Review route]")
+        .expect("review the returned endpoint");
+    app.wait_for("Add this T3 Connect environment?")
+        .expect("confirm route");
+    let rendered = app.screen().texts();
+    for detail in ["https://moved.test", "wss://moved.test"] {
+        assert!(
+            rendered.iter().any(|text| text.contains(detail)),
+            "missing {detail}: {rendered:?}"
+        );
+    }
 }
