@@ -631,18 +631,39 @@ struct Terminal {
     dropped: bool,
     max: usize,
     settled_units: usize,
+    /// Counts every trim or clear of the settled text, so a reader can tell it was rewritten
+    /// without comparing lengths, which a trim followed by new lines can leave unchanged.
+    settled_epoch: u64,
 }
 impl Terminal {
     /// TypeScript's `write`, in place: a line is never copied to change part of it.
     fn write(&mut self, text: &[u16]) {
         let row = self.screen.row;
         let line = &mut self.screen.lines[row];
-        if self.screen.col == line_len(line) {
-            push_units(line, &self.screen.pen, text.iter().copied());
-        } else {
-            write_within(line, self.screen.col, text, &self.screen.pen);
+        // Only the last `max` units of a line survive trimming, so a longer write is stored as
+        // its tail and the rest counted as already trimmed: the line never grows past `max`.
+        // `virtual_prefix` is how many units sit before the stored text.
+        let mut virtual_prefix = 0;
+        let mut stored = text;
+        let length = line_len(line);
+        if text.len() > self.max && self.screen.col <= length && length <= self.max {
+            let skipped = text.len() - self.max;
+            stored = &text[skipped..];
+            if self.screen.col == length {
+                virtual_prefix = skipped;
+            } else {
+                // Everything from the cursor on is overwritten and the old start is trimmed.
+                virtual_prefix = self.screen.col + skipped;
+                line.clear();
+                self.screen.col = 0;
+            }
         }
-        self.screen.col += text.len();
+        if self.screen.col == line_len(line) {
+            push_units(line, &self.screen.pen, stored.iter().copied());
+        } else {
+            write_within(line, self.screen.col, stored, &self.screen.pen);
+        }
+        self.screen.col += stored.len() + virtual_prefix;
         if line.runs.len() > 2048 {
             // Flatten old runs so later trimming stays cheap: one unstyled run, no text moved.
             let keep = line.runs.len() - 256;
@@ -655,10 +676,10 @@ impl Terminal {
                 },
             );
         }
-        let length = line_len(line);
+        let length = line_len(line) + virtual_prefix;
         if length > self.max {
             let mut removed = length - self.max;
-            trim_line_start(line, removed);
+            trim_line_start(line, removed - virtual_prefix);
             // `line[0]?.text.charCodeAt(0)`: an empty first run reads NaN.
             if line.runs.first().is_some_and(|run| run.len > 0)
                 && line
@@ -692,6 +713,7 @@ impl Terminal {
                 parts.get(1).cloned().unwrap_or_default(),
             ];
             self.settled_units = self.screen.settled.iter().map(Vec::len).sum();
+            self.settled_epoch += 1;
             self.dropped = true;
         }
         self.screen.row -= 1;
@@ -777,6 +799,7 @@ impl Terminal {
                 } else if mode == 3.0 {
                     if self.screen.settled.iter().any(|part| !part.is_empty()) {
                         self.dropped = true;
+                        self.settled_epoch += 1;
                     }
                     self.screen.settled = Default::default();
                     self.settled_units = 0;
@@ -974,6 +997,7 @@ pub fn append_terminal_output(
         dropped: false,
         max,
         settled_units: state.screen.settled.iter().map(Vec::len).sum(),
+        settled_epoch: 0,
     };
     let pending = terminal.feed(&input);
     let mut truncated = state.truncated;

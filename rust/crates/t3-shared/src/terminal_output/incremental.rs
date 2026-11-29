@@ -7,8 +7,6 @@ pub struct TerminalOutput {
     pending: String,
     truncated: bool,
     utf8: Vec<u8>,
-    /// Bumped when settled text is trimmed or cleared, so readers start over.
-    epoch: u64,
 }
 
 /// A reader's place in the settled text, for [`TerminalOutput::settled_since`].
@@ -39,11 +37,11 @@ impl TerminalOutput {
                 dropped: false,
                 max: max_chars,
                 settled_units: 0,
+                settled_epoch: 0,
             },
             pending: String::new(),
             truncated: false,
             utf8: vec![],
-            epoch: 0,
         }
     }
     pub fn push(&mut self, chunk: &str) {
@@ -59,15 +57,9 @@ impl TerminalOutput {
         if input.is_empty() {
             return;
         }
-        let before = self.settled_lengths();
         self.pending = self.terminal.feed(&input);
         let max = self.terminal.max;
         bound_window(&mut self.terminal, &mut self.truncated, max);
-        // Lines only ever append to the second part; anything else trimmed or cleared it.
-        let after = self.settled_lengths();
-        if after.0 != before.0 || after.1 < before.1 {
-            self.epoch += 1;
-        }
         self.truncated |= self.terminal.dropped;
         if !self.truncated {
             let window = self
@@ -129,17 +121,13 @@ impl TerminalOutput {
             self.push("\u{fffd}");
         }
     }
-    fn settled_lengths(&self) -> (usize, usize) {
-        let [first, second] = &self.terminal.screen.settled;
-        (first.len(), second.len())
-    }
     /// Settled lines since `cursor`, advancing it: work proportional to what settled since,
     /// except after a trim or clear, which hands back all settled text once.
     pub fn settled_since(&self, cursor: &mut SettledCursor) -> SettledChange {
         let [first, second] = &self.terminal.screen.settled;
-        if cursor.epoch != self.epoch || cursor.offset > second.len() {
+        if cursor.epoch != self.terminal.settled_epoch || cursor.offset > second.len() {
             *cursor = SettledCursor {
-                epoch: self.epoch,
+                epoch: self.terminal.settled_epoch,
                 offset: second.len(),
             };
             let mut all = first.clone();
@@ -248,5 +236,102 @@ mod reader_tests {
         assert!(
             matches!(output.settled_since(&mut cursor), SettledChange::Reset(text) if text.is_empty())
         );
+    }
+
+    /// What a reader holds must always equal the terminal's settled text.
+    fn assert_reader_matches(
+        output: &TerminalOutput,
+        cursor: &mut SettledCursor,
+        held: &mut String,
+    ) {
+        match output.settled_since(cursor) {
+            SettledChange::Appended(text) => held.push_str(&text),
+            SettledChange::Reset(text) => *held = text,
+        }
+        let [first, second] = &output.terminal.screen.settled;
+        let mut all = first.clone();
+        all.extend_from_slice(second);
+        assert_eq!(*held, String::from_utf16_lossy(&all));
+    }
+
+    #[test]
+    fn a_clear_that_settles_at_least_as_much_again_still_resets_readers() {
+        let mut output = TerminalOutput::new(TERMINAL_OUTPUT_TAIL_CHARS);
+        let (mut cursor, mut held) = (SettledCursor::default(), String::new());
+        let old: String = (0..100).map(|n| format!("OLD_{n}\n")).collect();
+        output.push(&old);
+        assert_reader_matches(&output, &mut cursor, &mut held);
+        // One chunk clears the scrollback and settles as many units as were cleared.
+        let new: String = (0..120).map(|n| format!("NEW_{n}\n")).collect();
+        output.push(&format!("\u{1b}[3J{new}"));
+        assert_reader_matches(&output, &mut cursor, &mut held);
+        // The cleared scrollback is gone; only the old window's lines settled after the clear.
+        assert!(!held.lines().any(|line| line == "OLD_0"), "{held:?}");
+        assert!(held.lines().any(|line| line == "NEW_0"), "{held:?}");
+    }
+
+    #[test]
+    fn a_trim_that_leaves_the_same_lengths_still_resets_readers() {
+        // Every line is the same width and each chunk settles the same number of them, so a
+        // trim lands on the first part's length again while the second part is no shorter.
+        for lines_per_chunk in [1, 2, 3, 5, 8, 13, 21] {
+            let mut output = TerminalOutput::new(300);
+            let (mut cursor, mut held) = (SettledCursor::default(), String::new());
+            for chunk in 0..120 {
+                let text: String = (0..lines_per_chunk)
+                    .map(|line| format!("\u{1b}[31m{:04}_{:04}\u{1b}[0m\n", chunk, line))
+                    .collect();
+                output.push(&text);
+                assert_reader_matches(&output, &mut cursor, &mut held);
+            }
+        }
+    }
+
+    #[test]
+    fn one_ten_mebibyte_line_in_one_frame_keeps_a_bounded_line() {
+        let max = TERMINAL_OUTPUT_TAIL_CHARS;
+        let chunked = {
+            let mut output = TerminalOutput::new(max);
+            for _ in 0..640 {
+                output.push(&"x".repeat(16 * 1024));
+            }
+            output.push("\nafter");
+            output.snapshot().text
+        };
+        let mut output = TerminalOutput::new(max);
+        output.push(&"x".repeat(10 * 1024 * 1024));
+        let capacity = output.terminal.screen.lines[0].text.capacity();
+        assert!(capacity <= 2 * max, "line capacity {capacity} units");
+        output.push("\nafter");
+        assert_eq!(output.snapshot().text, chunked);
+        assert!(output.truncated());
+    }
+
+    #[test]
+    fn a_huge_overwrite_matches_the_same_text_fed_in_pieces() {
+        let max = TERMINAL_OUTPUT_TAIL_CHARS;
+        let huge: String = (0..3 * max)
+            .map(|n| char::from(b'a' + (n % 26) as u8))
+            .collect();
+        for prefix in ["", "short", "\r", "short\r", "short\x08\x08"] {
+            let pieces = {
+                let mut output = TerminalOutput::new(max);
+                output.push(prefix);
+                for piece in huge.as_bytes().chunks(1000) {
+                    output.push(std::str::from_utf8(piece).expect("ascii"));
+                }
+                output.push("Z");
+                (output.snapshot().text, output.terminal.screen.col)
+            };
+            let mut output = TerminalOutput::new(max);
+            output.push(prefix);
+            output.push(&huge);
+            output.push("Z");
+            assert_eq!(
+                (output.snapshot().text, output.terminal.screen.col),
+                pieces,
+                "{prefix:?}"
+            );
+        }
     }
 }
