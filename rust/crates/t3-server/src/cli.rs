@@ -4,6 +4,7 @@ use crate::adapters::cli as local;
 use crate::adapters::config::{ConfigInputs, RuntimeMode, ServerFlags};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use std::{collections::BTreeMap, ffi::OsString, io::Write, path::PathBuf};
+use t3_contracts::log_safe::LogError as _;
 
 /// Prints a line to stdout and drops a failed write. A reader that went away (`t3 pair | head -n 1`)
 /// is not a failure of the command: the TypeScript CLI ignores stdout errors (`apps/server/src/bin.ts`),
@@ -824,7 +825,7 @@ pub async fn run(invocation: Invocation) -> Result<(), CliError> {
             // (`apps/server/src/bin.ts`).
             if let Err(error) = write_startup_output(&output, dev_pairing.as_deref()) {
                 tracing::warn!(
-                    %error,
+                    error = %error.loggable(),
                     "the access details could not be written to stdout; the server keeps running"
                 );
             }

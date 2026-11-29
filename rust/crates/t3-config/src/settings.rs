@@ -4,6 +4,7 @@ use crate::{
 };
 use serde_json::{Map, Value, json};
 use std::{path::PathBuf, sync::Arc};
+use t3_contracts::log_safe::LogError as _;
 use t3_contracts::{
     provider_instance::ProviderInstanceMutation,
     settings::{ServerSettings, ServerSettingsPatch},
@@ -571,7 +572,7 @@ impl SettingsService {
         let (settings, parse_failure) = match decoded {
             Ok(settings) => (settings, None),
             Err(error) => {
-                tracing::warn!(%error,"failed to parse settings.json, using defaults");
+                tracing::warn!(error = %error.loggable(),"failed to parse settings.json, using defaults");
                 let mut value = serde_json::to_value(ServerSettings::default())?;
                 value["continueThreadsAfterServerUpdate"] = json!(false);
                 (decode_persisted(value)?, Some(error.to_string()))

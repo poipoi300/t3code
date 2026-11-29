@@ -1,6 +1,7 @@
 //! Package A: `projectClone.{start, cancel, retry}` and `subscribeProjectClones` over the project
 //! service's clone tracker, whose backend is the forge registry's (`adapters/forge.rs`).
 use crate::{registry::HandlerRegistry, services::Domains};
+use t3_contracts::log_safe::LogError as _;
 use t3_contracts::rpc::*;
 
 #[cfg(all(feature = "project", feature = "forge"))]
@@ -25,7 +26,7 @@ mod live {
     /// Project errors are transparent over Git stderr, argv and URLs: the client gets fixed
     /// text and the cause stays in the server log.
     fn internal<E>(error: ProjectError) -> Failure<E> {
-        tracing::warn!(%error, "project clone action failed");
+        tracing::warn!(error = %error.loggable(), "project clone action failed");
         Failure::Defect(ServerDefect::Internal {
             message: "The project clone could not be updated.".into(),
         })

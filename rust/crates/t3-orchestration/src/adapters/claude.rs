@@ -2641,7 +2641,7 @@ impl ClaudeSessionRuntime {
                 },
             };
             if !failed.is_empty() {
-                tracing::warn!(thread = ?input.thread_id, servers = ?failed, "orchestration-v2.claude-mcp-servers-unavailable");
+                tracing::warn!(thread = ?input.thread_id, servers = failed.len(), "orchestration-v2.claude-mcp-servers-unavailable");
             }
             Ok(())
         };

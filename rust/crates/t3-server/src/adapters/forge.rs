@@ -16,6 +16,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{Arc, RwLock},
 };
+use t3_contracts::log_safe::LogError as _;
 use t3_contracts::{
     auth::{AuthEnvironmentScope, EnvironmentAuthorizationError, EnvironmentAuthorizationErrorTag},
     base_schemas::{AuthSessionId, TrimmedNonEmptyString as Text},
@@ -505,7 +506,7 @@ impl ForgeAdapter {
             .bitbucket
             .update_credential(credentials.bitbucket(host_settings(&hosts, "bitbucket")))
         {
-            tracing::warn!(%error, "cannot apply the Bitbucket credential");
+            tracing::warn!(error = %error.loggable(), "cannot apply the Bitbucket credential");
         }
         credentials
             .gitcafe
@@ -1251,7 +1252,7 @@ impl t3_git::ReviewHost for StatusReviewHost {
                 Ok(requests)
             }
             Err(error) => {
-                tracing::warn!(%error, "PR lookup failed.");
+                tracing::warn!(error = %error.loggable(), "PR lookup failed.");
                 Ok(last.get(&key).cloned().unwrap_or_default())
             }
         }

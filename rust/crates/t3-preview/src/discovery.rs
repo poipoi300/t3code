@@ -9,6 +9,7 @@ use std::{
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
+use t3_contracts::log_safe::LogError as _;
 use t3_contracts::preview::*;
 use tokio::{sync::mpsc, time::Instant};
 use tokio_util::sync::CancellationToken;
@@ -442,7 +443,7 @@ impl PortDiscovery {
             match self.listeners(&mut cache).await {
                 Ok(listeners) => (listeners, true),
                 Err(error) => {
-                    tracing::debug!(%error,"preview listener discovery failed");
+                    tracing::debug!(error = %error.loggable(),"preview listener discovery failed");
                     (vec![], false)
                 }
             }
@@ -837,7 +838,7 @@ impl PortDiscovery {
             state.retained > 0 || !state.subscriptions.is_empty()
         };
         if retained && let Err(error) = self.poll().await {
-            tracing::warn!(%error,"preview port refresh after stop failed");
+            tracing::warn!(error = %error.loggable(),"preview port refresh after stop failed");
         }
         Ok(())
     }

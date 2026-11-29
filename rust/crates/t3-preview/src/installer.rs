@@ -18,6 +18,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use t3_contracts::log_safe::LogError as _;
 use tokio::sync::mpsc;
 
 pub const CHROME_VERSION: &str = "157.0.8103.78";
@@ -408,7 +409,7 @@ fn prune_versions(root: &Path, current: &str) -> Result<()> {
             continue;
         }
         if let Err(error) = std::fs::remove_dir_all(entry.path()) {
-            tracing::warn!(%error,%name,"Could not remove an old preview browser");
+            tracing::warn!(error = %error.loggable(),%name,"Could not remove an old preview browser");
         }
     }
     Ok(())

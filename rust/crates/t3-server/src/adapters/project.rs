@@ -193,8 +193,8 @@ impl ProjectAdapter {
         };
         let project = match self.service.bootstrap(input).await {
             Ok((project, _)) => project,
-            Err(ProjectError::Invalid(detail)) => {
-                tracing::warn!(%detail, "Skipped bootstrap project");
+            Err(ProjectError::Invalid(_)) => {
+                tracing::warn!("Skipped bootstrap project");
                 return Ok(BootstrapTargets::default());
             }
             Err(error) => return Err(crate::Error::Service(error.to_string())),

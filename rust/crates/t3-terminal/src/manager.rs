@@ -13,6 +13,7 @@ use std::{
     },
     time::Duration,
 };
+use t3_contracts::log_safe::LogError as _;
 use tokio::sync::watch;
 
 pub(crate) type Key = (String, String);
@@ -377,10 +378,10 @@ impl TerminalManager {
                     })
                     .await;
                     if let Err(error) = &result {
-                        tracing::error!(%error, "terminal worker panicked");
+                        tracing::error!(error = %error.loggable(), "terminal worker panicked");
                     }
                     if let Ok(Err(error)) = &result {
-                        tracing::warn!(%error,"terminal background worker failed");
+                        tracing::warn!(error = %error.loggable(),"terminal background worker failed");
                     }
                     if !persistence {
                         failures = if matches!(result, Ok(Ok(()))) {
@@ -1462,7 +1463,7 @@ impl Inner {
         let table = match process_table() {
             Ok(table) => table,
             Err(error) => {
-                tracing::warn!(%error,"idle terminal inspection failed");
+                tracing::warn!(error = %error.loggable(),"idle terminal inspection failed");
                 return Ok(());
             }
         };
@@ -1578,7 +1579,7 @@ fn warn_persist(result: Result<(), TerminalError>) -> bool {
     match result {
         Ok(()) => true,
         Err(error) => {
-            tracing::warn!(%error,"failed to persist terminal history");
+            tracing::warn!(error = %error.loggable(),"failed to persist terminal history");
             false
         }
     }

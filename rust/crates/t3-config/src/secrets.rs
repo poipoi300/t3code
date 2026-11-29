@@ -6,6 +6,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+use t3_contracts::log_safe::LogError as _;
 
 pub const REDACTED: &str = "••••••";
 fn encode(s: &str) -> String {
@@ -548,7 +549,7 @@ impl Drop for SecretTransaction {
                 }),
             };
             if let Err(error) = result {
-                tracing::warn!(%error,"failed to roll back settings secret");
+                tracing::warn!(error = %error.loggable(),"failed to roll back settings secret");
             }
         }
     }

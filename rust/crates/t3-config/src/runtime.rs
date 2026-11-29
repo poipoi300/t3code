@@ -4,6 +4,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+use t3_contracts::log_safe::LogError as _;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoadedPolicy {
@@ -90,13 +91,13 @@ pub fn read_runtime_state(path: &Path) -> Option<RuntimeState> {
         Ok(Some(raw)) if !raw.trim().is_empty() => match serde_json::from_str(raw.trim()) {
             Ok(state) => Some(state),
             Err(error) => {
-                tracing::warn!(%error, path = %path.display(), "Failed to decode server runtime state");
+                tracing::warn!(error = %error.loggable(), path = %path.display(), "Failed to decode server runtime state");
                 None
             }
         },
         Ok(_) => None,
         Err(error) => {
-            tracing::warn!(%error, "Failed to read server runtime state");
+            tracing::warn!(error = %error.loggable(), "Failed to read server runtime state");
             None
         }
     }
@@ -143,7 +144,7 @@ pub fn clear_runtime_state(path: &Path) {
     if let Err(error) = fs::remove_file(path)
         && error.kind() != std::io::ErrorKind::NotFound
     {
-        tracing::warn!(%error, path = %path.display(), "Failed to clear server runtime state");
+        tracing::warn!(error = %error.loggable(), path = %path.display(), "Failed to clear server runtime state");
     }
 }
 
@@ -219,7 +220,7 @@ impl ServerOwner {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => lost = true,
                     Err(error) => {
                         if !warned {
-                            tracing::warn!(%error,"Cannot check server ownership lock");
+                            tracing::warn!(error = %error.loggable(),"Cannot check server ownership lock");
                             health_sender
                                 .send_replace(OwnershipHealth::StatWarning(error.to_string()));
                             warned = true;

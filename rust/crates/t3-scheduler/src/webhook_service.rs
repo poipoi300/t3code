@@ -13,6 +13,7 @@ use std::{
     collections::VecDeque,
     sync::{Arc, Weak},
 };
+use t3_contracts::log_safe::LogError as _;
 use t3_contracts::{base_schemas::ScheduledTaskId, scheduled_task::*};
 use t3_persistence::rusqlite::{Connection, OptionalExtension, params};
 pub const WEBHOOK_MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -772,7 +773,7 @@ fn ensure_worker(inner: Arc<Inner>, id: String) {
         }
         ,result=worker(cloned.clone(),id,&mut guard)=>{
         if let Err(error)=result{
-        tracing::warn!(%error,"Webhook worker failed");
+        tracing::warn!(error = %error.loggable(),"Webhook worker failed");
         }
         }
         }
@@ -802,7 +803,7 @@ async fn worker(inner: Arc<Inner>, id: String, guard: &mut WorkerGuard) -> Resul
         match work {
             QueuedWork::Immediate(immediate) => {
                 if let Err(error) = execute(inner.clone(), *immediate, false).await {
-                    tracing::warn!(%error,"Webhook dispatch failed");
+                    tracing::warn!(error = %error.loggable(),"Webhook dispatch failed");
                 }
             }
             QueuedWork::Pending => {
@@ -813,7 +814,7 @@ async fn worker(inner: Arc<Inner>, id: String, guard: &mut WorkerGuard) -> Resul
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&id);
                 if let Err(error) = result {
-                    tracing::warn!(%error,"Pending webhook dispatch failed");
+                    tracing::warn!(error = %error.loggable(),"Pending webhook dispatch failed");
                 }
             }
         }

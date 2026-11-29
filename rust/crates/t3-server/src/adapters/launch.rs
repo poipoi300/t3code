@@ -15,6 +15,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
+use t3_contracts::log_safe::LogError as _;
 use t3_contracts::{
     base_schemas::{CommandId, ProjectId, ThreadId, TrimmedNonEmptyString},
     git::VcsCreateWorktreeInput,
@@ -85,7 +86,7 @@ impl Created {
                 .delete_local_branch(launch_branch.unwrap_or(&self.branch), true)
                 .await
         {
-            tracing::warn!(%error, "failed to delete an abandoned thread worktree branch");
+            tracing::warn!(error = %error.loggable(), "failed to delete an abandoned thread worktree branch");
         }
         removed
     }
@@ -129,7 +130,7 @@ fn repository_changed(detail: &str) -> Error {
 fn git_failure(operation: &'static str) -> impl Fn(t3_git::GitError) -> Error {
     // Git's own text can carry stderr, argv and URLs; the run's failure item gets a fixed text.
     move |error| {
-        tracing::warn!(%error, operation, "thread launch git operation failed");
+        tracing::warn!(error = %error.loggable(), operation, "thread launch git operation failed");
         failure(operation, "Git could not complete the requested operation.")
     }
 }
@@ -675,7 +676,7 @@ impl Inner {
         // operation, before setup or a turn can write there. If it cannot be recorded, it is
         // removed rather than left unbound.
         if let Err(error) = self.late()?.orchestration.trust_repository(&path).await {
-            tracing::warn!(%error, "could not record a new launch worktree's repository");
+            tracing::warn!(error = %error.loggable(), "could not record a new launch worktree's repository");
             let workspace = Workspace {
                 cwd: path.clone(),
                 branch: Some(branch.clone()),

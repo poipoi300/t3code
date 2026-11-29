@@ -220,7 +220,7 @@ impl CleanupHost for Host {
             deleted_project_roots,
             pending_deletion_threads,
         } = self.db.read(read_ownership).await.map_err(|error| {
-            tracing::warn!(%error,"could not read storage cleanup ownership");
+            tracing::warn!(error = %error.loggable(),"could not read storage cleanup ownership");
             Error::Refused("cleanup ownership snapshot is unavailable")
         })?;
         let live_provider_paths = self.runtime.sessions.live_workspace_paths();

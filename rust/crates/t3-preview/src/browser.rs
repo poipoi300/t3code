@@ -329,7 +329,9 @@ impl PreviewService {
                     let _ = service.adopt_popup(opener, popup_id, url).await;
                 });
             }
-            BrowserEvent::Diagnostic { message } => tracing::warn!(%message,"preview driver"),
+            BrowserEvent::Diagnostic { message } => {
+                tracing::warn!(length = message.len(), "preview driver diagnostic")
+            }
         }
     }
     async fn reconnect(&self, key: &TabKey) {

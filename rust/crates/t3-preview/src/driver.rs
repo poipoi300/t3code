@@ -335,7 +335,7 @@ impl PlaywrightDriver {
                 if count == 0 {
                     break;
                 }
-                tracing::debug!(output=%String::from_utf8_lossy(&bytes[..count]),"preview driver stderr");
+                tracing::debug!(bytes = count, "preview driver stderr");
             }
         });
         Ok(Self {

@@ -6,6 +6,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use t3_contracts::log_safe::LogError as _;
 use t3_contracts::{
     provider_instance::ProviderInstanceId, rpc::WsServerRefreshProvidersPayload, server::*,
 };
@@ -421,7 +422,7 @@ impl ProviderService {
     ) -> Result<ServerProviderUpdatedPayload, RefreshProvidersError> {
         if input.model_catalog_only.flatten() == Some(true) {
             if let Err(error) = self.catalog.refresh().await {
-                tracing::warn!(%error, "Could not refresh provider model catalog");
+                tracing::warn!(error = %error.loggable(), "Could not refresh provider model catalog");
             }
             return Ok(ServerProviderUpdatedPayload {
                 providers: ServerCompatibleArray(vec![]),
@@ -475,13 +476,13 @@ impl ProviderService {
                 && input.reload_secrets.flatten() == Some(true)
                 && let Err(error) = instance.reload_secrets().await
             {
-                tracing::warn!(%error, "Could not reload provider secrets; preserving cached provider");
+                tracing::warn!(error = %error.loggable(), "Could not reload provider secrets; preserving cached provider");
                 continue;
             }
             let snapshot = match instance.snapshot(scan_cwd.or(cwd), fresh).await {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
-                    tracing::warn!(%error, "Provider probe failed; preserving cached provider");
+                    tracing::warn!(error = %error.loggable(), "Provider probe failed; preserving cached provider");
                     continue;
                 }
             };
@@ -552,7 +553,7 @@ impl ProviderService {
                         }
                     }
                     Err(error) => {
-                        tracing::warn!(%error, "Provider probe after model refresh failed; preserving cached provider")
+                        tracing::warn!(error = %error.loggable(), "Provider probe after model refresh failed; preserving cached provider")
                     }
                 }
             }

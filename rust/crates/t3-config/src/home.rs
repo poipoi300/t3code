@@ -3,6 +3,7 @@ use std::{
     fs,
     path::{Component, Path, PathBuf},
 };
+use t3_contracts::log_safe::LogError as _;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HomeLayout {
@@ -168,7 +169,7 @@ impl HomeLayout {
             if let Err(error) =
                 fs::set_permissions(&self.state_dir, fs::Permissions::from_mode(0o700))
             {
-                tracing::warn!(%error, "Could not restrict state directory permissions");
+                tracing::warn!(error = %error.loggable(), "Could not restrict state directory permissions");
             }
         }
         Ok(())

@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+use t3_contracts::log_safe::LogError as _;
 
 pub struct WatchHandle {
     task: tokio::task::JoinHandle<()>,
@@ -60,14 +61,14 @@ where
                     match watch_target(&mut watcher, &parent, next.as_deref()) {
                         Ok(dir) => extra_dir = dir,
                         Err(error) => {
-                            tracing::warn!(%error, "Failed to watch settings symlink target")
+                            tracing::warn!(error = %error.loggable(), "Failed to watch settings symlink target")
                         }
                     }
                     link_target = next;
                 }
             }
             if let Err(error) = reload().await {
-                tracing::warn!(%error, "Configuration reload failed");
+                tracing::warn!(error = %error.loggable(), "Configuration reload failed");
             }
         }
     });
@@ -95,7 +96,7 @@ fn relevant(event: notify::Result<notify::Event>, path: &Path, target: Option<&P
                     .any(|p| same_path(p, path) || target.is_some_and(|t| same_path(p, t)))
         }
         Err(error) => {
-            tracing::warn!(%error, "Configuration watch failed");
+            tracing::warn!(error = %error.loggable(), "Configuration watch failed");
             false
         }
     }

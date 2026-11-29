@@ -4,6 +4,7 @@ use crate::{
     services::{DomainContext, Domains, Phase, ServiceRegistry},
 };
 use std::{net::SocketAddr, sync::Arc};
+use t3_contracts::log_safe::LogError as _;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -365,7 +366,7 @@ async fn activate(services: &ServiceRegistry) -> crate::Result<()> {
     services.domains.activate().await?;
     if let Err(error) = services.local.publish_runtime_state().await {
         // As in TypeScript, a server that cannot write its runtime file still serves.
-        tracing::warn!(%error, "failed to persist server runtime state");
+        tracing::warn!(error = %error.loggable(), "failed to persist server runtime state");
     }
     services.lifecycle.advance(Phase::CommandReady);
     services.local.publish_ready()?;
@@ -384,7 +385,9 @@ async fn follow_peer_links_setting(services: &Arc<ServiceRegistry>) {
         Ok(settings) => local
             .auth
             .set_peer_links_enabled(settings.linked_environments_enabled),
-        Err(error) => tracing::warn!(%error, "cannot read settings; peer links stay disabled"),
+        Err(error) => {
+            tracing::warn!(error = %error.loggable(), "cannot read settings; peer links stay disabled")
+        }
     }
     let follower = services.clone();
     services.connections.spawn(async move {
@@ -422,7 +425,7 @@ async fn seed_dev_replay_instance(local: &LocalServices) {
             })
             .is_some_and(|entry| !entry.is_null()),
         Err(error) => {
-            tracing::warn!(%error, "cannot read settings; Replay (dev) is not seeded");
+            tracing::warn!(error = %error.loggable(), "cannot read settings; Replay (dev) is not seeded");
             return;
         }
     };
@@ -440,8 +443,8 @@ async fn seed_dev_replay_instance(local: &LocalServices) {
             .update_provider_instance(&mutation, &Default::default())
             .await
             .map(|_| ())
-            .map_err(|error| error.to_string()),
-        Err(error) => Err(error.to_string()),
+            .map_err(|error| error.loggable().to_string()),
+        Err(error) => Err(error.loggable().to_string()),
     };
     if let Err(error) = seeded {
         tracing::warn!(%error, "cannot seed the Replay (dev) provider instance");
@@ -998,7 +1001,7 @@ async fn accept(
                 // Per-connection failures (reset before accept, descriptor limits) do not stop
                 // the server; the next accept proceeds.
                 Err(error) => {
-                    tracing::warn!(%error, "accept failed");
+                    tracing::warn!(error = %error.loggable(), "accept failed");
                     continue;
                 }
             },

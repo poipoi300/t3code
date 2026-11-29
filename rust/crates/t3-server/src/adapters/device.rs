@@ -4,6 +4,7 @@
 //! service serves the device RPCs, its router the hub proxy, and its shutdown retires every
 //! host. A local Node executable is needed only to run the device hub or agent tooling.
 use std::{collections::BTreeSet, net::IpAddr, sync::Arc};
+use t3_contracts::log_safe::LogError as _;
 use t3_contracts::{
     auth::{AuthEnvironmentScope, AuthWebSocketTicketUse},
     settings_secret_value::SettingsSecretValue,
@@ -120,7 +121,7 @@ impl DeviceAdapter {
         tokio::spawn(async move {
             while status.changed().await.is_ok() {
                 if let Some(error) = status.borrow_and_update().as_ref() {
-                    tracing::warn!(%error, "device host reconciliation failed");
+                    tracing::warn!(error = %error.loggable(), "device host reconciliation failed");
                 }
             }
         });

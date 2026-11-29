@@ -34,6 +34,7 @@ pub mod guest_stream;
 pub mod index;
 pub mod ipc;
 pub mod keybindings;
+pub mod log_safe;
 pub mod managed_policy;
 pub mod mcp_apps;
 pub mod model;

@@ -176,11 +176,11 @@ fn sql(
     f: &mut std::fmt::Formatter<'_>,
 ) -> std::fmt::Result {
     match error {
-        // SQLite's own message names a table and column, never a bound value.
-        t3_persistence::rusqlite::Error::SqliteFailure(failure, message) => match message {
-            Some(message) => write!(f, "SQLite error {:?}: {message}", failure.code),
-            None => write!(f, "SQLite error {:?}", failure.code),
-        },
+        // SQLite's message can quote a bound value (a failed `ATTACH` names its path), so only
+        // the result code is logged.
+        t3_persistence::rusqlite::Error::SqliteFailure(failure, _) => {
+            write!(f, "SQLite error {:?}", failure.code)
+        }
         // Conversion failures wrap the decoder's error, which can quote the stored value.
         _ => f.write_str("SQLite error"),
     }
@@ -190,8 +190,8 @@ impl std::fmt::Display for Loggable<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.0 {
             Error::Persistence(t3_persistence::Error::Sqlite(error)) => sql(error, f),
-            Error::Persistence(error @ t3_persistence::Error::Io(_)) => {
-                write!(f, "persistence: {error}")
+            Error::Persistence(t3_persistence::Error::Io(error)) => {
+                write!(f, "persistence I/O error ({})", error.kind())
             }
             Error::Persistence(_) => f.write_str("persistence error"),
             Error::Sql(error) => sql(error, f),
@@ -313,6 +313,35 @@ mod tests {
             let text = error.loggable().to_string();
             assert!(!text.contains(STORED), "{error:?} logs {text:?}");
             assert!(!text.is_empty());
+        }
+    }
+
+    /// SQLite's own message can quote a bound value: a failed `ATTACH` names the path it was given.
+    #[test]
+    fn a_sqlite_failure_logs_its_code_and_never_its_message() {
+        let connection = t3_persistence::rusqlite::Connection::open_in_memory().unwrap();
+        let failure = connection
+            .execute(
+                "ATTACH DATABASE ?1 AS other",
+                [format!("/nowhere/{STORED}/missing.sqlite")],
+            )
+            .unwrap_err();
+        assert!(failure.to_string().contains(STORED), "{failure}");
+        for error in [
+            Error::Sql(failure),
+            Error::Persistence(t3_persistence::Error::Sqlite(
+                connection
+                    .execute(
+                        "ATTACH DATABASE ?1 AS other",
+                        [format!("/nowhere/{STORED}/missing.sqlite")],
+                    )
+                    .unwrap_err(),
+            )),
+            Error::Persistence(t3_persistence::Error::Io(std::io::Error::other(STORED))),
+            Error::Io(std::io::Error::other(STORED)),
+        ] {
+            let text = error.loggable().to_string();
+            assert!(!text.contains(STORED), "{error:?} logs {text:?}");
         }
     }
 

@@ -5,6 +5,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use t3_contracts::log_safe::LogError as _;
 use t3_contracts::{desktop_browser::*, preview_automation::PreviewAutomationLoadError};
 use tokio::sync::mpsc;
 
@@ -206,7 +207,7 @@ impl DesktopBrowserChannel {
                 .map_err(|_| Error::Timeout("desktop IPC".into()))
                 .and_then(|result| result)
         {
-            tracing::warn!(%error,"desktop browser command failed");
+            tracing::warn!(error = %error.loggable(),"desktop browser command failed");
         }
     }
     pub async fn turn(&self, thread: &str, active: bool) {

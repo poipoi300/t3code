@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+use t3_contracts::log_safe::LogError as _;
 use t3_contracts::{browser_profile::*, preview::PreviewReportProfilesInput};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -98,7 +99,7 @@ impl Profiles {
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
-                tracing::warn!(%error,"failed to read saved browser profiles");
+                tracing::warn!(error = %error.loggable(),"failed to read saved browser profiles");
                 None
             }
         };

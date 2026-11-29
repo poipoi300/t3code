@@ -16,6 +16,7 @@ mod authority {
         path::{Path, PathBuf},
         sync::Arc,
     };
+    use t3_contracts::log_safe::LogError as _;
     use t3_workspace::paths::{absolute, canonicalize, within};
 
     pub struct EnvironmentWorkspaces {
@@ -204,7 +205,7 @@ mod authority {
                 )),
                 Ok(_) => None,
                 Err(error) => {
-                    tracing::warn!(%error, "cannot read the folder's owner");
+                    tracing::warn!(error = %error.loggable(), "cannot read the folder's owner");
                     None
                 }
             }
@@ -243,7 +244,7 @@ mod authority {
                     .map(PathBuf::from),
                 Ok(None) => None,
                 Err(error) => {
-                    tracing::warn!(%error, "cannot read the thread's workspace");
+                    tracing::warn!(error = %error.loggable(), "cannot read the thread's workspace");
                     None
                 }
             }
@@ -323,7 +324,7 @@ mod authority {
             let (projects, threads) = match read {
                 Ok(read) => read,
                 Err(error) => {
-                    tracing::warn!(%error, "cannot read projects; only managed worktree folders are workspaces");
+                    tracing::warn!(error = %error.loggable(), "cannot read projects; only managed worktree folders are workspaces");
                     return roots;
                 }
             };

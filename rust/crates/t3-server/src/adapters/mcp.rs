@@ -19,6 +19,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+use t3_contracts::log_safe::LogError as _;
 use t3_contracts::{base_schemas::ThreadId, provider_instance::ProviderInstanceId};
 use t3_mcp::{
     AccessStore, Capability, CredentialRequest, McpError, McpServer, ProviderSessionConfig,
@@ -140,7 +141,7 @@ impl McpSessions {
             (Some(shell), Some(bound)) => match bound.settings.snapshot().await {
                 Ok(settings) => agent_access(&settings, &shell.project_id.0),
                 Err(error) => {
-                    tracing::warn!(%error, "Could not resolve agent access; withholding browser and device tools.");
+                    tracing::warn!(error = %error.loggable(), "Could not resolve agent access; withholding browser and device tools.");
                     (false, false)
                 }
             },
@@ -272,7 +273,7 @@ struct Published {
 impl Drop for Published {
     fn drop(&mut self) {
         if let Err(error) = self.credentials.release_runtime(&self.owner) {
-            tracing::warn!(%error, "MCP credential release failed");
+            tracing::warn!(error = %error.loggable(), "MCP credential release failed");
         }
     }
 }

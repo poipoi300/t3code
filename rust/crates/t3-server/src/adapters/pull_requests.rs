@@ -7,6 +7,7 @@
 //! it, or, for public github.com reads, through the registry's shared GitHub driver.
 use futures::{StreamExt, TryStreamExt};
 use std::sync::{Arc, Mutex};
+use t3_contracts::log_safe::LogError as _;
 use t3_contracts::{
     base_schemas::ProjectId,
     pull_request::{PullRequestLinkedThreadsResult, PullRequestRef},
@@ -281,7 +282,7 @@ impl PullRequestAdapter {
                 store
             }
             Err(error) => {
-                tracing::warn!(%error, "pull request cache directory unavailable; caching in memory");
+                tracing::warn!(error = %error.loggable(), "pull request cache directory unavailable; caching in memory");
                 Arc::new(MemoryStore::default())
             }
         };

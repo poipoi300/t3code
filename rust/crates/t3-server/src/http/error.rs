@@ -7,6 +7,7 @@ use axum::{
 use serde_json::Value;
 use std::hash::{BuildHasher, Hasher};
 use t3_auth::Error;
+use t3_contracts::log_safe::LogError as _;
 use t3_contracts::{
     base_schemas::TrimmedNonEmptyString,
     environment_http::{self as h, EnvironmentInternalErrorReason as Internal},
@@ -36,13 +37,16 @@ impl ApiError {
     }
     /// `failEnvironmentInternal`: the trace id the client receives is logged with the reason
     /// and the cause, so an operator can find the failure a user reports.
-    pub fn internal_because(reason: Internal, cause: Option<&dyn std::fmt::Display>) -> Self {
+    pub fn internal_because(
+        reason: Internal,
+        cause: Option<&(dyn std::error::Error + 'static)>,
+    ) -> Self {
         let trace_id = trace_id();
         match cause {
             Some(cause) => tracing::error!(
                 ?reason,
                 trace_id = %trace_id.0,
-                %cause,
+                cause = %cause.loggable(),
                 "environment api operation failed"
             ),
             None => tracing::error!(
@@ -192,6 +196,54 @@ pub fn trace_id() -> TrimmedNonEmptyString {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// Every event of the current thread, one line each: level, then fields.
+    #[derive(Clone, Default)]
+    struct Logged(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+    struct Fields(String);
+    impl tracing::field::Visit for Fields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write;
+            let _ = write!(self.0, " {}={value:?}", field.name());
+        }
+    }
+    impl tracing::Subscriber for Logged {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = Fields(event.metadata().level().to_string());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// The review's live finding: an authenticated snapshot read that failed to decode a stored
+    /// projection logged Serde's text, which quotes the stored value, in the `cause` field.
+    #[test]
+    fn an_internal_failure_logs_the_kind_of_its_cause_and_never_its_text() {
+        const STORED: &str = "benign stored review sentence";
+        let logged = Logged::default();
+        let _guard = tracing::subscriber::set_default(logged.clone());
+        let cause = serde_json::from_value::<bool>(serde_json::json!(STORED)).unwrap_err();
+        assert!(cause.to_string().contains(STORED));
+        let error = ApiError::internal_because(Internal::InternalError, Some(&cause));
+        assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+        let lines = logged.0.lock().unwrap().clone();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            !lines[0].contains(STORED),
+            "stored text reached the log: {lines:?}"
+        );
+        assert!(lines[0].contains("JSON data error"), "{lines:?}");
+    }
 
     #[test]
     fn a_pending_connect_device_is_forbidden_not_a_credential_failure() {

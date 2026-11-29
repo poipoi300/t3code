@@ -8,6 +8,7 @@ use crate::{
     installer::{ManagedBrowserDriver, PreviewBrowser, UnavailableBrowserDriver},
 };
 use std::{path::PathBuf, sync::Arc, time::Duration};
+use t3_contracts::log_safe::LogError as _;
 
 /// Anchor module lookup at the installed server package, never a project or desktop cwd.
 #[derive(Clone, Debug)]
@@ -184,7 +185,7 @@ impl PreviewServices {
         }
         .await;
         if let Err(error) = &worker {
-            tracing::info!(%error, "Server browser worker unavailable");
+            tracing::info!(error = %error.loggable(), "Server browser worker unavailable");
         }
         Self::build(input, worker, discovery_enabled).await
     }

@@ -16,6 +16,7 @@ use t3_cloud::{
     relay_client::{NativeDownload, NativeProbe, RelayClient, RelayClientOptions, pinned_asset},
     store::SecretStore,
 };
+use t3_contracts::log_safe::LogError as _;
 
 pub use t3_cloud::Error as CloudError;
 
@@ -268,7 +269,7 @@ fn http_error(error: CloudError) -> axum::response::Response {
             }),
         ),
         _ => {
-            tracing::error!(%error, "connect request failed");
+            tracing::error!(error = %error.loggable(), "connect request failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 serde_json::to_value(h::EnvironmentHttpInternalServerError {

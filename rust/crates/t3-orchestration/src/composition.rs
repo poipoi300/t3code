@@ -1247,7 +1247,7 @@ impl OrchestrationRuntime {
             if let Err(error) = self.repositories.bind_scope(root.clone(), false).await {
                 tracing::warn!(
                     folder = %root.display(),
-                    %error,
+                    error = %error.loggable(),
                     "project folder not bound at creation; its first checkpoint binds it"
                 );
             }
@@ -1530,7 +1530,8 @@ impl Lifecycle {
                         if failures.len() == 64 {
                             failures.pop_front();
                         }
-                        failures.push_back((event_type, error.to_string()));
+                        // Kept for the startup log only, so it is stored already redacted.
+                        failures.push_back((event_type, error.loggable().to_string()));
                     }
                 }
             });

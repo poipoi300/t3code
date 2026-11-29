@@ -6,6 +6,7 @@
 //! Nothing a client or a forge sends becomes part of the command.
 use std::{path::Path, sync::Arc};
 use t3_contracts::base_schemas::ThreadId;
+use t3_contracts::log_safe::LogError as _;
 use t3_project::scripts::{ProjectSetupScriptRunner, SetupScriptInput};
 use t3_workspace::scripts::{RunScriptResult, ScriptRunner, ScriptTrigger};
 
@@ -107,7 +108,7 @@ impl t3_forge::review_host::ReviewSetup for WorktreeSetup {
         worktree: &Path,
     ) -> Result<(), t3_git::GitError> {
         if let Err(error) = self.0.run_for_worktree(cwd, thread_id, worktree).await {
-            tracing::warn!(%error, "GitManager.preparePullRequestThread setup script failed");
+            tracing::warn!(error = %error.loggable(), "GitManager.preparePullRequestThread setup script failed");
         }
         Ok(())
     }

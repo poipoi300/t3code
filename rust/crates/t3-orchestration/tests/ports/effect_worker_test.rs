@@ -673,6 +673,8 @@ async fn undecodable_claim_stays_owned_and_blocks_only_its_lane_while_worker_exe
 #[tokio::test]
 async fn an_undecodable_effect_is_logged_without_its_stored_text() -> Result<()> {
     const STORED: &str = "stored secret sentence";
+    // The reviewer's live probe: a harmless label in the `effect_type` column reached the log.
+    const LABEL: &str = "benign-stored-review-label";
     let logged = Logged::default();
     let _guard = logged.install();
     let fixture = TestDatabase::temporary()?;
@@ -702,8 +704,8 @@ async fn an_undecodable_effect_is_logged_without_its_stored_text() -> Result<()>
         .stores
         .transaction(|tx| {
             tx.execute(
-                "UPDATE orchestration_v2_effect_outbox SET payload_json=?1 WHERE effect_id='poison'",
-                [serde_json::json!({ "type": STORED }).to_string()],
+                "UPDATE orchestration_v2_effect_outbox SET payload_json=?1, effect_type=?2 WHERE effect_id='poison'",
+                (serde_json::json!({ "type": STORED }).to_string(), LABEL),
             )?;
             Ok(())
         })
@@ -724,13 +726,15 @@ async fn an_undecodable_effect_is_logged_without_its_stored_text() -> Result<()>
     assert_eq!(claim.len(), 1, "{lines:?}");
     let claim = claim[0];
     assert!(
-        lines.iter().all(|line| !line.contains(STORED)),
+        lines
+            .iter()
+            .all(|line| !line.contains(STORED) && !line.contains(LABEL)),
         "stored text reached the log: {lines:?}"
     );
     assert!(claim.starts_with("ERROR"), "{claim}");
     for fact in [
         "poison",
-        "preview.cleanup",
+        "(unrecognized)",
         "poisoned-thread",
         "JSON data error",
     ] {

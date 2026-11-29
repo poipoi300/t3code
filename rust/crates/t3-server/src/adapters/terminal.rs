@@ -152,7 +152,7 @@ mod enabled {
             match runtime.lease_terminal_worktree(thread).await {
                 Ok(lease) => Ok(lease.map(|guard| (worktree, guard))),
                 Err(error) => {
-                    tracing::warn!(%error, "terminal worktree recovery failed");
+                    tracing::warn!(error = %error.loggable(), "terminal worktree recovery failed");
                     Err(failure(
                         ServiceError::CwdNotFound {
                             cwd: cwd.to_string_lossy().into_owned(),
@@ -189,7 +189,9 @@ mod enabled {
                                 .await
                                 .map_err(|e| failure(e, thread, terminal));
                         }
-                        Err(error) => tracing::warn!(%error, "terminal worktree recovery failed"),
+                        Err(error) => {
+                            tracing::warn!(error = %error.loggable(), "terminal worktree recovery failed")
+                        }
                     }
                 }
                 return result.map_err(|e| failure(e, thread, terminal));

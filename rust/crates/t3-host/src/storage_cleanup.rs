@@ -15,6 +15,7 @@ use std::{
     sync::Arc,
     time::{Duration, UNIX_EPOCH},
 };
+use t3_contracts::log_safe::LogError as _;
 use t3_contracts::{
     base_schemas::{ProjectId, ThreadId},
     orchestration_v2::OrchestrationV2ThreadShell,
@@ -124,7 +125,7 @@ async fn refuse_occupied(host: &dyn CleanupHost, path: &Path) -> Result<()> {
         })?
         .map_err(|_| Error::Service)?;
     let scan = scan.map_err(|error| {
-        tracing::warn!(path = %path.display(), %error, "cleanup kept a checkout: the process scan failed");
+        tracing::warn!(path = %path.display(), error = %error.loggable(), "cleanup kept a checkout: the process scan failed");
         Error::Refused("running processes could not be inspected")
     })?;
     let own_user: Vec<String> = scan

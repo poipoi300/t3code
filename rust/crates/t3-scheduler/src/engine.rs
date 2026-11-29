@@ -7,6 +7,7 @@ use std::{
     },
     time::Duration,
 };
+use t3_contracts::log_safe::LogError as _;
 use tokio::{sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
@@ -84,7 +85,7 @@ impl Scheduler {
                                 }
                             }
                             let _release = Release(running);
-                            tokio::select! { _=source_stop.cancelled()=>{},result=source.run_due_work()=>{if let Err(error)=result {tracing::warn!(%error,"Scheduler source failed");}} }
+                            tokio::select! { _=source_stop.cancelled()=>{},result=source.run_due_work()=>{if let Err(error)=result {tracing::warn!(error = %error.loggable(),"Scheduler source failed");}} }
                         },
                     ));
                 }

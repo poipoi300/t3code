@@ -427,7 +427,7 @@ impl OrchestrationAdapter {
             .map_err(|e| service(&e))?;
         let recovery = runtime.delegated_recovery();
         for failure in &recovery.failures {
-            tracing::warn!(phase = ?failure.phase, thread = ?failure.thread_id, error = %failure.cause, "delegated task recovery failed");
+            tracing::warn!(phase = ?failure.phase, thread = ?failure.thread_id, error = %failure.cause.loggable(), "delegated task recovery failed");
         }
         log_lifecycle_failures(&runtime);
         let runtime = Arc::new(runtime);
@@ -1094,7 +1094,7 @@ fn bind_project_folders(
                 continue;
             };
             if let Err(error) = runtime.bind_repository(root.into()).await {
-                tracing::warn!(%error, "could not record a project folder's repository");
+                tracing::warn!(error = %error.loggable(), "could not record a project folder's repository");
             }
         }
     });

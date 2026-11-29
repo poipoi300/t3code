@@ -11,6 +11,7 @@ use t3_config::{
     runtime::{RuntimeState, ServerOwner},
     settings::SettingsService,
 };
+use t3_contracts::log_safe::LogError as _;
 use t3_contracts::{
     environment::ExecutionEnvironmentDescriptor,
     keybindings::{KeybindingRule, KeybindingsConfigError},
@@ -94,7 +95,9 @@ impl LocalServices {
         ];
         match themes.start().await {
             Ok(watcher) => watchers.push(Box::new(watcher)),
-            Err(error) => tracing::warn!(%error, "could not watch environment themes"),
+            Err(error) => {
+                tracing::warn!(error = %error.loggable(), "could not watch environment themes")
+            }
         }
         let immutable_assets = load_immutable_assets(config.static_dir.as_deref()).await;
         // `welcome`, `ready` and the runtime file are published by the composition root once

@@ -21,6 +21,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+use t3_contracts::log_safe::LogError as _;
 use t3_contracts::{
     base_schemas::{AuthSessionId, ProjectId, ThreadId},
     environment::RepositoryIdentity,
@@ -328,7 +329,7 @@ impl GitActionHost for ActionHost {
         }))
         .map_err(|_| unavailable("link command"))?;
         if let Err(error) = runtime.dispatch_command(command).await {
-            tracing::warn!(%error, "failed to link created pull request to thread");
+            tracing::warn!(error = %error.loggable(), "failed to link created pull request to thread");
         }
         Ok(())
     }
@@ -339,7 +340,7 @@ impl GitActionHost for ActionHost {
                 .refresh_after_turn(project.clone(), true)
                 .await
         {
-            tracing::debug!(%error, "refreshing pushed pull requests failed");
+            tracing::debug!(error = %error.loggable(), "refreshing pushed pull requests failed");
         }
         Ok(())
     }
@@ -595,14 +596,15 @@ impl WorkflowText {
     async fn thread_context(&self) -> Option<String> {
         let thread = self.thread_id.clone()?;
         let runtime = self.orchestration.composed()?;
-        let snapshot =
-            match ProjectionReader::snapshot(runtime.projections.as_ref(), thread, None).await {
-                Ok(snapshot) => snapshot,
-                Err(error) => {
-                    tracing::warn!(%error, "GitManager.readThreadContext failed");
-                    return None;
-                }
-            };
+        let snapshot = match ProjectionReader::snapshot(runtime.projections.as_ref(), thread, None)
+            .await
+        {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                tracing::warn!(error = %error.loggable(), "GitManager.readThreadContext failed");
+                return None;
+            }
+        };
         let projection = serde_json::to_value(&snapshot.projection).ok()?;
         let messages: Vec<Value> = projection["visibleTurnItems"]
             .as_array()?
