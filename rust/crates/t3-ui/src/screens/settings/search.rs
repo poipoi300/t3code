@@ -30,14 +30,14 @@ impl NavSearch {
     /// `items` are the searchable items (`useAvailableSettingsSearchItems`).
     pub fn new(
         items: impl Fn() -> Vec<&'static SettingsSearchItem> + 'static,
-        platform: SettingsSearchPlatform,
+        platform: impl Fn() -> SettingsSearchPlatform + 'static,
     ) -> Self {
         let query = signal(String::new());
         let results = computed(move || {
             let query = query.get();
             let items = items();
             // The labels as displayed, so search also works in the active language.
-            search_settings(&query, &items, platform, |key| {
+            search_settings(&query, &items, platform(), |key| {
                 Text::client_key(key.to_owned()).resolve().to_string()
             })
         });

@@ -587,6 +587,17 @@ pub fn screen_for<P: t3_client::platform::Platform + Clone + 'static>(
         if page == SettingsPage::SourceControl {
             provide_context(super::source_control::Services::new(client));
         }
+        if matches!(
+            page,
+            SettingsPage::Secrets | SettingsPage::Diagnostics | SettingsPage::SourceControl
+        ) {
+            provide_context(client.settings_sessions());
+        }
+        if page == SettingsPage::Diagnostics
+            && let Some(download) = super::diagnostics::DownloadReport::new(client)
+        {
+            provide_context(download);
+        }
         settings_route_layout(page, Some(runtime)).into_element()
     })
 }
@@ -1004,6 +1015,17 @@ fn settings_breadcrumb(page: SettingsPage) -> impl IntoElement {
         )
 }
 
+fn secret_provider_settings_available(context: SettingsContext) -> bool {
+    context.view().is_some_and(|view| {
+        view.all_environments.iter().any(|environment| {
+            environment
+                .config
+                .as_ref()
+                .is_some_and(|config| config.secret_provider_settings == Some(true))
+        })
+    })
+}
+
 /// `SettingsSidebarNav`.
 fn settings_sidebar_nav(context: SettingsContext) -> impl IntoElement {
     let page = context.page;
@@ -1032,7 +1054,10 @@ fn settings_sidebar_nav(context: SettingsContext) -> impl IntoElement {
             });
             filter_available_settings_search_items(&availability)
         },
-        platform,
+        move || SettingsSearchPlatform {
+            secrets_feature: secret_provider_settings_available(context),
+            ..platform
+        },
     );
     let location = context.location;
     let pick: Rc<dyn Fn(&'static SettingsSearchItem)> = Rc::new(move |item| {
@@ -1086,7 +1111,20 @@ fn settings_sidebar_nav(context: SettingsContext) -> impl IntoElement {
                             .child(settings_search_results(search, pick.clone()))
                             .child(when(
                                 move || !search.is_searching(),
-                                move || nav_groups(context, active_page, narrow, search),
+                                move || {
+                                    region(
+                                        move || secret_provider_settings_available(context),
+                                        move |secrets| {
+                                            nav_groups(
+                                                context,
+                                                active_page,
+                                                narrow,
+                                                search,
+                                                secrets,
+                                            )
+                                        },
+                                    )
+                                },
                             )),
                     ),
             ),
@@ -1098,6 +1136,7 @@ fn nav_groups(
     active_page: SettingsPage,
     narrow: impl Fn() -> bool + Copy + 'static,
     search: NavSearch,
+    secrets: bool,
 ) -> impl IntoElement {
     let location = context.location;
     let compact_open = search.compact_open;
@@ -1116,7 +1155,7 @@ fn nav_groups(
             )
         },
     ));
-    for (index, group) in settings_nav_groups(false).into_iter().enumerate() {
+    for (index, group) in settings_nav_groups(secrets).into_iter().enumerate() {
         let heading = group.heading;
         let hidden = group.heading_hidden;
         let mut rows = view().app_class(tw("flex w-full min-w-0 flex-col gap-1"));
