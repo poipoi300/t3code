@@ -97,7 +97,7 @@ impl CleanupHost for Host {
         self.pr_lookups.fetch_add(1, Ordering::SeqCst);
         Ok(self.pull_request.lock().await.clone())
     }
-    async fn invalidate_git_status(&self, _: &Path) {}
+    async fn invalidate_git_status(&self, _: &t3_git::RepositoryBinding) {}
 }
 fn host() -> Arc<Host> {
     Arc::new(Host {
@@ -1705,7 +1705,7 @@ async fn an_unresponsive_safety_port_refuses_instead_of_hanging_the_sweep() {
         ) -> Result<Option<MergedPullRequest>> {
             unreachable!()
         }
-        async fn invalidate_git_status(&self, _: &Path) {
+        async fn invalidate_git_status(&self, _: &t3_git::RepositoryBinding) {
             unreachable!()
         }
     }

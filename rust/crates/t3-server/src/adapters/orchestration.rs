@@ -290,6 +290,7 @@ impl OrchestrationAdapter {
         titles: Option<Arc<dyn t3_orchestration::api::TitleGenerator>>,
         launch: Option<LaunchPorts>,
         restore: RestorePorts,
+        git_workers: Option<t3_git::Git>,
         attachments: Option<Arc<dyn t3_orchestration::api::AttachmentBackend>>,
         acp_attachments: Option<t3_orchestration::adapters::acp::AcpAttachmentSource>,
     ) -> crate::Result<Arc<Self>> {
@@ -337,8 +338,14 @@ impl OrchestrationAdapter {
                 .join("repository-bindings.json"),
         ));
         let checkpoints = Arc::new(
-            GitCheckpointBackend::new(t3_git::Git::new)
-                .with_repository_bindings(repository_bindings.clone()),
+            GitCheckpointBackend::new(move |cwd| {
+                let git = t3_git::Git::new(cwd);
+                match &git_workers {
+                    Some(workers) => git.with_worker_fence(workers),
+                    None => git,
+                }
+            })
+            .with_repository_bindings(repository_bindings.clone()),
         );
         let mut ports = RuntimePorts::new(
             StoreDatabase(context.database.clone()),

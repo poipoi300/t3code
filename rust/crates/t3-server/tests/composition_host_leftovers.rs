@@ -545,11 +545,18 @@ fn provider_error(error: serde_json::Error) -> ProviderError {
     }
 }
 
+#[derive(Default)]
+struct ProviderCloseGate {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
 /// A provider whose turns start and keep running, so their run stays active.
 struct Held {
     instance: ProviderInstanceId,
     capabilities: OrchestrationV2ProviderCapabilities,
     turns: mpsc::UnboundedSender<TurnInput>,
+    close_gate: Option<Arc<ProviderCloseGate>>,
 }
 impl Held {
     fn new(turns: mpsc::UnboundedSender<TurnInput>) -> Arc<Self> {
@@ -560,6 +567,7 @@ impl Held {
             )
             .unwrap(),
             turns,
+            close_gate: None,
         })
     }
 }
@@ -603,6 +611,7 @@ impl ProviderAdapter for Held {
             session: serde_json::from_value(session).map_err(provider_error)?,
             subscribers: Mutex::new(Vec::new()),
             turns: self.turns.clone(),
+            close_gate: self.close_gate.clone(),
         }))
     }
 }
@@ -611,6 +620,7 @@ struct HeldSession {
     session: OrchestrationV2ProviderSession,
     subscribers: Mutex<Vec<mpsc::Sender<ProviderResult<ProviderEvent>>>>,
     turns: mpsc::UnboundedSender<TurnInput>,
+    close_gate: Option<Arc<ProviderCloseGate>>,
 }
 #[async_trait]
 impl SessionRuntime for HeldSession {
@@ -632,6 +642,10 @@ impl SessionRuntime for HeldSession {
         })
     }
     async fn close(&self) -> ProviderResult<()> {
+        if let Some(gate) = &self.close_gate {
+            gate.started.notify_one();
+            gate.release.notified().await;
+        }
         self.subscribers.lock().unwrap().clear();
         Ok(())
     }
@@ -1455,7 +1469,7 @@ impl t3_server::adapters::storage_cleanup::CleanupWorktrees for CleanupPermits {
     ) -> t3_host::Result<Option<t3_host::storage_cleanup::MergedPullRequest>> {
         Ok(None)
     }
-    async fn invalidate_git_status(&self, _: &Path) {}
+    async fn invalidate_git_status(&self, _: &t3_git::RepositoryBinding) {}
 }
 
 #[cfg(feature = "storage-cleanup")]
@@ -1468,7 +1482,11 @@ async fn storage_cleanup_obeys_scopes_and_preserves_projection_ownership() {
     );
     let gate = Arc::new(t3_server::writers::FolderGate::default());
     let (turns, _events) = mpsc::unbounded_channel();
-    let (mut options, slot) = held_options(turns);
+    let (mut options, slot) = held_options(turns.clone());
+    let close_gate = Arc::new(ProviderCloseGate::default());
+    let mut provider = Held::new(turns);
+    Arc::get_mut(&mut provider).unwrap().close_gate = Some(close_gate.clone());
+    options.providers = vec![provider];
     let permits = Arc::new(CleanupPermits::default());
     options.writer_gate = Some(gate.clone());
     options.cleanup_worktrees = Some(permits.clone());
@@ -1536,6 +1554,19 @@ async fn storage_cleanup_obeys_scopes_and_preserves_projection_ownership() {
         unary(&mut reader, &mut read_client, run_method, json!({})).await,
         "settings:write",
     );
+    let access = s.cookie(&["access:read", "access:write"]).await;
+    let (mut access_socket, mut access_client) = s.socket(&access).await;
+    missing_scope(
+        unary(
+            &mut access_socket,
+            &mut access_client,
+            run_method,
+            json!({}),
+        )
+        .await,
+        "settings:write",
+    );
+    drop(access_socket);
     assert!(old.exists() && rotated.exists());
     let repo = home.path().join("repo");
     let worktree = home.path().join("worktrees/feature");
@@ -1695,8 +1726,25 @@ async fn storage_cleanup_obeys_scopes_and_preserves_projection_ownership() {
         .await
         .unwrap();
     assert!(runtime.sessions.is_live(&session_id));
-    let kept = ok(unary(&mut writer, &mut write_client, run_method, json!({})).await);
-    assert_eq!(c_support::chunk(&mut reader, &mut read_client).await, kept);
+    // The closed shell keeps its workspace until the OS reaps it, which no RPC reports.
+    // Each sweep refuses while that path is held, so sweep until the terminal reason clears.
+    let kept = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let kept = ok(unary(&mut writer, &mut write_client, run_method, json!({})).await);
+            assert_eq!(c_support::chunk(&mut reader, &mut read_client).await, kept);
+            let terminal_open = kept["entries"].as_array().unwrap().iter().any(|e| {
+                e["reason"]
+                    .as_str()
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("open terminal"))
+            });
+            if !terminal_open {
+                return kept;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("closed terminal was never reaped");
     assert!(
         kept["entries"]
             .as_array()
@@ -1709,26 +1757,37 @@ async fn storage_cleanup_obeys_scopes_and_preserves_projection_ownership() {
         "{kept}"
     );
     assert!(worktree.join(".git").is_file());
-    native.close().await.unwrap();
-    assert!(!runtime.sessions.is_live(&session_id));
+    let close = tokio::spawn(async move { native.close().await });
+    close_gate.started.notified().await;
+    let closing = ok(unary(&mut writer, &mut write_client, run_method, json!({})).await);
+    let report = manual_chunk(&mut reader, &mut read_client).await;
+    // Closing also wakes automatic cleanup. Hand off between the writers without an idle gap.
     let host_writer = gate.enter("Git action", None, Some(&worktree)).await;
+    close_gate.release.notify_one();
+    close.await.unwrap().unwrap();
+    assert_eq!(report, closing);
+    assert!(
+        worktree.join(".git").is_file(),
+        "cleanup removed the checkout before the provider finished closing: {closing}"
+    );
+    assert!(!runtime.sessions.is_live(&session_id));
     let kept = ok(unary(&mut writer, &mut write_client, run_method, json!({})).await);
     assert_eq!(manual_chunk(&mut reader, &mut read_client).await, kept);
     assert!(
         worktree.join(".git").is_file(),
         "deleted under an admitted host writer: {kept}"
     );
-    drop(host_writer);
     let launch = t3_orchestration::ports::checkpoints_forks::checkpoint_restore_safety::WorkspaceReservations::global()
         .reserve(&worktree, t3_orchestration::ports::checkpoints_forks::checkpoint_restore_safety::ReservationKind::TurnStart, &tokio_util::sync::CancellationToken::new()).await.unwrap();
+    drop(host_writer);
     let kept = ok(unary(&mut writer, &mut write_client, run_method, json!({})).await);
     assert_eq!(manual_chunk(&mut reader, &mut read_client).await, kept);
     assert!(
         worktree.join(".git").is_file(),
         "deleted under a launch reservation: {kept}"
     );
-    drop(launch);
     db.execute("INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,ordinal,type,status,updated_at,payload_json) VALUES('running-command','owner',1,'command_execution','running',?1,'{}')", [date]).unwrap();
+    drop(launch);
     let kept = ok(unary(&mut writer, &mut write_client, run_method, json!({})).await);
     assert_eq!(manual_chunk(&mut reader, &mut read_client).await, kept);
     assert!(

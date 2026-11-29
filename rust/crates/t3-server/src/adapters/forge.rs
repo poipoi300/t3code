@@ -66,6 +66,8 @@ pub enum Refusal {
 
 pub struct ForgeAdapter {
     registry: Arc<ForgeRegistry>,
+    #[cfg(feature = "storage-cleanup")]
+    github: Arc<GitHub>,
     repositories: SourceControlRepositoryService,
     sign_in: SourceControlSignIn,
     discovery: SourceControlDiscovery,
@@ -365,6 +367,7 @@ impl ForgeAdapter {
         let app = Arc::new(app);
         let mut github = GitHub::new(http)
             .map_err(service)?
+            .with_git_driver(git.clone())
             .with_git_environment(patch.clone())
             .with_repository_environment(
                 variable(&environment, "GH_HOST").map(str::to_owned),
@@ -373,6 +376,7 @@ impl ForgeAdapter {
         if app.enabled() {
             github = github.with_app_sign_in(app);
         }
+        let github = Arc::new(github);
         let forgejo = ForgejoConfig {
             authentication_cwd: cwd.clone(),
             keys_paths: keys_paths(
@@ -383,7 +387,7 @@ impl ForgeAdapter {
             environment: patch.clone(),
         };
         let forges: Vec<Arc<dyn Forge>> = vec![
-            Arc::new(github),
+            github.clone(),
             Arc::new(
                 GitLab::new(git.clone())
                     .map_err(service)?
@@ -424,6 +428,8 @@ impl ForgeAdapter {
                 .with_environment(patch),
             discovered: Default::default(),
             registry,
+            #[cfg(feature = "storage-cleanup")]
+            github,
             workflows: t3_git::GitWorkflowService::new(git.clone()),
             git,
             workspaces,
@@ -745,11 +751,24 @@ impl ForgeAdapter {
         let git = checkout
             .clone()
             .with_environment(self.credentials.patch.clone());
-        let handle = self
+        let mut handle = self
             .registry
             .resolve_fresh(&git)
             .await
             .map_err(|_| t3_host::Error::Refused("fresh pull request lookup failed"))?;
+        let Some(context) = &handle.context else {
+            return Ok(None);
+        };
+        // Only use drivers whose merge lookup can avoid Git discovery in the checkout.
+        match context.provider.kind.0.as_str() {
+            "github" => {
+                handle.forge = Arc::new(self.github.as_ref().clone().with_git_driver(git.clone()));
+            }
+            "bitbucket"
+                if t3_forge::remote::parse_remote(&context.remote_url)
+                    .is_some_and(|remote| remote.repository.is_some()) => {}
+            _ => return Ok(None),
+        }
         let workflow = t3_git::GitWorkflowService::new(git).with_review_host(Arc::new(
             ForgeReviewHost::new(handle, Arc::new(NoProjectSetup)),
         ));

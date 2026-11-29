@@ -85,7 +85,7 @@ pub trait CleanupHost: Send + Sync {
         checkout: &t3_git::Git,
         branch: &str,
     ) -> Result<Option<MergedPullRequest>>;
-    async fn invalidate_git_status(&self, project: &Path);
+    async fn invalidate_git_status(&self, project: &t3_git::RepositoryBinding);
 }
 async fn cleanup_repository(
     host: &dyn CleanupHost,
@@ -1012,7 +1012,7 @@ impl StorageCleanup {
                 "thread activity or settings changed since check",
             ));
         }
-        if latest.pending_deletion_threads.contains(&owner.shell.id) {
+        if pending_checkout_work(&latest, path) {
             return Err(Error::Refused("thread deletion is still pending"));
         }
         check_branch(&git, &branch.0).await?;
@@ -1049,7 +1049,7 @@ impl StorageCleanup {
             args.extend(["--", path.to_str().ok_or(Error::Invalid)?]);
             read_git(&project_git, &args).await?;
             drop(permit);
-            self.host.invalidate_git_status(project).await;
+            self.host.invalidate_git_status(source).await;
         }
         Ok((
             if dry_run {
@@ -1168,10 +1168,7 @@ impl StorageCleanup {
                 "thread activity or settings changed since check",
             ));
         }
-        if group
-            .iter()
-            .any(|t| latest.pending_deletion_threads.contains(&t.shell.id))
-        {
+        if pending_checkout_work(&latest, path) {
             return Err(Error::Refused("thread deletion is still pending"));
         }
         let removal_path = path.to_owned();
@@ -1417,6 +1414,17 @@ fn path_key(path: &Path) -> PathBuf {
         path
     }
 }
+fn pending_checkout_work(snapshot: &CleanupSnapshot, path: &Path) -> bool {
+    snapshot.threads.iter().any(|thread| {
+        snapshot.pending_deletion_threads.contains(&thread.shell.id)
+            && thread
+                .shell
+                .worktree_path
+                .as_ref()
+                .is_some_and(|cwd| occupies(path, Path::new(&cwd.0)))
+    })
+}
+
 fn protect(snapshot: &CleanupSnapshot, path: &Path, owner_project: Option<&Path>) -> Result<()> {
     if snapshot
         .project_roots

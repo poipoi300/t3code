@@ -1,0 +1,433 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use super::*;
+use crate::adapters::{
+    config::{ConfigInputs, ServerFlags},
+    forge::ForgeAdapter,
+    git::GitAdapter,
+    storage_cleanup::CleanupAdapter,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+const RUN_SCRIPT: &str = r#"#!/bin/sh
+set -eu
+if [ "${1-}" = -C ]; then
+    case "$2" in
+        "$CLEANUP_TEST_ROOT"/*/repo|"$CLEANUP_TEST_ROOT"/*/worktrees/*)
+            printf '%s|%s|%s|%s|%s\n' "$2" "${GIT_DIR-}" "${GIT_WORK_TREE-}" "${GIT_COMMON_DIR-}" "$*" >> "$CLEANUP_TEST_ROOT/git.log"
+            ;;
+    esac
+fi
+exec /usr/bin/git "$@"
+"#;
+
+const FORGE_SCRIPT: &str = r#"#!/bin/sh
+set -eu
+printf '%s|%s|%s|%s|%s|%s|%s\n' "${0##*/}" "$PWD" "${GIT_DIR-}" "${GIT_WORK_TREE-}" "${GIT_COMMON_DIR-}" "${GITLAB_HOST-}" "$*" >> "$CLEANUP_TEST_ROOT/forge.log"
+case "${0##*/}" in
+    gh) printf '%s\n' 'no oauth token found for github.com' >&2; exit 1 ;;
+    *) printf '[]\n' ;;
+esac
+"#;
+
+fn script(path: &Path, content: &str) {
+    fs::write(path, content).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+// The cleanup Git handle resolves git from the process environment. A child test process keeps
+// the test PATH private and leaves the rest of libtest's parallel tests alone.
+fn isolated_path(test: &str) -> Option<PathBuf> {
+    let key = "CLEANUP_TEST_ROOT";
+    if let Some(root) = std::env::var_os(key) {
+        return Some(root.into());
+    }
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    script(&bin.join("git"), RUN_SCRIPT);
+    for name in ["glab", "az", "gh"] {
+        script(&bin.join(name), FORGE_SCRIPT);
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test.split_once("::").unwrap().1, "--nocapture"])
+        .env(key, root.path())
+        .env(
+            "PATH",
+            std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+                .unwrap(),
+        )
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_HOST")
+        .env_remove("GH_REPO")
+        .env_remove("GITLAB_HOST")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    None
+}
+
+fn git(cwd: &Path, args: &[&str]) {
+    let output = Command::new("/usr/bin/git")
+        .current_dir(cwd)
+        .args([
+            "-c",
+            "user.name=T3 test",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn worktree(home: &Path) -> (PathBuf, PathBuf) {
+    let repo = home.join("repo");
+    let tree = home.join("worktrees/feature");
+    fs::create_dir_all(tree.parent().unwrap()).unwrap();
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["commit", "--allow-empty", "-m", "root"]);
+    git(
+        &repo,
+        &["worktree", "add", "-b", "feature", tree.to_str().unwrap()],
+    );
+    (repo, tree)
+}
+
+async fn domains(home: &Path) -> (LocalServices, Domains, CancellationToken) {
+    let userdata = home.join("userdata");
+    fs::create_dir_all(&userdata).unwrap();
+    fs::write(
+        userdata.join("settings.json"),
+        json!({
+            "storageCleanup": {"worktreeOnDelete": true},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let env: BTreeMap<_, _> = [
+        "PATH",
+        "CLEANUP_TEST_ROOT",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_CONFIG_GLOBAL",
+    ]
+    .into_iter()
+    .map(|key| (key.into(), std::env::var(key).unwrap()))
+    .collect();
+    let config = resolve(&ConfigInputs {
+        flags: ServerFlags {
+            base_dir: Some(home.display().to_string()),
+            host: Some("127.0.0.1".into()),
+            port: Some(0),
+            ..Default::default()
+        },
+        env: env.clone(),
+        home: home.into(),
+        process_cwd: home.into(),
+        bootstrap: None,
+        headless: true,
+        force_auto_bootstrap: Some(false),
+        service_managed: false,
+        cli_log_level: None,
+        automatic_port: None,
+        persisted_observability: Default::default(),
+        static_dir: None,
+    })
+    .unwrap();
+    let local = LocalServices::open(config, 1, None).await.unwrap();
+    let mut domains = Domains::default();
+    let shutdown = CancellationToken::new();
+    start_domains(
+        &local,
+        &shutdown,
+        &mut domains,
+        home.into(),
+        env,
+        &StartOptions {
+            native_cleanup: true,
+            ..Default::default()
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    (local, domains, shutdown)
+}
+
+fn deleted_worktree(home: &Path, project: &Path, tree: &Path) {
+    let db =
+        t3_persistence::rusqlite::Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
+    let date = "2020-01-01T00:00:00.000Z";
+    let mut thread: Value = serde_json::from_str(
+        include_str!("../../../../fixtures/samples/OrchestrationV2AppThread.jsonl")
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    let fields = json!({
+        "id": "owner", "projectId": "p", "title": "Deleted thread", "worktreePath": tree,
+        "branch": "feature", "createdAt": date, "updatedAt": date, "settledAt": null,
+        "settledOverride": null, "deletedAt": date, "lineage": {
+            "rootThreadId": "owner", "parentThreadId": null, "relationshipToParent": null,
+        }
+    });
+    thread
+        .as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    db.execute("INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at) VALUES ('p','project',?1,'[]',?2,?2)", [project.to_str().unwrap(), date]).unwrap();
+    db.execute("INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,deleted_at,payload_json) VALUES ('owner','p','test','codex','full-access','default',?1,?1,?1,?2)", [date, &thread.to_string()]).unwrap();
+}
+
+#[tokio::test]
+async fn native_cleanup_waits_for_live_git_and_uses_pinned_commands() {
+    let Some(root) = isolated_path(concat!(
+        module_path!(),
+        "::native_cleanup_waits_for_live_git_and_uses_pinned_commands"
+    )) else {
+        return;
+    };
+    let home = root.join("worker");
+    let (repo, tree) = worktree(&home);
+    let (local, mut domains, shutdown) = domains(&home).await;
+    deleted_worktree(&home, &repo, &tree);
+    let cleanup = domains.get::<CleanupAdapter>().unwrap();
+    let git = domains.get::<GitAdapter>().unwrap().at(&tree);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixture = root.join("live-git");
+    script(
+        &fixture,
+        r#"#!/bin/bash
+set -eu
+exec 3<>"/dev/tcp/127.0.0.1/$CLEANUP_WORKER_PORT"
+exec /usr/bin/git "$@" <&3 >&3
+"#,
+    );
+    let git = git.with_program(fixture).with_environment(BTreeMap::from([(
+        "CLEANUP_WORKER_PORT".into(),
+        Some(listener.local_addr().unwrap().port().to_string().into()),
+    )]));
+    let worker = tokio::spawn(async move {
+        git.execute(
+            &["cat-file", "--batch-check"],
+            t3_git::ExecuteOptions::default(),
+        )
+        .await
+    });
+    let (socket, _) = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut socket = BufReader::new(socket);
+    socket.write_all(b"HEAD\n").await.unwrap();
+    let mut header = String::new();
+    socket.read_line(&mut header).await.unwrap();
+    assert_eq!(header.split_whitespace().nth(1), Some("commit"), "{header}");
+    let trace = root.join("git.log");
+    fs::write(&trace, "").unwrap();
+    let kept = cleanup.run().await.unwrap();
+    let kept = serde_json::to_value(kept).unwrap();
+    assert!(
+        kept["entries"].as_array().unwrap().iter().any(|entry| {
+            entry["path"] == tree.to_str().unwrap() && entry["reason"] == "Workspace is busy"
+        }),
+        "{kept}"
+    );
+    assert!(tree.join(".git").is_file());
+    assert!(!worker.is_finished());
+    assert!(fs::read_to_string(&trace).unwrap().is_empty());
+
+    socket.shutdown().await.unwrap();
+    worker.await.unwrap().unwrap();
+    let removed = serde_json::to_value(cleanup.run().await.unwrap()).unwrap();
+    assert!(!tree.exists(), "{removed}");
+    let trace = fs::read_to_string(trace).unwrap();
+    assert!(
+        trace.lines().any(|line| line.contains(" worktree remove ")),
+        "{trace}"
+    );
+    assert_pinned(&trace);
+    shutdown.cancel();
+    assert!(domains.shutdown().await.is_empty());
+    local.shutdown().await.unwrap();
+}
+
+fn assert_pinned(trace: &str) {
+    for line in trace.lines() {
+        let [cwd, directory, worktree, common, command] =
+            line.splitn(5, '|').collect::<Vec<_>>().try_into().unwrap();
+        assert_eq!(cwd, worktree, "{line}");
+        assert!(
+            Path::new(directory).is_absolute() && Path::new(common).is_absolute(),
+            "{line}"
+        );
+        assert!(
+            command.contains(&format!(" --git-dir {directory} --work-tree {worktree} ")),
+            "{line}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_cleanup_keeps_checkout_bound_forge_clis_out() {
+    let Some(root) = isolated_path(concat!(
+        module_path!(),
+        "::native_cleanup_keeps_checkout_bound_forge_clis_out"
+    )) else {
+        return;
+    };
+    let home = root.join("forges");
+    let (repo, tree) = worktree(&home);
+    let (local, mut domains, shutdown) = domains(&home).await;
+    let forge = domains.get::<ForgeAdapter>().unwrap();
+    let source = t3_git::Git::new(&repo)
+        .cleanup_checkout(None, None)
+        .await
+        .unwrap();
+    let tree = t3_git::Git::new(&tree)
+        .cleanup_checkout(source.recorded_repository().unwrap(), None)
+        .await
+        .unwrap();
+    git(
+        &repo,
+        &["remote", "add", "origin", "https://gitlab.com/acme/web.git"],
+    );
+    git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(
+        &repo,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    git(
+        tree.cwd(),
+        &["update-ref", "refs/remotes/origin/feature", "HEAD"],
+    );
+    git(tree.cwd(), &["branch", "--set-upstream-to=origin/feature"]);
+    let mut verdicts = Vec::new();
+    for url in [
+        "https://gitlab.com/acme/web.git",
+        "https://dev.azure.com/acme/project/_git/web",
+        "https://forge.example/acme/web.git",
+    ] {
+        git(&repo, &["remote", "set-url", "origin", url]);
+        verdicts.push(forge.cleanup_pull_request(&tree, "feature").await);
+    }
+    let trace = fs::read_to_string(root.join("forge.log")).unwrap_or_default();
+    assert!(
+        trace.is_empty(),
+        "cleanup launched forge commands:\n{trace}"
+    );
+    assert!(
+        verdicts.iter().all(|v| matches!(v, Ok(None))),
+        "{verdicts:?}"
+    );
+    shutdown.cancel();
+    assert!(domains.shutdown().await.is_empty());
+    local.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_cleanup_waits_for_all_deleted_checkout_owners() {
+    let Some(root) = isolated_path(concat!(
+        module_path!(),
+        "::native_cleanup_waits_for_all_deleted_checkout_owners"
+    )) else {
+        return;
+    };
+    let home = root.join("owners");
+    let (repo, tree) = worktree(&home);
+    let (local, mut domains, shutdown) = domains(&home).await;
+    deleted_worktree(&home, &repo, &tree);
+    let db =
+        t3_persistence::rusqlite::Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,deleted_at,payload_json)
+         SELECT 'second',project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,deleted_at,
+                json_set(payload_json,'$.id','second','$.lineage.rootThreadId','second')
+         FROM orchestration_v2_projection_threads WHERE thread_id='owner'",
+        [],
+    ).unwrap();
+    db.execute(
+        "INSERT INTO orchestration_v2_effect_outbox(effect_id,command_id,thread_id,effect_type,payload_json,status,available_at,created_at,updated_at)
+         SELECT 'job','cmd','second','test','{}','failed',deleted_at,deleted_at,deleted_at
+         FROM orchestration_v2_projection_threads WHERE thread_id='second'",
+        [],
+    ).unwrap();
+    let cleanup = domains.get::<CleanupAdapter>().unwrap();
+    let kept = cleanup.run().await.unwrap();
+    assert!(tree.exists(), "{kept:?}");
+    assert!(
+        kept.entries
+            .iter()
+            .any(|entry| entry.reason == "Thread deletion is still pending"),
+        "{kept:?}"
+    );
+    db.execute(
+        "UPDATE orchestration_v2_effect_outbox SET status='succeeded' WHERE effect_id='job'",
+        [],
+    )
+    .unwrap();
+    let removed = cleanup.run().await.unwrap();
+    assert!(!tree.exists(), "{removed:?}");
+    drop(db);
+    shutdown.cancel();
+    assert!(domains.shutdown().await.is_empty());
+    local.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_cleanup_fences_checkpoint_repository_work() {
+    let Some(root) = isolated_path(concat!(
+        module_path!(),
+        "::native_cleanup_fences_checkpoint_repository_work"
+    )) else {
+        return;
+    };
+    let home = root.join("checkpoints");
+    let (_repo, tree) = worktree(&home);
+    let (local, mut domains, shutdown) = domains(&home).await;
+    let git = domains.get::<GitAdapter>().unwrap().at(&tree);
+    let orchestration = domains
+        .get::<crate::adapters::orchestration::OrchestrationAdapter>()
+        .unwrap();
+    let fence = git.try_quiesce_workers().unwrap();
+    let result = orchestration.trust_repository(&tree).await;
+    assert!(
+        result.is_err_and(|error| error.to_string().contains("Storage cleanup")),
+        "the checkpoint backend entered a checkout under the native cleanup fence"
+    );
+    drop(fence);
+    orchestration.trust_repository(&tree).await.unwrap();
+    shutdown.cancel();
+    assert!(domains.shutdown().await.is_empty());
+    local.shutdown().await.unwrap();
+}

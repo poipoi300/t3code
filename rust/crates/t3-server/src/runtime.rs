@@ -624,6 +624,12 @@ async fn start_domains(
         });
     #[cfg(all(feature = "orchestration", not(feature = "workspace")))]
     let acp_attachments = None;
+    #[cfg(all(feature = "orchestration", feature = "git"))]
+    let git_workers = domains
+        .get::<crate::adapters::git::GitAdapter>()
+        .map(|git| git.at(&context.local.config.cwd));
+    #[cfg(all(feature = "orchestration", not(feature = "git")))]
+    let git_workers = None;
     #[cfg(feature = "orchestration")]
     domains.insert_runtime(
         crate::adapters::orchestration::OrchestrationAdapter::start(
@@ -639,6 +645,7 @@ async fn start_domains(
                 #[cfg(feature = "workspace")]
                 authority: authority.clone(),
             },
+            git_workers,
             attachment_port,
             acp_attachments.clone(),
         )
@@ -1071,3 +1078,11 @@ mod migration_log_tests {
         );
     }
 }
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "storage-cleanup",
+    feature = "forge"
+))]
+mod native_cleanup_tests;

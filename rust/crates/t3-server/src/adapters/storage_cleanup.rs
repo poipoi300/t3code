@@ -12,10 +12,9 @@ use std::{
 };
 use t3_contracts::{
     base_schemas::{ProjectId, ThreadId},
-    orchestration_v2::{OrchestrationV2AppThread, OrchestrationV2ProviderSession},
+    orchestration_v2::OrchestrationV2AppThread,
     orchestration_v2_id_table::IdOrIndex,
     settings::{ServerSettings, StorageCleanupReport, StorageCleanupSettings},
-    terminal::TerminalSessionStatus,
 };
 use t3_host::{
     Error, Result,
@@ -43,7 +42,7 @@ pub trait CleanupWorktrees: Send + Sync {
         checkout: &t3_git::Git,
         branch: &str,
     ) -> Result<Option<MergedPullRequest>>;
-    async fn invalidate_git_status(&self, project: &Path);
+    async fn invalidate_git_status(&self, project: &t3_git::RepositoryBinding);
 }
 
 #[cfg(feature = "forge")]
@@ -80,11 +79,11 @@ impl CleanupWorktrees for NativeWorktrees {
     ) -> Result<Option<MergedPullRequest>> {
         self.forge.cleanup_pull_request(checkout, branch).await
     }
-    async fn invalidate_git_status(&self, project: &Path) {
-        self.git.at(project).invalidate_caches().await;
-        if let Some(vcs) = self.git.vcs() {
-            let _ = vcs.broadcaster().refresh_status(project, false).await;
-        }
+    async fn invalidate_git_status(&self, project: &t3_git::RepositoryBinding) {
+        self.git
+            .at(&project.top_level)
+            .invalidate_repository_caches(&project.common_dir)
+            .await;
     }
 }
 
@@ -114,7 +113,6 @@ struct Ownership {
     threads: Vec<CleanupThread>,
     project_roots: Vec<PathBuf>,
     deleted_project_roots: Vec<PathBuf>,
-    sessions: Vec<(t3_contracts::base_schemas::ProviderSessionId, PathBuf)>,
     pending_deletion_threads: BTreeSet<ThreadId>,
 }
 
@@ -185,27 +183,6 @@ fn read_ownership(
             true,
         ));
     }
-    let mut sessions = Vec::new();
-    let mut non_stopped = db.prepare(
-        "SELECT provider_session_id, payload_json FROM orchestration_v2_projection_provider_sessions WHERE status != 'stopped'",
-    )?;
-    for row in non_stopped.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })? {
-        let (stored_id, json) = row?;
-        let session: OrchestrationV2ProviderSession = serde_json::from_str(&json)?;
-        let IdOrIndex::Id(id) = session.id else {
-            return Err(t3_orchestration::error::Error::Unsupported(
-                "unexpanded cleanup session ID",
-            ));
-        };
-        if stored_id != id.0 {
-            return Err(t3_orchestration::error::Error::Unsupported(
-                "inconsistent cleanup session ownership",
-            ));
-        }
-        sessions.push((id, PathBuf::from(session.cwd.0)));
-    }
     let pending = ids(
         db,
         "SELECT DISTINCT thread_id FROM orchestration_v2_effect_outbox WHERE status NOT IN ('succeeded','cancelled') AND thread_id IS NOT NULL",
@@ -216,7 +193,6 @@ fn read_ownership(
         threads,
         project_roots: active.into_iter().map(|(p, _)| p).collect(),
         deleted_project_roots: deleted.into_iter().map(|(p, _)| p).collect(),
-        sessions,
         pending_deletion_threads: pending,
     })
 }
@@ -242,40 +218,18 @@ impl CleanupHost for Host {
             threads,
             project_roots,
             deleted_project_roots,
-            sessions,
             pending_deletion_threads,
         } = self.db.read(read_ownership).await.map_err(|error| {
             tracing::warn!(%error,"could not read storage cleanup ownership");
             Error::Refused("cleanup ownership snapshot is unavailable")
         })?;
-        let live_provider_paths = sessions
-            .into_iter()
-            .filter(|(id, _)| self.runtime.sessions.is_live(id))
-            .map(|(_, path)| path)
-            .collect();
-        let mut metadata = self.terminal.manager.subscribe_metadata();
-        let Some(
-            t3_contracts::terminal::TerminalMetadataStreamEvent::TerminalMetadataSnapshotEvent(
-                snapshot,
-            ),
-        ) = metadata.recv().await
-        else {
-            return Err(Error::Refused("terminal snapshot is unavailable"));
-        };
-        let terminal_paths = snapshot
-            .terminals
-            .into_iter()
-            .filter(|t| {
-                matches!(
-                    t.status,
-                    TerminalSessionStatus::Starting | TerminalSessionStatus::Running
-                )
-            })
-            .flat_map(|t| {
-                std::iter::once(PathBuf::from(t.cwd))
-                    .chain(t.worktree_path.map(|p| PathBuf::from(p.0)))
-            })
-            .collect();
+        let live_provider_paths = self.runtime.sessions.live_workspace_paths();
+        let terminal_paths = self
+            .terminal
+            .manager
+            .live_workspace_paths()
+            .await
+            .map_err(|_| Error::Refused("terminal snapshot is unavailable"))?;
         Ok(CleanupSnapshot {
             settings,
             threads,
@@ -413,7 +367,7 @@ impl CleanupHost for Host {
     ) -> Result<Option<MergedPullRequest>> {
         self.worktrees.branch_pull_request(checkout, branch).await
     }
-    async fn invalidate_git_status(&self, project: &Path) {
+    async fn invalidate_git_status(&self, project: &t3_git::RepositoryBinding) {
         self.worktrees.invalidate_git_status(project).await;
     }
 }
