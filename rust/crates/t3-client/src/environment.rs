@@ -366,6 +366,10 @@ pub struct EnvironmentRegistry<S> {
     damaged: BTreeSet<EnvironmentId>,
     /// The saved catalog was unreadable at load and was replaced with an empty one.
     reset_catalog: bool,
+    /// Relay origins the user reviewed since this registry loaded. `save` records a relay
+    /// route's origins only when they are here or were already in the saved catalog, so no
+    /// caller can save origins nobody reviewed.
+    reviewed_relay: BTreeMap<EnvironmentId, crate::relay::RelayOrigins>,
 }
 impl<S> Default for EnvironmentRegistry<S> {
     fn default() -> Self {
@@ -375,12 +379,22 @@ impl<S> Default for EnvironmentRegistry<S> {
             retired: BTreeMap::new(),
             damaged: BTreeSet::new(),
             reset_catalog: false,
+            reviewed_relay: BTreeMap::new(),
             catalog_bytes: None,
             authorization: None,
         }
     }
 }
 impl<S> EnvironmentRegistry<S> {
+    /// Allows the next save to record `origins` for `environment`'s relay route: the user
+    /// confirmed them (`RelayRouteReview`).
+    pub(crate) fn approve_relay_origins(
+        &mut self,
+        environment: EnvironmentId,
+        origins: crate::relay::RelayOrigins,
+    ) {
+        self.reviewed_relay.insert(environment, origins);
+    }
     pub fn bind_authorization(&mut self, authorization: crate::authorization::RemoteAuthorization) {
         self.authorization = Some(authorization);
     }
@@ -404,10 +418,23 @@ impl<S> EnvironmentRegistry<S> {
             .active_attempt()
             .ok_or(ClientError::Cancelled)?;
         let generation = handle.supervisor.state().generation;
+        let relay = handle
+            .registration
+            .routes
+            .iter()
+            .filter(|route| route.mode == ConnectionMode::Relay)
+            .count();
+        let need = match relay {
+            0 => crate::authorization::IdentityNeed::Never,
+            count if count == handle.registration.routes.len() => {
+                crate::authorization::IdentityNeed::Required
+            }
+            _ => crate::authorization::IdentityNeed::Optional,
+        };
         self.authorization = Some(authorization.clone());
         authorization.allow_environment(environment);
         let identity = authorization
-            .capture_session(environment.clone(), generation)
+            .capture_session(environment.clone(), generation, need)
             .await
             .map_err(|error| ClientError::InvalidPayload(error.to_string()))?;
         let handle = self
@@ -701,7 +728,14 @@ impl<S> EnvironmentRegistry<S> {
             },
         ];
         self.catalog_bytes = Some(
-            save_catalog_with(platform, entries, self.catalog_bytes.clone(), overrides).await?,
+            save_catalog_with(
+                platform,
+                entries,
+                self.catalog_bytes.clone(),
+                overrides,
+                &self.reviewed_relay,
+            )
+            .await?,
         );
         let id = registration.id.clone();
         let mut change = self.register(registration, false, network, time)?;
@@ -929,7 +963,14 @@ impl<S> EnvironmentRegistry<S> {
             .cloned()
             .collect();
         self.catalog_bytes = Some(
-            save_catalog_with(platform, entries, self.catalog_bytes.clone(), overrides).await?,
+            save_catalog_with(
+                platform,
+                entries,
+                self.catalog_bytes.clone(),
+                overrides,
+                &self.reviewed_relay,
+            )
+            .await?,
         );
         if let Some(authorization) = &self.authorization {
             authorization.flush_cleanup().await.map_err(|_| {
@@ -1113,8 +1154,15 @@ impl<S> EnvironmentRegistry<S> {
                     r
                 })
                 .collect();
-            self.catalog_bytes =
-                Some(save_catalog(platform, next, self.catalog_bytes.clone()).await?);
+            self.catalog_bytes = Some(
+                save_catalog(
+                    platform,
+                    next,
+                    self.catalog_bytes.clone(),
+                    &self.reviewed_relay,
+                )
+                .await?,
+            );
         }
         let handle = self
             .entries
@@ -1379,14 +1427,16 @@ async fn save_catalog(
     platform: &dyn Platform,
     entries: Vec<EnvironmentRegistration>,
     expected: Option<Vec<u8>>,
+    reviewed: &BTreeMap<EnvironmentId, crate::relay::RelayOrigins>,
 ) -> Result<Vec<u8>, ClientError> {
-    save_catalog_with(platform, entries, expected, Vec::new()).await
+    save_catalog_with(platform, entries, expected, Vec::new(), reviewed).await
 }
 async fn save_catalog_with(
     platform: &dyn Platform,
     entries: Vec<EnvironmentRegistration>,
     expected: Option<Vec<u8>>,
     overrides: Vec<StorageWrite>,
+    reviewed: &BTreeMap<EnvironmentId, crate::relay::RelayOrigins>,
 ) -> Result<Vec<u8>, ClientError> {
     let previous = expected
         .as_ref()
@@ -1429,9 +1479,23 @@ async fn save_catalog_with(
             let mut target =
                 serde_json::json!({"_tag":tag, "environmentId":entry.id, "label":entry.label});
             if route.mode == ConnectionMode::Relay {
-                if let Some(origins) =
-                    crate::relay::RelayOrigins::new(&route.http_base, &route.ws_base)
-                {
+                // Origins are recorded only when the user reviewed them, or the saved catalog
+                // already holds them. A route without them asks for a review when it connects.
+                let saved = previous_targets
+                    .into_iter()
+                    .flatten()
+                    .filter(|saved| {
+                        saved["_tag"] == "RelayConnectionTarget"
+                            && saved["environmentId"] == entry.id.0
+                    })
+                    .find_map(relay_target_origins);
+                if let Some(origins) = crate::relay::RelayOrigins::new(
+                    &route.http_base,
+                    &route.ws_base,
+                )
+                .filter(|origins| {
+                    reviewed.get(&entry.id) == Some(origins) || saved.as_ref() == Some(origins)
+                }) {
                     target["reviewedRelayOrigins"] = serde_json::to_value(origins)?;
                 }
             } else {

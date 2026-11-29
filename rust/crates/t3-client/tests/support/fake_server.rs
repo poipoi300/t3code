@@ -195,6 +195,10 @@ pub struct ServerState {
     pub relay_listed_label: Option<String>,
     pub relay_other_environment: bool,
     pub environment_requests: Vec<(String, String)>,
+    /// The Clerk account the host reports instead of `ACCOUNT` (a switch).
+    pub host_account: Option<String>,
+    /// The host's identity and token reads fail, as a session that is still loading does.
+    pub host_session_fails: bool,
     /// The server ends each thread stream cleanly after its snapshot.
     pub thread_streams_end: bool,
     pub rpc_script: BTreeMap<String, std::collections::VecDeque<Result<Value, Value>>>,
@@ -402,6 +406,17 @@ impl Storage for TestPlatform {
     }
 }
 
+impl TestPlatform {
+    fn host_account(&self) -> String {
+        self.server
+            .state
+            .borrow()
+            .host_account
+            .clone()
+            .unwrap_or_else(|| ACCOUNT.to_owned())
+    }
+}
+
 impl Platform for TestPlatform {
     // The desktop host: it also serves the SSH actions, and opens editor deep links.
     fn external_url_surface(&self) -> t3_client::persistence::external_links::ExternalUrlSurface {
@@ -566,11 +581,23 @@ impl Platform for TestPlatform {
             HostAction::ClientPresentation if !self.server.state.borrow().anonymous => {
                 reply(HostReply::Document(json!({"label":"Test client"})))
             }
+            HostAction::CloudIdentity | HostAction::CloudToken
+                if self.server.state.borrow().host_session_fails =>
+            {
+                async {
+                    Err(t3_client::platform::PlatformError::Network(
+                        "host session failed".into(),
+                    ))
+                }
+                .boxed_local()
+            }
             HostAction::CloudIdentity => {
-                reply(HostReply::Text(signed_in.then(|| ACCOUNT.to_owned())))
+                let account = self.host_account();
+                reply(HostReply::Text(signed_in.then_some(account)))
             }
             HostAction::CloudToken => {
-                reply(HostReply::Text(signed_in.then(|| cloud_token(ACCOUNT))))
+                let account = self.host_account();
+                reply(HostReply::Text(signed_in.then(|| cloud_token(&account))))
             }
             HostAction::RelayDeviceId => reply(HostReply::Text(Some("device-1".into()))),
             HostAction::DpopPublicJwk => reply(HostReply::Document(jwk)),

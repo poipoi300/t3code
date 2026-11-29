@@ -55,6 +55,10 @@ pub enum AuthorizationError {
     EnvironmentMismatch,
     #[error("Review the T3 Connect route in Settings before connecting.")]
     RelayReviewRequired,
+    #[error(
+        "The relay returned an endpoint different from the one you reviewed. Review the new endpoint in Settings."
+    )]
+    RelayEndpointChanged,
     #[error("waiting for cloud sign-in")]
     SessionPending,
     #[error("authorization session changed")]
@@ -737,6 +741,19 @@ struct AuthorizationState {
     cleanup_environments: BTreeSet<EnvironmentId>,
     cleanup_all: bool,
     epoch: u64,
+    /// Environments with a relay route whose session was captured while the host's identity
+    /// could not be read (or not at all): they are restarted when it can.
+    identity_pending: BTreeSet<EnvironmentId>,
+}
+/// Whether an environment's session needs the host's managed identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityNeed {
+    /// Direct routes only: the identity is read when it can be, and never waited for.
+    Never,
+    /// A relay route beside a direct one: the direct route does not wait for the identity.
+    Optional,
+    /// Reachable only through the relay.
+    Required,
 }
 #[derive(Clone)]
 pub struct RemoteAuthorization {
@@ -748,6 +765,7 @@ pub struct RemoteAuthorization {
     storage_lock: Rc<futures::lock::Mutex<()>>,
     credential_events: Rc<RefCell<futures::stream::LocalBoxStream<'static, PlatformEvent>>>,
     active_account: Option<Rc<RefCell<Option<String>>>>,
+    observed_origins: Option<crate::relay::ObservedOrigins>,
     #[cfg(test)]
     allow_unregistered_relay: bool,
 }
@@ -765,6 +783,7 @@ impl RemoteAuthorization {
         Self {
             credential_events: Rc::new(RefCell::new(platform.events())),
             active_account: None,
+            observed_origins: None,
             #[cfg(test)]
             allow_unregistered_relay: false,
             store: RemoteTokenStore::new(platform.clone()),
@@ -779,6 +798,7 @@ impl RemoteAuthorization {
         Self {
             credential_events: Rc::new(RefCell::new(platform.events())),
             active_account: None,
+            observed_origins: None,
             #[cfg(test)]
             allow_unregistered_relay: false,
             store: RemoteTokenStore::new(platform.clone()),
@@ -788,6 +808,10 @@ impl RemoteAuthorization {
             state: Rc::default(),
             storage_lock: Rc::new(futures::lock::Mutex::new(())),
         }
+    }
+    pub(crate) fn with_observed_origins(mut self, observed: crate::relay::ObservedOrigins) -> Self {
+        self.observed_origins = Some(observed);
+        self
     }
     pub(crate) fn with_active_account(mut self, account: Rc<RefCell<Option<String>>>) -> Self {
         self.active_account = Some(account);
@@ -997,11 +1021,32 @@ impl RemoteAuthorization {
         &self,
         environment: EnvironmentId,
         generation: crate::types::Generation,
+        need: IdentityNeed,
     ) -> Result<SessionIdentity, AuthorizationError> {
         let account = match self.platform.cloud_identity().await {
-            Ok(identity) => identity.map(|identity| identity.account_id),
+            Ok(identity) => {
+                self.state
+                    .borrow_mut()
+                    .identity_pending
+                    .remove(&environment);
+                identity.map(|identity| identity.account_id)
+            }
             Err(crate::platform::PlatformError::Unsupported(_)) => None,
-            Err(_) => return Err(AuthorizationError::SessionPending),
+            // A session that cannot be read is no reason to hold back an environment that does
+            // not need it: direct pairings never depend on T3 Connect. One with a relay route is
+            // captured again once the read works.
+            Err(_) => {
+                if need != IdentityNeed::Never {
+                    self.state
+                        .borrow_mut()
+                        .identity_pending
+                        .insert(environment.clone());
+                }
+                if need == IdentityNeed::Required {
+                    return Err(AuthorizationError::SessionPending);
+                }
+                None
+            }
         };
         let dpop_thumbprint = if account.is_some() {
             Some(
@@ -1024,7 +1069,14 @@ impl RemoteAuthorization {
         self.begin_session(&identity).await?;
         Ok(identity)
     }
+    /// The environments captured without the host's identity that need it, once.
+    pub fn take_identity_pending(&self) -> Vec<EnvironmentId> {
+        std::mem::take(&mut self.state.borrow_mut().identity_pending)
+            .into_iter()
+            .collect()
+    }
     pub fn forget_environment(&self, environment: &EnvironmentId) {
+        self.state.borrow_mut().identity_pending.remove(environment);
         self.clear_session(environment);
         self.state
             .borrow_mut()
@@ -1210,14 +1262,23 @@ impl RemoteAuthorization {
         identity: &SessionIdentity,
         endpoint: &RelayManagedEndpoint,
     ) -> Result<(), AuthorizationError> {
-        if self
-            .reviewed_relay_origins(identity)
-            .await?
-            .is_some_and(|review| !review.matches(endpoint))
-        {
-            return Err(AuthorizationError::RelayReviewRequired);
+        let Some(review) = self.reviewed_relay_origins(identity).await? else {
+            return Ok(());
+        };
+        if review.matches(endpoint) {
+            return Ok(());
         }
-        Ok(())
+        // The relay listed one endpoint and returns another. Settings can offer the returned
+        // one for review, unless it is not an endpoint this client would ever use.
+        let returned =
+            crate::relay::RelayOrigins::new(&endpoint.http_base_url.0, &endpoint.ws_base_url.0)
+                .ok_or(AuthorizationError::InvalidResponse)?;
+        if let Some(observed) = &self.observed_origins {
+            observed
+                .borrow_mut()
+                .insert(identity.environment.clone(), returned);
+        }
+        Err(AuthorizationError::RelayEndpointChanged)
     }
     async fn mint_token(
         &self,
@@ -1994,6 +2055,14 @@ pub(crate) mod tests {
                     Time::default(),
                 )
                 .unwrap();
+            catalog.approve_relay_origins(
+                identity().environment,
+                crate::relay::RelayOrigins::new(
+                    &endpoint().http_base_url.0,
+                    &endpoint().ws_base_url.0,
+                )
+                .unwrap(),
+            );
             catalog.save(platform.as_ref()).await.unwrap();
             remote
                 .store

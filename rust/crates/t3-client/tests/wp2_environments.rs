@@ -507,3 +507,34 @@ fn removing_one_route_retains_environment_and_emits_scoped_cleanup() {
             .contains(&EnvironmentCleanup::Environment(id))
     );
 }
+
+#[test]
+fn saving_never_records_relay_origins_that_nobody_reviewed() {
+    futures::executor::block_on(async {
+        let platform = FakePlatform::default();
+        let id = EnvironmentId("a".into());
+        let mut entry = registration("a", true);
+        entry.routes = vec![Route {
+            id: "relay".into(),
+            environment: id.clone(),
+            mode: ConnectionMode::Relay,
+            http_base: "https://unreviewed.test".into(),
+            ws_base: "wss://unreviewed.test".into(),
+        }];
+        let mut registry = EnvironmentRegistry::<()>::default();
+        registry
+            .register(entry, false, NetworkStatus::Online, Time::default())
+            .unwrap();
+        registry.save(&platform).await.unwrap();
+        let restored =
+            EnvironmentRegistry::<()>::load(&platform, NetworkStatus::Online, Time::default())
+                .await
+                .unwrap();
+        let route = &restored.get(&id).unwrap().registration().routes[0];
+        assert_eq!(
+            (route.http_base.as_str(), route.ws_base.as_str()),
+            ("", ""),
+            "a route nobody reviewed has no saved origins, so it asks for a review"
+        );
+    });
+}

@@ -4,6 +4,7 @@
 //! the threads screens have open, and the per-environment message delivery. Screens read the
 //! store and call these methods; they never touch connections, sessions or credentials. The
 //! crate owns no executor, so the UI supplies a spawner for the futures it must keep running.
+mod account_binding;
 mod automation;
 mod composer;
 mod composer_attachments;
@@ -87,6 +88,9 @@ pub struct SshPairingInput {
 }
 
 const RELAY_ROUTE_ID: &str = "relay";
+/// The first pause before the host's identity is read again after a failed read; it doubles to
+/// 32 times this.
+const IDENTITY_RETRY_BASE_MS: u64 = 1_000;
 
 struct Relay {
     discovery: RelayDiscovery,
@@ -109,10 +113,12 @@ impl<P: Platform + Clone + 'static> CloudAccountHandlers for RuntimeCloudAccount
     fn clean_up(&self, _: Option<String>, _: bool) -> LocalBoxFuture<'_, Result<(), RelayError>> {
         async move {
             if let Some(inner) = self.runtime.upgrade() {
+                let platform = inner.platform.clone();
                 ClientRuntime { inner }
                     .remove_relay_environments()
                     .await
                     .map_err(|_| RelayError::Storage)?;
+                account_binding::store(&platform, None).await;
             }
             Ok(())
         }
@@ -129,11 +135,27 @@ impl<P: Platform + Clone + 'static> CloudAccountHandlers for RuntimeCloudAccount
 
     fn activate(&self, account: &str, _: bool) {
         self.active_account.replace(Some(account.into()));
+        if let Some(inner) = self.runtime.upgrade() {
+            let platform = inner.platform.clone();
+            let account = account.to_owned();
+            (inner.spawn)(
+                async move { account_binding::store(&platform, Some(&account)).await }
+                    .boxed_local(),
+            );
+        }
     }
 
     fn detach(&self) {
         self.deactivate();
     }
+}
+
+/// Whether an environment with these routes keeps its saved name when a relay route joins it:
+/// it was paired directly, not through the relay or learned from a server.
+fn keeps_saved_name(routes: &[Route]) -> bool {
+    routes
+        .iter()
+        .any(|route| route.mode != ConnectionMode::Relay && !route.id.starts_with("learned:"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -276,9 +298,10 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
             relay.client_id,
         );
         let active_account: Rc<RefCell<Option<String>>> = Rc::default();
-        let authorization = RemoteAuthorization::new(shared.clone(), signer, client.clone())
-            .with_active_account(active_account.clone());
-        let discovery = RelayDiscovery::new(client);
+        let discovery = RelayDiscovery::new(client.clone());
+        let authorization = RemoteAuthorization::new(shared.clone(), signer, client)
+            .with_active_account(active_account.clone())
+            .with_observed_origins(discovery.observed_origins());
         let (task, registration) = AbortHandle::new_pair();
         let runtime = Self::build(
             platform,
@@ -302,20 +325,55 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         let observer = account.attach();
         let mut events = shared.events();
         let host = shared.clone();
+        let runtime_handle = Rc::downgrade(&runtime.inner);
         let follow_account = async move {
-            let refresh = || async {
-                if let Ok(identity) = host.cloud_identity().await {
-                    observer.observe(Some(identity.map(|identity| identity.account_id)));
+            use futures::future::{Either, select};
+            let mut seeded = false;
+            let mut failures = 0u32;
+            loop {
+                match host.cloud_identity().await {
+                    Ok(identity) => {
+                        failures = 0;
+                        let account = identity.map(|identity| identity.account_id);
+                        if !seeded {
+                            seeded = true;
+                            // The routes belong to the account recorded with them: when another
+                            // one is signed in now, the follower must see a switch.
+                            if let Some(Some(bound)) = account_binding::load(&*host).await
+                                && account.as_ref().is_some_and(|current| *current != bound)
+                            {
+                                observer.observe(Some(Some(bound)));
+                            }
+                        }
+                        observer.observe(Some(account));
+                        if let Some(inner) = runtime_handle.upgrade() {
+                            ClientRuntime { inner }.restart_without_identity().await;
+                        }
+                    }
+                    Err(_) => failures = failures.saturating_add(1),
                 }
-            };
-            refresh().await;
-            while let Some(event) = events.next().await {
-                if matches!(
-                    event,
-                    crate::platform::PlatformEvent::CredentialsChanged
-                        | crate::platform::PlatformEvent::Foreground
-                ) {
-                    refresh().await;
+                // Wait for the host to say its session changed; while the read is failing, ask
+                // again after a growing pause as well.
+                let mut retry = (failures > 0).then(|| {
+                    host.sleep(IDENTITY_RETRY_BASE_MS << (failures - 1).min(5))
+                        .boxed_local()
+                });
+                loop {
+                    let event = match &mut retry {
+                        Some(timer) => match select(events.next(), timer).await {
+                            Either::Left((event, _)) => event,
+                            Either::Right(_) => break,
+                        },
+                        None => events.next().await,
+                    };
+                    match event {
+                        None => return,
+                        Some(
+                            crate::platform::PlatformEvent::CredentialsChanged
+                            | crate::platform::PlatformEvent::Foreground,
+                        ) => break,
+                        Some(_) => {}
+                    }
                 }
             }
         };
@@ -819,12 +877,23 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         .boxed_local()
     }
 
+    /// The route to confirm before adding `environment`'s T3 Connect route, with the name it
+    /// will be saved under.
     pub fn relay_route_review(&self, environment: &EnvironmentId) -> Option<RelayRouteReview> {
-        self.inner
+        let review = self
+            .inner
             .relay
             .as_ref()?
             .discovery
-            .route_review(environment)
+            .route_review(environment)?;
+        let saved_name = self
+            .inner
+            .environments
+            .borrow()
+            .iter()
+            .find(|entry| &entry.id == environment)
+            .and_then(|entry| keeps_saved_name(&entry.routes).then(|| entry.label.clone()));
+        Some(review.with_saved_name(saved_name))
     }
 
     /// Saves the reviewed origins and connects through them. A directly paired environment
@@ -845,19 +914,21 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                 let environment = review.environment_id().clone();
                 let identity = platform.cloud_identity().await?;
                 if identity.as_ref().map(|identity| &identity.account_id) != Some(&review.account)
-                    || relay.discovery.route_review(&environment).as_ref() != Some(&review)
+                    || relay.discovery.route_review(&environment).as_ref()
+                        != Some(&review.as_listed())
                 {
                     return Err(ClientError::EnvironmentMismatch);
                 }
+                registry.approve_relay_origins(environment.clone(), review.origins.clone());
+                relay.discovery.forget_observed_origins(&environment);
                 let label = registry
                     .get(&environment)
                     .map(|handle| handle.registration())
-                    .filter(|saved| {
-                        saved.routes.iter().any(|route| {
-                            route.mode != ConnectionMode::Relay && !route.id.starts_with("learned:")
-                        })
-                    })
-                    .map_or_else(|| review.label().to_owned(), |saved| saved.label.clone());
+                    .filter(|saved| keeps_saved_name(&saved.routes))
+                    .map_or_else(
+                        || review.as_listed().label().to_owned(),
+                        |saved| saved.label.clone(),
+                    );
                 registry.register(
                     EnvironmentRegistration {
                         id: environment.clone(),
@@ -1587,6 +1658,39 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
             }
             .boxed_local()
         })
+    }
+
+    /// Starts again each environment with a relay route that was started while the host's
+    /// identity could not be read, now that it can be.
+    async fn restart_without_identity(&self) {
+        let pending = self.inner.authorization.take_identity_pending();
+        if pending.is_empty() {
+            return;
+        }
+        let this = self.clone();
+        self.owned(
+            async move {
+                let _lease = this.inner.registry.lock().await;
+                for id in pending {
+                    let Ok(registry) = this.load_registry().await else {
+                        continue;
+                    };
+                    let Some(label) = registry
+                        .get(&id)
+                        .map(|handle| handle.registration().label.clone())
+                    else {
+                        continue;
+                    };
+                    if let Err(error) = this.start_saved(&id).await {
+                        this.list(id.clone(), label);
+                        this.fail(&id, session_failure(&error));
+                    }
+                }
+            }
+            .boxed_local(),
+            || (),
+        )
+        .await;
     }
 
     /// Starts supervising a saved environment and lists it; the caller holds the registry lease.

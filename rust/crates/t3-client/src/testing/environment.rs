@@ -20,8 +20,9 @@
 //!
 //! T3 Connect: `environment.sign_in()`, then build the client with
 //! `ClientRuntime::with_relay(environment.platform(), store, source, spawner, FakeEnvironment::relay_config())`.
-//! After `restore`, the relay lists this environment as linked to [`ACCOUNT`] and
-//! `add_relay_environment` connects to it through the relay.
+//! After `restore`, the relay lists this environment as linked to [`ACCOUNT`]; take
+//! `ClientRuntime::relay_route_review` for it and pass that to `add_reviewed_relay_environment`
+//! to connect through the relay.
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::{Rc, Weak};
@@ -88,6 +89,8 @@ struct State {
     sequence: u64,
     signed_in: bool,
     relay_refuses: bool,
+    relay_label: Option<String>,
+    relay_connect_endpoint: Option<Value>,
     relay: Vec<String>,
 }
 
@@ -265,6 +268,19 @@ impl FakeEnvironment {
         self.server.state.borrow_mut().relay_refuses = refuses;
     }
 
+    /// The name the relay lists this environment under (default: "Fake host").
+    pub fn set_relay_label(&self, label: &str) {
+        self.server.state.borrow_mut().relay_label = Some(label.into());
+    }
+
+    /// The relay's `/connect` answers with this endpoint, while its listing and status keep
+    /// the original one.
+    pub fn move_relay_connect_endpoint(&self, http: &str, ws: &str) {
+        self.server.state.borrow_mut().relay_connect_endpoint = Some(
+            json!({"httpBaseUrl": http, "wsBaseUrl": ws, "providerKind": "cloudflare_tunnel"}),
+        );
+    }
+
     /// Every request the relay answered, as "METHOD /path".
     pub fn relay_requests(&self) -> Vec<String> {
         self.server.state.borrow().relay.clone()
@@ -359,7 +375,7 @@ fn relay_response(server: &Server, request: &HttpRequest, path: &str) -> HttpRes
         }
         ("GET", "/v1/environments") => response(
             200,
-            json!({"environments":[{"environmentId": environment, "label": "Fake host", "endpoint": relay_endpoint(), "linkedAt": NOW}]}),
+            json!({"environments":[{"environmentId": environment, "label": state.relay_label.as_deref().unwrap_or("Fake host"), "endpoint": relay_endpoint(), "linkedAt": NOW}]}),
         ),
         ("POST", path) if path == status => response(
             200,
@@ -371,7 +387,7 @@ fn relay_response(server: &Server, request: &HttpRequest, path: &str) -> HttpRes
         ),
         ("POST", path) if path == connect => response(
             200,
-            json!({"environmentId": environment, "endpoint": relay_endpoint(), "credential": "relay-credential", "expiresAt": "2036-01-01T00:00:00.000Z"}),
+            json!({"environmentId": environment, "endpoint": state.relay_connect_endpoint.clone().unwrap_or_else(relay_endpoint), "credential": "relay-credential", "expiresAt": "2036-01-01T00:00:00.000Z"}),
         ),
         _ => response(404, json!({})),
     }

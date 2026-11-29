@@ -173,6 +173,7 @@ pub fn map_remote_environment_error(
         E::InvalidUrl
         | E::EnvironmentMismatch
         | E::RelayReviewRequired
+        | E::RelayEndpointChanged
         | E::Storage
         | E::HttpStatus(400 | 404) => FailureKind::Configuration,
         E::InvalidResponse | E::HttpStatus(_) | E::Relay => FailureKind::RemoteUnavailable,

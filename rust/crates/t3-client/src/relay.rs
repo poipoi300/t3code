@@ -1107,12 +1107,17 @@ impl Drop for Notify<'_> {
 #[derive(Clone)]
 pub struct RelayDiscovery {
     client: ManagedRelayClient,
+    observed: ObservedOrigins,
     state: Rc<DiscoveryCell>,
     generation: Rc<Cell<u64>>,
     account: Rc<RefCell<Option<String>>>,
     refresh_lock: Rc<futures::lock::Mutex<()>>,
     has_refreshed: Rc<Cell<bool>>,
 }
+
+/// Origins a relay's `/connect` returned that differ from the ones the user reviewed, by
+/// environment. The next review shows them, so the user can accept or leave them.
+pub(crate) type ObservedOrigins = Rc<RefCell<BTreeMap<EnvironmentId, RelayOrigins>>>;
 
 /// The relay and environment identity presented before adding a saved route.
 #[derive(Clone, PartialEq)]
@@ -1122,9 +1127,24 @@ pub struct RelayRouteReview {
     generation: u64,
     relay_origin: String,
     pub(crate) origins: RelayOrigins,
+    /// The name an environment that is already saved keeps: the relay's listed name is not what
+    /// ends up saved when the relay joins a direct pairing.
+    saved_name: Option<String>,
 }
 
 impl RelayRouteReview {
+    /// This review as discovery issued it, before the runtime attached the saved name.
+    pub(crate) fn as_listed(&self) -> Self {
+        Self {
+            saved_name: None,
+            ..self.clone()
+        }
+    }
+    pub(crate) fn with_saved_name(mut self, name: Option<String>) -> Self {
+        self.saved_name = name;
+        self
+    }
+
     pub fn environment_id(&self) -> &EnvironmentId {
         &self.environment.environment_id
     }
@@ -1141,8 +1161,12 @@ impl RelayRouteReview {
         &self.origins.socket_origin
     }
 
+    /// The name the environment is saved under: its saved one when it was paired directly,
+    /// otherwise the relay's.
     pub fn label(&self) -> &str {
-        &self.environment.label.0
+        self.saved_name
+            .as_deref()
+            .unwrap_or(&self.environment.label.0)
     }
 
     pub fn matches_saved_route(&self, route: &crate::connection::Route) -> bool {
@@ -1173,21 +1197,118 @@ impl RelayOrigins {
     }
 }
 
+/// Whether a relay-supplied environment ID or label may be shown in a review. The relay chooses
+/// this text, so it must not hide or reorder what the user reads, and it must show something.
+///
+/// Rejected: control, bidirectional-control, separator, other format and invisible-filler
+/// characters, private-use, unassigned and surrogate code points, glyph-less lookalikes (the
+/// braille blank, object replacement), long runs of combining marks, and text with no visible
+/// character. Allowed in context, because ordinary labels need them: a zero-width joiner or
+/// non-joiner between two characters, one of them not ASCII (emoji sequences, Persian and Indic
+/// words), and a variation selector after the symbol or ideograph it modifies (emoji
+/// presentation, keycaps, CJK variants).
 fn valid_relay_identity_text(value: &str) -> bool {
-    use unicode_general_category::{GeneralCategory, get_general_category};
-    !value.trim().is_empty()
-        && value.chars().count() <= 256
-        && !value.chars().any(|ch| {
-            matches!(
-                get_general_category(ch),
-                GeneralCategory::Control
-                    | GeneralCategory::Format
-                    | GeneralCategory::LineSeparator
-                    | GeneralCategory::ParagraphSeparator
-            ) || matches!(ch, '\u{034f}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
-                | '\u{180b}'..='\u{180d}' | '\u{180f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
-                | '\u{ffa0}' | '\u{e0100}'..='\u{e01ef}')
-        })
+    use unicode_general_category::{GeneralCategory as C, get_general_category};
+    const MAX_MARK_RUN: usize = 4;
+    let chars: Vec<char> = value.chars().collect();
+    if chars.len() > 256 {
+        return false;
+    }
+    let category = |ch: char| get_general_category(ch);
+    let is_mark = |ch: char| {
+        matches!(
+            category(ch),
+            C::NonspacingMark | C::EnclosingMark | C::SpacingMark
+        )
+    };
+    let is_letter = |ch: char| {
+        matches!(
+            category(ch),
+            C::UppercaseLetter
+                | C::LowercaseLetter
+                | C::TitlecaseLetter
+                | C::ModifierLetter
+                | C::OtherLetter
+        )
+    };
+    let is_cjk = |ch: char| {
+        matches!(ch, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'
+            | '\u{20000}'..='\u{3134f}')
+    };
+    let is_symbol = |ch: char| {
+        matches!(
+            category(ch),
+            C::OtherSymbol | C::ModifierSymbol | C::MathSymbol
+        )
+    };
+    let is_variation_selector =
+        |ch: char| matches!(ch, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}');
+    let blank_glyph = |ch: char| matches!(ch, '\u{2800}' | '\u{fffc}' | '\u{fffd}');
+    let mut visible = 0usize;
+    let mut mark_run = 0usize;
+    for (index, &ch) in chars.iter().enumerate() {
+        let previous = index.checked_sub(1).map(|i| chars[i]);
+        let next = chars.get(index + 1).copied();
+        match ch {
+            '\u{200c}' | '\u{200d}' => {
+                let joined = |c: Option<char>| c.is_some_and(|c| !c.is_ascii());
+                let ok = previous
+                    .is_some_and(|p| is_letter(p) || is_mark(p) || is_symbol(p) || p == '\u{fe0f}')
+                    && next.is_some_and(|n| is_letter(n) || is_symbol(n))
+                    && (joined(previous) || joined(next));
+                if !ok {
+                    return false;
+                }
+                mark_run = 0;
+                continue;
+            }
+            c if is_variation_selector(c) => {
+                let ok = previous.is_some_and(|p| {
+                    is_symbol(p)
+                        || (is_cjk(p) && c != '\u{fe0f}')
+                        || (c == '\u{fe0f}'
+                            && (p.is_ascii_digit() || matches!(p, '#' | '*'))
+                            && next == Some('\u{20e3}'))
+                }) && !next.is_some_and(is_variation_selector);
+                if !ok {
+                    return false;
+                }
+                mark_run = 0;
+                continue;
+            }
+            _ => {}
+        }
+        match category(ch) {
+            C::Control
+            | C::Format
+            | C::LineSeparator
+            | C::ParagraphSeparator
+            | C::PrivateUse
+            | C::Unassigned
+            | C::Surrogate => return false,
+            C::SpaceSeparator => {
+                mark_run = 0;
+                continue;
+            }
+            _ => {}
+        }
+        if matches!(ch, '\u{034f}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180d}' | '\u{180f}' | '\u{3164}' | '\u{ffa0}')
+            || blank_glyph(ch)
+        {
+            return false;
+        }
+        if is_mark(ch) {
+            mark_run += 1;
+            if mark_run > MAX_MARK_RUN {
+                return false;
+            }
+        } else {
+            mark_run = 0;
+            visible += 1;
+        }
+    }
+    visible > 0
 }
 
 fn review_origin(value: &str, scheme: &str) -> Option<String> {
@@ -1207,6 +1328,7 @@ impl RelayDiscovery {
     pub fn new(client: ManagedRelayClient) -> Self {
         Self {
             client,
+            observed: Rc::default(),
             state: Rc::default(),
             generation: Rc::default(),
             account: Rc::default(),
@@ -1216,6 +1338,12 @@ impl RelayDiscovery {
     }
     pub fn snapshot(&self) -> RelayDiscoveryState {
         self.state.borrow().clone()
+    }
+    pub(crate) fn observed_origins(&self) -> ObservedOrigins {
+        self.observed.clone()
+    }
+    pub(crate) fn forget_observed_origins(&self, id: &EnvironmentId) {
+        self.observed.borrow_mut().remove(id);
     }
     pub fn route_review(&self, id: &EnvironmentId) -> Option<RelayRouteReview> {
         let state = self.state.borrow();
@@ -1231,7 +1359,13 @@ impl RelayDiscovery {
             account: self.account.borrow().clone()?,
             generation: self.generation.get(),
             relay_origin: self.client.relay_url.as_ref().ok()?.clone(),
-            origins: RelayOrigins::new(&endpoint.http_base_url.0, &endpoint.ws_base_url.0)?,
+            // What the relay's `/connect` returned, when it differs from the listing: the
+            // origins the user has to review to connect.
+            origins: match self.observed.borrow().get(id) {
+                Some(origins) => origins.clone(),
+                None => RelayOrigins::new(&endpoint.http_base_url.0, &endpoint.ws_base_url.0)?,
+            },
+            saved_name: None,
         })
     }
     /// The current state, then the state after each change. A slow reader skips intermediate
@@ -1249,6 +1383,7 @@ impl RelayDiscovery {
     pub fn credentials_changed(&self) {
         self.generation.set(self.generation.get().wrapping_add(1));
         *self.account.borrow_mut() = None;
+        self.observed.borrow_mut().clear();
         *self.state.borrow_mut() = RelayDiscoveryState::default();
     }
     pub fn set_offline(&self, offline: bool) {
