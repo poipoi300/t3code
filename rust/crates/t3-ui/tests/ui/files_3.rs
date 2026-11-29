@@ -760,3 +760,103 @@ fn a_workspace_font_shows_a_glyph_specimen() {
     app.wait_for("text:Font preview").expect("specimen");
     assert!(app.screen().shows("64 px"));
 }
+
+fn hostile(path: &str, bytes: &[u8]) -> impl IntoElement {
+    surface_fixture(asset_case(path, bytes.to_vec()))
+}
+
+// The generators for these files are in notes/reports/linux-media-fixtures.
+#[component]
+fn CyclicDatabaseCase() -> impl IntoElement {
+    hostile(
+        "cyclic.sqlite",
+        include_bytes!("../fixtures/preview/cyclic-btree.sqlite"),
+    )
+}
+
+#[test]
+fn a_cyclic_database_previews_with_a_capped_row_count() {
+    // 24 KB whose `count(*)` walks 585^4 leaves in one opcode.
+    for viewport in [DESKTOP, PHONE] {
+        let mut app = start_root(viewport, Root::of::<CyclicDatabaseCase>());
+        app.wait_for("text:1–50 of 1,000,000+")
+            .expect("a capped count instead of a walk that never ends");
+    }
+}
+
+#[component]
+fn WalDatabaseCase() -> impl IntoElement {
+    hostile(
+        "notes.sqlite",
+        include_bytes!("../fixtures/preview/wal-mode.sqlite"),
+    )
+}
+
+#[test]
+fn a_database_last_written_in_wal_mode_is_not_reported_damaged() {
+    let mut app = start_root(DESKTOP, Root::of::<WalDatabaseCase>());
+    app.wait_for("text:1–3 of 3").expect("rows of the WAL file");
+    app.wait_for("text:second").expect("a row");
+    assert!(!app.screen().shows("damaged"));
+}
+
+#[component]
+fn CompositeFontBombCase() -> impl IntoElement {
+    hostile(
+        "composite.ttf",
+        include_bytes!("../fixtures/preview/composite-bomb.ttf"),
+    )
+}
+
+#[component]
+fn SubroutineFontBombCase() -> impl IntoElement {
+    hostile(
+        "subroutines.otf",
+        include_bytes!("../fixtures/preview/subroutine-bomb.otf"),
+    )
+}
+
+#[test]
+fn a_font_that_expands_without_bound_settles_to_the_fallback() {
+    // 3 KB of composite glyphs (100^4 outlines) and 2 KB of CFF subroutines (100^8 calls).
+    let mut composite = start_root(DESKTOP, Root::of::<CompositeFontBombCase>());
+    composite
+        .wait_for("text:No preview for this file")
+        .expect("composite glyph bomb refused");
+    assert!(
+        composite
+            .screen()
+            .shows("The font is damaged or unsupported.")
+    );
+    let mut subroutines = start_root(PHONE, Root::of::<SubroutineFontBombCase>());
+    subroutines
+        .wait_for("text:No preview for this file")
+        .expect("subroutine bomb refused");
+}
+
+#[component]
+fn TraversalArchiveCase() -> impl IntoElement {
+    hostile(
+        "traversal.tar",
+        include_bytes!("../fixtures/preview/traversal.tar"),
+    )
+}
+
+#[test]
+fn an_archive_shows_traversal_names_as_stored_and_keeps_colliding_entries() {
+    let mut app = start_root(DESKTOP, Root::of::<TraversalArchiveCase>());
+    app.wait_for("text:/Some entry names contain/")
+        .expect("traversal notice");
+    app.wait_for("role:button[⚠ ..]")
+        .expect("the .. folder, marked");
+    app.wait_for("role:button[⚠ /]")
+        .expect("the absolute path's folder, marked");
+    assert_eq!(
+        app.screen().count("role:button[dup]").expect("rows"),
+        2,
+        "both entries named dup"
+    );
+    app.press("role:button[⚠ ..]").expect("open ..");
+    app.wait_for("role:button[⚠ ..]")
+        .expect("../ holds ../etc and ..: the next .. level");
+}

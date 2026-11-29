@@ -10,9 +10,10 @@ use t3_client::{
 use t3_contracts::project::ProjectReadFileResult;
 
 use super::{
-    archive::{Archive, Entry, MAX_ENTRY_BYTES},
-    asset_failure, asset_preview, background, file_surface_notice, preview_table,
+    archive::{Archive, Entry, Item, MAX_ENTRY_BYTES},
+    asset_failure, asset_preview, file_surface_notice, preview_table,
     sqlite::{Database, PAGE_SIZE, Page},
+    stop::{OPEN_LIMIT, PAGE_LIMIT, Stop, guarded, limit},
 };
 use crate::{
     i18n::{Value, t, tr},
@@ -32,6 +33,7 @@ pub(super) const MAX_BYTES: usize = 50 * 1024 * 1024;
 const PAGE_BYTES: usize = 256;
 const ROW_BYTES: usize = 8;
 const MAX_ENTRY_TEXT_BYTES: usize = 1024 * 1024;
+const TOO_LONG: &str = "This file took too long to preview. Close it and try again.";
 
 enum Inspection {
     Archive(Arc<Archive>),
@@ -39,12 +41,17 @@ enum Inspection {
 }
 
 impl Inspection {
-    fn load(kind: BinaryKind, name: &str, bytes: Arc<Vec<u8>>) -> Result<Self, String> {
+    fn load(
+        kind: BinaryKind,
+        name: &str,
+        bytes: Arc<Vec<u8>>,
+        stop: &Arc<Stop>,
+    ) -> Result<Self, String> {
         match kind {
             BinaryKind::Archive => Archive::open(name, bytes)
                 .map(|archive| Self::Archive(Arc::new(archive)))
                 .map_err(|error| error.to_string()),
-            BinaryKind::Sqlite => Database::open(&bytes)
+            BinaryKind::Sqlite => Database::open(&bytes, stop)
                 .map(|database| Self::Database(Arc::new(database)))
                 .map_err(|error| error.to_string()),
         }
@@ -87,9 +94,11 @@ fn inspect(bytes: Arc<Vec<u8>>, name: String, kind: BinaryKind) -> impl IntoElem
     let len = bytes.len();
     let source = bytes.clone();
     watch(async move {
-        let result = background(move || Inspection::load(kind, &name, source))
-            .await
-            .unwrap_or_else(|| Err("Could not preview this file.".to_owned()));
+        let result = guarded(limit(OPEN_LIMIT), move |stop| {
+            Inspection::load(kind, &name, source, &stop)
+        })
+        .await
+        .unwrap_or_else(|| Err(TOO_LONG.to_owned()));
         state.try_set(Some(result.map(Rc::new)));
     });
     view()
@@ -126,41 +135,75 @@ fn inspect(bytes: Arc<Vec<u8>>, name: String, kind: BinaryKind) -> impl IntoElem
         }))
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct ArchiveRow {
     name: String,
     path: String,
     directory: bool,
+    /// The entry a file row opens; entries that share a name each keep their row.
+    index: Option<usize>,
+    unsafe_path: bool,
     size: usize,
 }
 
 fn archive_rows(archive: &Archive, folder: &str) -> Vec<ArchiveRow> {
-    let mut rows = BTreeMap::<(bool, String), ArchiveRow>::new();
-    for (path, entry) in &archive.entries {
-        let Some(relative) = path.strip_prefix(folder).filter(|path| !path.is_empty()) else {
+    let mut folders = BTreeMap::<String, ArchiveRow>::new();
+    let mut files = Vec::new();
+    for (index, item) in archive.entries.iter().enumerate() {
+        let Some(relative) = item
+            .path
+            .strip_prefix(folder)
+            .filter(|path| !path.is_empty())
+        else {
             continue;
         };
         let (name, directory) = match relative.split_once('/') {
             Some((name, _)) => (name, true),
-            None => (relative, matches!(entry, Entry::Directory)),
+            None => (relative, matches!(item.entry, Entry::Directory)),
         };
-        let row = rows
-            .entry((!directory, name.to_owned()))
+        if !directory {
+            files.push(ArchiveRow {
+                name: name.to_owned(),
+                path: item.path.clone(),
+                directory,
+                index: Some(index),
+                unsafe_path: item.unsafe_path,
+                size: item.entry.size(),
+            });
+            continue;
+        }
+        let row = folders
+            .entry(name.to_owned())
             .or_insert_with(|| ArchiveRow {
                 name: name.to_owned(),
                 path: format!("{folder}{name}"),
                 directory,
+                index: None,
+                unsafe_path: false,
                 size: 0,
             });
-        row.size += entry.size();
+        row.unsafe_path |= item.unsafe_path;
+        row.size += item.entry.size();
     }
-    rows.into_values().collect()
+    files.sort_by(|a, b| a.name.cmp(&b.name).then(a.index.cmp(&b.index)));
+    folders.into_values().chain(files).collect()
+}
+
+fn row_label(row: &ArchiveRow) -> String {
+    let name = if row.name.is_empty() { "/" } else { &row.name };
+    if row.unsafe_path {
+        format!("⚠ {name}")
+    } else {
+        name.to_owned()
+    }
 }
 
 fn archive_view(archive: Arc<Archive>, len: usize) -> impl IntoElement {
     let folder = signal(String::new());
-    let selected = signal(None::<String>);
+    let selected = signal(None::<usize>);
     let count = archive.entries.len();
+    let flagged = archive.entries.iter().any(|item| item.unsafe_path);
+    let titles = archive.clone();
     view()
         .app_class(tw("flex min-h-0 flex-1 flex-col"))
         .child(
@@ -177,21 +220,26 @@ fn archive_view(archive: Arc<Archive>, len: usize) -> impl IntoElement {
                     })
                 }))
                 .child(text(move || {
-                    selected.get().unwrap_or_else(|| folder.with(|folder| {
+                    selected.get().map_or_else(|| folder.with(|folder| {
                         if folder.is_empty() { t("Archive contents") } else { folder.clone() }
-                    }))
+                    }), |index| titles.entries[index].path.clone())
                 }).app_class(tw("min-w-0 flex-1 truncate")))
                 .child(text(tr("{count} entries", &[("count", Value::Int(count as i64))]))
                     .app_class(tw("shrink-0 text-muted-foreground")))
                 .child(text(format_attachment_size(len as u64))
                     .app_class(tw("shrink-0 text-muted-foreground"))),
         )
+        .child(flagged.then(|| {
+            file_surface_notice(t(
+                "Some entry names contain .. or an absolute path. They are marked ⚠ and nothing is extracted.",
+            ))
+        }))
         .child(dynamic(move || {
             let picked = selected.get();
             let path = folder.get();
             untracked(|| {
                 if let Some(picked) = picked {
-                    return archive_entry(&archive, &picked);
+                    return archive_entry(&archive, picked);
                 }
                 let rows = Rc::new(archive_rows(&archive, &path));
                 if rows.is_empty() {
@@ -201,12 +249,14 @@ fn archive_view(archive: Arc<Archive>, len: usize) -> impl IntoElement {
                     let row = &rows[at.index()];
                     let path = row.path.clone();
                     let directory = row.directory;
+                    let index = row.index;
+                    let label = row_label(row);
                     view()
                         .app_class(tw("flex items-center gap-2 border-b border-border/60 px-2 text-xs"))
                         .child(button(
                             ButtonContent::Custom {
-                                label: row.name.clone(),
-                                child: text(row.name.clone()).app_class(tw("truncate")).into_element(),
+                                label: label.clone(),
+                                child: text(label).app_class(tw("truncate")).into_element(),
                             },
                             ButtonVariant::Ghost,
                             ButtonSize::Sm,
@@ -215,7 +265,7 @@ fn archive_view(archive: Arc<Archive>, len: usize) -> impl IntoElement {
                                 if directory {
                                     folder.set(format!("{path}/"));
                                 } else {
-                                    selected.set(Some(path.clone()));
+                                    selected.set(index);
                                 }
                             },
                         ))
@@ -229,8 +279,13 @@ fn archive_view(archive: Arc<Archive>, len: usize) -> impl IntoElement {
         }))
 }
 
-fn archive_entry(archive: &Archive, path: &str) -> AnyElement {
-    let Some(Entry::File { data, range }) = archive.entries.get(path) else {
+fn archive_entry(archive: &Archive, index: usize) -> AnyElement {
+    let Some(Item {
+        path,
+        entry: Entry::File { data, range },
+        ..
+    }) = archive.entries.get(index)
+    else {
         return asset_failure(t("This archive entry is unavailable.")).into_element();
     };
     let bytes = &data[range.clone()];
@@ -300,16 +355,18 @@ fn database_view(db: Arc<Database>, len: usize) -> impl IntoElement {
         .child(view().app_class(tw("flex shrink-0 items-center gap-2 border-b border-border/60 px-3 py-1 text-xs text-muted-foreground"))
             .child(file_surface_button(t("Previous rows"), Icon::ChevronLeft, move || page.get() == 0, move || page.update(|page| *page = page.saturating_sub(1))))
             .child(text(move || {
-                let count = caption.tables[table.get()].count;
+                let table = &caption.tables[table.get()];
+                let count = table.count;
                 let start = page.get() * PAGE_SIZE;
                 let number = crate::i18n::formats();
                 if count == 0 {
                     t("0 rows")
                 } else {
+                    let total = number.decimal(count as f64);
                     tr("{first}–{last} of {count}", &[
                         ("first", Value::Text(number.decimal((start + 1) as f64))),
                         ("last", Value::Text(number.decimal((start + PAGE_SIZE).min(count) as f64))),
-                        ("count", Value::Text(number.decimal(count as f64))),
+                        ("count", Value::Text(if table.count_is_capped() { format!("{total}+") } else { total })),
                     ])
                 }
             }))
@@ -323,11 +380,14 @@ fn database_view(db: Arc<Database>, len: usize) -> impl IntoElement {
 }
 
 fn database_page(db: Arc<Database>, table: usize, page: usize) -> impl IntoElement {
-    let data = signal_with(None::<Option<Rc<Page>>>, SignalEquals::Never);
+    let data = signal_with(None::<Result<Rc<Page>, String>>, SignalEquals::Never);
     watch(async move {
-        let page = background(move || db.page(table, page))
+        let page = guarded(limit(PAGE_LIMIT), move |stop| db.page(table, page, &stop))
             .await
-            .and_then(Result::ok);
+            .map_or_else(
+                || Err(TOO_LONG.to_owned()),
+                |page| page.map_err(|error| error.to_string()),
+            );
         data.try_set(Some(page.map(Rc::new)));
     });
     view()
@@ -336,8 +396,8 @@ fn database_page(db: Arc<Database>, table: usize, page: usize) -> impl IntoEleme
             let data = data.get();
             untracked(|| match data {
                 None => file_surface_loading().into_element(),
-                Some(None) => asset_failure(t("This table is unavailable.")).into_element(),
-                Some(Some(data)) => {
+                Some(Err(message)) => asset_failure(t(&message)).into_element(),
+                Some(Ok(data)) => {
                     preview_table(Some(data.columns.clone()), data.rows.clone()).into_element()
                 }
             })
@@ -400,4 +460,40 @@ fn format_hex(bytes: &[u8], start: usize) -> String {
         }
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::archive::fixtures::tar, *};
+
+    #[test]
+    fn archive_rows_keep_colliding_files_and_mark_traversal_names() {
+        let archive = Archive::open(
+            "a.tar",
+            Arc::new(tar(&[
+                ("dup", b'0', b"first"),
+                ("../up/f", b'0', b"u"),
+                ("dup", b'0', b"second!"),
+                ("sub/x", b'0', b"x"),
+            ])),
+        )
+        .expect("archive");
+        let rows = archive_rows(&archive, "");
+        let listed = rows
+            .iter()
+            .map(|row| (row_label(row), row.directory, row.index, row.size))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            listed,
+            [
+                ("\u{26a0} ..".to_owned(), true, None, 1),
+                ("sub".to_owned(), true, None, 1),
+                ("dup".to_owned(), false, Some(0), 5),
+                ("dup".to_owned(), false, Some(2), 7),
+            ]
+        );
+        let inside = archive_rows(&archive, "../");
+        assert_eq!(inside.len(), 1);
+        assert_eq!(row_label(&inside[0]), "\u{26a0} up");
+    }
 }

@@ -8,10 +8,12 @@
 mod archive;
 mod binary;
 mod font;
+mod font_work;
 mod image;
 mod media;
 mod notebook;
 mod sqlite;
+mod stop;
 
 pub(super) use binary::binary_preview;
 pub use font::FontSpecimen;
@@ -200,11 +202,6 @@ pub(super) fn no_preview(detail: String) -> impl IntoElement {
 #[cfg(not(target_arch = "wasm32"))]
 async fn background<T: Send + 'static>(compute: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     blocking(compute).await.ok()
-}
-
-#[cfg(target_arch = "wasm32")]
-async fn background<T>(compute: impl FnOnce() -> T) -> Option<T> {
-    Some(compute())
 }
 
 pub(super) fn notebook_asset_preview(asset: PreviewAsset) -> impl IntoElement {

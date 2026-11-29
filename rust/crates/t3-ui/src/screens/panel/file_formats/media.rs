@@ -4,7 +4,12 @@ use nsh_core::prelude::*;
 use t3_client::workspace::project_files::assets::AssetReadError;
 use t3_platform::media::MediaSource;
 
-use super::{asset_failure, asset_preview, background, font::FontSpecimen, no_preview};
+use super::{
+    asset_failure, asset_preview,
+    font::FontSpecimen,
+    no_preview,
+    stop::{OPEN_LIMIT, guarded, limit},
+};
 use crate::{
     i18n::{Value, t, tr},
     runtime::tasks::watch,
@@ -76,7 +81,7 @@ impl FileMediaPlatform for NshMedia {
         let directory = data_dir();
         watch(async move {
             #[cfg(not(target_arch = "wasm32"))]
-            let source = background(move || {
+            let source = super::background(move || {
                 directory
                     .and_then(|dir| MediaSource::from_bytes(&dir, format.extension(), &bytes).ok())
             })
@@ -128,11 +133,14 @@ pub(crate) fn font_preview(asset: PreviewAsset) -> impl IntoElement {
     asset_preview(asset, MAX_FONT_BYTES, move |result| match result {
         Ok(bytes) => {
             let specimen = signal_with(None::<Option<Arc<FontSpecimen>>>, SignalEquals::Never);
+            let timed_out = signal(false);
             watch(async move {
-                let decoded = background(move || FontSpecimen::decode(&bytes))
-                    .await
-                    .flatten();
-                specimen.try_set(Some(decoded.map(Arc::new)));
+                let decoded = guarded(limit(OPEN_LIMIT), move |stop| {
+                    FontSpecimen::decode(&bytes, &stop)
+                })
+                .await;
+                timed_out.set(decoded.is_none());
+                specimen.try_set(Some(decoded.flatten().map(Arc::new)));
             });
             let platform = platform.clone();
             view()
@@ -142,6 +150,9 @@ pub(crate) fn font_preview(asset: PreviewAsset) -> impl IntoElement {
                     untracked(|| match decoded {
                         None => file_surface_loading().into_element(),
                         Some(Some(specimen)) => platform.font(specimen),
+                        Some(None) if timed_out.get() => {
+                            no_preview(t("The font took too long to load.")).into_element()
+                        }
                         Some(None) => {
                             no_preview(t("The font is damaged or unsupported.")).into_element()
                         }
