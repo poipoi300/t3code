@@ -5605,6 +5605,7 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "sha2 0.10.9",
+ "sysinfo 0.37.2",
  "t3-cloud",
  "t3-config",
  "t3-contracts",

@@ -1,4 +1,9 @@
-use crate::{Error, Result, background::Clock, worktrees::validate_cleanup_worktree};
+use crate::{
+    Error, Result,
+    background::Clock,
+    occupancy::{ProcessInspector, occupant_of, system_inspector},
+    worktrees::validate_cleanup_worktree,
+};
 use async_trait::async_trait;
 use cap_std::fs::Dir;
 use serde_json::Value;
@@ -86,6 +91,28 @@ pub trait CleanupHost: Send + Sync {
         branch: &str,
     ) -> Result<Option<MergedPullRequest>>;
     async fn invalidate_git_status(&self, project: &t3_git::RepositoryBinding);
+    /// Reads the process table for the occupancy check under the removal permit. Embedders
+    /// replace it to keep tests off the host's real processes.
+    fn process_inspector(&self) -> Arc<dyn ProcessInspector> {
+        Arc::from(system_inspector())
+    }
+}
+/// Refuses while a process still has its working directory, root or an open file inside `path`.
+/// The permit fences T3's writers. This covers what outlives them: a job started in a terminal,
+/// an agent's daemon, a shell opened outside T3.
+async fn refuse_occupied(host: &dyn CleanupHost, path: &Path) -> Result<()> {
+    let inspector = host.process_inspector();
+    let path = path.to_owned();
+    let scan = tokio::task::spawn_blocking(move || occupant_of(inspector.as_ref(), &path));
+    match tokio::time::timeout(Duration::from_secs(30), scan)
+        .await
+        .map_err(|_| Error::Refused("running processes could not be inspected in time"))?
+        .map_err(|_| Error::Service)?
+    {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => Err(Error::Refused("a running process is using the checkout")),
+        Err(_) => Err(Error::Refused("running processes could not be inspected")),
+    }
 }
 async fn cleanup_repository(
     host: &dyn CleanupHost,
@@ -1042,6 +1069,7 @@ impl StorageCleanup {
             }
             // Revalidate both pinned handles. Remove exactly this registration.
             check_branch(&git, &branch.0).await?;
+            refuse_occupied(self.host.as_ref(), path).await?;
             let mut args = vec!["worktree", "remove"];
             if force {
                 args.push("--force");
@@ -1171,6 +1199,7 @@ impl StorageCleanup {
         if pending_checkout_work(&latest, path) {
             return Err(Error::Refused("thread deletion is still pending"));
         }
+        refuse_occupied(self.host.as_ref(), path).await?;
         let removal_path = path.to_owned();
         tokio::task::spawn_blocking(move || {
             let _lease = lease;

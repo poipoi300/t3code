@@ -29,6 +29,7 @@ getrandom = "0.3"
 hex = "0.4"
 tempfile = "3"
 dunce = "1"
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 cap-std = "3.4.6"
 cap-fs-ext = "3.4.6"
 regex = "1"

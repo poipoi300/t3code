@@ -8,7 +8,12 @@ use std::{
     },
 };
 use t3_contracts::{orchestration_v2::OrchestrationV2ThreadShell, settings::*};
-use t3_host::{Result, background::Clock, storage_cleanup::*};
+use t3_host::{
+    Result,
+    background::Clock,
+    occupancy::{Hold, Occupant, ProcessInspector},
+    storage_cleanup::*,
+};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 struct Time(AtomicI64);
 impl Clock for Time {
@@ -16,7 +21,20 @@ impl Clock for Time {
         self.0.load(Ordering::SeqCst)
     }
 }
+/// The process table: no process holds anything until a test sets `occupant`.
+#[derive(Default)]
+struct Processes {
+    occupant: std::sync::Mutex<Option<Occupant>>,
+    scans: std::sync::Mutex<Vec<std::path::PathBuf>>,
+}
+impl ProcessInspector for Processes {
+    fn find_occupant(&self, folder: &Path) -> std::io::Result<Option<Occupant>> {
+        self.scans.lock().unwrap().push(folder.into());
+        Ok(self.occupant.lock().unwrap().clone())
+    }
+}
 struct Host {
+    processes: Arc<Processes>,
     state: Mutex<CleanupSnapshot>,
     lease: Arc<Mutex<()>>,
     open_terminal_on_lease: AtomicBool,
@@ -98,9 +116,13 @@ impl CleanupHost for Host {
         Ok(self.pull_request.lock().await.clone())
     }
     async fn invalidate_git_status(&self, _: &t3_git::RepositoryBinding) {}
+    fn process_inspector(&self) -> Arc<dyn ProcessInspector> {
+        self.processes.clone()
+    }
 }
 fn host() -> Arc<Host> {
     Arc::new(Host {
+        processes: Default::default(),
         state: Mutex::new(CleanupSnapshot {
             settings: ServerSettings::default(),
             threads: vec![],
@@ -1817,4 +1839,76 @@ async fn automatic_requests_during_removal_publish_one_followup() {
     stop.send(()).unwrap();
     worker.await.unwrap();
     assert!(reports.try_recv().is_err());
+}
+
+fn job() -> Occupant {
+    Occupant {
+        pid: 4242,
+        hold: Hold::OpenFile,
+        path: "/somewhere/build.log".into(),
+    }
+}
+
+#[tokio::test]
+async fn a_process_inside_a_git_checkout_keeps_it_until_the_process_is_gone() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_, path, host, service) = linked_repository(temp.path()).await;
+    *host.processes.occupant.lock().unwrap() = Some(job());
+    let kept = service.run_now().await.unwrap();
+    assert!(path.exists());
+    assert!(
+        kept.entries
+            .iter()
+            .any(|entry| entry.reason == "A running process is using the checkout"),
+        "{:?}",
+        kept.entries.iter().map(|e| &e.reason).collect::<Vec<_>>()
+    );
+    // The scan ran under the permit on the canonical checkout, once, right before the removal.
+    assert_eq!(
+        *host.processes.scans.lock().unwrap(),
+        [dunce::canonicalize(&path).unwrap()]
+    );
+    *host.processes.occupant.lock().unwrap() = None;
+    let removed = service.run_now().await.unwrap();
+    assert_eq!(removed.counts.removed, WireNumber::Finite(1.into()));
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn a_process_inside_a_scratch_folder_keeps_it_until_the_process_is_gone() {
+    let temp = tempfile::tempdir().unwrap();
+    let scratch = temp.path().join("scratch");
+    let path = scratch.join("quiet-otter");
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::write(path.join("notes.md"), "scratch\n").unwrap();
+    let host = host();
+    {
+        let mut state = host.state.lock().await;
+        let mut thread = shell(&path);
+        thread.branch = None;
+        state.project_roots.push(scratch.clone());
+        state.threads.push(CleanupThread {
+            shell: thread,
+            deleted: false,
+            project_path: Some(scratch.clone()),
+        });
+        state.settings.storage_cleanup.worktree_after_days = Some(1);
+        state.settings.storage_cleanup.worktree_keep_when = WorktreeKeepWhen::TrackedChanges;
+    }
+    let service = StorageCleanup::new(
+        temp.path().join("userdata"),
+        host.clone(),
+        Arc::new(Time(AtomicI64::new(NOW))),
+    );
+    *host.processes.occupant.lock().unwrap() = Some(job());
+    let kept = service.run_now().await.unwrap();
+    assert!(path.join("notes.md").exists());
+    assert!(
+        kept.entries
+            .iter()
+            .any(|entry| entry.reason == "A running process is using the checkout")
+    );
+    *host.processes.occupant.lock().unwrap() = None;
+    service.run_now().await.unwrap();
+    assert!(!path.exists());
 }

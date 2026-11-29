@@ -8,6 +8,7 @@ pub mod environment_theme;
 pub mod guest;
 pub mod keep_awake;
 pub mod npm_release;
+pub mod occupancy;
 pub mod pinned_runtime;
 pub mod policy;
 pub mod policy_templates;
