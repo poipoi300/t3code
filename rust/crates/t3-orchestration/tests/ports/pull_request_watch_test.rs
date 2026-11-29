@@ -622,6 +622,58 @@ mod reactor {
         Ok(())
     }
 
+    /// The TypeScript reactor logs every watch ending at info, so a merge or a stopped watch is
+    /// not a warning. The two Rust sites are the sweep's drop of a watch that is gone and `end`.
+    #[tokio::test]
+    async fn watch_endings_are_logged_at_info_not_warn() -> Result<()> {
+        use super::super::captured_logs::Logged;
+        let logged = Logged::default();
+        let _guard = logged.install();
+
+        let harness = Harness::new(None, false);
+        let mut merged = link(1, false);
+        merged["snapshot"] = json!({"state":"merged","title":"Review","headBranch":"feature","baseBranch":"main","isDraft":false,"updatedAt":TEST_TIME,"syncedAt":TEST_TIME,"mergedAt":TEST_TIME});
+        seed(&harness, "merged-thread", vec![merged]).await?;
+        let (first, _) = reactor(&harness, Arc::new(backend()));
+        first.sweep().await?;
+        first.shutdown().await;
+
+        let harness = Harness::new(None, false);
+        seed(&harness, "thread", vec![link(1, false)]).await?;
+        let (second, _) = reactor(&harness, Arc::new(backend()));
+        second.sweep().await?;
+        let mut thread = json!(
+            harness
+                .reader
+                .thread(ThreadId("thread".into()))
+                .await?
+                .unwrap()
+        );
+        thread["pullRequests"] = json!([]);
+        harness.sink.commit(CommitRequest { receipt: None, decision: Decision { events: vec![serde_json::from_value(json!({"id":"watch:thread:unlinked","threadId":"thread","type":"thread.metadata-updated","occurredAt":TEST_TIME,"payload":thread}))?], ..Default::default() }, guard: CommitGuard::None }).await?;
+        second.sweep().await?;
+        second.shutdown().await;
+
+        let lines = logged.lines();
+        let ended: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("pull request watch ended"))
+            .collect();
+        for reason in ["merged", "stopped"] {
+            assert!(
+                ended
+                    .iter()
+                    .any(|line| line.contains(&format!("\"reason\":\"{reason}\""))),
+                "no `{reason}` ending was logged: {lines:?}"
+            );
+        }
+        assert!(
+            ended.iter().all(|line| line.starts_with("INFO")),
+            "a normal ending was logged above info: {ended:?}"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn watch_reactor_terminal_detail_wins_over_activity_errors_and_snapshots_end_without_reads()
     -> Result<()> {

@@ -142,3 +142,207 @@ pub enum Error {
         detail: String,
     },
 }
+
+impl Error {
+    /// What a log line may say about this error.
+    ///
+    /// Log lines reach stderr, files and, when configured, an OTLP exporter, and the telemetry
+    /// layer only scrubs credential-shaped text. Several variants carry text that came from
+    /// stored rows, a provider, a forge or the user: a Serde error quotes the value it rejected
+    /// (`invalid type: string "..."`), and most `detail` and `reason` strings wrap another error's
+    /// text. Those variants log their kind, and for JSON the category with its position, never
+    /// the text. Persisted rows and clients still receive the full error; only logging is bounded.
+    pub fn loggable(&self) -> Loggable<'_> {
+        Loggable(self)
+    }
+}
+
+/// How a background task ended badly, without the panic message: a panic's text is whatever the
+/// panicking code formatted, which can quote a stored value.
+pub fn task_failure(error: &tokio::task::JoinError) -> &'static str {
+    if error.is_panic() {
+        "the task panicked"
+    } else {
+        "the task was cancelled"
+    }
+}
+
+/// The log-safe rendering of an [`Error`]; see [`Error::loggable`]. The match is exhaustive on
+/// purpose: a new variant must be classified before it can be logged.
+pub struct Loggable<'a>(&'a Error);
+
+fn sql(
+    error: &t3_persistence::rusqlite::Error,
+    f: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
+    match error {
+        // SQLite's own message names a table and column, never a bound value.
+        t3_persistence::rusqlite::Error::SqliteFailure(failure, message) => match message {
+            Some(message) => write!(f, "SQLite error {:?}: {message}", failure.code),
+            None => write!(f, "SQLite error {:?}", failure.code),
+        },
+        // Conversion failures wrap the decoder's error, which can quote the stored value.
+        _ => f.write_str("SQLite error"),
+    }
+}
+
+impl std::fmt::Display for Loggable<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Error::Persistence(t3_persistence::Error::Sqlite(error)) => sql(error, f),
+            Error::Persistence(error @ t3_persistence::Error::Io(_)) => {
+                write!(f, "persistence: {error}")
+            }
+            Error::Persistence(_) => f.write_str("persistence error"),
+            Error::Sql(error) => sql(error, f),
+            Error::Json(error) => {
+                use serde_json::error::Category;
+                let category = match error.classify() {
+                    Category::Io => "read",
+                    Category::Syntax => "syntax",
+                    Category::Data => "data",
+                    Category::Eof => "end-of-input",
+                };
+                write!(f, "JSON {category} error")?;
+                // `from_value` has no text to point into and reports line 0.
+                if error.line() > 0 {
+                    write!(f, " at line {} column {}", error.line(), error.column())?;
+                }
+                Ok(())
+            }
+            Error::Io(error) => write!(f, "I/O error ({})", error.kind()),
+            Error::Decode { entity, .. } => write!(f, "invalid persisted {entity}"),
+            Error::Rejected { command_id, .. } => write!(f, "command {command_id:?} rejected"),
+            Error::CallerRefused { refusal, .. } => {
+                write!(f, "command refused ({})", refusal.code())
+            }
+            Error::ThreadNotFound(thread) => write!(f, "thread {thread:?} not found"),
+            Error::Stale => f.write_str("stale commit guard"),
+            Error::LeaseLost {
+                effect_id,
+                worker_id,
+            } => write!(
+                f,
+                "effect {effect_id} no longer belongs to worker {worker_id}"
+            ),
+            Error::Unsupported(operation) => write!(f, "unsupported operation: {operation}"),
+            Error::Cancelled => f.write_str("operation cancelled"),
+            Error::Lagged => f.write_str("event subscriber lagged; resnapshot required"),
+            Error::Provider(_) => f.write_str("provider error"),
+            Error::RuntimeResponse(_) => f.write_str("runtime request response failed"),
+            Error::ProviderTurnControl(_) => f.write_str("provider turn control failed"),
+            Error::PullRequestHost(error) => f.write_str(match error {
+                PullRequestHostError::Failed {
+                    transient: true, ..
+                } => "pull request host failed (transient)",
+                PullRequestHostError::Failed { .. } => "pull request host failed",
+                PullRequestHostError::RateLimited { .. } => "pull request host rate limited",
+                PullRequestHostError::NotFound { .. } => "pull request not found",
+                PullRequestHostError::Permanent { .. } => "pull request host refused",
+            }),
+            Error::StopWorkflow(_) => f.write_str("stop workflow failed"),
+            Error::ForceStopThread(_) => f.write_str("force stop failed"),
+            Error::Service { operation, .. } => write!(f, "service {operation} failed"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STORED: &str = "a harmless example sentence";
+
+    fn json_data_error() -> serde_json::Error {
+        serde_json::from_value::<bool>(serde_json::json!(STORED)).unwrap_err()
+    }
+
+    /// The premise of the review's R2: Serde quotes the value it rejected.
+    #[test]
+    fn the_serde_text_the_log_must_not_carry_quotes_the_stored_value() {
+        assert!(json_data_error().to_string().contains(STORED));
+    }
+
+    #[test]
+    fn variants_that_carry_text_log_their_kind_and_never_the_text() {
+        let errors = [
+            Error::Json(json_data_error()),
+            Error::Decode {
+                entity: "thing",
+                detail: STORED.into(),
+            },
+            Error::Rejected {
+                command_id: CommandId("command".into()),
+                reason: STORED.into(),
+            },
+            Error::Service {
+                operation: "operation",
+                detail: STORED.into(),
+            },
+            Error::PullRequestHost(PullRequestHostError::Failed {
+                transient: true,
+                detail: STORED.into(),
+            }),
+            Error::PullRequestHost(PullRequestHostError::RateLimited {
+                retry_at: None,
+                detail: STORED.into(),
+            }),
+            Error::PullRequestHost(PullRequestHostError::NotFound {
+                detail: STORED.into(),
+            }),
+            Error::PullRequestHost(PullRequestHostError::Permanent {
+                detail: STORED.into(),
+            }),
+            Error::Provider(crate::provider::ProviderError::Operation {
+                operation: crate::provider::ProviderOperation::Open,
+                detail: STORED.into(),
+            }),
+            Error::CallerRefused {
+                command_id: CommandId("command".into()),
+                refusal: CallerRefusal::OutsideLink {
+                    label: STORED.into(),
+                },
+            },
+            Error::Sql(t3_persistence::rusqlite::Error::FromSqlConversionFailure(
+                0,
+                t3_persistence::rusqlite::types::Type::Text,
+                Box::new(json_data_error()),
+            )),
+        ];
+        for error in errors {
+            let text = error.loggable().to_string();
+            assert!(!text.contains(STORED), "{error:?} logs {text:?}");
+            assert!(!text.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_json_error_logs_its_category_and_position() {
+        assert_eq!(
+            Error::Json(json_data_error()).loggable().to_string(),
+            "JSON data error"
+        );
+        let syntax = serde_json::from_str::<serde_json::Value>("{\n  oops").unwrap_err();
+        assert_eq!(
+            Error::Json(syntax).loggable().to_string(),
+            "JSON syntax error at line 2 column 3"
+        );
+    }
+
+    #[test]
+    fn errors_without_stored_text_keep_their_wording() {
+        assert_eq!(
+            Error::Cancelled.loggable().to_string(),
+            "operation cancelled"
+        );
+        assert_eq!(
+            Error::Service {
+                operation: "checkpoint",
+                detail: STORED.into()
+            }
+            .loggable()
+            .to_string(),
+            "service checkpoint failed"
+        );
+    }
+}

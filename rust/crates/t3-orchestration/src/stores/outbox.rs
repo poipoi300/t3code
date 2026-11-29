@@ -8,7 +8,7 @@ use t3_contracts::base_schemas::{CommandId, ThreadId};
 use t3_persistence::rusqlite::{Connection, OptionalExtension, Row, params};
 
 const COLUMNS: &str = "effect_id, command_id, thread_id, payload_json, status, attempt_count, \
-    available_at, lease_owner, created_at, updated_at, completed_at, last_error";
+    available_at, lease_owner, created_at, updated_at, completed_at, last_error, effect_type";
 pub const PRUNE_BATCH_SIZE: usize = 500;
 pub const SETTLED_EFFECT_RETENTION: std::time::Duration =
     std::time::Duration::from_secs(7 * 24 * 60 * 60);
@@ -192,7 +192,22 @@ const PRUNE: &str = "DELETE FROM orchestration_v2_effect_outbox WHERE rowid IN (
 pub struct UndecodableEffect {
     pub effect_id: String,
     pub thread_id: ThreadId,
-    pub detail: String,
+    /// The stored `effect_type` when it is a short identifier, so the log can name what the row
+    /// was meant to be without quoting arbitrary stored text.
+    pub effect_type: String,
+    /// Why decoding failed, as [`Error::loggable`] words it: no stored text. A Serde error
+    /// quotes the value it rejected, so the error's own text never reaches this struct.
+    pub summary: String,
+}
+
+/// A stored `effect_type` that is safe to log: a short run of identifier characters.
+fn loggable_effect_type(stored: &str) -> String {
+    let plain = !stored.is_empty()
+        && stored.len() <= 64
+        && stored
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
+    if plain { stored } else { "unrecognized" }.to_owned()
 }
 
 /// The decodable claim, if any, plus the claimed rows that could not be decoded.
@@ -205,6 +220,7 @@ pub struct Claim {
 struct RawEffect {
     id: String,
     thread_id: String,
+    effect_type: String,
     decoded: Result<EffectRow>,
 }
 
@@ -221,6 +237,7 @@ fn decode(row: &Row<'_>) -> t3_persistence::rusqlite::Result<RawEffect> {
     let updated_at = row.get(9)?;
     let completed_at = row.get(10)?;
     let last_error = row.get(11)?;
+    let effect_type: String = row.get(12)?;
     let decoded = (|| {
         Ok(EffectRow {
             id: id.clone(),
@@ -240,6 +257,7 @@ fn decode(row: &Row<'_>) -> t3_persistence::rusqlite::Result<RawEffect> {
     Ok(RawEffect {
         id,
         thread_id,
+        effect_type,
         decoded,
     })
 }
@@ -322,7 +340,8 @@ pub fn claim_next_reporting(db: &Connection, options: &ClaimOptions, now: &str) 
             Err(error) => claim.undecodable.push(UndecodableEffect {
                 effect_id: raw.id,
                 thread_id: ThreadId(raw.thread_id),
-                detail: error.to_string(),
+                effect_type: loggable_effect_type(&raw.effect_type),
+                summary: error.loggable().to_string(),
             }),
         }
     }

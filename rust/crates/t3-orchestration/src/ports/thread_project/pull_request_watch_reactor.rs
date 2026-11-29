@@ -287,11 +287,11 @@ impl PullRequestWatchReactor {
                     _ = cadence.tick() => {
                         if let Err(error) = reactor.sweep().await
                             && !matches!(error, Error::Cancelled) {
-                            tracing::warn!("pull request watch sweep failed: {error}");
+                            tracing::warn!("pull request watch sweep failed: {}", error.loggable());
                         }
                         if let Err(error) = reactor.scope.run(reactor.follow_changes()).await
                             && !matches!(error, Error::Cancelled) {
-                            tracing::warn!("pull request watch feeds failed: {error}");
+                            tracing::warn!("pull request watch feeds failed: {}", error.loggable());
                         }
                     },
                 }
@@ -340,7 +340,7 @@ impl PullRequestWatchReactor {
                 Ok(changes) => changes,
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(error) => {
-                    tracing::warn!("pull request watch feed unavailable: {error}");
+                    tracing::warn!("pull request watch feed unavailable: {}", error.loggable());
                     continue;
                 }
             };
@@ -372,7 +372,7 @@ impl PullRequestWatchReactor {
                             };
                             if let Err(error) = result {
                                 if matches!(error, Error::Cancelled) { break; }
-                                tracing::warn!("pull request watch change read failed: {error}");
+                                tracing::warn!("pull request watch change read failed: {}", error.loggable());
                             }
                         }
                     }
@@ -451,7 +451,7 @@ impl PullRequestWatchReactor {
                         if matches!(error, Error::Cancelled) {
                             return Err(error);
                         }
-                        tracing::warn!("pull request watch stop failed: {error}");
+                        tracing::warn!("pull request watch stop failed: {}", error.loggable());
                     } else {
                         let reason = if target
                             .link
@@ -482,7 +482,7 @@ impl PullRequestWatchReactor {
                 .collect();
             for key in stale {
                 if let Some(life) = cache.lives.remove(&key) {
-                    tracing::warn!(
+                    tracing::info!(
                         "pull request watch ended: {}",
                         life.ended(
                             "stopped",
@@ -535,7 +535,7 @@ impl PullRequestWatchReactor {
                             Ok(host) => host,
                             Err(Error::PullRequestHost(PullRequestHostError::RateLimited { .. })) => return Ok(Vec::new()),
                             Err(Error::Cancelled) => return Err(Error::Cancelled),
-                            Err(error) => { tracing::warn!("pull request watch fingerprint failed: {error}"); None },
+                            Err(error) => { tracing::warn!("pull request watch fingerprint failed: {}", error.loggable()); None },
                         };
                         if changed && let Some(host) = &host {
                             let previous = reactor.cache.lock().await.reads.get(&group.key).cloned();
@@ -555,8 +555,13 @@ impl PullRequestWatchReactor {
             match read.await {
                 Ok(Ok(wakes)) => held.extend(wakes),
                 Ok(Err(Error::Cancelled)) => return Err(Error::Cancelled),
-                Ok(Err(error)) => tracing::warn!("pull request watch check failed: {error}"),
-                Err(error) => tracing::error!("pull request watch task failed: {error}"),
+                Ok(Err(error)) => {
+                    tracing::warn!("pull request watch check failed: {}", error.loggable())
+                }
+                Err(error) => tracing::error!(
+                    "pull request watch task failed: {}",
+                    crate::error::task_failure(&error)
+                ),
             }
         }
         self.send_held(held).await
@@ -579,7 +584,7 @@ impl PullRequestWatchReactor {
             .lives
             .remove(&life_key(target))
             .unwrap_or_else(|| WatchLife::new(target));
-        tracing::warn!(
+        tracing::info!(
             "pull request watch ended: {}",
             life.ended(
                 reason,
@@ -640,7 +645,7 @@ impl PullRequestWatchReactor {
                     return Err(error);
                 }
                 landed = false;
-                tracing::warn!("pull request watch ending failed: {error}");
+                tracing::warn!("pull request watch ending failed: {}", error.loggable());
             }
         }
         if landed {
@@ -728,7 +733,7 @@ impl PullRequestWatchReactor {
                         if matches!(error, Error::Cancelled) {
                             return Err(error);
                         }
-                        tracing::warn!("pull request watch stop failed: {error}");
+                        tracing::warn!("pull request watch stop failed: {}", error.loggable());
                     } else {
                         self.end(&target, "merged").await;
                     }
@@ -819,7 +824,7 @@ impl PullRequestWatchReactor {
                     if matches!(error, Error::Cancelled) {
                         return Err(error);
                     }
-                    tracing::warn!("pull request watch update failed: {error}");
+                    tracing::warn!("pull request watch update failed: {}", error.loggable());
                 }
             } else {
                 let wake = pull_request_watch_message(
@@ -864,7 +869,10 @@ impl PullRequestWatchReactor {
             other => {
                 self.cache.lock().await.tails.remove(key);
                 if let Err(error) = other {
-                    tracing::warn!("pull request watch comment pagination failed: {error}");
+                    tracing::warn!(
+                        "pull request watch comment pagination failed: {}",
+                        error.loggable()
+                    );
                 }
                 Ok(None)
             }
@@ -1050,7 +1058,7 @@ impl PullRequestWatchReactor {
                         return Err(error);
                     }
                     self.cache.lock().await.reads.remove(&item.key);
-                    tracing::warn!("pull request watch update failed: {error}");
+                    tracing::warn!("pull request watch update failed: {}", error.loggable());
                 } else {
                     self.woke(&item.target).await;
                     if let Some(reason) = item.reason {

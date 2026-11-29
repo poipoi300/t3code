@@ -30,6 +30,8 @@ mod attachment_claims_test;
 mod background_work_stop_integration_test;
 #[path = "ports/bounded_snapshot_transport_test.rs"]
 mod bounded_snapshot_transport_test;
+#[path = "ports/captured_logs.rs"]
+mod captured_logs;
 #[path = "ports/checkpoint_capture_service_test.rs"]
 mod checkpoint_capture_service_test;
 #[path = "ports/checkpoint_diff_query_test.rs"]

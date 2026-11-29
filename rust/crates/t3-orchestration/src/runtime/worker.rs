@@ -233,7 +233,7 @@ impl EffectWorker {
 
     async fn daemon_delay(&self, max_titles: Option<i64>) -> Duration {
         self.wake_delay(max_titles).await.unwrap_or_else(|error| {
-            tracing::warn!("effect worker deadline read failed: {error}");
+            tracing::warn!("effect worker deadline read failed: {}", error.loggable());
             self.0.options.liveness_poll_interval
         })
     }
@@ -303,10 +303,11 @@ impl EffectWorker {
             .await?;
         for skipped in claim.undecodable {
             tracing::error!(
-                "effect worker could not decode claimed effect {} for {:?}: {}",
+                "effect worker could not decode claimed effect {} ({}) for {:?}: {}",
                 skipped.effect_id,
+                skipped.effect_type,
                 skipped.thread_id,
-                skipped.detail
+                skipped.summary
             );
         }
         let row = claim.effect;
@@ -406,8 +407,9 @@ impl EffectWorker {
                     };
                     if let Err(hook_error) = hook {
                         tracing::error!(
-                            "effect worker failure handler failed for {}: {hook_error}",
-                            row.id
+                            "effect worker failure handler failed for {}: {}",
+                            row.id,
+                            hook_error.loggable()
                         );
                     }
                 }

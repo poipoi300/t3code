@@ -25,6 +25,8 @@ use t3_persistence::rusqlite::{Transaction, params};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use super::captured_logs::Logged;
+
 struct Projection;
 
 impl ProjectionWriter for Projection {
@@ -665,6 +667,78 @@ async fn undecodable_claim_stays_owned_and_blocks_only_its_lane_while_worker_exe
     );
     worker.shutdown().await
 }
+/// The review's R2. A stored payload this build cannot decode makes Serde quote the rejected
+/// value in its error text, and the log line used to carry that text to every log sink. It
+/// names the effect, its type and the kind of failure, and never the stored text.
+#[tokio::test]
+async fn an_undecodable_effect_is_logged_without_its_stored_text() -> Result<()> {
+    const STORED: &str = "stored secret sentence";
+    let logged = Logged::default();
+    let _guard = logged.install();
+    let fixture = TestDatabase::temporary()?;
+    let worker = worker(
+        &fixture,
+        Arc::new(SelectiveFailure {
+            cancelled: false,
+            broken_hook: false,
+        }),
+        Arc::new(ManualClock::new(TEST_TIME)),
+        OutboxSignals::default(),
+        WorkerOptions {
+            worker_id: "poison-worker".into(),
+            ..Default::default()
+        },
+    );
+    enqueue(
+        &fixture,
+        vec![pending(
+            "poison",
+            "poisoned-thread",
+            EffectRequest::CleanupPreviews,
+        )],
+    )
+    .await?;
+    fixture
+        .stores
+        .transaction(|tx| {
+            tx.execute(
+                "UPDATE orchestration_v2_effect_outbox SET payload_json=?1 WHERE effect_id='poison'",
+                [serde_json::json!({ "type": STORED }).to_string()],
+            )?;
+            Ok(())
+        })
+        .await?;
+    // The premise: Serde's own text for this payload quotes the stored value.
+    let decode = fixture
+        .stores
+        .read(|db| Ok(outbox::get(db, "poison").expect_err("the payload cannot decode")))
+        .await?;
+    assert!(decode.to_string().contains(STORED), "{decode}");
+
+    assert!(!worker.run_once(ClaimOptions::default()).await?);
+    let lines = logged.lines();
+    let claim: Vec<_> = lines
+        .iter()
+        .filter(|line| line.contains("could not decode claimed effect"))
+        .collect();
+    assert_eq!(claim.len(), 1, "{lines:?}");
+    let claim = claim[0];
+    assert!(
+        lines.iter().all(|line| !line.contains(STORED)),
+        "stored text reached the log: {lines:?}"
+    );
+    assert!(claim.starts_with("ERROR"), "{claim}");
+    for fact in [
+        "poison",
+        "preview.cleanup",
+        "poisoned-thread",
+        "JSON data error",
+    ] {
+        assert!(claim.contains(fact), "{fact} missing from {claim}");
+    }
+    worker.shutdown().await
+}
+
 #[async_trait]
 impl EffectExecutor for AlwaysFails {
     async fn execute(&self, _: EffectRow, _: CancellationToken) -> Result<()> {
