@@ -102,8 +102,13 @@ impl FileViewerService for FakeViewer {
 fn asset_path(resource: &AssetResource) -> Option<&str> {
     match resource {
         AssetResource::WorkspaceFile { path, .. } => Some(&path.0),
-        // The fixture accepts host-only grants only for paths explicitly outside its workspace.
-        AssetResource::MediaFile { path, .. } if !path.0.starts_with("/repo/") => Some(&path.0),
+        AssetResource::MediaFile { path, .. }
+            if !path.0.starts_with("/repo/")
+                || t3_client::workspace::project_files::preview::is_workspace_audio_preview_path(&path.0)
+                || t3_client::workspace::project_files::preview::is_workspace_video_preview_path(&path.0) =>
+        {
+            Some(&path.0)
+        }
         AssetResource::Attachment { attachment_id, .. } => Some(&attachment_id.0),
         _ => None,
     }

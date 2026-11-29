@@ -337,3 +337,17 @@ fn file_assets_without_file_access_never_mint() {
     );
     assert_eq!(subscribes(&server, "assets.createUrl"), 0);
 }
+
+#[test]
+fn bounded_file_reads_do_not_mint_without_filesystem_access() {
+    use t3_client::workspace::project_files::assets::AssetReadError;
+
+    let mut h = Harness::new("env");
+    let (runtime, server) = setup(&mut h);
+    grant(&runtime, &["orchestration:read"]);
+    let read = runtime
+        .project_files()
+        .asset_bytes(&environment("env"), workspace_image(), 4, None);
+    assert_eq!(h.run(read), Err(AssetReadError::Unavailable));
+    assert_eq!(subscribes(&server, "assets.createUrl"), 0);
+}

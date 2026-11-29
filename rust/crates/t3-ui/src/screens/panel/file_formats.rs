@@ -5,14 +5,21 @@
 //! Dropped: `contain-strict`, `backdrop-blur` on the sticky header (no NSH form),
 //! `scrollbar-gutter-both`, `whitespace-pre*`/`break-words` (NSH text keeps newlines and wraps).
 
+mod archive;
 mod binary;
+mod font;
 mod image;
+mod media;
 mod notebook;
+mod sqlite;
 
 pub(super) use binary::binary_preview;
+pub use font::FontSpecimen;
 pub(super) use image::image_preview;
+pub use media::{FileMediaPlatform, FileMediaRuntime, PlaybackKind};
+pub(super) use media::{font_preview, playback_preview};
 
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use nsh_core::prelude::*;
 use t3_client::workspace::project_files::{
@@ -51,9 +58,13 @@ fn count_label(count: usize, one: &str, many: &str) -> String {
 /// header row and virtualised body rows with a row number gutter. Parsed once per read.
 pub fn delimited_table_preview(source: &str, delimiter: char) -> impl IntoElement {
     let parsed = parse_delimited_preview(source, delimiter, TABLE_LIMITS);
-    let columns = parsed.rows.iter().map(Vec::len).max().unwrap_or(0);
     let mut rows = parsed.rows;
     let header = (!rows.is_empty()).then(|| rows.remove(0));
+    preview_table(header, rows)
+}
+
+fn preview_table(header: Option<Vec<String>>, rows: Vec<Vec<String>>) -> impl IntoElement {
+    let columns = header.iter().chain(&rows).map(Vec::len).max().unwrap_or(0);
     let rows = Rc::new(rows);
     let count = rows.len();
     let width = ROW_HEADER_WIDTH + columns as f32 * COLUMN_WIDTH;
@@ -142,20 +153,23 @@ fn file_surface_notice(message: String) -> impl IntoElement {
         .child(text(message))
 }
 
-/// Port of NotebookPreview, from the notebook's text as the server read it.
+/// Load a signed asset under the viewer's lifetime.
 pub(super) fn asset_preview(
     asset: PreviewAsset,
     limit: usize,
-    render: impl Fn(Result<Rc<Vec<u8>>, AssetReadError>) -> AnyElement + 'static,
+    render: impl Fn(Result<Arc<Vec<u8>>, AssetReadError>) -> AnyElement + 'static,
 ) -> impl IntoElement {
-    let result = signal(None::<Result<Rc<Vec<u8>>, AssetReadError>>);
+    let result = signal_with(
+        None::<Result<Arc<Vec<u8>>, AssetReadError>>,
+        SignalEquals::Never,
+    );
     let read =
         asset
             .viewer
             .0
             .asset_bytes(&asset.environment, asset.resource, limit, asset.revision);
     crate::runtime::tasks::watch(async move {
-        result.try_set(Some(read.await.map(Rc::new)));
+        result.try_set(Some(read.await.map(Arc::new)));
     });
     view()
         .app_class(tw("flex min-h-0 flex-1 flex-col overflow-hidden"))
@@ -172,6 +186,25 @@ fn asset_failure(message: String) -> impl IntoElement {
     view()
         .app_class(tw("flex min-h-0 flex-1 items-center justify-center px-6 text-center text-xs leading-relaxed text-destructive"))
         .child(text(message))
+}
+
+pub(super) fn no_preview(detail: String) -> impl IntoElement {
+    view()
+        .app_class(tw(
+            "flex min-h-0 flex-1 flex-col items-center justify-center gap-1 px-6 text-center",
+        ))
+        .child(text(t("No preview for this file")).app_class(tw("text-sm font-medium")))
+        .child(text(detail).app_class(tw("text-xs text-muted-foreground")))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn background<T: Send + 'static>(compute: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    blocking(compute).await.ok()
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn background<T>(compute: impl FnOnce() -> T) -> Option<T> {
+    Some(compute())
 }
 
 pub(super) fn notebook_asset_preview(asset: PreviewAsset) -> impl IntoElement {

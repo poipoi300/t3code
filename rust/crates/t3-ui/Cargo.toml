@@ -31,6 +31,12 @@ two-face = { version = "0.4.5", default-features = false, features = ["syntect-f
 # format the web annotation contract attaches. Versions already in nsh's dependency tree.
 zune-jpeg = "0.5"
 png = "0.17"
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+zip = { version = "9.5.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+rusqlite = { version = "0.40", features = ["bundled", "serialize", "hooks", "limits"] }
+thiserror = "2"
+ttf-parser = "0.25"
 
 # The client's network and storage runtime on native hosts (`runtime/client.rs`).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

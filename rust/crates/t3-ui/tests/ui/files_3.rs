@@ -314,7 +314,7 @@ fn a_binary_file_above_the_preview_cap_is_refused() {
             // Without the platform cap, this incomplete response is a load error.
             stream
                 .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 1048577\r\nConnection: close\r\n\r\n",
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 52428801\r\nConnection: close\r\n\r\n",
                 )
                 .expect("oversized length response");
         });
@@ -325,7 +325,7 @@ fn a_binary_file_above_the_preview_cap_is_refused() {
             viewport,
             Root::new::<LargeBinaryCase>(move || BinaryEndpoint { port }),
         );
-        let notice = app.wait_for("text:Preview limited to files under 1 MB.");
+        let notice = app.wait_for("text:Preview limited to files under 50 MB.");
         drop(app);
         std::fs::remove_dir_all(dir).expect("remove fixture data");
         notice.expect("platform cap notice");
@@ -581,4 +581,182 @@ fn notebook_paging_keeps_the_first_raster_mounted() {
             0
         );
     }
+}
+
+#[component]
+fn RefusedAudioCase() -> impl IntoElement {
+    provide_context(t3_ui::screens::panel::file_formats::FileMediaRuntime(
+        Rc::new(NoPlayback),
+    ));
+    let mut setup = asset_case("sound.wav", Vec::new());
+    setup.viewer.asset_loader = Some(Rc::new(|limit| {
+        assert_eq!(limit, 12 * 1024 * 1024);
+        async { Err(AssetReadError::Unavailable) }.boxed_local()
+    }));
+    surface_fixture(setup)
+}
+
+#[test]
+fn a_refused_audio_asset_shows_a_load_failure() {
+    let mut app = start_root(DESKTOP, Root::of::<RefusedAudioCase>());
+    app.wait_for("text:Unable to load audio.")
+        .expect("signed asset refusal");
+}
+
+#[component]
+fn OversizedFontCase() -> impl IntoElement {
+    let mut setup = asset_case("large.woff2", Vec::new());
+    setup.viewer.asset_loader = Some(Rc::new(|limit| {
+        assert_eq!(limit, 10 * 1024 * 1024);
+        async { Err(AssetReadError::TooLarge) }.boxed_local()
+    }));
+    surface_fixture(setup)
+}
+
+#[test]
+fn a_font_above_the_preview_cap_is_refused() {
+    let mut app = start_root(PHONE, Root::of::<OversizedFontCase>());
+    app.wait_for("text:Font previews are limited to 10 MB.")
+        .expect("font cap");
+}
+
+#[component]
+fn UnsupportedFontCase() -> impl IntoElement {
+    surface_fixture(asset_case("damaged.ttf", b"Invalid font".to_vec()))
+}
+
+#[test]
+fn an_unsupported_font_has_a_fallback() {
+    let mut app = start_root(DESKTOP, Root::of::<UnsupportedFontCase>());
+    app.wait_for("text:No preview for this file")
+        .expect("font fallback");
+    assert!(app.screen().shows("The font is damaged or unsupported."));
+}
+
+#[component]
+fn ZipInspectionCase() -> impl IntoElement {
+    surface_fixture(asset_case(
+        "notes.zip",
+        vec![
+            80, 75, 3, 4, 20, 0, 0, 0, 0, 0, 88, 32, 125, 93, 143, 94, 94, 96, 17, 0, 0, 0, 17, 0,
+            0, 0, 15, 0, 0, 0, 102, 111, 108, 100, 101, 114, 47, 110, 111, 116, 101, 46, 116, 120,
+            116, 65, 110, 32, 97, 114, 99, 104, 105, 118, 101, 100, 32, 110, 111, 116, 101, 46, 80,
+            75, 1, 2, 20, 3, 20, 0, 0, 0, 0, 0, 88, 32, 125, 93, 143, 94, 94, 96, 17, 0, 0, 0, 17,
+            0, 0, 0, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 1, 0, 0, 0, 0, 102, 111, 108, 100,
+            101, 114, 47, 110, 111, 116, 101, 46, 116, 120, 116, 80, 75, 5, 6, 0, 0, 0, 0, 1, 0, 1,
+            0, 61, 0, 0, 0, 62, 0, 0, 0, 0, 0,
+        ],
+    ))
+}
+
+#[test]
+fn a_zip_preview_browses_folders_and_inspects_an_entry() {
+    let mut app = start_root(DESKTOP, Root::of::<ZipInspectionCase>());
+    app.wait_for("text:Archive contents")
+        .expect("archive inspection");
+    app.press("role:button[folder]").expect("open folder");
+    app.press("role:button[note.txt]").expect("inspect entry");
+    app.wait_for("text:An archived note.")
+        .expect("entry contents");
+    app.press("role:button[Back to archive]")
+        .expect("close entry");
+    app.wait_for("role:button[note.txt]")
+        .expect("returned to folder");
+}
+
+struct NoPlayback;
+
+impl t3_ui::screens::panel::file_formats::FileMediaPlatform for NoPlayback {
+    fn playback(
+        &self,
+        kind: t3_ui::screens::panel::file_formats::PlaybackKind,
+        name: String,
+        bytes: std::sync::Arc<Vec<u8>>,
+        _: Memo<bool>,
+    ) -> AnyElement {
+        assert_eq!(bytes.as_slice(), b"fixture");
+        text(format!("{kind:?} fixture: {name}")).into_element()
+    }
+
+    fn font(
+        &self,
+        _: std::sync::Arc<t3_ui::screens::panel::file_formats::FontSpecimen>,
+    ) -> AnyElement {
+        view().into_element()
+    }
+}
+
+#[component]
+fn AudioPlaybackCase() -> impl IntoElement {
+    provide_context(t3_ui::screens::panel::file_formats::FileMediaRuntime(
+        Rc::new(NoPlayback),
+    ));
+    surface_fixture(asset_case("recording.wav", b"fixture".to_vec()))
+}
+
+#[component]
+fn VideoAttachmentCase() -> impl IntoElement {
+    provide_context(t3_ui::screens::panel::file_formats::FileMediaRuntime(
+        Rc::new(NoPlayback),
+    ));
+    let mut setup = asset_case("unused", Vec::new());
+    setup
+        .viewer
+        .assets
+        .borrow_mut()
+        .insert("sent-video".into(), b"fixture".to_vec());
+    setup.open = None;
+    let attachment = serde_json::from_value(serde_json::json!({
+        "type": "file", "id": "sent-video", "name": "Clip", "mimeType": "VIDEO/MP4",
+        "sizeBytes": 7,
+    }))
+    .expect("attachment");
+    surface_fixture_with_attachment(setup, Some(attachment))
+}
+
+#[test]
+fn files_and_attachments_mount_bounded_playback_through_the_platform() {
+    let mut audio = start_root(DESKTOP, Root::of::<AudioPlaybackCase>());
+    audio
+        .wait_for("text:Audio fixture: recording.wav")
+        .expect("authorized workspace audio");
+    let mut video = start_root(PHONE, Root::of::<VideoAttachmentCase>());
+    video
+        .wait_for("text:Video fixture: Clip")
+        .expect("authorized video attachment");
+}
+
+#[component]
+fn OversizedVideoCase() -> impl IntoElement {
+    provide_context(t3_ui::screens::panel::file_formats::FileMediaRuntime(
+        Rc::new(NoPlayback),
+    ));
+    let mut setup = asset_case("movie.mp4", Vec::new());
+    setup.viewer.asset_loader = Some(Rc::new(|limit| {
+        assert_eq!(limit, 50 * 1024 * 1024);
+        async { Err(AssetReadError::TooLarge) }.boxed_local()
+    }));
+    surface_fixture(setup)
+}
+
+#[test]
+fn excessive_video_bytes_never_reach_the_playback_platform() {
+    let mut app = start_root(PHONE, Root::of::<OversizedVideoCase>());
+    app.wait_for("text:Video previews are limited to 50 MB.")
+        .expect("video cap");
+}
+
+#[component]
+fn FontSpecimenCase() -> impl IntoElement {
+    surface_fixture(asset_case(
+        "Inter.woff2",
+        include_bytes!("../../assets/fonts/inter-latin-wght-normal.woff2").to_vec(),
+    ))
+}
+
+#[test]
+fn a_workspace_font_shows_a_glyph_specimen() {
+    let mut app = start_root(PHONE, Root::of::<FontSpecimenCase>());
+    app.wait_for("text:Font preview").expect("specimen");
+    assert!(app.screen().shows("64 px"));
 }

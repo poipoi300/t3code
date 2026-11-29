@@ -6,6 +6,7 @@
 
 mod common;
 pub mod guest;
+pub mod media;
 mod socket_ingress;
 
 pub use common::{EventSender, HostExtension};

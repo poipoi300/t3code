@@ -6720,6 +6720,7 @@ dependencies = [
  "t3-client",
  "t3-contracts",
  "t3-rpc",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
@@ -6773,6 +6774,7 @@ dependencies = [
 name = "t3-ui"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "futures",
  "log",
  "nsh-base",
@@ -6780,6 +6782,7 @@ dependencies = [
  "nsh-platform-android",
  "percent-encoding",
  "qrcodegen",
+ "rusqlite",
  "serde_json",
  "syntect",
  "t3-client",
@@ -6787,8 +6790,12 @@ dependencies = [
  "t3-i18n",
  "t3-platform",
  "t3-theme",
+ "tar",
+ "thiserror 2.0.21",
  "tokio",
+ "ttf-parser",
  "two-face",
+ "zip",
 ]
 
 [[package]]

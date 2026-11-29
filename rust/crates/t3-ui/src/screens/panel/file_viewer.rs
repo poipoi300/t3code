@@ -24,6 +24,7 @@ use t3_contracts::{
     chat_attachment::ChatFileAttachment, project::ProjectFileFailure,
 };
 
+use super::file_formats::{self, PlaybackKind};
 use super::files_tree::{
     FileBrowserProps, FilesRuntime, file_browser_panel, file_explorer_pane, files_runtime,
     problem_text,
@@ -183,8 +184,13 @@ pub fn file_preview_panel(context: SurfaceContext) -> impl IntoElement {
             let target = target.get();
             if let Some(attachment) = target.attachment {
                 return Some(untracked(|| {
-                    attachment_file_preview(viewer.clone(), environment.clone(), attachment)
-                        .into_element()
+                    attachment_file_preview(
+                        viewer.clone(),
+                        environment.clone(),
+                        attachment,
+                        context.visible,
+                    )
+                    .into_element()
                 }));
             }
             let workspace = workspace.get()?;
@@ -612,11 +618,22 @@ fn file_surface(props: SurfaceProps) -> impl IntoElement {
                 if kinds.image {
                     let resource = preview::workspace_asset_resource(AssetKind::WorkspaceFile, &thread_id, false, &cwd, &absolute);
                     let asset = asset(resource, mutation.get());
-                    return Some(untracked(|| super::file_formats::image_preview(asset, path).into_element()));
+                    return Some(untracked(|| file_formats::image_preview(asset, path).into_element()));
                 }
                 let notebook = preview::office_preview_kind(&path) == Some("ipynb");
-                if kinds.video || kinds.audio || render_browser_file.get() {
-                    // Media and browser documents: PRV-4 and FILES-3 hand-off.
+                let playback = if kinds.video {
+                    Some(file_formats::PlaybackKind::Video)
+                } else if kinds.audio {
+                    Some(file_formats::PlaybackKind::Audio)
+                } else {
+                    None
+                };
+                if let Some(kind) = playback {
+                    let resource = preview::workspace_asset_resource(AssetKind::MediaFile, &thread_id, false, &cwd, &absolute);
+                    let asset = asset(resource, mutation.get());
+                    return Some(untracked(|| file_formats::playback_preview(asset, kind, path, visible).into_element()));
+                }
+                if render_browser_file.get() {
                     return None;
                 }
                 let rendered_now = rendered.get();
@@ -624,11 +641,18 @@ fn file_surface(props: SurfaceProps) -> impl IntoElement {
                 let binary_read = read_error.as_ref().is_some_and(|error| {
                     error.failure.as_ref().and_then(Option::as_ref) == Some(&ProjectFileFailure::BinaryFile)
                 });
-                let known_binary = preview::binary_preview_kind(&path).is_some();
-                if known_binary && (binary_read || data.is_some()) {
+                let binary_kind = preview::binary_preview_kind(&path);
+                let font = preview::is_workspace_font_preview_path(&path);
+                if (font || binary_kind.is_some()) && (binary_read || data.is_some()) {
                     let resource = preview::workspace_asset_resource(AssetKind::WorkspaceFile, &thread_id, false, &cwd, &absolute);
                     let asset = asset(resource, mutation.get());
-                    return Some(untracked(|| super::file_formats::binary_preview(asset).into_element()));
+                    return Some(untracked(|| {
+                        if font {
+                            file_formats::font_preview(asset).into_element()
+                        } else {
+                            file_formats::binary_preview(asset, path, binary_kind).into_element()
+                        }
+                    }));
                 }
                 if data.is_none() && (error.is_some() || missing) {
                     let message = match (&read_error, missing) {
@@ -647,20 +671,20 @@ fn file_surface(props: SurfaceProps) -> impl IntoElement {
                     return Some(untracked(|| file_surface_loading().into_element()));
                 };
                 if kinds.document && !notebook {
-                    // Office and font renderers: FILES-3 hand-off.
+                    // Office documents are handled separately from notebooks.
                     return None;
                 }
                 if notebook && data.truncated {
                     let resource = preview::workspace_asset_resource(AssetKind::WorkspaceFile, &thread_id, false, &cwd, &absolute);
                     let asset = asset(resource, mutation.get());
-                    return Some(untracked(|| super::file_formats::notebook_asset_preview(asset).into_element()));
+                    return Some(untracked(|| file_formats::notebook_asset_preview(asset).into_element()));
                 }
                 Some(untracked(|| {
                     if notebook {
-                        return super::file_formats::notebook_preview(&data.contents, data.byte_length).into_element();
+                        return file_formats::notebook_preview(&data.contents, data.byte_length).into_element();
                     }
                     if let Some(delimiter) = kinds.delimiter.filter(|_| rendered_now) {
-                        return super::file_formats::delimited_table_preview(&data.contents, delimiter).into_element();
+                        return file_formats::delimited_table_preview(&data.contents, delimiter).into_element();
                     }
                     if kinds.markdown && rendered_now {
                         let contents = preview::mask_markdown_frontmatter(&data.contents).into_owned();
@@ -873,7 +897,7 @@ pub fn file_code_chunks(language: &str, text: &str) -> Vec<CodeChunk> {
 /// Port of ReadOnlySourcePreview: virtualised chunks through TL-BLOCKS-2's shared tokenizer
 /// queue (one chunk per frame, visible chunks first), so a 1 MB file paints at once in plain text
 /// and colours as the queue reaches it.
-fn read_only_source_preview(
+pub(super) fn read_only_source_preview(
     name: String,
     data: Shared<t3_contracts::project::ProjectReadFileResult>,
     wrapped: Memo<bool>,
@@ -911,6 +935,7 @@ fn attachment_file_preview(
     viewer: FileViewerRuntime,
     environment: EnvironmentId,
     attachment: ChatFileAttachment,
+    visible: Memo<bool>,
 ) -> impl IntoElement {
     let ChatFileAttachment {
         id,
@@ -931,15 +956,28 @@ fn attachment_file_preview(
         },
         revision: None,
     };
-    let body = attachment_preview(&name, &mime_type).map(|format| match format {
-        AttachmentPreview::Raster => {
-            super::file_formats::image_preview(asset, name.clone()).into_element()
+    let body = match attachment_preview(&name, &mime_type) {
+        Some(AttachmentPreview::Raster) => {
+            file_formats::image_preview(asset, name.clone()).into_element()
         }
-        AttachmentPreview::Notebook => {
-            super::file_formats::notebook_asset_preview(asset).into_element()
+        Some(AttachmentPreview::Notebook) => {
+            file_formats::notebook_asset_preview(asset).into_element()
         }
-        AttachmentPreview::Binary => super::file_formats::binary_preview(asset).into_element(),
-    });
+        Some(AttachmentPreview::Binary(kind)) => {
+            file_formats::binary_preview(asset, name.clone(), kind).into_element()
+        }
+        Some(AttachmentPreview::Font) => file_formats::font_preview(asset).into_element(),
+        Some(format @ (AttachmentPreview::Audio | AttachmentPreview::Video)) => {
+            let kind = if matches!(format, AttachmentPreview::Audio) {
+                PlaybackKind::Audio
+            } else {
+                PlaybackKind::Video
+            };
+            file_formats::playback_preview(asset, kind, name.clone(), visible).into_element()
+        }
+        None => file_formats::no_preview(t("Open it in an app that supports this format."))
+            .into_element(),
+    };
     view()
         .app_class(tw(
             "flex min-h-0 flex-1 flex-col overflow-hidden bg-background",

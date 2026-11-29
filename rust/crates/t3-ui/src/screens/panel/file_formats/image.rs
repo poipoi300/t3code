@@ -101,7 +101,7 @@ pub(crate) fn image_preview(asset: PreviewAsset, name: String) -> impl IntoEleme
     })
 }
 
-fn preview_image_content(
+pub(super) fn preview_image_content(
     source: String,
     name: &str,
     (width, height): (u32, u32),
