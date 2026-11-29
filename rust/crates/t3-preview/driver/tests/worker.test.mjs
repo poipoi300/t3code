@@ -21,6 +21,41 @@ function fixture(){
 test("Stop sends Page.stopLoading and settles blank or committed pages without detaching",async()=>{
  for(const url of ["about:blank","http://localhost:3000/loaded"]){const f=fixture();try{f.tab.page.url=()=>url;await f.send({type:"stopLoading"});assert.equal(f.tab.loading,false);assert.equal(f.tab.stoppedGeneration,3);assert(f.calls.some(([method])=>method==="Page.stopLoading"));assert.equal(f.tab.viewers.size,1);}finally{f.close();}}
 });
+test("find runs a bounded search in an isolated world and replies only to its viewer", async t => {
+  const f = fixture();
+  try {
+    const responses = [];
+    const original = process.stdout.write.bind(process.stdout);
+    t.mock.method(process.stdout, "write", (data, ...args) => {
+      if (typeof data !== "string" || !data.startsWith('{"event":"viewer"')) return original(data, ...args);
+      responses.push(JSON.parse(data));
+      args.at(-1)();
+      return true;
+    });
+    f.session.send = async (method, input) => {
+      f.calls.push([method, input]);
+      if (method === "Page.getFrameTree") return {frameTree: {frame: {id: "root"}}};
+      if (method === "Page.createIsolatedWorld") return {executionContextId: 3};
+      return {result: {value: true}};
+    };
+    await f.send({type: "findInPage", query: "x".repeat(201), requestId: 1, forward: true, newSession: true});
+    assert.equal(f.calls.length, 0);
+    const query = 'needle " followed by \\ and 😀';
+    await f.send({type: "findInPage", query, requestId: 2, forward: false, newSession: true});
+    const find = f.calls.find(([method]) => method === "Runtime.evaluate")?.[1];
+    assert.equal(find?.contextId, 3);
+    assert(find.timeout > 0);
+    assert(find.expression.includes(JSON.stringify(query)));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(responses.map(({viewerId, output}) => [viewerId, output]), [
+      ["viewer", {type: "findInPageResult", requestId: 2, found: true}],
+    ]);
+    await f.send({type: "stopFindInPage"});
+    assert.equal(f.calls.filter(([method]) => method === "Runtime.evaluate").length, 2);
+  } finally {
+    f.close();
+  }
+});
 test("all viewer navigation paths probe the renderer before navigating and skip dialogs",async()=>{
  for(const input of [{type:"navigate",url:"http://localhost:3000"},{type:"history",delta:-1},{type:"history",delta:1},{type:"reload"},{type:"reload",ignoreCache:true}]){const f=fixture();try{await f.send(input);assert.equal(f.calls[0][0],"Runtime.evaluate");assert(f.calls.length>1);f.calls.length=0;f.tab.dialog={};await f.send(input);assert.notEqual(f.calls[0][0],"Runtime.evaluate");}finally{f.close();}}
 });

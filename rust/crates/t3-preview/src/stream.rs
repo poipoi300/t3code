@@ -166,7 +166,7 @@ pub fn parse_driver_output(value: Value) -> Result<ViewerOutput> {
         Some("reconnect") => ViewerOutput::Reconnect,
         Some(
             "viewport" | "control" | "clipboard" | "download" | "fileChooser" | "fileChooserClosed"
-            | "popup" | "pointer" | "probe",
+            | "popup" | "pointer" | "probe" | "findInPageResult",
         ) => ViewerOutput::Message(value),
         _ => return Err(Error::InvalidInput("Unknown viewer output".into())),
     })
@@ -179,7 +179,7 @@ pub fn control_message(
     dialog: Value,
 ) -> ViewerOutput {
     ViewerOutput::Message(
-        json!({"type":"control","canOperate":can_operate,"controller":controller,"generation":generation,"dialog":dialog}),
+        json!({"type":"control","canOperate":can_operate,"controller":controller,"generation":generation,"dialog":dialog,"findInPage":true}),
     )
 }
 

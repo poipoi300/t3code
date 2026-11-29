@@ -318,7 +318,15 @@ async function operate(command) {
   const input=command.input;const operation=command.operation;
   if(operation==="status")return status(tab);
   if(operation==="awaitInitialNavigation"){await tab.initialNavigation;return status(tab);}
-  if(operation==="invalidate"){Page.invalidateRefs(tab.page);if(Object.hasOwn(input,"controller")){tab.controller=input.controller;updateChooserInterception(tab);offerChooser(tab);}return {};}
+  if(operation==="invalidate"){
+    Page.invalidateRefs(tab.page);
+    if(Object.hasOwn(input,"controller")){
+      if(tab.controller!==input.controller)await stopViewerFind(tab.viewers.get(tab.controller));
+      tab.controller=input.controller;
+      updateChooserInterception(tab);offerChooser(tab);
+    }
+    return {};
+  }
   if(operation==="waitPending"){const item=pending.get(input.id);if(item?.tab!==tab)return {};try{await item.work;}finally{pending.delete(input.id);}return {};}
   if(operation==="prepareResize")return tab.desktop?{resizeToken:tab.desktopSizing.prepare(tab.setting)}:{};
   if(operation==="download")return tab.downloads.find(download=>download.id===input.id)??null;
@@ -367,7 +375,65 @@ async function attachViewer(command) {
 async function ackViewer(command) {
   const viewer=tabs.get(keyOf(command.key))?.viewers.get(command.viewerId);await viewer?.stream.ack(command.frameId);return {};
 }
+const FIND_IN_PAGE = `((query, backward, newSession) => {
+  const selection = getSelection();
+  const old = globalThis.lastFindRange;
+  const current = selection?.rangeCount ? selection.getRangeAt(0) : null;
+  const ownsSelection = old && current
+    && old.startContainer === current.startContainer && old.startOffset === current.startOffset
+    && old.endContainer === current.endContainer && old.endOffset === current.endOffset;
+  if (ownsSelection && !query) selection.removeAllRanges();
+  if (ownsSelection && query && newSession) {
+    const node = backward ? old.endContainer : old.startContainer;
+    selection.collapse(node, backward ? old.endOffset : old.startOffset);
+  }
+  const found = !!query && window.find(query, false, backward, true, false, false, false);
+  globalThis.lastFindRange = found && selection?.rangeCount ? selection.getRangeAt(0).cloneRange() : null;
+  return found;
+})`;
+
+function evaluateViewerFind(viewer, contextId, query, backward = false, newSession = false) {
+  return viewer.session.send("Runtime.evaluate", {
+    contextId,
+    expression: `${FIND_IN_PAGE}(${JSON.stringify(query)}, ${backward}, ${newSession})`,
+    returnByValue: true,
+    timeout: 500,
+  });
+}
+
+async function stopViewerFind(viewer) {
+  if (viewer?.findContext == null) return;
+  const contextId = viewer.findContext;
+  viewer.findContext = null;
+  await bounded(evaluateViewerFind(viewer, contextId, "").catch(noop), 750);
+}
+
+async function viewerFind(tab, viewer, message) {
+  const {query, requestId, newSession, forward} = message;
+  if (typeof query !== "string" || !query.length || query.length > 200 ||
+      !Number.isInteger(requestId) || requestId < 1 || requestId > 0xFFFFFFFF ||
+      typeof forward !== "boolean" || typeof newSession !== "boolean") return;
+  const generation = tab.navigationGeneration;
+  let expired = false;
+  const search = async () => {
+    if (tab.dialog) return null;
+    const {frameTree} = await viewer.session.send("Page.getFrameTree");
+    const {executionContextId} = await viewer.session.send("Page.createIsolatedWorld", {
+      frameId: frameTree.frame.id,
+      worldName: "t3-preview-find",
+    });
+    if (expired || tab.closing || generation !== tab.navigationGeneration) return null;
+    viewer.findContext = executionContextId;
+    const {result} = await evaluateViewerFind(viewer, executionContextId, query, !forward, newSession);
+    return typeof result?.value === "boolean" && generation === tab.navigationGeneration ? result.value : null;
+  };
+  const found = await bounded(search().catch(() => null), 1200, null);
+  expired = true;
+  viewerEvent(tab, viewer.id, {type: "findInPageResult", requestId, found});
+}
+
 async function releaseInput(viewer) {
+  await stopViewerFind(viewer);
   for(const {key,code} of viewer.pressedKeys.values())await viewer.session.send("Input.dispatchKeyEvent",{type:"keyUp",key,code}).catch(noop);viewer.pressedKeys.clear();
   for(const [button,point] of viewer.pressedButtons)await viewer.session.send("Input.dispatchMouseEvent",{type:"mouseReleased",button,...point,buttons:0,clickCount:1}).catch(noop);viewer.pressedButtons.clear();viewer.requested=null;
 }
@@ -378,6 +444,8 @@ async function viewerInput(command) {
   const session=viewer.session;const modifiers=modifiersOf(message);
   tab.controller=viewer.id;updateChooserInterception(tab);offerChooser(tab);
   switch(message.type) {
+    case "findInPage":await viewerFind(tab,viewer,message);break;
+    case "stopFindInPage":await stopViewerFind(viewer);break;
     case "releaseInput":await releaseInput(viewer);if(tab.controller===viewer.id)tab.controller=null;updateChooserInterception(tab);break;
     case "mouse": {
       const type=message.action==="down"?"mousePressed":message.action==="up"?"mouseReleased":"mouseMoved";

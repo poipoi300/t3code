@@ -64,6 +64,7 @@ pub struct PreviewControl {
     pub controller: String,
     pub generation: f64,
     pub dialog: Value,
+    pub find_in_page: bool,
 }
 impl PreviewControl {
     fn decode(v: &Value) -> Option<Self> {
@@ -84,6 +85,7 @@ impl PreviewControl {
             controller: controller.into(),
             generation: v.get("generation")?.as_f64()?,
             dialog: dialog.clone(),
+            find_in_page: v.get("findInPage").and_then(Value::as_bool) == Some(true),
         })
     }
     pub fn label(&self) -> &'static str {
@@ -120,6 +122,10 @@ pub enum PreviewEvent {
         sequence: f64,
     },
     Control(PreviewControl),
+    FindInPageResult {
+        request_id: u32,
+        found: Option<bool>,
+    },
     Clipboard {
         request_id: String,
         text: String,
@@ -218,6 +224,18 @@ impl PreviewSession {
                 self.control = Some(control.clone());
                 PreviewEvent::Control(control)
             }
+            "findInPageResult" => {
+                let request_id = u32::try_from(v.get("requestId")?.as_u64()?).ok()?;
+                if request_id == 0 || !self.control.as_ref()?.find_in_page {
+                    return None;
+                }
+                let found = match v.get("found")? {
+                    Value::Bool(found) => Some(*found),
+                    Value::Null => None,
+                    _ => return None,
+                };
+                PreviewEvent::FindInPageResult { request_id, found }
+            }
             "fileChooser" => {
                 let id = v.get("id")?.as_str()?;
                 let multiple = v.get("multiple")?.as_bool()?;
@@ -284,8 +302,10 @@ impl PreviewSession {
             return None;
         }
         let control = self.control.as_ref()?;
+        let kind = input.get("type")?.as_str()?;
         if !control.can_operate
-            || (input.get("type")?.as_str()? != "takeControl" && control.controller != "you")
+            || (kind != "takeControl" && control.controller != "you")
+            || (matches!(kind, "findInPage" | "stopFindInPage") && !control.find_in_page)
         {
             return None;
         }

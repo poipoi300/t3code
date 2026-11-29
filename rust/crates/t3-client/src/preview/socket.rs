@@ -285,6 +285,13 @@ pub enum BrowserInput {
     },
     Reload,
     StopLoading,
+    FindInPage {
+        query: String,
+        forward: bool,
+        new_session: bool,
+        request_id: u32,
+    },
+    StopFindInPage,
     Probe {
         x: f64,
         y: f64,
@@ -330,6 +337,9 @@ impl BrowserInput {
                 url::Url::parse(url).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
             }
             Self::History { delta } => matches!(delta, -1 | 1),
+            Self::FindInPage {
+                query, request_id, ..
+            } => *request_id > 0 && !query.is_empty() && query.encode_utf16().count() <= 200,
             Self::Probe { x, y } | Self::Mouse { x, y, .. } => x.is_finite() && y.is_finite(),
             Self::Text { text } => !text.is_empty(),
             Self::Key {
