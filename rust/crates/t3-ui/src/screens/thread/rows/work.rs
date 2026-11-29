@@ -482,6 +482,11 @@ fn work_entry_log_row(
                     row.entry.id.clone(),
                     expanded.get(),
                     row.entry.item_type.as_deref() == Some("reasoning"),
+                    row.plain_output.is_none()
+                        && row.question_answer.is_none()
+                        && row.entry.projected_item.as_ref().is_some_and(|item| {
+                            matches!(item.item, OrchestrationV2TurnItem::CommandExecution(_))
+                        }),
                 )
             })
         })
@@ -490,7 +495,7 @@ fn work_entry_log_row(
         Some("group/timeline-row relative w-full min-w-0 rounded-md px-0.5 text-left transition-colors"),
         Some(if row.grouped { "py-0" } else { "py-0.5" }),
     ]))))).child(header).child(dynamic(move || {
-        let (_, open, reasoning) = detail_kind.get()?;
+        let (_, open, reasoning, command) = detail_kind.get()?;
         if !open { return None; }
         Some(untracked(|| {
             let mut details = view();
@@ -498,6 +503,7 @@ fn work_entry_log_row(
                 details = details.child(reasoning_trace_content(row, context.state));
             } else {
                 let context = context.clone();
+                let environment = context.thread.as_ref().map(|thread| thread.key.environment.clone());
                 details = details.child(dynamic(move || row.get().map(|row| {
                     let mut root = view();
                     if work_entry_viewed_image_path(&row.entry).is_some() {
@@ -505,11 +511,17 @@ fn work_entry_log_row(
                     }
                     if let Some(answer) = &row.question_answer {
                         root = root.child(question_answer_history(answer, &row, &context));
-                    } else {
+                    } else if !command {
                         root = root.child(expanded_tool_content(&row));
                     }
                     root
                 })));
+                if command {
+                    details = details.child(work_log_details(
+                        "panel",
+                        super::command_output::command_inspector(row, environment).into_element(),
+                    ));
+                }
             }
             details
         }).into_element())
@@ -810,7 +822,7 @@ fn can_expand_projected_item(row: &WorkEntryRow, preview: &str) -> bool {
 }
 
 fn expanded_tool_content(row: &WorkEntryRow) -> AnyElement {
-    // TL-OUTPUT owns the projected inspector and full-output fetch using the client detail service.
+    // Other projected inspectors render separately from the plain tool log.
     if row.entry.projected_item.is_some() && row.plain_output.is_none() {
         return view().into_element();
     }
@@ -1310,7 +1322,6 @@ fn work_log_line(
 }
 
 fn work_log_details(kind: &str, content: AnyElement) -> impl IntoElement {
-    // Native timeline rows never own an inner scroll container; TL-BLOCKS-3 owns virtualization.
     let class = match kind {
         "panel" => "mt-0.5 mb-1.5 pb-2",
         "media" => "mt-1",

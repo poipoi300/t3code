@@ -10,10 +10,16 @@ use std::rc::Rc;
 use futures::future::LocalBoxFuture;
 use futures::stream::LocalBoxStream;
 use futures::{FutureExt, StreamExt};
-use t3_client::composition::ClientRuntime;
+use t3_client::composition::{ClientRuntime, CommandOutputLease, QueryLease};
 use t3_client::connection::{ConnectionFailure, FailureKind, PairingInput};
 use t3_client::platform::Platform;
+use t3_client::services::resources::ResourcePolicy;
 use t3_client::types::{EnvironmentId, ThreadKey};
+use t3_contracts::base_schemas::TurnItemId;
+use t3_contracts::orchestration_v2::{
+    OrchestrationV2GetTurnItemInput, OrchestrationV2GetTurnItemResult,
+};
+use t3_contracts::rpc::WsOrchestrationV2GetTurnItemRpc;
 
 pub use t3_client::composition::{EnvironmentEntry, SendError};
 
@@ -54,6 +60,22 @@ pub trait Backend {
         text: String,
     ) -> LocalBoxFuture<'static, Result<(), SendError>>;
 
+    fn command_output_streaming(&self, _environment: &EnvironmentId) -> bool {
+        false
+    }
+
+    fn command_output(&self, _key: &ThreadKey, _item: &TurnItemId) -> Option<CommandOutputLease> {
+        None
+    }
+
+    fn command_item_detail(
+        &self,
+        _environment: &EnvironmentId,
+        _input: OrchestrationV2GetTurnItemInput,
+    ) -> Option<QueryLease<OrchestrationV2GetTurnItemResult>> {
+        None
+    }
+
     fn connection_settings(
         &self,
     ) -> Option<Rc<dyn crate::screens::settings::connections::ConnectionSettings>> {
@@ -73,6 +95,26 @@ pub trait Backend {
 
 /// The composition root is the backend: each method is the client's own.
 impl<P: Platform + Clone + 'static> Backend for ClientRuntime<P> {
+    fn command_output_streaming(&self, environment: &EnvironmentId) -> bool {
+        ClientRuntime::command_output_streaming(self, environment)
+    }
+
+    fn command_output(&self, key: &ThreadKey, item: &TurnItemId) -> Option<CommandOutputLease> {
+        Some(ClientRuntime::command_output(self, key, item))
+    }
+
+    fn command_item_detail(
+        &self,
+        environment: &EnvironmentId,
+        input: OrchestrationV2GetTurnItemInput,
+    ) -> Option<QueryLease<OrchestrationV2GetTurnItemResult>> {
+        Some(self.query::<WsOrchestrationV2GetTurnItemRpc>(
+            environment,
+            input,
+            ResourcePolicy::default(),
+        ))
+    }
+
     fn pair(
         &self,
         input: PairingInput,
