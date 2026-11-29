@@ -777,6 +777,73 @@ async fn desktop_bootstrap_socket_starts_server_and_authenticates_without_eof() 
     child.kill().await.unwrap();
 }
 
+/// `t3 serve | head -n 5`, or a supervisor that stops reading: the reader of the server's stdout
+/// is gone. The TypeScript server drops what it cannot write to stdout and keeps serving
+/// (`apps/server/src/bin.ts`), so this one must not stop either.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_server_whose_stdout_reader_went_away_keeps_serving() {
+    let root = TempDir::new().unwrap();
+    let home = root.path().join("server");
+    let mut cmd = command(root.path());
+    cmd.args([
+        "serve",
+        "--home-dir",
+        home.to_str().unwrap(),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--no-browser",
+        "--log-ws-events=false",
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    // The reader is gone before the server has anything to write: every write to stdout fails.
+    drop(child.stdout.take());
+    let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut seen = Vec::new();
+    // The server says so when it cannot write its access details. A server that stopped instead
+    // closes its stderr without that line.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while let Some(line) = log.next_line().await.unwrap() {
+            let announced = line.contains("could not be written to stdout");
+            seen.push(line);
+            if announced {
+                return;
+            }
+        }
+        panic!(
+            "the server stopped when stdout was closed:\n{}",
+            seen.join("\n")
+        );
+    })
+    .await
+    .expect("server did not reach its access details");
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the server exited after a failed write to stdout"
+    );
+    let runtime: Value =
+        serde_json::from_slice(&std::fs::read(home.join("userdata/server-runtime.json")).unwrap())
+            .unwrap();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let origin = runtime["origin"].as_str().unwrap();
+    let environment = http
+        .get(format!("{origin}/.well-known/t3/environment"))
+        .send()
+        .await
+        .unwrap();
+    assert!(environment.status().is_success());
+    // The access details are only for the reader that left: the log must not carry them.
+    assert!(
+        !seen.iter().any(|line| line.contains("Token: ")),
+        "{seen:?}"
+    );
+    child.kill().await.unwrap();
+}
+
 /// The desktop reads these lines from the server's output to wait past its readiness budget
 /// while a large database migrates (`packages/shared/src/databaseMigrationLog.ts`, written by
 /// `Migrations.ts`). A new database runs the baseline, so the started line is followed by the

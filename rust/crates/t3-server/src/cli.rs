@@ -754,6 +754,16 @@ pub(crate) fn hydrate_bootstrap(inputs: &mut ConfigInputs) -> crate::Result<()> 
     Ok(())
 }
 
+/// Prints the access details and, for a dev server, the pairing line the dev runner reads.
+fn write_startup_output(output: &str, dev_pairing: Option<&str>) -> std::io::Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{output}")?;
+    if let Some(pairing) = dev_pairing {
+        writeln!(stdout, "  pairingUrl: {pairing}")?;
+    }
+    stdout.flush()
+}
+
 pub async fn run(invocation: Invocation) -> Result<(), CliError> {
     match invocation {
         Invocation::Printed => Ok(()),
@@ -776,26 +786,38 @@ pub async fn run(invocation: Invocation) -> Result<(), CliError> {
                 server.run_until_signal().await?;
                 return Ok(());
             }
-            let result = headless_output(
+            let announced = headless_output(
                 config.host.as_deref(),
                 server.address.port(),
                 &server.pairing_credential,
             )
             .and_then(|output| {
-                let mut stdout = std::io::stdout().lock();
-                writeln!(stdout, "{output}")?;
                 // `announceStartupPairingUrl`: a browser-presentation dev server pairs through
                 // the dev URL, which the dev runner and its scripts read from this line.
-                if !headless && let Some(dev) = &config.dev_url {
-                    let pairing = pairing_url(dev.as_str(), &server.pairing_credential)?;
-                    writeln!(stdout, "  pairingUrl: {pairing}")?;
-                }
-                stdout.flush()?;
-                Ok(())
+                let dev_pairing = match &config.dev_url {
+                    Some(dev) if !headless => {
+                        Some(pairing_url(dev.as_str(), &server.pairing_credential)?)
+                    }
+                    _ => None,
+                };
+                Ok((output, dev_pairing))
             });
-            if let Err(error) = result {
-                server.shutdown().await?;
-                return Err(error);
+            let (output, dev_pairing) = match announced {
+                Ok(announced) => announced,
+                Err(error) => {
+                    server.shutdown().await?;
+                    return Err(error);
+                }
+            };
+            // The access details are for whoever reads stdout. A reader that went away
+            // (`t3 serve | head -n 5`, a supervisor that closed its pipe) does not stop the
+            // server: the TypeScript server drops what it cannot write to stdout and serves on
+            // (`apps/server/src/bin.ts`).
+            if let Err(error) = write_startup_output(&output, dev_pairing.as_deref()) {
+                tracing::warn!(
+                    %error,
+                    "the access details could not be written to stdout; the server keeps running"
+                );
             }
             server.run_until_signal().await?;
             Ok(())
