@@ -283,6 +283,9 @@ pub fn register_terminal(
 }
 
 #[cfg(feature = "workspace")]
+mod mcp_app_document;
+
+#[cfg(feature = "workspace")]
 mod http_transport {
     use super::*;
     use crate::{
@@ -479,15 +482,33 @@ mod http_transport {
                     );
                 }
                 insert(&mut headers, "content-type", &mime)?;
-                // The MCP HTML bootstrap belongs to the application service, which is not ported.
+                let mut file = tokio::fs::File::from_std(file.file);
                 if !download
                     && render_intent.as_deref() == Some("mcp-app")
                     && mime == "text/html; charset=utf-8"
                 {
+                    let mut bytes = Vec::new();
+                    (&mut file)
+                        .take(mcp_app_document::READ_LIMIT as u64 + 1)
+                        .read_to_end(&mut bytes)
+                        .await?;
+                    if bytes.len() > mcp_app_document::READ_LIMIT {
+                        return Ok((
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "MCP app is too large to preview.",
+                        )
+                            .into_response());
+                    }
+                    let body = mcp_app_document::render(&bytes);
+                    insert(&mut headers, "content-length", &body.len().to_string())?;
                     return Ok(response(
-                        StatusCode::NOT_IMPLEMENTED,
+                        StatusCode::OK,
                         headers,
-                        Body::empty(),
+                        if method == Method::HEAD {
+                            Body::empty()
+                        } else {
+                            Body::from(body)
+                        },
                     ));
                 }
                 let is_media = safe_media_mime(&mime);
@@ -497,7 +518,6 @@ mod http_transport {
                         HeaderValue::from_static("private, no-store"),
                     );
                 }
-                let mut file = tokio::fs::File::from_std(file.file);
                 let metadata = file.metadata().await?;
                 let size = metadata.len();
                 if !is_media && let Ok(modified) = metadata.modified() {

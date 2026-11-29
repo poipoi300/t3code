@@ -236,36 +236,6 @@ async fn upload_tokens_bound_raw_bodies_are_idempotent_and_cannot_overwrite() {
         "default-src 'none'; sandbox"
     );
     assert_eq!(response.text().await.unwrap(), "abc");
-    let html_grant = success(
-        call(
-            &mut socket,
-            &mut client,
-            "attachments.createUploadUrl",
-            json!({"type":"file","name":"app.html","mimeType":"text/html","sizeBytes":3}),
-            false,
-        )
-        .await,
-    );
-    assert_eq!(
-        fixture
-            .http
-            .post(format!(
-                "{}{}",
-                fixture.base,
-                html_grant["relativeUrl"].as_str().unwrap()
-            ))
-            .body("abc")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        204
-    );
-    let mcp_app = url(&fixture, json!({"_tag":"attachment","attachmentId":html_grant["attachmentId"],"mimeType":"text/html","disposition":"inline","renderIntent":"mcp-app"})).await;
-    assert_eq!(
-        fixture.http.get(mcp_app).send().await.unwrap().status(),
-        501
-    );
     success(
         call(
             &mut socket,
@@ -279,6 +249,154 @@ async fn upload_tokens_bound_raw_bodies_are_idempotent_and_cannot_overwrite() {
     assert_eq!(fixture.http.get(asset).send().await.unwrap().status(), 404);
     socket.close(None).await.unwrap();
     fixture.close().await;
+}
+
+const APP_HTML: &str = concat!(
+    "<!DOCTYPE html>",
+    "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline'\">",
+    "<script>vendor()</script><p>☃</p>"
+);
+
+#[tokio::test]
+async fn signed_mcp_app_get_and_head_preserve_csp_and_bootstrap_before_vendor_scripts() {
+    let fixture = Fixture::new().await;
+    let (mut socket, mut client) = fixture.socket(&fixture.cookie).await;
+    let html_grant = success(
+        call(
+            &mut socket,
+            &mut client,
+            "attachments.createUploadUrl",
+            json!({"type":"file","name":"app.html","mimeType":"text/html","sizeBytes":APP_HTML.len()}),
+            false,
+        )
+        .await,
+    );
+    assert_eq!(
+        fixture
+            .http
+            .post(format!(
+                "{}{}",
+                fixture.base,
+                html_grant["relativeUrl"].as_str().unwrap()
+            ))
+            .body(APP_HTML)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    let mcp_app = url(&fixture, json!({"_tag":"attachment","attachmentId":html_grant["attachmentId"],"mimeType":"text/html","disposition":"inline","renderIntent":"mcp-app"})).await;
+    for method in [reqwest::Method::GET, reqwest::Method::HEAD] {
+        let response = fixture
+            .http
+            .request(method.clone(), &mcp_app)
+            .header("range", "bytes=0-1")
+            .header("accept-encoding", "identity")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{method}");
+        let headers = response.headers();
+        assert_eq!(
+            headers["content-security-policy"],
+            "sandbox allow-scripts allow-forms allow-popups allow-downloads"
+        );
+        assert_eq!(headers["content-type"], "text/html; charset=utf-8");
+        for header in ["etag", "last-modified", "content-range"] {
+            assert!(!headers.contains_key(header), "{header}");
+        }
+        let size = headers
+            .get("content-length")
+            .unwrap_or_else(|| panic!("{method} must report the transformed length: {headers:?}"))
+            .to_str()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        assert!(size > APP_HTML.len());
+        let body = response.text().await.unwrap();
+        if method == reqwest::Method::HEAD {
+            assert!(body.is_empty());
+        } else {
+            let (prefix, rest) = APP_HTML.split_once("<script>").unwrap();
+            assert_eq!(size, body.len());
+            assert!(body.starts_with(prefix));
+            assert!(body.ends_with(&format!("<script>{rest}")));
+            let cookie = body.find("void document.cookie").unwrap();
+            let theme = body.find("t3-color-scheme").unwrap();
+            assert!(prefix.len() < cookie && cookie < theme);
+            assert!(theme < body.find("<script>vendor()").unwrap());
+        }
+    }
+    socket.close(None).await.unwrap();
+    fixture.close().await;
+}
+
+async fn mcp_app_file_response(
+    bytes: &[u8],
+    download: bool,
+    intent: Option<&str>,
+) -> (tempfile::TempDir, axum::response::Response) {
+    use t3_server::handlers::workspace_terminal::asset_response;
+    use t3_workspace::assets::{OpenMediaFile, ResolvedAsset};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap().join("app.html");
+    std::fs::write(&path, bytes).unwrap();
+    let file = OpenMediaFile::open(&path, None).unwrap().unwrap();
+    let response = asset_response(
+        ResolvedAsset::File {
+            path,
+            download,
+            file_name: Some("app.html".into()),
+            mime_type: Some("text/html".into()),
+            file,
+            render_intent: intent.map(str::to_owned),
+        },
+        &axum::http::Method::GET,
+        &axum::http::HeaderMap::new(),
+    )
+    .await
+    .unwrap();
+    (directory, response)
+}
+
+#[tokio::test]
+async fn mcp_app_snapshot_limits_bytes_read() {
+    let bytes = vec![b'x'; 5 * 1024 * 1024 + 128 * 1024 + 1];
+    let (_directory, response) = mcp_app_file_response(&bytes, false, Some("mcp-app")).await;
+    assert_eq!(response.status(), 413);
+    let body = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(body, "MCP app is too large to preview.");
+}
+
+#[tokio::test]
+async fn mcp_app_downloads_and_inline_html_without_the_exact_intent_keep_original_bytes() {
+    for (download, intent) in [
+        (true, Some("mcp-app")),
+        (false, None),
+        (false, Some("other")),
+    ] {
+        let (_directory, response) =
+            mcp_app_file_response(APP_HTML.as_bytes(), download, intent).await;
+        assert_eq!(response.status(), 200);
+        if download {
+            assert_eq!(
+                response.headers()["content-security-policy"],
+                "default-src 'none'; sandbox"
+            );
+            assert_eq!(
+                response.headers()["content-type"],
+                "application/octet-stream"
+            );
+        }
+        let body = axum::body::to_bytes(response.into_body(), APP_HTML.len())
+            .await
+            .unwrap();
+        assert_eq!(body, APP_HTML);
+    }
 }
 
 #[test]
