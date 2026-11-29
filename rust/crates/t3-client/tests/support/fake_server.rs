@@ -212,7 +212,199 @@ pub struct ServerState {
 pub struct FakeServer {
     pub environment: String,
     pub state: RefCell<ServerState>,
+    /// The fake identity provider (`IDENTITY`), served beside the environment.
+    pub identity: RefCell<IdentityState>,
     spawner: LocalSpawner,
+}
+
+/// The fake identity provider's address and the OAuth client it knows.
+pub const IDENTITY: &str = "https://identity.test";
+pub const IDENTITY_CLIENT: &str = "t3-test-client";
+
+struct IssuedCode {
+    client_id: String,
+    redirect_uri: String,
+    challenge: String,
+    nonce: String,
+    account: String,
+}
+
+/// An OAuth/OpenID provider: authorization-code grant with PKCE, and refresh tokens. The
+/// public fields make it misbehave the way a real one or an attacker can.
+#[derive(Default)]
+pub struct IdentityState {
+    codes: BTreeMap<String, IssuedCode>,
+    refresh_tokens: BTreeMap<String, String>,
+    counter: u64,
+    /// The grant type of every token request, in order.
+    pub requests: Vec<String>,
+    /// The ID token carries this nonce instead of the request's.
+    pub nonce_override: Option<String>,
+    pub issuer_override: Option<String>,
+    pub audience_override: Option<String>,
+    /// The access token's `sub`, instead of the signed-in account.
+    pub access_account_override: Option<String>,
+    /// Every token request fails with this status.
+    pub fail_status: Option<u16>,
+    pub unreachable: bool,
+    /// A refresh token is no longer valid (`invalid_grant`).
+    pub revoked: bool,
+    /// Access token lifetime in seconds.
+    pub lifetime_secs: Option<u64>,
+    /// A refresh answers with a new refresh token.
+    pub rotate_refresh: bool,
+}
+
+fn jwt(claims: Value) -> String {
+    use base64::Engine;
+    format!(
+        "e30.{}.sig",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&claims).unwrap())
+    )
+}
+
+impl FakeServer {
+    /// What the provider's sign-in page does once `account` signs in: the callback address the
+    /// browser is sent back to, from an authorize URL the client built.
+    pub fn identity_authorize(&self, authorize_url: &str, account: &str) -> String {
+        let url = url::Url::parse(authorize_url).unwrap();
+        assert_eq!(url.origin().ascii_serialization(), IDENTITY);
+        assert_eq!(url.path(), "/oauth/authorize");
+        let param = |name: &str| {
+            url.query_pairs()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.into_owned())
+                .unwrap_or_else(|| panic!("authorize URL has no {name}"))
+        };
+        assert_eq!(param("response_type"), "code");
+        assert_eq!(param("code_challenge_method"), "S256");
+        assert_eq!(param("client_id"), IDENTITY_CLIENT);
+        let mut identity = self.identity.borrow_mut();
+        identity.counter += 1;
+        let code = format!("code-{}", identity.counter);
+        identity.codes.insert(
+            code.clone(),
+            IssuedCode {
+                client_id: param("client_id"),
+                redirect_uri: param("redirect_uri"),
+                challenge: param("code_challenge"),
+                nonce: param("nonce"),
+                account: account.into(),
+            },
+        );
+        let mut callback = url::Url::parse(&param("redirect_uri")).unwrap();
+        callback
+            .query_pairs_mut()
+            .append_pair("code", &code)
+            .append_pair("state", &param("state"));
+        callback.to_string()
+    }
+
+    /// The callback address when the user refuses at the provider.
+    pub fn identity_deny(&self, authorize_url: &str) -> String {
+        let url = url::Url::parse(authorize_url).unwrap();
+        let param = |name: &str| {
+            url.query_pairs()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.into_owned())
+                .unwrap()
+        };
+        let mut callback = url::Url::parse(&param("redirect_uri")).unwrap();
+        callback
+            .query_pairs_mut()
+            .append_pair("error", "access_denied")
+            .append_pair("state", &param("state"));
+        callback.to_string()
+    }
+}
+
+fn identity_response(
+    server: &FakeServer,
+    request: &HttpRequest,
+    path: &str,
+    now_ms: u64,
+) -> Result<HttpResponse, PlatformError> {
+    let mut identity = server.identity.borrow_mut();
+    if identity.unreachable {
+        return Err(PlatformError::Network(
+            "identity provider unreachable".into(),
+        ));
+    }
+    if (request.method.as_str(), path) != ("POST", "/oauth/token") {
+        return Ok(response(404, json!({})));
+    }
+    if let Some(status) = identity.fail_status {
+        return Ok(response(status, json!({"error": "server_error"})));
+    }
+    let form: BTreeMap<String, String> = url::form_urlencoded::parse(&request.body)
+        .into_owned()
+        .collect();
+    let field = |name: &str| form.get(name).cloned().unwrap_or_default();
+    let grant = field("grant_type");
+    identity.requests.push(grant.clone());
+    let invalid = || Ok(response(400, json!({"error": "invalid_grant"})));
+    let (account, nonce) = match grant.as_str() {
+        "authorization_code" => {
+            use base64::Engine;
+            use sha2::Digest;
+            let Some(issued) = identity.codes.remove(&field("code")) else {
+                return invalid();
+            };
+            let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(sha2::Sha256::digest(field("code_verifier").as_bytes()));
+            if issued.client_id != field("client_id")
+                || issued.redirect_uri != field("redirect_uri")
+                || issued.challenge != challenge
+            {
+                return invalid();
+            }
+            (issued.account, Some(issued.nonce))
+        }
+        "refresh_token" => {
+            let Some(account) = identity
+                .refresh_tokens
+                .get(&field("refresh_token"))
+                .cloned()
+            else {
+                return invalid();
+            };
+            if identity.revoked {
+                return invalid();
+            }
+            (account, None)
+        }
+        _ => return Ok(response(400, json!({"error": "unsupported_grant_type"}))),
+    };
+    let now_s = now_ms / 1000;
+    let lifetime = identity.lifetime_secs.unwrap_or(3600);
+    let subject = identity
+        .access_account_override
+        .clone()
+        .unwrap_or(account.clone());
+    let mut body = json!({
+        "access_token": jwt(json!({"sub": subject, "exp": now_s + lifetime})),
+        "token_type": "Bearer",
+        "expires_in": lifetime,
+    });
+    if grant == "authorization_code" || identity.rotate_refresh {
+        identity.counter += 1;
+        let token = format!("refresh-{}", identity.counter);
+        identity
+            .refresh_tokens
+            .insert(token.clone(), account.clone());
+        body["refresh_token"] = json!(token);
+    }
+    if let Some(nonce) = nonce {
+        body["id_token"] = json!(jwt(json!({
+            "iss": identity.issuer_override.clone().unwrap_or_else(|| IDENTITY.into()),
+            "aud": identity.audience_override.clone().unwrap_or_else(|| IDENTITY_CLIENT.into()),
+            "sub": account,
+            "nonce": identity.nonce_override.clone().unwrap_or(nonce),
+            "exp": now_s + 3600,
+        })));
+    }
+    Ok(response(200, body))
 }
 
 impl FakeServer {
@@ -247,7 +439,12 @@ impl FakeServer {
 pub struct TestPlatform {
     pub fake: FakePlatform,
     pub server: Rc<FakeServer>,
+    /// The shell's cloud session, as a managed sign-in provides it: answers `CloudIdentity` and
+    /// `CloudToken` in place of the fixture's signed-in flag.
+    pub cloud_session: Rc<RefCell<Option<CloudSessionHook>>>,
 }
+
+pub type CloudSessionHook = Rc<dyn Fn(&HostAction) -> Option<HostFuture<'static, HostReply>>>;
 
 pub struct Harness {
     pub pool: LocalPool,
@@ -260,6 +457,7 @@ impl Harness {
         let server = Rc::new(FakeServer {
             environment: environment.into(),
             state: RefCell::default(),
+            identity: RefCell::default(),
             spawner: pool.spawner(),
         });
         Self {
@@ -267,6 +465,7 @@ impl Harness {
             platform: TestPlatform {
                 fake: FakePlatform::default(),
                 server,
+                cloud_session: Rc::default(),
             },
         }
     }
@@ -445,11 +644,15 @@ impl Platform for TestPlatform {
     }
     fn http(&self, request: HttpRequest) -> HostFuture<'_, HttpResponse> {
         let server = self.server.clone();
+        let now_ms = self.fake.now_epoch_ms();
         async move {
             let url = url::Url::parse(&request.url).unwrap();
             let path = url.path().to_owned();
             if url.host_str() == Some("relay.test") {
                 return Ok(relay_response(&server, &request, &path));
+            }
+            if url.host_str() == Some("identity.test") {
+                return identity_response(&server, &request, &path, now_ms);
             }
             server.state.borrow_mut().http.push(path.clone());
             let host = url.host_str().unwrap_or_default().to_owned();
@@ -566,6 +769,10 @@ impl Platform for TestPlatform {
         .boxed_local()
     }
     fn host(&self, action: HostAction) -> HostFuture<'_, HostReply> {
+        let hook = self.cloud_session.borrow().clone();
+        if let Some(answer) = hook.and_then(|hook| hook(&action)) {
+            return answer;
+        }
         let reply = |reply: HostReply| async move { Ok(reply) }.boxed_local();
         let signed_in = self.server.state.borrow().signed_in;
         let (jwk, thumbprint) = dpop_key();

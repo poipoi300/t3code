@@ -9,6 +9,7 @@ pub mod device;
 pub mod environment;
 pub mod error;
 pub mod guest;
+pub mod managed_auth;
 pub mod mcp_apps;
 pub mod navigation;
 pub mod operations;

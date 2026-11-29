@@ -1,0 +1,951 @@
+//! Managed T3 Connect sign-in against a fake identity provider: the happy path, and each way a
+//! return can be wrong or hostile.
+#![allow(clippy::unwrap_used)]
+
+mod support {
+    pub mod fake_server;
+}
+
+use std::{cell::Cell, rc::Rc};
+use support::fake_server::*;
+use t3_client::{
+    ClientStore,
+    composition::{ClientRuntime, RelayConfig},
+    connection::{ConnectionMode, PairingInput, Phase},
+    managed_auth::{
+        HostSessionStore, ManagedAuthConfig, ManagedSession, SignInController, SignInError,
+    },
+    platform::{
+        HostAction, HostReply, Platform, PlatformError, PlatformEvent, Storage, StorageArea,
+    },
+};
+use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
+
+const RETURN: &str = "http://127.0.0.1:43111/callback";
+
+fn config() -> ManagedAuthConfig {
+    ManagedAuthConfig::new(IDENTITY, IDENTITY_CLIENT)
+        .unwrap()
+        .allow_return("http://127.0.0.1:*/callback")
+        .unwrap()
+        .allow_return("t3code://auth/callback")
+        .unwrap()
+        .allow_redirect("/settings/connections")
+        .unwrap()
+        .allow_redirect("/settings/*")
+        .unwrap()
+}
+
+struct Rig {
+    harness: Harness,
+    session: ManagedSession,
+    /// How many times the session said that who is signed in changed.
+    changes: Rc<Cell<usize>>,
+}
+
+fn rig_with(config: Option<ManagedAuthConfig>) -> Rig {
+    let harness = Harness::new("env");
+    let changes = Rc::new(Cell::new(0));
+    let (counter, fake) = (changes.clone(), harness.platform.fake.clone());
+    let platform: Rc<dyn Platform> = Rc::new(harness.platform.clone());
+    let session = ManagedSession::new(
+        platform,
+        config,
+        Rc::new(move || {
+            counter.set(counter.get() + 1);
+            fake.emit(PlatformEvent::CredentialsChanged);
+        }),
+    );
+    Rig {
+        harness,
+        session,
+        changes,
+    }
+}
+
+fn rig() -> Rig {
+    rig_with(Some(config()))
+}
+
+impl Rig {
+    fn begin(&self) -> t3_client::managed_auth::SignInStart {
+        self.session
+            .begin_sign_in(RETURN, Some("/settings/connections"))
+            .unwrap()
+    }
+
+    fn complete(
+        &mut self,
+        callback: &str,
+    ) -> Result<t3_client::managed_auth::SignInOutcome, SignInError> {
+        let session = self.session.clone();
+        let callback = callback.to_owned();
+        self.harness
+            .run(async move { session.complete_sign_in(&callback).await })
+    }
+
+    /// Starts a sign-in, signs `ACCOUNT` in at the provider, and returns the callback.
+    fn authorized(&self) -> (t3_client::managed_auth::SignInStart, String) {
+        let start = self.begin();
+        let callback = self
+            .harness
+            .server()
+            .identity_authorize(&start.authorize_url, ACCOUNT);
+        (start, callback)
+    }
+
+    fn identity(&mut self) -> Result<Option<String>, PlatformError> {
+        let session = self.session.clone();
+        self.harness
+            .run(async move { session.identity().await })
+            .map(|identity| identity.map(|identity| identity.account_id))
+    }
+
+    fn token(&mut self) -> Result<Option<String>, PlatformError> {
+        let session = self.session.clone();
+        self.harness.run(async move { session.token().await })
+    }
+
+    fn saved_sessions(&mut self) -> usize {
+        let platform = self.harness.platform.clone();
+        self.harness.run(async move {
+            platform
+                .list(StorageArea::Secure, "managed-auth-session".into())
+                .await
+                .unwrap()
+                .len()
+        })
+    }
+
+    fn token_requests(&self) -> Vec<String> {
+        self.harness.server().identity.borrow().requests.clone()
+    }
+}
+
+fn query(url: &str, name: &str) -> String {
+    url::Url::parse(url)
+        .unwrap()
+        .query_pairs()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.into_owned())
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_sign_in_returns_a_session_the_host_answers_from() {
+    let mut rig = rig();
+    assert_eq!(rig.identity().unwrap(), None, "nothing is signed in yet");
+    let (start, callback) = rig.authorized();
+
+    let url = &start.authorize_url;
+    assert!(url.starts_with("https://identity.test/oauth/authorize?"));
+    assert_eq!(query(url, "client_id"), IDENTITY_CLIENT);
+    assert_eq!(query(url, "redirect_uri"), RETURN);
+    assert_eq!(query(url, "response_type"), "code");
+    assert_eq!(query(url, "scope"), "openid profile email offline_access");
+    assert_eq!(query(url, "code_challenge_method"), "S256");
+    for name in ["state", "nonce", "code_challenge"] {
+        assert!(query(url, name).len() >= 43, "{name}");
+    }
+
+    let outcome = rig.complete(&callback).unwrap();
+    assert_eq!(outcome.redirect, "/settings/connections");
+    assert_eq!(outcome.session.account_id, ACCOUNT);
+    assert_eq!(rig.token_requests(), ["authorization_code"]);
+    assert_eq!(rig.changes.get(), 1);
+    assert_eq!(rig.saved_sessions(), 1);
+    assert_eq!(rig.identity().unwrap().as_deref(), Some(ACCOUNT));
+    assert_eq!(
+        rig.token().unwrap(),
+        Some(outcome.session.access_token().to_owned())
+    );
+    // The host action the shell forwards answers the same.
+    let session = rig.session.clone();
+    let reply = rig.harness.run(async move {
+        session
+            .host_action(&HostAction::CloudIdentity)
+            .unwrap()
+            .await
+    });
+    assert!(matches!(reply, Ok(HostReply::Text(Some(account))) if account == ACCOUNT));
+    // No token reaches a debug print.
+    let printed = format!("{outcome:?} {:?} {start:?}", outcome.session);
+    assert!(
+        !printed.contains(outcome.session.access_token()),
+        "{printed}"
+    );
+    assert!(
+        !printed.contains(&query(&start.authorize_url, "state")),
+        "{printed}"
+    );
+}
+
+#[test]
+fn every_sign_in_has_its_own_state_nonce_and_challenge() {
+    let rig = rig();
+    let (first, second) = (rig.begin(), rig.begin());
+    for name in ["state", "nonce", "code_challenge"] {
+        assert_ne!(
+            query(&first.authorize_url, name),
+            query(&second.authorize_url, name),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_replayed_return_is_refused_and_exchanges_nothing() {
+    let mut rig = rig();
+    let (_, callback) = rig.authorized();
+    rig.complete(&callback).unwrap();
+    assert_eq!(
+        rig.complete(&callback).unwrap_err(),
+        SignInError::UnknownState
+    );
+    assert_eq!(rig.token_requests(), ["authorization_code"]);
+    assert_eq!(rig.changes.get(), 1);
+}
+
+#[test]
+fn a_state_is_spent_even_when_the_exchange_fails() {
+    let mut rig = rig();
+    let (_, callback) = rig.authorized();
+    rig.harness.server().identity.borrow_mut().nonce_override = Some("another".into());
+    assert_eq!(
+        rig.complete(&callback).unwrap_err(),
+        SignInError::NonceMismatch
+    );
+    rig.harness.server().identity.borrow_mut().nonce_override = None;
+    assert_eq!(
+        rig.complete(&callback).unwrap_err(),
+        SignInError::UnknownState
+    );
+}
+
+#[test]
+fn an_id_token_for_another_request_signs_nobody_in() {
+    for (what, expected) in [
+        ("nonce", SignInError::NonceMismatch),
+        ("issuer", SignInError::IssuerMismatch),
+        ("audience", SignInError::AudienceMismatch),
+    ] {
+        let mut rig = rig();
+        let (_, callback) = rig.authorized();
+        {
+            let mut identity = rig.harness.server().identity.borrow_mut();
+            match what {
+                "nonce" => identity.nonce_override = Some("replayed-nonce".into()),
+                "issuer" => identity.issuer_override = Some("https://evil.test".into()),
+                _ => identity.audience_override = Some("another-client".into()),
+            }
+        }
+        assert_eq!(rig.complete(&callback).unwrap_err(), expected, "{what}");
+        assert_eq!(rig.identity().unwrap(), None, "{what}");
+        assert_eq!(rig.saved_sessions(), 0, "{what}");
+        assert_eq!(rig.changes.get(), 0, "{what}");
+    }
+}
+
+#[test]
+fn an_access_token_for_another_account_than_the_id_token_signs_nobody_in() {
+    let mut rig = rig();
+    let (_, callback) = rig.authorized();
+    rig.harness
+        .server()
+        .identity
+        .borrow_mut()
+        .access_account_override = Some("someone-else".into());
+    assert!(matches!(
+        rig.complete(&callback).unwrap_err(),
+        SignInError::InvalidTokens(_)
+    ));
+    assert_eq!(rig.saved_sessions(), 0);
+}
+
+#[test]
+fn a_return_to_a_foreign_address_is_refused_before_its_state_is_read() {
+    let mut rig = rig();
+    let (start, callback) = rig.authorized();
+    let state = query(&start.authorize_url, "state");
+    let code = query(&callback, "code");
+    for foreign in [
+        format!("http://evil.test/callback?code={code}&state={state}"),
+        format!("https://127.0.0.1:43111/callback?code={code}&state={state}"),
+        format!("http://127.0.0.1:43111/other?code={code}&state={state}"),
+        format!("http://127.0.0.1:43111/callback/extra?code={code}&state={state}"),
+        format!("http://127.0.0.1.evil.test:43111/callback?code={code}&state={state}"),
+        format!("http://127.0.0.1@evil.test/callback?code={code}&state={state}"),
+        format!("http://user:pw@127.0.0.1:43111/callback?code={code}&state={state}"),
+        format!("http://127.0.0.1:43111/callback?code={code}&state={state}#fragment"),
+        format!("http://localhost:43111/callback?code={code}&state={state}"),
+        format!("t3code://evil/callback?code={code}&state={state}"),
+        "javascript:alert(1)".to_owned(),
+        "not a url".to_owned(),
+    ] {
+        assert_eq!(
+            rig.complete(&foreign).unwrap_err(),
+            SignInError::ForeignReturn,
+            "{foreign}"
+        );
+    }
+    assert!(rig.token_requests().is_empty());
+    // The refusals spent nothing: the real return still completes.
+    rig.complete(&callback).unwrap();
+}
+
+#[test]
+fn a_state_from_one_return_address_does_not_complete_at_another_allowed_one() {
+    let mut rig = rig();
+    let (start, callback) = rig.authorized();
+    let moved = format!(
+        "http://127.0.0.1:50000/callback?code={}&state={}",
+        query(&callback, "code"),
+        query(&start.authorize_url, "state")
+    );
+    assert_eq!(
+        rig.complete(&moved).unwrap_err(),
+        SignInError::ForeignReturn
+    );
+    assert!(rig.token_requests().is_empty());
+    assert_eq!(
+        rig.complete(&callback).unwrap_err(),
+        SignInError::UnknownState
+    );
+}
+
+#[test]
+fn a_sign_in_cannot_start_for_a_return_address_that_is_not_allowed() {
+    let rig = rig();
+    for foreign in [
+        "https://evil.test/callback",
+        "http://evil.test/callback",
+        "http://127.0.0.1:43111/other",
+        "http://127.0.0.1:43111/callback?next=https://evil.test",
+        "http://127.0.0.1:0/callback",
+        "http://localhost:43111/callback",
+        "t3code://evil/callback",
+        "https://127.0.0.1:43111/callback",
+        "javascript:alert(1)",
+        "//evil.test/callback",
+        "",
+    ] {
+        assert_eq!(
+            rig.session.begin_sign_in(foreign, None).unwrap_err(),
+            SignInError::InvalidReturn,
+            "{foreign}"
+        );
+    }
+    // The app link and any loopback port are allowed.
+    rig.session
+        .begin_sign_in("t3code://auth/callback", None)
+        .unwrap();
+    rig.session
+        .begin_sign_in("http://127.0.0.1:1/callback", None)
+        .unwrap();
+}
+
+#[test]
+fn a_sign_in_cannot_be_sent_anywhere_but_an_allowed_app_path() {
+    let rig = rig();
+    for hostile in [
+        "https://evil.test",
+        "https://evil.test/settings",
+        "//evil.test",
+        "//evil.test/settings/connections",
+        "/\\evil.test",
+        "\\\\evil.test",
+        "/%2f/evil.test",
+        "/%5Cevil.test",
+        "/settings/%2f%2fevil.test",
+        "javascript:alert(1)",
+        "data:text/html,x",
+        "http:evil.test",
+        "/settings/../admin",
+        "/settings/%2e%2e/admin",
+        "/settings/..%2fadmin",
+        "/settings/connections\r\nLocation: https://evil.test",
+        "/settings/connections\n",
+        "/settings connections",
+        "/settings/connections#https://evil.test",
+        "/https://evil.test",
+        "/admin",
+        "settings/connections",
+        "",
+        " /settings",
+    ] {
+        assert_eq!(
+            rig.session
+                .begin_sign_in(RETURN, Some(hostile))
+                .unwrap_err(),
+            SignInError::InvalidRedirect,
+            "{hostile:?}"
+        );
+    }
+    for allowed in [
+        "/settings/connections",
+        "/settings/connections?tab=routes",
+        "/settings/access",
+        "/settings",
+    ] {
+        rig.session.begin_sign_in(RETURN, Some(allowed)).unwrap();
+    }
+}
+
+#[test]
+fn a_finished_sign_in_goes_to_the_requested_app_path_or_the_default() {
+    for (requested, expected) in [
+        (Some("/settings/access"), "/settings/access"),
+        (
+            Some("/settings/connections?tab=routes"),
+            "/settings/connections?tab=routes",
+        ),
+        (None, "/settings/connections"),
+    ] {
+        let mut rig = rig();
+        let start = rig.session.begin_sign_in(RETURN, requested).unwrap();
+        let callback = rig
+            .harness
+            .server()
+            .identity_authorize(&start.authorize_url, ACCOUNT);
+        let outcome = rig.complete(&callback).unwrap();
+        assert_eq!(outcome.redirect, expected);
+        assert!(outcome.redirect.starts_with('/') && !outcome.redirect.starts_with("//"));
+    }
+}
+
+#[test]
+fn a_sign_in_expires() {
+    let mut rig = rig();
+    let (_, callback) = rig.authorized();
+    rig.harness.platform.fake.advance(10 * 60 * 1000);
+    assert_eq!(rig.complete(&callback).unwrap_err(), SignInError::Expired);
+    assert!(rig.token_requests().is_empty());
+    assert_eq!(rig.identity().unwrap(), None);
+    // The expired state is spent as well.
+    assert_eq!(
+        rig.complete(&callback).unwrap_err(),
+        SignInError::UnknownState
+    );
+}
+
+#[test]
+fn a_sign_in_just_inside_its_lifetime_completes() {
+    let mut rig = rig();
+    let (_, callback) = rig.authorized();
+    rig.harness.platform.fake.advance(10 * 60 * 1000 - 1);
+    rig.complete(&callback).unwrap();
+}
+
+#[test]
+fn a_cancelled_sign_in_cannot_be_completed_later() {
+    let mut rig = rig();
+    let (start, callback) = rig.authorized();
+    rig.session.cancel_sign_in(&start.state);
+    assert_eq!(
+        rig.complete(&callback).unwrap_err(),
+        SignInError::UnknownState
+    );
+    assert!(rig.token_requests().is_empty());
+    assert_eq!(rig.changes.get(), 0);
+}
+
+#[test]
+fn refusing_at_the_provider_is_a_cancel_and_spends_the_state() {
+    let mut rig = rig();
+    let start = rig.begin();
+    let denied = rig.harness.server().identity_deny(&start.authorize_url);
+    assert_eq!(rig.complete(&denied).unwrap_err(), SignInError::Cancelled);
+    assert_eq!(
+        rig.complete(&denied).unwrap_err(),
+        SignInError::UnknownState
+    );
+    assert!(rig.token_requests().is_empty());
+}
+
+#[test]
+fn malformed_returns_are_refused() {
+    let mut rig = rig();
+    let (start, callback) = rig.authorized();
+    let state = query(&start.authorize_url, "state");
+    let code = query(&callback, "code");
+    assert_eq!(
+        rig.complete(&format!("{RETURN}?code={code}")).unwrap_err(),
+        SignInError::MissingState
+    );
+    assert_eq!(
+        rig.complete(&format!("{RETURN}?code={code}&state="))
+            .unwrap_err(),
+        SignInError::MissingState
+    );
+    assert_eq!(
+        rig.complete(&format!("{RETURN}?code={code}&state=guess"))
+            .unwrap_err(),
+        SignInError::UnknownState
+    );
+    assert_eq!(
+        rig.complete(&format!("{RETURN}?code={code}&state={state}&state=guess"))
+            .unwrap_err(),
+        SignInError::Ambiguous
+    );
+    assert_eq!(
+        rig.complete(&format!("{RETURN}?state={state}"))
+            .unwrap_err(),
+        SignInError::MissingCode
+    );
+    // The first of those that reached the state check spent it.
+    assert_eq!(
+        rig.complete(&callback).unwrap_err(),
+        SignInError::UnknownState
+    );
+    let start = rig.begin();
+    let state = query(&start.authorize_url, "state");
+    assert_eq!(
+        rig.complete(&format!("{RETURN}?error=server_error%0A&state={state}"))
+            .unwrap_err(),
+        SignInError::Provider("server_error".into())
+    );
+    assert!(rig.token_requests().is_empty());
+}
+
+#[test]
+fn a_provider_that_fails_signs_nobody_in_and_spends_the_state() {
+    for (status, unreachable) in [(500, false), (403, false), (200, true)] {
+        let mut rig = rig();
+        let (_, callback) = rig.authorized();
+        {
+            let mut identity = rig.harness.server().identity.borrow_mut();
+            identity.fail_status = (!unreachable).then_some(status);
+            identity.unreachable = unreachable;
+        }
+        assert!(rig.complete(&callback).is_err());
+        assert_eq!(rig.identity().unwrap(), None);
+        assert_eq!(rig.saved_sessions(), 0);
+        assert_eq!(rig.changes.get(), 0);
+        assert_eq!(
+            rig.complete(&callback).unwrap_err(),
+            SignInError::UnknownState
+        );
+    }
+}
+
+#[test]
+fn a_code_cannot_be_used_twice_at_the_provider() {
+    // Two sign-ins, one code: the provider spends the code on first use, so a second state
+    // carrying the same code gets nothing.
+    let mut rig = rig();
+    let (_, callback) = rig.authorized();
+    let second = rig.begin();
+    let stolen = format!(
+        "{RETURN}?code={}&state={}",
+        query(&callback, "code"),
+        query(&second.authorize_url, "state")
+    );
+    rig.complete(&callback).unwrap();
+    assert_eq!(
+        rig.complete(&stolen).unwrap_err(),
+        SignInError::Rejected(400)
+    );
+    assert_eq!(rig.identity().unwrap().as_deref(), Some(ACCOUNT));
+}
+
+#[test]
+fn only_so_many_sign_ins_stay_open() {
+    let rig = rig();
+    // The fake host's random bytes repeat every 256; stepping them keeps the states distinct.
+    let first = rig.begin();
+    let mut last = first.clone();
+    for _ in 0..20 {
+        rig.harness.platform.fake.random_bytes(1).unwrap();
+        last = rig.begin();
+    }
+    let callback = rig
+        .harness
+        .server()
+        .identity_authorize(&first.authorize_url, ACCOUNT);
+    let latest = rig
+        .harness
+        .server()
+        .identity_authorize(&last.authorize_url, ACCOUNT);
+    let mut rig = rig;
+    // The oldest was dropped to make room; the newest is still there.
+    assert_eq!(
+        rig.complete(&callback).unwrap_err(),
+        SignInError::UnknownState
+    );
+    rig.complete(&latest).unwrap();
+}
+
+#[test]
+fn signing_out_forgets_the_session_and_says_so() {
+    let mut rig = rig();
+    let (_, callback) = rig.authorized();
+    rig.complete(&callback).unwrap();
+    let session = rig.session.clone();
+    rig.harness
+        .run(async move { session.sign_out().await })
+        .unwrap();
+    assert_eq!(rig.changes.get(), 2);
+    assert_eq!(rig.saved_sessions(), 0);
+    // A confirmed sign-out is `Ok(None)`, not an error.
+    assert_eq!(rig.identity().unwrap(), None);
+    assert_eq!(rig.token().unwrap(), None);
+    let session = rig.session.clone();
+    let reply = rig.harness.run(async move {
+        session
+            .host_action(&HostAction::CloudIdentity)
+            .unwrap()
+            .await
+    });
+    assert!(matches!(reply, Ok(HostReply::Text(None))));
+    // Signing out again is still a sign-out.
+    let session = rig.session.clone();
+    rig.harness
+        .run(async move { session.sign_out().await })
+        .unwrap();
+}
+
+#[test]
+fn signing_out_cancels_sign_ins_in_progress() {
+    let mut rig = rig();
+    let (_, callback) = rig.authorized();
+    let session = rig.session.clone();
+    rig.harness
+        .run(async move { session.sign_out().await })
+        .unwrap();
+    assert_eq!(
+        rig.complete(&callback).unwrap_err(),
+        SignInError::UnknownState
+    );
+    assert_eq!(rig.identity().unwrap(), None);
+}
+
+#[test]
+fn an_unreadable_session_is_an_error_never_a_sign_out() {
+    let mut rig = rig();
+    let platform = rig.harness.platform.clone();
+    rig.harness.run(async move {
+        platform
+            .write(
+                StorageArea::Secure,
+                vec![t3_client::platform::StorageWrite {
+                    key: t3_client::platform::StorageKey::new(
+                        "managed-auth-session",
+                        None,
+                        "current",
+                    ),
+                    value: Some(b"damaged".to_vec()),
+                }],
+            )
+            .await
+            .unwrap();
+    });
+    assert!(rig.identity().is_err());
+    assert!(rig.token().is_err());
+    assert_eq!(rig.changes.get(), 0);
+    // Signing out replaces the damage.
+    let session = rig.session.clone();
+    rig.harness
+        .run(async move { session.sign_out().await })
+        .unwrap();
+    assert_eq!(rig.identity().unwrap(), None);
+}
+
+#[test]
+fn the_session_store_round_trips_through_secure_storage_only() {
+    let mut harness = Harness::new("env");
+    let platform: Rc<dyn Platform> = Rc::new(harness.platform.clone());
+    let rig_session = {
+        let counter = Rc::new(Cell::new(0));
+        ManagedSession::new(
+            platform.clone(),
+            Some(config()),
+            Rc::new(move || counter.set(1)),
+        )
+    };
+    let server = harness.server().identity_authorize(
+        &rig_session
+            .begin_sign_in(RETURN, None)
+            .unwrap()
+            .authorize_url,
+        ACCOUNT,
+    );
+    let session = rig_session.clone();
+    let outcome = harness
+        .run(async move { session.complete_sign_in(&server).await })
+        .unwrap();
+    let store = HostSessionStore::new(platform.clone());
+    let loaded = harness
+        .run(async move { store.load().await })
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded.account_id, ACCOUNT);
+    assert_eq!(loaded.access_token(), outcome.session.access_token());
+    assert!(loaded.has_refresh_token());
+    let probe = platform.clone();
+    let ordinary = harness.run(async move {
+        probe
+            .list(StorageArea::Ordinary, "managed-auth-session".into())
+            .await
+            .unwrap()
+            .len()
+    });
+    assert_eq!(ordinary, 0, "tokens never go to ordinary storage");
+}
+
+#[test]
+fn a_token_that_is_about_to_expire_is_renewed_and_the_session_continues() {
+    let mut rig = rig();
+    rig.harness.server().identity.borrow_mut().lifetime_secs = Some(120);
+    rig.harness.server().identity.borrow_mut().rotate_refresh = true;
+    let (_, callback) = rig.authorized();
+    let first = rig.complete(&callback).unwrap().session;
+    // Fresh: no request.
+    assert_eq!(rig.token().unwrap().as_deref(), Some(first.access_token()));
+    assert_eq!(rig.token_requests(), ["authorization_code"]);
+    rig.harness.platform.fake.advance(100_000);
+    let renewed = rig.token().unwrap().unwrap();
+    assert_ne!(renewed, first.access_token());
+    assert_eq!(
+        rig.token_requests(),
+        ["authorization_code", "refresh_token"]
+    );
+    assert_eq!(rig.identity().unwrap().as_deref(), Some(ACCOUNT));
+    // The renewed one is saved: asking again does not renew again.
+    assert_eq!(rig.token().unwrap().as_deref(), Some(renewed.as_str()));
+    assert_eq!(rig.token_requests().len(), 2);
+    assert_eq!(rig.changes.get(), 1);
+}
+
+#[test]
+fn a_session_the_provider_revoked_ends_as_a_confirmed_sign_out() {
+    let mut rig = rig();
+    rig.harness.server().identity.borrow_mut().lifetime_secs = Some(120);
+    let (_, callback) = rig.authorized();
+    rig.complete(&callback).unwrap();
+    rig.harness.server().identity.borrow_mut().revoked = true;
+    rig.harness.platform.fake.advance(100_000);
+    assert_eq!(rig.token().unwrap(), None);
+    assert_eq!(rig.identity().unwrap(), None);
+    assert_eq!(rig.saved_sessions(), 0);
+    assert_eq!(rig.changes.get(), 2, "the follower is told");
+}
+
+#[test]
+fn an_unreachable_provider_does_not_end_the_session() {
+    let mut rig = rig();
+    rig.harness.server().identity.borrow_mut().lifetime_secs = Some(120);
+    let (_, callback) = rig.authorized();
+    rig.complete(&callback).unwrap();
+    rig.harness.server().identity.borrow_mut().unreachable = true;
+    rig.harness.platform.fake.advance(100_000);
+    assert!(rig.token().is_err());
+    assert_eq!(rig.identity().unwrap().as_deref(), Some(ACCOUNT));
+    assert_eq!(rig.changes.get(), 1);
+    rig.harness.server().identity.borrow_mut().unreachable = false;
+    assert!(rig.token().unwrap().is_some());
+}
+
+#[test]
+fn without_a_configuration_sign_in_is_off() {
+    let mut rig = rig_with(None);
+    assert!(!rig.session.is_configured());
+    assert_eq!(
+        rig.session.begin_sign_in(RETURN, None).unwrap_err(),
+        SignInError::NotConfigured
+    );
+    assert!(matches!(rig.identity(), Err(PlatformError::Unsupported(_))));
+    let session = rig.session.clone();
+    assert!(matches!(
+        rig.harness
+            .run(async move { session.host_action(&HostAction::CloudToken).unwrap().await }),
+        Err(PlatformError::Unsupported(_))
+    ));
+    assert!(
+        rig.session
+            .host_action(&HostAction::ClipboardRead)
+            .is_none()
+    );
+}
+
+#[test]
+fn configuration_is_off_until_both_values_are_supplied() {
+    use base64::Engine;
+    let key = |host: &str| {
+        format!(
+            "pk_test_{}",
+            base64::engine::general_purpose::STANDARD.encode(format!("{host}$"))
+        )
+    };
+    assert_eq!(ManagedAuthConfig::from_values(None, None), Ok(None));
+    assert_eq!(
+        ManagedAuthConfig::from_values(Some(" "), Some("")),
+        Ok(None)
+    );
+    assert!(ManagedAuthConfig::from_values(Some(&key("clerk.example.com")), None).is_err());
+    assert!(ManagedAuthConfig::from_values(None, Some("client")).is_err());
+    let config = ManagedAuthConfig::from_values(Some(&key("clerk.example.com")), Some("client"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(config.issuer(), "https://clerk.example.com");
+    for bad in [
+        "pk_test_!!!",
+        "pk_test_",
+        "nonsense",
+        &key("clerk.example.com/path"),
+        &key(""),
+    ] {
+        assert!(
+            ManagedAuthConfig::from_publishable_key(bad, "client").is_err(),
+            "{bad}"
+        );
+    }
+    for issuer in [
+        "http://clerk.example.com",
+        "https://clerk.example.com/path",
+        "https://user@clerk.example.com",
+        "https://clerk.example.com?x=1",
+        "clerk.example.com",
+    ] {
+        assert!(
+            ManagedAuthConfig::new(issuer, "client").is_err(),
+            "{issuer}"
+        );
+    }
+    assert!(ManagedAuthConfig::new("https://clerk.example.com", "  ").is_err());
+}
+
+#[test]
+fn the_allowlists_refuse_unsafe_entries_when_they_are_configured() {
+    let base = || ManagedAuthConfig::new(IDENTITY, IDENTITY_CLIENT).unwrap();
+    for pattern in [
+        "http://evil.test/callback",
+        "http://evil.test:*/callback",
+        "https://evil.test:*/callback",
+        "javascript://x/y",
+        "file:///etc/passwd",
+        "http://127.0.0.1:0/callback",
+        "http://127.0.0.1:99999/callback",
+        "http://user@127.0.0.1:1/callback",
+        "http://127.0.0.1:1/callback?x=1",
+        "http://127.0.0.1:1/callback#x",
+        "callback",
+        "",
+    ] {
+        assert!(base().allow_return(pattern).is_err(), "{pattern}");
+    }
+    for destination in [
+        "https://evil.test",
+        "//evil.test",
+        "/a/../b",
+        "settings",
+        "/a b",
+        "/\\x",
+    ] {
+        assert!(base().allow_redirect(destination).is_err(), "{destination}");
+    }
+    let controller = SignInController::new(
+        Rc::new(Harness::new("env").platform.clone()),
+        base().allow_return("https://app.example/cb").unwrap(),
+    );
+    // An empty redirect allowlist still has the root as its one destination.
+    controller.begin("https://app.example/cb", None).unwrap();
+    assert_eq!(
+        controller
+            .begin("https://app.example/cb", Some("/settings"))
+            .unwrap_err(),
+        SignInError::InvalidRedirect
+    );
+    assert_eq!(
+        controller.begin(RETURN, None).unwrap_err(),
+        SignInError::InvalidReturn
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The session as the host's cloud session: a confirmed sign-out reaches the relay cleanup.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn signing_out_of_the_managed_session_removes_relay_routes_and_keeps_direct_pairings() {
+    let mut harness = Harness::new("env");
+    harness.server().state.borrow_mut().signed_in = true;
+    let platform: Rc<dyn Platform> = Rc::new(harness.platform.clone());
+    let fake = harness.platform.fake.clone();
+    let session = ManagedSession::new(
+        platform,
+        Some(config()),
+        Rc::new(move || fake.emit(PlatformEvent::CredentialsChanged)),
+    );
+    let hook_session = session.clone();
+    *harness.platform.cloud_session.borrow_mut() =
+        Some(Rc::new(move |action| hook_session.host_action(action)));
+
+    let client = ClientRuntime::with_relay(
+        harness.platform.clone(),
+        ClientStore::default(),
+        OrchestrationV2CreationSource::Web,
+        harness.spawner(),
+        RelayConfig {
+            relay_url: RELAY.into(),
+            client_id: t3_contracts::relay::RelayPublicClientId::T3Web,
+        },
+    );
+    harness
+        .run(client.pair(PairingInput {
+            pairing_url: Some(format!("{ORIGIN}/pair#token=pairing-token")),
+            ..PairingInput::default()
+        }))
+        .unwrap();
+    harness.run(client.restore()).unwrap();
+    assert!(
+        client.relay_route_review(&environment("env")).is_none(),
+        "signed out"
+    );
+
+    // Sign in through the provider; the follower sees the account and the relay lists the host.
+    let start = session.begin_sign_in(RETURN, None).unwrap();
+    let callback = harness
+        .server()
+        .identity_authorize(&start.authorize_url, ACCOUNT);
+    let completing = session.clone();
+    harness
+        .run(async move { completing.complete_sign_in(&callback).await })
+        .unwrap();
+    harness.advance(5_000);
+    harness.run(client.refresh_relay());
+    let review = client.relay_route_review(&environment("env")).unwrap();
+    harness
+        .run(client.add_reviewed_relay_environment(review))
+        .unwrap();
+    harness.advance(5_000);
+    let routes = |client: &ClientRuntime<TestPlatform>| {
+        client.environments()[0]
+            .routes
+            .iter()
+            .map(|route| route.mode.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        routes(&client),
+        [ConnectionMode::Remote, ConnectionMode::Relay]
+    );
+    assert_eq!(client.environments()[0].state.phase, Phase::Connected);
+
+    // The user signs out: the session answers `Ok(None)` and announces it.
+    let leaving = session.clone();
+    harness
+        .run(async move { leaving.sign_out().await })
+        .unwrap();
+    harness.advance(5_000);
+    assert_eq!(routes(&client), [ConnectionMode::Remote]);
+    assert_eq!(client.environments()[0].state.phase, Phase::Connected);
+    let platform = harness.platform.clone();
+    let remaining = harness.run(async move {
+        platform
+            .list(StorageArea::Secure, "authorization.remote-dpop".into())
+            .await
+            .unwrap()
+            .len()
+    });
+    assert_eq!(remaining, 0);
+}
