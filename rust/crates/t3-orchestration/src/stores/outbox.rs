@@ -8,7 +8,7 @@ use t3_contracts::base_schemas::{CommandId, ThreadId};
 use t3_persistence::rusqlite::{Connection, OptionalExtension, Row, params};
 
 const COLUMNS: &str = "effect_id, command_id, thread_id, payload_json, status, attempt_count, \
-    available_at, lease_owner, created_at, updated_at, completed_at, last_error, effect_type";
+    available_at, lease_owner, created_at, updated_at, completed_at, last_error";
 pub const PRUNE_BATCH_SIZE: usize = 500;
 pub const SETTLED_EFFECT_RETENTION: std::time::Duration =
     std::time::Duration::from_secs(7 * 24 * 60 * 60);
@@ -192,22 +192,29 @@ const PRUNE: &str = "DELETE FROM orchestration_v2_effect_outbox WHERE rowid IN (
 pub struct UndecodableEffect {
     pub effect_id: String,
     pub thread_id: ThreadId,
-    /// The stored `effect_type` when it is a short identifier, so the log can name what the row
-    /// was meant to be without quoting arbitrary stored text.
-    pub effect_type: String,
+    /// The stored `effect_type` when it is one of this build's own effect types, else
+    /// `"unrecognized"`: the column is stored text, so a log line must never repeat it.
+    pub effect_type: &'static str,
     /// Why decoding failed, as [`Error::loggable`] words it: no stored text. A Serde error
     /// quotes the value it rejected, so the error's own text never reaches this struct.
     pub summary: String,
 }
 
-/// A stored `effect_type` that is safe to log: a short run of identifier characters.
-fn loggable_effect_type(stored: &str) -> String {
-    let plain = !stored.is_empty()
-        && stored.len() <= 64
-        && stored
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
-    if plain { stored } else { "unrecognized" }.to_owned()
+/// The effect type of a row that failed to decode, for the log only. It is read apart from the
+/// claim's own decode and by value, so a stored BLOB, NULL or invalid text (SQLite accepts any
+/// type in a `TEXT` column) can never fail the claim, and it is reported only when it names one of
+/// this build's effect types.
+fn diagnostic_effect_type(db: &Connection, effect_id: &str) -> &'static str {
+    let stored: Option<String> = db
+        .query_row(
+            "SELECT CAST(effect_type AS TEXT) FROM orchestration_v2_effect_outbox WHERE effect_id = ?1 AND typeof(effect_type) = 'text'",
+            [effect_id],
+            |row| row.get(0),
+        )
+        .ok();
+    stored
+        .and_then(|stored| PROCESS_LOSS.iter().find(|(known, _)| *known == stored))
+        .map_or("unrecognized", |(known, _)| *known)
 }
 
 /// The decodable claim, if any, plus the claimed rows that could not be decoded.
@@ -220,7 +227,6 @@ pub struct Claim {
 struct RawEffect {
     id: String,
     thread_id: String,
-    effect_type: String,
     decoded: Result<EffectRow>,
 }
 
@@ -237,7 +243,6 @@ fn decode(row: &Row<'_>) -> t3_persistence::rusqlite::Result<RawEffect> {
     let updated_at = row.get(9)?;
     let completed_at = row.get(10)?;
     let last_error = row.get(11)?;
-    let effect_type: String = row.get(12)?;
     let decoded = (|| {
         Ok(EffectRow {
             id: id.clone(),
@@ -257,7 +262,6 @@ fn decode(row: &Row<'_>) -> t3_persistence::rusqlite::Result<RawEffect> {
     Ok(RawEffect {
         id,
         thread_id,
-        effect_type,
         decoded,
     })
 }
@@ -338,9 +342,9 @@ pub fn claim_next_reporting(db: &Connection, options: &ClaimOptions, now: &str) 
                 return Ok(claim);
             }
             Err(error) => claim.undecodable.push(UndecodableEffect {
+                effect_type: diagnostic_effect_type(db, &raw.id),
                 effect_id: raw.id,
                 thread_id: ThreadId(raw.thread_id),
-                effect_type: loggable_effect_type(&raw.effect_type),
                 summary: error.loggable().to_string(),
             }),
         }

@@ -810,6 +810,79 @@ async fn racing_receipt_reservations_have_one_winner_and_survive_event_pruning()
         .await
 }
 
+/// The review's R5. `effect_type` is read for the log of an undecodable row only, and SQLite
+/// accepts any value in a `TEXT` column. A BLOB, a NULL-like or a hostile label there must not
+/// fail the claim of the rows behind it, and the log names an effect type only when it is one of
+/// this build's own.
+#[tokio::test]
+async fn a_malformed_effect_type_column_never_blocks_a_claim() -> Result<()> {
+    for stored in [
+        "x'00ff10'",
+        "'benign-stored-review-label'",
+        "'preview.cleanup'",
+    ] {
+        for decodable in [false, true] {
+            let f = TestDatabase::memory()?;
+            let payload = if decodable {
+                r#"{"type":"terminal.cleanup"}"#
+            } else {
+                r#"{"type":"no-such-effect"}"#
+            };
+            f.stores
+                .transaction(move |tx| {
+                    tx.execute_batch(&format!(
+                        "INSERT INTO orchestration_v2_effect_outbox (effect_id, command_id, \
+                         thread_id, effect_type, payload_json, status, attempt_count, \
+                         available_at, created_at, updated_at) VALUES ('leading', 'command', \
+                         'leading-thread', {stored}, '{payload}', 'pending', 0, \
+                         '2026-09-02T00:00:00.000Z', '2026-09-02T00:00:00.000Z', \
+                         '2026-09-02T00:00:00.000Z')"
+                    ))?;
+                    outbox::enqueue(tx, &[cleanup("behind", "other-thread")], TEST_TIME)
+                })
+                .await?;
+            let report = f
+                .stores
+                .transaction(|tx| outbox::claim_next_reporting(tx, &claim("worker"), TEST_TIME))
+                .await?;
+            let claimed = report.effect.as_ref().map(|effect| effect.id.as_str());
+            if decodable {
+                assert_eq!(claimed, Some("leading"), "{stored}");
+                assert!(report.undecodable.is_empty());
+                continue;
+            }
+            assert_eq!(
+                claimed,
+                Some("behind"),
+                "{stored}: the next lane was not claimed"
+            );
+            let [skipped] = &report.undecodable[..] else {
+                panic!("{stored}: {:?}", report.undecodable)
+            };
+            assert_eq!(skipped.effect_id, "leading");
+            assert_eq!(
+                skipped.effect_type,
+                if stored == "'preview.cleanup'" {
+                    "preview.cleanup"
+                } else {
+                    "unrecognized"
+                },
+                "{stored}"
+            );
+            // A second attempt claims nothing new and still does not fail.
+            let again = f
+                .stores
+                .transaction(|tx| outbox::claim_next_reporting(tx, &claim("worker"), TEST_TIME))
+                .await?;
+            assert!(
+                again.effect.is_none() && again.undecodable.is_empty(),
+                "{stored}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// `claim_next` runs inside the worker's transaction. An undecodable row keeps its claim (running,
 /// leased, as the TypeScript autocommit leaves it) instead of rolling back and being selected on
 /// every poll, so other threads proceed and only the poisoned lane stays blocked.
