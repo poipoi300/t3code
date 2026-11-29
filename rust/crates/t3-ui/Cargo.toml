@@ -45,6 +45,9 @@ tokio = { version = "1", default-features = false, features = ["rt-multi-thread"
 [target.'cfg(target_os = "android")'.dependencies]
 nsh = { package = "nsh-platform-android", git = "https://github.com/poipoi300/nsh", rev = "5242d2b8cbfb6d70bc72c088954af09ec31e81f6", default-features = false }
 
+[build-dependencies]
+serde_json = "1"
+
 [dev-dependencies]
 # The connectable fake environment (`t3_client::testing::environment`) for UI tests only.
 t3-client = { path = "../t3-client", features = ["testing"] }

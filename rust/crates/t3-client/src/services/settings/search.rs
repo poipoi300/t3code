@@ -423,6 +423,8 @@ pub fn filter_available_settings_search_items(
     let a = availability;
     SETTINGS_SEARCH_ITEMS
         .iter()
+        // S11 owns applying a release-track change.
+        .filter(|item| item.id != "update-track")
         .filter(|item| {
             (!item.cloud_only || a.has_cloud_public_config)
                 && (!item.environment_only || a.has_environment)
@@ -847,6 +849,13 @@ mod tests {
             K::Project
         ));
         assert!(is_settings_search_scope_available(None, K::Unavailable));
+    }
+
+    #[test]
+    fn search_hides_the_unavailable_update_track() {
+        let items =
+            filter_available_settings_search_items(&SettingsSearchAvailability::everything());
+        assert!(items.iter().all(|item| item.id != "update-track"));
     }
 
     #[test]
