@@ -31,32 +31,6 @@ const THEME_BOOTSTRAP: &str = r#"<script>
 })();
 </script>"#;
 
-// This port belongs to the document realm. WindowProxy alone survives guest navigation.
-const CHANNEL_BOOTSTRAP: &str = r#"<script>
-(() => {
-  const match = /^#t3-guest-channel=([a-f0-9]{32})$/.exec(location.hash);
-  if (!match || parent === window) return;
-  const nonce = match[1];
-  let connected = false;
-  window.addEventListener("message", (event) => {
-    if (connected || event.source !== parent || event.data !== "t3-guest-port" || event.ports.length !== 1) return;
-    connected = true;
-    event.stopImmediatePropagation();
-    const port = event.ports[0];
-    const post = port.postMessage.bind(port);
-    port.onmessage = ({data}) => {
-      if (Number.isSafeInteger(data?.verify)) {
-        post(data.verify);
-      } else if (data?.message) {
-        window.dispatchEvent(new MessageEvent("message", {source: parent, data: data.message}));
-      }
-    };
-    post(nonce);
-  }, true);
-  parent.postMessage({t3GuestHello: nonce}, "*");
-})();
-</script>"#;
-
 pub(super) fn render(bytes: &[u8]) -> String {
     let html = String::from_utf8_lossy(bytes);
     let html = html.strip_prefix('\u{feff}').unwrap_or(&html);
@@ -70,11 +44,7 @@ pub(super) fn render(bytes: &[u8]) -> String {
     let (prefix, body) = html.split_at(html.len() - tail.len());
 
     let mut output = String::with_capacity(
-        html.len()
-            + COOKIE_BOOTSTRAP.len()
-            + THEME_BOOTSTRAP.len()
-            + CHANNEL_BOOTSTRAP.len()
-            + "<!doctype html>".len(),
+        html.len() + COOKIE_BOOTSTRAP.len() + THEME_BOOTSTRAP.len() + "<!doctype html>".len(),
     );
     if doctype_end.is_none() {
         output.push_str("<!doctype html>");
@@ -82,7 +52,6 @@ pub(super) fn render(bytes: &[u8]) -> String {
     output.push_str(prefix);
     output.push_str(COOKIE_BOOTSTRAP);
     output.push_str(THEME_BOOTSTRAP);
-    output.push_str(CHANNEL_BOOTSTRAP);
     output.push_str(body);
     output
 }

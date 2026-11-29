@@ -119,8 +119,9 @@ async fn signed_assets_use_authority_safe_headers_ranges_head_and_descriptor_ide
     assert_eq!(response.status(), 200);
     assert_eq!(
         response.headers()["content-security-policy"],
-        "sandbox allow-scripts allow-forms allow-popups allow-downloads"
+        "sandbox allow-scripts; form-action 'none'; frame-src 'none'"
     );
+    assert!(!response.headers().contains_key("set-cookie"));
     assert_eq!(response.text().await.unwrap(), "<h1>sandboxed</h1>");
     let outside = fixture.temp.path().join("outside-project");
     std::fs::create_dir(&outside).unwrap();
@@ -253,7 +254,7 @@ async fn upload_tokens_bound_raw_bodies_are_idempotent_and_cannot_overwrite() {
 
 const APP_HTML: &str = concat!(
     "<!DOCTYPE html>",
-    "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline'\">",
+    "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline'; frame-src https://frame.example\">",
     "<script>vendor()</script><p>☃</p>"
 );
 
@@ -293,14 +294,16 @@ async fn signed_mcp_app_get_and_head_preserve_csp_and_bootstrap_before_vendor_sc
             .request(method.clone(), &mcp_app)
             .header("range", "bytes=0-1")
             .header("accept-encoding", "identity")
+            .header("cookie", "t3_fixture=ignored")
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), 200, "{method}");
         let headers = response.headers();
+        assert!(!headers.contains_key("set-cookie"));
         assert_eq!(
             headers["content-security-policy"],
-            "sandbox allow-scripts allow-forms allow-popups allow-downloads"
+            "sandbox allow-scripts; form-action 'none'; frame-src 'none'"
         );
         assert_eq!(headers["content-type"], "text/html; charset=utf-8");
         for header in ["etag", "last-modified", "content-range"] {
@@ -328,6 +331,16 @@ async fn signed_mcp_app_get_and_head_preserve_csp_and_bootstrap_before_vendor_sc
             assert!(theme < body.find("<script>vendor()").unwrap());
         }
     }
+    let tampered = mcp_app.replacen("/api/assets/", "/api/assets/tampered", 1);
+    let response = fixture
+        .http
+        .get(tampered)
+        .header("cookie", &fixture.cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 404);
+    assert!(!response.headers().contains_key("set-cookie"));
     socket.close(None).await.unwrap();
     fixture.close().await;
 }
@@ -366,6 +379,7 @@ async fn mcp_app_snapshot_limits_bytes_read() {
     let bytes = vec![b'x'; 5 * 1024 * 1024 + 128 * 1024 + 1];
     let (_directory, response) = mcp_app_file_response(&bytes, false, Some("mcp-app")).await;
     assert_eq!(response.status(), 413);
+    assert!(!response.headers().contains_key("set-cookie"));
     let body = axum::body::to_bytes(response.into_body(), 1024)
         .await
         .unwrap();
@@ -382,6 +396,7 @@ async fn mcp_app_downloads_and_inline_html_without_the_exact_intent_keep_origina
         let (_directory, response) =
             mcp_app_file_response(APP_HTML.as_bytes(), download, intent).await;
         assert_eq!(response.status(), 200);
+        assert!(!response.headers().contains_key("set-cookie"));
         if download {
             assert_eq!(
                 response.headers()["content-security-policy"],
@@ -390,6 +405,11 @@ async fn mcp_app_downloads_and_inline_html_without_the_exact_intent_keep_origina
             assert_eq!(
                 response.headers()["content-type"],
                 "application/octet-stream"
+            );
+        } else {
+            assert_eq!(
+                response.headers()["content-security-policy"],
+                "sandbox allow-scripts; form-action 'none'; frame-src 'none'"
             );
         }
         let body = axum::body::to_bytes(response.into_body(), APP_HTML.len())

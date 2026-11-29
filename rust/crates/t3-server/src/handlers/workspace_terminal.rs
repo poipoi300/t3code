@@ -327,6 +327,7 @@ mod http_transport {
         else {
             return StatusCode::NOT_FOUND.into_response();
         };
+        // The signed URL is the asset credential. Guest cookie jars can be shared.
         match adapter.resolve_asset(token, suffix, clock(&services)).await {
             Ok(Some(asset)) => asset_response(asset, &method, &headers)
                 .await
@@ -469,11 +470,10 @@ mod http_transport {
                     headers.insert(
                         "content-security-policy",
                         HeaderValue::from_static(
-                            "sandbox allow-scripts allow-forms allow-popups allow-downloads",
+                            "sandbox allow-scripts; form-action 'none'; frame-src 'none'",
                         ),
                     );
-                }
-                if !download && path_text.ends_with(".svg") {
+                } else if path_text.ends_with(".svg") {
                     headers.insert(
                         "content-security-policy",
                         HeaderValue::from_static(
