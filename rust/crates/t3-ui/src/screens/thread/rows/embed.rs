@@ -9,21 +9,15 @@ use t3_contracts::base_schemas::TurnItemId;
 
 use crate::runtime::Shared;
 
-mod web;
-
 pub type TimelineRow = Memo<Option<Shared<MessagesTimelineRow>>>;
 
-pub fn guest_frames_supported() -> bool {
-    cfg!(target_arch = "wasm32")
+pub(crate) const fn guest_frames_supported() -> bool {
+    // The pinned NSH WebView has no document-scoped inbound channel or guest credential capability.
+    false
 }
 
-pub(crate) fn html_render_dialog_host() -> Option<AnyElement> {
-    if !guest_frames_supported() {
-        return None;
-    }
-    let client = crate::runtime::rt().backend().client()?;
-    Some(web::html_dialog_host(client))
-}
+#[cfg(target_arch = "wasm32")]
+const _: () = assert!(!guest_frames_supported());
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct HtmlRenderRow {
@@ -90,50 +84,23 @@ impl McpAppRow {
 }
 
 pub fn html_render_frame(row: TimelineRow, thread: ThreadKey) -> impl IntoElement {
-    let request = computed(move || {
-        row.with(|row| {
+    dynamic(move || {
+        let _ = row.with(|row| {
             row.as_ref()
                 .and_then(|row| HtmlRenderRow::from_row(row, &thread))
-        })
-    });
-    dynamic(move || {
-        if !guest_frames_supported() {
-            return None;
-        }
-        let request = request.get()?;
-        untracked(|| {
-            let client = crate::runtime::rt().backend().client()?;
-            Some(web::html_render(request, client))
-        })
+        });
+        None::<AnyElement>
     })
 }
 
 pub fn mcp_app_frame(row: TimelineRow, conversation: ThreadKey) -> impl IntoElement {
-    each(
-        move || {
-            if !guest_frames_supported() {
-                return Vec::new();
-            }
-            row.with(|row| {
-                row.as_ref()
-                    .and_then(|row| McpAppRow::from_row(row, &conversation))
-            })
-            .into_iter()
-            .collect::<Vec<_>>()
-        },
-        |request| {
-            (
-                request.source.environment.0.clone(),
-                request.source.thread.0.clone(),
-                request.item_id.0.clone(),
-                request.app.attachment_id.clone(),
-            )
-        },
-        |row, _| {
-            let client = crate::runtime::rt().backend().client()?;
-            Some(web::mcp_app(row, client))
-        },
-    )
+    dynamic(move || {
+        let _ = row.with(|row| {
+            row.as_ref()
+                .and_then(|row| McpAppRow::from_row(row, &conversation))
+        });
+        None::<AnyElement>
+    })
 }
 
 #[cfg(test)]

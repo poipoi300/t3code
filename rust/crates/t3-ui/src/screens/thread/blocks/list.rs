@@ -24,12 +24,10 @@ use crate::screens::thread::rows::approval::{
 };
 use crate::screens::thread::rows::assistant::{
     AssistantRowContext, AssistantRowsState, assistant_message_meta, assistant_meta_timeline_row,
-    assistant_row, assistant_status_badge, assistant_timeline_row, html_render_timeline_row,
-    mcp_app_timeline_row, sent_message_timeline_row, should_preserve_assistant_line_breaks,
+    assistant_row, assistant_status_badge, assistant_timeline_row, sent_message_timeline_row,
+    should_preserve_assistant_line_breaks,
 };
-use crate::screens::thread::rows::embed::{
-    guest_frames_supported, html_render_dialog_host, html_render_frame, mcp_app_frame,
-};
+use crate::screens::thread::rows::embed::guest_frames_supported;
 use crate::screens::thread::rows::events::{EventRowContext, v2_event_timeline_row};
 use crate::screens::thread::rows::groups::{WorkGroupsContext, work_group_timeline_row};
 use crate::screens::thread::rows::plan::{PlanContext, proposed_plan_timeline_row};
@@ -732,10 +730,6 @@ fn reconcile_pending(key: ThreadKey, pending: PendingMessages) -> PendingMessage
 }
 
 pub fn messages_timeline(rows: TimelineRows, options: BlockListOptions) -> impl IntoElement {
-    let expanded_html = options
-        .thread
-        .as_ref()
-        .and_then(|_| html_render_dialog_host());
     let state = options.state;
     let mut thread = options.thread.clone();
     if let Some(context) = &mut thread
@@ -893,7 +887,6 @@ pub fn messages_timeline(rows: TimelineRows, options: BlockListOptions) -> impl 
         .selectable(true)
         .app_class(tw("relative"))
         .child(list)
-        .child(expanded_html)
         .child(find.map(thread_find_bar))
 }
 
@@ -1182,15 +1175,7 @@ fn standalone_row(
             || view().into_element(),
             |context| viewed_images_timeline_row(row, context.viewed_images).into_element(),
         ),
-        RowKind::ContextCompaction => view().into_element(),
-        RowKind::HtmlRender => options.thread.map_or_else(
-            || view().into_element(),
-            |context| html_render_timeline_row(html_render_frame(row, context.key)).into_element(),
-        ),
-        RowKind::McpApp => options.thread.map_or_else(
-            || view().into_element(),
-            |context| mcp_app_timeline_row(mcp_app_frame(row, context.key)).into_element(),
-        ),
+        RowKind::ContextCompaction | RowKind::HtmlRender | RowKind::McpApp => view().into_element(),
     }
 }
 
@@ -1336,4 +1321,15 @@ fn code_cell(
                 .child(code_chunk_row(chunk, highlighted, wrapped)),
         ))
         .into_element()
+}
+
+#[cfg(test)]
+mod guest_policy_tests {
+    use super::{RowKind, unrendered};
+
+    #[test]
+    fn both_guest_rows_are_hidden_with_the_pinned_engine() {
+        assert!(unrendered(RowKind::HtmlRender));
+        assert!(unrendered(RowKind::McpApp));
+    }
 }

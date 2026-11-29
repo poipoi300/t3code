@@ -87,18 +87,6 @@ impl<P: Platform + Clone + 'static> AssetUrls<P> {
         Ok(loaded)
     }
 
-    pub fn now_epoch_ms(&self) -> u64 {
-        self.platform.now_epoch_ms()
-    }
-
-    pub fn monotonic_ms(&self) -> u64 {
-        self.platform.monotonic_ms()
-    }
-
-    pub async fn delay_ms(&self, duration: u64) {
-        self.platform.sleep(duration).await;
-    }
-
     fn base(&self, environment: &EnvironmentId) -> Option<String> {
         self.runtime.client(environment)?.http_base_url()
     }

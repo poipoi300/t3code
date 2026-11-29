@@ -84,22 +84,6 @@ pub enum AppDownload {
     },
 }
 
-impl AppDownload {
-    pub fn name(&self) -> &str {
-        match self {
-            Self::Embedded { name, .. } | Self::Link { name, .. } => name,
-        }
-    }
-}
-
-/// Encode one approved file into bridge messages below the shared byte limit.
-pub fn download_chunks(bytes: &[u8]) -> impl Iterator<Item = String> + '_ {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    bytes
-        .chunks(MAX_MESSAGE_BYTES / 2)
-        .map(|chunk| STANDARD.encode(chunk))
-}
-
 pub fn mcp_resource_bytes(content: &Value) -> Option<Vec<u8>> {
     if let Some(text) = content.get("text").and_then(Value::as_str) {
         return Some(text.as_bytes().to_vec());
