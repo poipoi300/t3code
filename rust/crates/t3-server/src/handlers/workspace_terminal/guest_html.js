@@ -39,7 +39,9 @@
     document.addEventListener("click", (event) => {
       const link = event.isTrusted && event.composedPath().find((element) => element?.matches?.("a[href]"));
       if (!link) return;
-      const url = new URL(link.href, document.baseURI);
+      // The attribute, not link.href: an SVG anchor's href is an SVGAnimatedString object.
+      let url;
+      try { url = new URL(link.getAttribute("href"), document.baseURI); } catch { return; }
       if (!/^https?:$/.test(url.protocol) || url.href.split("#")[0] === location.href.split("#")[0]) return;
       event.preventDefault();
       send("ui/open-link", { url: url.href }, "t3-link-" + (++nextLink));
