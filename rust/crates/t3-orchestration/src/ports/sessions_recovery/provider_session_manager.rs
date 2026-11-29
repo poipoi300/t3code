@@ -10,6 +10,7 @@ use crate::{
 use async_trait::async_trait;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    path::PathBuf,
     sync::{Arc, Mutex, OnceLock, Weak},
     time::Duration,
 };
@@ -203,6 +204,7 @@ pub struct SessionServices {
 struct State {
     closed: bool,
     sessions: BTreeMap<ProviderSessionId, SessionEntry>,
+    closing_workspaces: BTreeMap<ProviderSessionId, PathBuf>,
     lanes: BTreeMap<ProviderSessionId, Weak<AsyncMutex<()>>>,
     writers: BTreeMap<(String, String), ProviderSessionId>,
     shutdown_result: Option<watch::Receiver<Option<Option<String>>>>,
@@ -390,6 +392,17 @@ impl ProviderSessionManager {
             .unwrap_or_else(|e| e.into_inner())
             .sessions
             .contains_key(session)
+    }
+
+    /// Closing sessions can still write until the native adapter confirms process exit.
+    pub fn live_workspace_paths(&self) -> Vec<PathBuf> {
+        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .sessions
+            .values()
+            .map(|entry| PathBuf::from(&entry.runtime.session().cwd.0))
+            .chain(state.closing_workspaces.values().cloned())
+            .collect()
     }
 
     async fn open(
@@ -789,15 +802,16 @@ impl ProviderSessionManager {
         detail: Option<String>,
         detached_thread: Option<ThreadId>,
     ) -> Result<()> {
-        let entry = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .sessions
-            .remove(session);
-        let Some(mut entry) = entry else {
-            return Ok(());
+        let mut entry = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = state.sessions.remove(session) else {
+                return Ok(());
+            };
+            state.closing_workspaces.insert(
+                session.clone(),
+                PathBuf::from(&entry.runtime.session().cwd.0),
+            );
+            entry
         };
         entry.changed.notify_one();
         let released_at = self
@@ -847,22 +861,18 @@ impl ProviderSessionManager {
                 }
             }
         }
-        if let Err(error) = closed {
-            self.inner
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .sessions
-                .insert(session.clone(), entry);
-            return Err(error.into());
+        {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closing_workspaces.remove(session);
+            if let Err(error) = closed {
+                state.sessions.insert(session.clone(), entry);
+                return Err(error.into());
+            }
+            if let Some(key) = &entry.native_key {
+                state.writers.remove(key);
+            }
+            state.writers.retain(|_, owner| owner != session);
         }
-        self.release_writer(entry.native_key.as_ref());
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .writers
-            .retain(|_, owner| owner != session);
         let records = Arc::new(ReleaseRecords {
             session: session.clone(),
             runtime: entry.runtime.clone(),
