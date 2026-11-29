@@ -7,6 +7,12 @@
 //! every directory through its parent and compares the filesystem and the mount of the open
 //! handle with the root's, so a mount in the way is refused before anything below it is touched.
 //!
+//! The folder is also pinned: the caller records its [`TreeIdentity`] under the lock that fences
+//! other writers, before the checks that decide to delete, and the walk refuses a root that is
+//! another folder. A folder
+//! above the root swapped for a link, or renamed in its place, makes the path open a different
+//! folder than the one that was checked.
+//!
 //! The walk is iterative and holds a fixed handful of open directories however deep the tree is,
 //! so a deep tree cannot overflow the stack of the thread it runs on or run out of descriptors.
 //!
@@ -37,6 +43,9 @@ pub enum RemoveError {
         limit: usize,
         removed: bool,
     },
+    /// The folder at the path is not the one whose identity the caller recorded: a folder above
+    /// it, or the folder itself, was swapped. Nothing was deleted.
+    Replaced,
     Io(io::Error),
 }
 
@@ -46,27 +55,57 @@ impl From<io::Error> for RemoveError {
     }
 }
 
+/// The device and inode of a folder, as `lstat` reports them: which folder a path named when it
+/// was checked. A link at the path is its own identity, never its target's.
+///
+/// Non-Unix platforms have no walk to pin (see [`remove_tree`]), so every folder is the same there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreeIdentity {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl TreeIdentity {
+    /// The identity of the folder `path` names now, without following a link at its last part.
+    pub fn of(path: &Path) -> io::Result<Self> {
+        let metadata = std::fs::symlink_metadata(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(Self {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = metadata;
+            Ok(Self {})
+        }
+    }
+}
+
 /// Removes `path` and everything below it, and stops at the first directory that is on another
 /// filesystem or mount than `path`. What was removed before that stays removed.
 ///
 /// `path` itself is opened through its parent without following links, so a folder swapped for a
-/// symbolic link is an error and its target is never touched.
+/// symbolic link is an error and its target is never touched. The folder that opens must be the
+/// one `expected` names ([`TreeIdentity::of`], taken under the caller's lock before the checks that
+/// decided to delete): the parent is
+/// opened by path, which follows links and renames in every folder above, and this is what
+/// catches a swap up there. A different folder is [`RemoveError::Replaced`] with nothing deleted.
 #[cfg(unix)]
-pub fn remove_tree(path: &Path) -> Result<(), RemoveError> {
-    walk(path, MAX_DEPTH)
+pub fn remove_tree(path: &Path, expected: TreeIdentity) -> Result<(), RemoveError> {
+    walk(path, expected, MAX_DEPTH, || {})
 }
 
+/// Windows has no mount or junction check here: this is `remove_dir_all`, and `expected` is not
+/// compared.
 #[cfg(not(unix))]
-pub fn remove_tree(path: &Path) -> Result<(), RemoveError> {
+pub fn remove_tree(path: &Path, _expected: TreeIdentity) -> Result<(), RemoveError> {
     Ok(std::fs::remove_dir_all(path)?)
-}
-
-/// What a directory is, to notice one that is not the folder the walk went through.
-#[cfg(unix)]
-#[derive(PartialEq, Eq, Clone, Copy)]
-struct Identity {
-    device: u64,
-    inode: u64,
 }
 
 /// The filesystem and mount a directory handle is on.
@@ -89,10 +128,10 @@ impl Volume {
 }
 
 #[cfg(unix)]
-fn identity(dir: &std::fs::File) -> io::Result<Identity> {
+fn identity(dir: &std::fs::File) -> io::Result<TreeIdentity> {
     use std::os::unix::fs::MetadataExt;
     let metadata = dir.metadata()?;
-    Ok(Identity {
+    Ok(TreeIdentity {
         device: metadata.dev(),
         inode: metadata.ino(),
     })
@@ -117,7 +156,7 @@ fn mount_id(_: &std::fs::File) -> io::Result<Option<u64>> {
 /// One folder on the way down: who it is, what it is called in its parent, what is left in it.
 #[cfg(unix)]
 struct Frame {
-    identity: Identity,
+    identity: TreeIdentity,
     name: std::ffi::OsString,
     /// Files first, then folders, each by name: the last entry is removed next, so folders go
     /// before the files beside them and a mount in the way is met before anything near it is
@@ -179,8 +218,16 @@ fn located(root: &Path, stack: &[Frame]) -> PathBuf {
 /// An iterative walk. Only the folder it is in, and for a moment its parent, are open, however
 /// deep the tree is: the way back up is `..`, accepted only when it is the folder the walk came
 /// down through, and every removal goes through such a handle.
+///
+/// `before_ascent` runs each time the walk is about to leave a finished folder. It is a seam for
+/// tests that move folders at that moment.
 #[cfg(unix)]
-fn walk(path: &Path, max_depth: usize) -> Result<(), RemoveError> {
+fn walk(
+    path: &Path,
+    expected: TreeIdentity,
+    max_depth: usize,
+    mut before_ascent: impl FnMut(),
+) -> Result<(), RemoveError> {
     use rustix::fs::{AtFlags, Mode, OFlags, open, unlinkat};
     use std::ffi::OsStr;
     let parent_path = match path.parent() {
@@ -199,9 +246,13 @@ fn walk(path: &Path, max_depth: usize) -> Result<(), RemoveError> {
     .map_err(io::Error::from)?
     .into();
     let mut current = open_dir(&parent, name)?;
+    let root = identity(&current)?;
+    if root != expected {
+        return Err(RemoveError::Replaced);
+    }
     let volume = Volume::of(&current)?;
     let mut stack = vec![Frame {
-        identity: identity(&current)?,
+        identity: root,
         name: name.to_owned(),
         pending: list(&current)?,
     }];
@@ -241,6 +292,7 @@ fn walk(path: &Path, max_depth: usize) -> Result<(), RemoveError> {
                         .map_err(io::Error::from)?;
                     return Ok(());
                 };
+                before_ascent();
                 let up = open_dir(&current, OsStr::new(".."))?;
                 if identity(&up)? != above.identity {
                     return Err(io::Error::other(
@@ -267,6 +319,15 @@ mod tests {
     /// Set in the child that runs the namespace half of a test.
     const BASE: &str = "T3_TREE_REMOVAL_TEST_BASE";
 
+    /// Removes `path` as the folder that is there now.
+    fn remove(path: &Path) -> Result<(), RemoveError> {
+        remove_tree(path, TreeIdentity::of(path)?)
+    }
+
+    fn limited(path: &Path, max_depth: usize) -> Result<(), RemoveError> {
+        walk(path, TreeIdentity::of(path)?, max_depth, || {})
+    }
+
     #[test]
     fn a_tree_is_removed_with_its_links_but_not_what_they_point_to() {
         let temp = tempfile::tempdir().unwrap();
@@ -279,7 +340,7 @@ mod tests {
         std::fs::write(tree.join("top"), "x").unwrap();
         symlink(&outside, tree.join("a/link")).unwrap();
         symlink("missing", tree.join("dangling")).unwrap();
-        remove_tree(&tree).unwrap();
+        remove(&tree).unwrap();
         assert!(!tree.exists());
         assert!(outside.join("kept/file").exists());
     }
@@ -288,7 +349,7 @@ mod tests {
     fn a_missing_tree_is_an_error() {
         let temp = tempfile::tempdir().unwrap();
         assert!(matches!(
-            remove_tree(&temp.path().join("absent")),
+            remove(&temp.path().join("absent")),
             Err(RemoveError::Io(_))
         ));
     }
@@ -358,7 +419,7 @@ mod tests {
         std::fs::create_dir_all(tree.join("sub/data")).unwrap();
         mount(&["-t", "tmpfs"], "tmpfs", &tree.join("sub/data"));
         std::fs::write(tree.join("sub/data/precious"), "x").unwrap();
-        match remove_tree(&tree) {
+        match remove(&tree) {
             Err(RemoveError::Mounted { path, removed }) => {
                 assert_eq!(path, tree.join("sub/data"));
                 assert!(!removed, "nothing was deleted before the mount");
@@ -374,7 +435,7 @@ mod tests {
         std::fs::write(outside.join("precious"), "x").unwrap();
         std::fs::create_dir_all(tree.join("data")).unwrap();
         mount(&["--bind"], outside.to_str().unwrap(), &tree.join("data"));
-        match remove_tree(&tree) {
+        match remove(&tree) {
             Err(RemoveError::Mounted { path, .. }) => assert_eq!(path, tree.join("data")),
             other => panic!("expected a refusal at the bind mount, got {other:?}"),
         }
@@ -387,7 +448,7 @@ mod tests {
         std::fs::write(tree.join("z/file"), "x").unwrap();
         std::fs::write(tree.join("top"), "x").unwrap();
         mount(&["--bind"], outside.to_str().unwrap(), &tree.join("a/data"));
-        match remove_tree(&tree) {
+        match remove(&tree) {
             Err(RemoveError::Mounted { path, removed }) => {
                 assert_eq!(path, tree.join("a/data"));
                 assert!(removed, "`z` was deleted before the mount");
@@ -409,17 +470,127 @@ mod tests {
         std::fs::write(outside.join("sub/precious"), "x").unwrap();
         let link = temp.path().join("tree");
         symlink(&outside, &link).unwrap();
-        assert!(matches!(remove_tree(&link), Err(RemoveError::Io(_))));
+        assert!(matches!(remove(&link), Err(RemoveError::Io(_))));
         assert!(outside.join("precious").exists());
         assert!(outside.join("sub/precious").exists());
         assert!(link.is_symlink());
+    }
+
+    /// `home/scratch/quiet-otter/{src/lib.rs}` and `home/elsewhere/quiet-otter/{src/lib.rs}`: two
+    /// folders with the same name and the same shape, one of them someone's own.
+    fn twin_trees(home: &Path) -> (PathBuf, PathBuf) {
+        for parent in ["scratch", "elsewhere"] {
+            std::fs::create_dir_all(home.join(parent).join("quiet-otter/src")).unwrap();
+            std::fs::write(home.join(parent).join("quiet-otter/src/lib.rs"), "x").unwrap();
+        }
+        (home.join("scratch"), home.join("elsewhere"))
+    }
+
+    /// A same-user process that swaps a folder above the root after it was checked must not
+    /// redirect the delete into another tree.
+    #[test]
+    fn a_folder_above_the_root_swapped_for_a_link_is_not_followed() {
+        let temp = tempfile::tempdir().unwrap();
+        let (scratch, elsewhere) = twin_trees(temp.path());
+        let root = scratch.join("quiet-otter");
+        let checked = TreeIdentity::of(&root).unwrap();
+        std::fs::rename(&scratch, temp.path().join("moved-aside")).unwrap();
+        symlink(&elsewhere, &scratch).unwrap();
+        assert!(matches!(
+            remove_tree(&root, checked),
+            Err(RemoveError::Replaced)
+        ));
+        assert!(elsewhere.join("quiet-otter/src/lib.rs").exists());
+        assert!(
+            temp.path()
+                .join("moved-aside/quiet-otter/src/lib.rs")
+                .exists()
+        );
+    }
+
+    /// The same swap with no link anywhere: a real folder renamed into the place of the parent.
+    #[test]
+    fn a_folder_above_the_root_replaced_by_a_rename_is_not_followed() {
+        let temp = tempfile::tempdir().unwrap();
+        let (scratch, elsewhere) = twin_trees(temp.path());
+        let root = scratch.join("quiet-otter");
+        let checked = TreeIdentity::of(&root).unwrap();
+        std::fs::rename(&scratch, temp.path().join("moved-aside")).unwrap();
+        std::fs::rename(&elsewhere, &scratch).unwrap();
+        assert!(matches!(
+            remove_tree(&root, checked),
+            Err(RemoveError::Replaced)
+        ));
+        assert!(root.join("src/lib.rs").exists());
+        assert!(
+            temp.path()
+                .join("moved-aside/quiet-otter/src/lib.rs")
+                .exists()
+        );
+    }
+
+    /// The root itself renamed aside and another folder renamed into its place.
+    #[test]
+    fn a_root_replaced_by_another_folder_is_not_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let (scratch, elsewhere) = twin_trees(temp.path());
+        let root = scratch.join("quiet-otter");
+        let checked = TreeIdentity::of(&root).unwrap();
+        std::fs::rename(&root, scratch.join("moved-aside")).unwrap();
+        std::fs::rename(elsewhere.join("quiet-otter"), &root).unwrap();
+        assert!(matches!(
+            remove_tree(&root, checked),
+            Err(RemoveError::Replaced)
+        ));
+        assert!(root.join("src/lib.rs").exists());
+    }
+
+    /// The folder that was checked is removed when nothing moved.
+    #[test]
+    fn the_folder_that_was_checked_is_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let (scratch, elsewhere) = twin_trees(temp.path());
+        let root = scratch.join("quiet-otter");
+        remove_tree(&root, TreeIdentity::of(&root).unwrap()).unwrap();
+        assert!(!root.exists());
+        assert!(elsewhere.join("quiet-otter/src/lib.rs").exists());
+    }
+
+    /// The way back up from a finished folder must be the folder the walk came down through. A
+    /// folder moved out of the tree at that moment has a different `..`, and what the walk would
+    /// delete next is named in that other folder.
+    #[test]
+    fn a_folder_moved_out_of_the_tree_does_not_get_its_new_neighbours_deleted() {
+        let temp = tempfile::tempdir().unwrap();
+        let tree = temp.path().join("tree");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(tree.join("a/b")).unwrap();
+        std::fs::write(tree.join("a/sib"), "t3's").unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("sib"), "the user's").unwrap();
+        let mut ascents = 0;
+        let result = walk(&tree, TreeIdentity::of(&tree).unwrap(), MAX_DEPTH, || {
+            ascents += 1;
+            if ascents == 1 {
+                std::fs::rename(tree.join("a/b"), outside.join("b")).unwrap();
+            }
+        });
+        assert!(matches!(result, Err(RemoveError::Io(_))), "{result:?}");
+        assert_eq!(
+            std::fs::read_to_string(outside.join("sib")).unwrap(),
+            "the user's"
+        );
+        assert!(outside.join("b").exists());
     }
 
     #[test]
     fn a_path_without_a_parent_or_a_name_is_refused() {
         for path in ["/", "..", "a/.."] {
             assert!(
-                matches!(remove_tree(Path::new(path)), Err(RemoveError::Io(_))),
+                matches!(
+                    remove_tree(Path::new(path), TreeIdentity::of(Path::new("/")).unwrap()),
+                    Err(RemoveError::Io(_))
+                ),
                 "{path}"
             );
         }
@@ -494,7 +665,7 @@ mod tests {
         };
         let tree = base.join("tree");
         deep_tree(&tree, 30_000);
-        remove_tree(&tree).unwrap();
+        remove(&tree).unwrap();
         assert!(!tree.exists());
         std::fs::write(base.join("ran"), "").unwrap();
     }
@@ -506,20 +677,20 @@ mod tests {
         let whole = temp.path().join("whole");
         deep_tree(&whole.join("a"), 60);
         std::fs::write(whole.join("top"), "x").unwrap();
-        match walk(&whole, 50) {
+        match limited(&whole, 50) {
             Err(RemoveError::TooDeep { limit: 50, removed }) => {
                 assert!(!removed, "nothing is deleted before the limit is met");
             }
             other => panic!("expected the depth limit, got {other:?}"),
         }
         assert!(whole.join("top").exists());
-        assert!(walk(&whole, 70).is_ok());
+        assert!(limited(&whole, 70).is_ok());
         assert!(!whole.exists());
         let partly = temp.path().join("partly");
         deep_tree(&partly.join("a"), 60);
         std::fs::create_dir_all(partly.join("z")).unwrap();
         std::fs::write(partly.join("z/file"), "x").unwrap();
-        match walk(&partly, 50) {
+        match limited(&partly, 50) {
             Err(RemoveError::TooDeep { removed, .. }) => {
                 assert!(removed, "`z` was deleted before the deep folder");
             }

@@ -2,7 +2,7 @@ use crate::{
     Error, Result,
     background::Clock,
     occupancy::{ProcessInspector, printable, scan_of, system_inspector},
-    tree_removal::{RemoveError, remove_tree},
+    tree_removal::{RemoveError, TreeIdentity, remove_tree},
     worktrees::validate_cleanup_worktree,
 };
 use async_trait::async_trait;
@@ -225,7 +225,28 @@ fn walk_stop(checkout: &Path, error: RemoveError) -> Error {
                 Error::Refused("folder is nested too deeply to remove")
             }
         }
+        RemoveError::Replaced => {
+            tracing::warn!(
+                path = %checkout.display(),
+                "cleanup kept a folder: it is not the folder that was checked"
+            );
+            Error::Refused("folder was replaced since check")
+        }
         RemoveError::Io(_) => Error::Io,
+    }
+}
+/// The folder `path` names now, recorded under the removal permit before the checks that decide
+/// to delete it, so the delete can tell that a folder at or above `path` was swapped meanwhile.
+fn pin(path: &Path) -> Result<TreeIdentity> {
+    TreeIdentity::of(path).map_err(|_| Error::Io)
+}
+/// Refuses when `path` names another folder than the one `pinned` recorded.
+fn check_pinned(path: &Path, pinned: TreeIdentity) -> Result<()> {
+    if pin(path)? == pinned {
+        Ok(())
+    } else {
+        tracing::warn!(path = %path.display(), "cleanup kept a folder: it is not the folder that was checked");
+        Err(Error::Refused("folder was replaced since check"))
     }
 }
 async fn cleanup_repository(
@@ -996,6 +1017,7 @@ impl StorageCleanup {
                 .map_err(|_| Error::Refused("workspace is busy"))??,
             )
         };
+        let pinned = if dry_run { None } else { Some(pin(path)?) };
         let project_git = cleanup_repository(self.host.as_ref(), project, None).await?;
         let source = project_git
             .recorded_repository()
@@ -1192,6 +1214,10 @@ impl StorageCleanup {
             // Revalidate both pinned handles. Remove exactly this registration.
             check_branch(&git, &branch.0).await?;
             refuse_occupied(self.host.as_ref(), path).await?;
+            // Git resolves the path itself, so this is as close as the check can get to it.
+            if let Some(pinned) = pinned {
+                check_pinned(path, pinned)?;
+            }
             let mut args = vec!["worktree", "remove"];
             if force {
                 args.push("--force");
@@ -1292,6 +1318,7 @@ impl StorageCleanup {
         )
         .await
         .map_err(|_| Error::Refused("workspace is busy"))??;
+        let pinned = pin(path)?;
         inspect().await?;
         self.scratch_keep(path, requested, rules, group).await?;
         let latest = self.snapshot().await?;
@@ -1326,7 +1353,7 @@ impl StorageCleanup {
         let removal_path = path.to_owned();
         tokio::task::spawn_blocking(move || {
             let _lease = lease;
-            remove_tree(&removal_path)
+            remove_tree(&removal_path, pinned)
         })
         .await
         .map_err(|_| Error::Service)?

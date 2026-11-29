@@ -36,6 +36,7 @@ impl Drop for OpenOnDrop {
         self.0.1.notify_all();
     }
 }
+type ScanAction = Box<dyn FnOnce(&Path) + Send>;
 /// The process table: no process holds anything until a test sets `occupant`.
 #[derive(Default)]
 struct Processes {
@@ -51,6 +52,10 @@ struct Processes {
     /// During the next scan, replace the folder with a link to this path, as a process that
     /// races the sweep could.
     swap_for_link_to: std::sync::Mutex<Option<std::path::PathBuf>>,
+    /// Set when the host hands out a removal permit.
+    permitted: AtomicBool,
+    /// Runs once, during the first scan under the permit: the last check before the delete.
+    during_final_scan: std::sync::Mutex<Option<ScanAction>>,
 }
 impl ProcessInspector for Processes {
     fn find_occupant(&self, folder: &Path) -> std::io::Result<Option<Occupant>> {
@@ -62,6 +67,11 @@ impl ProcessInspector for Processes {
         if let Some(target) = self.swap_for_link_to.lock().unwrap().take() {
             std::fs::rename(folder, folder.with_file_name("moved-aside")).unwrap();
             std::os::unix::fs::symlink(target, folder).unwrap();
+        }
+        if self.permitted.load(Ordering::SeqCst)
+            && let Some(act) = self.during_final_scan.lock().unwrap().take()
+        {
+            act(folder);
         }
         if self.real.load(Ordering::SeqCst) {
             return ProcFs::new().scan(folder);
@@ -136,6 +146,7 @@ impl CleanupHost for Host {
     }
     async fn acquire_workspace_lease(&self, path: &Path) -> Result<OwnedMutexGuard<()>> {
         self.lease_acquisitions.fetch_add(1, Ordering::SeqCst);
+        self.processes.permitted.store(true, Ordering::SeqCst);
         self.lease_requested.notify_one();
         if let Some(change) = self.lease_change.lock().await.take() {
             let mut state = self.state.lock().await;
@@ -2219,6 +2230,83 @@ async fn a_scratch_folder_swapped_for_a_link_during_the_scan_does_not_empty_the_
     );
     assert!(path.is_symlink(), "the link is not T3's to remove");
     assert_eq!(report.counts.removed, WireNumber::Finite(0.into()));
+}
+
+/// The reviewer's case: a same-user process swaps `scratch/`, the folder above the cleanup root,
+/// during the final scan. The path then names `elsewhere/quiet-otter`, which nothing checked.
+#[cfg(unix)]
+async fn swapped_parent_keeps_the_other_tree(swap: fn(&Path, &Path)) {
+    let temp = tempfile::tempdir().unwrap();
+    let (path, host, service) = scratch_folder(temp.path()).await;
+    let elsewhere = temp.path().join("elsewhere");
+    std::fs::create_dir_all(elsewhere.join("quiet-otter/src")).unwrap();
+    std::fs::write(elsewhere.join("quiet-otter/src/lib.rs"), "fn main() {}\n").unwrap();
+    let scratch = temp.path().join("scratch");
+    let moved = temp.path().join("moved-aside");
+    let (a, b) = (scratch.clone(), elsewhere.clone());
+    *host.processes.during_final_scan.lock().unwrap() = Some(Box::new(move |_| {
+        std::fs::rename(&a, &moved).unwrap();
+        swap(&a, &b);
+    }));
+    let report = service.run_now().await.unwrap();
+    assert!(
+        scratch.join("quiet-otter/src/lib.rs").exists(),
+        "cleanup deleted a folder nobody checked: {:?}",
+        reasons(&report)
+    );
+    assert!(
+        temp.path()
+            .join("moved-aside/quiet-otter/notes.md")
+            .exists(),
+        "the folder that was checked is untouched"
+    );
+    assert_eq!(report.counts.removed, WireNumber::Finite(0.into()));
+    assert_eq!(report.counts.kept, WireNumber::Finite(1.into()));
+    assert_eq!(report.entries[0].reason, "Folder was replaced since check");
+    let _ = path;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_above_a_scratch_folder_swapped_for_a_link_does_not_redirect_the_delete() {
+    swapped_parent_keeps_the_other_tree(|scratch, elsewhere| {
+        std::os::unix::fs::symlink(elsewhere, scratch).unwrap();
+    })
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_above_a_scratch_folder_renamed_into_place_does_not_redirect_the_delete() {
+    swapped_parent_keeps_the_other_tree(|scratch, elsewhere| {
+        std::fs::rename(elsewhere, scratch).unwrap();
+    })
+    .await;
+}
+
+/// Git resolves the worktree path itself, so the check is made right before `git worktree
+/// remove`. A folder renamed in the worktree's place after the last scan, with a `.git` file
+/// that names the same registration, is not what was checked and must stay.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_worktree_replaced_after_the_last_scan_is_not_removed() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_, path, host, service) = linked_repository(temp.path()).await;
+    let moved = temp.path().join("moved-aside");
+    *host.processes.during_final_scan.lock().unwrap() = Some(Box::new(move |folder| {
+        std::fs::rename(folder, &moved).unwrap();
+        std::fs::create_dir(folder).unwrap();
+        std::fs::copy(moved.join(".git"), folder.join(".git")).unwrap();
+    }));
+    let report = service.run_now().await.unwrap();
+    assert!(
+        path.join(".git").exists(),
+        "cleanup removed a folder nobody checked: {:?}",
+        reasons(&report)
+    );
+    assert!(temp.path().join("moved-aside/tracked").exists());
+    assert_eq!(report.counts.removed, WireNumber::Finite(0.into()));
+    assert_eq!(report.entries[0].reason, "Folder was replaced since check");
 }
 
 #[tokio::test]
