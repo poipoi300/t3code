@@ -35,6 +35,7 @@ use crate::{
     ui::toast::{ToastOptions, Variant, toast_manager},
 };
 
+use super::find::{FindBar, active_find};
 use super::stream::{StreamControls, server_browser_surface};
 
 pub fn registration<P: Platform + Clone + 'static>(
@@ -122,6 +123,7 @@ fn preview_panel<P: Platform + Clone + 'static>(
     let surface = context.surface;
     let visible = context.visible;
     let stream = StreamControls::new();
+    let find = FindBar::new(stream);
     let host = context.host;
     let panel = host.panel(key.get());
     let service = stored(service);
@@ -156,6 +158,30 @@ fn preview_panel<P: Platform + Clone + 'static>(
                     | PreviewNavStatus::LoadFailed { url, .. } => url.0.clone(),
                 })
         })
+    });
+    let active = active_find();
+    let find_available = computed(move || {
+        visible.get()
+            && snapshot.with(|snapshot| {
+                snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot.runtime.flatten() == Some(PreviewRuntime::Server)
+                        && matches!(snapshot.nav_status, PreviewNavStatus::Success { .. })
+                })
+            })
+            && stream.supports_find()
+    });
+    effect(move || {
+        if !find_available.get() {
+            find.close();
+            return;
+        }
+        let target = (key.get(), find);
+        active.set(Some(target.clone()));
+        cleanup(move || {
+            if active.with_untracked(|value| value.as_ref() == Some(&target)) {
+                active.set(None);
+            }
+        });
     });
     let address = AddressField {
         page: page_address,
@@ -341,9 +367,23 @@ fn preview_panel<P: Platform + Clone + 'static>(
             .into_element(),
             BrowserAccess::Connected { .. } => view()
                 .app_class(tw("flex min-h-0 flex-1 flex-col"))
-                .child(preview_chrome_row(
-                    address, busy, snapshot, tab, stream, submit, close,
-                ))
+                .child(
+                    preview_chrome_row(address, busy, snapshot, tab, stream, submit, close).child(
+                        when(find_available, move || {
+                            button(
+                                ButtonContent::Icon {
+                                    icon: Icon::TextSearch,
+                                    label: t("Find in page"),
+                                },
+                                ButtonVariant::Ghost,
+                                ButtonSize::IconXs,
+                                || false,
+                                move || find.open(),
+                            )
+                        }),
+                    ),
+                )
+                .child(find.view())
                 .child(when(
                     move || error.get().is_some(),
                     move || {
@@ -375,6 +415,7 @@ fn preview_panel<P: Platform + Clone + 'static>(
                                     tab_id.get(),
                                     stream,
                                     snapshot,
+                                    find,
                                 )
                                 .into_element(),
                                 Some(PreviewRuntime::Desktop) => {
@@ -430,7 +471,7 @@ fn preview_chrome_row(
     stream: StreamControls,
     submit: impl Fn(&str) + Copy + 'static,
     close: impl Fn() + Copy + 'static,
-) -> impl IntoElement {
+) -> impl ParentElement {
     view()
         .app_class(tw("flex h-10 min-h-10 shrink-0 items-center gap-1 border-b border-border/60 bg-background px-2"))
         .child(

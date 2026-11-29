@@ -81,6 +81,7 @@ pub enum Action {
         command: HostCommand,
         thread: Option<ThreadKey>,
         project: Option<ProjectKey>,
+        environment: Option<EnvironmentId>,
     },
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,6 +133,7 @@ pub struct PaletteService<P: Platform + Clone + 'static> {
     platform: P,
     route: Rc<RefCell<Route>>,
     host: Rc<RefCell<BTreeSet<HostCommand>>>,
+    theme_groups: Rc<RefCell<Option<(Group, Group)>>>,
     changed: Resource<()>,
     settings_platform: Rc<RefCell<crate::services::settings::search::SettingsSearchPlatform>>,
     hosted_app_url: Rc<RefCell<Option<String>>>,
@@ -145,6 +147,7 @@ impl<P: Platform + Clone + 'static> PaletteService<P> {
             platform,
             route: Rc::new(RefCell::new(Route::Home)),
             host: Rc::default(),
+            theme_groups: Rc::default(),
             changed: Resource::new(ResourcePolicy::default(), Generation::default()),
             settings_platform: Rc::default(),
             hosted_app_url: Rc::default(),
@@ -170,6 +173,20 @@ impl<P: Platform + Clone + 'static> PaletteService<P> {
     /// Actual renderer/controller support; feature policy and item titles stay in this service.
     pub fn set_host_commands(&self, commands: BTreeSet<HostCommand>) {
         *self.host.borrow_mut() = commands;
+        self.changed.invalidate();
+    }
+    pub fn set_host_command_available(&self, command: HostCommand, available: bool) {
+        let changed = if available {
+            self.host.borrow_mut().insert(command)
+        } else {
+            self.host.borrow_mut().remove(&command)
+        };
+        if changed {
+            self.changed.invalidate();
+        }
+    }
+    pub fn set_theme_groups(&self, themes: Group, appearance: Group) {
+        *self.theme_groups.borrow_mut() = Some((themes, appearance));
         self.changed.invalidate();
     }
     pub fn set_settings_platform(
@@ -282,6 +299,16 @@ impl<P: Platform + Clone + 'static> PaletteService<P> {
                     && server.is_some()
                     && config.as_ref().is_some_and(|c| c.thread_find == Some(true))
             }
+            HostCommand::FindBrowser => {
+                matches!(
+                    &*self.route.borrow(),
+                    Route::Thread(_) | Route::ThreadPanel(..)
+                )
+            }
+            HostCommand::Triage => self.triage_environment().is_some(),
+            HostCommand::ChangeTheme | HostCommand::ChangeAppearance => {
+                self.theme_groups.borrow().is_some()
+            }
             HostCommand::RestartSession => !self.is_draft() && server.is_some(),
             HostCommand::CopyReference => self.active_thread_reference_copy_target().is_some(),
             HostCommand::LinkPullRequest | HostCommand::ShowPullRequests => {
@@ -308,8 +335,36 @@ impl<P: Platform + Clone + 'static> PaletteService<P> {
                 self.active_prompt_repository().is_some()
             }
             HostCommand::PinProject => self.pin_project_target().is_some(),
-            _ => true,
+            HostCommand::ThemeEditor
+            | HostCommand::UseInAnotherApp
+            | HostCommand::FocusNext
+            | HostCommand::FocusPrevious => true,
         }
+    }
+    fn triage_environment(&self) -> Option<EnvironmentId> {
+        use crate::connection::Phase;
+        use t3_contracts::auth::AuthEnvironmentScope;
+        let supports = |id: &EnvironmentId| {
+            self.environment_config(id)
+                .is_some_and(|c| c.environment.capabilities.triage == Some(true))
+        };
+        let settings = self.runtime.settings();
+        let target = self.key().map(|key| key.environment).or_else(|| {
+            settings.primary_environment().filter(supports).or_else(|| {
+                settings.environments().into_iter().find_map(|entry| {
+                    (entry.phase == Phase::Connected && supports(&entry.environment_id))
+                        .then_some(entry.environment_id)
+                })
+            })
+        })?;
+        (supports(&target)
+            && self
+                .runtime
+                .client(&target)?
+                .session()?
+                .grants_scope(AuthEnvironmentScope::OrchestrationOperate)
+                == Some(true))
+        .then_some(target)
     }
     fn server_thread(&self, key: &ThreadKey) -> Option<Rc<OrchestrationV2ThreadShell>> {
         self.runtime
@@ -591,6 +646,86 @@ impl<P: Platform + Clone + 'static> PaletteService<P> {
             }
             let mut item = Item::action(value, title);
             match command {
+                HostCommand::FindBrowser => {
+                    item.search_terms = ["find", "search", "browser", "preview", "page"]
+                        .map(str::to_owned)
+                        .into();
+                }
+                HostCommand::Triage => {
+                    item.search_terms = [
+                        "triage", "bug", "issue", "report", "broken", "debug", "help", "support",
+                    ]
+                    .map(str::to_owned)
+                    .into();
+                    item.description = Some(
+                        "An agent investigates a T3 Code problem and helps file an issue".into(),
+                    );
+                }
+                HostCommand::ChangeTheme | HostCommand::ChangeAppearance => {
+                    if let Some((themes, appearance)) = &*self.theme_groups.borrow() {
+                        item.groups = Some(vec![if command == HostCommand::ChangeTheme {
+                            themes.clone()
+                        } else {
+                            appearance.clone()
+                        }]);
+                    }
+                    let (words, shortcut) = if command == HostCommand::ChangeTheme {
+                        (
+                            &["change theme", "appearance", "colors", "palette"][..],
+                            "theme.select",
+                        )
+                    } else {
+                        (
+                            &[
+                                "change appearance",
+                                "light",
+                                "dark",
+                                "system",
+                                "mode",
+                                "toggle",
+                            ][..],
+                            "appearance.cycle",
+                        )
+                    };
+                    item.search_terms = words.iter().map(|word| (*word).to_owned()).collect();
+                    item.shortcut = Some(shortcut.into());
+                }
+                HostCommand::ThemeEditor => {
+                    item.search_terms = ["theme", "appearance", "colors", "palette", "customize"]
+                        .map(str::to_owned)
+                        .into();
+                    item.shortcut = Some("themeEditor.toggle".into());
+                }
+                HostCommand::UseInAnotherApp => {
+                    item.search_terms = [
+                        "mcp",
+                        "connector",
+                        "another app",
+                        "poke",
+                        "claude",
+                        "chatgpt",
+                        "grok",
+                        "muse",
+                        "instinct",
+                        "openclaw",
+                        "hermes",
+                    ]
+                    .map(str::to_owned)
+                    .into();
+                }
+                HostCommand::FocusNext | HostCommand::FocusPrevious => {
+                    item.search_terms = [title, "accessibility", "navigation", "focus", "F6"]
+                        .map(str::to_owned)
+                        .into();
+                    item.shortcut = Some(
+                        if command == HostCommand::FocusNext {
+                            "workspace.focusNext"
+                        } else {
+                            "workspace.focusPrevious"
+                        }
+                        .into(),
+                    );
+                }
                 HostCommand::FindThread => {
                     item.search_terms = ["find", "search", "messages", "plans"]
                         .map(str::to_owned)
@@ -670,7 +805,6 @@ impl<P: Platform + Clone + 'static> PaletteService<P> {
                             .into();
                     }
                 }
-                _ => {}
             }
             actions.push(item);
         }
@@ -900,6 +1034,11 @@ impl<P: Platform + Clone + 'static> PaletteService<P> {
                     .map(|(c, _, _)| c)
                     .ok_or(ClientError::Unsupported("palette submenu"))?;
                 Action::Host {
+                    environment: match command {
+                        HostCommand::Triage => self.triage_environment(),
+                        HostCommand::UseInAnotherApp => self.key().map(|key| key.environment),
+                        _ => None,
+                    },
                     command,
                     thread: self.key(),
                     project: self.contextual_project(),

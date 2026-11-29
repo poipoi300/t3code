@@ -3,6 +3,7 @@
 mod annotation;
 mod crop;
 pub mod device;
+pub(crate) mod find;
 pub mod media;
 pub mod pane;
 pub mod stream;

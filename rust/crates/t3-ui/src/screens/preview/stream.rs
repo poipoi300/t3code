@@ -60,6 +60,15 @@ impl StreamControls {
         self.control.with(controlled)
     }
 
+    pub(super) fn supports_find(self) -> bool {
+        self.control.with(|control| {
+            controlled(control)
+                && control
+                    .as_ref()
+                    .is_some_and(|control| control.find_in_page && control.dialog.is_null())
+        })
+    }
+
     pub(super) fn send(self, input: BrowserInput) {
         self.try_send(input);
     }
@@ -181,6 +190,7 @@ pub(super) fn server_browser_surface<P: Platform + Clone + 'static>(
     tab: PreviewTabId,
     controls: StreamControls,
     snapshot: Memo<Option<PreviewSessionSnapshot>>,
+    find: super::find::FindBar,
 ) -> impl IntoElement {
     let service = stored(service);
     let tab = stored(tab);
@@ -266,6 +276,9 @@ pub(super) fn server_browser_surface<P: Platform + Clone + 'static>(
                                         clipboard.reset();
                                     }
                                     controls.control.set(Some(current));
+                                }
+                                PreviewEvent::FindInPageResult { request_id, found } => {
+                                    find.result(request_id, found);
                                 }
                                 PreviewEvent::Viewport { width, height } => {
                                     page.set(Viewport::from_page(width, height))

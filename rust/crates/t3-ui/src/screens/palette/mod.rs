@@ -5,12 +5,14 @@ pub mod files;
 pub mod results;
 // End of declarations.
 pub mod link_pr_dialog;
+mod theme_commands;
 
 use std::{collections::BTreeMap, rc::Rc};
 
 use futures::StreamExt;
 use nsh_core::{keymap::When, prelude::*};
-use t3_client::navigation::palette_service::Action;
+use t3_client::navigation::palette_service::{Action, HostCommand};
+use t3_client::types::EnvironmentId;
 use t3_client::view_logic::shell::palette::{
     self as client, Group, MountState, SearchAction, SearchState, View,
 };
@@ -38,6 +40,14 @@ struct Presence(usize);
 
 #[derive(Clone, Copy)]
 struct PaletteHostOwner(TaskOwner);
+
+#[derive(Clone, Default)]
+pub struct WorkspaceCommands {
+    pub triage: Option<Rc<dyn Fn(EnvironmentId)>>,
+    pub use_in_another_app: Option<Rc<dyn Fn(Option<EnvironmentId>)>>,
+    /// The workspace controller queues the focus move until the modal has dismissed.
+    pub focus: Option<Rc<dyn Fn(i8)>>,
+}
 
 /// Capture this surface-local handle in handlers, including SH-KEYS' command handlers.
 #[derive(Clone, Copy)]
@@ -161,9 +171,63 @@ pub fn is_command_palette_open() -> bool {
 pub fn command_palette(children: impl IntoElement) -> impl IntoElement {
     if let Some(client) = use_context::<Rt>().and_then(|runtime| runtime.backend().palette()) {
         let nav = crate::state::nav::navigator();
+        let extensions = use_context::<WorkspaceCommands>().unwrap_or_default();
+        for (command, available) in [
+            (HostCommand::Triage, extensions.triage.is_some()),
+            (
+                HostCommand::UseInAnotherApp,
+                extensions.use_in_another_app.is_some(),
+            ),
+            (HostCommand::FocusNext, extensions.focus.is_some()),
+            (HostCommand::FocusPrevious, extensions.focus.is_some()),
+        ] {
+            client.set_host_command_available(command, available);
+        }
         client.set_route(nav.top());
         let route_client = client.clone();
         effect(move || route_client.set_route(nav.top()));
+        let browser = crate::screens::preview::find::active_find();
+        let browser_client = client.clone();
+        effect(move || {
+            let route = nav.top();
+            let available = browser.with(|target| {
+                target
+                    .as_ref()
+                    .is_some_and(|(key, _)| route.thread() == Some(key))
+            });
+            browser_client.set_host_command_available(HostCommand::FindBrowser, available);
+        });
+        if let Some(state) = use_context::<crate::theme::ThemeState>() {
+            client.set_host_command_available(HostCommand::ChangeTheme, true);
+            client.set_host_command_available(HostCommand::ChangeAppearance, true);
+            let theme_client = client.clone();
+            effect(move || {
+                let (themes, appearance) = theme_commands::groups(state);
+                theme_client.set_theme_groups(themes, appearance);
+            });
+            if let Some(keys) = use_context::<Keybindings>() {
+                keys.register(Scope::default().command("appearance.cycle", move |event| {
+                    event.claim();
+                    let current = state
+                        .choice
+                        .with_untracked(|choice| crate::theme::mode_key(choice.mode));
+                    let mode = t3_client::view_logic::shell::shortcuts::next_appearance(current);
+                    state.choose(crate::theme::Edit::Mode(mode.into()));
+                    true
+                }));
+            }
+        }
+        let theme_editor = crate::screens::settings::appearance::theme_editor_toggle();
+        client.set_host_command_available(HostCommand::ThemeEditor, theme_editor.is_some());
+        if let Some((keys, toggle)) = use_context::<Keybindings>().zip(theme_editor) {
+            keys.register(
+                Scope::default().command("themeEditor.toggle", move |event| {
+                    event.claim();
+                    toggle();
+                    true
+                }),
+            );
+        }
         let host = workspace_panel_host();
         provide_context(files::PaletteSearchRuntime {
             client: client.clone(),
@@ -340,12 +404,15 @@ impl PaletteSession {
     }
 
     pub fn apply(self, action: SearchAction) {
-        self.search.with(|search| {
+        let query = self.search.with(|search| {
             search.apply(SearchAction::Query(self.query.get_untracked()));
             search.apply(action);
-            self.query.set(search.query.clone());
+            search.query.clone()
         });
-        self.revision.update(|revision| *revision += 1);
+        batch(|| {
+            self.query.set(query);
+            self.revision.update(|revision| *revision += 1);
+        });
     }
 
     pub fn return_context(self) -> ReturnContext {
@@ -424,6 +491,10 @@ fn open_command_palette_dialog(palette: Palette) -> impl IntoElement {
     let service = use_context::<Rc<dyn PaletteClient>>();
     let keys = use_context::<Keybindings>();
     let nav = use_context::<Navigator>();
+    let theme = use_context::<crate::theme::ThemeState>();
+    let theme_editor = crate::screens::settings::appearance::theme_editor_toggle();
+    let extensions = use_context::<WorkspaceCommands>().unwrap_or_default();
+    let browser = crate::screens::preview::find::active_find();
     let urls = use_context::<UrlState>();
     let tasks = TaskOwner::here();
     let host_tasks = use_context::<PaletteHostOwner>()
@@ -464,11 +535,19 @@ fn open_command_palette_dialog(palette: Palette) -> impl IntoElement {
                 }));
                 return;
             }
+            if let Some((theme, edit)) = theme.and_then(|theme| {
+                theme_commands::edit(theme, &item.value).map(|edit| (theme, edit))
+            }) {
+                palette.close();
+                theme.choose(edit);
+                return;
+            }
             let operation = service.activate(item);
             let origin = nav.top();
             operation_pending.set(true);
             let toast = toast.clone();
             let service = service.clone();
+            let extensions = extensions.clone();
             tasks.spawn(async move {
                 let result = operation.await;
                 operation_pending.set(false);
@@ -509,100 +588,127 @@ fn open_command_palette_dialog(palette: Palette) -> impl IntoElement {
                         command,
                         thread,
                         project,
-                    }) => {
-                        use t3_client::navigation::palette_service::HostCommand;
-                        match command {
-                            HostCommand::ShareGuest => {
-                                if let Some(key) = thread {
-                                    palette.close();
-                                    crate::screens::guest_share_dialog::open_guest_share_dialog(
-                                        key,
-                                    );
-                                }
-                            }
-                            HostCommand::LinkPullRequest => {
-                                if let Some(key) = thread {
-                                    palette.close();
-                                    link_pr_dialog::open_link_pull_request_dialog(key);
-                                }
-                            }
-                            HostCommand::ShowPullRequests => {
-                                if let Some(key) = thread {
-                                    palette.close();
-                                    workspace_panel_host()
-                                        .apply(&key, PanelAction::Open("pull-requests".into()));
-                                }
-                            }
-                            HostCommand::FindThread => {
+                        environment,
+                    }) => match command {
+                        HostCommand::Triage => {
+                            if let Some((run, target)) = extensions.triage.zip(environment) {
                                 palette.close();
-                                if let Some(keys) = keys {
-                                    keys.dispatch_command("chat.find");
-                                }
+                                run(target);
                             }
-                            HostCommand::CopyReference => {
-                                if let Some(key) = thread {
-                                    palette.close();
-                                    let service = service.clone();
-                                    host_tasks.spawn(async move {
-                                        let result = service.copy_thread_reference(key).await;
-                                        show_host_result(toast, result);
-                                    });
-                                }
+                        }
+                        HostCommand::UseInAnotherApp => {
+                            if let Some(run) = extensions.use_in_another_app {
+                                palette.close();
+                                run(environment);
                             }
-                            HostCommand::CopyPrompt | HostCommand::CopyPromptContext => {
-                                let with_context =
-                                    matches!(command, HostCommand::CopyPromptContext);
+                        }
+                        HostCommand::FocusNext | HostCommand::FocusPrevious => {
+                            if let Some(run) = extensions.focus {
+                                palette.close();
+                                run(if command == HostCommand::FocusNext {
+                                    1
+                                } else {
+                                    -1
+                                });
+                            }
+                        }
+                        HostCommand::FindBrowser => {
+                            if let Some((key, find)) = browser.get_untracked()
+                                && thread.as_ref() == Some(&key)
+                            {
+                                palette.close();
+                                find.open();
+                            }
+                        }
+                        HostCommand::ThemeEditor => {
+                            if let Some(toggle) = theme_editor {
+                                palette.close();
+                                toggle();
+                            }
+                        }
+                        HostCommand::ShareGuest => {
+                            if let Some(key) = thread {
+                                palette.close();
+                                crate::screens::guest_share_dialog::open_guest_share_dialog(key);
+                            }
+                        }
+                        HostCommand::LinkPullRequest => {
+                            if let Some(key) = thread {
+                                palette.close();
+                                link_pr_dialog::open_link_pull_request_dialog(key);
+                            }
+                        }
+                        HostCommand::ShowPullRequests => {
+                            if let Some(key) = thread {
+                                palette.close();
+                                workspace_panel_host()
+                                    .apply(&key, PanelAction::Open("pull-requests".into()));
+                            }
+                        }
+                        HostCommand::FindThread => {
+                            palette.close();
+                            if let Some(keys) = keys {
+                                keys.dispatch_command("chat.find");
+                            }
+                        }
+                        HostCommand::CopyReference => {
+                            if let Some(key) = thread {
                                 palette.close();
                                 let service = service.clone();
                                 host_tasks.spawn(async move {
-                                    let result =
-                                        service.copy_prompt_link(thread, with_context).await;
+                                    let result = service.copy_thread_reference(key).await;
                                     show_host_result(toast, result);
                                 });
                             }
-                            HostCommand::RestartSession => {
-                                if let Some(key) = thread {
-                                    palette.close();
-                                    let service = service.clone();
-                                    let notify_toast = toast.clone();
-                                    let notify: Rc<
-                                        dyn Fn(
-                                            t3_client::navigation::palette_service::PaletteToast,
-                                        ),
-                                    > = Rc::new(move |ok| {
-                                        if let Some(t) = notify_toast.clone() {
-                                            t.add(ToastOptions {
-                                                variant: Variant::Success,
-                                                title: Text::client_key(ok.title),
-                                                description: ok.description.map(Text::content),
-                                                ..Default::default()
-                                            });
-                                        }
-                                    });
-                                    host_tasks.spawn(async move {
-                                        show_host_command_error(
-                                            toast,
-                                            service.restart_agent_session(key, notify).await,
-                                        );
-                                    });
-                                }
-                            }
-                            HostCommand::PinProject => {
-                                if let Some(project) = project {
-                                    palette.close();
-                                    let service = service.clone();
-                                    host_tasks.spawn(async move {
-                                        if let Err(failure) =
-                                            service.toggle_project_pin(project).await
-                                        {
-                                            show_host_result(toast, Err(failure));
-                                        }
-                                    });
-                                }
-                            }
-                            _ => {}
                         }
-                    }
+                        HostCommand::CopyPrompt | HostCommand::CopyPromptContext => {
+                            let with_context = matches!(command, HostCommand::CopyPromptContext);
+                            palette.close();
+                            let service = service.clone();
+                            host_tasks.spawn(async move {
+                                let result = service.copy_prompt_link(thread, with_context).await;
+                                show_host_result(toast, result);
+                            });
+                        }
+                        HostCommand::RestartSession => {
+                            if let Some(key) = thread {
+                                palette.close();
+                                let service = service.clone();
+                                let notify_toast = toast.clone();
+                                let notify: Rc<
+                                    dyn Fn(t3_client::navigation::palette_service::PaletteToast),
+                                > = Rc::new(move |ok| {
+                                    if let Some(t) = notify_toast.clone() {
+                                        t.add(ToastOptions {
+                                            variant: Variant::Success,
+                                            title: Text::client_key(ok.title),
+                                            description: ok.description.map(Text::content),
+                                            ..Default::default()
+                                        });
+                                    }
+                                });
+                                host_tasks.spawn(async move {
+                                    show_host_command_error(
+                                        toast,
+                                        service.restart_agent_session(key, notify).await,
+                                    );
+                                });
+                            }
+                        }
+                        HostCommand::PinProject => {
+                            if let Some(project) = project {
+                                palette.close();
+                                let service = service.clone();
+                                host_tasks.spawn(async move {
+                                    if let Err(failure) = service.toggle_project_pin(project).await
+                                    {
+                                        show_host_result(toast, Err(failure));
+                                    }
+                                });
+                            }
+                        }
+                        HostCommand::ChangeTheme | HostCommand::ChangeAppearance => {}
+                    },
                     Ok(Action::NewProject) => {}
                 }
             });
@@ -612,13 +718,18 @@ fn open_command_palette_dialog(palette: Palette) -> impl IntoElement {
     let session = PaletteSession::new(state.query, initial.intent, initial.restored_search);
     session_slot.replace(Some(session));
     if let Some(service) = service {
-        if matches!(initial_intent, Some(Intent::NewThreadIn))
+        let submenu = match initial_intent {
+            Some(Intent::NewThreadIn) => Some("action:new-thread-in"),
+            Some(Intent::ChangeTheme) => Some("action:change-theme"),
+            _ => None,
+        };
+        if let Some(submenu) = submenu
             && let Some(view) = service
                 .catalogue()
                 .groups
                 .iter()
                 .flat_map(|group| &group.items)
-                .find(|item| item.value == "action:new-thread-in")
+                .find(|item| item.value == submenu)
                 .and_then(|item| item.groups.clone())
         {
             session.apply(SearchAction::Back);

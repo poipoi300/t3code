@@ -600,6 +600,12 @@ impl<P: Platform + Clone + 'static> ui_new::NewThreadClient for NewThreadBinding
 /// The workspace palette shares a single client across its catalogue and both project searches.
 pub trait PaletteClient: PaletteSearchClient {
     fn set_route(&self, route: Route);
+    fn set_host_command_available(
+        &self,
+        command: t3_client::navigation::palette_service::HostCommand,
+        available: bool,
+    );
+    fn set_theme_groups(&self, themes: Group, appearance: Group);
     fn catalogue(&self) -> Catalogue;
     fn filter(&self, query: &str, active: Option<&[Group]>) -> Vec<Group>;
     fn changes(&self) -> LocalBoxStream<'static, ()>;
@@ -646,6 +652,18 @@ pub trait PaletteClient: PaletteSearchClient {
 impl<P: Platform + Clone + 'static> PaletteClient for PaletteService<P> {
     fn set_route(&self, route: Route) {
         PaletteService::set_route(self, route);
+    }
+
+    fn set_host_command_available(
+        &self,
+        command: t3_client::navigation::palette_service::HostCommand,
+        available: bool,
+    ) {
+        PaletteService::set_host_command_available(self, command, available);
+    }
+
+    fn set_theme_groups(&self, themes: Group, appearance: Group) {
+        PaletteService::set_theme_groups(self, themes, appearance);
     }
 
     fn catalogue(&self) -> Catalogue {

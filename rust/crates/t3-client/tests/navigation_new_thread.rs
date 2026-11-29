@@ -652,6 +652,7 @@ fn link_setup() -> LinkHarness {
             cfg["settings"]["ghqCloneLayout"] = json!(false);
             cfg["environment"]["capabilities"]["ignoredFileListing"] = json!(true);
             cfg["environment"]["capabilities"]["ignoredFileSearch"] = json!(true);
+            cfg["environment"]["capabilities"]["triage"] = json!(true);
             cfg["threadFind"] = json!(true);
             return Some(t3_rpc::HandlerOutput::Stream(
                 futures::stream::iter([Ok(vec![
@@ -1358,6 +1359,74 @@ fn clone_repository_identity_matches_git_remote_and_azure_source_cases() {
     ] {
         assert_eq!(repository_key(raw), expected, "{raw}");
     }
+}
+
+#[test]
+fn palette_workspace_commands_require_mounted_capabilities() {
+    use t3_client::navigation::{
+        Route,
+        palette_service::{Action, HostCommand},
+    };
+
+    let (mut h, client, _, _, _) = link_setup();
+    let palette = client.palette();
+    let listed = |id: &str| {
+        palette
+            .catalogue()
+            .groups
+            .iter()
+            .flat_map(|group| &group.items)
+            .find(|item| item.value == id)
+            .cloned()
+    };
+    for (command, value) in [
+        (HostCommand::Triage, "action:triage"),
+        (HostCommand::UseInAnotherApp, "action:use-in-another-app"),
+        (HostCommand::FocusNext, "action:workspace-focus:1"),
+        (HostCommand::FocusPrevious, "action:workspace-focus:-1"),
+    ] {
+        assert!(
+            listed(value).is_none(),
+            "{value} hidden without the handler"
+        );
+        palette.set_host_command_available(command.clone(), true);
+        let item = listed(value).expect("active capability offers the entry");
+        assert!(!item.disabled);
+        if command == HostCommand::Triage {
+            let palette = palette.clone();
+            assert!(matches!(
+                h.run(async move { palette.activate(&item).await }),
+                Ok(Action::Host { environment: Some(id), .. }) if id == environment("env")
+            ));
+        }
+        palette.set_host_command_available(command, false);
+        assert!(listed(value).is_none());
+    }
+
+    client
+        .client(&environment("env"))
+        .unwrap()
+        .session()
+        .unwrap()
+        .update_grants(t3_client::permissions::SessionGrants {
+            valid: true,
+            scopes: ["orchestration:read"].map(str::to_owned).into(),
+        });
+    palette.set_host_command_available(HostCommand::Triage, true);
+    assert!(
+        listed("action:triage").is_none(),
+        "triage requires operate permission"
+    );
+
+    palette.set_host_command_available(HostCommand::FindBrowser, true);
+    assert!(listed("find-in-browser-page").is_none());
+    palette.set_route(Route::Thread(t3_client::types::ThreadKey {
+        environment: environment("env"),
+        thread: t3_client::types::ThreadId("t1".into()),
+    }));
+    assert!(listed("find-in-browser-page").is_some());
+    palette.set_host_command_available(HostCommand::FindBrowser, false);
+    assert!(listed("find-in-browser-page").is_none());
 }
 
 #[test]

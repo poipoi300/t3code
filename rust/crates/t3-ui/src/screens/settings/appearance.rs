@@ -49,6 +49,34 @@ pub(super) fn modal_theme_host() -> Option<AnyElement> {
     Some(use_context::<ThemeForms>()?.layer(use_context::<crate::theme::ThemeState>()?, || true))
 }
 
+pub(crate) fn theme_editor_toggle() -> Option<impl Fn() + Copy + 'static> {
+    use t3_theme::palette::Appearance as Half;
+
+    let host = use_context::<ThemeForms>()?;
+    let state = use_context::<crate::theme::ThemeState>()?;
+    Some(move || {
+        if host
+            .form
+            .with_untracked(|form| matches!(form, Some(library::Form::Editor { .. })))
+        {
+            host.form.set(None);
+            return;
+        }
+        let choice = state.choice.get_untracked();
+        let half = if untracked(dark) {
+            Half::Dark
+        } else {
+            Half::Light
+        };
+        let seed = choice.catalog().get(choice.owner(half)).cloned();
+        host.form.set(Some(library::Form::Editor {
+            seed,
+            editing: false,
+            name: String::new(),
+        }));
+    })
+}
+
 pub(crate) fn with_form_host(
     state: crate::theme::ThemeState,
     build: impl FnOnce() -> AnyElement,

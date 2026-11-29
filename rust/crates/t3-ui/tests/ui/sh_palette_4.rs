@@ -1140,6 +1140,50 @@ fn thread_commands_are_hidden_on_a_draft() {
 }
 
 #[test]
+fn palette_theme_commands_open_choices_and_toggle_the_editor() {
+    let mut app = start(Root::of::<HomeView>());
+    open_palette_and_filter(&mut app, "change theme");
+    app.press("role:option[Change theme]")
+        .expect("theme choices");
+    app.wait_for("role:option[T3 Code]").expect("stock theme");
+    app.press("role:option[T3 Code]")
+        .expect("select stock theme");
+
+    open_palette_and_filter(&mut app, "change appearance");
+    app.press("role:option[Change appearance]")
+        .expect("appearance choices");
+    app.press("role:option[Dark]").expect("choose dark");
+
+    for open in [true, false] {
+        open_palette_and_filter(&mut app, "toggle theme editor");
+        app.press("role:option[Toggle theme editor]")
+            .expect("toggle editor");
+        if open {
+            app.wait_for("id:theme-editor-panel").expect("editor opens");
+        } else {
+            app.wait_for_gone("id:theme-editor-panel", std::time::Duration::from_secs(2))
+                .expect("editor closes");
+        }
+    }
+}
+
+#[test]
+fn palette_hides_actions_when_the_workspace_capability_is_absent() {
+    let mut app = start(Root::of::<ThreadAtStaging>());
+    for (query, title) in [
+        ("find on page in browser", "Find on page in browser"),
+        ("triage", "Triage an issue"),
+        ("use in another app", "Use T3 Code in another app (MCP)"),
+        ("workspace focus", "Focus Next Workspace Area"),
+        ("workspace focus", "Focus Previous Workspace Area"),
+    ] {
+        open_palette_and_filter(&mut app, query);
+        assert!(!app.screen().shows(&format!("role:option[{title}]")));
+        app.press_key("escape").expect("close the palette");
+    }
+}
+
+#[test]
 fn thread_menu_copy_uses_the_configured_hosted_app_url() {
     let mut app = start(Root::of::<ThreadAtStaging>());
     app.press_key("f10").expect("dispatch thread menu copy");

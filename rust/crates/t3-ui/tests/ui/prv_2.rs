@@ -115,15 +115,20 @@ impl Platform for StreamPlatform {
 
 #[component]
 fn StreamFixture() -> impl IntoElement {
-    stream_fixture_content(false)
+    stream_fixture_content(false, false)
 }
 
 #[component]
 fn NodeRequiredFixture() -> impl IntoElement {
-    stream_fixture_content(true)
+    stream_fixture_content(true, false)
 }
 
-fn stream_fixture_content(node_required: bool) -> impl IntoElement {
+#[component]
+fn StreamFindFixture() -> impl IntoElement {
+    stream_fixture_content(false, true)
+}
+
+fn stream_fixture_content(node_required: bool, with_palette: bool) -> impl IntoElement {
     t3_ui::theme::install(&Default::default());
     let owner = Owner::current();
     let run: Spawner = Rc::new(move |task| {
@@ -203,8 +208,16 @@ fn stream_fixture_content(node_required: bool) -> impl IntoElement {
         OrchestrationV2CreationSource::Web,
         run.clone(),
     );
+    let key = ThreadKey {
+        environment: EnvironmentId("stream-host".into()),
+        thread: ThreadId("thread".into()),
+    };
     provide_context(Rt::new(store, Rc::new(client.clone()), Choice::Client));
-    provide_context(Navigator::new(Route::Home));
+    provide_context(Navigator::new(if with_palette {
+        Route::Thread(key.clone())
+    } else {
+        Route::Home
+    }));
     let paired = signal(false);
     let pair = client.pair(server.pairing());
     let drafts = client.composer_drafts();
@@ -217,10 +230,7 @@ fn stream_fixture_content(node_required: bool) -> impl IntoElement {
     provide_client_services(&client);
     let registry = use_context::<PanelRegistry>().expect("app panel registry");
     let host = panel_host();
-    let key = stored(ThreadKey {
-        environment: EnvironmentId("stream-host".into()),
-        thread: ThreadId("thread".into()),
-    });
+    let key = stored(key);
     let fixture = browser.clone();
     on_key("f8", move |_| {
         assert!(fixture.binary(include_bytes!("prv_2.jpg").to_vec()));
@@ -228,6 +238,29 @@ fn stream_fixture_content(node_required: bool) -> impl IntoElement {
     let fixture = browser.clone();
     on_key("f4", move |_| {
         assert!(fixture.peer_close(1008, "policy"));
+    });
+    let fixture = browser.clone();
+    on_key("f10", move |_| {
+        assert!(fixture.text(json!({
+            "type":"control","controller":"you","generation":1,
+            "canOperate":true,"dialog":null,"findInPage":true
+        })));
+    });
+    let fixture = browser.clone();
+    on_key("f12", move |_| {
+        let inputs = fixture.sent();
+        let request = inputs
+            .iter()
+            .rev()
+            .find(|input| input["type"] == "findInPage")
+            .expect("find request");
+        assert_eq!(request["query"], "needle");
+        assert!(fixture.text(json!({
+            "type":"findInPageResult","requestId":request["requestId"],"found":false
+        })));
+        assert!(fixture.text(json!({
+            "type":"findInPageResult","requestId":request["requestId"].as_u64().expect("request id") + 1,"found":true
+        })));
     });
     let fixture = browser.clone();
     let reply_index = stored(0);
@@ -406,7 +439,7 @@ fn stream_fixture_content(node_required: bool) -> impl IntoElement {
         }
         verified.set(true);
     });
-    view()
+    let content = view()
         .w_full()
         .h_full()
         .child(when(paired, move || {
@@ -420,7 +453,23 @@ fn stream_fixture_content(node_required: bool) -> impl IntoElement {
             text("Verified preview annotation")
         }))
         .child(when(empty_annotation, || text("Draft has no annotation")))
-        .child(right_panel_tabs(host, key.get(), registry, view()))
+        .child(right_panel_tabs(host, key.get(), registry, view()));
+    if with_palette {
+        use t3_ui::{
+            keys::bindings::{Scope, keyboard_events},
+            screens::palette,
+            state::panels::Panels,
+        };
+        let keys = t3_ui::keys::install(Panels::new(), signal(None));
+        let palette = palette::palette_controller();
+        keys.register(Scope {
+            commands: palette.command_handlers(),
+            ..Default::default()
+        });
+        keyboard_events(keys, palette::command_palette(content)).into_element()
+    } else {
+        content.into_element()
+    }
 }
 
 fn stream_at(width: (f32, f32)) {
@@ -525,6 +574,34 @@ fn stream_at(width: (f32, f32)) {
         .expect("peer closes the socket for policy");
     app.wait_for("Pair this client again with preview access to control browser previews.")
         .expect("policy closure state");
+}
+
+#[test]
+fn managed_viewer_find_requires_capability_and_routes_results() {
+    let mut app = app_at(DESKTOP, Root::of::<StreamFindFixture>());
+    app.wait_for("role:button[Open browser]").expect("paired");
+    app.press("role:button[Open browser]")
+        .expect("open browser");
+    app.type_text("label:Search or enter URL", "https://example.test/")
+        .expect("address");
+    app.press_key("Enter").expect("open viewer");
+    app.wait_for("You have control").expect("viewer connected");
+    assert!(!app.screen().shows("role:button[Find in page]"));
+    app.press_key("f10").expect("announce find capability");
+    app.wait_for("role:button[Find in page]")
+        .expect("browser toolbar starts offering find");
+    app.press_key("mod+k").expect("open command palette");
+    app.type_text("role:combobox[Command palette]", "find on page in browser")
+        .expect("filter palette");
+    app.press("role:option[Find on page in browser]")
+        .expect("activate managed viewer find");
+    app.type_text("label:Find in page", "needle")
+        .expect("query");
+    app.press_key("f12").expect("return the search result");
+    app.wait_for("No matches")
+        .expect("show matching result only");
+    app.press("role:button[Close find]").expect("close find");
+    assert!(!app.screen().shows("label:Find in page"));
 }
 
 #[test]
