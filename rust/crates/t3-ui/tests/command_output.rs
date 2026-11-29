@@ -18,6 +18,7 @@ use t3_ui::state::nav::{Navigator, Route};
 
 const STREAM: &str = "orchestration.subscribeCommandOutput";
 const AT: &str = "2026-01-01T00:00:00Z";
+const COMMAND: &str = "echo one\r\necho two";
 
 fn command_row(exit: Option<i32>) -> MessagesTimelineRow {
     let entry = Rc::new(serde_json::from_value(json!({
@@ -32,7 +33,7 @@ fn command_row(exit: Option<i32>) -> MessagesTimelineRow {
                 "parentItemId":null, "ordinal":1, "title":null, "startedAt":null,
                 "completedAt":null, "updatedAt":AT, "type":"command_execution",
                 "status":if exit.is_some() { "failed" } else { "running" },
-                "input":"make build", "output":null, "exitCode":exit
+                "input":COMMAND, "output":null, "exitCode":exit
             }
         }
     })).expect("projected command"));
@@ -127,19 +128,34 @@ fn CommandFixture() -> impl IntoElement {
         .child(work_timeline_row(row, context))
 }
 
+fn fixture(width: f32, height: f32) -> Headless {
+    let mut sets = t3_ui::registries();
+    let mut registry = Registry::new();
+    registry.register::<CommandFixture>();
+    sets.push(registry);
+    Headless::start(EngineConfig {
+        ui_sets: sets,
+        viewport: size(px(width), px(height)),
+        ..EngineConfig::new(Root::of::<CommandFixture>())
+    })
+    .expect("command fixture")
+}
+
+#[test]
+fn copy_command_preserves_crlf_multiline_script() {
+    let mut app = fixture(1024.0, 768.0);
+    app.wait_for("connected").expect("paired and configured");
+    app.press("id:work-entry-command").expect("expand command");
+    app.press("role:button[Copy command]")
+        .expect("copy command");
+    assert_eq!(app.screen().clipboard(), Some(COMMAND));
+    assert!(!app.screen().matches("text:/␍/").expect("selector"));
+}
+
 #[test]
 fn a_work_row_streams_copies_and_closes_command_output() {
     for (width, height) in [(1024.0, 768.0), (390.0, 844.0)] {
-        let mut sets = t3_ui::registries();
-        let mut registry = Registry::new();
-        registry.register::<CommandFixture>();
-        sets.push(registry);
-        let mut app = Headless::start(EngineConfig {
-            ui_sets: sets,
-            viewport: size(px(width), px(height)),
-            ..EngineConfig::new(Root::of::<CommandFixture>())
-        })
-        .expect("command fixture");
+        let mut app = fixture(width, height);
         app.wait_for("connected").expect("paired and configured");
         app.press("id:work-entry-command").expect("expand command");
         app.wait_for("Loading output…")

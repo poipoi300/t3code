@@ -91,14 +91,16 @@ pub(super) fn command_inspector(
             let OrchestrationV2TurnItem::CommandExecution(command) = &item.item else {
                 return None;
             };
-            let code = visible_command_text(command.input.trim());
+            let code = t3_contracts::wire::trim_js(&command.input).replace("\r\n", "\n");
+            let code = visible_command_text(&code);
             (!code.is_empty()).then(|| {
+                let input = command.input.clone();
                 view()
                     .app_class(tw("flex-row items-start gap-2"))
-                    .child(text(code.clone()).select_text().app_class(tw(
+                    .child(text(code).select_text().app_class(tw(
                         "min-w-0 flex-1 font-mono text-xs leading-relaxed text-foreground",
                     )))
-                    .child(copy_button("Copy command", move || Some(code.clone())))
+                    .child(copy_button("Copy command", move || Some(input.clone())))
             })
         }))
         .child(dynamic(move || {
