@@ -700,7 +700,7 @@ async fn native_cleanup_keeps_a_checkout_while_a_terminal_job_still_uses_it() {
             let terminal_open = entry.as_ref().is_some_and(|entry| {
                 entry["reason"]
                     .as_str()
-                    .is_some_and(|reason| reason.to_ascii_lowercase().contains("terminal"))
+                    .is_some_and(|reason| reason.to_ascii_lowercase().starts_with("open terminal"))
             });
             if !terminal_open {
                 break entry;
@@ -716,7 +716,11 @@ async fn native_cleanup_keeps_a_checkout_while_a_terminal_job_still_uses_it() {
     );
     assert_eq!(
         verdict.unwrap()["reason"],
-        "A running process is using the checkout"
+        format!(
+            "A running process is using the checkout: pid {} (job.sh) has its working directory at {}",
+            pid.trim(),
+            fs::canonicalize(&tree).unwrap().display()
+        )
     );
     assert!(tree.join("background.log").exists());
 
