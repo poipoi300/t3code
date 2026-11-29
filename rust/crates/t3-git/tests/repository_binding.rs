@@ -719,3 +719,67 @@ async fn cleanup_commands_carry_git_dir_and_git_work_tree_pins_in_their_environm
     }
     Ok(())
 }
+
+/// A guard that destructive callers use to re-check their target runs after the cleanup mode's
+/// own filter-configuration launch and right before the command: it sees the filter read in the
+/// trace and not the command, and a refusal starts no command.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_launch_guard_runs_after_the_filter_read_and_a_refusal_starts_no_command() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+    let repo = Repository::new().await?;
+    repo.commit("root").await?;
+    let project = repo.git.cleanup_checkout(None, None).await?;
+    let log = repo.temp.path().join("trace.log");
+    let wrapper = repo.temp.path().join("git-trace.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n*--get-regexp*) echo filter-config >> '{log}' ;;\n*) echo command >> '{log}' ;;\nesac\nexec git \"$@\"\n",
+            log = log.display()
+        ),
+    )?;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))?;
+    let git = project.with_program(&wrapper);
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let guard_log = log.clone();
+    let guard_seen = seen.clone();
+    let allowed = ExecuteOptions {
+        before_launch: Some(Arc::new(move || {
+            guard_seen
+                .lock()
+                .unwrap()
+                .push(std::fs::read_to_string(&guard_log).unwrap_or_default());
+            Ok(())
+        })),
+        ..Default::default()
+    };
+    git.execute(&["rev-parse", "HEAD"], allowed).await?;
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["filter-config\n"],
+        "the guard ran once, after the filter read and before the command"
+    );
+    assert_eq!(std::fs::read_to_string(&log)?, "filter-config\ncommand\n");
+
+    std::fs::remove_file(&log)?;
+    let refused = ExecuteOptions {
+        before_launch: Some(Arc::new(|| Err("the folder changed"))),
+        ..Default::default()
+    };
+    let error = git
+        .execute(&["rev-parse", "HEAD"], refused)
+        .await
+        .expect_err("a refusing guard stops the launch");
+    assert!(
+        matches!(error, t3_git::GitError::LaunchRefused("the folder changed")),
+        "{error:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&log)?,
+        "filter-config\n",
+        "only the filter read ran; the command never started"
+    );
+    Ok(())
+}

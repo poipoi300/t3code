@@ -117,6 +117,11 @@ struct Host {
     pull_request: Mutex<Option<MergedPullRequest>>,
     unavailable: Mutex<Option<&'static str>>,
     scheduled: Mutex<BTreeSet<t3_contracts::base_schemas::ThreadId>>,
+    /// The Git executable every checkout handle runs, when a test observes or races launches.
+    git_program: std::sync::Mutex<Option<std::path::PathBuf>>,
+    /// Runs once, when the sweep re-reads settings under the permit, before the first command
+    /// that follows (`git clean` when tracked changes are the keep rule).
+    after_settings: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 #[async_trait]
 impl CleanupHost for Host {
@@ -186,6 +191,19 @@ impl CleanupHost for Host {
         Ok(self.pull_request.lock().await.clone())
     }
     async fn invalidate_git_status(&self, _: &t3_git::RepositoryBinding) {}
+    async fn settings(&self) -> Result<ServerSettings> {
+        if let Some(act) = self.after_settings.lock().unwrap().take() {
+            act();
+        }
+        Ok(self.snapshot().await?.settings)
+    }
+    fn git(&self, path: &Path) -> t3_git::Git {
+        let git = t3_git::Git::new(path);
+        match &*self.git_program.lock().unwrap() {
+            Some(program) => git.with_program(program),
+            None => git,
+        }
+    }
     fn process_inspector(&self) -> Arc<dyn ProcessInspector> {
         self.processes.clone()
     }
@@ -222,6 +240,8 @@ fn host() -> Arc<Host> {
         pull_request: Mutex::new(None),
         unavailable: Mutex::new(None),
         scheduled: Mutex::new(BTreeSet::new()),
+        git_program: Default::default(),
+        after_settings: Default::default(),
     })
 }
 fn write_old(path: &Path, bytes: &[u8], at: i64) {
@@ -2307,6 +2327,199 @@ async fn a_worktree_replaced_after_the_last_scan_is_not_removed() {
     assert!(temp.path().join("moved-aside/tracked").exists());
     assert_eq!(report.counts.removed, WireNumber::Finite(0.into()));
     assert_eq!(report.entries[0].reason, "Folder was replaced since check");
+}
+
+/// A Git that records every launch and, when armed, swaps the checkout for another folder while
+/// it runs the executor's filter-configuration read for `trigger`, as a same-user process racing
+/// the sweep could. The command that follows is then launched on the replacement.
+#[cfg(unix)]
+struct RacingGit {
+    trace: std::path::PathBuf,
+    armed: std::path::PathBuf,
+}
+#[cfg(unix)]
+impl RacingGit {
+    /// `trigger` is the `-C` folder whose filter read swaps `path`; `replacement_files` is shell
+    /// that fills the new folder, which is a different folder from the one that was checked.
+    fn install(
+        host: &Host,
+        temp: &Path,
+        trigger: &Path,
+        path: &Path,
+        replacement_files: &str,
+    ) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let trace = temp.join("git-trace.log");
+        let armed = temp.join("git-armed");
+        let aside = temp.join("moved-aside");
+        let script = temp.join("racing-git.sh");
+        let q = |p: &Path| format!("'{}'", p.display());
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+dir=
+if [ "$1" = "-C" ]; then dir=$2; fi
+case " $* " in
+  *--get-regexp*) label=filter-config ;;
+  *" worktree remove "*) label=worktree-remove ;;
+  *" clean "*) label=clean ;;
+  *) label=other ;;
+esac
+echo "start $label" >> {trace}
+if [ "$label" = filter-config ] && [ "$dir" = {trigger} ] && [ -e {armed} ]; then
+  rm {armed}
+  echo swap >> {trace}
+  mv {path} {aside} && mkdir {path} && {replacement_files}
+fi
+git "$@"
+code=$?
+echo "exit $label $code" >> {trace}
+exit $code
+"#,
+                trace = q(&trace),
+                armed = q(&armed),
+                trigger = q(trigger),
+                path = q(path),
+                aside = q(&aside),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        *host.git_program.lock().unwrap() = Some(script);
+        Self { trace, armed }
+    }
+    fn arm(&self) -> impl FnOnce() + Send + use<> {
+        let armed = self.armed.clone();
+        move || std::fs::write(armed, "").unwrap()
+    }
+    fn trace(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.trace)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// The review's R1: the worktree is replaced while Git's executor reads the filter configuration
+/// for `git worktree remove`, after the sweep's last identity comparison. The launch must compare
+/// again, so the command never runs on the replacement.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_worktree_replaced_during_the_removal_launch_is_not_removed() {
+    let temp = tempfile::tempdir().unwrap();
+    let (repo, path, host, service) = linked_repository(temp.path()).await;
+    let (repo, path) = (repo.canonicalize().unwrap(), path.canonicalize().unwrap());
+    let racing = RacingGit::install(
+        &host,
+        temp.path(),
+        &repo,
+        &path,
+        &format!(
+            "cp '{aside}/.git' '{aside}/tracked' '{path}'/",
+            aside = temp.path().join("moved-aside").display(),
+            path = path.display(),
+        ),
+    );
+    *host.processes.during_final_scan.lock().unwrap() = Some(Box::new({
+        let arm = racing.arm();
+        move |_| arm()
+    }));
+    let report = service.run_now().await.unwrap();
+    let trace = racing.trace();
+    assert!(
+        trace.contains(&"swap".to_owned()),
+        "the replacement was not made during a filter read: {trace:?}"
+    );
+    assert!(
+        path.join(".git").exists(),
+        "git removed the replacement folder; trace {trace:?}, rows {:?}",
+        reasons(&report)
+    );
+    assert!(temp.path().join("moved-aside/tracked").exists());
+    assert!(
+        !trace.contains(&"start worktree-remove".to_owned()),
+        "the removal was launched on a replaced folder: {trace:?}"
+    );
+    assert_eq!(report.counts.removed, WireNumber::Finite(0.into()));
+    assert_eq!(report.entries[0].reason, "Folder was replaced since check");
+}
+
+/// The review's unproven concern, made concrete: with tracked changes as the keep rule, `git
+/// clean` runs before the final target comparison. A replacement made while its filter read runs
+/// passes the repository binding (the `.git` file is the same file) and would be cleaned.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_worktree_replaced_during_the_clean_launch_is_not_cleaned() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_, path, host, service) = linked_repository(temp.path()).await;
+    let path = path.canonicalize().unwrap();
+    host.state
+        .lock()
+        .await
+        .settings
+        .storage_cleanup
+        .worktree_keep_when = WorktreeKeepWhen::TrackedChanges;
+    let racing = RacingGit::install(
+        &host,
+        temp.path(),
+        &path,
+        &path,
+        &format!(
+            "ln '{aside}/.git' '{path}'/.git && echo precious > '{path}'/precious.txt",
+            aside = temp.path().join("moved-aside").display(),
+            path = path.display(),
+        ),
+    );
+    *host.after_settings.lock().unwrap() = Some(Box::new(racing.arm()));
+    let report = service.run_now().await.unwrap();
+    let trace = racing.trace();
+    assert!(
+        trace.contains(&"swap".to_owned()),
+        "the replacement was not made during a filter read: {trace:?}"
+    );
+    assert!(
+        path.join("precious.txt").exists(),
+        "git clean ran on the replacement folder; trace {trace:?}, rows {:?}",
+        reasons(&report)
+    );
+    assert!(
+        !trace.contains(&"start clean".to_owned()),
+        "`git clean` was launched on a replaced folder: {trace:?}"
+    );
+    assert!(temp.path().join("moved-aside/tracked").exists());
+    assert_eq!(report.counts.removed, WireNumber::Finite(0.into()));
+    assert_eq!(report.entries[0].reason, "Folder was replaced since check");
+}
+
+/// With nothing racing, both destructive commands are launched once and the sweep removes the
+/// worktree: the launch comparison adds no false refusal.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unchanged_worktree_is_cleaned_and_removed_through_the_guarded_launch() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_, path, host, service) = linked_repository(temp.path()).await;
+    host.state
+        .lock()
+        .await
+        .settings
+        .storage_cleanup
+        .worktree_keep_when = WorktreeKeepWhen::TrackedChanges;
+    // Armed for a folder that is never `-C`, so the stub only records.
+    let racing = RacingGit::install(&host, temp.path(), Path::new("/nowhere"), &path, "true");
+    let report = service.run_now().await.unwrap();
+    let trace = racing.trace();
+    assert_eq!(
+        report.counts.removed,
+        WireNumber::Finite(1.into()),
+        "{:?} {trace:?}",
+        reasons(&report)
+    );
+    assert!(!path.exists());
+    for command in ["start clean", "exit clean 0", "exit worktree-remove 0"] {
+        assert!(trace.contains(&command.to_owned()), "{command}: {trace:?}");
+    }
 }
 
 #[tokio::test]

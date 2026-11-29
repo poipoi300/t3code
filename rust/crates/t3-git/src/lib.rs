@@ -89,6 +89,9 @@ pub enum GitError {
     InvalidArgument(String),
     #[error("checkpoint range is unavailable: {0}")]
     Unavailable(String),
+    /// The launch guard of [`ExecuteOptions::before_launch`] refused; no process was started.
+    #[error("Git was not launched: {0}")]
+    LaunchRefused(&'static str),
 }
 impl From<CommandError> for GitError {
     fn from(error: CommandError) -> Self {
@@ -100,6 +103,10 @@ impl From<VcsFailure> for GitError {
         Self::Vcs(Box::new(error))
     }
 }
+
+/// Runs immediately before a Git process is spawned, once per launch (a retried command launches
+/// again). `Err(reason)` stops the launch and surfaces as [`GitError::LaunchRefused`].
+pub type LaunchGuard = Arc<dyn Fn() -> Result<(), &'static str> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct ExecuteOptions {
@@ -116,6 +123,10 @@ pub struct ExecuteOptions {
     pub capture: bool,
     pub on_stdout_chunk: Option<t3_process::OutputCallback>,
     pub on_stderr_chunk: Option<t3_process::OutputCallback>,
+    /// Checked after every asynchronous step of the launch (admission, repository binding, the
+    /// cleanup mode's filter-configuration read) and before the process starts. Destructive
+    /// callers use it to confirm what they checked is still what the command will act on.
+    pub before_launch: Option<LaunchGuard>,
 }
 impl Default for ExecuteOptions {
     fn default() -> Self {
@@ -133,6 +144,7 @@ impl Default for ExecuteOptions {
             capture: false,
             on_stdout_chunk: None,
             on_stderr_chunk: None,
+            before_launch: None,
         }
     }
 }
@@ -512,6 +524,9 @@ impl Git {
             // A dropped RPC cancels this command. Its worker owns admission through process reaping.
             let cancel = process.cancellation.clone().drop_guard();
             let worker = self.admit_worker()?;
+            if let Some(guard) = &options.before_launch {
+                guard().map_err(GitError::LaunchRefused)?;
+            }
             let output = tokio::spawn(async move {
                 let _worker = worker;
                 run(process).await

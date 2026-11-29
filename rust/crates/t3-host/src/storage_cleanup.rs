@@ -101,6 +101,11 @@ pub trait CleanupHost: Send + Sync {
     fn process_scan_deadline(&self) -> Duration {
         Duration::from_secs(30)
     }
+    /// The Git driver for a checkout. Embedders replace it to choose the executable or its
+    /// environment; tests use it to observe each Git launch.
+    fn git(&self, path: &Path) -> t3_git::Git {
+        t3_git::Git::new(path)
+    }
 }
 /// Refuses while a process still has its working directory, root or an open file inside `path`,
 /// or a mount of something inside it, or while another filesystem is mounted inside `path`
@@ -240,14 +245,23 @@ fn walk_stop(checkout: &Path, error: RemoveError) -> Error {
 fn pin(path: &Path) -> Result<TreeIdentity> {
     TreeIdentity::of(path).map_err(|_| Error::Io)
 }
-/// Refuses when `path` names another folder than the one `pinned` recorded.
-fn check_pinned(path: &Path, pinned: TreeIdentity) -> Result<()> {
-    if pin(path)? == pinned {
+const REPLACED: &str = "folder was replaced since check";
+/// Refuses when `path` names another folder than the one `pinned` recorded, or none.
+fn check_pinned(path: &Path, pinned: TreeIdentity) -> std::result::Result<(), &'static str> {
+    if TreeIdentity::of(path).is_ok_and(|now| now == pinned) {
         Ok(())
     } else {
         tracing::warn!(path = %path.display(), "cleanup kept a folder: it is not the folder that was checked");
-        Err(Error::Refused("folder was replaced since check"))
+        Err(REPLACED)
     }
+}
+/// A Git launch guard for a command that deletes from `path`. Git runs asynchronous steps of its
+/// own before it spawns (a filter-configuration read, the repository binding check), so the
+/// comparison belongs to the launch, immediately before the process starts, not before the
+/// command is handed to Git. `None` (a dry run) pins nothing and guards nothing.
+fn pinned_guard(path: &Path, pinned: Option<TreeIdentity>) -> Option<t3_git::LaunchGuard> {
+    let path = path.to_owned();
+    pinned.map(|pinned| -> t3_git::LaunchGuard { Arc::new(move || check_pinned(&path, pinned)) })
 }
 async fn cleanup_repository(
     host: &dyn CleanupHost,
@@ -258,7 +272,7 @@ async fn cleanup_repository(
         Some(None) => return Err(Error::Refused("repository or branch changed")),
         value => value.flatten(),
     };
-    t3_git::Git::new(path)
+    host.git(path)
         .cleanup_checkout(source, saved.as_ref())
         .await
         .map_err(|_| Error::Refused("repository or branch changed"))
@@ -1206,7 +1220,7 @@ impl StorageCleanup {
                 return Err(Error::Refused("cleanup settings changed since check"));
             }
             if rules.worktree_keep_when == WorktreeKeepWhen::TrackedChanges {
-                read_git(&git, &CLEAN_ARGS).await?;
+                destroy_git(&git, &CLEAN_ARGS, path, pinned).await?;
             }
             if force {
                 local_changes(&git, rules).await?;
@@ -1214,16 +1228,14 @@ impl StorageCleanup {
             // Revalidate both pinned handles. Remove exactly this registration.
             check_branch(&git, &branch.0).await?;
             refuse_occupied(self.host.as_ref(), path).await?;
-            // Git resolves the path itself, so this is as close as the check can get to it.
-            if let Some(pinned) = pinned {
-                check_pinned(path, pinned)?;
-            }
             let mut args = vec!["worktree", "remove"];
             if force {
                 args.push("--force");
             }
             args.extend(["--", path.to_str().ok_or(Error::Invalid)?]);
-            read_git(&project_git, &args).await?;
+            // Git resolves the path itself, so the identity is compared at the launch, after the
+            // executor's asynchronous steps, as close to Git's own lookup as the check can get.
+            destroy_git(&project_git, &args, path, pinned).await?;
             drop(permit);
             self.host.invalidate_git_status(source).await;
         }
@@ -1862,7 +1874,16 @@ async fn execute_git(
     args: &[&str],
     allow_nonzero: bool,
 ) -> Result<t3_process::ProcessOutput> {
+    launch_git(git, args, allow_nonzero, None).await
+}
+async fn launch_git(
+    git: &t3_git::Git,
+    args: &[&str],
+    allow_nonzero: bool,
+    before_launch: Option<t3_git::LaunchGuard>,
+) -> Result<t3_process::ProcessOutput> {
     let mut options = t3_git::ExecuteOptions {
+        before_launch,
         allow_nonzero,
         max_output_bytes: 1024 * 1024,
         output_mode: t3_git::OutputMode::Error,
@@ -1874,10 +1895,26 @@ async fn execute_git(
         .env
         .insert("GIT_TERMINAL_PROMPT".into(), Some("0".into()));
     options.env.insert("GIT_ASKPASS".into(), Some("".into()));
-    git.execute(args, options).await.map_err(|_| Error::Service)
+    git.execute(args, options)
+        .await
+        .map_err(|error| match error {
+            t3_git::GitError::LaunchRefused(reason) => Error::Refused(reason),
+            _ => Error::Service,
+        })
 }
 async fn read_git(git: &t3_git::Git, args: &[&str]) -> Result<String> {
     execute_git(git, args, false).await.map(|o| o.stdout_text())
+}
+/// A Git command that deletes from `path`: refused at launch when `path` is no longer `pinned`.
+async fn destroy_git(
+    git: &t3_git::Git,
+    args: &[&str],
+    path: &Path,
+    pinned: Option<TreeIdentity>,
+) -> Result<()> {
+    launch_git(git, args, false, pinned_guard(path, pinned))
+        .await
+        .map(|_| ())
 }
 async fn check_branch(git: &t3_git::Git, branch: &str) -> Result<()> {
     let index = read_git(git, &["rev-parse", "--git-path", "index"]).await?;
