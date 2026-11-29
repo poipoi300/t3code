@@ -18,6 +18,7 @@ pub mod secrets;
 pub mod self_update;
 pub mod service_launcher;
 pub mod storage_cleanup;
+pub mod tree_removal;
 pub mod triage;
 pub mod worktrees;
 pub mod zip_archive;
@@ -43,6 +44,10 @@ pub enum Error {
     /// Cleanup kept a checkout because this process still uses it.
     #[error("operation refused: a running process is using the checkout: {0}")]
     Occupied(occupancy::Occupant),
+    /// Cleanup kept a checkout because another filesystem is mounted at this path inside it (or
+    /// at the checkout itself): deleting would go through to what the mount shows.
+    #[error("operation refused: a filesystem is mounted inside the checkout at {}", .0.display())]
+    MountedInside(std::path::PathBuf),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

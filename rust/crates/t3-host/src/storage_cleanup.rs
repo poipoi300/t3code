@@ -1,7 +1,8 @@
 use crate::{
     Error, Result,
     background::Clock,
-    occupancy::{ProcessInspector, scan_of, system_inspector},
+    occupancy::{ProcessInspector, printable, scan_of, system_inspector},
+    tree_removal::{RemoveError, remove_tree},
     worktrees::validate_cleanup_worktree,
 };
 use async_trait::async_trait;
@@ -102,8 +103,10 @@ pub trait CleanupHost: Send + Sync {
     }
 }
 /// Refuses while a process still has its working directory, root or an open file inside `path`,
-/// or a mount of something inside it. The permit fences T3's writers. This covers what outlives
-/// them: a job started in a terminal, an agent's daemon, a shell opened outside T3, a container.
+/// or a mount of something inside it, or while another filesystem is mounted inside `path`
+/// (deleting would go through to what that mount shows). The permit fences T3's writers. This
+/// covers what outlives them: a job started in a terminal, an agent's daemon, a shell opened
+/// outside T3, a container, a dataset mounted into an ignored folder.
 async fn refuse_occupied(host: &dyn CleanupHost, path: &Path) -> Result<()> {
     let inspector = host.process_inspector();
     let folder = path.to_owned();
@@ -139,13 +142,47 @@ async fn refuse_occupied(host: &dyn CleanupHost, path: &Path) -> Result<()> {
             tracing::info!(
                 path = %path.display(),
                 pid = occupant.pid,
-                name = %occupant.name,
+                name = %printable(&occupant.name),
                 occupant = %occupant,
                 skipped = scan.skipped,
                 "cleanup kept a checkout: a running process is using it"
             );
             Err(Error::Occupied(occupant))
         }
+    }?;
+    if let Some(mount) = scan.mounted_inside {
+        tracing::info!(
+            path = %path.display(),
+            mount = %printable(&mount.to_string_lossy()),
+            "cleanup kept a checkout: a filesystem is mounted inside it"
+        );
+        return Err(Error::MountedInside(mount));
+    }
+    Ok(())
+}
+
+/// What a client of the report is told. The pid and the paths are the host's, and the TypeScript
+/// server's report holds no process detail, so the reason names the process and nothing else; the
+/// log has the rest.
+fn occupied_reason(name: &str) -> String {
+    if name.is_empty() {
+        "A running process is using the checkout".into()
+    } else {
+        format!(
+            "A running process is using the checkout: {}",
+            printable(name)
+        )
+    }
+}
+
+/// The mount point, as a path in the checkout (the checkout's own path is in the entry).
+fn mounted_reason(checkout: &Path, mount: &Path) -> String {
+    match mount.strip_prefix(checkout) {
+        Ok(inside) if !inside.as_os_str().is_empty() => format!(
+            "A filesystem is mounted inside the checkout at {}",
+            printable(&inside.to_string_lossy())
+        ),
+        _ => "The checkout is a mount point".into(),
     }
 }
 async fn cleanup_repository(
@@ -758,9 +795,8 @@ impl StorageCleanup {
                     }
                 }
                 Err(Error::Refused(reason)) => entry.reason = sentence(reason),
-                Err(Error::Occupied(occupant)) => {
-                    entry.reason = format!("A running process is using the checkout: {occupant}")
-                }
+                Err(Error::Occupied(occupant)) => entry.reason = occupied_reason(&occupant.name),
+                Err(Error::MountedInside(mount)) => entry.reason = mounted_reason(&path, &mount),
                 Err(_) => {
                     entry.outcome = StorageCleanupReportEntryOutcome::Failed;
                     entry.reason = "Worktree inspection or removal failed".into();
@@ -1243,11 +1279,21 @@ impl StorageCleanup {
         let removal_path = path.to_owned();
         tokio::task::spawn_blocking(move || {
             let _lease = lease;
-            fs::remove_dir_all(removal_path)
+            remove_tree(&removal_path)
         })
         .await
         .map_err(|_| Error::Service)?
-        .map_err(|_| Error::Io)?;
+        .map_err(|error| match error {
+            RemoveError::Mounted(mount) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    mount = %printable(&mount.to_string_lossy()),
+                    "cleanup stopped removing a folder: a filesystem is mounted inside it"
+                );
+                Error::MountedInside(mount)
+            }
+            RemoveError::Io(_) => Error::Io,
+        })?;
         Ok((reason, Some(bytes)))
     }
     async fn report_orphans(

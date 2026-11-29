@@ -24,6 +24,26 @@ pub enum Hold {
     /// A mount in the process's mount namespace whose source lies inside the folder, such as a
     /// container's bind mount. `path` is the source as this namespace sees it.
     Mount,
+    /// An overlay mount in the process's mount namespace has its upper, lower or work folder
+    /// inside the folder. `path` is that layer as this namespace sees it.
+    Overlay,
+    /// The process has more threads and descriptors than a scan reads (see
+    /// [`ProcFs::with_thread_descriptor_limit`]), so it cannot be ruled out. `path` is the folder.
+    Uninspected,
+}
+
+/// `text` with control characters (a newline, an escape code) written out, so that a process
+/// name or file name cannot break a line or move a cursor where the text is shown.
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| {
+            if c.is_control() {
+                c.escape_debug().collect::<Vec<_>>()
+            } else {
+                vec![c]
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,20 +55,24 @@ pub struct Occupant {
     pub path: PathBuf,
 }
 
+/// The full detail: for the server's log, not for clients (the process and the paths are the
+/// host's). Control characters are escaped.
 impl fmt::Display for Occupant {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.name.is_empty() {
             write!(f, "pid {}", self.pid)?;
         } else {
-            write!(f, "pid {} ({})", self.pid, self.name)?;
+            write!(f, "pid {} ({})", self.pid, printable(&self.name))?;
         }
-        let path = self.path.display();
+        let path = printable(&self.path.to_string_lossy());
         match self.hold {
             Hold::WorkingDirectory => write!(f, " has its working directory at {path}"),
             Hold::Root => write!(f, " has its root at {path}"),
             Hold::Executable => write!(f, " runs {path}"),
             Hold::OpenFile => write!(f, " has {path} open"),
             Hold::Mount => write!(f, " has {path} mounted"),
+            Hold::Overlay => write!(f, " has {path} as a layer of an overlay mount"),
+            Hold::Uninspected => write!(f, " has too many threads and descriptors to inspect"),
         }
     }
 }
@@ -73,6 +97,10 @@ pub struct Scan {
     pub skipped_own_user: Vec<Skipped>,
     /// Distinct mount namespaces whose mounts were read.
     pub namespaces: usize,
+    /// A mount point in the scanning process's own mount namespace at or below the folder, the
+    /// first by path. Deleting the folder would go through it to what it shows, which is not the
+    /// folder's. `None` where the platform's inspector does not read mounts.
+    pub mounted_inside: Option<PathBuf>,
 }
 
 /// A process table reader. Implementations are blocking and run off the async executor.
@@ -133,7 +161,15 @@ pub fn scan_of(inspector: &dyn ProcessInspector, path: &Path) -> io::Result<Scan
 pub struct ProcFs {
     root: PathBuf,
     own: u32,
+    thread_descriptors: usize,
 }
+
+/// How many descriptor links of a process's threads a scan reads, when the process's main thread
+/// has exited and its threads' tables have to be read one by one. Threads share one table, so
+/// that costs `threads x descriptors` for the same answer: a process with 1000 threads of 1000
+/// descriptors took over a second, and one with 4000 of 8000 over 40 s. Past the limit the process
+/// counts as an occupant.
+pub const THREAD_DESCRIPTORS: usize = 262_144;
 
 impl ProcFs {
     pub fn new() -> Self {
@@ -145,7 +181,15 @@ impl ProcFs {
         Self {
             root: root.into(),
             own,
+            thread_descriptors: THREAD_DESCRIPTORS,
         }
+    }
+
+    /// Reads at most `limit` descriptor links per process through its threads (the default is
+    /// [`THREAD_DESCRIPTORS`]).
+    pub fn with_thread_descriptor_limit(mut self, limit: usize) -> Self {
+        self.thread_descriptors = limit;
+        self
     }
 
     fn comm(&self, pid: u32) -> String {
@@ -192,18 +236,22 @@ impl Access {
 
 const DELETED: &str = " (deleted)";
 
+/// Whether a link whose text ends in the kernel's suffix names a path that is gone. A path that
+/// cannot be read (a folder without search permission, say) is not known to be gone, so the link
+/// counts as live: only "not found", or a different file under that name, rules a link out.
 #[cfg(unix)]
-fn same_file(a: &Path, b: &Path) -> bool {
+fn names_a_gone_path(link: &Path, text: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    match (std::fs::metadata(a), std::fs::metadata(b)) {
-        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
-        _ => false,
+    let gone = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
+    match (std::fs::metadata(link), std::fs::metadata(text)) {
+        (Ok(link), Ok(text)) => (link.dev(), link.ino()) != (text.dev(), text.ino()),
+        (_, Err(error)) | (Err(error), _) => gone(&error),
     }
 }
 
 #[cfg(not(unix))]
-fn same_file(_: &Path, _: &Path) -> bool {
-    false
+fn names_a_gone_path(_: &Path, _: &Path) -> bool {
+    true
 }
 
 /// `readlink` on a kernel link, as an absolute path of a file that still exists.
@@ -217,29 +265,56 @@ fn link_target(link: &Path, access: &mut Access) -> Option<PathBuf> {
     }
     // The kernel appends the suffix to the path of an unlinked file, which is no longer in the
     // folder. A live file can end in it too: following the link reaches that very file.
-    if target.to_string_lossy().ends_with(DELETED) && !same_file(link, &target) {
+    if target.to_string_lossy().ends_with(DELETED) && names_a_gone_path(link, &target) {
         return None;
     }
     Some(target)
 }
 
-/// The first open file inside `folder` among the descriptors in `fd`, and whether any is open.
-fn open_file_inside(fd: &Path, folder: &Path, access: &mut Access) -> (bool, Option<PathBuf>) {
+/// What reading one `fd` folder showed.
+#[derive(Default)]
+struct Descriptors {
+    /// Whether any descriptor is open.
+    any: bool,
+    /// The first open file inside the folder.
+    found: Option<PathBuf>,
+    /// The budget ran out before every descriptor was read.
+    exhausted: bool,
+}
+
+/// The first open file inside `folder` among the descriptors in `fd`. At most `budget`
+/// descriptors are read, and the budget is spent as they are.
+fn open_file_inside(
+    fd: &Path,
+    folder: &Path,
+    access: &mut Access,
+    budget: &mut usize,
+) -> Descriptors {
     let descriptors = std::fs::read_dir(fd);
     access.note(&descriptors);
     let Ok(descriptors) = descriptors else {
-        return (false, None);
+        return Descriptors::default();
     };
-    let mut any = false;
-    let mut found: Vec<PathBuf> = descriptors
-        .filter_map(|entry| {
-            any = true;
-            link_target(&entry.ok()?.path(), access)
-        })
-        .filter(|path| path.starts_with(folder))
-        .collect();
+    let mut read = Descriptors::default();
+    let mut found = Vec::new();
+    for entry in descriptors {
+        read.any = true;
+        if *budget == 0 {
+            read.exhausted = true;
+            break;
+        }
+        *budget -= 1;
+        if let Some(path) = entry
+            .ok()
+            .and_then(|entry| link_target(&entry.path(), access))
+            .filter(|path| path.starts_with(folder))
+        {
+            found.push(path);
+        }
+    }
     found.sort_unstable();
-    (any, found.into_iter().next())
+    read.found = found.into_iter().next();
+    read
 }
 
 /// One row of `/proc/<pid>/mountinfo`.
@@ -249,6 +324,9 @@ struct Mount {
     /// The mounted directory's path inside its filesystem.
     root: String,
     mount_point: String,
+    fs_type: String,
+    /// The filesystem's own options (the last field), still escaped.
+    super_options: String,
 }
 
 fn unescape(field: &str) -> String {
@@ -278,15 +356,41 @@ fn unescape(field: &str) -> String {
 fn parse_mountinfo(text: &str) -> Vec<Mount> {
     text.lines()
         .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let (dev, root, mount_point) = (fields.nth(2)?, fields.next()?, fields.next()?);
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            // `id parent major:minor root mount-point options [optional fields] - type source
+            // super-options`.
+            let separator = fields.iter().skip(6).position(|field| *field == "-")? + 6;
             Some(Mount {
-                dev: dev.to_owned(),
-                root: unescape(root),
-                mount_point: unescape(mount_point),
+                dev: (*fields.get(2)?).to_owned(),
+                root: unescape(fields.get(3)?),
+                mount_point: unescape(fields.get(4)?),
+                fs_type: (*fields.get(separator + 1)?).to_owned(),
+                super_options: fields.get(separator + 3).copied().unwrap_or("").to_owned(),
             })
         })
         .collect()
+}
+
+impl Mount {
+    /// The folders an overlay mount is built from and written to (`lowerdir`, `upperdir`,
+    /// `workdir`), as the namespace that mounted it saw them.
+    fn overlay_folders(&self) -> Vec<String> {
+        if self.fs_type != "overlay" {
+            return Vec::new();
+        }
+        self.super_options
+            .split(',')
+            .filter_map(|option| option.split_once('='))
+            .flat_map(|(key, value)| match key {
+                "lowerdir" => unescape(value)
+                    .split(':')
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>(),
+                "upperdir" | "workdir" => vec![unescape(value)],
+                _ => Vec::new(),
+            })
+            .collect()
+    }
 }
 
 /// What follows `base` in `path`, when `path` is `base` or inside it.
@@ -350,15 +454,49 @@ impl Target {
             Some(join(&self.folder, inside).into())
         })
     }
+
+    /// The first overlay folder (lower, upper or work) of `mounts` at or inside the folder. An
+    /// overlay shows its own device and root, so its layers are only named in its options, in
+    /// the paths of the namespace that mounted it.
+    fn overlay_layer_inside(&self, mounts: &[Mount]) -> Option<PathBuf> {
+        mounts
+            .iter()
+            .flat_map(Mount::overlay_folders)
+            .filter(|layer| relative(layer, &self.folder).is_some())
+            .min()
+            .map(PathBuf::from)
+    }
+
+    /// The first mount point of `mounts` at or below the folder, by path.
+    fn mount_point_inside(&self, mounts: &[Mount]) -> Option<PathBuf> {
+        mounts
+            .iter()
+            .filter(|mount| relative(&mount.mount_point, &self.folder).is_some())
+            .map(|mount| &mount.mount_point)
+            .min()
+            .map(PathBuf::from)
+    }
 }
 
 /// The mount namespaces already read. `ns/mnt` is a link of the same inode for every process of
 /// a namespace, but a process the scan may not ptrace hides it, so those are told apart by the
 /// text of their mounts.
+///
+/// `mountinfo` lists what the reader's root can reach, so processes of one namespace with
+/// different roots (a `chroot`, a container's root) read differently: a link is only the same
+/// view together with the same root.
 #[derive(Default)]
 struct Namespaces {
-    by_link: HashSet<String>,
+    by_link: HashSet<(String, Root)>,
     by_text: HashSet<Vec<u8>>,
+}
+
+/// A process's root directory: the path its link shows and, where the platform can say, the
+/// directory itself.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Root {
+    link: String,
+    id: Option<(u64, u64)>,
 }
 
 impl Namespaces {
@@ -367,21 +505,48 @@ impl Namespaces {
     }
 }
 
+#[cfg(unix)]
+fn directory_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn directory_id(_: &Path) -> Option<(u64, u64)> {
+    None
+}
+
 impl ProcFs {
-    fn mounts_inside(&self, pid: u32, target: &Target, seen: &mut Namespaces) -> Option<PathBuf> {
+    fn mounts_inside(
+        &self,
+        pid: u32,
+        target: &Target,
+        seen: &mut Namespaces,
+    ) -> Option<(Hold, PathBuf)> {
         let process = self.root.join(pid.to_string());
-        let link = std::fs::read_link(process.join("ns").join("mnt"))
-            .ok()
-            .map(|link| link.to_string_lossy().into_owned());
-        if let Some(link) = &link
-            && seen.by_link.contains(link)
+        let link = std::fs::read_link(process.join("ns").join("mnt")).ok();
+        let root = std::fs::read_link(process.join("root")).ok();
+        // Without both links the namespace and the root are not known, and the text of the
+        // mounts tells the views apart.
+        let key = link.zip(root).map(|(link, root)| {
+            (
+                link.to_string_lossy().into_owned(),
+                Root {
+                    link: root.to_string_lossy().into_owned(),
+                    id: directory_id(&process.join("root")),
+                },
+            )
+        });
+        if let Some(key) = &key
+            && seen.by_link.contains(key)
         {
             return None;
         }
         let text = std::fs::read(process.join("mountinfo")).ok()?;
-        match link {
-            Some(link) => {
-                seen.by_link.insert(link);
+        match key {
+            Some(key) => {
+                seen.by_link.insert(key);
             }
             None => {
                 if seen.by_text.contains(&text) {
@@ -390,7 +555,15 @@ impl ProcFs {
                 seen.by_text.insert(text.clone());
             }
         }
-        target.source_inside(&parse_mountinfo(&String::from_utf8_lossy(&text)))
+        let mounts = parse_mountinfo(&String::from_utf8_lossy(&text));
+        target
+            .source_inside(&mounts)
+            .map(|path| (Hold::Mount, path))
+            .or_else(|| {
+                target
+                    .overlay_layer_inside(&mounts)
+                    .map(|path| (Hold::Overlay, path))
+            })
     }
 
     /// The process's own links, its threads' and, when the process holds no descriptors itself
@@ -430,15 +603,21 @@ impl ProcFs {
         if pid == self.own {
             return None;
         }
-        let (any, found) = open_file_inside(&process.join("fd"), folder, access);
-        if let Some(path) = found {
+        let mut unlimited = usize::MAX;
+        let leader = open_file_inside(&process.join("fd"), folder, access, &mut unlimited);
+        if let Some(path) = leader.found {
             return Some((Hold::OpenFile, path));
         }
-        if !any {
+        if !leader.any {
+            let mut budget = self.thread_descriptors;
             for task in &tasks {
                 let fd = process.join("task").join(task.to_string()).join("fd");
-                if let (_, Some(path)) = open_file_inside(&fd, folder, access) {
+                let read = open_file_inside(&fd, folder, access, &mut budget);
+                if let Some(path) = read.found {
                     return Some((Hold::OpenFile, path));
+                }
+                if read.exhausted {
+                    return Some((Hold::Uninspected, folder.to_owned()));
                 }
             }
         }
@@ -466,14 +645,16 @@ impl ProcessInspector for ProcFs {
         let target = Target::new(&own_mounts, folder)
             .ok_or_else(|| io::Error::other("no mount of this process covers the folder"))?;
         let own_uid = self.uid(self.own);
-        let mut scan = Scan::default();
+        let mut scan = Scan {
+            mounted_inside: target.mount_point_inside(&own_mounts),
+            ..Scan::default()
+        };
         let mut namespaces = Namespaces::default();
         for pid in pids {
             let mut access = Access::default();
-            let found = self.holds(pid, folder, &mut access).or_else(|| {
-                self.mounts_inside(pid, &target, &mut namespaces)
-                    .map(|path| (Hold::Mount, path))
-            });
+            let found = self
+                .holds(pid, folder, &mut access)
+                .or_else(|| self.mounts_inside(pid, &target, &mut namespaces));
             if let Some((hold, path)) = found {
                 scan.occupant = Some(Occupant {
                     pid,
@@ -838,6 +1019,7 @@ mod tests {
         table.namespace(7, "100");
         let hit = format!("{ROOT_MOUNT}{}", mount_row("8:1", "/work/tree", "/app"));
         for (pid, inode) in [(20, "200"), (21, "200"), (22, "300")] {
+            table.process(pid, "/", "/");
             table.namespace(pid, inode);
             table.mountinfo(pid, ROOT_MOUNT);
         }
@@ -995,6 +1177,224 @@ mod tests {
             .scan(Path::new("/work/tree"))
             .unwrap();
         assert_eq!(scan.skipped, 0);
+    }
+
+    #[test]
+    fn a_mount_point_at_or_inside_the_folder_is_reported_and_others_are_not() {
+        let scan = |extra: &str| {
+            let table = Table::new();
+            table.mountinfo(7, &format!("{ROOT_MOUNT}{extra}"));
+            ProcFs::at(table.dir.path(), 7)
+                .scan(Path::new("/work/tree"))
+                .unwrap()
+        };
+        for (mount_point, expected) in [
+            ("/work/tree/data", Some("/work/tree/data")),
+            ("/work/tree/a/b", Some("/work/tree/a/b")),
+            ("/work/tree/my\\040data", Some("/work/tree/my data")),
+            // The checkout itself: its files are another filesystem's.
+            ("/work/tree", Some("/work/tree")),
+            ("/work/tree-two", None),
+            ("/work/tree.log", None),
+            ("/work", None),
+            ("/srv/data", None),
+        ] {
+            let found = scan(&mount_row("0:50", "/", mount_point));
+            assert_eq!(
+                found.mounted_inside.as_deref(),
+                expected.map(Path::new),
+                "{mount_point}"
+            );
+        }
+        // The first by path, whatever the table's order.
+        let found = scan(&format!(
+            "{}{}",
+            mount_row("0:50", "/", "/work/tree/z"),
+            mount_row("0:51", "/", "/work/tree/a")
+        ));
+        assert_eq!(
+            found.mounted_inside.as_deref(),
+            Some(Path::new("/work/tree/a"))
+        );
+        // A mount inside the folder is not a process that holds it.
+        assert_eq!(found.occupant, None);
+    }
+
+    fn overlay_row(options: &str) -> String {
+        format!("590 571 0:60 / /merged rw,relatime - overlay overlay rw,{options}\n")
+    }
+
+    #[test]
+    fn an_overlay_with_a_layer_inside_the_folder_is_an_occupant() {
+        for (options, layer) in [
+            (
+                "lowerdir=/ro,upperdir=/work/tree/up,workdir=/srv/w",
+                "/work/tree/up",
+            ),
+            (
+                "lowerdir=/ro,upperdir=/srv/up,workdir=/work/tree/w",
+                "/work/tree/w",
+            ),
+            (
+                "lowerdir=/a:/work/tree/lower:/b,upperdir=/srv/up,workdir=/srv/w",
+                "/work/tree/lower",
+            ),
+            (
+                "lowerdir=/ro,upperdir=/work/tree/my\\040up,workdir=/srv/w",
+                "/work/tree/my up",
+            ),
+        ] {
+            let table = Table::new();
+            container(&table, 30, ROOT_MOUNT, &overlay_row(options));
+            let found = table
+                .scan("/work/tree")
+                .unwrap_or_else(|| panic!("{options}"));
+            assert_eq!(
+                (found.pid, found.hold, found.path),
+                (30, Hold::Overlay, layer.into()),
+                "{options}"
+            );
+            // The server's own namespace as well.
+            let table = Table::new();
+            table.mountinfo(7, &format!("{ROOT_MOUNT}{}", overlay_row(options)));
+            assert_eq!(table.scan("/work/tree").unwrap().hold, Hold::Overlay);
+        }
+        for options in [
+            "lowerdir=/ro,upperdir=/srv/up,workdir=/srv/w",
+            "lowerdir=/work/tree-two:/work,upperdir=/work/tree.up,workdir=/srv/w",
+        ] {
+            let table = Table::new();
+            container(&table, 30, ROOT_MOUNT, &overlay_row(options));
+            assert_eq!(table.scan("/work/tree"), None, "{options}");
+        }
+        // Only an overlay's options name layers.
+        let table = Table::new();
+        let row = overlay_row("lowerdir=/ro,upperdir=/work/tree/up").replace("overlay", "tmpfs");
+        container(&table, 30, ROOT_MOUNT, &row);
+        assert_eq!(table.scan("/work/tree"), None);
+    }
+
+    #[test]
+    fn a_process_with_another_root_does_not_hide_the_mounts_of_its_namespace() {
+        let table = Table::new();
+        table.process(7, "/srv", "/");
+        table.namespace(7, "100");
+        // Same namespace, different roots: the first (lowest pid) is chrooted and shows nothing.
+        table.process(20, "/", "/jail");
+        table.process(21, "/", "/");
+        for pid in [20, 21] {
+            table.namespace(pid, "200");
+        }
+        table.mountinfo(20, ROOT_MOUNT);
+        let hit = format!("{ROOT_MOUNT}{}", mount_row("8:1", "/work/tree", "/app"));
+        table.mountinfo(21, &hit);
+        let found = table.scan("/work/tree").unwrap();
+        assert_eq!((found.pid, found.hold), (21, Hold::Mount));
+        // The same root in the same namespace is read once.
+        table.process(22, "/", "/");
+        table.namespace(22, "200");
+        table.mountinfo(22, ROOT_MOUNT);
+        table.mountinfo(21, ROOT_MOUNT);
+        let scan = ProcFs::at(table.dir.path(), 7)
+            .scan(Path::new("/work/tree"))
+            .unwrap();
+        assert_eq!((scan.occupant, scan.namespaces), (None, 3));
+    }
+
+    #[test]
+    fn a_deleted_suffix_on_a_path_that_cannot_be_read_counts_as_live() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = dunce::canonicalize(temp.path()).unwrap();
+        let locked = folder.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let file = locked.join("f (deleted)");
+        std::fs::write(&file, "").unwrap();
+        std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000))
+            .unwrap();
+        let readable = std::fs::metadata(&file).is_ok();
+        let table = Table::new();
+        table.process(20, "/", "/");
+        table.open(20, 3, file.to_str().unwrap());
+        let found = ProcFs::at(table.dir.path(), 7).scan(&folder).unwrap();
+        // The same, with the working directory.
+        let table = Table::new();
+        table.process(20, locked.join("d (deleted)").to_str().unwrap(), "/");
+        let in_directory = ProcFs::at(table.dir.path(), 7).scan(&folder).unwrap();
+        std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        if readable {
+            // Running as root: nothing is unreadable.
+            return;
+        }
+        assert_eq!(
+            found.occupant.map(|o| (o.pid, o.hold)),
+            Some((20, Hold::OpenFile))
+        );
+        assert_eq!(
+            in_directory.occupant.map(|o| (o.pid, o.hold)),
+            Some((20, Hold::WorkingDirectory))
+        );
+    }
+
+    #[test]
+    fn threads_are_read_up_to_a_limit_and_a_process_past_it_is_an_occupant() {
+        let table = Table::new();
+        // A zombie leader, so every thread's descriptors are read.
+        std::fs::create_dir_all(table.dir.path().join("20")).unwrap();
+        for tid in [21, 22, 23] {
+            let task = table.thread(20, tid, "/");
+            std::fs::create_dir_all(task.join("fd")).unwrap();
+            for descriptor in 0..4 {
+                symlink(
+                    format!("socket:[{descriptor}]"),
+                    task.join("fd").join(descriptor.to_string()),
+                )
+                .unwrap();
+            }
+        }
+        let scan = |limit| {
+            ProcFs::at(table.dir.path(), 7)
+                .with_thread_descriptor_limit(limit)
+                .scan(Path::new("/work/tree"))
+                .unwrap()
+        };
+        assert_eq!(scan(12).occupant, None);
+        let past = scan(11).occupant.unwrap();
+        assert_eq!(
+            (past.pid, past.hold, past.path),
+            (20, Hold::Uninspected, "/work/tree".into())
+        );
+        // A file inside the folder within the budget is named as such.
+        let task = table.dir.path().join("20/task/21/fd");
+        symlink("/work/tree/log", task.join("9")).unwrap();
+        let found = scan(100).occupant.unwrap();
+        assert_eq!(
+            (found.hold, found.path),
+            (Hold::OpenFile, "/work/tree/log".into())
+        );
+        // The default limit is generous.
+        let scan = ProcFs::at(table.dir.path(), 7)
+            .scan(Path::new("/work/tree"))
+            .unwrap();
+        assert_eq!(scan.occupant.unwrap().hold, Hold::OpenFile);
+    }
+
+    #[test]
+    fn control_characters_in_a_name_or_path_are_written_out() {
+        let occupant = Occupant {
+            pid: 1,
+            name: "a\nFAKE\u{1b}[31m".into(),
+            hold: Hold::OpenFile,
+            path: "/w/t/x\nINJECTED\u{1b}[2J".into(),
+        };
+        let text = occupant.to_string();
+        assert!(!text.chars().any(char::is_control), "{text:?}");
+        assert_eq!(
+            text,
+            "pid 1 (a\\nFAKE\\u{1b}[31m) has /w/t/x\\nINJECTED\\u{1b}[2J open"
+        );
+        assert_eq!(printable("tab\there"), "tab\\there");
+        assert_eq!(printable("plain ünïcode"), "plain ünïcode");
     }
 
     #[test]

@@ -11,7 +11,7 @@ use t3_contracts::{orchestration_v2::OrchestrationV2ThreadShell, settings::*};
 use t3_host::{
     Result,
     background::Clock,
-    occupancy::{Hold, Occupant, ProcessInspector, Scan, Skipped},
+    occupancy::{Hold, Occupant, ProcFs, ProcessInspector, Scan, Skipped},
     storage_cleanup::*,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -44,6 +44,10 @@ struct Processes {
     fault: std::sync::Mutex<Option<Fault>>,
     deadline: std::sync::Mutex<Option<std::time::Duration>>,
     scans: std::sync::Mutex<Vec<std::path::PathBuf>>,
+    /// A mount point the scan reports inside every folder it is asked about.
+    mount: std::sync::Mutex<Option<std::path::PathBuf>>,
+    /// Read the real process table and mounts instead of answering from the fields above.
+    real: AtomicBool,
 }
 impl ProcessInspector for Processes {
     fn find_occupant(&self, folder: &Path) -> std::io::Result<Option<Occupant>> {
@@ -51,6 +55,9 @@ impl ProcessInspector for Processes {
     }
     fn scan(&self, folder: &Path) -> std::io::Result<Scan> {
         self.scans.lock().unwrap().push(folder.into());
+        if self.real.load(Ordering::SeqCst) {
+            return ProcFs::new().scan(folder);
+        }
         match &*self.fault.lock().unwrap() {
             Some(Fault::Fail) => return Err(std::io::Error::other("the process table is gone")),
             Some(Fault::Hang(gate)) => {
@@ -68,6 +75,12 @@ impl ProcessInspector for Processes {
             skipped: skipped.len() + 2,
             skipped_own_user: skipped,
             namespaces: 1,
+            mounted_inside: self
+                .mount
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|mount| folder.join(mount)),
         })
     }
 }
@@ -1886,8 +1899,8 @@ async fn automatic_requests_during_removal_publish_one_followup() {
     assert!(reports.try_recv().is_err());
 }
 
-const JOB: &str =
-    "A running process is using the checkout: pid 4242 (node) has /somewhere/build.log open";
+/// What a client reads: the process's name and no pid or path.
+const JOB: &str = "A running process is using the checkout: node";
 
 fn job() -> Occupant {
     Occupant {
@@ -2118,6 +2131,231 @@ async fn a_process_scan_that_does_not_finish_keeps_the_checkout() {
     let removed = service.run_now().await.unwrap();
     assert_eq!(removed.counts.removed, WireNumber::Finite(1.into()));
     assert!(!path.exists());
+}
+
+const MOUNTED: &str = "A filesystem is mounted inside the checkout at data";
+
+#[tokio::test]
+async fn a_filesystem_mounted_inside_a_git_checkout_keeps_it_until_it_is_gone() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_, path, host, service) = linked_repository(temp.path()).await;
+    *host.processes.mount.lock().unwrap() = Some("data".into());
+    let preview = service.preview().await.unwrap();
+    assert!(
+        preview.entries.iter().any(|e| e.reason == MOUNTED),
+        "{:?}",
+        reasons(&preview)
+    );
+    let kept = service.run_now().await.unwrap();
+    assert!(path.exists());
+    assert_eq!(kept.counts.removed, WireNumber::Finite(0.into()));
+    let entry = kept.entries.iter().find(|e| e.reason == MOUNTED).unwrap();
+    assert_eq!(entry.outcome, StorageCleanupReportEntryOutcome::Kept);
+    // The checkout itself being a mount point is the same hazard.
+    *host.processes.mount.lock().unwrap() = Some("".into());
+    let kept = service.run_now().await.unwrap();
+    assert!(path.exists());
+    assert!(
+        kept.entries
+            .iter()
+            .any(|e| e.reason == "The checkout is a mount point"),
+        "{:?}",
+        reasons(&kept)
+    );
+    *host.processes.mount.lock().unwrap() = None;
+    let removed = service.run_now().await.unwrap();
+    assert_eq!(removed.counts.removed, WireNumber::Finite(1.into()));
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn a_filesystem_mounted_inside_a_scratch_folder_keeps_it_until_it_is_gone() {
+    let temp = tempfile::tempdir().unwrap();
+    let (path, host, service) = scratch_folder(temp.path()).await;
+    *host.processes.mount.lock().unwrap() = Some("data".into());
+    let preview = service.preview().await.unwrap();
+    assert!(
+        preview.entries.iter().any(|e| e.reason == MOUNTED),
+        "{:?}",
+        reasons(&preview)
+    );
+    let kept = service.run_now().await.unwrap();
+    assert!(path.join("notes.md").exists());
+    assert!(
+        kept.entries.iter().any(|e| e.reason == MOUNTED),
+        "{:?}",
+        reasons(&kept)
+    );
+    *host.processes.mount.lock().unwrap() = None;
+    service.run_now().await.unwrap();
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn the_reason_shows_clients_the_process_name_and_no_control_characters() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_, _, host, service) = linked_repository(temp.path()).await;
+    *host.processes.occupant.lock().unwrap() = Some(Occupant {
+        pid: 4242,
+        name: "no\nde\u{1b}[2J".into(),
+        hold: Hold::OpenFile,
+        path: "/somewhere/secret.env".into(),
+    });
+    let kept = service.run_now().await.unwrap();
+    let reason = &kept.entries[0].reason;
+    assert_eq!(
+        reason,
+        "A running process is using the checkout: no\\nde\\u{1b}[2J"
+    );
+    // A process with no name still gets a reason.
+    *host.processes.occupant.lock().unwrap() = Some(Occupant {
+        pid: 4242,
+        name: String::new(),
+        hold: Hold::Root,
+        path: "/somewhere".into(),
+    });
+    let kept = service.run_now().await.unwrap();
+    assert_eq!(
+        kept.entries[0].reason,
+        "A running process is using the checkout"
+    );
+}
+
+/// Set in the child that runs the namespace half of a test.
+const NAMESPACE: &str = "T3_CLEANUP_TEST_NAMESPACE";
+
+/// Runs `inner`, a test of this binary, in a rootless user and mount namespace, where it can
+/// mount. A host that does not allow that skips the test.
+fn in_new_namespace(inner: &str) {
+    let base = tempfile::tempdir().unwrap();
+    let (a, b) = (base.path().join("probe-a"), base.path().join("probe-b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let probe = std::process::Command::new("unshare")
+        .args(["-Urm", "mount", "--bind"])
+        .arg(&a)
+        .arg(&b)
+        .output();
+    if !probe.is_ok_and(|out| out.status.success()) {
+        eprintln!("skipped: this host does not allow `unshare -Urm` and a bind mount");
+        return;
+    }
+    let output = std::process::Command::new("unshare")
+        .arg("-Urm")
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", inner, "--nocapture", "--test-threads=1"])
+        .env(NAMESPACE, base.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        base.path().join("ran").exists(),
+        "the namespace half did not run"
+    );
+}
+
+fn mount_bind(source: &Path, target: &Path) {
+    let status = std::process::Command::new("mount")
+        .arg("--bind")
+        .arg(source)
+        .arg(target)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+fn unmount(target: &Path) {
+    assert!(
+        std::process::Command::new("umount")
+            .arg(target)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn cleanup_never_deletes_through_a_bind_mount_inside_a_checkout() {
+    in_new_namespace("a_bind_mount_inside_a_checkout_is_kept_in_the_namespace");
+}
+
+/// The namespace half: the real process table and mounts, a mount that points outside.
+#[tokio::test]
+async fn a_bind_mount_inside_a_checkout_is_kept_in_the_namespace() {
+    let Some(base) = std::env::var_os(NAMESPACE).map(std::path::PathBuf::from) else {
+        return;
+    };
+    let precious = |name: &str| {
+        let outside = base.join(name);
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("precious.txt"), "not T3's\n").unwrap();
+        outside
+    };
+    // A Git checkout whose ignored `data/` shows a folder outside it.
+    let temp = base.join("git");
+    std::fs::create_dir_all(&temp).unwrap();
+    let (repo, path, host, service) = linked_repository(&temp).await;
+    std::fs::write(repo.join(".git/info/exclude"), "data/\n").unwrap();
+    std::fs::create_dir(path.join("data")).unwrap();
+    let outside = precious("outside-git");
+    mount_bind(&outside, &path.join("data"));
+    host.processes.real.store(true, Ordering::SeqCst);
+    let preview = service.preview().await.unwrap();
+    assert!(
+        preview.entries.iter().any(|e| e.reason == MOUNTED),
+        "{:?}",
+        reasons(&preview)
+    );
+    let kept = service.run_now().await.unwrap();
+    assert!(
+        kept.entries.iter().any(|e| e.reason == MOUNTED),
+        "{:?}",
+        reasons(&kept)
+    );
+    assert!(path.exists());
+    assert!(
+        outside.join("precious.txt").exists(),
+        "cleanup deleted a file outside the checkout"
+    );
+    unmount(&path.join("data"));
+    let removed = service.run_now().await.unwrap();
+    assert_eq!(
+        removed.counts.removed,
+        WireNumber::Finite(1.into()),
+        "{:?}",
+        reasons(&removed)
+    );
+    assert!(!path.exists());
+    assert!(outside.join("precious.txt").exists());
+    // A scratch folder.
+    let temp = base.join("scratch-case");
+    std::fs::create_dir_all(&temp).unwrap();
+    let (path, host, service) = scratch_folder(&temp).await;
+    std::fs::create_dir(path.join("data")).unwrap();
+    let outside = precious("outside-scratch");
+    mount_bind(&outside, &path.join("data"));
+    host.processes.real.store(true, Ordering::SeqCst);
+    let kept = service.run_now().await.unwrap();
+    assert!(
+        kept.entries.iter().any(|e| e.reason == MOUNTED),
+        "{:?}",
+        reasons(&kept)
+    );
+    assert!(path.join("notes.md").exists());
+    assert!(
+        outside.join("precious.txt").exists(),
+        "cleanup deleted a file outside the scratch folder"
+    );
+    unmount(&path.join("data"));
+    service.run_now().await.unwrap();
+    assert!(!path.exists());
+    assert!(outside.join("precious.txt").exists());
+    std::fs::write(base.join("ran"), "").unwrap();
 }
 
 /// The fields of every event, as `name=value` text, from every test in this binary. Scoped

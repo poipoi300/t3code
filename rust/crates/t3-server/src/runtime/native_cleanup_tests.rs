@@ -714,14 +714,13 @@ async fn native_cleanup_keeps_a_checkout_while_a_terminal_job_still_uses_it() {
         tree.join(".git").is_file(),
         "cleanup removed a checkout a background job still runs in: {verdict:?}"
     );
+    // A client reads the process's name; the pid and the path stay in the server's log.
+    let verdict = verdict.unwrap();
     assert_eq!(
-        verdict.unwrap()["reason"],
-        format!(
-            "A running process is using the checkout: pid {} (job.sh) has its working directory at {}",
-            pid.trim(),
-            fs::canonicalize(&tree).unwrap().display()
-        )
+        verdict["reason"],
+        "A running process is using the checkout: job.sh"
     );
+    assert!(!verdict["reason"].as_str().unwrap().contains(pid.trim()));
     assert!(tree.join("background.log").exists());
 
     // The socket closes when the job exits; the sweep then removes the checkout. The job's last
