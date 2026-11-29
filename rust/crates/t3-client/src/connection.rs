@@ -170,9 +170,11 @@ pub fn map_remote_environment_error(
         | E::TokenType
         | E::SessionChanged => FailureKind::Authentication,
         E::HttpStatus(403) => FailureKind::Permission,
-        E::InvalidUrl | E::EnvironmentMismatch | E::Storage | E::HttpStatus(400 | 404) => {
-            FailureKind::Configuration
-        }
+        E::InvalidUrl
+        | E::EnvironmentMismatch
+        | E::RelayReviewRequired
+        | E::Storage
+        | E::HttpStatus(400 | 404) => FailureKind::Configuration,
         E::InvalidResponse | E::HttpStatus(_) | E::Relay => FailureKind::RemoteUnavailable,
         E::Cancelled => FailureKind::Transport,
     };

@@ -536,6 +536,23 @@ fn relay_runtime(harness: &Harness) -> ClientRuntime<TestPlatform> {
     )
 }
 
+fn add_relay_route(harness: &mut Harness, client: &ClientRuntime<TestPlatform>, id: &str) {
+    harness.run(client.refresh_relay());
+    let review = client.relay_route_review(&environment(id)).unwrap();
+    harness
+        .run(client.add_reviewed_relay_environment(review))
+        .unwrap();
+}
+
+fn sign_out_relay_host(harness: &mut Harness) {
+    harness.server().state.borrow_mut().signed_in = false;
+    harness
+        .platform
+        .fake
+        .emit(t3_client::platform::PlatformEvent::CredentialsChanged);
+    harness.settle();
+}
+
 fn route_modes(client: &ClientRuntime<TestPlatform>) -> Vec<ConnectionMode> {
     client.environments()[0]
         .routes
@@ -644,9 +661,7 @@ fn a_relay_that_will_not_connect_is_diagnosed_on_the_relay_path() {
     }
     let client = relay_runtime(&harness);
     harness.run(client.restore()).unwrap();
-    harness
-        .run(client.add_relay_environment(&environment(ENV), "Fake host"))
-        .unwrap();
+    add_relay_route(&mut harness, &client, ENV);
     harness.advance(5_000);
     let entry = &client.environments()[0];
     assert_ne!(entry.state.phase, Phase::Connected, "{:?}", entry.state);
@@ -684,9 +699,7 @@ fn signing_out_of_t3_connect_drops_relay_routes_and_keeps_direct_ones() {
     harness.server().state.borrow_mut().signed_in = true;
     let client = relay_runtime(&harness);
     harness.run(client.pair(pairing())).unwrap();
-    harness
-        .run(client.add_relay_environment(&environment(ENV), "Fake host"))
-        .unwrap();
+    add_relay_route(&mut harness, &client, ENV);
     harness.advance(5_000);
     assert_eq!(
         route_modes(&client),
@@ -725,7 +738,7 @@ fn signing_out_of_t3_connect_drops_relay_routes_and_keeps_direct_ones() {
         ),
         0
     );
-    harness.run(client.remove_relay_environments()).unwrap();
+    sign_out_relay_host(&mut harness);
     assert_eq!(
         saved(
             &mut harness,
@@ -748,9 +761,7 @@ fn signing_out_of_t3_connect_drops_relay_routes_and_keeps_direct_ones() {
         {"kind": "tailnet", "httpBaseUrl": "https://box.example.ts.net/"}
     ]));
     let client = relay_runtime(&harness);
-    harness
-        .run(client.add_relay_environment(&environment(ENV), "Fake host"))
-        .unwrap();
+    add_relay_route(&mut harness, &client, ENV);
     harness.advance(5_000);
     assert!(
         client.environments()[0]
@@ -774,7 +785,7 @@ fn signing_out_of_t3_connect_drops_relay_routes_and_keeps_direct_ones() {
         ),
         0
     );
-    harness.run(client.remove_relay_environments()).unwrap();
+    sign_out_relay_host(&mut harness);
     harness.settle();
     assert!(client.environments().is_empty());
     assert_eq!(harness.server().state.borrow().sockets_open, 0);
@@ -802,12 +813,9 @@ fn signing_out_of_t3_connect_drops_relay_routes_and_keeps_direct_ones() {
 
 #[test]
 fn t3_connect_needs_a_relay() {
-    let mut harness = Harness::new(ENV);
+    let harness = Harness::new(ENV);
     let client = runtime(&harness);
-    assert!(matches!(
-        harness.run(client.add_relay_environment(&environment(ENV), "Fake host")),
-        Err(t3_client::ClientError::Unsupported(_))
-    ));
+    assert!(client.relay_route_review(&environment(ENV)).is_none());
     assert!(client.relay_environments().is_none());
 }
 
@@ -1374,16 +1382,12 @@ fn signing_out_with_a_relay_only_and_a_mixed_environment_saved_together() {
     harness.server().state.borrow_mut().signed_in = true;
     let client = relay_runtime(&harness);
     harness.run(client.pair(pairing())).unwrap();
-    harness
-        .run(client.add_relay_environment(&environment(ENV), "Fake host"))
-        .unwrap();
-    harness
-        .run(client.add_relay_environment(&environment("other"), "Other host"))
-        .unwrap();
+    add_relay_route(&mut harness, &client, ENV);
+    harness.server().state.borrow_mut().relay_other_environment = true;
+    add_relay_route(&mut harness, &client, "other");
     harness.advance(5_000);
     assert_eq!(client.environments().len(), 2);
-    let signed_out = harness.run(client.remove_relay_environments());
-    assert!(signed_out.is_ok(), "{signed_out:?}");
+    sign_out_relay_host(&mut harness);
     harness.advance(5_000);
     let entries = client.environments();
     assert_eq!(entries.len(), 1, "the relay-only environment is gone");
@@ -2078,4 +2082,273 @@ fn access_only_host_blocks_readiness_on_pair_and_reconnect() {
             .count();
         assert_eq!(reads, 2);
     }
+}
+
+fn moved_relay_endpoint(http: &str, ws: &str) -> serde_json::Value {
+    serde_json::json!({"httpBaseUrl": http, "wsBaseUrl": ws, "providerKind": "cloudflare_tunnel"})
+}
+
+#[test]
+fn relay_review_blocks_a_different_bootstrap_origin_before_sending_credentials() {
+    for (http, ws) in [
+        ("https://unreviewed.test", "wss://server.test"),
+        (ORIGIN, "wss://unreviewed.test"),
+    ] {
+        let mut harness = Harness::new(ENV);
+        harness.server().state.borrow_mut().signed_in = true;
+        let client = relay_runtime(&harness);
+        harness.run(client.restore()).unwrap();
+        let review = client.relay_route_review(&environment(ENV)).unwrap();
+        assert_eq!(review.http_origin(), ORIGIN);
+        harness.server().state.borrow_mut().relay_connect_endpoint =
+            Some(moved_relay_endpoint(http, ws));
+        harness
+            .run(client.add_reviewed_relay_environment(review))
+            .unwrap();
+        harness.advance(5_000);
+        assert!(
+            !harness
+                .server()
+                .state
+                .borrow()
+                .http
+                .iter()
+                .any(|path| path == "/oauth/token")
+        );
+        assert_ne!(client.environments()[0].state.phase, Phase::Connected);
+    }
+}
+
+#[test]
+fn relay_review_survives_restart_and_requires_confirmation_for_new_origins() {
+    let mut harness = Harness::new(ENV);
+    harness.server().state.borrow_mut().signed_in = true;
+    let client = relay_runtime(&harness);
+    harness.run(client.restore()).unwrap();
+    let review = client.relay_route_review(&environment(ENV)).unwrap();
+    harness
+        .run(client.add_reviewed_relay_environment(review))
+        .unwrap();
+    harness.advance(5_000);
+    assert_eq!(client.environments()[0].state.phase, Phase::Connected);
+    drop(client);
+    harness.settle();
+
+    let platform = harness.platform.clone();
+    harness.run(async move {
+        platform
+            .write(
+                StorageArea::Secure,
+                vec![t3_client::platform::StorageWrite {
+                    key: t3_client::persistence::remote_dpop_token_key(&environment(ENV)),
+                    value: None,
+                }],
+            )
+            .await
+            .unwrap();
+    });
+    {
+        let mut state = harness.server().state.borrow_mut();
+        state.relay_listed_endpoint = Some(moved_relay_endpoint(
+            "https://moved.test",
+            "wss://moved.test",
+        ));
+        state.environment_requests.clear();
+    }
+    let restored = relay_runtime(&harness);
+    harness.run(restored.restore()).unwrap();
+    harness.advance(5_000);
+    assert!(
+        harness
+            .server()
+            .state
+            .borrow()
+            .environment_requests
+            .iter()
+            .all(|(host, _)| host != "moved.test")
+    );
+    assert_ne!(restored.environments()[0].state.phase, Phase::Connected);
+    let review = restored.relay_route_review(&environment(ENV)).unwrap();
+    harness
+        .run(restored.add_reviewed_relay_environment(review))
+        .unwrap();
+    harness.advance(5_000);
+    assert_eq!(restored.environments()[0].state.phase, Phase::Connected);
+    assert!(
+        harness
+            .server()
+            .state
+            .borrow()
+            .environment_requests
+            .iter()
+            .any(|(host, path)| host == "moved.test" && path == "/oauth/token")
+    );
+}
+
+#[test]
+fn relay_review_rejects_stale_discovery_for_the_same_account() {
+    let mut harness = Harness::new(ENV);
+    harness.server().state.borrow_mut().signed_in = true;
+    let client = relay_runtime(&harness);
+    harness.run(client.restore()).unwrap();
+    let review = client.relay_route_review(&environment(ENV)).unwrap();
+    harness.server().state.borrow_mut().relay_listed_endpoint = Some(moved_relay_endpoint(
+        "https://moved.test",
+        "wss://moved.test",
+    ));
+    harness.run(client.refresh_relay());
+    assert_eq!(
+        client
+            .relay_route_review(&environment(ENV))
+            .unwrap()
+            .http_origin(),
+        "https://moved.test"
+    );
+    assert!(matches!(
+        harness.run(client.add_reviewed_relay_environment(review)),
+        Err(t3_client::ClientError::EnvironmentMismatch)
+    ));
+    assert!(client.environments().is_empty());
+}
+
+#[test]
+fn relay_review_excludes_spoofed_or_oversized_identity_text() {
+    for text in [
+        "Fake\nHTTP endpoint".into(),
+        "Machine\u{202E}exe".into(),
+        "Machine\u{200B}hidden".into(),
+        "Machine\u{FE0F}hidden".into(),
+        "p".repeat(1024),
+    ] {
+        let check = |id: &str, label: &str| {
+            let mut harness = Harness::new(id);
+            {
+                let mut state = harness.server().state.borrow_mut();
+                state.signed_in = true;
+                state.relay_listed_label = Some(label.into());
+            }
+            let target = environment(id);
+            let client = relay_runtime(&harness);
+            harness.run(client.restore()).unwrap();
+            assert!(client.relay_environments().unwrap().listed);
+            assert!(client.relay_route_review(&target).is_none());
+        };
+        check(&text, "Fake host");
+        check(ENV, &text);
+    }
+}
+
+#[test]
+fn relay_review_keeps_the_saved_label_when_adding_a_fallback() {
+    let mut harness = Harness::new(ENV);
+    let client = relay_runtime(&harness);
+    harness.run(client.pair(pairing())).unwrap();
+    let saved = client.environments()[0].label.clone();
+    {
+        let mut state = harness.server().state.borrow_mut();
+        state.signed_in = true;
+        state.relay_listed_label = Some("Relay label".into());
+    }
+    harness
+        .platform
+        .fake
+        .emit(t3_client::platform::PlatformEvent::CredentialsChanged);
+    harness.settle();
+    harness.run(client.refresh_relay());
+    let review = client.relay_route_review(&environment(ENV)).unwrap();
+    harness
+        .run(client.add_reviewed_relay_environment(review))
+        .unwrap();
+    assert_eq!(client.environments()[0].label, saved);
+    assert_eq!(
+        route_modes(&client),
+        [ConnectionMode::Remote, ConnectionMode::Relay]
+    );
+}
+
+#[test]
+fn relay_review_host_sign_out_disposes_the_route_and_its_secure_credentials() {
+    let mut harness = Harness::new(ENV);
+    harness.server().state.borrow_mut().signed_in = true;
+    let client = relay_runtime(&harness);
+    harness.run(client.restore()).unwrap();
+    let review = client.relay_route_review(&environment(ENV)).unwrap();
+    harness
+        .run(client.add_reviewed_relay_environment(review))
+        .unwrap();
+    harness.advance(5_000);
+    assert_eq!(client.environments()[0].state.phase, Phase::Connected);
+    for namespace in ["authorization.relay-dpop", "authorization.remote-dpop"] {
+        assert_eq!(saved(&mut harness, StorageArea::Secure, namespace), 1);
+    }
+    sign_out_relay_host(&mut harness);
+    assert!(client.environments().is_empty());
+    assert_eq!(harness.server().state.borrow().sockets_open, 0);
+    for namespace in ["authorization.relay-dpop", "authorization.remote-dpop"] {
+        assert_eq!(saved(&mut harness, StorageArea::Secure, namespace), 0);
+    }
+    let restored = relay_runtime(&harness);
+    harness.run(restored.restore()).unwrap();
+    assert!(restored.environments().is_empty());
+}
+
+#[test]
+fn relay_review_rejects_a_cached_token_for_an_unreviewed_origin() {
+    let mut harness = Harness::new(ENV);
+    harness.server().state.borrow_mut().signed_in = true;
+    let client = relay_runtime(&harness);
+    harness.run(client.restore()).unwrap();
+    add_relay_route(&mut harness, &client, ENV);
+    harness.advance(5_000);
+    assert_eq!(client.environments()[0].state.phase, Phase::Connected);
+    drop(client);
+    harness.settle();
+
+    let platform = harness.platform.clone();
+    harness.run(async move {
+        let key = t3_client::persistence::remote_dpop_token_key(&environment(ENV));
+        let bytes = platform
+            .get(StorageArea::Secure, key.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut record =
+            t3_client::persistence::decode_record::<serde_json::Value>(&bytes, &key, 1).unwrap();
+        record.payload["endpoint"] =
+            moved_relay_endpoint("https://cached.test", "wss://cached.test");
+        platform
+            .write(
+                StorageArea::Secure,
+                vec![t3_client::platform::StorageWrite {
+                    key,
+                    value: Some(record.encode().unwrap()),
+                }],
+            )
+            .await
+            .unwrap();
+    });
+    harness
+        .server()
+        .state
+        .borrow_mut()
+        .environment_requests
+        .clear();
+
+    let restored = relay_runtime(&harness);
+    harness.run(restored.restore()).unwrap();
+    harness.advance(5_000);
+    assert_eq!(restored.environments()[0].state.phase, Phase::Connected);
+    let state = harness.server().state.borrow();
+    assert!(
+        state
+            .environment_requests
+            .iter()
+            .all(|(origin, _)| origin != "cached.test")
+    );
+    assert!(
+        state
+            .environment_requests
+            .iter()
+            .any(|(origin, path)| origin == "server.test" && path == "/oauth/token")
+    );
 }

@@ -1208,18 +1208,25 @@ impl<S> EnvironmentRegistry<S> {
                 "BearerConnectionTarget" => ConnectionMode::Remote,
                 _ => return Err(invalid_endpoint()),
             };
+            let (http_base, ws_base) = if mode == ConnectionMode::Relay {
+                relay_target_origins(&target)
+                    .map(|origins| (origins.http_origin, origins.socket_origin))
+                    .unwrap_or_default()
+            } else {
+                let url = |key| {
+                    profile
+                        .and_then(|p| p[key].as_str())
+                        .unwrap_or("")
+                        .to_owned()
+                };
+                (url("httpBaseUrl"), url("wsBaseUrl"))
+            };
             let route = Route {
                 id: route_id.into(),
                 environment: environment.clone(),
                 mode,
-                http_base: profile
-                    .and_then(|p| p["httpBaseUrl"].as_str())
-                    .unwrap_or("")
-                    .into(),
-                ws_base: profile
-                    .and_then(|p| p["wsBaseUrl"].as_str())
-                    .unwrap_or("")
-                    .into(),
+                http_base,
+                ws_base,
             };
             if let Some(existing) = registrations.iter_mut().find(|r| r.id == environment) {
                 if !existing.routes.iter().any(|r| r.id == route.id) {
@@ -1333,6 +1340,41 @@ fn catalog_key() -> StorageKey {
         record: "current".into(),
     }
 }
+fn relay_target_origins(target: &serde_json::Value) -> Option<crate::relay::RelayOrigins> {
+    let origins = target.get("reviewedRelayOrigins")?;
+    crate::relay::RelayOrigins::new(
+        origins["httpOrigin"].as_str()?,
+        origins["socketOrigin"].as_str()?,
+    )
+}
+
+pub(crate) async fn saved_relay_origins(
+    platform: &dyn Platform,
+    environment: &EnvironmentId,
+) -> Result<Option<crate::relay::RelayOrigins>, crate::persistence::PersistenceError> {
+    let catalog = crate::persistence::load_record::<serde_json::Value>(
+        platform,
+        StorageArea::Ordinary,
+        &catalog_key(),
+        1,
+    )
+    .await?;
+    Ok(catalog.and_then(|record| {
+        let mut routes = record.payload["targets"]
+            .as_array()?
+            .iter()
+            .filter(|target| {
+                target["_tag"] == "RelayConnectionTarget"
+                    && target["environmentId"] == environment.0
+            });
+        let route = routes.next()?;
+        if routes.next().is_some() {
+            return None;
+        }
+        relay_target_origins(route)
+    }))
+}
+
 async fn save_catalog(
     platform: &dyn Platform,
     entries: Vec<EnvironmentRegistration>,
@@ -1386,7 +1428,13 @@ async fn save_catalog_with(
             };
             let mut target =
                 serde_json::json!({"_tag":tag, "environmentId":entry.id, "label":entry.label});
-            if route.mode != ConnectionMode::Relay {
+            if route.mode == ConnectionMode::Relay {
+                if let Some(origins) =
+                    crate::relay::RelayOrigins::new(&route.http_base, &route.ws_base)
+                {
+                    target["reviewedRelayOrigins"] = serde_json::to_value(origins)?;
+                }
+            } else {
                 target["connectionId"] = route.id.clone().into();
                 if route.mode != ConnectionMode::Ssh {
                     let key = StorageKey {

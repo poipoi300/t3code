@@ -23,8 +23,8 @@ use crate::{
     environment::{EnvironmentRegistration, EnvironmentRegistry},
     platform::{NetworkStatus, Platform},
     relay::{
-        DpopSigner, HostDpopSigner, ManagedRelayClient, RelayDiscovery, RelayDiscoveryState,
-        RelayRouteReview,
+        CloudAccountHandlers, CloudAccountService, DpopSigner, HostDpopSigner, ManagedRelayClient,
+        RelayDiscovery, RelayDiscoveryState, RelayError, RelayRouteReview,
     },
     rpc::{RpcEndpoint, RpcMethod, SessionEndpoint},
     services::{
@@ -90,6 +90,48 @@ struct Relay {
     discovery: RelayDiscovery,
     /// Ends discovery's credential and network watcher.
     task: AbortHandle,
+}
+
+struct RuntimeCloudAccount<P: Platform + Clone + 'static> {
+    runtime: std::rc::Weak<Inner<P>>,
+    discovery: RelayDiscovery,
+    active_account: Rc<RefCell<Option<String>>>,
+}
+
+impl<P: Platform + Clone + 'static> CloudAccountHandlers for RuntimeCloudAccount<P> {
+    fn deactivate(&self) {
+        self.active_account.borrow_mut().take();
+        self.discovery.credentials_changed();
+    }
+
+    fn clean_up(&self, _: Option<String>, _: bool) -> LocalBoxFuture<'_, Result<(), RelayError>> {
+        async move {
+            if let Some(inner) = self.runtime.upgrade() {
+                ClientRuntime { inner }
+                    .remove_relay_environments()
+                    .await
+                    .map_err(|_| RelayError::Storage)?;
+            }
+            Ok(())
+        }
+        .boxed_local()
+    }
+
+    fn prepare(
+        &self,
+        _: String,
+        _: Rc<dyn Fn() -> bool>,
+    ) -> LocalBoxFuture<'_, Result<(), RelayError>> {
+        futures::future::ready(Ok(())).boxed_local()
+    }
+
+    fn activate(&self, account: &str, _: bool) {
+        self.active_account.replace(Some(account.into()));
+    }
+
+    fn detach(&self) {
+        self.deactivate();
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -231,23 +273,61 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
             &relay.relay_url,
             relay.client_id,
         );
-        let authorization = RemoteAuthorization::new(shared.clone(), signer, client.clone());
+        let active_account: Rc<RefCell<Option<String>>> = Rc::default();
+        let authorization = RemoteAuthorization::new(shared.clone(), signer, client.clone())
+            .with_active_account(active_account.clone());
         let discovery = RelayDiscovery::new(client);
         let (task, registration) = AbortHandle::new_pair();
-        let watcher = discovery.clone();
-        spawn(
-            Abortable::new(async move { watcher.run(shared).await }, registration)
-                .map(|_| ())
-                .boxed_local(),
-        );
-        Self::build(
+        let runtime = Self::build(
             platform,
             store,
             source,
-            spawn,
+            spawn.clone(),
+            authorization.clone(),
+            Some(Relay {
+                discovery: discovery.clone(),
+                task,
+            }),
+        );
+        let (account, drive_account) = CloudAccountService::new(
+            Rc::new(RuntimeCloudAccount {
+                runtime: Rc::downgrade(&runtime.inner),
+                discovery: discovery.clone(),
+                active_account,
+            }),
             authorization,
-            Some(Relay { discovery, task }),
-        )
+        );
+        let observer = account.attach();
+        let mut events = shared.events();
+        let host = shared.clone();
+        let follow_account = async move {
+            let refresh = || async {
+                if let Ok(identity) = host.cloud_identity().await {
+                    observer.observe(Some(identity.map(|identity| identity.account_id)));
+                }
+            };
+            refresh().await;
+            while let Some(event) = events.next().await {
+                if matches!(
+                    event,
+                    crate::platform::PlatformEvent::CredentialsChanged
+                        | crate::platform::PlatformEvent::Foreground
+                ) {
+                    refresh().await;
+                }
+            }
+        };
+        spawn(
+            Abortable::new(
+                async move {
+                    futures::join!(follow_account, drive_account, discovery.run(shared));
+                },
+                registration,
+            )
+            .map(|_| ())
+            .boxed_local(),
+        );
+        runtime
     }
 
     fn build(
@@ -745,33 +825,11 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
             .route_review(environment)
     }
 
+    /// Saves the reviewed origins and connects through them. A directly paired environment
+    /// keeps its existing name and routes when the relay is added as a fallback.
     pub fn add_reviewed_relay_environment(
         &self,
         review: RelayRouteReview,
-    ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
-        self.add_relay_route(
-            review.environment_id().clone(),
-            review.environment.label.0.clone(),
-            Some(review),
-        )
-    }
-
-    /// Saves a discovered environment's relay route (no stored credential: each connection is
-    /// minted for this device) and connects through it. An environment already saved with
-    /// direct routes keeps them and gains the relay as another route.
-    pub fn add_relay_environment(
-        &self,
-        environment: &EnvironmentId,
-        label: &str,
-    ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
-        self.add_relay_route(environment.clone(), label.to_owned(), None)
-    }
-
-    fn add_relay_route(
-        &self,
-        environment: EnvironmentId,
-        label: String,
-        review: Option<RelayRouteReview>,
     ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
         let this = self.clone();
         self.owned(
@@ -782,15 +840,22 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                 let _lease = this.inner.registry.lock().await;
                 let platform = this.inner.platform.clone();
                 let mut registry = this.load_registry().await?;
-                if let Some(review) = review {
-                    let identity = platform.cloud_identity().await?;
-                    if identity.as_ref().map(|identity| &identity.account_id)
-                        != Some(&review.account)
-                        || relay.discovery.route_review(&environment) != Some(review)
-                    {
-                        return Err(ClientError::EnvironmentMismatch);
-                    }
+                let environment = review.environment_id().clone();
+                let identity = platform.cloud_identity().await?;
+                if identity.as_ref().map(|identity| &identity.account_id) != Some(&review.account)
+                    || relay.discovery.route_review(&environment).as_ref() != Some(&review)
+                {
+                    return Err(ClientError::EnvironmentMismatch);
                 }
+                let label = registry
+                    .get(&environment)
+                    .map(|handle| handle.registration())
+                    .filter(|saved| {
+                        saved.routes.iter().any(|route| {
+                            route.mode != ConnectionMode::Relay && !route.id.starts_with("learned:")
+                        })
+                    })
+                    .map_or_else(|| review.label().to_owned(), |saved| saved.label.clone());
                 registry.register(
                     EnvironmentRegistration {
                         id: environment.clone(),
@@ -799,8 +864,8 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                             id: RELAY_ROUTE_ID.into(),
                             environment: environment.clone(),
                             mode: ConnectionMode::Relay,
-                            http_base: String::new(),
-                            ws_base: String::new(),
+                            http_base: review.origins.http_origin,
+                            ws_base: review.origins.socket_origin,
                         }],
                         enabled: true,
                     },
@@ -819,24 +884,11 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
     /// After signing out of T3 Connect: drops every relay route. An environment reachable only
     /// through the relay is removed as [`Self::remove`] does; one with direct routes keeps them
     /// and reconnects over them. Ports TypeScript's `removeRelayEnvironments`.
-    pub fn remove_relay_environments(&self) -> LocalBoxFuture<'static, Result<(), ClientError>> {
+    fn remove_relay_environments(&self) -> LocalBoxFuture<'static, Result<(), ClientError>> {
         let this = self.clone();
         self.owned(
             async move {
                 let _lease = this.inner.registry.lock().await;
-                if let Some(relay) = &this.inner.relay {
-                    relay.discovery.credentials_changed();
-                    this.inner.authorization.invalidate_sessions();
-                    this.inner
-                        .authorization
-                        .flush_cleanup()
-                        .await
-                        .map_err(|_| {
-                            ClientError::InvalidPayload(
-                                "could not clear T3 Connect credentials".into(),
-                            )
-                        })?;
-                }
                 let platform = this.inner.platform.clone();
                 let mut registry = this.load_registry().await?;
                 let relayed: Vec<_> = registry

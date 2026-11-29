@@ -1121,8 +1121,7 @@ pub struct RelayRouteReview {
     pub(crate) account: String,
     generation: u64,
     relay_origin: String,
-    http_origin: String,
-    socket_origin: String,
+    pub(crate) origins: RelayOrigins,
 }
 
 impl RelayRouteReview {
@@ -1135,12 +1134,60 @@ impl RelayRouteReview {
     }
 
     pub fn http_origin(&self) -> &str {
-        &self.http_origin
+        &self.origins.http_origin
     }
 
     pub fn socket_origin(&self) -> &str {
-        &self.socket_origin
+        &self.origins.socket_origin
     }
+
+    pub fn label(&self) -> &str {
+        &self.environment.label.0
+    }
+
+    pub fn matches_saved_route(&self, route: &crate::connection::Route) -> bool {
+        &route.environment == self.environment_id()
+            && route.mode == crate::connection::ConnectionMode::Relay
+            && route.http_base == self.http_origin()
+            && route.ws_base == self.socket_origin()
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RelayOrigins {
+    pub http_origin: String,
+    pub socket_origin: String,
+}
+
+impl RelayOrigins {
+    pub fn new(http: &str, socket: &str) -> Option<Self> {
+        Some(Self {
+            http_origin: review_origin(http, "https")?,
+            socket_origin: review_origin(socket, "wss")?,
+        })
+    }
+
+    pub fn matches(&self, endpoint: &RelayManagedEndpoint) -> bool {
+        Self::new(&endpoint.http_base_url.0, &endpoint.ws_base_url.0).as_ref() == Some(self)
+    }
+}
+
+fn valid_relay_identity_text(value: &str) -> bool {
+    use unicode_general_category::{GeneralCategory, get_general_category};
+    !value.trim().is_empty()
+        && value.chars().count() <= 256
+        && !value.chars().any(|ch| {
+            matches!(
+                get_general_category(ch),
+                GeneralCategory::Control
+                    | GeneralCategory::Format
+                    | GeneralCategory::LineSeparator
+                    | GeneralCategory::ParagraphSeparator
+            ) || matches!(ch, '\u{034f}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180d}' | '\u{180f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+                | '\u{ffa0}' | '\u{e0100}'..='\u{e01ef}')
+        })
 }
 
 fn review_origin(value: &str, scheme: &str) -> Option<String> {
@@ -1175,7 +1222,6 @@ impl RelayDiscovery {
         let entry = state.environments.get(id)?;
         if entry.availability == RelayEnvironmentAvailability::Checking
             || matches!(entry.error, Some(RelayError::EnvironmentMismatch))
-            || id.0.chars().any(char::is_control)
         {
             return None;
         }
@@ -1185,8 +1231,7 @@ impl RelayDiscovery {
             account: self.account.borrow().clone()?,
             generation: self.generation.get(),
             relay_origin: self.client.relay_url.as_ref().ok()?.clone(),
-            http_origin: review_origin(&endpoint.http_base_url.0, "https")?,
-            socket_origin: review_origin(&endpoint.ws_base_url.0, "wss")?,
+            origins: RelayOrigins::new(&endpoint.http_base_url.0, &endpoint.ws_base_url.0)?,
         })
     }
     /// The current state, then the state after each change. A slow reader skips intermediate
@@ -1311,7 +1356,13 @@ impl RelayDiscovery {
             return;
         }
         let environments = match result {
-            Ok(values) => values,
+            Ok(mut values) => {
+                values.retain(|env| {
+                    valid_relay_identity_text(&env.environment_id.0)
+                        && valid_relay_identity_text(&env.label.0)
+                });
+                values
+            }
             Err(error) => {
                 let mut state = self.state.borrow_mut();
                 state.error = Some(error);

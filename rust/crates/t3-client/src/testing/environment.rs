@@ -257,6 +257,7 @@ impl FakeEnvironment {
     /// answers. The relay lists this environment as linked to that account.
     pub fn sign_in(&self, signed_in: bool) {
         self.server.state.borrow_mut().signed_in = signed_in;
+        self.fake.emit(PlatformEvent::CredentialsChanged);
     }
 
     /// The relay refuses to connect this device (503 `environment_endpoint_unavailable`).

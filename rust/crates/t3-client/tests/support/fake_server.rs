@@ -81,18 +81,43 @@ fn relay_response(server: &FakeServer, request: &HttpRequest, path: &str) -> Htt
         .push(format!("{} {path}", request.method));
     let connect = format!("/v1/environments/{environment}/connect");
     let status = format!("/v1/environments/{environment}/status");
+    let listed = server
+        .state
+        .borrow()
+        .relay_listed_endpoint
+        .clone()
+        .unwrap_or_else(relay_endpoint);
+    let connected = server
+        .state
+        .borrow()
+        .relay_connect_endpoint
+        .clone()
+        .unwrap_or_else(|| listed.clone());
+    let label = server
+        .state
+        .borrow()
+        .relay_listed_label
+        .clone()
+        .unwrap_or_else(|| "Fake host".into());
     match (request.method.as_str(), path) {
         ("POST", "/v1/client/dpop-token") => response(
             200,
             json!({"access_token":"relay-access","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"DPoP","expires_in":3600,"scope": form_value(&request.body, "scope").unwrap_or_default()}),
         ),
-        ("GET", "/v1/environments") => response(
-            200,
-            json!({"environments":[{"environmentId": environment, "label": "Fake host", "endpoint": relay_endpoint(), "linkedAt": "2026-06-20T00:00:00.000Z"}]}),
-        ),
+        ("GET", "/v1/environments") => {
+            let mut environments = vec![json!({
+                "environmentId": environment, "label": label, "endpoint": listed, "linkedAt": NOW,
+            })];
+            if server.state.borrow().relay_other_environment {
+                environments.push(json!({
+                    "environmentId": "other", "label": "Other host", "endpoint": listed, "linkedAt": NOW,
+                }));
+            }
+            response(200, json!({"environments": environments}))
+        }
         ("POST", path) if path == status => response(
             200,
-            json!({"environmentId": environment, "endpoint": relay_endpoint(), "status": "online", "checkedAt": NOW}),
+            json!({"environmentId": environment, "endpoint": listed, "status": "online", "checkedAt": NOW}),
         ),
         ("POST", path) if path == connect => {
             if server.state.borrow().relay_refuses {
@@ -103,7 +128,7 @@ fn relay_response(server: &FakeServer, request: &HttpRequest, path: &str) -> Htt
             }
             response(
                 200,
-                json!({"environmentId": environment, "endpoint": relay_endpoint(), "credential": "relay-credential", "expiresAt": "2036-01-01T00:00:00.000Z"}),
+                json!({"environmentId": environment, "endpoint": connected, "credential": "relay-credential", "expiresAt": "2036-01-01T00:00:00.000Z"}),
             )
         }
         _ => response(404, json!({})),
@@ -165,6 +190,11 @@ pub struct ServerState {
     pub undecryptable_record: Option<String>,
     /// `directEndpoints` the server announces in its config.
     pub direct_endpoints: Option<Value>,
+    pub relay_listed_endpoint: Option<Value>,
+    pub relay_connect_endpoint: Option<Value>,
+    pub relay_listed_label: Option<String>,
+    pub relay_other_environment: bool,
+    pub environment_requests: Vec<(String, String)>,
     /// The server ends each thread stream cleanly after its snapshot.
     pub thread_streams_end: bool,
     pub rpc_script: BTreeMap<String, std::collections::VecDeque<Result<Value, Value>>>,
@@ -407,6 +437,8 @@ impl Platform for TestPlatform {
                 return Ok(relay_response(&server, &request, &path));
             }
             server.state.borrow_mut().http.push(path.clone());
+            let host = url.host_str().unwrap_or_default().to_owned();
+            server.state.borrow_mut().environment_requests.push((host, path.clone()));
             if server.state.borrow().unreachable {
                 return Err(PlatformError::Network("host unreachable".into()));
             }

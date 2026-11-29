@@ -37,7 +37,8 @@ fn a_signed_in_host_lists_the_environment_through_the_relay_and_connects_there()
         "Fake host"
     );
 
-    pool.run_until(client.add_relay_environment(&environment, "Fake host"))
+    let review = client.relay_route_review(&environment).unwrap();
+    pool.run_until(client.add_reviewed_relay_environment(review))
         .unwrap();
     pool.run_until_stalled();
     let entry = &client.environments()[0];

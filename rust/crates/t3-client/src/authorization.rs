@@ -53,6 +53,8 @@ pub enum AuthorizationError {
     InvalidUrl,
     #[error("unexpected environment identity")]
     EnvironmentMismatch,
+    #[error("Review the T3 Connect route in Settings before connecting.")]
+    RelayReviewRequired,
     #[error("waiting for cloud sign-in")]
     SessionPending,
     #[error("authorization session changed")]
@@ -745,6 +747,9 @@ pub struct RemoteAuthorization {
     state: Rc<RefCell<AuthorizationState>>,
     storage_lock: Rc<futures::lock::Mutex<()>>,
     credential_events: Rc<RefCell<futures::stream::LocalBoxStream<'static, PlatformEvent>>>,
+    active_account: Option<Rc<RefCell<Option<String>>>>,
+    #[cfg(test)]
+    allow_unregistered_relay: bool,
 }
 impl fmt::Debug for RemoteAuthorization {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -759,6 +764,9 @@ impl RemoteAuthorization {
     ) -> Self {
         Self {
             credential_events: Rc::new(RefCell::new(platform.events())),
+            active_account: None,
+            #[cfg(test)]
+            allow_unregistered_relay: false,
             store: RemoteTokenStore::new(platform.clone()),
             platform,
             signer: Some(signer),
@@ -770,6 +778,9 @@ impl RemoteAuthorization {
     pub fn direct(platform: Rc<dyn Platform>) -> Self {
         Self {
             credential_events: Rc::new(RefCell::new(platform.events())),
+            active_account: None,
+            #[cfg(test)]
+            allow_unregistered_relay: false,
             store: RemoteTokenStore::new(platform.clone()),
             platform,
             signer: None,
@@ -777,6 +788,10 @@ impl RemoteAuthorization {
             state: Rc::default(),
             storage_lock: Rc::new(futures::lock::Mutex::new(())),
         }
+    }
+    pub(crate) fn with_active_account(mut self, account: Rc<RefCell<Option<String>>>) -> Self {
+        self.active_account = Some(account);
+        self
     }
     pub(crate) fn dpop_signer(&self) -> Option<Rc<dyn crate::relay::DpopSigner>> {
         self.signer.clone()
@@ -1169,6 +1184,41 @@ impl RemoteAuthorization {
         }
         Ok(())
     }
+    async fn reviewed_relay_origins(
+        &self,
+        identity: &SessionIdentity,
+    ) -> Result<Option<crate::relay::RelayOrigins>, AuthorizationError> {
+        #[cfg(test)]
+        if self.allow_unregistered_relay {
+            return Ok(None);
+        }
+        if self
+            .active_account
+            .as_ref()
+            .is_some_and(|active| *active.borrow() != identity.account)
+        {
+            return Err(AuthorizationError::SessionPending);
+        }
+        crate::environment::saved_relay_origins(self.platform.as_ref(), &identity.environment)
+            .await
+            .map_err(|_| AuthorizationError::Storage)?
+            .map(Some)
+            .ok_or(AuthorizationError::RelayReviewRequired)
+    }
+    async fn check_relay_endpoint(
+        &self,
+        identity: &SessionIdentity,
+        endpoint: &RelayManagedEndpoint,
+    ) -> Result<(), AuthorizationError> {
+        if self
+            .reviewed_relay_origins(identity)
+            .await?
+            .is_some_and(|review| !review.matches(endpoint))
+        {
+            return Err(AuthorizationError::RelayReviewRequired);
+        }
+        Ok(())
+    }
     async fn mint_token(
         &self,
         identity: &SessionIdentity,
@@ -1208,6 +1258,9 @@ impl RemoteAuthorization {
         if bootstrap.environment_id != identity.environment {
             return Err(AuthorizationError::EnvironmentMismatch);
         }
+        self.check_relay_endpoint(identity, &bootstrap.endpoint)
+            .await?;
+        self.validate_session_at(identity, revision).await?;
         let descriptor = self
             .verify_endpoint(identity, bootstrap.endpoint.http_base_url.0.as_str())
             .await?;
@@ -1223,6 +1276,12 @@ impl RemoteAuthorization {
             .await
             .map_err(|_| AuthorizationError::Proof)?;
         self.validate_session_at(identity, revision).await?;
+        self.check_relay_endpoint(identity, &bootstrap.endpoint)
+            .await?;
+        self.assert_session(identity)?;
+        if self.session_revision(identity) != revision {
+            return Err(AuthorizationError::SessionChanged);
+        }
         let access = bootstrap_remote_session(
             self.platform.as_ref(),
             bootstrap.endpoint.http_base_url.0.as_str(),
@@ -1305,6 +1364,7 @@ impl RemoteAuthorization {
             return Err(AuthorizationError::SessionChanged);
         }
         let cached = self.store.get(&identity.environment).await?;
+        let reviewed = self.reviewed_relay_origins(identity).await?;
         self.validate_session_at(identity, revision).await?;
         if let Some(token) = cached {
             let owned = self
@@ -1323,6 +1383,9 @@ impl RemoteAuthorization {
                     .saturating_sub(self.platform.now_epoch_ms())
                     > DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS
                 && rejected != Some(token.access_token.expose())
+                && reviewed
+                    .as_ref()
+                    .is_none_or(|origins| origins.matches(&token.endpoint))
                 && owned
                 && !token.access_token.expose().is_empty()
             {
@@ -1391,6 +1454,8 @@ impl RemoteAuthorization {
             }
         };
         let issued = future.await?;
+        self.check_relay_endpoint(identity, &issued.token.endpoint)
+            .await?;
         self.validate_session_at(identity, revision).await?;
         Ok(issued)
     }
@@ -1720,7 +1785,8 @@ pub(crate) mod tests {
             "https://relay.test",
             RelayPublicClientId::T3Web,
         );
-        let service = RemoteAuthorization::new(platform, signer, relay);
+        let mut service = RemoteAuthorization::new(platform, signer, relay);
+        service.allow_unregistered_relay = true;
         service.set_session(identity());
         service
     }
@@ -1919,8 +1985,8 @@ pub(crate) mod tests {
                             id: "relay".into(),
                             environment: identity().environment,
                             mode: ConnectionMode::Relay,
-                            http_base: String::new(),
-                            ws_base: String::new(),
+                            http_base: endpoint().http_base_url.0,
+                            ws_base: endpoint().ws_base_url.0,
                         }],
                     },
                     false,
