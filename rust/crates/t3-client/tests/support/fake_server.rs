@@ -157,6 +157,7 @@ pub struct ServerState {
     pub command_outputs_open: usize,
     /// The command keeps running: only the first frame is sent.
     pub command_running: bool,
+    pub command_snapshot: Option<String>,
     /// Failure injection: secure records in this namespace fail to decrypt (disk damage, or a
     /// row from another install).
     pub undecryptable: Option<String>,
@@ -717,15 +718,15 @@ impl Handler for FakeHandler {
             }
             HandlerOutput::Unary(async move { Exit::success(answer) }.boxed_local())
         } else if tag == self::tag::<WsOrchestrationV2SubscribeCommandOutputRpc>() {
-            let running = {
+            let (running, snapshot) = {
                 let mut state = server.state.borrow_mut();
                 state.command_output_subscribes += 1;
                 state.command_outputs_open += 1;
-                state.command_running
+                (state.command_running, state.command_snapshot.clone())
             };
-            let mut frames = vec![
-                json!({"kind":"replace","text":"install\n12%","truncated":false,"running":true}),
-            ];
+            let snapshot = snapshot.as_deref().unwrap_or("install\n12%");
+            let mut frames =
+                vec![json!({"kind":"replace","text":snapshot,"truncated":false,"running":true})];
             if !running {
                 frames.push(
                     json!({"kind":"append","text":"\r100%\n","truncated":false,"running":false}),

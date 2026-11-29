@@ -9,14 +9,19 @@
 //! last saw, so reading after an append costs what the append changed, never the whole output.
 use crate::ClientError;
 use futures::{Stream, StreamExt, channel::mpsc, stream::LocalBoxStream};
+use std::fmt::Write;
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 use t3_contracts::orchestration_v2::{CommandOutputFrameKind, OrchestrationV2CommandOutputFrame};
+pub use t3_shared::terminal_output::TerminalSpan;
 use t3_shared::terminal_output::{
-    SettledChange, SettledCursor, TERMINAL_OUTPUT_TAIL_CHARS, TerminalOutput,
+    DARK_PALETTE, LIGHT_PALETTE, SettledChange, SettledCursor, TERMINAL_OUTPUT_TAIL_CHARS,
+    TerminalOutput, terminal_output_plain_text, terminal_output_spans, terminal_output_tail,
 };
 
 /// How long a settled command's output stays cached after its last reader closes.
 pub const COMPLETED_OUTPUT_TTL_MS: u64 = 5 * 60_000;
+// Bound retained tails across commands as well as within each command.
+const COMPLETED_OUTPUT_CACHE_LIMIT: usize = 16;
 /// The most lines one settled block holds (the timeline's long-output block size).
 pub const BLOCK_LINES: usize = 40;
 
@@ -164,7 +169,12 @@ impl Display {
     }
 
     fn update_live(&mut self) {
-        let lines = self.fold.window_lines();
+        let mut lines = self.fold.window_lines();
+        if display_units(&lines) > TERMINAL_OUTPUT_TAIL_CHARS {
+            let tail = capped_tail(&lines.join("\n"), TERMINAL_OUTPUT_TAIL_CHARS);
+            lines = tail.split('\n').map(str::to_owned).collect();
+            self.head_trimmed = true;
+        }
         let changed = lines.len() != self.live.len()
             || lines
                 .iter()
@@ -188,17 +198,23 @@ impl Display {
     /// The fold keeps up to twice the cap settled before it trims; drop whole head blocks so
     /// what is shown stays within the cap, as the snapshot text does.
     fn keep_within_cap(&mut self) {
-        let live: usize = self
-            .live
-            .iter()
-            .map(|line| line.encode_utf16().count() + 1)
-            .sum();
-        while self.blocks.len() > 1 && self.settled_units + live > TERMINAL_OUTPUT_TAIL_CHARS {
-            if let Some(block) = self.blocks.pop_front() {
-                self.settled_units = self
-                    .settled_units
-                    .saturating_sub(block.text.encode_utf16().count());
-                self.head_trimmed = true;
+        let live = display_units(&self.live);
+        let budget = TERMINAL_OUTPUT_TAIL_CHARS - live;
+        while self.settled_units > budget {
+            let Some(block) = self.blocks.pop_front() else {
+                break;
+            };
+            self.settled_units -= block.text.encode_utf16().count();
+            self.head_trimmed = true;
+            if self.blocks.is_empty() && budget > 0 {
+                let text = capped_tail(&block.text, budget);
+                self.settled_units = text.encode_utf16().count();
+                self.blocks.push_back(Rc::new(OutputBlock {
+                    seq: block.seq,
+                    revision: self.revision,
+                    lines: text.lines().count(),
+                    text: Rc::from(text),
+                }));
             }
         }
     }
@@ -248,12 +264,68 @@ impl Display {
     }
 }
 
+fn display_units(lines: &[impl AsRef<str>]) -> usize {
+    lines
+        .iter()
+        .map(|line| line.as_ref().encode_utf16().count())
+        .sum::<usize>()
+        + lines.len().saturating_sub(1)
+}
+
+fn capped_tail(text: &str, limit: usize) -> String {
+    let mut budget = limit;
+    while budget > 0 {
+        let tail = terminal_output_tail(text, budget).text;
+        let excess = tail.encode_utf16().count().saturating_sub(limit);
+        if excess == 0 {
+            return tail;
+        }
+        // The terminal tail may prepend the SGR needed to color a cut line.
+        budget = budget.saturating_sub(excess);
+    }
+    String::new()
+}
+
+/// Makes terminal controls and Unicode direction overrides visible in plain UI text.
+pub fn visible_command_text(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    for ch in crate::work_log::with_visible_control_characters(text).chars() {
+        match ch {
+            '\r' => output.push('␍'),
+            '\u{80}'..='\u{9f}'
+            | '\u{61c}'
+            | '\u{200e}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{206f}' => {
+                let _ = write!(output, "{}", ch.escape_unicode());
+            }
+            _ => output.push(ch),
+        }
+    }
+    output
+}
+
+/// The folded tail as clipboard-safe plain text.
+pub fn command_output_plain_text(text: &str) -> String {
+    visible_command_text(&terminal_output_plain_text(text))
+}
+
+/// Parse only the fold's SGR styles. All displayed spans are plain text without links.
+pub fn command_output_spans(text: &str, dark: bool) -> Vec<TerminalSpan> {
+    let palette = if dark { &DARK_PALETTE } else { &LIGHT_PALETTE };
+    let mut spans = terminal_output_spans(text, palette, 2_000);
+    for span in &mut spans {
+        span.text = visible_command_text(&span.text);
+    }
+    spans
+}
+
 /// What every lease of one command row reads.
 #[derive(Default)]
 pub struct CommandOutputCell {
     display: RefCell<Option<Display>>,
     error: RefCell<Option<String>>,
-    listeners: RefCell<Vec<mpsc::UnboundedSender<()>>>,
+    listeners: RefCell<Vec<mpsc::Sender<()>>>,
 }
 
 impl CommandOutputCell {
@@ -281,14 +353,17 @@ impl CommandOutputCell {
         self.error.borrow().clone()
     }
     pub fn changes(&self) -> LocalBoxStream<'static, ()> {
-        let (sender, receiver) = mpsc::unbounded();
-        self.listeners.borrow_mut().push(sender);
+        // A reader only needs to know that a newer revision is available.
+        let (sender, receiver) = mpsc::channel(0);
+        let mut listeners = self.listeners.borrow_mut();
+        listeners.retain(|listener| !listener.is_closed());
+        listeners.push(sender);
         receiver.boxed_local()
     }
     fn notify(&self) {
         self.listeners
             .borrow_mut()
-            .retain(|listener| listener.unbounded_send(()).is_ok());
+            .retain_mut(|listener| listener.try_send(()).is_ok() || !listener.is_closed());
     }
     /// Applies one frame; returns whether the command has settled.
     pub fn apply(&self, frame: &OrchestrationV2CommandOutputFrame) -> bool {
@@ -350,11 +425,23 @@ impl Drop for CommandOutputShared {
         if let Some(cache) = self.cache.take()
             && self.cell.running() == Some(false)
         {
-            cache.cells.borrow_mut().insert(
+            let mut cells = cache.cells.borrow_mut();
+            let now = (cache.now)();
+            cells.retain(|_, (_, until)| *until > now);
+            if cells.len() >= COMPLETED_OUTPUT_CACHE_LIMIT
+                && !cells.contains_key(&cache.identity)
+                && let Some(oldest) = cells
+                    .iter()
+                    .min_by_key(|(_, (_, until))| *until)
+                    .map(|(key, _)| key.clone())
+            {
+                cells.remove(&oldest);
+            }
+            cells.insert(
                 cache.identity,
                 (
                     self.cell.clone(),
-                    (cache.now)().saturating_add(COMPLETED_OUTPUT_TTL_MS),
+                    now.saturating_add(COMPLETED_OUTPUT_TTL_MS),
                 ),
             );
         }
@@ -537,5 +624,81 @@ mod tests {
         assert!(delta.first_seq > 0);
         let shown: usize = delta.blocks.iter().map(|block| block.text.len()).sum();
         assert!(shown <= TERMINAL_OUTPUT_TAIL_CHARS, "{shown}");
+    }
+
+    #[test]
+    fn the_cap_includes_styled_live_lines_and_the_last_settled_block() {
+        let cell = CommandOutputCell::default();
+        let colored = "\x1b[31m".to_owned() + &"x".repeat(TERMINAL_OUTPUT_TAIL_CHARS);
+        cell.apply(&frame(
+            CommandOutputFrameKind::Replace,
+            &format!("{}\n{colored}", "old\n".repeat(64)),
+            true,
+        ));
+        let shown = cell.text().unwrap();
+        assert!(shown.encode_utf16().count() <= TERMINAL_OUTPUT_TAIL_CHARS);
+        assert!(shown.ends_with("x\x1b[0m"));
+        assert!(cell.read(None).unwrap().truncated);
+    }
+
+    #[test]
+    fn output_spans_keep_sgr_colors_and_copy_cannot_reintroduce_controls() {
+        let cell = CommandOutputCell::default();
+        cell.apply(&frame(
+            CommandOutputFrameKind::Replace,
+            "\x1b[1;31mred\x1b[0m \x1b]8;;https://example.test\x07link\x1b]8;;\x07 \u{202e}end",
+            false,
+        ));
+        let text = cell.text().unwrap();
+        let spans = command_output_spans(&text, true);
+        let style = spans[0].style.as_ref().unwrap();
+        assert_eq!(spans[0].text, "red");
+        assert_eq!(style.color.as_deref(), Some(DARK_PALETTE[1]));
+        assert_eq!(style.font_weight.as_deref(), Some("600"));
+        assert_eq!(spans[1].text, " link \\u{202e}end");
+        assert_eq!(command_output_plain_text(&text), "red link \\u{202e}end");
+    }
+
+    #[test]
+    fn a_reader_that_falls_behind_sees_one_notification_for_the_latest_revision() {
+        let cell = CommandOutputCell::default();
+        let mut changes = cell.changes();
+        for _ in 0..128 {
+            cell.apply(&frame(CommandOutputFrameKind::Append, "x", true));
+        }
+        use futures::FutureExt;
+        assert_eq!(changes.next().now_or_never(), Some(Some(())));
+        assert_eq!(changes.next().now_or_never(), None);
+        assert_eq!(cell.text().unwrap(), "x".repeat(128));
+        for _ in 0..128 {
+            drop(cell.changes());
+        }
+        assert_eq!(cell.listeners.borrow().len(), 2);
+    }
+
+    #[test]
+    fn completed_outputs_evict_the_oldest_only_when_inserting_a_new_command() {
+        let cells = SettledCells::default();
+        let close = |identity: u64, now| {
+            let cell = Rc::new(CommandOutputCell::default());
+            cell.apply(&frame(CommandOutputFrameKind::Replace, "done", false));
+            drop(CommandOutputShared {
+                cell,
+                driver: None,
+                cache: Some(SettledCache {
+                    identity: identity.to_string(),
+                    cells: cells.clone(),
+                    now: Rc::new(move || now),
+                }),
+            });
+        };
+        for identity in 0..=16 {
+            close(identity, identity);
+        }
+        assert_eq!(cells.borrow().len(), 16);
+        assert!(!cells.borrow().contains_key("0"));
+        close(16, 17);
+        assert_eq!(cells.borrow().len(), 16);
+        assert!(cells.borrow().contains_key("1"));
     }
 }

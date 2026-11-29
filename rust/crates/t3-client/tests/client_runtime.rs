@@ -919,6 +919,34 @@ fn an_open_command_row_streams_its_output_and_a_settled_one_is_kept_for_five_min
     assert_eq!(harness.server().state.borrow().command_output_subscribes, 3);
 }
 
+#[test]
+fn a_command_output_lease_resumes_with_a_fresh_tail_on_the_next_socket() {
+    let mut harness = Harness::new(ENV);
+    let client = paired(&mut harness);
+    let item = t3_contracts::base_schemas::TurnItemId("cmd-1".into());
+    harness.server().state.borrow_mut().command_running = true;
+    let lease = client.command_output(&key("t1"), &item);
+    harness.settle();
+    assert_eq!(lease.text().as_deref(), Some("install\n12%"));
+    let before = lease.read(None).unwrap().revision;
+
+    {
+        let mut server = harness.server().state.borrow_mut();
+        server.command_running = false;
+        server.command_snapshot = Some("install\nstep while offline\n50%".into());
+    }
+    harness.run(client.reconnect(&environment(ENV))).unwrap();
+    harness.advance(5_000);
+    let delta = lease.read(Some(before)).unwrap();
+    assert!(delta.reset);
+    assert_eq!(
+        lease.text().as_deref(),
+        Some("install\nstep while offline\n100%\n")
+    );
+    assert!(!delta.running);
+    assert_eq!(harness.server().state.borrow().command_output_subscribes, 2);
+}
+
 /// A runtime restored over storage damaged after `paired` saved one environment.
 fn restored_after(
     harness: &mut Harness,
