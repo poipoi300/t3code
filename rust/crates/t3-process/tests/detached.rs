@@ -61,16 +61,16 @@ async fn a_missing_program_is_a_typed_failure() {
 
 /// The arguments one detached launch received, in order.
 async fn received(arguments: &[&str], verbatim: bool) -> Vec<String> {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap().to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("local address").to_string();
     let mut args = vec!["argv-socket", address.as_str()];
     args.extend_from_slice(arguments);
     spawn_detached(&fixture(&args), DetachedConsole::None, verbatim)
         .await
-        .unwrap();
-    let (mut socket, _) = listener.accept().await.unwrap();
+        .expect("spawn detached");
+    let (mut socket, _) = listener.accept().await.expect("accept");
     let mut bytes = vec![];
-    socket.read_to_end(&mut bytes).await.unwrap();
+    socket.read_to_end(&mut bytes).await.expect("read");
     bytes
         .split(|b| *b == 0)
         .filter(|part| !part.is_empty())
