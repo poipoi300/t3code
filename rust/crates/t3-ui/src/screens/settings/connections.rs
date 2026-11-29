@@ -18,6 +18,7 @@ use t3_client::{
     composition::{ClientRuntime, EnvironmentEntry},
     connection::{ConnectionDiagnosis, ConnectionMode, FailureKind, HopResult, Phase},
     platform::Platform,
+    relay::RelayRouteReview,
     services::settings::{SavedRouteEdit, saved_route_address, saved_route_label},
     types::EnvironmentId,
 };
@@ -58,7 +59,8 @@ pub trait ConnectionSettings {
     fn remove_saved(&self, id: &EnvironmentId) -> Call;
     fn relay_state(&self) -> Option<t3_client::relay::RelayDiscoveryState>;
     fn relay_changes(&self) -> futures::stream::LocalBoxStream<'static, ()>;
-    fn add_relay(&self, id: &EnvironmentId, label: &str) -> Call;
+    fn relay_route_review(&self, id: &EnvironmentId) -> Option<RelayRouteReview>;
+    fn add_relay(&self, review: RelayRouteReview) -> Call;
     fn edit_routes(&self, id: EnvironmentId, observed: Vec<String>, edit: SavedRouteEdit) -> Call;
     fn grants(&self, id: &EnvironmentId, scope: AuthEnvironmentScope) -> Option<bool>;
     fn active_route(&self, id: &EnvironmentId) -> Option<String>;
@@ -114,8 +116,11 @@ impl<P: Platform + Clone + 'static> ConnectionSettings for ClientRuntime<P> {
     fn relay_changes(&self) -> futures::stream::LocalBoxStream<'static, ()> {
         ClientRuntime::relay_changes(self)
     }
-    fn add_relay(&self, id: &EnvironmentId, label: &str) -> Call {
-        self.add_relay_environment(id, label)
+    fn relay_route_review(&self, id: &EnvironmentId) -> Option<RelayRouteReview> {
+        ClientRuntime::relay_route_review(self, id)
+    }
+    fn add_relay(&self, review: RelayRouteReview) -> Call {
+        self.add_reviewed_relay_environment(review)
     }
     fn retry(&self, id: &EnvironmentId) -> Call {
         self.reconnect(id)
@@ -833,19 +838,54 @@ fn add_environment(
                 "Pair this machine again over another address, such as its Tailscale name. It joins the existing routes instead of adding a second machine.".into()
             } else {"Pair another environment to this client.".into()}))))
                 .child(dialog_panel(state,view().app_class(tw("space-y-4"))
-                    .child(region(move || {relay_tick.get();let (id,_) = target.get()?;let s=services?;
-                        let account=s.get().relay_state()?;
-                        let record=account.environments.get(&id)?;
-                        let exists=rt.environments().iter().any(|e|e.id==id&&e.routes.iter().any(|r|r.mode==ConnectionMode::Relay));
-                        (!exists).then(||(id,record.environment.label.0.clone()))
-                    },move |offer|offer.map(|(id,label)|{
-                        view().child(text(t("This machine is on your T3 Connect account. Use it as a fallback route."))).child(button(ButtonContent::Label(t("Add T3 Connect")),ButtonVariant::Outline,ButtonSize::Xs,move ||busy.get(),move ||{
-                            let Some(s)=services else{return};
-                            if busy.get_untracked(){return;} busy.set(true);
-                            let work=s.get().add_relay(&id,&label);
-                            owner.spawn(async move{ if work.await.is_ok(){form.set(None);}else{busy.set(false);error.set(Some(t("Could not add the route.")));} });
-                        }))
-                    })))
+                    .child(region(move || {
+                        relay_tick.get();
+                        let (id, _) = target.get()?;
+                        let service = services?;
+                        let exists = rt.environments().iter().any(|e| {
+                            e.id == id && e.routes.iter().any(|r| r.mode == ConnectionMode::Relay)
+                        });
+                        if exists {
+                            return None;
+                        }
+                        service.get().relay_route_review(&id)
+                    }, move |offer| {
+                        let service = services?;
+                        let review = offer?;
+                        let confirm = move || {
+                            if busy.get_untracked() {
+                                return;
+                            }
+                            let Some(answer) = crate::screens::cloud::confirm_relay_route(&review) else {
+                                return;
+                            };
+                            let review = review.clone();
+                            busy.set(true);
+                            owner.spawn(async move {
+                                if !answer.await {
+                                    busy.set(false);
+                                    return;
+                                }
+                                if service.get().add_relay(review).await.is_ok() {
+                                    form.set(None);
+                                } else {
+                                    busy.set(false);
+                                    error.set(Some(t("Could not add the route.")));
+                                }
+                            });
+                        };
+                        Some(
+                            view()
+                                .child(text(t("This machine is on your T3 Connect account. Use it as a fallback route.")))
+                                .child(button(
+                                    ButtonContent::Label(t("Add T3 Connect")),
+                                    ButtonVariant::Outline,
+                                    ButtonSize::Xs,
+                                    move || busy.get(),
+                                    confirm,
+                                )),
+                        )
+                    }))
                     .child((crate::host::native_desktop() && services.is_some_and(|s| s.get().can_provision_ssh())).then(|| {
                         region(move || ssh_mode.get(), move |ssh| {
                             view().app_class(tw("flex-row gap-2"))
@@ -1065,8 +1105,9 @@ fn relay_rows(services: Services, tick: Signal<u64>) -> AnyElement {
                         Availability::Error => "Relay status unavailable",
                     }
                 };
-                let name = stored(label.clone());
-                let id = stored(id);
+                let review = services.get().relay_route_review(&id);
+                let can_review = review.is_some();
+                let review = stored(review);
                 list = list.child(
                     view()
                         .app_class(tw("flex flex-row items-center gap-2 px-3 py-2.5 sm:px-4"))
@@ -1097,11 +1138,24 @@ fn relay_rows(services: Services, tick: Signal<u64>) -> AnyElement {
                             ButtonContent::Label(t(if fallback { "Add route" } else { "Add" })),
                             ButtonVariant::Default,
                             ButtonSize::Sm,
-                            move || unsupported || commands.busy.get(),
+                            move || !can_review || unsupported || commands.busy.get(),
                             move || {
-                                commands.run("Could not connect to environment", move || {
-                                    services.get().add_relay(&id.get(), &name.get())
-                                })
+                                let Some(review) = review.get() else {
+                                    return;
+                                };
+                                let Some(answer) =
+                                    crate::screens::cloud::confirm_relay_route(&review)
+                                else {
+                                    return;
+                                };
+                                commands.tasks.spawn(async move {
+                                    if answer.await {
+                                        commands
+                                            .run("Could not connect to environment", move || {
+                                                services.get().add_relay(review)
+                                            });
+                                    }
+                                });
                             },
                         )),
                 );

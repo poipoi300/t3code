@@ -354,8 +354,13 @@ fn forget_environment_phone() {
     forget_environment(PHONE);
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct RelayFixtureProps {
+    paired_directly: bool,
+}
+
 #[component]
-fn RelayFixture() -> impl IntoElement {
+fn RelayFixture(props: RelayFixtureProps) -> impl IntoElement {
     theme::install(&theme::ThemeChoice::default());
     provide_context(Navigator::new(Route::Settings(SettingsPage::Connections)));
     let owner = Owner::current();
@@ -375,27 +380,83 @@ fn RelayFixture() -> impl IntoElement {
         FakeEnvironment::relay_config(),
     );
     provide_context(Rt::new(store, Rc::new(client.clone()), Choice::Client));
+    if props.paired_directly {
+        spawn(client.pair(server.pairing()));
+    }
     spawn(client.restore());
-    view().flex_1().child(untracked(|| {
-        shell::screen_for(SettingsPage::Connections, &client)
-    }))
+    view()
+        .flex_1()
+        .child(untracked(|| {
+            shell::screen_for(SettingsPage::Connections, &client)
+        }))
+        .child(t3_ui::ui::confirm::confirm_dialog_host())
 }
-fn relay(window: (f32, f32)) {
+fn relay_app(window: (f32, f32), paired_directly: bool) -> Headless {
     let mut config = EngineConfig {
         ui_sets: t3_ui::registries(),
         viewport: size(px(window.0), px(window.1)),
-        ..EngineConfig::new(Root::of::<RelayFixture>())
+        ..EngineConfig::new(Root::new::<RelayFixture>(move || RelayFixtureProps {
+            paired_directly,
+        }))
     };
     config.environment.idiom = if window == PHONE {
         nsh_core::platform::Idiom::Phone
     } else {
         nsh_core::platform::Idiom::Desktop
     };
-    let mut app = Headless::start(config).expect("headless relay settings");
+    Headless::start(config).expect("headless relay settings")
+}
+
+fn assert_relay_review(app: &mut Headless) {
+    app.wait_for("Add this T3 Connect environment?")
+        .expect("confirm route");
+    let rendered = app.screen().texts();
+    for detail in [
+        "relay-env",
+        "https://relay.test",
+        "https://server.test",
+        "wss://server.test",
+    ] {
+        assert!(
+            rendered.iter().any(|text| text.contains(detail)),
+            "missing {detail}"
+        );
+    }
+}
+
+fn relay(window: (f32, f32)) {
+    let mut app = relay_app(window, false);
+    app.wait_for("T3 Connect · Not added · Relay online")
+        .expect("relay identity available");
     app.wait_for("role:button[Add]").expect("account discovery");
-    app.press("role:button[Add]").expect("add the relay route");
+    app.press("role:button[Add]")
+        .expect("review the relay route");
+    assert_relay_review(&mut app);
+    app.press("role:button[Cancel]")
+        .expect("decline relay route");
+    app.wait_for_gone(
+        "Add this T3 Connect environment?",
+        std::time::Duration::from_secs(1),
+    )
+    .expect("review closed");
+    app.wait_for("role:button[Add]")
+        .expect("still available to add");
+    assert_eq!(
+        app.screen()
+            .count("text:T3 Connect · Connected")
+            .expect("inspect saved routes"),
+        0
+    );
+    app.press("role:button[Add]").expect("review again");
+    app.press("role:button[Confirm]")
+        .expect("trust the reviewed relay route");
     app.wait_for("T3 Connect · Connected")
         .expect("connected through real relay handshake");
+    assert!(
+        app.screen().texts().iter().all(|value| {
+            !value.contains("relay-access") && !value.contains("relay-credential")
+        })
+    );
     app.press("role:button[More actions for Fake host]")
         .expect("saved actions");
     app.press("Remove from this device…")
@@ -413,6 +474,31 @@ fn relay_desktop() {
 #[test]
 fn relay_phone() {
     relay(PHONE);
+}
+
+#[test]
+fn relay_fallback_from_the_add_route_dialog_requires_review() {
+    let mut app = relay_app(DESKTOP, true);
+    app.wait_for("role:button[Routes]").expect("direct pairing");
+    app.press("role:button[Routes]").expect("show direct route");
+    app.press("role:list >> role:button[Add route]")
+        .expect("open add route");
+    app.press("role:button[Add T3 Connect]")
+        .expect("open fallback review");
+    assert_relay_review(&mut app);
+    app.press("role:button[Cancel]").expect("decline fallback");
+    app.wait_for_gone(
+        "Add this T3 Connect environment?",
+        std::time::Duration::from_secs(1),
+    )
+    .expect("fallback review closed");
+    app.wait_for("role:button[Add T3 Connect]")
+        .expect("still available to add");
+    app.press("role:button[Add T3 Connect]")
+        .expect("open review again");
+    app.press("role:button[Confirm]").expect("trust fallback");
+    app.wait_for("role:button[2 routes]")
+        .expect("direct route and relay fallback");
 }
 
 fn link_peer(window: (f32, f32)) {
