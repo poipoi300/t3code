@@ -73,6 +73,9 @@ async fn launch(mut command: Command) -> (Child, String, String) {
     })
     .await
     .expect("server did not announce readiness");
+    // The server is still writing the QR code that follows the app link. A reader that went away
+    // would make that write fail, so keep reading until the server exits.
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
     (child, connection.unwrap(), token.unwrap())
 }
 
