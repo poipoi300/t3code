@@ -123,9 +123,17 @@ pub struct ExecuteOptions {
     pub capture: bool,
     pub on_stdout_chunk: Option<t3_process::OutputCallback>,
     pub on_stderr_chunk: Option<t3_process::OutputCallback>,
-    /// Checked after every asynchronous step of the launch (admission, repository binding, the
-    /// cleanup mode's filter-configuration read) and before the process starts. Destructive
-    /// callers use it to confirm what they checked is still what the command will act on.
+    /// Checked after every asynchronous step of this crate's launch (admission, repository
+    /// binding, the cleanup mode's filter-configuration read) and before the process is handed to
+    /// `t3_process::run`. Destructive callers use it to confirm what they checked is still what
+    /// the command will act on.
+    ///
+    /// Residual, accepted: this is not the instant of the OS `spawn`. `run` still awaits an
+    /// executable preflight and a hop to Tokio's blocking pool, and Git then resolves its own
+    /// path arguments, so a same-user process that swaps the target after the guard returns and
+    /// before Git's lookup is not caught. The guard covers every swap up to the guard, not the
+    /// microseconds between it and Git's own path lookup; closing that needs a handle-based Git
+    /// call or the guard carried into `t3-process` (tracked with the default-on cleanup list).
     pub before_launch: Option<LaunchGuard>,
 }
 impl Default for ExecuteOptions {
@@ -524,6 +532,8 @@ impl Git {
             // A dropped RPC cancels this command. Its worker owns admission through process reaping.
             let cancel = process.cancellation.clone().drop_guard();
             let worker = self.admit_worker()?;
+            // The last check T3 makes before the spawn. It covers swaps up to here, not swaps
+            // between here and Git's own path lookup (see `ExecuteOptions::before_launch`).
             if let Some(guard) = &options.before_launch {
                 guard().map_err(GitError::LaunchRefused)?;
             }
