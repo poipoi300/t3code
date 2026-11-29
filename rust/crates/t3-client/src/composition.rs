@@ -22,7 +22,10 @@ use crate::{
     },
     environment::{EnvironmentRegistration, EnvironmentRegistry},
     platform::{NetworkStatus, Platform},
-    relay::{DpopSigner, HostDpopSigner, ManagedRelayClient, RelayDiscovery, RelayDiscoveryState},
+    relay::{
+        DpopSigner, HostDpopSigner, ManagedRelayClient, RelayDiscovery, RelayDiscoveryState,
+        RelayRouteReview,
+    },
     rpc::{RpcEndpoint, RpcMethod, SessionEndpoint},
     services::{
         command_output::{
@@ -346,12 +349,16 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         *self.inner.hosted_app_url.borrow_mut() = origin;
     }
 
+    pub(crate) fn hosted_app_url(&self) -> Option<String> {
+        self.inner.hosted_app_url.borrow().clone()
+    }
+
     pub fn palette(&self) -> crate::navigation::palette_service::PaletteService<P> {
         let palette = crate::navigation::palette_service::PaletteService::new(
             self.clone(),
             self.inner.platform.clone(),
         );
-        palette.set_hosted_app_url(self.inner.hosted_app_url.borrow().clone());
+        palette.set_hosted_app_url(self.hosted_app_url());
         palette
     }
 
@@ -730,6 +737,25 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         .boxed_local()
     }
 
+    pub fn relay_route_review(&self, environment: &EnvironmentId) -> Option<RelayRouteReview> {
+        self.inner
+            .relay
+            .as_ref()?
+            .discovery
+            .route_review(environment)
+    }
+
+    pub fn add_reviewed_relay_environment(
+        &self,
+        review: RelayRouteReview,
+    ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
+        self.add_relay_route(
+            review.environment_id().clone(),
+            review.environment.label.0.clone(),
+            Some(review),
+        )
+    }
+
     /// Saves a discovered environment's relay route (no stored credential: each connection is
     /// minted for this device) and connects through it. An environment already saved with
     /// direct routes keeps them and gains the relay as another route.
@@ -738,17 +764,33 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         environment: &EnvironmentId,
         label: &str,
     ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
+        self.add_relay_route(environment.clone(), label.to_owned(), None)
+    }
+
+    fn add_relay_route(
+        &self,
+        environment: EnvironmentId,
+        label: String,
+        review: Option<RelayRouteReview>,
+    ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
         let this = self.clone();
-        let environment = environment.clone();
-        let label = label.to_owned();
         self.owned(
             async move {
-                if this.inner.relay.is_none() {
+                let Some(relay) = &this.inner.relay else {
                     return Err(ClientError::Unsupported("T3 Connect is not configured"));
-                }
+                };
                 let _lease = this.inner.registry.lock().await;
                 let platform = this.inner.platform.clone();
                 let mut registry = this.load_registry().await?;
+                if let Some(review) = review {
+                    let identity = platform.cloud_identity().await?;
+                    if identity.as_ref().map(|identity| &identity.account_id)
+                        != Some(&review.account)
+                        || relay.discovery.route_review(&environment) != Some(review)
+                    {
+                        return Err(ClientError::EnvironmentMismatch);
+                    }
+                }
                 registry.register(
                     EnvironmentRegistration {
                         id: environment.clone(),
@@ -782,6 +824,19 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         self.owned(
             async move {
                 let _lease = this.inner.registry.lock().await;
+                if let Some(relay) = &this.inner.relay {
+                    relay.discovery.credentials_changed();
+                    this.inner.authorization.invalidate_sessions();
+                    this.inner
+                        .authorization
+                        .flush_cleanup()
+                        .await
+                        .map_err(|_| {
+                            ClientError::InvalidPayload(
+                                "could not clear T3 Connect credentials".into(),
+                            )
+                        })?;
+                }
                 let platform = this.inner.platform.clone();
                 let mut registry = this.load_registry().await?;
                 let relayed: Vec<_> = registry
@@ -792,7 +847,14 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                             .iter()
                             .any(|route| route.mode == ConnectionMode::Relay)
                     })
-                    .map(|registration| (registration.id.clone(), registration.routes.len() == 1))
+                    .map(|registration| {
+                        let only_relay = crate::connection::routes_after_removing(
+                            &registration.routes,
+                            RELAY_ROUTE_ID,
+                        )
+                        .is_empty();
+                        (registration.id.clone(), only_relay)
+                    })
                     .collect();
                 // Drop the relay routes of environments that keep a direct route and save that
                 // first: each removal below loads and saves the catalog itself, which would leave

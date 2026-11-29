@@ -447,7 +447,25 @@ impl ManagedRelayClient {
     pub async fn reset_token_cache(&self) -> Result<(), RelayError> {
         self.invalidate_token_cache();
         let _lock = self.lock.lock().await;
-        self.save_cache(&[]).await?;
+        let keys = self
+            .platform
+            .list(
+                StorageArea::Secure,
+                crate::persistence::RELAY_DPOP_TOKEN_KIND.into(),
+            )
+            .await
+            .map_err(|_| RelayError::Storage)?;
+        if !keys.is_empty() {
+            self.platform
+                .write(
+                    StorageArea::Secure,
+                    keys.into_iter()
+                        .map(|key| StorageWrite { key, value: None })
+                        .collect(),
+                )
+                .await
+                .map_err(|_| RelayError::Storage)?;
+        }
         *self.cache.borrow_mut() = RelayCache {
             loaded: true,
             tokens: vec![],
@@ -1095,6 +1113,44 @@ pub struct RelayDiscovery {
     refresh_lock: Rc<futures::lock::Mutex<()>>,
     has_refreshed: Rc<Cell<bool>>,
 }
+
+/// The relay and environment identity presented before adding a saved route.
+#[derive(Clone, PartialEq)]
+pub struct RelayRouteReview {
+    pub(crate) environment: RelayClientEnvironmentRecord,
+    pub(crate) account: String,
+    generation: u64,
+    relay_origin: String,
+    http_origin: String,
+    socket_origin: String,
+}
+
+impl RelayRouteReview {
+    pub fn environment_id(&self) -> &EnvironmentId {
+        &self.environment.environment_id
+    }
+
+    pub fn relay_origin(&self) -> &str {
+        &self.relay_origin
+    }
+
+    pub fn http_origin(&self) -> &str {
+        &self.http_origin
+    }
+
+    pub fn socket_origin(&self) -> &str {
+        &self.socket_origin
+    }
+}
+
+fn review_origin(value: &str, scheme: &str) -> Option<String> {
+    let url = parse_endpoint(value, &[scheme]).ok()?;
+    if url.query().is_some() || url.fragment().is_some() {
+        return None;
+    }
+    Some(url.origin().ascii_serialization())
+}
+
 impl fmt::Debug for RelayDiscovery {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("RelayDiscovery([REDACTED])")
@@ -1113,6 +1169,25 @@ impl RelayDiscovery {
     }
     pub fn snapshot(&self) -> RelayDiscoveryState {
         self.state.borrow().clone()
+    }
+    pub fn route_review(&self, id: &EnvironmentId) -> Option<RelayRouteReview> {
+        let state = self.state.borrow();
+        let entry = state.environments.get(id)?;
+        if entry.availability == RelayEnvironmentAvailability::Checking
+            || matches!(entry.error, Some(RelayError::EnvironmentMismatch))
+            || id.0.chars().any(char::is_control)
+        {
+            return None;
+        }
+        let endpoint = &entry.environment.endpoint;
+        Some(RelayRouteReview {
+            environment: entry.environment.clone(),
+            account: self.account.borrow().clone()?,
+            generation: self.generation.get(),
+            relay_origin: self.client.relay_url.as_ref().ok()?.clone(),
+            http_origin: review_origin(&endpoint.http_base_url.0, "https")?,
+            socket_origin: review_origin(&endpoint.ws_base_url.0, "wss")?,
+        })
     }
     /// The current state, then the state after each change. A slow reader skips intermediate
     /// states and reads the latest; dropping the stream unregisters it.
