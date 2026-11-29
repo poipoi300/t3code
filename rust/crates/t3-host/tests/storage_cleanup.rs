@@ -48,6 +48,9 @@ struct Processes {
     mount: std::sync::Mutex<Option<std::path::PathBuf>>,
     /// Read the real process table and mounts instead of answering from the fields above.
     real: AtomicBool,
+    /// During the next scan, replace the folder with a link to this path, as a process that
+    /// races the sweep could.
+    swap_for_link_to: std::sync::Mutex<Option<std::path::PathBuf>>,
 }
 impl ProcessInspector for Processes {
     fn find_occupant(&self, folder: &Path) -> std::io::Result<Option<Occupant>> {
@@ -55,6 +58,11 @@ impl ProcessInspector for Processes {
     }
     fn scan(&self, folder: &Path) -> std::io::Result<Scan> {
         self.scans.lock().unwrap().push(folder.into());
+        #[cfg(unix)]
+        if let Some(target) = self.swap_for_link_to.lock().unwrap().take() {
+            std::fs::rename(folder, folder.with_file_name("moved-aside")).unwrap();
+            std::os::unix::fs::symlink(target, folder).unwrap();
+        }
         if self.real.load(Ordering::SeqCst) {
             return ProcFs::new().scan(folder);
         }
@@ -2191,6 +2199,28 @@ async fn a_filesystem_mounted_inside_a_scratch_folder_keeps_it_until_it_is_gone(
     assert!(!path.exists());
 }
 
+/// The scan before a delete takes a while. A process of this user that replaces the idle folder
+/// with a link to another folder in that window must not get the link's target emptied.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_scratch_folder_swapped_for_a_link_during_the_scan_does_not_empty_the_target() {
+    let temp = tempfile::tempdir().unwrap();
+    let (path, host, service) = scratch_folder(temp.path()).await;
+    let project = temp.path().join("home-project");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(project.join("src/lib.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(project.join("README.md"), "mine\n").unwrap();
+    *host.processes.swap_for_link_to.lock().unwrap() = Some(project.clone());
+    let report = service.run_now().await.unwrap();
+    assert!(
+        project.join("src/lib.rs").exists() && project.join("README.md").exists(),
+        "cleanup emptied the folder a link pointed to: {:?}",
+        reasons(&report)
+    );
+    assert!(path.is_symlink(), "the link is not T3's to remove");
+    assert_eq!(report.counts.removed, WireNumber::Finite(0.into()));
+}
+
 #[tokio::test]
 async fn the_reason_shows_clients_the_process_name_and_no_control_characters() {
     let temp = tempfile::tempdir().unwrap();
@@ -2352,6 +2382,29 @@ async fn a_bind_mount_inside_a_checkout_is_kept_in_the_namespace() {
         "cleanup deleted a file outside the scratch folder through a late mount"
     );
     unmount(&path.join("data"));
+    // The walk meets the mount after it deleted other folders: the row says the folder is only
+    // partly removed, not that it was kept. Folders are walked later names first, so `z` goes.
+    let temp = base.join("partial-case");
+    std::fs::create_dir_all(&temp).unwrap();
+    let (path, host, service) = scratch_folder(&temp).await;
+    std::fs::create_dir_all(path.join("a/data")).unwrap();
+    std::fs::create_dir_all(path.join("z")).unwrap();
+    std::fs::write(path.join("z/file"), "x").unwrap();
+    let outside = precious("outside-partial");
+    mount_bind(&outside, &path.join("a/data"));
+    assert!(!host.processes.real.load(Ordering::SeqCst));
+    let report = service.run_now().await.unwrap();
+    let entry = &report.entries[0];
+    assert_eq!(
+        entry.reason,
+        "Partially removed: stopped at a mount at a/data"
+    );
+    assert_eq!(entry.outcome, StorageCleanupReportEntryOutcome::Failed);
+    assert_eq!(report.counts.failed, WireNumber::Finite(1.into()));
+    assert!(!path.join("z").exists());
+    assert!(path.join("notes.md").exists());
+    assert!(outside.join("precious.txt").exists());
+    unmount(&path.join("a/data"));
     // A scratch folder.
     let temp = base.join("scratch-case");
     std::fs::create_dir_all(&temp).unwrap();

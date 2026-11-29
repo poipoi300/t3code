@@ -175,14 +175,57 @@ fn occupied_reason(name: &str) -> String {
     }
 }
 
+/// `mount` relative to the checkout, escaped; `None` for the checkout itself.
+fn inside(checkout: &Path, mount: &Path) -> Option<String> {
+    match mount.strip_prefix(checkout) {
+        Ok(inside) if !inside.as_os_str().is_empty() => Some(printable(&inside.to_string_lossy())),
+        _ => None,
+    }
+}
 /// The mount point, as a path in the checkout (the checkout's own path is in the entry).
 fn mounted_reason(checkout: &Path, mount: &Path) -> String {
-    match mount.strip_prefix(checkout) {
-        Ok(inside) if !inside.as_os_str().is_empty() => format!(
-            "A filesystem is mounted inside the checkout at {}",
-            printable(&inside.to_string_lossy())
-        ),
-        _ => "The checkout is a mount point".into(),
+    match inside(checkout, mount) {
+        Some(inside) => format!("A filesystem is mounted inside the checkout at {inside}"),
+        None => "The checkout is a mount point".into(),
+    }
+}
+/// What the delete walk's stop means for the checkout. A stop before the walk deleted anything
+/// keeps the checkout whole; a later one leaves it partly removed, and the row says so.
+fn walk_stop(checkout: &Path, error: RemoveError) -> Error {
+    match error {
+        RemoveError::Mounted { path, removed } => {
+            tracing::warn!(
+                path = %checkout.display(),
+                mount = %printable(&path.to_string_lossy()),
+                removed,
+                "cleanup stopped removing a folder: a filesystem is mounted inside it"
+            );
+            if !removed {
+                return Error::MountedInside(path);
+            }
+            match inside(checkout, &path) {
+                Some(at) => {
+                    Error::PartlyRemoved(format!("Partially removed: stopped at a mount at {at}"))
+                }
+                None => Error::PartlyRemoved("Partially removed: stopped at a mount".into()),
+            }
+        }
+        RemoveError::TooDeep { limit, removed } => {
+            tracing::warn!(
+                path = %checkout.display(),
+                limit,
+                removed,
+                "cleanup stopped removing a folder: it is nested too deeply"
+            );
+            if removed {
+                Error::PartlyRemoved(format!(
+                    "Partially removed: stopped at a folder nested more than {limit} levels deep"
+                ))
+            } else {
+                Error::Refused("folder is nested too deeply to remove")
+            }
+        }
+        RemoveError::Io(_) => Error::Io,
     }
 }
 async fn cleanup_repository(
@@ -797,6 +840,10 @@ impl StorageCleanup {
                 Err(Error::Refused(reason)) => entry.reason = sentence(reason),
                 Err(Error::Occupied(occupant)) => entry.reason = occupied_reason(&occupant.name),
                 Err(Error::MountedInside(mount)) => entry.reason = mounted_reason(&path, &mount),
+                Err(Error::PartlyRemoved(reason)) => {
+                    entry.outcome = StorageCleanupReportEntryOutcome::Failed;
+                    entry.reason = reason;
+                }
                 Err(_) => {
                     entry.outcome = StorageCleanupReportEntryOutcome::Failed;
                     entry.reason = "Worktree inspection or removal failed".into();
@@ -1283,17 +1330,7 @@ impl StorageCleanup {
         })
         .await
         .map_err(|_| Error::Service)?
-        .map_err(|error| match error {
-            RemoveError::Mounted(mount) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    mount = %printable(&mount.to_string_lossy()),
-                    "cleanup stopped removing a folder: a filesystem is mounted inside it"
-                );
-                Error::MountedInside(mount)
-            }
-            RemoveError::Io(_) => Error::Io,
-        })?;
+        .map_err(|error| walk_stop(path, error))?;
         Ok((reason, Some(bytes)))
     }
     async fn report_orphans(
@@ -2309,6 +2346,52 @@ fn shared_pnpm_virtual_store(root: &Path) -> Option<PathBuf> {
         .dir_metadata()
         .ok()?;
     (store.dev() == virtual_info.dev()).then_some(virtual_store)
+}
+
+#[cfg(test)]
+mod walk_stop_tests {
+    use super::*;
+
+    fn reason(error: Error) -> String {
+        match error {
+            Error::PartlyRemoved(reason) => reason,
+            Error::Refused(reason) => sentence(reason),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_walk_that_stopped_after_deleting_says_the_folder_is_partly_removed() {
+        let checkout = Path::new("/scratch/quiet-otter");
+        let deep = |removed| RemoveError::TooDeep {
+            limit: 100_000,
+            removed,
+        };
+        assert_eq!(
+            reason(walk_stop(checkout, deep(true))),
+            "Partially removed: stopped at a folder nested more than 100000 levels deep"
+        );
+        assert_eq!(
+            reason(walk_stop(checkout, deep(false))),
+            "Folder is nested too deeply to remove"
+        );
+        let mounted = |removed| RemoveError::Mounted {
+            path: checkout.join("a/da\nta"),
+            removed,
+        };
+        assert_eq!(
+            reason(walk_stop(checkout, mounted(true))),
+            "Partially removed: stopped at a mount at a/da\\nta"
+        );
+        assert!(matches!(
+            walk_stop(checkout, mounted(false)),
+            Error::MountedInside(_)
+        ));
+        assert!(matches!(
+            walk_stop(checkout, RemoveError::Io(std::io::Error::other("x"))),
+            Error::Io
+        ));
+    }
 }
 
 #[cfg(test)]

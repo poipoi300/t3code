@@ -48,6 +48,10 @@ pub enum Error {
     /// at the checkout itself): deleting would go through to what the mount shows.
     #[error("operation refused: a filesystem is mounted inside the checkout at {}", .0.display())]
     MountedInside(std::path::PathBuf),
+    /// Cleanup deleted part of a checkout and stopped (a mount or a tree too deep to walk): what
+    /// it had removed stays removed. The text is the reason clients read.
+    #[error("operation failed: the checkout is only partly removed: {0}")]
+    PartlyRemoved(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
