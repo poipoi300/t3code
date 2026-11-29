@@ -6,7 +6,7 @@
 //! The display is stable bounded blocks, not one string: settled lines sit in blocks of at most
 //! [`BLOCK_LINES`] lines that never change once full, and the live window (the lines a cursor can
 //! still rewrite) is one `Rc<str>` per line. A reader asks for what changed since the revision it
-//! last saw, so reading after an append costs what the append changed, never the whole output.
+//! last saw. Appends inside the cap reuse settled blocks, and a clipped tail resets the view.
 use crate::ClientError;
 use futures::{Stream, StreamExt, channel::mpsc, stream::LocalBoxStream};
 use std::fmt::Write;
@@ -41,8 +41,8 @@ pub struct OutputBlock {
 #[derive(Debug, Clone)]
 pub struct OutputDelta {
     pub revision: u64,
-    /// The reader's blocks are stale (first read, a replace frame, or a trimmed fold): take
-    /// `blocks` as the whole settled output.
+    /// The reader's blocks are stale (first read, replacement, or a clipped tail): take
+    /// `blocks` as the whole visible settled output.
     pub reset: bool,
     /// Blocks before this sequence number are gone from the head; drop them.
     pub first_seq: u64,
@@ -61,15 +61,15 @@ struct Display {
     fold: TerminalOutput,
     cursor: SettledCursor,
     blocks: VecDeque<Rc<OutputBlock>>,
+    clipped_blocks: Option<VecDeque<Rc<OutputBlock>>>,
     next_seq: u64,
-    /// UTF-16 units held in `blocks`, to keep within the cap the snapshot text applies.
+    /// UTF-16 units in the fold's settled blocks before display clipping.
     settled_units: usize,
     live: Rc<[Rc<str>]>,
     live_revision: u64,
     reset_revision: u64,
     revision: u64,
     truncated_frames: bool,
-    head_trimmed: bool,
     running: bool,
 }
 
@@ -79,6 +79,7 @@ impl Display {
             fold: TerminalOutput::new(TERMINAL_OUTPUT_TAIL_CHARS),
             cursor: SettledCursor::default(),
             blocks: VecDeque::new(),
+            clipped_blocks: None,
             next_seq: 0,
             settled_units: 0,
             live: Rc::from(Vec::new()),
@@ -86,7 +87,6 @@ impl Display {
             reset_revision: 0,
             revision: 0,
             truncated_frames: false,
-            head_trimmed: false,
             running: true,
         }
     }
@@ -106,7 +106,6 @@ impl Display {
             self.fold = TerminalOutput::new(TERMINAL_OUTPUT_TAIL_CHARS);
             self.cursor = SettledCursor::default();
             self.truncated_frames = false;
-            self.head_trimmed = false;
             self.clear_blocks();
         }
         self.truncated_frames |= frame.truncated;
@@ -119,8 +118,7 @@ impl Display {
                 self.settle(&text);
             }
         }
-        self.update_live();
-        self.keep_within_cap();
+        self.update_window();
     }
 
     fn settle(&mut self, text: &str) {
@@ -168,13 +166,34 @@ impl Display {
         }
     }
 
-    fn update_live(&mut self) {
+    fn update_window(&mut self) {
         let mut lines = self.fold.window_lines();
-        if display_units(&lines) > TERMINAL_OUTPUT_TAIL_CHARS {
-            let tail = capped_tail(&lines.join("\n"), TERMINAL_OUTPUT_TAIL_CHARS);
-            lines = tail.split('\n').map(str::to_owned).collect();
-            self.head_trimmed = true;
+        let was_clipped = self.clipped_blocks.take().is_some();
+        if self.settled_units + display_units(&lines) > TERMINAL_OUTPUT_TAIL_CHARS {
+            // Match the fold's two cuts: cap settled history first, then the combined tail.
+            let mut text: String = self.blocks.iter().map(|block| &*block.text).collect();
+            if self.settled_units > TERMINAL_OUTPUT_TAIL_CHARS {
+                text = terminal_output_tail(&text, TERMINAL_OUTPUT_TAIL_CHARS).text;
+            }
+            let live = lines.join("\n");
+            text.push_str(&live);
+            let tail = capped_tail(&text, TERMINAL_OUTPUT_TAIL_CHARS);
+            let blocks = if let Some(settled) = tail.strip_suffix(live.as_str()) {
+                self.blocks_in_tail(settled)
+            } else {
+                lines = tail.split('\n').map(str::to_owned).collect();
+                VecDeque::new()
+            };
+            self.clipped_blocks = Some(blocks);
         }
+        if was_clipped || self.clipped_blocks.is_some() {
+            // A growing or shrinking live window can hide or reveal earlier block sequences.
+            self.reset_revision = self.revision;
+        }
+        self.update_live(lines);
+    }
+
+    fn update_live(&mut self, lines: Vec<String>) {
         let changed = lines.len() != self.live.len()
             || lines
                 .iter()
@@ -195,63 +214,64 @@ impl Display {
         self.live_revision = self.revision;
     }
 
-    /// The fold keeps up to twice the cap settled before it trims; drop whole head blocks so
-    /// what is shown stays within the cap, as the snapshot text does.
-    fn keep_within_cap(&mut self) {
-        let live = display_units(&self.live);
-        let budget = TERMINAL_OUTPUT_TAIL_CHARS - live;
-        while self.settled_units > budget {
-            let Some(block) = self.blocks.pop_front() else {
+    fn blocks_in_tail(&self, mut tail: &str) -> VecDeque<Rc<OutputBlock>> {
+        let mut visible = VecDeque::new();
+        for block in self.blocks.iter().rev() {
+            if tail.is_empty() {
                 break;
-            };
-            self.settled_units -= block.text.encode_utf16().count();
-            self.head_trimmed = true;
-            if self.blocks.is_empty() && budget > 0 {
-                let text = capped_tail(&block.text, budget);
-                self.settled_units = text.encode_utf16().count();
-                self.blocks.push_back(Rc::new(OutputBlock {
+            }
+            if let Some(head) = tail.strip_suffix(&*block.text) {
+                visible.push_front(block.clone());
+                tail = head;
+            } else {
+                visible.push_front(Rc::new(OutputBlock {
                     seq: block.seq,
                     revision: self.revision,
-                    lines: text.lines().count(),
-                    text: Rc::from(text),
+                    lines: tail.lines().count(),
+                    text: Rc::from(tail),
                 }));
+                break;
             }
         }
+        visible
     }
 
     fn read(&self, since: Option<u64>) -> OutputDelta {
         let reset = since.is_none_or(|since| since < self.reset_revision);
         let since = since.unwrap_or(0);
+        let visible = self.clipped_blocks.as_ref().unwrap_or(&self.blocks);
         let blocks = if reset {
-            self.blocks.iter().cloned().collect()
+            visible.iter().cloned().collect()
         } else {
-            let changed = self
-                .blocks
+            let changed = visible
                 .iter()
                 .rev()
                 .take_while(|block| block.revision > since)
                 .count();
-            self.blocks
+            visible
                 .iter()
-                .skip(self.blocks.len() - changed)
+                .skip(visible.len() - changed)
                 .cloned()
                 .collect()
         };
         OutputDelta {
             revision: self.revision,
             reset,
-            first_seq: self.blocks.front().map_or(self.next_seq, |block| block.seq),
+            first_seq: visible.front().map_or(self.next_seq, |block| block.seq),
             blocks,
             live: self.live.clone(),
             live_changed: reset || self.live_revision > since,
-            truncated: self.truncated_frames || self.head_trimmed || self.fold.truncated(),
+            truncated: self.truncated_frames
+                || self.clipped_blocks.is_some()
+                || self.fold.truncated(),
             running: self.running,
         }
     }
 
     /// The whole output as one string, for copying; proportional to the output.
     fn text(&self) -> String {
-        let mut text: String = self.blocks.iter().map(|block| &*block.text).collect();
+        let visible = self.clipped_blocks.as_ref().unwrap_or(&self.blocks);
+        let mut text: String = visible.iter().map(|block| &*block.text).collect();
         text.push_str(
             &self
                 .live
@@ -639,6 +659,44 @@ mod tests {
         assert!(shown.encode_utf16().count() <= TERMINAL_OUTPUT_TAIL_CHARS);
         assert!(shown.ends_with("x\x1b[0m"));
         assert!(cell.read(None).unwrap().truncated);
+    }
+
+    #[test]
+    fn transient_live_progress_restores_settled_output_after_a_redraw() {
+        let logs = "0123456789abcdef0123\n".repeat(2_800);
+        let progress = "P".repeat(TERMINAL_OUTPUT_TAIL_CHARS);
+        for progress in [progress.clone(), format!("\x1b[31m{progress}\x1b[0m")] {
+            let cell = CommandOutputCell::default();
+            cell.apply(&frame(CommandOutputFrameKind::Replace, &logs, true));
+            let before = cell.read(None).unwrap().revision;
+            cell.apply(&frame(CommandOutputFrameKind::Append, &progress, true));
+            let wide = cell.read(Some(before)).unwrap();
+            assert!(wide.truncated);
+            assert!(cell.text().unwrap().encode_utf16().count() <= TERMINAL_OUTPUT_TAIL_CHARS);
+
+            cell.apply(&frame(
+                CommandOutputFrameKind::Append,
+                "\r\x1b[Kdone\n",
+                true,
+            ));
+            let expected = format!("{logs}done\n");
+            let actual = cell.text().unwrap();
+            assert_eq!(actual.len(), 58_805, "settled logs should reappear");
+            assert_eq!(actual, expected);
+            let restored = cell.read(Some(wide.revision)).unwrap();
+            assert!(
+                restored.reset,
+                "the reader needs its previously hidden blocks"
+            );
+            let visible: String = restored.blocks.iter().map(|block| &*block.text).collect();
+            let live = restored
+                .live
+                .iter()
+                .map(|line| &**line)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(visible + &live, expected);
+        }
     }
 
     #[test]
