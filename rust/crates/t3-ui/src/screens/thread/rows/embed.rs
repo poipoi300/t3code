@@ -9,15 +9,25 @@ use t3_contracts::base_schemas::TurnItemId;
 
 use crate::runtime::Shared;
 
+mod guest;
+
 pub type TimelineRow = Memo<Option<Shared<MessagesTimelineRow>>>;
 
-pub(crate) const fn guest_frames_supported() -> bool {
-    // The pinned NSH WebView has no document-scoped inbound channel or guest credential capability.
-    false
+#[derive(Clone, Copy)]
+pub(crate) struct GuestAvailability(pub Signal<nsh_core::guest::GuestCapabilities>);
+
+pub(crate) fn provide_guest_availability() {
+    let capabilities = signal(nsh_core::guest::GuestCapabilities::default());
+    provide_context(GuestAvailability(capabilities));
+    crate::runtime::tasks::watch(async move {
+        capabilities.set(sandboxed_guest_capabilities().await);
+    });
 }
 
-#[cfg(target_arch = "wasm32")]
-const _: () = assert!(!guest_frames_supported());
+pub(crate) fn html_render_dialog_host() -> Option<AnyElement> {
+    let client = crate::runtime::rt().backend().client()?;
+    Some(guest::html_dialog_host(client))
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct HtmlRenderRow {
@@ -84,23 +94,44 @@ impl McpAppRow {
 }
 
 pub fn html_render_frame(row: TimelineRow, thread: ThreadKey) -> impl IntoElement {
-    dynamic(move || {
-        let _ = row.with(|row| {
+    let request = computed(move || {
+        row.with(|row| {
             row.as_ref()
                 .and_then(|row| HtmlRenderRow::from_row(row, &thread))
-        });
-        None::<AnyElement>
+        })
+    });
+    dynamic(move || {
+        let request = request.get()?;
+        untracked(|| {
+            let client = crate::runtime::rt().backend().client()?;
+            Some(guest::html_render(request, client))
+        })
     })
 }
 
 pub fn mcp_app_frame(row: TimelineRow, conversation: ThreadKey) -> impl IntoElement {
-    dynamic(move || {
-        let _ = row.with(|row| {
-            row.as_ref()
-                .and_then(|row| McpAppRow::from_row(row, &conversation))
-        });
-        None::<AnyElement>
-    })
+    each(
+        move || {
+            row.with(|row| {
+                row.as_ref()
+                    .and_then(|row| McpAppRow::from_row(row, &conversation))
+            })
+            .into_iter()
+            .collect::<Vec<_>>()
+        },
+        |request| {
+            (
+                request.source.environment.0.clone(),
+                request.source.thread.0.clone(),
+                request.item_id.0.clone(),
+                request.app.attachment_id.clone(),
+            )
+        },
+        |row, _| {
+            let client = crate::runtime::rt().backend().client()?;
+            Some(guest::mcp_app(row, client))
+        },
+    )
 }
 
 #[cfg(test)]
@@ -170,7 +201,7 @@ mod tests {
         assert_eq!(html.reference.title, "Settings");
         let resource = serde_json::to_value(html.resource).expect("HTML asset");
         assert_eq!(resource["attachmentId"], "page");
-        assert!(resource.get("renderIntent").is_none());
+        assert_eq!(resource["renderIntent"], "html-render");
         let wrong = Rc::new(MessagesTimelineRow {
             id: "sent".into(),
             created_at: None,

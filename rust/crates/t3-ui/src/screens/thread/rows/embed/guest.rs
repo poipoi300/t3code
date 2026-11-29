@@ -1,0 +1,252 @@
+mod html;
+mod mcp;
+
+use std::collections::BTreeMap;
+
+use nsh_core::{
+    guest::{
+        GuestCapabilities, GuestChannelKind, GuestEvent, GuestGeneration, GuestIngressPolicy,
+        GuestOptions, GuestPermissions, GuestRef,
+    },
+    prelude::*,
+};
+use serde_json::Value;
+use t3_client::mcp_apps::{
+    GUEST_MESSAGE_BURST, GUEST_MESSAGES_PER_SECOND, MAX_MESSAGE_BYTES, MAX_PENDING_REQUESTS,
+};
+
+use crate::{theme::tw, ui::confirm::request_confirm_dialog};
+
+pub(super) use html::{html_dialog_host, html_render};
+pub(super) use mcp::mcp_app;
+
+#[derive(Clone)]
+struct GuestSession {
+    handle: GuestRef,
+    document: Signal<Option<GuestGeneration>>,
+    stopped: Signal<bool>,
+}
+
+impl GuestSession {
+    fn new() -> Self {
+        Self {
+            handle: guest_ref(),
+            document: signal(None),
+            stopped: signal(false),
+        }
+    }
+
+    fn event(&self, event: &GuestEvent) -> bool {
+        let generation = match event {
+            GuestEvent::Load { generation } => *generation,
+            GuestEvent::Message(message) => message.generation,
+            GuestEvent::Terminated { .. } => {
+                self.stopped.set(true);
+                return false;
+            }
+            _ => return false,
+        };
+        self.bind(generation)
+    }
+
+    fn bind(&self, generation: GuestGeneration) -> bool {
+        if !generation.is_first() {
+            self.stopped.set(true);
+            return false;
+        }
+        if self.stopped.get_untracked() {
+            return false;
+        }
+        if self.document.get_untracked() != Some(generation) {
+            self.document.set(Some(generation));
+        }
+        true
+    }
+
+    fn live(&self, generation: GuestGeneration) -> bool {
+        self.stopped.try_get() == Some(false) && self.handle.current() == Some(generation)
+    }
+
+    fn post(&self, generation: GuestGeneration, message: &Value) {
+        if self.live(generation) {
+            let _ = self.handle.post(generation, message.to_string());
+        }
+    }
+}
+
+fn guest_view(session: &GuestSession, src: &str, title: &str, permissions: &str) -> SandboxedGuest {
+    let capabilities = use_context::<super::GuestAvailability>()
+        .map_or_else(GuestCapabilities::default, |capabilities| {
+            capabilities.0.get_untracked()
+        });
+    let mut policy = GuestPermissions::default();
+    policy.forms = false;
+    policy.fullscreen = permissions
+        .split("; ")
+        .any(|permission| permission == "fullscreen");
+    policy.clipboard_write = permissions
+        .split("; ")
+        .any(|permission| permission == "clipboard-write");
+    let mut ingress = GuestIngressPolicy::default();
+    ingress.max_message_bytes = MAX_MESSAGE_BYTES;
+    ingress.burst = GUEST_MESSAGE_BURST as u32;
+    ingress.per_second = GUEST_MESSAGES_PER_SECOND as u32;
+    ingress.max_pending = MAX_PENDING_REQUESTS;
+    let mut options = GuestOptions::default();
+    options.title = title.into();
+    options.permissions = policy;
+    options.shared_credentials = cfg!(target_arch = "wasm32")
+        && capabilities.available
+        && !capabilities.separate_credentials;
+    options.ingress = ingress;
+    sandboxed_guest(src, options)
+        .guest_ref(&session.handle)
+        .app_class(tw("w-full shrink-0"))
+}
+
+fn activated(activation: Option<bool>) -> bool {
+    activation == Some(true)
+}
+
+fn appearance() -> &'static str {
+    if dark() { "dark" } else { "light" }
+}
+
+fn theme_variables() -> BTreeMap<String, String> {
+    let tokens = tokens();
+    let mut values: BTreeMap<_, _> = [
+        ("background", "background"),
+        ("foreground", "foreground"),
+        ("muted", "muted"),
+        ("muted-foreground", "muted-foreground"),
+        ("card", "card"),
+        ("card-foreground", "card-foreground"),
+        ("popover", "popover"),
+        ("popover-foreground", "popover-foreground"),
+        ("secondary", "secondary"),
+        ("secondary-foreground", "secondary-foreground"),
+        ("border", "border"),
+        ("input", "input"),
+        ("ring", "ring"),
+        ("primary", "primary"),
+        ("primary-foreground", "primary-foreground"),
+        ("accent", "primary"),
+        ("accent-foreground", "primary-foreground"),
+        ("accent-surface", "accent"),
+        ("accent-surface-foreground", "accent-foreground"),
+        ("destructive", "destructive"),
+        ("destructive-foreground", "destructive-foreground"),
+        ("destructive-surface", "error-surface"),
+        ("warning", "warning"),
+        ("warning-foreground", "warning-foreground"),
+        ("warning-surface", "warning-surface"),
+        ("success", "success"),
+        ("info", "info"),
+        ("code-background", "code"),
+        ("code-foreground", "code-foreground"),
+        ("chart-1", "primary"),
+    ]
+    .into_iter()
+    .filter_map(|(name, token)| {
+        tokens
+            .color(token)
+            .map(|value| (format!("--{name}"), color(value).to_string()))
+    })
+    .collect();
+    let charts = if dark() {
+        ["#2dd4bf", "#fbbf24", "#c084fc", "#fb7185", "#a3e635"]
+    } else {
+        ["#0d9488", "#d97706", "#9333ea", "#e11d48", "#65a30d"]
+    };
+    values.extend(
+        charts
+            .into_iter()
+            .enumerate()
+            .map(|(i, value)| (format!("--chart-{}", i + 2), value.into())),
+    );
+    values.extend([
+        (
+            "--font-sans".into(),
+            r#"-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif"#.into(),
+        ),
+        (
+            "--font-mono".into(),
+            r#""SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace"#.into(),
+        ),
+        ("--radius".into(), "0.625rem".into()),
+        (
+            "--success-foreground".into(),
+            (if dark() { "#34d399" } else { "#047857" }).into(),
+        ),
+        (
+            "--info-foreground".into(),
+            (if dark() { "#60a5fa" } else { "#1d4ed8" }).into(),
+        ),
+    ]);
+    values
+}
+
+async fn ask(message: String) -> bool {
+    match request_confirm_dialog(message, None) {
+        Some(answer) => answer.await,
+        None => false,
+    }
+}
+
+fn unavailable(title: String) -> impl IntoElement {
+    text(SharedString::from(format!("Unable to load {title}")))
+        .app_class(tw("px-3 py-2 text-xs text-muted-foreground"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::guest::GuestTermination;
+    use nsh_engine::{EngineConfig, Root};
+    use nsh_testing::Headless;
+
+    #[component]
+    fn DocumentProbe() -> impl IntoElement {
+        let state = GuestSession::new();
+        let first = GuestGeneration::from_raw(1);
+        let next = GuestGeneration::from_raw(2);
+        // Both Message and Load bind the same generation before dispatch.
+        assert!(state.bind(first));
+        assert_eq!(state.document.get_untracked(), Some(first));
+        assert!(state.event(&GuestEvent::Load { generation: first }));
+        assert!(!state.event(&GuestEvent::Load { generation: next }));
+        assert!(!state.bind(first));
+
+        let coalesced = GuestSession::new();
+        assert!(!coalesced.event(&GuestEvent::Load { generation: next }));
+        assert!(coalesced.stopped.get_untracked());
+
+        let terminated = GuestSession::new();
+        assert!(!terminated.event(&GuestEvent::Terminated {
+            generation: None,
+            reason: GuestTermination::Unsupported,
+        }));
+        assert!(terminated.stopped.get_untracked());
+        text(SharedString::from("Guest probe finished"))
+    }
+
+    #[test]
+    fn first_document_messages_can_precede_load_and_later_documents_stop_the_mount() {
+        let mut registry = Registry::new();
+        registry.register::<DocumentProbe>();
+        let mut app = Headless::start(EngineConfig {
+            ui_sets: vec![registry],
+            ..EngineConfig::new(Root::of::<DocumentProbe>())
+        })
+        .expect("document probe starts");
+        app.wait_for("text:Guest probe finished")
+            .expect("event assertions passed");
+    }
+
+    #[test]
+    fn missing_engine_activation_disallows_privileged_effects_even_if_the_frame_has_focus() {
+        assert!(!activated(None));
+        assert!(!activated(Some(false)));
+        assert!(activated(Some(true)));
+    }
+}

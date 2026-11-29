@@ -24,10 +24,13 @@ use crate::screens::thread::rows::approval::{
 };
 use crate::screens::thread::rows::assistant::{
     AssistantRowContext, AssistantRowsState, assistant_message_meta, assistant_meta_timeline_row,
-    assistant_row, assistant_status_badge, assistant_timeline_row, sent_message_timeline_row,
-    should_preserve_assistant_line_breaks,
+    assistant_row, assistant_status_badge, assistant_timeline_row, html_render_timeline_row,
+    mcp_app_timeline_row, sent_message_timeline_row, should_preserve_assistant_line_breaks,
 };
-use crate::screens::thread::rows::embed::guest_frames_supported;
+use crate::screens::thread::rows::embed::{
+    GuestAvailability, html_render_dialog_host, html_render_frame, mcp_app_frame,
+    provide_guest_availability,
+};
 use crate::screens::thread::rows::events::{EventRowContext, v2_event_timeline_row};
 use crate::screens::thread::rows::groups::{WorkGroupsContext, work_group_timeline_row};
 use crate::screens::thread::rows::plan::{PlanContext, proposed_plan_timeline_row};
@@ -730,6 +733,11 @@ fn reconcile_pending(key: ThreadKey, pending: PendingMessages) -> PendingMessage
 }
 
 pub fn messages_timeline(rows: TimelineRows, options: BlockListOptions) -> impl IntoElement {
+    provide_guest_availability();
+    let expanded_html = options
+        .thread
+        .as_ref()
+        .and_then(|_| html_render_dialog_host());
     let state = options.state;
     let mut thread = options.thread.clone();
     if let Some(context) = &mut thread
@@ -887,6 +895,7 @@ pub fn messages_timeline(rows: TimelineRows, options: BlockListOptions) -> impl 
         .selectable(true)
         .app_class(tw("relative"))
         .child(list)
+        .child(expanded_html)
         .child(find.map(thread_find_bar))
 }
 
@@ -931,10 +940,10 @@ fn kind_of(row: &MessagesTimelineRow) -> RowKind {
     }
 }
 
-fn unrendered(kind: RowKind) -> bool {
+fn unrendered(kind: RowKind, guests: impl FnOnce() -> bool) -> bool {
     match kind {
         RowKind::WorktreeSetup | RowKind::ContextCompaction => true,
-        RowKind::HtmlRender | RowKind::McpApp => !guest_frames_supported(),
+        RowKind::HtmlRender | RowKind::McpApp => !guests(),
         _ => false,
     }
 }
@@ -943,6 +952,7 @@ fn timeline_row_content(
     cell: ReadSignal<BlockCell>,
     options: BlockListOptions,
 ) -> impl IntoElement {
+    let guests = use_context::<GuestAvailability>();
     let row = computed(move || Some(cell.with(|cell| cell.row.clone())));
     let row_kind = computed(move || row.with(|row| row.as_ref().map(|row| kind_of(row))));
     let leaf = computed(move || cell.with(|cell| cell.leaf.clone()));
@@ -972,7 +982,9 @@ fn timeline_row_content(
     });
     dynamic(move || {
         let row_kind = row_kind.get()?;
-        if unrendered(row_kind) {
+        if unrendered(row_kind, || {
+            guests.is_some_and(|availability| availability.0.get().available)
+        }) {
             return None;
         }
         let kind = kind.get();
@@ -1175,7 +1187,15 @@ fn standalone_row(
             || view().into_element(),
             |context| viewed_images_timeline_row(row, context.viewed_images).into_element(),
         ),
-        RowKind::ContextCompaction | RowKind::HtmlRender | RowKind::McpApp => view().into_element(),
+        RowKind::ContextCompaction => view().into_element(),
+        RowKind::HtmlRender => options.thread.map_or_else(
+            || view().into_element(),
+            |context| html_render_timeline_row(html_render_frame(row, context.key)).into_element(),
+        ),
+        RowKind::McpApp => options.thread.map_or_else(
+            || view().into_element(),
+            |context| mcp_app_timeline_row(mcp_app_frame(row, context.key)).into_element(),
+        ),
     }
 }
 
@@ -1328,8 +1348,10 @@ mod guest_policy_tests {
     use super::{RowKind, unrendered};
 
     #[test]
-    fn both_guest_rows_are_hidden_with_the_pinned_engine() {
-        assert!(unrendered(RowKind::HtmlRender));
-        assert!(unrendered(RowKind::McpApp));
+    fn both_guest_rows_follow_the_guest_capability() {
+        for kind in [RowKind::HtmlRender, RowKind::McpApp] {
+            assert!(unrendered(kind, || false));
+            assert!(!unrendered(kind, || true));
+        }
     }
 }
