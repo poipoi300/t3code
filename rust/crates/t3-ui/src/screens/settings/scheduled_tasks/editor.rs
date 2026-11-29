@@ -1,0 +1,1363 @@
+use std::{collections::BTreeSet, rc::Rc};
+
+use nsh_core::prelude::*;
+use t3_client::{
+    composition::ScheduledTaskAction,
+    services::settings::{
+        scope::settings_scope_environment_label, scoped::resolve_project_settings,
+    },
+    types::{EnvironmentId, ProjectId, ThreadId},
+};
+use t3_contracts::{
+    base_schemas::TrimmedNonEmptyString,
+    model_selection::ModelSelection,
+    orchestration_project::OrchestrationProjectShell,
+    orchestration_v2::{
+        OrchestrationV2ThreadLaunchWorkspaceStrategy as Workspace, OrchestrationV2ThreadShell,
+        ThreadLaunchWorkspaceStrategyExistingWorktree, ThreadLaunchWorkspaceStrategyRoot,
+        ThreadLaunchWorkspaceStrategyWorktree,
+    },
+    provider_policy::{ProviderInteractionMode, RuntimeMode},
+    scheduled_task::*,
+    server::{ServerConfig, ServerProviderAuthStatus, ServerProviderAvailability},
+};
+
+use super::{EditorTarget, Services, observe};
+use crate::{
+    i18n::{Text, t},
+    screens::settings::shell::{SettingsContext, region},
+    theme::tw,
+    ui::{
+        button::{ButtonContent, ButtonSize, ButtonVariant, button},
+        dialog::{
+            PopupOptions, dialog, dialog_description, dialog_footer, dialog_header, dialog_panel,
+            dialog_popup, dialog_title,
+        },
+        select::{SelectItem, SelectProps, Size, Value, select},
+        switch::{ControlState, SwitchSize, switch},
+    },
+};
+
+pub(super) const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+type Options = Vec<(String, String)>;
+
+#[derive(Clone, PartialEq)]
+struct Catalog {
+    config: Option<Rc<ServerConfig>>,
+    projects: Vec<OrchestrationProjectShell>,
+    threads: Vec<OrchestrationV2ThreadShell>,
+}
+
+impl Catalog {
+    fn options(&self, current: Option<&ModelSelection>) -> Vec<(ModelSelection, String, bool)> {
+        let mut result: Vec<_> = self
+            .config
+            .iter()
+            .flat_map(|config| &config.providers.0)
+            .filter(|provider| {
+                provider.enabled
+                    && provider.installed
+                    && provider.auth.status != ServerProviderAuthStatus::Unauthenticated
+                    && provider.availability != Some(Some(ServerProviderAvailability::Unavailable))
+            })
+            .flat_map(|provider| {
+                provider
+                    .models
+                    .iter()
+                    .filter(|model| model.is_legacy != Some(Some(true)))
+                    .map(|model| {
+                        (
+                            ModelSelection {
+                                instance_id: provider.instance_id.clone(),
+                                model: model.slug.0.clone(),
+                                options: None,
+                            },
+                            format!(
+                                "{} · {}",
+                                provider
+                                    .display_name
+                                    .as_ref()
+                                    .and_then(Option::as_ref)
+                                    .map_or(provider.instance_id.0.as_str(), |name| name
+                                        .0
+                                        .as_str(),),
+                                model.name.0
+                            ),
+                            model.is_default == Some(Some(true)),
+                        )
+                    })
+            })
+            .collect();
+        if let Some(current) = current
+            && !result
+                .iter()
+                .any(|(model, _, _)| model_key(model) == model_key(current))
+        {
+            result.push((
+                current.clone(),
+                format!("{} · {}", current.instance_id.0, current.model),
+                false,
+            ));
+        }
+        result
+    }
+
+    fn default_model(&self, project: &ProjectId) -> Option<ModelSelection> {
+        let config = self.config.as_ref()?;
+        let settings = Rc::new(config.settings.clone());
+        let effective = resolve_project_settings(&settings, Some(project));
+        let models = self.options(None);
+        for candidate in [
+            effective.settings.default_model_selection.as_ref(),
+            settings.default_model_selection.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if models
+                .iter()
+                .any(|(model, _, _)| model_key(model) == model_key(candidate))
+            {
+                return Some(candidate.clone());
+            }
+        }
+        models
+            .iter()
+            .find(|(_, _, default)| *default)
+            .or_else(|| models.first())
+            .map(|(model, _, _)| model.clone())
+    }
+}
+
+fn model_key(model: &ModelSelection) -> String {
+    format!("{}:{}", model.instance_id.0, model.model)
+}
+
+#[derive(Clone, Copy)]
+struct Draft {
+    title: Signal<String>,
+    prompt: Signal<String>,
+    enabled: Signal<bool>,
+    project: Signal<String>,
+    model: Signal<String>,
+    thread: Signal<String>,
+    destination: Signal<String>,
+    workspace: Signal<String>,
+    base_ref: Signal<String>,
+    start_from_origin: Signal<bool>,
+    checkout: Signal<String>,
+    schedule: Signal<String>,
+    interval: Signal<String>,
+    clock: Signal<String>,
+    weekdays: Signal<BTreeSet<i64>>,
+    run_at: Signal<String>,
+    webhook: WebhookDraft,
+}
+
+#[derive(Clone, Copy)]
+struct WebhookDraft {
+    signature: Signal<bool>,
+    header: Signal<String>,
+    encoding: Signal<String>,
+    prefix: Signal<String>,
+    secret: Signal<String>,
+    age: Signal<String>,
+    replay: Signal<String>,
+    coalesce: Signal<String>,
+    window: Signal<String>,
+    filters: Signal<String>,
+}
+
+impl Draft {
+    fn new(task: Option<&ScheduledTask>) -> Self {
+        let schedule = task.map(|task| &task.schedule);
+        let workspace = task.map(|task| &task.workspace_strategy);
+        Self {
+            title: signal(task.map_or_else(String::new, |task| task.title.0.clone())),
+            prompt: signal(task.map_or_else(String::new, |task| task.prompt.0.clone())),
+            enabled: signal(task.is_none_or(|task| task.enabled)),
+            project: signal(task.map_or_else(String::new, |task| task.project_id.0.clone())),
+            model: signal(task.map_or_else(String::new, |task| model_key(&task.model_selection))),
+            thread: signal(
+                task.and_then(|task| task.thread_id.as_ref())
+                    .map_or_else(String::new, |id| id.0.clone()),
+            ),
+            destination: signal(
+                match task
+                    .map(thread_mode)
+                    .unwrap_or(ScheduledTaskThreadMode::NewThread)
+                {
+                    ScheduledTaskThreadMode::NewThread => "new",
+                    ScheduledTaskThreadMode::Continue => "continue",
+                    ScheduledTaskThreadMode::FreshSession => "fresh",
+                }
+                .into(),
+            ),
+            workspace: signal(
+                match workspace {
+                    Some(Workspace::Root(_)) => "root",
+                    Some(Workspace::ExistingWorktree(_)) => "existing",
+                    _ => "worktree",
+                }
+                .into(),
+            ),
+            base_ref: signal(match workspace {
+                Some(Workspace::Worktree(worktree)) => worktree.base_ref.0.clone(),
+                _ => "main".into(),
+            }),
+            start_from_origin: signal(match workspace {
+                Some(Workspace::Worktree(worktree)) => {
+                    worktree.start_from_origin == Some(Some(true))
+                }
+                _ => true,
+            }),
+            checkout: signal(match workspace {
+                Some(Workspace::ExistingWorktree(worktree)) => worktree.worktree_path.0.clone(),
+                _ => String::new(),
+            }),
+            schedule: signal(
+                match schedule {
+                    Some(ScheduledTaskSchedule::Interval(_)) => "interval",
+                    Some(ScheduledTaskSchedule::Once(_)) => "once",
+                    Some(ScheduledTaskSchedule::Webhook(_)) => "webhook",
+                    _ => "fixed",
+                }
+                .into(),
+            ),
+            interval: signal(match schedule {
+                Some(ScheduledTaskSchedule::Interval(interval)) => {
+                    (interval.every_ms as f64 / 60_000.0).max(1.0).to_string()
+                }
+                _ => "15".into(),
+            }),
+            clock: signal(match schedule {
+                Some(ScheduledTaskSchedule::FixedTime(fixed)) => {
+                    format!("{:0>5}", fixed.time_of_day.0)
+                }
+                _ => "09:00".into(),
+            }),
+            weekdays: signal(match schedule {
+                Some(ScheduledTaskSchedule::FixedTime(fixed)) => fixed
+                    .weekdays
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .filter(|days| !days.is_empty())
+                    .map_or_else(|| (0..7).collect(), |days| days.iter().copied().collect()),
+                _ => (1..6).collect(),
+            }),
+            run_at: signal(match schedule {
+                Some(ScheduledTaskSchedule::Once(once)) => once.run_at.0.clone(),
+                _ => String::new(),
+            }),
+            webhook: WebhookDraft::new(match schedule {
+                Some(ScheduledTaskSchedule::Webhook(webhook)) => Some(webhook),
+                _ => None,
+            }),
+        }
+    }
+
+    fn unbind(self) {
+        if self.thread.get_untracked().is_empty() {
+            return;
+        }
+        self.thread.set(String::new());
+        if self
+            .workspace
+            .with_untracked(|workspace| workspace == "root")
+        {
+            self.workspace.set("worktree".into());
+            self.start_from_origin.set(true);
+        }
+    }
+
+    fn workspace(self, task: Option<&ScheduledTask>) -> Result<Workspace, &'static str> {
+        let branch = task.and_then(|task| match &task.workspace_strategy {
+            Workspace::Root(root) => root.branch.clone(),
+            Workspace::ExistingWorktree(worktree) => worktree.branch.clone(),
+            Workspace::Worktree(worktree) => worktree.branch.clone(),
+        });
+        Ok(match self.workspace.get_untracked().as_str() {
+            "root" => Workspace::Root(Box::new(ThreadLaunchWorkspaceStrategyRoot { branch })),
+            "existing" => Workspace::ExistingWorktree(Box::new(
+                ThreadLaunchWorkspaceStrategyExistingWorktree {
+                    worktree_path: nonempty(&self.checkout.get_untracked())
+                        .ok_or("Enter the checkout path.")?,
+                    branch,
+                },
+            )),
+            _ => Workspace::Worktree(Box::new(ThreadLaunchWorkspaceStrategyWorktree {
+                base_ref: nonempty(&self.base_ref.get_untracked())
+                    .unwrap_or_else(|| TrimmedNonEmptyString("main".into())),
+                branch,
+                start_from_origin: Some(Some(self.start_from_origin.get_untracked())),
+            })),
+        })
+    }
+
+    fn schedule(
+        self,
+        task: Option<&ScheduledTask>,
+        catalog: &Catalog,
+    ) -> Result<ScheduledTaskUpsertSchedule, &'static str> {
+        Ok(match self.schedule.get_untracked().as_str() {
+            "interval" => {
+                let ms = self
+                    .interval
+                    .get_untracked()
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .map(|minutes| (minutes * 60_000.0).round())
+                    .filter(|&ms| (60_000.0..=9_007_199_254_740_991.0).contains(&ms))
+                    .ok_or("Enter an interval of at least one minute.")?;
+                ScheduledTaskUpsertSchedule::Interval(Box::new(ScheduledTaskScheduleInterval {
+                    every_ms: ms as i64,
+                }))
+            }
+            "once" => {
+                if !offers_once(catalog, task) {
+                    return Err("This environment does not support one-time schedules.");
+                }
+                let run_at = nonempty(&self.run_at.get_untracked())
+                    .filter(|date| t3_client::time::epoch_ms(&date.0).is_some())
+                    .ok_or("Enter a date and time with a time zone offset.")?;
+                ScheduledTaskUpsertSchedule::Once(Box::new(ScheduledTaskScheduleOnce { run_at }))
+            }
+            "webhook" => {
+                if webhook_denied(catalog) {
+                    return Err("This environment's policy blocks webhook tasks.");
+                }
+                ScheduledTaskUpsertSchedule::Webhook(Box::new(self.webhook.schedule(task)?))
+            }
+            _ => {
+                let time = self.clock.get_untracked();
+                let (hour, minute) = time
+                    .trim()
+                    .split_once(':')
+                    .and_then(|(hour, minute)| {
+                        Some((hour.parse::<u8>().ok()?, minute.parse::<u8>().ok()?))
+                    })
+                    .filter(|&(hour, minute)| hour < 24 && minute < 60)
+                    .ok_or("Enter a time of day in HH:MM format.")?;
+                let days = self.weekdays.get_untracked();
+                ScheduledTaskUpsertSchedule::FixedTime(Box::new(ScheduledTaskScheduleFixedTime {
+                    time_of_day: TrimmedNonEmptyString(format!("{hour:02}:{minute:02}")),
+                    weekdays: (!days.is_empty() && days.len() < 7)
+                        .then(|| Some(days.into_iter().collect())),
+                }))
+            }
+        })
+    }
+}
+
+impl WebhookDraft {
+    fn new(schedule: Option<&ScheduledTaskScheduleWebhook>) -> Self {
+        let signature = schedule.and_then(|schedule| schedule.signature.as_ref());
+        let dedupe = schedule.and_then(|schedule| schedule.dedupe.as_ref()?.as_ref());
+        Self {
+            signature: signal(signature.is_some()),
+            header: signal(signature.map_or_else(
+                || "x-hub-signature-256".into(),
+                |signature| signature.header.0.clone(),
+            )),
+            encoding: signal(
+                if signature.is_some_and(|signature| {
+                    signature.encoding == ScheduledTaskWebhookSignatureEncoding::Base64
+                }) {
+                    "base64"
+                } else {
+                    "hex"
+                }
+                .into(),
+            ),
+            prefix: signal(
+                signature.map_or_else(|| "sha256=".into(), |signature| signature.prefix.clone()),
+            ),
+            secret: signal(String::new()),
+            age: signal(
+                schedule
+                    .and_then(|schedule| schedule.max_delivery_age_minutes.flatten())
+                    .map_or_else(String::new, |age| age.to_string()),
+            ),
+            replay: signal(
+                dedupe
+                    .and_then(|dedupe| dedupe.replay_key.clone().flatten())
+                    .unwrap_or_default(),
+            ),
+            coalesce: signal(
+                dedupe
+                    .and_then(|dedupe| dedupe.coalesce_key.clone().flatten())
+                    .unwrap_or_default(),
+            ),
+            window: signal(
+                dedupe
+                    .and_then(|dedupe| dedupe.coalesce_window_seconds.flatten())
+                    .map_or_else(String::new, |seconds| seconds.to_string()),
+            ),
+            filters: signal(
+                schedule
+                    .and_then(|schedule| schedule.filters.as_ref()?.as_ref())
+                    .and_then(|filters| serde_json::to_string_pretty(filters).ok())
+                    .unwrap_or_default(),
+            ),
+        }
+    }
+
+    fn schedule(
+        self,
+        task: Option<&ScheduledTask>,
+    ) -> Result<ScheduledTaskUpsertScheduleWebhook, &'static str> {
+        let signature = if self.signature.get_untracked() {
+            let header =
+                nonempty(&self.header.get_untracked()).ok_or("Enter the signature header.")?;
+            let secret = nonempty(&self.secret.get_untracked());
+            if secret.is_none()
+                && !task.is_some_and(|task| {
+                    task.webhook
+                        .as_ref()
+                        .and_then(Option::as_ref)
+                        .is_some_and(|endpoint| endpoint.has_secret)
+                })
+            {
+                return Err("Enter a signing secret.");
+            }
+            let encoding = if self.encoding.with_untracked(|value| value == "base64") {
+                ScheduledTaskWebhookSignatureEncoding::Base64
+            } else {
+                ScheduledTaskWebhookSignatureEncoding::Hex
+            };
+            Some(ScheduledTaskUpsertScheduleWebhookSignature {
+                header,
+                encoding,
+                prefix: self.prefix.get_untracked(),
+                secret: secret.map(Some),
+                secret_ref: None,
+            })
+        } else {
+            None
+        };
+        let age = integer(self.age, 1, MAX_WEBHOOK_DELIVERY_AGE_MINUTES)
+            .map_err(|()| "Enter a valid maximum delivery age in whole minutes.")?;
+        let window = integer(self.window, 10, 3600)
+            .map_err(|()| "Enter a coalesce window between 10 and 3600 seconds.")?;
+        let filters = self.filters.get_untracked();
+        let saved_filters = task.and_then(|task| match &task.schedule {
+            ScheduledTaskSchedule::Webhook(schedule) => schedule.filters.as_ref()?.as_ref(),
+            _ => None,
+        });
+        let filters = if filters.trim().is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str::<ScheduledTaskWebhookFilters>(&filters)
+                .map_err(|_| "Enter a JSON array of valid webhook filters.")?
+        };
+        Ok(ScheduledTaskUpsertScheduleWebhook {
+            signature: Some(signature),
+            max_delivery_age_minutes: Some(age),
+            dedupe: Some(Some(ScheduledTaskWebhookDedupe {
+                replay_key: nonempty(&self.replay.get_untracked()).map(|value| Some(value.0)),
+                coalesce_key: nonempty(&self.coalesce.get_untracked()).map(|value| Some(value.0)),
+                coalesce_window_seconds: window.map(Some),
+            })),
+            filters: (saved_filters.map(Vec::as_slice).unwrap_or_default() != filters.as_slice())
+                .then_some(Some(filters)),
+        })
+    }
+}
+
+fn nonempty(value: &str) -> Option<TrimmedNonEmptyString> {
+    let value = t3_contracts::wire::trim_js(value);
+    (!value.is_empty()).then(|| TrimmedNonEmptyString(value.into()))
+}
+
+fn integer(value: Signal<String>, min: i64, max: i64) -> Result<Option<i64>, ()> {
+    let value = value.get_untracked();
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let value = value.parse().map_err(|_| ())?;
+    (min..=max)
+        .contains(&value)
+        .then_some(Some(value))
+        .ok_or(())
+}
+
+fn thread_mode(task: &ScheduledTask) -> ScheduledTaskThreadMode {
+    task.thread_mode.clone().flatten().unwrap_or_else(|| {
+        if task.thread_id.is_some() {
+            ScheduledTaskThreadMode::Continue
+        } else {
+            ScheduledTaskThreadMode::NewThread
+        }
+    })
+}
+
+fn offers_once(catalog: &Catalog, task: Option<&ScheduledTask>) -> bool {
+    catalog
+        .config
+        .as_ref()
+        .is_some_and(|config| config.environment.capabilities.one_time_schedules == Some(true))
+        || task.is_some_and(|task| matches!(task.schedule, ScheduledTaskSchedule::Once(_)))
+}
+
+fn offers_thread_modes(catalog: &Catalog) -> bool {
+    catalog.config.as_ref().is_some_and(|config| {
+        config.environment.capabilities.scheduled_task_thread_modes == Some(true)
+    })
+}
+
+fn webhook_denied(catalog: &Catalog) -> bool {
+    catalog.config.as_ref().and_then(|config| {
+        config
+            .managed_policy
+            .as_ref()?
+            .limits
+            .as_ref()?
+            .webhook_tasks
+    }) == Some(false)
+}
+
+fn catalog(
+    context: SettingsContext,
+    service: Stored<Services>,
+    environment: &EnvironmentId,
+    current: Option<&ScheduledTask>,
+) -> Catalog {
+    let view = context.view();
+    let selected = view.as_ref().and_then(|view| {
+        view.selected
+            .connected
+            .iter()
+            .find(|entry| &entry.environment_id == environment)
+    });
+    let store = service.with(|service| service.0.store());
+    let snapshot = store.snapshot();
+    let shell = snapshot
+        .environments
+        .get(environment)
+        .and_then(|entry| entry.shell.snapshot.as_ref());
+    let mut projects = shell
+        .iter()
+        .flat_map(|shell| &shell.projects)
+        .filter(|project| {
+            view.as_ref().is_some_and(|view| {
+                view.scope.contains_project(environment, &project.id)
+                    && (project
+                        .archived_at
+                        .as_ref()
+                        .and_then(Option::as_ref)
+                        .is_none()
+                        || view.scope.is_project_scope()
+                        || current.is_some_and(|task| task.project_id == project.id))
+            })
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    projects.sort_by_key(|project| {
+        (
+            project
+                .archived_at
+                .as_ref()
+                .and_then(Option::as_ref)
+                .is_some(),
+            project
+                .pinned_at
+                .as_ref()
+                .and_then(Option::as_ref)
+                .is_none(),
+        )
+    });
+    let mut threads = shell
+        .iter()
+        .flat_map(|shell| &shell.threads)
+        .filter(|thread| {
+            thread.archived_at.is_none()
+                && !t3_client::view_logic::shell::sidebar::is_hidden_thread(&thread.lineage)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    threads.sort_by(|left, right| {
+        right
+            .updated_at
+            .0
+            .cmp(&left.updated_at.0)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    Catalog {
+        config: selected.and_then(|entry| entry.config.clone()),
+        projects,
+        threads,
+    }
+}
+
+pub(super) fn screen(
+    context: SettingsContext,
+    service: Stored<Services>,
+    target: EditorTarget,
+    close: impl Fn() + Copy + 'static,
+) -> AnyElement {
+    let draft = Draft::new(target.task.as_deref());
+    let task = stored(target.task);
+    let environment = signal(target.environment);
+    let editing = task.get().is_some();
+    let saving = signal(false);
+    let error = signal(None::<Text>);
+    let open = signal(true);
+    let machine_context = computed(move || {
+        let id = environment.get();
+        task.with(|task| catalog(context, service, &id, task.as_deref()))
+    });
+    let query = signal(None);
+    let lease = region(
+        move || environment.get(),
+        move |id| {
+            let data = observe(service.with(|service| service.0.tasks(&id)));
+            effect(move || query.set(Some(data.get())));
+            view()
+        },
+    );
+    let project = computed(move || {
+        let current = draft.project.get();
+        let catalog = machine_context.get();
+        let project = if current.is_empty() {
+            catalog.projects.first()
+        } else {
+            catalog
+                .projects
+                .iter()
+                .find(|project| project.id.0 == current)
+        };
+        project.map(|project| project.id.clone())
+    });
+    let model = computed(move || {
+        let id = draft.model.get();
+        let source = task.get().map(|task| task.model_selection.clone());
+        if let Some(source) = source.as_ref().filter(|source| model_key(source) == id) {
+            return Some(source.clone());
+        }
+        let catalog = machine_context.get();
+        catalog
+            .options(source.as_ref())
+            .into_iter()
+            .find(|(selection, _, _)| model_key(selection) == id)
+            .map(|(selection, _, _)| selection)
+            .or_else(|| catalog.default_model(&project.get()?))
+    });
+    let disabled = move || {
+        let id = environment.get();
+        saving.get()
+            || machine_context.get().config.is_none()
+            || !service.with(|service| service.0.can_manage_tasks(&id))
+            || query.with(|query| {
+                query.as_ref().is_none_or(|query| {
+                    query.error.is_some()
+                        || query.value.as_ref().is_none_or(|value| {
+                            task.with(|task| {
+                                task.as_ref().is_some_and(|task| {
+                                    !value.tasks.iter().any(|current| current.id == task.id)
+                                })
+                            })
+                        })
+                })
+            })
+    };
+    let submit = move || {
+        if disabled() {
+            return;
+        }
+        let id = environment.get_untracked();
+        let catalog = machine_context.get_untracked();
+        let source = service.with(|service| service.0.source());
+        let task = task.get();
+        let request: Result<_, &'static str> = (|| {
+            let query = query.get_untracked().and_then(|query| query.value);
+            let live_task = task
+                .as_ref()
+                .and_then(|task| query.as_ref()?.tasks.iter().find(|row| row.id == task.id));
+            let title = nonempty(&draft.title.get_untracked()).ok_or("Enter a title.")?;
+            let prompt = nonempty(&draft.prompt.get_untracked()).ok_or("Enter a prompt.")?;
+            let project_id = project.get_untracked().ok_or("Choose a project.")?;
+            let model_selection = model.get_untracked().ok_or("Choose a model.")?;
+            let thread_mode = match draft.destination.get_untracked().as_str() {
+                "continue" => ScheduledTaskThreadMode::Continue,
+                "fresh" => ScheduledTaskThreadMode::FreshSession,
+                _ => ScheduledTaskThreadMode::NewThread,
+            };
+            let thread_id = match thread_mode {
+                ScheduledTaskThreadMode::NewThread if offers_thread_modes(&catalog) => None,
+                _ => nonempty(&draft.thread.get_untracked()).map(|id| ThreadId(id.0)),
+            };
+            let mode = task
+                .as_ref()
+                .map_or(RuntimeMode::FullAccess, |task| task.runtime_mode);
+            let ceiling = catalog.config.as_ref().and_then(|config| {
+                config
+                    .managed_policy
+                    .as_ref()?
+                    .limits
+                    .as_ref()?
+                    .max_runtime_mode
+            });
+            let runtime_mode = ceiling
+                .filter(|ceiling| runtime_rank(*ceiling) < runtime_rank(mode))
+                .unwrap_or(mode);
+            Ok(ScheduledTaskUpsertInput {
+                id: task.as_ref().map(|task| Some(task.id.clone())),
+                require_existing: task.as_ref().map(|_| Some(true)),
+                command_id: None,
+                title,
+                prompt,
+                enabled: draft.enabled.get_untracked(),
+                schedule: draft.schedule(live_task, &catalog)?,
+                project_id,
+                thread_id: Some(thread_id),
+                thread_mode: offers_thread_modes(&catalog).then_some(Some(thread_mode)),
+                workspace_strategy: draft.workspace(task.as_deref())?,
+                model_selection,
+                runtime_mode,
+                interaction_mode: task
+                    .as_ref()
+                    .map_or(ProviderInteractionMode::Default, |task| {
+                        task.interaction_mode
+                    }),
+                created_by: None,
+                creation_source: Some(Some(source)),
+            })
+        })();
+        let input = match request {
+            Ok(input) => input,
+            Err(reason) => {
+                error.set(Some(Text::from(reason)));
+                return;
+            }
+        };
+        saving.set(true);
+        error.set(None);
+        let call = service.with(|service| {
+            service
+                .0
+                .task_action(id, ScheduledTaskAction::Save(Box::new(input)))
+        });
+        context.spawn(async move {
+            let result = call.await;
+            if !saving.try_set(false) {
+                return;
+            }
+            match result {
+                Ok(()) => {
+                    if open.try_set(false) {
+                        close();
+                    }
+                }
+                Err(reason) => {
+                    let _ = error.try_set(Some(Text::content(reason.to_string())));
+                }
+            }
+        });
+    };
+    let form = move || {
+        let connected = region(
+            move || {
+                context
+                    .view()
+                    .map(|view| {
+                        view.selected
+                            .connected
+                            .iter()
+                            .filter(|entry| {
+                                service.with(|service| {
+                                    service.0.can_manage_tasks(&entry.environment_id)
+                                })
+                            })
+                            .map(|entry| {
+                                (
+                                    entry.environment_id.0.clone(),
+                                    settings_scope_environment_label(entry, &view.all_environments),
+                                )
+                            })
+                            .collect::<Options>()
+                    })
+                    .unwrap_or_default()
+            },
+            move |options| {
+                picker(
+                    "Runs on",
+                    options,
+                    move || environment.get().0,
+                    move || editing || saving.get(),
+                    move |next| {
+                        draft.unbind();
+                        draft.project.set(String::new());
+                        draft.model.set(String::new());
+                        draft.base_ref.set("main".into());
+                        draft.checkout.set(String::new());
+                        draft.start_from_origin.set(true);
+                        query.set(None);
+                        environment.set(EnvironmentId(next));
+                    },
+                )
+            },
+        );
+        let project_picker = region(
+            move || {
+                machine_context
+                    .get()
+                    .projects
+                    .iter()
+                    .map(|p| (p.id.0.clone(), p.title.0.clone()))
+                    .collect::<Options>()
+            },
+            move |options| {
+                picker(
+                    "Project",
+                    options,
+                    move || project.get().map_or_else(String::new, |p| p.0),
+                    move || saving.get(),
+                    move |next| {
+                        if draft.project.with_untracked(|old| old != &next) {
+                            draft.unbind();
+                            draft.project.set(next);
+                        }
+                    },
+                )
+            },
+        );
+        let model_picker = region(
+            move || {
+                let task = task.get();
+                machine_context
+                    .get()
+                    .options(task.as_ref().map(|task| &task.model_selection))
+                    .into_iter()
+                    .map(|(selection, label, _)| (model_key(&selection), label))
+                    .collect::<Options>()
+            },
+            move |options| {
+                picker(
+                    "Model",
+                    options,
+                    move || {
+                        model
+                            .get()
+                            .map_or_else(String::new, |model| model_key(&model))
+                    },
+                    move || saving.get(),
+                    move |next| draft.model.set(next),
+                )
+            },
+        );
+        view()
+            .app_class(tw("flex flex-col gap-4"))
+            .child(text_field("Title", draft.title, saving, false))
+            .child(text_field("Prompt", draft.prompt, saving, true))
+            .child(connected)
+            .child(project_picker)
+            .child(schedule_fields(draft, task, machine_context, saving))
+            .child(destination_fields(draft, machine_context, project, saving))
+            .child(workspace_fields(draft, saving))
+            .child(model_picker)
+            .child(setting_switch("Enabled", draft.enabled, saving))
+            .child(region(
+                move || machine_context.get().config.is_none(),
+                |disconnected| {
+                    disconnected.then(|| {
+                        text(t("Reconnect this environment before saving."))
+                            .app_class(tw("text-sm text-destructive"))
+                    })
+                },
+            ))
+            .child(region(
+                move || {
+                    task.with(|task| {
+                        task.as_ref().is_some_and(|task| {
+                            query.with(|query| {
+                                query
+                                    .as_ref()
+                                    .and_then(|query| query.value.as_ref())
+                                    .is_some_and(|data| {
+                                        !data.tasks.iter().any(|current| current.id == task.id)
+                                    })
+                            })
+                        })
+                    })
+                },
+                |missing| {
+                    missing.then(|| {
+                        text(t("This task is no longer available."))
+                            .app_class(tw("text-sm text-destructive"))
+                    })
+                },
+            ))
+            .child(region(
+                move || error.get(),
+                |error| {
+                    error.map(|error| {
+                        text(error.resolve()).app_class(tw("text-sm text-destructive"))
+                    })
+                },
+            ))
+    };
+    view()
+        .child(lease)
+        .child(dialog(open, move |state| {
+            state.on_open_change(move |visible| {
+                if !visible && !saving.get_untracked() {
+                    close();
+                }
+            });
+            dialog_popup(
+                state,
+                PopupOptions {
+                    show_close_button: false,
+                    ..PopupOptions::default()
+                },
+                move || {
+                    let header = dialog_header(
+                        state,
+                        view()
+                            .child(dialog_title(state, move || {
+                                Text::from(if editing { "Edit task" } else { "New task" })
+                            }))
+                            .child(dialog_description(state, || {
+                                Text::from("Run a prompt automatically on an interval, at a set time, or from a webhook.")
+                            })),
+                    );
+                    let panel = dialog_panel(state, form());
+                    let footer = dialog_footer(
+                        state,
+                        Default::default(),
+                        view()
+                            .app_class(tw("flex flex-row gap-2"))
+                            .child(button(
+                                ButtonContent::Label(t("Cancel")),
+                                ButtonVariant::Outline,
+                                ButtonSize::Sm,
+                                move || saving.get(),
+                                close,
+                            ))
+                            .child(button(
+                                ButtonContent::Label(t("Save task")),
+                                ButtonVariant::Default,
+                                ButtonSize::Sm,
+                                disabled,
+                                submit,
+                            )),
+                    );
+                    vec![header.into_element(), panel.into_element(), footer.into_element()]
+                },
+            )
+        }))
+        .into_element()
+}
+
+fn runtime_rank(mode: RuntimeMode) -> u8 {
+    match mode {
+        RuntimeMode::ApprovalRequired => 0,
+        RuntimeMode::AutoAcceptEdits => 1,
+        RuntimeMode::Auto => 2,
+        RuntimeMode::FullAccess => 3,
+    }
+}
+
+fn schedule_fields(
+    draft: Draft,
+    task: Stored<Option<Rc<ScheduledTask>>>,
+    catalog: Memo<Catalog>,
+    saving: Signal<bool>,
+) -> impl IntoElement {
+    let choices = region(
+        move || {
+            let catalog = catalog.get();
+            (
+                offers_once(&catalog, task.get().as_deref()),
+                webhook_denied(&catalog),
+            )
+        },
+        move |(once, denied)| {
+            let mut choices = options(&[("fixed", "Fixed time"), ("interval", "Interval")]);
+            if once {
+                choices.extend(options(&[("once", "Once")]));
+            }
+            if !denied || draft.schedule.with_untracked(|value| value == "webhook") {
+                choices.extend(options(&[("webhook", "Webhook")]));
+            }
+            picker(
+                "Schedule",
+                choices,
+                move || draft.schedule.get(),
+                move || saving.get(),
+                move |next| draft.schedule.set(next),
+            )
+        },
+    );
+    view()
+        .app_class(tw("flex flex-col gap-3"))
+        .child(choices)
+        .child(region(
+            move || draft.schedule.get(),
+            move |schedule| match schedule.as_str() {
+                "interval" => {
+                    text_field("Interval (minutes)", draft.interval, saving, false).into_element()
+                }
+                "once" => view()
+                    .child(text_field("Run at", draft.run_at, saving, false))
+                    .child(
+                        text(t(
+                            "Use ISO date, time and offset, for example 2026-12-01T09:00:00-05:00.",
+                        ))
+                        .app_class(tw("text-xs text-muted-foreground")),
+                    )
+                    .into_element(),
+                "webhook" => webhook_fields(draft.webhook, task, saving).into_element(),
+                _ => {
+                    let mut days = view().app_class(tw("flex flex-row flex-wrap gap-2"));
+                    for day in [1, 2, 3, 4, 5, 6, 0] {
+                        let label = WEEKDAYS[day as usize];
+                        days = days.child(
+                            view()
+                                .app_class(tw("flex flex-row items-center gap-1.5"))
+                                .child(crate::ui::switch::checkbox(
+                                    t(label),
+                                    ControlState {
+                                        checked: Prop::bind(move || {
+                                            draft.weekdays.with(|days| days.contains(&day))
+                                        }),
+                                        disabled: Prop::bind(move || saving.get()),
+                                        ..Default::default()
+                                    },
+                                    crate::ui::switch::CheckboxVariant::Default,
+                                    move |checked| {
+                                        draft.weekdays.update(|days| {
+                                            if checked {
+                                                days.insert(day);
+                                            } else {
+                                                days.remove(&day);
+                                            }
+                                        })
+                                    },
+                                ))
+                                .child(text(t(label)).app_class(tw("text-xs"))),
+                        );
+                    }
+                    view()
+                        .child(text_field("Time of day", draft.clock, saving, false))
+                        .child(days)
+                        .into_element()
+                }
+            },
+        ))
+}
+
+fn webhook_fields(
+    draft: WebhookDraft,
+    task: Stored<Option<Rc<ScheduledTask>>>,
+    saving: Signal<bool>,
+) -> impl IntoElement {
+    let endpoint = task.with(|task| {
+        task.as_ref().and_then(|task| {
+            task.webhook
+                .as_ref()?
+                .as_ref()
+                .map(|endpoint| endpoint.url.as_ref().unwrap_or(&endpoint.path).0.clone())
+        })
+    });
+    view()
+        .app_class(tw("flex flex-col gap-3"))
+        .child(endpoint.map(|endpoint| {
+            field(
+                "Webhook URL",
+                nsh_base::input()
+                    .label(t("Webhook URL"))
+                    .value(endpoint)
+                    .disabled(true)
+                    .app_class(tw(
+                        "w-full rounded-md border border-input px-3 py-2 text-sm",
+                    )),
+            )
+        }))
+        .child(setting_switch("Require signature", draft.signature, saving))
+        .child(region(
+            move || draft.signature.get(),
+            move |signature| {
+                signature.then(|| {
+                    view()
+                        .app_class(tw("flex flex-col gap-2"))
+                        .child(text_field("Signature header", draft.header, saving, false))
+                        .child(picker(
+                            "Signature encoding",
+                            options(&[("hex", "Hex"), ("base64", "Base64")]),
+                            move || draft.encoding.get(),
+                            move || saving.get(),
+                            move |next| draft.encoding.set(next),
+                        ))
+                        .child(text_field("Signature prefix", draft.prefix, saving, false))
+                        .child(field(
+                            "Signing secret",
+                            crate::ui::input::masked_text_field(
+                                draft.secret,
+                                t("Leave empty to keep the saved secret"),
+                                t("Signing secret"),
+                                move || saving.get(),
+                                || {},
+                            ),
+                        ))
+                })
+            },
+        ))
+        .child(text_field(
+            "Maximum delivery age (minutes)",
+            draft.age,
+            saving,
+            false,
+        ))
+        .child(text_field(
+            "Duplicate request key",
+            draft.replay,
+            saving,
+            false,
+        ))
+        .child(text_field("Coalesce key", draft.coalesce, saving, false))
+        .child(text_field(
+            "Coalesce window (seconds)",
+            draft.window,
+            saving,
+            false,
+        ))
+        .child(text_field(
+            "Webhook filters (JSON)",
+            draft.filters,
+            saving,
+            true,
+        ))
+}
+
+fn destination_fields(
+    draft: Draft,
+    catalog: Memo<Catalog>,
+    project: Memo<Option<ProjectId>>,
+    saving: Signal<bool>,
+) -> impl IntoElement {
+    const NO_THREAD: &str = " new-thread";
+    let mode = region(
+        move || offers_thread_modes(&catalog.get()),
+        move |supported| {
+            supported.then(|| {
+                picker(
+                    "Destination",
+                    options(&[
+                        ("new", "New thread each run"),
+                        ("continue", "One thread, continuing the conversation"),
+                        ("fresh", "One thread, fresh session each run"),
+                    ]),
+                    move || draft.destination.get(),
+                    move || saving.get(),
+                    move |mode| {
+                        if mode == "new" {
+                            draft.unbind();
+                        }
+                        draft.destination.set(mode);
+                    },
+                )
+            })
+        },
+    );
+    let thread = region(
+        move || {
+            let catalog = catalog.get();
+            let supports_modes = offers_thread_modes(&catalog);
+            let destination = draft.destination.get();
+            if supports_modes && destination == "new" {
+                return None;
+            }
+            let project = project.get()?;
+            let current = draft.thread.get();
+            let mut threads = options(&[(
+                NO_THREAD,
+                if supports_modes {
+                    "Started by the first run"
+                } else {
+                    "New thread each run"
+                },
+            )]);
+            threads.extend(
+                catalog
+                    .threads
+                    .iter()
+                    .filter(|thread| thread.project_id == project)
+                    .map(|thread| (thread.id.0.clone(), thread.title.clone())),
+            );
+            if !current.is_empty() && !threads.iter().any(|(id, _)| id == &current) {
+                threads.push((current.clone(), format!("Thread {current}")));
+            }
+            Some((threads, supports_modes))
+        },
+        move |options| {
+            options.map(|(choices, supported)| {
+                picker(
+                    if supported {
+                        "Destination thread"
+                    } else {
+                        "Destination"
+                    },
+                    choices,
+                    move || {
+                        let thread = draft.thread.get();
+                        if thread.is_empty() {
+                            NO_THREAD.into()
+                        } else {
+                            thread
+                        }
+                    },
+                    move || saving.get(),
+                    move |next| {
+                        if next == NO_THREAD {
+                            draft.unbind();
+                        } else {
+                            draft.thread.set(next);
+                            if draft.destination.with_untracked(|mode| mode == "new") {
+                                draft.destination.set("continue".into());
+                            }
+                        }
+                    },
+                )
+            })
+        },
+    );
+    let bound = region(
+        move || {
+            !draft.thread.get().is_empty()
+                && (draft.destination.get() != "new" || !offers_thread_modes(&catalog.get()))
+        },
+        move |bound| {
+            bound.then(|| {
+                text(t(
+                    "Each run uses the selected thread's workspace and model.",
+                ))
+                .app_class(tw("text-xs text-muted-foreground"))
+            })
+        },
+    );
+    view()
+        .app_class(tw("flex flex-col gap-2"))
+        .child(mode)
+        .child(thread)
+        .child(bound)
+}
+
+fn workspace_fields(draft: Draft, saving: Signal<bool>) -> impl IntoElement {
+    view()
+        .app_class(tw("flex flex-col gap-2"))
+        .child(picker(
+            "Workspace",
+            options(&[
+                ("worktree", "Create a new worktree"),
+                ("root", "Use the project checkout"),
+                ("existing", "Use a specific checkout"),
+            ]),
+            move || draft.workspace.get(),
+            move || saving.get(),
+            move |next| draft.workspace.set(next),
+        ))
+        .child(region(
+            move || draft.workspace.get(),
+            move |mode| match mode.as_str() {
+                "worktree" => view()
+                    .child(text_field("Base branch", draft.base_ref, saving, false))
+                    .child(setting_switch(
+                        "Start from origin",
+                        draft.start_from_origin,
+                        saving,
+                    ))
+                    .into_element(),
+                "existing" => {
+                    text_field("Checkout path", draft.checkout, saving, false).into_element()
+                }
+                _ => view().into_element(),
+            },
+        ))
+}
+
+fn options(values: &[(&str, &'static str)]) -> Options {
+    values
+        .iter()
+        .map(|(value, name)| ((*value).into(), t(name)))
+        .collect()
+}
+
+fn text_field(
+    label: &'static str,
+    value: Signal<String>,
+    saving: Signal<bool>,
+    multiline: bool,
+) -> impl IntoElement {
+    field(
+        label,
+        nsh_base::input()
+            .label(t(label))
+            .multiline(multiline)
+            .disabled(move || saving.get())
+            .value(move || value.get())
+            .on_change(move |value_text: &str| value.set(value_text.to_owned()))
+            .app_class(tw(if multiline {
+                "min-h-20 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+            } else {
+                "h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+            })),
+    )
+}
+
+fn picker(
+    label: &'static str,
+    options: Options,
+    current: impl Fn() -> String + 'static,
+    disabled: impl Fn() -> bool + 'static,
+    change: impl Fn(String) + 'static,
+) -> impl IntoElement {
+    let empty = options.is_empty();
+    let mut props = SelectProps::new(label);
+    props.items = options
+        .into_iter()
+        .map(|(value, label)| SelectItem::new(value, label))
+        .collect::<Vec<_>>()
+        .into();
+    props.value = Prop::bind(move || Value::Controlled(Some(SharedString::from(current()))));
+    props.disabled = Prop::bind(move || empty || disabled());
+    props.size = Size::Sm;
+    field(
+        label,
+        select(props, move |next| {
+            if let Some(next) = next {
+                change(next.to_string());
+            }
+        }),
+    )
+}
+
+fn setting_switch(
+    label: &'static str,
+    value: Signal<bool>,
+    saving: Signal<bool>,
+) -> impl IntoElement {
+    view()
+        .app_class(tw("flex flex-row items-center gap-2"))
+        .child(switch(
+            label,
+            ControlState {
+                checked: Prop::bind(move || value.get()),
+                disabled: Prop::bind(move || saving.get()),
+                ..Default::default()
+            },
+            SwitchSize::Sm,
+            move |next| value.set(next),
+        ))
+        .child(text(t(label)).app_class(tw("text-sm")))
+}
+
+fn field(label: &'static str, control: impl IntoElement) -> impl IntoElement {
+    view()
+        .app_class(tw("flex min-w-0 flex-col gap-1.5"))
+        .child(text(t(label)).app_class(tw("text-sm font-medium")))
+        .child(control)
+}

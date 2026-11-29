@@ -1,9 +1,7 @@
-//! MISC-ARCHIVED: Archived threads. Not built yet; see ui-plan.md and ui-package.md.
+//! The standalone archive route uses the same scoped archive as settings.
 
 use nsh_core::prelude::*;
 
-use crate::ui::placeholder::not_built;
-
 pub fn screen() -> AnyElement {
-    not_built("Archived threads")
+    super::settings::shell::screen(crate::state::nav::SettingsPage::Archived)
 }

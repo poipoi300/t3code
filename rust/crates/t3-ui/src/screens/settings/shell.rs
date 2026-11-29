@@ -584,6 +584,9 @@ pub fn screen_for<P: t3_client::platform::Platform + Clone + 'static>(
         if page == SettingsPage::Providers {
             provide_context(super::providers::Services::new(client));
         }
+        if matches!(page, SettingsPage::ScheduledTasks | SettingsPage::Archived) {
+            provide_context(super::scheduled_tasks::Services::new(client));
+        }
         if page == SettingsPage::Projects {
             provide_context(super::projects::Services::new(client));
         }

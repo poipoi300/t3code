@@ -1,9 +1,698 @@
-//! SET-SCHEDULED-TASKS: Settings: scheduled tasks. Not built yet; see ui-plan.md and ui-package.md.
+//! Scheduled tasks by environment and project scope.
 
+mod editor;
+
+use std::{collections::BTreeSet, rc::Rc};
+
+use futures::{StreamExt, future::LocalBoxFuture};
 use nsh_core::prelude::*;
+use t3_client::{
+    ClientError, ClientStore,
+    composition::{
+        ClientRuntime, QueryLease, ScheduledTaskAction, scheduled_task_link,
+        without_scheduled_task_link,
+    },
+    platform::Platform,
+    services::settings::{
+        scope::{ScopeEnvironment, settings_scope_environment_label},
+        service::SettingsScopeView,
+    },
+    types::{EnvironmentId, QueryState, ThreadKey},
+};
+use t3_contracts::{
+    base_schemas::ScheduledTaskId,
+    orchestration_v2::{OrchestrationV2ArchivedShellSnapshot, OrchestrationV2CreationSource},
+    scheduled_task::{
+        ScheduledTask, ScheduledTaskListResult, ScheduledTaskRunStatus, ScheduledTaskSchedule,
+    },
+};
 
-use crate::ui::placeholder::not_built;
+use super::shell::{
+    SettingsContext, SettingsRowProps, region, settings_page_container, settings_row,
+    settings_section, use_settings,
+};
+use crate::{
+    i18n::{Text, t, tr},
+    state::{
+        nav::{Route, navigator},
+        url::{UrlRequest, UrlState},
+    },
+    theme::tw,
+    ui::{
+        button::{ButtonContent, ButtonSize, ButtonVariant, button},
+        confirm::{
+            ConfirmDialogInitialFocus, ConfirmDialogOptions, ConfirmDialogVariant,
+            request_confirm_dialog,
+        },
+        icon::Icon,
+        switch::{ControlState, SwitchSize, switch},
+        toast::{ToastOptions, Variant as ToastVariant, toast_manager},
+    },
+};
+
+type Call = LocalBoxFuture<'static, Result<(), ClientError>>;
+
+pub(super) trait Client {
+    fn store(&self) -> ClientStore;
+    fn source(&self) -> OrchestrationV2CreationSource;
+    fn tasks(&self, id: &EnvironmentId) -> QueryLease<ScheduledTaskListResult>;
+    fn can_manage_tasks(&self, id: &EnvironmentId) -> bool;
+    fn task_action(&self, id: EnvironmentId, action: ScheduledTaskAction) -> Call;
+    fn archived(&self, id: &EnvironmentId) -> QueryLease<OrchestrationV2ArchivedShellSnapshot>;
+    fn can_manage_archive(&self, key: &ThreadKey) -> bool;
+    fn archive_action(&self, key: ThreadKey, delete: bool) -> Call;
+}
+
+impl<P: Platform + Clone + 'static> Client for ClientRuntime<P> {
+    fn store(&self) -> ClientStore {
+        self.store().clone()
+    }
+    fn source(&self) -> OrchestrationV2CreationSource {
+        self.creation_source()
+    }
+    fn tasks(&self, id: &EnvironmentId) -> QueryLease<ScheduledTaskListResult> {
+        self.scheduled_tasks(id)
+    }
+    fn can_manage_tasks(&self, id: &EnvironmentId) -> bool {
+        self.can_manage_scheduled_tasks(id)
+    }
+    fn task_action(&self, id: EnvironmentId, action: ScheduledTaskAction) -> Call {
+        self.scheduled_task_action(id, action)
+    }
+    fn archived(&self, id: &EnvironmentId) -> QueryLease<OrchestrationV2ArchivedShellSnapshot> {
+        self.archived_snapshot(id)
+    }
+    fn can_manage_archive(&self, key: &ThreadKey) -> bool {
+        self.thread_actions().can_operate(key)
+    }
+    fn archive_action(&self, key: ThreadKey, delete: bool) -> Call {
+        self.thread_actions().manage_archived_thread(key, delete)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Services(pub Rc<dyn Client>);
+impl Services {
+    pub(super) fn new<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> Self {
+        crate::runtime::services::thread_ops::bind_confirmation(client);
+        Self(Rc::new(client.clone()))
+    }
+}
+
+pub(super) fn observe<T: PartialEq + 'static>(lease: QueryLease<T>) -> Signal<QueryState<Rc<T>>> {
+    let state = signal(lease.resource().snapshot());
+    crate::runtime::tasks::watch(async move {
+        let resource = lease.resource();
+        let mut changes = resource.observe(0);
+        while changes.next().await.is_some() {
+            state.set(resource.snapshot());
+        }
+    });
+    state
+}
+
+pub(super) fn action_error(title: &'static str, outcome: Result<(), ClientError>) {
+    if let Err(error) = outcome
+        && !matches!(error, ClientError::Cancelled)
+    {
+        toast_manager().add(ToastOptions {
+            variant: ToastVariant::Error,
+            title: Text::from(title),
+            description: Some(Text::content(error.to_string())),
+            ..Default::default()
+        });
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct EditorTarget {
+    environment: EnvironmentId,
+    task: Option<Rc<ScheduledTask>>,
+}
+
+type TaskQueries = Vec<(
+    EnvironmentId,
+    Signal<QueryState<Rc<ScheduledTaskListResult>>>,
+)>;
+type Pending = Signal<BTreeSet<(EnvironmentId, ScheduledTaskId)>>;
 
 pub fn screen() -> AnyElement {
-    not_built("Settings: scheduled tasks")
+    let context = use_settings();
+    let Some(services) = use_context::<Services>() else {
+        return settings_page_container(settings_section(
+            "scheduled-tasks",
+            Text::from("Scheduled tasks"),
+            message(
+                "No environments available",
+                "Connect an environment to manage scheduled tasks.",
+                true,
+            ),
+        ))
+        .into_element();
+    };
+    let service = stored(services);
+    let editor = signal(None::<EditorTarget>);
+    let pending = signal(BTreeSet::new());
+    let urls = use_context::<UrlState>();
+    let link = computed(move || {
+        urls.and_then(|urls| urls.location.with(|loc| scheduled_task_link(&loc.search)))
+    });
+    let opened_link = signal(None);
+    let close_editor = move || {
+        editor.set(None);
+        if let Some(urls) = urls
+            && link.get_untracked().is_some()
+        {
+            let path = urls.location.with_untracked(|loc| {
+                format!(
+                    "{}{}{}",
+                    loc.pathname,
+                    without_scheduled_task_link(&loc.search),
+                    loc.hash,
+                )
+            });
+            urls.request(UrlRequest::Replace(path));
+        }
+    };
+    let creation_environment = computed(move || {
+        let view = context.view()?;
+        let mut environments =
+            view.selected.connected.iter().filter(|env| {
+                service.with(|service| service.0.can_manage_tasks(&env.environment_id))
+            });
+        view.selected
+            .representative
+            .as_ref()
+            .filter(|env| service.with(|service| service.0.can_manage_tasks(&env.environment_id)))
+            .or_else(|| environments.next())
+            .map(|env| env.environment_id.clone())
+    });
+    let open_new = move || {
+        if let Some(environment) = creation_environment.get_untracked() {
+            editor.set(Some(EditorTarget {
+                environment,
+                task: None,
+            }));
+        }
+    };
+    let list = region(
+        move || {
+            context
+                .view()
+                .map(|view| {
+                    view.selected
+                        .connected
+                        .iter()
+                        .map(|env| env.environment_id.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        },
+        move |environments| {
+            let queries = stored(
+                environments
+                    .into_iter()
+                    .map(|id| {
+                        let query = service.with(|service| service.0.tasks(&id));
+                        (id, observe(query))
+                    })
+                    .collect::<TaskQueries>(),
+            );
+            effect(move || {
+                let Some((linked_environment, task_id)) = link.get() else {
+                    opened_link.set(None);
+                    return;
+                };
+                let Some(view) = context.view() else {
+                    return;
+                };
+                let Some(environment) = linked_environment.or_else(|| default_environment(&view))
+                else {
+                    return;
+                };
+                let identity = (environment.clone(), task_id.clone());
+                if opened_link.get_untracked().as_ref() == Some(&identity) {
+                    return;
+                }
+                if let Some(task) = scoped_task(queries, &view, &environment, &task_id) {
+                    opened_link.set(Some(identity));
+                    if editor.get_untracked().is_none() {
+                        editor.set(Some(EditorTarget {
+                            environment,
+                            task: Some(Rc::new(task)),
+                        }));
+                    }
+                }
+            });
+            region(
+                move || {
+                    let view = context.view();
+                    let queries = queries.with(|queries| {
+                        queries
+                            .iter()
+                            .map(|(id, state)| (id.clone(), state.get()))
+                            .collect::<Vec<_>>()
+                    });
+                    (view, queries, link.get())
+                },
+                move |(view, queries, link)| {
+                    let Some(view) = view else {
+                        return message(
+                            "No environments available",
+                            "Connect an environment to manage scheduled tasks.",
+                            true,
+                        )
+                        .into_element();
+                    };
+                    if view.selected.environments.is_empty() {
+                        return message(
+                            "No environments available",
+                            "Connect an environment to manage scheduled tasks.",
+                            true,
+                        )
+                        .into_element();
+                    }
+                    let link = link.and_then(|(id, task)| {
+                        Some((id.or_else(|| default_environment(&view))?, task))
+                    });
+                    let mut list = nsh_core::prelude::view().app_class(tw("flex flex-col gap-4"));
+                    for environment in &view.selected.environments {
+                        let id = &environment.environment_id;
+                        let query = queries
+                            .iter()
+                            .find(|(key, _)| key == id)
+                            .map(|(_, query)| query);
+                        let linked = link
+                            .as_ref()
+                            .filter(|(key, _)| key == id)
+                            .map(|(_, task)| task);
+                        let rows = environment_rows(
+                            context,
+                            service,
+                            pending,
+                            editor,
+                            &view,
+                            environment,
+                            query,
+                            linked,
+                        );
+                        if view.selected.environments.len() > 1 {
+                            list = list.child(settings_section(
+                                "",
+                                Text::content(settings_scope_environment_label(
+                                    environment,
+                                    &view.all_environments,
+                                )),
+                                rows,
+                            ));
+                        } else {
+                            list = list.child(rows);
+                        }
+                    }
+                    list.into_element()
+                },
+            )
+        },
+    );
+    let body = view()
+        .child(
+            view()
+                .app_class(tw("flex flex-row justify-end px-3"))
+                .child(button(
+                    ButtonContent::Label(t("New task")),
+                    ButtonVariant::Ghost,
+                    ButtonSize::Sm,
+                    move || creation_environment.get().is_none(),
+                    open_new,
+                )),
+        )
+        .child(list)
+        .child(region(
+            move || editor.get(),
+            move |target| {
+                target.map(|target| editor::screen(context, service, target, close_editor))
+            },
+        ));
+    settings_page_container(settings_section(
+        "scheduled-tasks",
+        Text::from("Scheduled tasks"),
+        body,
+    ))
+    .into_element()
+}
+
+fn default_environment(view: &SettingsScopeView) -> Option<EnvironmentId> {
+    view.selected
+        .representative
+        .as_ref()
+        .or_else(|| view.selected.connected.first())
+        .map(|entry| entry.environment_id.clone())
+}
+
+fn scoped_task(
+    queries: Stored<TaskQueries>,
+    view: &SettingsScopeView,
+    environment: &EnvironmentId,
+    id: &ScheduledTaskId,
+) -> Option<ScheduledTask> {
+    queries.with(|queries| {
+        let data = queries
+            .iter()
+            .find(|(key, _)| key == environment)?
+            .1
+            .get()
+            .value?;
+        data.tasks
+            .iter()
+            .find(|task| {
+                &task.id == id && view.scope.contains_project(environment, &task.project_id)
+            })
+            .cloned()
+    })
+}
+
+fn message(title: &'static str, description: impl Into<Text>, first: bool) -> impl IntoElement {
+    let description = description.into();
+    let row =
+        SettingsRowProps::titled("", Text::from(title)).description(move || description.clone());
+    settings_row(if first { row.first() } else { row })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn environment_rows(
+    context: SettingsContext,
+    service: Stored<Services>,
+    pending: Pending,
+    editor: Signal<Option<EditorTarget>>,
+    view: &SettingsScopeView,
+    environment: &ScopeEnvironment,
+    query: Option<&QueryState<Rc<ScheduledTaskListResult>>>,
+    linked: Option<&ScheduledTaskId>,
+) -> AnyElement {
+    let Some(query) = query else {
+        return message(
+            "Environment disconnected",
+            Text::content(tr(
+                "Reconnect {name} to view its scheduled tasks.",
+                &[("name", t3_i18n::Value::Text(environment.label.clone()))],
+            )),
+            true,
+        )
+        .into_element();
+    };
+    if let Some(error) = &query.error {
+        return message(
+            "Could not load scheduled tasks",
+            Text::content(error.clone()),
+            true,
+        )
+        .into_element();
+    }
+    let Some(data) = &query.value else {
+        return settings_row(
+            SettingsRowProps::titled("", Text::from("Loading scheduled tasks")).first(),
+        )
+        .into_element();
+    };
+    let id = &environment.environment_id;
+    let tasks: Vec<_> = data
+        .tasks
+        .iter()
+        .filter(|task| view.scope.contains_project(id, &task.project_id))
+        .collect();
+    let missing_link = linked.is_some_and(|linked| !tasks.iter().any(|task| &task.id == linked));
+    let time_zone = data
+        .time_zone
+        .as_ref()
+        .and_then(Option::as_ref)
+        .map(|zone| zone.0.as_str());
+    let mut rows = nsh_core::prelude::view();
+    if missing_link {
+        rows = rows.child(message(
+            "Task unavailable",
+            "This task was deleted or belongs to a different project. Check your project filter.",
+            true,
+        ));
+    }
+    if tasks.is_empty() {
+        return rows
+            .child(message(
+                "No scheduled tasks",
+                "No tasks match this environment and project selection.",
+                !missing_link,
+            ))
+            .into_element();
+    }
+    for (index, task) in tasks.into_iter().enumerate() {
+        rows = rows.child(task_row(
+            context,
+            service,
+            pending,
+            editor,
+            id.clone(),
+            task,
+            time_zone,
+            index == 0 && !missing_link,
+        ));
+    }
+    rows.into_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn task_row(
+    context: SettingsContext,
+    service: Stored<Services>,
+    pending: Pending,
+    editor: Signal<Option<EditorTarget>>,
+    environment: EnvironmentId,
+    task: &ScheduledTask,
+    time_zone: Option<&str>,
+    first: bool,
+) -> impl IntoElement {
+    let target = stored(EditorTarget {
+        environment,
+        task: Some(Rc::new(task.clone())),
+    });
+    let id = stored(task.id.clone());
+    let disabled = move || {
+        context.revision();
+        target.with(|target| {
+            pending.with(|pending| pending.contains(&(target.environment.clone(), id.get())))
+                || !service.with(|service| service.0.can_manage_tasks(&target.environment))
+        })
+    };
+    let act = move |action, prompt: Option<(String, ConfirmDialogVariant)>| {
+        if disabled() {
+            return;
+        }
+        let environment = target.with(|target| target.environment.clone());
+        let key = (environment.clone(), id.get());
+        let confirmation = if let Some((message, variant)) = prompt {
+            let Some(answer) = request_confirm_dialog(
+                message,
+                Some(ConfirmDialogOptions {
+                    variant,
+                    initial_focus: Some(ConfirmDialogInitialFocus::Cancel),
+                }),
+            ) else {
+                return;
+            };
+            Some(answer)
+        } else {
+            None
+        };
+        pending.update(|pending| {
+            pending.insert(key.clone());
+        });
+        let service = service.get();
+        context.spawn(async move {
+            let confirmed = match confirmation {
+                Some(answer) => answer.await,
+                None => true,
+            };
+            let result = if confirmed {
+                service.0.task_action(environment, action).await
+            } else {
+                Err(ClientError::Cancelled)
+            };
+            if let Some(mut keys) = pending.try_get() {
+                keys.remove(&key);
+                pending.try_set(keys);
+            }
+            action_error("Could not update scheduled task", result);
+        });
+    };
+    let name = stored(task.title.0.clone());
+    let enabled = task.enabled;
+    let is_webhook = matches!(task.schedule, ScheduledTaskSchedule::Webhook(_));
+    let control = move || {
+        let scoped_label = |label| format!("{} {}", t(label), name.get());
+        let prompt = move |message| tr(message, &[("title", t3_i18n::Value::Text(name.get()))]);
+        view()
+            .app_class(tw("flex flex-row items-center gap-2"))
+            .child(switch(
+                scoped_label("Enable"),
+                ControlState {
+                    checked: enabled.into(),
+                    disabled: Prop::bind(disabled),
+                    ..Default::default()
+                },
+                SwitchSize::Sm,
+                move |enabled| {
+                    act(
+                        ScheduledTaskAction::SetEnabled {
+                            id: id.get(),
+                            enabled,
+                        },
+                        None,
+                    )
+                },
+            ))
+            .child(button(
+                ButtonContent::Icon {
+                    icon: Icon::Pencil,
+                    label: scoped_label("Edit"),
+                },
+                ButtonVariant::Ghost,
+                ButtonSize::IconSm,
+                disabled,
+                move || editor.set(Some(target.get())),
+            ))
+            .child((!is_webhook).then(|| {
+                button(
+                    ButtonContent::Icon {
+                        icon: Icon::Play,
+                        label: scoped_label("Run now"),
+                    },
+                    ButtonVariant::Ghost,
+                    ButtonSize::IconSm,
+                    disabled,
+                    move || {
+                        act(
+                            ScheduledTaskAction::RunNow(id.get()),
+                            Some((
+                                prompt("Run \"{title}\" now?"),
+                                ConfirmDialogVariant::Default,
+                            )),
+                        )
+                    },
+                )
+            }))
+            .child(button(
+                ButtonContent::Icon {
+                    icon: Icon::Trash2,
+                    label: scoped_label("Delete"),
+                },
+                ButtonVariant::DestructiveOutline,
+                ButtonSize::IconSm,
+                disabled,
+                move || {
+                    act(
+                        ScheduledTaskAction::Delete(id.get()),
+                        Some((
+                            prompt("Delete \"{title}\"?"),
+                            ConfirmDialogVariant::Destructive,
+                        )),
+                    )
+                },
+            ))
+    };
+    let status = schedule_status(task, time_zone);
+    let prompt = task.prompt.0.clone();
+    let nav = navigator();
+    let thread = task
+        .thread_id
+        .as_ref()
+        .filter(|_| {
+            !matches!(
+                task.thread_mode,
+                Some(Some(
+                    t3_contracts::scheduled_task::ScheduledTaskThreadMode::NewThread
+                ))
+            )
+        })
+        .map(|thread| ThreadKey {
+            environment: target.with(|target| target.environment.clone()),
+            thread: thread.clone(),
+        });
+    let row = SettingsRowProps::titled("", Text::content(task.title.0.clone()))
+        .description(move || Text::content(prompt.clone()))
+        .status(move || Some(Text::content(status.clone())))
+        .control(control);
+    let row = if let Some(key) = thread {
+        row.children(move || {
+            let key = key.clone();
+            button(
+                ButtonContent::Label(t("Open thread")),
+                ButtonVariant::Link,
+                ButtonSize::Sm,
+                || false,
+                move || nav.open(Route::Thread(key.clone())),
+            )
+        })
+    } else {
+        row
+    };
+    settings_row(if first { row.first() } else { row })
+}
+
+fn schedule_status(task: &ScheduledTask, time_zone: Option<&str>) -> String {
+    let schedule = match &task.schedule {
+        ScheduledTaskSchedule::Interval(interval) if interval.every_ms % 60_000 == 0 => {
+            format!("Every {} min", interval.every_ms / 60_000)
+        }
+        ScheduledTaskSchedule::Interval(interval) => {
+            format!("Every {:.0} sec", interval.every_ms as f64 / 1000.0)
+        }
+        ScheduledTaskSchedule::FixedTime(schedule) => {
+            let days = schedule
+                .weekdays
+                .as_ref()
+                .and_then(Option::as_ref)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let label = match days {
+                [] | [0, 1, 2, 3, 4, 5, 6] => "Daily".to_owned(),
+                [1, 2, 3, 4, 5] => "Weekdays".to_owned(),
+                days => days
+                    .iter()
+                    .filter_map(|day| {
+                        usize::try_from(*day)
+                            .ok()
+                            .and_then(|day| editor::WEEKDAYS.get(day))
+                    })
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            };
+            let zone = time_zone.map(|zone| format!(" {zone}")).unwrap_or_default();
+            format!("{label} at {}{zone}", schedule.time_of_day.0)
+        }
+        ScheduledTaskSchedule::Once(schedule) => format!("Once, {}", schedule.run_at.0),
+        ScheduledTaskSchedule::Webhook(_) => "On webhook".to_owned(),
+    };
+    let status = task.blocked_by_policy.clone().unwrap_or_else(|| {
+        if !task.enabled {
+            return "Paused".to_owned();
+        }
+        if matches!(task.schedule, ScheduledTaskSchedule::Webhook(_)) {
+            return "Listening".to_owned();
+        }
+        task.next_run_at.as_ref().map_or_else(
+            || "Not scheduled".to_owned(),
+            |date| format!("Next run {}", date.0),
+        )
+    });
+    let run = match task.last_run_status {
+        ScheduledTaskRunStatus::Never => "",
+        ScheduledTaskRunStatus::Running => " · Running",
+        ScheduledTaskRunStatus::Succeeded => " · Succeeded",
+        ScheduledTaskRunStatus::Failed => " · Failed",
+    };
+    let error = task
+        .last_run_error
+        .as_ref()
+        .map(|error| format!(" · {error}"))
+        .unwrap_or_default();
+    format!("{schedule} · {status}{run}{error}")
 }
