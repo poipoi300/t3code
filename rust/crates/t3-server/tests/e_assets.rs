@@ -404,6 +404,23 @@ async fn mcp_app_snapshot_limits_bytes_read() {
 }
 
 #[tokio::test]
+async fn published_html_renders_up_to_the_publish_limit_are_served() {
+    // t3-preview publishes pages up to 25 MiB and the TypeScript server streams them without a cap.
+    let mut bytes = b"<!doctype html><main>".to_vec();
+    bytes.resize(6 * 1024 * 1024, b'x');
+    let (_directory, response) = mcp_app_file_response(&bytes, false, Some("html-render")).await;
+    assert_eq!(response.status(), 200);
+
+    let bytes = vec![b'x'; 25 * 1024 * 1024 + 1];
+    let (_directory, response) = mcp_app_file_response(&bytes, false, Some("html-render")).await;
+    assert_eq!(response.status(), 413);
+    let body = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(body, "HTML render is too large to preview.");
+}
+
+#[tokio::test]
 async fn html_render_channel_precedes_document_markup() {
     let original = b"<!doctype html><base href=\"https://example.test/\"><script>vendor()</script><head></head>";
     let (_directory, response) = mcp_app_file_response(original, false, Some("html-render")).await;

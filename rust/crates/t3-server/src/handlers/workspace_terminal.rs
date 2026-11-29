@@ -487,15 +487,17 @@ mod http_transport {
                     && mime == "text/html; charset=utf-8"
                     && let Some(intent @ ("mcp-app" | "html-render")) = render_intent.as_deref()
                 {
+                    let mcp = intent == "mcp-app";
+                    let limit = mcp_app_document::read_limit(mcp);
                     let mut bytes = Vec::new();
                     (&mut file)
-                        .take(mcp_app_document::READ_LIMIT as u64 + 1)
+                        .take(limit as u64 + 1)
                         .read_to_end(&mut bytes)
                         .await?;
-                    if bytes.len() > mcp_app_document::READ_LIMIT {
+                    if bytes.len() > limit {
                         return Ok((
                             StatusCode::PAYLOAD_TOO_LARGE,
-                            if intent == "mcp-app" {
+                            if mcp {
                                 "MCP app is too large to preview."
                             } else {
                                 "HTML render is too large to preview."
@@ -503,7 +505,7 @@ mod http_transport {
                         )
                             .into_response());
                     }
-                    let body = mcp_app_document::render(&bytes, intent == "mcp-app");
+                    let body = mcp_app_document::render(&bytes, mcp);
                     insert(&mut headers, "content-length", &body.len().to_string())?;
                     return Ok(response(
                         StatusCode::OK,
