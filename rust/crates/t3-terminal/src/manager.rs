@@ -128,6 +128,25 @@ impl Session {
         }
     }
 }
+
+struct RetiringProcess {
+    done: watch::Receiver<bool>,
+    cwd: PathBuf,
+    worktree: Option<PathBuf>,
+}
+
+impl RetiringProcess {
+    fn new(process: &Process, snapshot: &TerminalSessionSnapshot) -> Self {
+        Self {
+            done: process.done.clone(),
+            cwd: PathBuf::from(&snapshot.cwd),
+            worktree: snapshot
+                .worktree_path
+                .as_ref()
+                .map(|path| PathBuf::from(&path.0)),
+        }
+    }
+}
 struct Attached {
     key: Key,
     queue: Weak<Queue<TerminalAttachStreamEvent>>,
@@ -165,7 +184,7 @@ pub(crate) struct State {
     viewers: BTreeMap<Key, BTreeMap<String, Viewer>>,
     next: u64,
     stopped: bool,
-    retiring: Vec<watch::Receiver<bool>>,
+    retiring: Vec<RetiringProcess>,
     quiet: BTreeMap<Key, (u64, u64, u8)>,
     quiet_ticks: u8,
 }
@@ -646,6 +665,42 @@ impl TerminalManager {
             manager: Arc::downgrade(&self.inner),
         }
     }
+    /// Workspace paths a terminal can still write to, including during process teardown.
+    pub async fn live_workspace_paths(&self) -> Result<Vec<PathBuf>, TerminalError> {
+        self.run(|inner| {
+            let mut paths = Vec::new();
+            for (_, cell) in inner.cells() {
+                let mut state = lock(&cell);
+                paths.extend(
+                    state
+                        .sessions
+                        .values()
+                        .map(|session| &session.snapshot)
+                        .filter(|snapshot| {
+                            matches!(
+                                snapshot.status,
+                                TerminalSessionStatus::Starting | TerminalSessionStatus::Running
+                            )
+                        })
+                        .flat_map(|snapshot| {
+                            std::iter::once(PathBuf::from(&snapshot.cwd)).chain(
+                                snapshot
+                                    .worktree_path
+                                    .as_ref()
+                                    .map(|path| PathBuf::from(&path.0)),
+                            )
+                        }),
+                );
+                state.retiring.retain(|process| !*process.done.borrow());
+                for process in &state.retiring {
+                    paths.push(process.cwd.clone());
+                    paths.extend(process.worktree.iter().cloned());
+                }
+            }
+            Ok(paths)
+        })
+        .await
+    }
     pub async fn flush(&self) -> Result<(), TerminalError> {
         self.run(|inner| inner.flush_all()).await
     }
@@ -680,7 +735,7 @@ impl TerminalManager {
                             error = Some(e);
                         }
                     }
-                    readers.append(&mut state.retiring);
+                    readers.extend(state.retiring.drain(..).map(|process| process.done));
                 }
                 Ok((readers, error))
             })
@@ -826,7 +881,8 @@ impl Inner {
             {
                 if let Some(mut p) = s.process.take() {
                     p.stop();
-                    state.retiring.push(p.done.clone());
+                    let retired = RetiringProcess::new(&p, &s.snapshot);
+                    state.retiring.push(retired);
                 }
                 let s = require_mut(state, &key)?;
                 s.history.clear();
@@ -1164,7 +1220,8 @@ impl Inner {
                 s.has_subprocess = false;
                 s.snapshot.label = terminal_label(&key.1);
                 if let Some(p) = s.process.take() {
-                    state.retiring.push(p.done.clone());
+                    let retired = RetiringProcess::new(&p, &s.snapshot);
+                    state.retiring.push(retired);
                 }
                 let Some(s) = state.sessions.get_mut(&key) else {
                     return;
@@ -1186,7 +1243,8 @@ impl Inner {
                 s.has_subprocess = false;
                 if let Some(mut process) = s.process.take() {
                     process.stop();
-                    state.retiring.push(process.done.clone());
+                    let retired = RetiringProcess::new(&process, &s.snapshot);
+                    state.retiring.push(retired);
                 }
                 let Some(s) = state.sessions.get_mut(&key) else {
                     return;
@@ -1213,7 +1271,7 @@ impl Inner {
         if let Some(mut s) = state.sessions.remove(key) {
             if let Some(mut p) = s.process.take() {
                 p.stop();
-                state.retiring.push(p.done.clone());
+                state.retiring.push(RetiringProcess::new(&p, &s.snapshot));
             }
             warn_persist(self.flush_session(key, &mut s));
             warn_persist(self.store.persist(&key.0, &key.1, &s.history.value()));
@@ -1254,7 +1312,7 @@ impl Inner {
             {
                 error = Some(e);
             }
-            state.retiring.retain(|r| !*r.borrow());
+            state.retiring.retain(|r| !*r.done.borrow());
         }
         error.map_or(Ok(()), Err)
     }
@@ -1906,5 +1964,39 @@ mod regression_tests {
         );
         std::fs::remove_dir(path).expect("unblock");
         manager.shutdown().await.expect("shutdown");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn closing_terminal_keeps_its_old_workspace_until_reaped() {
+        let root = tempfile::tempdir().expect("test directory");
+        let manager = TerminalManager::new(ManagerOptions::from_base_dir(root.path()))
+            .expect("terminal manager");
+        let cell = manager.inner.cell(&("thread".into(), "terminal".into()));
+        let worktree = root.path().join("worktree");
+        let cwd = worktree.join("nested");
+        let (reaped, done) = watch::channel(false);
+        lock(&cell).retiring.push(RetiringProcess {
+            done,
+            cwd: cwd.clone(),
+            worktree: Some(worktree.clone()),
+        });
+        assert_eq!(
+            manager.live_workspace_paths().await.expect("writer paths"),
+            [cwd, worktree]
+        );
+        reaped.send_replace(true);
+        assert!(
+            manager
+                .live_workspace_paths()
+                .await
+                .expect("writer paths")
+                .is_empty()
+        );
+        manager.shutdown().await.expect("terminal shutdown");
     }
 }
