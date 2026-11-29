@@ -178,6 +178,7 @@ pub struct Git {
     operation_scope: Option<Arc<actions::OperationScope>>,
     permits: Arc<Semaphore>,
     core: Arc<core::CoreState>,
+    worker_fence: Arc<actions::WorkerFence>,
     internal_paths: Option<(PathBuf, PathBuf)>,
     git_dir: Option<PathBuf>,
     fsmonitor_disabled: bool,
@@ -199,6 +200,7 @@ impl Git {
             operation_scope: None,
             permits: PERMITS.get_or_init(|| Arc::new(Semaphore::new(8))).clone(),
             core: Arc::new(core::CoreState::default()),
+            worker_fence: Default::default(),
             internal_paths: None,
             git_dir: None,
             fsmonitor_disabled: false,
@@ -256,6 +258,12 @@ impl Git {
     }
     pub fn with_cancellation(mut self, cancellation: CancellationToken) -> Self {
         self.cancellation = cancellation;
+        self
+    }
+
+    /// Share checkout admission while keeping caches and operation draining independent.
+    pub fn with_worker_fence(mut self, other: &Self) -> Self {
+        self.worker_fence = other.worker_fence.clone();
         self
     }
 

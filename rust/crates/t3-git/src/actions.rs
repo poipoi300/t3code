@@ -113,7 +113,10 @@ impl Drop for OperationGuard {
         self.0.operations_finished.notify_waiters();
     }
 }
-pub(crate) struct WorkerClaim {
+#[derive(Default)]
+pub(crate) struct WorkerFence(std::sync::Mutex<Vec<std::sync::Weak<WorkerClaim>>>);
+
+struct WorkerClaim {
     folder: Option<PathBuf>,
     repository: Option<crate::FileId>,
     exclusive: bool,
@@ -149,7 +152,11 @@ impl Git {
             repository,
             exclusive,
         });
-        let mut claims = self.core.workers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut claims = self
+            .worker_fence
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         claims.retain(|entry| entry.strong_count() != 0);
         for other in claims.iter().filter_map(std::sync::Weak::upgrade) {
             if (exclusive || other.exclusive)

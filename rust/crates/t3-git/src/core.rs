@@ -261,7 +261,6 @@ pub(crate) struct CoreState {
     fetch_permits: Arc<Semaphore>,
     pub local_status: Cache<GitStatusDetails>,
     pub untracked_failures: Mutex<BTreeMap<PathBuf, (String, u32, Instant, String)>>,
-    pub workers: std::sync::Mutex<Vec<std::sync::Weak<crate::actions::WorkerClaim>>>,
     pub operations: std::sync::atomic::AtomicUsize,
     pub operations_finished: tokio::sync::Notify,
     background_shutdown: crate::CancellationToken,
@@ -283,7 +282,6 @@ impl Default for CoreState {
             fetch_permits: Arc::new(Semaphore::new(4)),
             local_status: Cache::new(2048),
             untracked_failures: Mutex::new(BTreeMap::new()),
-            workers: Default::default(),
             operations: std::sync::atomic::AtomicUsize::new(0),
             operations_finished: tokio::sync::Notify::new(),
             background_shutdown: crate::CancellationToken::new(),
@@ -566,10 +564,20 @@ impl Git {
         }
     }
     pub async fn invalidate_caches(&self) {
-        let key = path_key(self.cwd());
         let paths = self.repository_paths(false).await.ok().flatten();
-        if let Some(paths) = paths {
-            let common = path_key(&paths.repository.common_dir);
+        self.invalidate_caches_for(paths.as_ref().map(|p| p.repository.common_dir.as_path()))
+            .await;
+    }
+
+    /// Use a verified common directory to invalidate caches without starting a Git process.
+    pub async fn invalidate_repository_caches(&self, common_dir: &Path) {
+        self.invalidate_caches_for(Some(common_dir)).await;
+    }
+
+    async fn invalidate_caches_for(&self, common_dir: Option<&Path>) {
+        let key = path_key(self.cwd());
+        if let Some(common_dir) = common_dir {
+            let common = path_key(common_dir);
             self.core.refs.invalidate(&common).await;
             self.core.refs_refresh.invalidate(&common).await;
             self.core.defaults.invalidate(&common).await;
