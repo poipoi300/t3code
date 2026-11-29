@@ -574,7 +574,10 @@ pub fn screen_for<P: t3_client::platform::Platform + Clone + 'static>(
         }
         if matches!(
             page,
-            SettingsPage::Maintenance | SettingsPage::Devices | SettingsPage::Labs
+            SettingsPage::Maintenance
+                | SettingsPage::Devices
+                | SettingsPage::Labs
+                | SettingsPage::Keybindings
         ) {
             provide_context(client.settings_sessions());
         }

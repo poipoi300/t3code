@@ -108,6 +108,7 @@ fn booted_root(store: ClientStore, started: Started) -> AnyElement {
         .client()
         .expect("the settings fixture has a client");
     theme::bind(&client, None);
+    provide_context(t3_ui::runtime::services::links::link_opener(&client));
     let settings = client.settings();
     let preferences = client.composer_preferences();
     let record = signal(Vec::<String>::new());
@@ -266,6 +267,7 @@ pub enum ReviewFixture {
     SlowAppearance,
     PublishedThemes,
     WorktreeCleanup,
+    Keybindings,
 }
 
 #[derive(Clone, PartialEq, Props)]
@@ -373,6 +375,48 @@ fn Connected(props: ConnectedProps) -> impl IntoElement {
             .then(|| EnvironmentId("env".into()));
         theme::bind(&client, host);
     }
+    if props.review == ReviewFixture::Keybindings as usize {
+        use serde_json::json;
+        use t3_client::view_logic::shell::keybindings::compile_rule;
+        use t3_contracts::keybindings::KeybindingRule;
+        let upsert = "server.upsertKeybinding";
+        server.register(upsert, t3_client::testing::CallKind::Unary);
+        let pending = Rc::new(RefCell::new(Some(server.defer_reply(upsert))));
+        let server = server.clone();
+        let client = client.clone();
+        on_key("ctrl+shift+y", move |_| {
+            let calls = server.calls(upsert);
+            let call = calls.last().expect("the UI sent an upsert");
+            let (key, replace) = if calls.len() == 1 {
+                ("mod+k", "mod+b")
+            } else {
+                ("mod+b", "mod+k")
+            };
+            assert_eq!(
+                call,
+                &json!({
+                    "command": "sidebar.toggle", "key": key,
+                    "replace": { "command": "sidebar.toggle", "key": replace },
+                })
+            );
+            let rule: KeybindingRule = serde_json::from_value(call.clone()).expect("wire shortcut");
+            let keybindings = json!([compile_rule(&rule).expect("resolved shortcut")]);
+            pending
+                .borrow_mut()
+                .take()
+                .expect("pending save")
+                .send(Ok(json!({ "keybindings": keybindings, "issues": [] })))
+                .expect("write still active");
+            *pending.borrow_mut() = Some(server.defer_reply(upsert));
+            server.edit_config(|config| config["keybindings"] = keybindings);
+            let reconnect = client.reconnect(&EnvironmentId("env".into()));
+            owner.run(|| {
+                spawn(async move {
+                    reconnect.await.expect("reconnect saved environment");
+                });
+            });
+        });
+    }
     let pairing = client.pair(server.pairing());
     let additional_id = extra.as_ref().map(|_| EnvironmentId("other".into()));
     {
@@ -452,6 +496,27 @@ fn Connected(props: ConnectedProps) -> impl IntoElement {
             });
         });
     }
+    let palette_presses = signal(0);
+    let shortcuts = (page == SettingsPage::Keybindings).then(|| {
+        use t3_client::view_logic::shell::shortcuts::Phase;
+        use t3_ui::keys::bindings::Scope;
+        let keys = t3_ui::keys::install(
+            t3_ui::state::panels::Panels::new(),
+            signal(Some(EnvironmentId("env".into()))),
+        );
+        keys.register(
+            Scope {
+                phase: Phase::Capture,
+                ..Default::default()
+            }
+            .command("commandPalette.toggle", move |event| {
+                event.claim();
+                palette_presses.update(|count| *count += 1);
+                true
+            }),
+        );
+        keys
+    });
     let updates = signal(Vec::<serde_json::Value>::new());
     let observed = server.clone();
     // The phone dialog covers the outer fixture button.
@@ -483,6 +548,13 @@ fn Connected(props: ConnectedProps) -> impl IntoElement {
                     .map(serde_json::Value::to_string)
                     .unwrap_or_default())
             )
+        }))
+        .child(shortcuts.map(|keys| {
+            view()
+                .child(t3_ui::keys::bindings::bindings_host(keys))
+                .child(text(move || {
+                    format!("Palette presses {}", palette_presses.get())
+                }))
         }))
         .child(untracked(|| shell::screen_for(page, &client)))
 }
@@ -516,6 +588,9 @@ pub fn start_connected_with(
     } else {
         nsh_core::platform::Idiom::Desktop
     };
+    if page == SettingsPage::Keybindings {
+        config.environment.os = nsh_core::platform::Os::Linux;
+    }
     let mut app = Headless::start(config).expect("connected settings harness starts");
     app.wait_for("Session ready")
         .expect("paired with the fake environment and read its config");

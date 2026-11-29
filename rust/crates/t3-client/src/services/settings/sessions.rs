@@ -1,4 +1,17 @@
 //! Live environment sessions and local platform state for settings pages.
+use futures::{
+    FutureExt,
+    future::{LocalBoxFuture, join_all},
+};
+use t3_contracts::{
+    rpc::{WsServerRemoveKeybindingRpc, WsServerUpsertKeybindingRpc},
+    server::{ServerRemoveKeybindingInput, ServerUpsertKeybindingInput},
+};
+
+use super::service::SettingsScopeView;
+use crate::rpc::{RpcCallError, RpcEndpoint};
+use t3_contracts::auth::AuthEnvironmentScope;
+
 use crate::{
     ClientError,
     composition::ClientRuntime,
@@ -67,5 +80,66 @@ impl SettingsSessions {
             )
             .await?;
         Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub enum KeybindingEdit {
+    Upsert(ServerUpsertKeybindingInput),
+    Remove(ServerRemoveKeybindingInput),
+}
+
+impl SettingsSessions {
+    pub fn edit_keybinding(
+        &self,
+        view: &SettingsScopeView,
+        edit: KeybindingEdit,
+    ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
+        let method = match &edit {
+            KeybindingEdit::Upsert(_) => "server.upsertKeybinding",
+            KeybindingEdit::Remove(_) => "server.removeKeybinding",
+        };
+        let sessions = view
+            .selected
+            .connected
+            .iter()
+            .map(|target| {
+                self.session(&target.environment_id)
+                    .map(|(_, _, session)| session)
+                    .ok_or(ClientError::Disconnected)
+            })
+            .collect::<Result<Vec<_>, _>>();
+        async move {
+            let sessions = sessions?;
+            if sessions.is_empty()
+                || sessions.iter().any(|session| {
+                    session.grants_scope(AuthEnvironmentScope::SettingsWrite) != Some(true)
+                })
+            {
+                return Err(ClientError::PermissionDenied {
+                    method: method.into(),
+                });
+            }
+            let writes = join_all(sessions.into_iter().map(|session| {
+                let edit = edit.clone();
+                async move {
+                    match edit {
+                        KeybindingEdit::Upsert(input) => {
+                            session.command::<WsServerUpsertKeybindingRpc>(input).await
+                        }
+                        KeybindingEdit::Remove(input) => {
+                            session.command::<WsServerRemoveKeybindingRpc>(input).await
+                        }
+                    }
+                    .map_err(RpcCallError::into_client_error)
+                }
+            }))
+            .await;
+            for write in writes {
+                write?;
+            }
+            Ok(())
+        }
+        .boxed_local()
     }
 }
