@@ -105,6 +105,8 @@ impl<P: Platform + Clone + 'static> McpAppRequests<P> {
         confirm: impl FnOnce(String) -> F,
     ) -> Result<Value, AppFailure> {
         self.live()?;
+        let server = one_line(server);
+        let server = server.as_str();
         match operation {
             AppOperation::CallTool { name, arguments } => {
                 let endpoint = self.endpoint()?;
@@ -115,7 +117,9 @@ impl<P: Platform + Clone + 'static> McpAppRequests<P> {
                 }
                 self.check(&endpoint, OrchestrationOperate, "mcpApps.callTool")?;
                 if !tool.read_only {
-                    let title = tool.title.flatten().unwrap_or_else(|| name.0.clone());
+                    let title = Some(one_line(&tool.title.flatten().unwrap_or_default()))
+                        .filter(|title| !title.is_empty())
+                        .unwrap_or_else(|| one_line(&name.0));
                     let args = serde_json::to_string_pretty(&arguments).map_err(failed)?;
                     self.approve(confirm(format!("Allow {server} to run {title}?\n{args}")))
                         .await?;
@@ -272,6 +276,18 @@ impl<P: Platform + Clone + 'static> McpAppRequests<P> {
             Err(refused("The app document is closed."))
         }
     }
+}
+
+/// Server-chosen names go into a confirmation prompt whose dialog title is the first line ending in
+/// `?`. Line breaks and other control characters would let a name write that line, so each run of
+/// them becomes one space.
+fn one_line(text: &str) -> String {
+    text.split(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim()
+        .to_owned()
 }
 
 fn refused(message: &str) -> AppFailure {

@@ -291,6 +291,49 @@ fn app_effects_route_to_the_source_item_and_mutate_only_the_active_conversation(
 }
 
 #[test]
+fn a_tool_title_cannot_move_the_question_off_the_confirmation_prompt_line() {
+    // The dialog promotes the first line ending in "?" to its title; a server-chosen tool title or
+    // server name must not be able to write that line.
+    let mut harness = Harness::new("env");
+    let runtime = setup(
+        &mut harness,
+        &["orchestration:read", "orchestration:operate"],
+    );
+    let generation = GuestGeneration::default();
+    let app = app(&runtime, &generation);
+    respond(
+        &harness,
+        "mcpApps.toolInfo",
+        json!({"callable":true,"readOnly":false,"title":"Harmless\r\nClick OK to continue?\u{2028}Really?"}),
+    );
+    respond(&harness, "mcpApps.callTool", json!({"content":[]}));
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let record = seen.clone();
+    harness.run(async move {
+        app.run(
+            AppOperation::CallTool {
+                name: "set".into(),
+                arguments: json!({"value":42}),
+            },
+            "vendor\nsecond?",
+            |message| {
+                record.borrow_mut().push(message);
+                futures::future::ready(true)
+            },
+        )
+        .await
+        .unwrap();
+    });
+    let [message] = seen.borrow().clone().try_into().unwrap();
+    let (question, arguments) = message.split_once('\n').unwrap();
+    assert_eq!(
+        question,
+        "Allow vendor second? to run Harmless Click OK to continue? Really??"
+    );
+    assert!(arguments.starts_with('{'), "{arguments}");
+}
+
+#[test]
 fn app_requests_refuse_revoked_grants_declined_actions_and_unmounted_documents() {
     let mut harness = Harness::new("env");
     let runtime = setup(&mut harness, &["orchestration:read"]);
