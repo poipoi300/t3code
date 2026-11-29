@@ -26,6 +26,18 @@ if [ "${1-}" = -C ]; then
             ;;
     esac
 fi
+# A test may hold the first Git call made inside its checkout: it writes `entered`, then waits
+# for `release`. Calls from other checkouts and later calls run at once.
+if [ -p "$CLEANUP_TEST_ROOT/release" ]; then
+    case "$PWD $*" in
+        *"$CLEANUP_TEST_ROOT"/held-checkpoint/*)
+            if mkdir "$CLEANUP_TEST_ROOT/held" 2>/dev/null; then
+                printf '%s\n' "$*" > "$CLEANUP_TEST_ROOT/entered"
+                read -r _ < "$CLEANUP_TEST_ROOT/release"
+            fi
+            ;;
+    esac
+fi
 exec /usr/bin/git "$@"
 "#;
 
@@ -57,6 +69,12 @@ fn isolated_path(test: &str) -> Option<PathBuf> {
     for name in ["glab", "az", "gh"] {
         script(&bin.join(name), FORGE_SCRIPT);
     }
+    // Hosted forge lookups must not leave the machine: point every proxy variable at a port that
+    // nothing listens on.
+    let dead = {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", socket.local_addr().unwrap())
+    };
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test.split_once("::").unwrap().1, "--nocapture"])
         .env(key, root.path())
@@ -67,6 +85,19 @@ fn isolated_path(test: &str) -> Option<PathBuf> {
         )
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .envs(
+            [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+            ]
+            .map(|name| (name, dead.as_str())),
+        )
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_COMMON_DIR")
@@ -427,6 +458,281 @@ async fn native_cleanup_fences_checkpoint_repository_work() {
     );
     drop(fence);
     orchestration.trust_repository(&tree).await.unwrap();
+    shutdown.cancel();
+    assert!(domains.shutdown().await.is_empty());
+    local.shutdown().await.unwrap();
+}
+
+fn mkfifo(path: &Path) {
+    let status = Command::new("mkfifo").arg(path).status().unwrap();
+    assert!(status.success());
+}
+
+#[tokio::test]
+async fn native_cleanup_waits_for_a_live_checkpoint_backend_worker() {
+    let Some(root) = isolated_path(concat!(
+        module_path!(),
+        "::native_cleanup_waits_for_a_live_checkpoint_backend_worker"
+    )) else {
+        return;
+    };
+    let home = root.join("held-checkpoint");
+    let (repo, tree) = worktree(&home);
+    let (local, mut domains, shutdown) = domains(&home).await;
+    deleted_worktree(&home, &repo, &tree);
+    let cleanup = domains.get::<CleanupAdapter>().unwrap();
+    let orchestration = domains
+        .get::<crate::adapters::orchestration::OrchestrationAdapter>()
+        .unwrap();
+    let (entered, release) = (root.join("entered"), root.join("release"));
+    mkfifo(&entered);
+    mkfifo(&release);
+    // The checkpoint backend builds its own Git handle: its worker is not one of the Git
+    // adapter's. The stub holds its first Git call, so the worker stays alive.
+    let worker = tokio::spawn({
+        let tree = tree.clone();
+        async move { orchestration.trust_repository(&tree).await }
+    });
+    let held = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        tokio::task::spawn_blocking(move || fs::read_to_string(entered)),
+    )
+    .await
+    .expect("the checkpoint backend never started a Git worker")
+    .unwrap()
+    .unwrap();
+    assert!(!held.is_empty());
+    assert!(!worker.is_finished());
+    let kept = serde_json::to_value(cleanup.run().await.unwrap()).unwrap();
+    assert!(
+        kept["entries"].as_array().unwrap().iter().any(|entry| {
+            entry["path"] == tree.to_str().unwrap() && entry["reason"] == "Workspace is busy"
+        }),
+        "cleanup did not wait for the checkpoint backend's Git worker: {kept}"
+    );
+    assert!(tree.join(".git").is_file());
+    assert!(!worker.is_finished());
+
+    tokio::task::spawn_blocking(move || fs::write(release, "go\n"))
+        .await
+        .unwrap()
+        .unwrap();
+    worker.await.unwrap().unwrap();
+    let removed = serde_json::to_value(cleanup.run().await.unwrap()).unwrap();
+    assert!(!tree.exists(), "{removed}");
+    shutdown.cancel();
+    assert!(domains.shutdown().await.is_empty());
+    local.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_cleanup_pins_the_git_reads_of_hosted_forge_lookups() {
+    let Some(root) = isolated_path(concat!(
+        module_path!(),
+        "::native_cleanup_pins_the_git_reads_of_hosted_forge_lookups"
+    )) else {
+        return;
+    };
+    let home = root.join("hosted");
+    let (repo, tree) = worktree(&home);
+    let (local, mut domains, shutdown) = domains(&home).await;
+    let forge = domains.get::<ForgeAdapter>().unwrap();
+    let source = t3_git::Git::new(&repo)
+        .cleanup_checkout(None, None)
+        .await
+        .unwrap();
+    let tree = t3_git::Git::new(&tree)
+        .cleanup_checkout(source.recorded_repository().unwrap(), None)
+        .await
+        .unwrap();
+    git(
+        &repo,
+        &["remote", "add", "origin", "https://github.com/acme/web.git"],
+    );
+    git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(
+        &repo,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    git(
+        tree.cwd(),
+        &["update-ref", "refs/remotes/origin/feature", "HEAD"],
+    );
+    git(tree.cwd(), &["branch", "--set-upstream-to=origin/feature"]);
+    let trace = root.join("git.log");
+    // GitHub and a hosted Bitbucket repository are the two kinds cleanup looks up; a Bitbucket
+    // remote without a repository path has no lookup, and must not fall back to unpinned Git.
+    for url in [
+        "https://github.com/acme/web.git",
+        "https://bitbucket.org/acme/web.git",
+        "https://bitbucket.org/",
+    ] {
+        git(&repo, &["remote", "set-url", "origin", url]);
+        fs::write(&trace, "").unwrap();
+        let _ = forge.cleanup_pull_request(&tree, "feature").await;
+        let reads = fs::read_to_string(&trace).unwrap();
+        assert!(
+            !reads.is_empty(),
+            "{url}: the lookup read nothing from the checkout"
+        );
+        assert_pinned(&reads);
+    }
+    // The only forge CLI cleanup may run is the GitHub token lookup.
+    let forge_log = fs::read_to_string(root.join("forge.log")).unwrap_or_default();
+    for line in forge_log.lines() {
+        let fields: Vec<_> = line.split('|').collect();
+        assert_eq!(
+            (fields[0], fields[fields.len() - 1]),
+            ("gh", "auth token --hostname=github.com"),
+            "{line}"
+        );
+    }
+    shutdown.cancel();
+    assert!(domains.shutdown().await.is_empty());
+    local.shutdown().await.unwrap();
+}
+
+/// Starts the job a user would start in a terminal with `nohup … &`. It keeps writing into its
+/// working directory and tells the test its pid on a socket that stays open while it lives.
+const JOB_SCRIPT: &str = r#"#!/bin/bash
+exec 3<>"/dev/tcp/127.0.0.1/$CLEANUP_JOB_PORT"
+echo $$ >&3
+while :; do date +%s%N >> background.log; sleep 0.1; done
+"#;
+
+struct Job(Option<u32>);
+impl Job {
+    fn stop(&mut self) {
+        if let Some(pid) = self.0.take() {
+            let _ = Command::new("kill").arg(pid.to_string()).status();
+        }
+    }
+}
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[tokio::test]
+async fn native_cleanup_keeps_a_checkout_while_a_terminal_job_still_uses_it() {
+    let Some(root) = isolated_path(concat!(
+        module_path!(),
+        "::native_cleanup_keeps_a_checkout_while_a_terminal_job_still_uses_it"
+    )) else {
+        return;
+    };
+    let home = root.join("terminal-job");
+    let (repo, tree) = worktree(&home);
+    // The job's log is ignored, so only the process check stands between it and `--force`.
+    fs::write(tree.join(".gitignore"), "*.log\n").unwrap();
+    git(&tree, &["add", ".gitignore"]);
+    git(&tree, &["commit", "-m", "ignore logs"]);
+    let (local, mut domains, shutdown) = domains(&home).await;
+    deleted_worktree(&home, &repo, &tree);
+    let cleanup = domains.get::<CleanupAdapter>().unwrap();
+    let terminal = domains
+        .get::<crate::adapters::terminal::TerminalAdapter>()
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let script = root.join("job.sh");
+    self::script(&script, JOB_SCRIPT);
+    let input = |data: &str| -> Value {
+        json!({"threadId": "terminal-thread", "terminalId": "main", "data": data})
+    };
+    terminal
+        .open(
+            serde_json::from_value(json!({
+                "threadId": "terminal-thread", "terminalId": "main", "cwd": tree,
+                "worktreePath": tree,
+            }))
+            .unwrap(),
+        )
+        .await
+        .map_err(|_| "terminal.open failed")
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    terminal
+        .write(
+            serde_json::from_value(input(&format!(
+                "CLEANUP_JOB_PORT={port} nohup {} >/dev/null 2>&1 &\r",
+                script.display()
+            )))
+            .unwrap(),
+        )
+        .await
+        .map_err(|_| "terminal.write failed")
+        .unwrap();
+    let (socket, _) = tokio::time::timeout(std::time::Duration::from_secs(20), listener.accept())
+        .await
+        .expect("the terminal never started the job")
+        .unwrap();
+    let mut socket = BufReader::new(socket);
+    let mut pid = String::new();
+    socket.read_line(&mut pid).await.unwrap();
+    let mut job = Job(Some(pid.trim().parse().unwrap()));
+
+    terminal
+        .close(
+            serde_json::from_value(json!({
+                "threadId": "terminal-thread", "terminalId": "main",
+            }))
+            .unwrap(),
+        )
+        .await
+        .map_err(|_| "terminal.close failed")
+        .unwrap();
+    // The closed shell is reaped after a short drain; the sweeps that follow wait on it.
+    // A sweep never gives up its own verdict, so the loop only waits for the terminal reason to clear.
+    let verdict = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let report = serde_json::to_value(cleanup.run().await.unwrap()).unwrap();
+            let entry = report["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["path"] == tree.to_str().unwrap())
+                .cloned();
+            let terminal_open = entry.as_ref().is_some_and(|entry| {
+                entry["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.to_ascii_lowercase().contains("terminal"))
+            });
+            if !terminal_open {
+                break entry;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the closed terminal was never reaped");
+    assert!(
+        tree.join(".git").is_file(),
+        "cleanup removed a checkout a background job still runs in: {verdict:?}"
+    );
+    assert_eq!(
+        verdict.unwrap()["reason"],
+        "A running process is using the checkout"
+    );
+    assert!(tree.join("background.log").exists());
+
+    // The socket closes when the job exits; the sweep then removes the checkout. The job's last
+    // `sleep` may outlive it by a moment, and the kernel gives no event for that.
+    job.stop();
+    let mut closed = String::new();
+    assert_eq!(socket.read_line(&mut closed).await.unwrap(), 0);
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while tree.exists() {
+            let _ = cleanup.run().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("cleanup kept the checkout after the job exited");
     shutdown.cancel();
     assert!(domains.shutdown().await.is_empty());
     local.shutdown().await.unwrap();
