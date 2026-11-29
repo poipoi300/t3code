@@ -266,7 +266,7 @@ mod tests {
     use super::*;
 
     /// Long enough to mean the work never finishes, short enough to fail a test instead of hanging.
-    const HANG_GUARD: Duration = Duration::from_secs(120);
+    const HANG_GUARD: Duration = Duration::from_secs(30);
 
     fn forever() -> Arc<Stop> {
         Stop::after(Duration::from_secs(3600))
@@ -453,7 +453,7 @@ mod tests {
         let bytes = cyclic_btree(4096, 4);
         assert_eq!(bytes.len(), 6 * 4096);
         let database = finishes(move || open(&bytes)).expect("opens");
-        assert_eq!(database.tables[0].count, MAX_COUNT);
+        assert_eq!(database.tables[0].count, 1_000_000);
         assert!(database.tables[0].count_is_capped());
     }
 
@@ -531,8 +531,8 @@ mod tests {
 
     #[test]
     fn counts_stop_at_a_million_rows() {
-        let database = open(&rows(MAX_COUNT + 100)).expect("database");
-        assert_eq!(database.tables[0].count, MAX_COUNT);
+        let database = open(&rows(1_000_100)).expect("database");
+        assert_eq!(database.tables[0].count, 1_000_000);
         assert!(database.tables[0].count_is_capped());
     }
 
@@ -576,7 +576,7 @@ mod tests {
             .expect("database")
             .page(0, 0, &forever())
             .expect("page");
-        assert_eq!(page.columns.len(), MAX_COLUMNS);
-        assert_eq!(page.rows[0].len(), MAX_COLUMNS);
+        assert_eq!(page.columns.len(), 50);
+        assert_eq!(page.rows[0].len(), 50);
     }
 }

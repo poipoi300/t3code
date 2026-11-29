@@ -393,7 +393,7 @@ mod tests {
 
     #[test]
     fn an_archive_lists_at_most_2048_entries() {
-        let names = (0..=MAX_ENTRIES)
+        let names = (0..=2_048)
             .map(|index| format!("f{index}"))
             .collect::<Vec<_>>();
         let members = |count: usize| {
@@ -409,25 +409,25 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            open("a.tar", tar(&members(MAX_ENTRIES)))
+            open("a.tar", tar(&members(2_048)))
                 .expect("2,048")
                 .entries
                 .len(),
-            MAX_ENTRIES
+            2_048
         );
         assert!(matches!(
-            open("a.tar", tar(&members(MAX_ENTRIES + 1))),
+            open("a.tar", tar(&members(2_049))),
             Err(ArchiveError::EntryLimit)
         ));
         assert_eq!(
-            open("a.zip", zip(&zipped(MAX_ENTRIES), Stored))
+            open("a.zip", zip(&zipped(2_048), Stored))
                 .expect("2,048")
                 .entries
                 .len(),
-            MAX_ENTRIES
+            2_048
         );
         assert!(matches!(
-            open("a.zip", zip(&zipped(MAX_ENTRIES + 1), Stored)),
+            open("a.zip", zip(&zipped(2_049), Stored)),
             Err(ArchiveError::EntryLimit)
         ));
     }
@@ -464,9 +464,9 @@ mod tests {
     #[test]
     fn a_path_may_be_1024_units_long_and_no_longer() {
         let name = |length: usize| "x".repeat(length);
-        let (fits, long) = (name(MAX_PATH), name(MAX_PATH + 1));
-        assert_eq!(fits.len(), MAX_PATH);
-        assert_eq!(long.len(), MAX_PATH + 1);
+        let (fits, long) = (name(1_024), name(1_025));
+        assert_eq!(fits.len(), 1_024);
+        assert_eq!(long.len(), 1_025);
         assert!(open("a.tar", tar(&[(&fits, b'0', b"x")])).is_ok());
         assert!(matches!(
             open("a.tar", tar(&[(&long, b'0', b"x")])),
