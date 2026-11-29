@@ -311,9 +311,12 @@ impl AssetAccess {
                     .clone()
                     .or(video)
                     .or(supplied_mime.filter(|_| download));
-                let render = (render_intent == Some(AssetRenderIntent::McpApp)
-                    && inline.as_deref() == Some("text/html"))
-                .then(|| "mcp-app".into());
+                let render = render_intent
+                    .filter(|_| inline.as_deref() == Some("text/html"))
+                    .map(|intent| match intent {
+                        AssetRenderIntent::McpApp => "mcp-app".into(),
+                        AssetRenderIntent::HtmlRender => "html-render".into(),
+                    });
                 if mime.as_deref() == Some("text/html") {
                     expires_at = expires_at.div_ceil(30 * 60_000) * (30 * 60_000);
                 }
@@ -559,6 +562,13 @@ impl AssetAccess {
         } else {
             None
         };
+        let guest = matches!(
+            &grant,
+            AssetGrant::Attachment {
+                render_intent: Some(_),
+                ..
+            }
+        );
         let claims = AssetClaims {
             version: 1,
             grant,
@@ -566,8 +576,13 @@ impl AssetAccess {
         };
         let token = self.signer.sign_json(&claims)?;
         let name = percent_encoding::utf8_percent_encode(&name, URL_COMPONENT).to_string();
+        let mut relative_url = format!("/api/assets/{token}/{name}");
+        if guest {
+            relative_url.push('?');
+            relative_url.push_str(GUEST_ASSET_QUERY);
+        }
         Ok(AssetCreateUrlResult {
-            relative_url: Text(format!("/api/assets/{token}/{name}")),
+            relative_url: Text(relative_url),
             expires_at: serde_json::from_value(expires_at.into())
                 .map_err(|e| Error::Invalid(e.to_string()))?,
             source_path,

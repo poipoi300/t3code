@@ -5,6 +5,8 @@ use crate::speech::SpeechNumber;
 use serde::{Deserialize, Serialize};
 pub const SOURCE_CONTROL_MEDIA_ASSET: &str = "github-media";
 pub const ATTACHMENT_UPLOAD_URL_TTL_MS: u64 = 600_000;
+/// Version of the direct, cookie-free asset response with an NSH document bootstrap.
+pub const GUEST_ASSET_QUERY: &str = "t3-guest=1";
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum NativeAppIconReference {
@@ -37,6 +39,8 @@ pub enum DownloadDisposition {
 pub enum AssetRenderIntent {
     #[serde(rename = "mcp-app")]
     McpApp,
+    #[serde(rename = "html-render")]
+    HtmlRender,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(

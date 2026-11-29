@@ -288,10 +288,18 @@ async fn signed_mcp_app_get_and_head_preserve_csp_and_bootstrap_before_vendor_sc
         204
     );
     let mcp_app = url(&fixture, json!({"_tag":"attachment","attachmentId":html_grant["attachmentId"],"mimeType":"text/html","disposition":"inline","renderIntent":"mcp-app"})).await;
-    for method in [reqwest::Method::GET, reqwest::Method::HEAD] {
-        let response = fixture
-            .http
-            .request(method.clone(), &mcp_app)
+    let direct_http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    for (intent, url) in [
+        ("mcp-app", mcp_app.clone()),
+        ("html-render", url(&fixture, json!({"_tag":"attachment","attachmentId":html_grant["attachmentId"],"mimeType":"text/html","disposition":"inline","renderIntent":"html-render"})).await),
+    ] {
+        assert!(url.ends_with("?t3-guest=1"), "{intent}");
+        for method in [reqwest::Method::GET, reqwest::Method::HEAD] {
+        let response = direct_http
+            .request(method.clone(), &url)
             .header("range", "bytes=0-1")
             .header("accept-encoding", "identity")
             .header("cookie", "t3_fixture=ignored")
@@ -323,12 +331,21 @@ async fn signed_mcp_app_get_and_head_preserve_csp_and_bootstrap_before_vendor_sc
         } else {
             let (prefix, rest) = APP_HTML.split_once("<script>").unwrap();
             assert_eq!(size, body.len());
-            assert!(body.starts_with(prefix));
+            if intent == "mcp-app" {
+                    assert!(body.starts_with(prefix));
+                } else {
+                    assert!(body.starts_with("<!DOCTYPE html><script>"));
+                }
             assert!(body.ends_with(&format!("<script>{rest}")));
-            let cookie = body.find("void document.cookie").unwrap();
-            let theme = body.find("t3-color-scheme").unwrap();
-            assert!(prefix.len() < cookie && cookie < theme);
-            assert!(theme < body.find("<script>vendor()").unwrap());
+            let channel = body.find("location.href.split(\"#\")[0]").unwrap();
+            assert!(channel < body.find("<script>vendor()").unwrap());
+            if intent == "mcp-app" {
+                let cookie = body.find("void document.cookie").unwrap();
+                let theme = body.find("t3-color-scheme").unwrap();
+                assert!(prefix.len() < channel && channel < cookie && cookie < theme);
+                assert!(theme < body.find("<script>vendor()").unwrap());
+            }
+        }
         }
     }
     let tampered = mcp_app.replacen("/api/assets/", "/api/assets/tampered", 1);
@@ -384,6 +401,20 @@ async fn mcp_app_snapshot_limits_bytes_read() {
         .await
         .unwrap();
     assert_eq!(body, "MCP app is too large to preview.");
+}
+
+#[tokio::test]
+async fn html_render_channel_precedes_document_markup() {
+    let original = b"<!doctype html><base href=\"https://example.test/\"><script>vendor()</script><head></head>";
+    let (_directory, response) = mcp_app_file_response(original, false, Some("html-render")).await;
+    assert_eq!(response.status(), 200);
+    let bytes = axum::body::to_bytes(response.into_body(), 128 * 1024)
+        .await
+        .unwrap();
+    let body = std::str::from_utf8(&bytes).unwrap();
+    assert!(body.starts_with("<!doctype html><script>"));
+    assert!(body.find("nshGuestHello").unwrap() < body.find("<base ").unwrap());
+    assert!(body.ends_with(std::str::from_utf8(&original[15..]).unwrap()));
 }
 
 #[tokio::test]
