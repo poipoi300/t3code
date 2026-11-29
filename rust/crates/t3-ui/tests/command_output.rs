@@ -19,8 +19,11 @@ use t3_ui::state::nav::{Navigator, Route};
 const STREAM: &str = "orchestration.subscribeCommandOutput";
 const AT: &str = "2026-01-01T00:00:00Z";
 const COMMAND: &str = "echo one\r\necho two";
+/// Untrusted input: padding, a paste-end marker, a direction override, a lone CR and a CRLF.
+const HOSTILE: &str =
+    "  echo safe \u{202e}# evil\rhidden\nprintf '\x1b[201~'\r\nnext\x00\x7f\n\n";
 
-fn command_row(exit: Option<i32>) -> MessagesTimelineRow {
+fn command_row(exit: Option<i32>, command: &str) -> MessagesTimelineRow {
     let entry = Rc::new(serde_json::from_value(json!({
         "id":"command", "createdAt":AT, "runId":null, "label":"Run build", "tone":"tool",
         "command":"make build", "itemType":"command_execution",
@@ -33,7 +36,7 @@ fn command_row(exit: Option<i32>) -> MessagesTimelineRow {
                 "parentItemId":null, "ordinal":1, "title":null, "startedAt":null,
                 "completedAt":null, "updatedAt":AT, "type":"command_execution",
                 "status":if exit.is_some() { "failed" } else { "running" },
-                "input":COMMAND, "output":null, "exitCode":exit
+                "input":command, "output":null, "exitCode":exit
             }
         }
     })).expect("projected command"));
@@ -56,6 +59,15 @@ fn frame(kind: &str, text: &str, running: bool) -> Value {
 
 #[component]
 fn CommandFixture() -> impl IntoElement {
+    fixture_view(COMMAND)
+}
+
+#[component]
+fn HostileFixture() -> impl IntoElement {
+    fixture_view(HOSTILE)
+}
+
+fn fixture_view(command: &'static str) -> impl IntoElement {
     t3_ui::theme::install(&Default::default());
     let key = ThreadKey {
         environment: EnvironmentId("env".into()),
@@ -90,7 +102,7 @@ fn CommandFixture() -> impl IntoElement {
         .boxed_local(),
     );
     let exit = signal(None);
-    let row = computed(move || Some(Shared(Rc::new(command_row(exit.get())))));
+    let row = computed(move || Some(Shared(Rc::new(command_row(exit.get(), command)))));
     let state = WorkRowState::default();
     let context = WorkRowContext::new(state);
     let controls = |label: &'static str, action: Box<dyn Fn()>| {
@@ -141,6 +153,19 @@ fn fixture(width: f32, height: f32) -> Headless {
     .expect("command fixture")
 }
 
+fn start_hostile() -> Headless {
+    let mut sets = t3_ui::registries();
+    let mut registry = Registry::new();
+    registry.register::<HostileFixture>();
+    sets.push(registry);
+    Headless::start(EngineConfig {
+        ui_sets: sets,
+        viewport: size(px(1024.0), px(768.0)),
+        ..EngineConfig::new(Root::of::<HostileFixture>())
+    })
+    .expect("hostile command fixture")
+}
+
 #[test]
 fn copy_command_preserves_crlf_multiline_script() {
     let mut app = fixture(1024.0, 768.0);
@@ -150,6 +175,25 @@ fn copy_command_preserves_crlf_multiline_script() {
         .expect("copy command");
     assert_eq!(app.screen().clipboard(), Some(COMMAND));
     assert!(!app.screen().matches("text:/␍/").expect("selector"));
+}
+
+#[test]
+fn copy_command_copies_what_the_header_shows_not_the_raw_input() {
+    // `ShellCommandBlock`: `withVisibleControlCharacters(command.trim())`. A CRLF pair stays;
+    // the paste-end marker, direction override, lone CR and trailing controls cannot reach the
+    // clipboard raw.
+    let shown = "echo safe \\u{202e}# evil\u{240d}hidden\nprintf '\u{241b}[201~'\r\nnext\u{2400}\u{2421}";
+    let mut app = start_hostile();
+    app.wait_for("connected").expect("paired and configured");
+    app.press("id:work-entry-command").expect("expand command");
+    app.press("role:button[Copy command]")
+        .expect("copy command");
+    assert_eq!(app.screen().clipboard(), Some(shown));
+    let copied = app.screen().clipboard().expect("clipboard");
+    assert!(!copied.contains('\u{1b}'));
+    assert!(!copied.contains('\u{202e}'));
+    assert!(!copied.ends_with('\n'));
+    assert!(app.screen().matches("text:/printf/").expect("selector"));
 }
 
 #[test]

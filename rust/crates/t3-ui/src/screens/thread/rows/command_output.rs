@@ -5,7 +5,7 @@ use nsh_core::{element::ScrollEvent, prelude::*};
 use t3_client::composition::CommandOutputLease;
 use t3_client::services::command_output::{
     CommandOutputCell, TerminalSpan, command_output_plain_text, command_output_spans,
-    visible_command_text,
+    visible_command_input, visible_command_text,
 };
 use t3_client::types::{EnvironmentId, ThreadKey};
 use t3_client::work_log::{turn_item_detail_revision, turn_item_output_text};
@@ -91,16 +91,16 @@ pub(super) fn command_inspector(
             let OrchestrationV2TurnItem::CommandExecution(command) = &item.item else {
                 return None;
             };
-            let code = t3_contracts::wire::trim_js(&command.input).replace("\r\n", "\n");
-            let code = visible_command_text(&code);
+            // The clipboard gets what the header shows, with CRLF pairs as written.
+            let copy = visible_command_input(&command.input);
+            let code = copy.replace("\r\n", "\n");
             (!code.is_empty()).then(|| {
-                let input = command.input.clone();
                 view()
                     .app_class(tw("flex-row items-start gap-2"))
                     .child(text(code).select_text().app_class(tw(
                         "min-w-0 flex-1 font-mono text-xs leading-relaxed text-foreground",
                     )))
-                    .child(copy_button("Copy command", move || Some(input.clone())))
+                    .child(copy_button("Copy command", move || Some(copy.clone())))
             })
         }))
         .child(dynamic(move || {
