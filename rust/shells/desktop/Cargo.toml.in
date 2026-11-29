@@ -20,7 +20,7 @@ nsh-platform-windows = { git = "@NSH_GIT@", rev = "@NSH_REV@", default-features 
 nsh-platform-macos = { git = "@NSH_GIT@", rev = "@NSH_REV@", default-features = false, features = ["svg"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { git = "@NSH_GIT@", rev = "@NSH_REV@", default-features = false, features = ["svg"] }
+nsh-platform-linux = { git = "@NSH_GIT@", rev = "@NSH_REV@", default-features = false, features = ["svg", "webview"] }
 
 [profile.dev]
 debug = 0

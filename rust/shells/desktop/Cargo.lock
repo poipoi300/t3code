@@ -433,7 +433,7 @@ checksum = "ee548131103ad8f698c6725669647b9c757b3b66992dd6a026037596417bee21"
 dependencies = [
  "glib-sys",
  "libc",
- "system-deps",
+ "system-deps 9.0.1",
 ]
 
 [[package]]
@@ -1250,7 +1250,7 @@ dependencies = [
  "glib-sys",
  "gobject-sys",
  "libc",
- "system-deps",
+ "system-deps 9.0.1",
 ]
 
 [[package]]
@@ -1282,7 +1282,7 @@ dependencies = [
  "libc",
  "pango-sys",
  "pkg-config",
- "system-deps",
+ "system-deps 9.0.1",
 ]
 
 [[package]]
@@ -1377,7 +1377,7 @@ dependencies = [
  "glib-sys",
  "gobject-sys",
  "libc",
- "system-deps",
+ "system-deps 9.0.1",
  "windows-sys 0.61.2",
 ]
 
@@ -1421,7 +1421,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "99b38907e67e40dec9b60f858bcada952598719cb512a13eb13d6cdcd16f8295"
 dependencies = [
  "libc",
- "system-deps",
+ "system-deps 9.0.1",
 ]
 
 [[package]]
@@ -1462,7 +1462,7 @@ checksum = "07595c9ba696bd9819cb6a8df39f08078f3dd679508fe052dd558492c2053834"
 dependencies = [
  "glib-sys",
  "libc",
- "system-deps",
+ "system-deps 9.0.1",
 ]
 
 [[package]]
@@ -1493,7 +1493,7 @@ checksum = "97842c7543828f98aa5583aa54fcda28aa84fa2b0f8c556142177f7bbb638057"
 dependencies = [
  "glib-sys",
  "libc",
- "system-deps",
+ "system-deps 9.0.1",
 ]
 
 [[package]]
@@ -1524,7 +1524,7 @@ dependencies = [
  "graphene-sys",
  "libc",
  "pango-sys",
- "system-deps",
+ "system-deps 9.0.1",
 ]
 
 [[package]]
@@ -1576,7 +1576,7 @@ dependencies = [
  "gsk4-sys",
  "libc",
  "pango-sys",
- "system-deps",
+ "system-deps 9.0.1",
 ]
 
 [[package]]
@@ -2419,6 +2419,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4754a1731458af0443709c9667302793d3f63cc90ec4ba4c8259f2b9515478e5"
 
 [[package]]
+name = "javascriptcore6"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d8d4f64d976c6dc6068723b6ef7838acf954d56b675f376c826f7e773362ddb"
+dependencies = [
+ "glib",
+ "javascriptcore6-sys",
+ "libc",
+]
+
+[[package]]
+name = "javascriptcore6-sys"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2b9787581c8949a7061c9b8593c4d1faf4b0fe5e5643c6c7793df20dbe39cf6"
+dependencies = [
+ "glib-sys",
+ "gobject-sys",
+ "libc",
+ "system-deps 7.0.8",
+]
+
+[[package]]
 name = "jiff"
 version = "0.2.43"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2858,7 +2881,7 @@ dependencies = [
 [[package]]
 name = "nsh-base"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=d32cff3145f8867b959c1cdbf8a689f715e7b919#d32cff3145f8867b959c1cdbf8a689f715e7b919"
+source = "git+https://github.com/poipoi300/nsh?rev=5242d2b8cbfb6d70bc72c088954af09ec31e81f6#5242d2b8cbfb6d70bc72c088954af09ec31e81f6"
 dependencies = [
  "chrono",
  "html5ever",
@@ -2882,7 +2905,7 @@ dependencies = [
 [[package]]
 name = "nsh-core"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=d32cff3145f8867b959c1cdbf8a689f715e7b919#d32cff3145f8867b959c1cdbf8a689f715e7b919"
+source = "git+https://github.com/poipoi300/nsh?rev=5242d2b8cbfb6d70bc72c088954af09ec31e81f6#5242d2b8cbfb6d70bc72c088954af09ec31e81f6"
 dependencies = [
  "cap-std",
  "crc32fast",
@@ -2915,7 +2938,7 @@ dependencies = [
 [[package]]
 name = "nsh-engine"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=d32cff3145f8867b959c1cdbf8a689f715e7b919#d32cff3145f8867b959c1cdbf8a689f715e7b919"
+source = "git+https://github.com/poipoi300/nsh?rev=5242d2b8cbfb6d70bc72c088954af09ec31e81f6#5242d2b8cbfb6d70bc72c088954af09ec31e81f6"
 dependencies = [
  "crossbeam-channel",
  "env_filter",
@@ -2933,7 +2956,7 @@ dependencies = [
 [[package]]
 name = "nsh-macros"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=d32cff3145f8867b959c1cdbf8a689f715e7b919#d32cff3145f8867b959c1cdbf8a689f715e7b919"
+source = "git+https://github.com/poipoi300/nsh?rev=5242d2b8cbfb6d70bc72c088954af09ec31e81f6#5242d2b8cbfb6d70bc72c088954af09ec31e81f6"
 dependencies = [
  "imagesize 0.15.0",
  "proc-macro2",
@@ -2946,7 +2969,7 @@ dependencies = [
 [[package]]
 name = "nsh-platform-android"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=d32cff3145f8867b959c1cdbf8a689f715e7b919#d32cff3145f8867b959c1cdbf8a689f715e7b919"
+source = "git+https://github.com/poipoi300/nsh?rev=5242d2b8cbfb6d70bc72c088954af09ec31e81f6#5242d2b8cbfb6d70bc72c088954af09ec31e81f6"
 dependencies = [
  "jni 0.21.1",
  "libc",
@@ -2963,7 +2986,7 @@ dependencies = [
 [[package]]
 name = "nsh-platform-apple"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=d32cff3145f8867b959c1cdbf8a689f715e7b919#d32cff3145f8867b959c1cdbf8a689f715e7b919"
+source = "git+https://github.com/poipoi300/nsh?rev=5242d2b8cbfb6d70bc72c088954af09ec31e81f6#5242d2b8cbfb6d70bc72c088954af09ec31e81f6"
 dependencies = [
  "block2",
  "cc",
@@ -2985,7 +3008,7 @@ dependencies = [
 [[package]]
 name = "nsh-platform-linux"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=d32cff3145f8867b959c1cdbf8a689f715e7b919#d32cff3145f8867b959c1cdbf8a689f715e7b919"
+source = "git+https://github.com/poipoi300/nsh?rev=5242d2b8cbfb6d70bc72c088954af09ec31e81f6#5242d2b8cbfb6d70bc72c088954af09ec31e81f6"
 dependencies = [
  "crossbeam-channel",
  "gtk4",
@@ -2999,12 +3022,13 @@ dependencies = [
  "rustc-hash",
  "serde_json",
  "ttf-parser",
+ "webkit6",
 ]
 
 [[package]]
 name = "nsh-platform-macos"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=d32cff3145f8867b959c1cdbf8a689f715e7b919#d32cff3145f8867b959c1cdbf8a689f715e7b919"
+source = "git+https://github.com/poipoi300/nsh?rev=5242d2b8cbfb6d70bc72c088954af09ec31e81f6#5242d2b8cbfb6d70bc72c088954af09ec31e81f6"
 dependencies = [
  "block2",
  "crossbeam-channel",
@@ -3032,7 +3056,7 @@ dependencies = [
 [[package]]
 name = "nsh-platform-windows"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=d32cff3145f8867b959c1cdbf8a689f715e7b919#d32cff3145f8867b959c1cdbf8a689f715e7b919"
+source = "git+https://github.com/poipoi300/nsh?rev=5242d2b8cbfb6d70bc72c088954af09ec31e81f6#5242d2b8cbfb6d70bc72c088954af09ec31e81f6"
 dependencies = [
  "crossbeam-channel",
  "image",
@@ -3053,7 +3077,7 @@ dependencies = [
 [[package]]
 name = "nsh-updater"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=d32cff3145f8867b959c1cdbf8a689f715e7b919#d32cff3145f8867b959c1cdbf8a689f715e7b919"
+source = "git+https://github.com/poipoi300/nsh?rev=5242d2b8cbfb6d70bc72c088954af09ec31e81f6#5242d2b8cbfb6d70bc72c088954af09ec31e81f6"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -3378,7 +3402,7 @@ dependencies = [
  "glib-sys",
  "gobject-sys",
  "libc",
- "system-deps",
+ "system-deps 9.0.1",
 ]
 
 [[package]]
@@ -3403,7 +3427,7 @@ dependencies = [
  "glib-sys",
  "libc",
  "pango-sys",
- "system-deps",
+ "system-deps 9.0.1",
 ]
 
 [[package]]
@@ -4407,6 +4431,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "soup3"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92d38b59ff6d302538efd337e15d04d61c5b909ec223c60ae4061d74605a962a"
+dependencies = [
+ "futures-channel",
+ "gio",
+ "glib",
+ "libc",
+ "soup3-sys",
+]
+
+[[package]]
+name = "soup3-sys"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79d5d25225bb06f83b78ff8cc35973b56d45fcdd21af6ed6d2bbd67f5a6f9bea"
+dependencies = [
+ "gio-sys",
+ "glib-sys",
+ "gobject-sys",
+ "libc",
+ "system-deps 7.0.8",
+]
+
+[[package]]
 name = "spki"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4590,6 +4640,19 @@ checksum = "8e1d1b10ced5ca923a1fcb8d03e96b8d3268065d724548c0211415ff6ac6bac4"
 dependencies = [
  "core-foundation-sys",
  "libc",
+]
+
+[[package]]
+name = "system-deps"
+version = "7.0.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "396a35feb67335377e0251fcbc1092fc85c484bd4e3a7a54319399da127796e7"
+dependencies = [
+ "cfg-expr",
+ "heck",
+ "pkg-config",
+ "toml 1.2.1+spec-1.1.0",
+ "version-compare",
 ]
 
 [[package]]
@@ -5576,6 +5639,39 @@ checksum = "d7d179596ff5ec0f6de4db64d54011bde6289cc49603d3a6e4ce3f329207ab88"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "webkit6"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4959dd2a92813d4b2ae134e71345a03030bcff189b4f79cd131e9218aba22b70"
+dependencies = [
+ "gdk4",
+ "gio",
+ "glib",
+ "gtk4",
+ "javascriptcore6",
+ "libc",
+ "soup3",
+ "webkit6-sys",
+]
+
+[[package]]
+name = "webkit6-sys"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "236078ce03ff041bf87904c8257e6a9b0e9e0f957267c15f9c1756aadcf02581"
+dependencies = [
+ "gdk4-sys",
+ "gio-sys",
+ "glib-sys",
+ "gobject-sys",
+ "gtk4-sys",
+ "javascriptcore6-sys",
+ "libc",
+ "soup3-sys",
+ "system-deps 7.0.8",
 ]
 
 [[package]]
