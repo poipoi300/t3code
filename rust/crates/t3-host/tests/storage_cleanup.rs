@@ -27,6 +27,15 @@ enum Fault {
     /// Block until the gate opens, as a scan that never finishes would.
     Hang(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>),
 }
+/// Opens the gate when dropped, so a failed assertion cannot leave a scan blocked forever and the
+/// runtime waiting for it.
+struct OpenOnDrop(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        *self.0.0.lock().unwrap() = true;
+        self.0.1.notify_all();
+    }
+}
 /// The process table: no process holds anything until a test sets `occupant`.
 #[derive(Default)]
 struct Processes {
@@ -2091,7 +2100,8 @@ async fn a_process_scan_that_does_not_finish_keeps_the_checkout() {
     let temp = tempfile::tempdir().unwrap();
     let (_, path, host, service) = linked_repository(temp.path()).await;
     let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-    *host.processes.fault.lock().unwrap() = Some(Fault::Hang(gate.clone()));
+    let release = OpenOnDrop(gate.clone());
+    *host.processes.fault.lock().unwrap() = Some(Fault::Hang(gate));
     *host.processes.deadline.lock().unwrap() = Some(std::time::Duration::from_millis(50));
     let kept = service.run_now().await.unwrap();
     assert!(path.exists());
@@ -2102,9 +2112,8 @@ async fn a_process_scan_that_does_not_finish_keeps_the_checkout() {
         "{:?}",
         reasons(&kept)
     );
-    // Let the stuck scan return, so the runtime can shut down.
-    *gate.0.lock().unwrap() = true;
-    gate.1.notify_all();
+    // Let the stuck scan return before the next sweep.
+    drop(release);
     *host.processes.fault.lock().unwrap() = None;
     let removed = service.run_now().await.unwrap();
     assert_eq!(removed.counts.removed, WireNumber::Finite(1.into()));
