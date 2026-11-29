@@ -11,7 +11,7 @@ use t3_contracts::{orchestration_v2::OrchestrationV2ThreadShell, settings::*};
 use t3_host::{
     Result,
     background::Clock,
-    occupancy::{Hold, Occupant, ProcessInspector},
+    occupancy::{Hold, Occupant, ProcessInspector, Scan, Skipped},
     storage_cleanup::*,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -21,16 +21,45 @@ impl Clock for Time {
         self.0.load(Ordering::SeqCst)
     }
 }
+/// What the next scans do instead of answering.
+enum Fault {
+    Fail,
+    /// Block until the gate opens, as a scan that never finishes would.
+    Hang(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>),
+}
 /// The process table: no process holds anything until a test sets `occupant`.
 #[derive(Default)]
 struct Processes {
     occupant: std::sync::Mutex<Option<Occupant>>,
+    skipped: std::sync::Mutex<Vec<Skipped>>,
+    fault: std::sync::Mutex<Option<Fault>>,
+    deadline: std::sync::Mutex<Option<std::time::Duration>>,
     scans: std::sync::Mutex<Vec<std::path::PathBuf>>,
 }
 impl ProcessInspector for Processes {
     fn find_occupant(&self, folder: &Path) -> std::io::Result<Option<Occupant>> {
+        Ok(self.scan(folder)?.occupant)
+    }
+    fn scan(&self, folder: &Path) -> std::io::Result<Scan> {
         self.scans.lock().unwrap().push(folder.into());
-        Ok(self.occupant.lock().unwrap().clone())
+        match &*self.fault.lock().unwrap() {
+            Some(Fault::Fail) => return Err(std::io::Error::other("the process table is gone")),
+            Some(Fault::Hang(gate)) => {
+                let gate = gate.clone();
+                let mut open = gate.0.lock().unwrap();
+                while !*open {
+                    open = gate.1.wait(open).unwrap();
+                }
+            }
+            None => {}
+        }
+        let skipped = self.skipped.lock().unwrap().clone();
+        Ok(Scan {
+            occupant: self.occupant.lock().unwrap().clone(),
+            skipped: skipped.len() + 2,
+            skipped_own_user: skipped,
+            namespaces: 1,
+        })
     }
 }
 struct Host {
@@ -118,6 +147,13 @@ impl CleanupHost for Host {
     async fn invalidate_git_status(&self, _: &t3_git::RepositoryBinding) {}
     fn process_inspector(&self) -> Arc<dyn ProcessInspector> {
         self.processes.clone()
+    }
+    fn process_scan_deadline(&self) -> std::time::Duration {
+        self.processes
+            .deadline
+            .lock()
+            .unwrap()
+            .unwrap_or(std::time::Duration::from_secs(30))
     }
 }
 fn host() -> Arc<Host> {
@@ -1841,9 +1877,13 @@ async fn automatic_requests_during_removal_publish_one_followup() {
     assert!(reports.try_recv().is_err());
 }
 
+const JOB: &str =
+    "A running process is using the checkout: pid 4242 (node) has /somewhere/build.log open";
+
 fn job() -> Occupant {
     Occupant {
         pid: 4242,
+        name: "node".into(),
         hold: Hold::OpenFile,
         path: "/somewhere/build.log".into(),
     }
@@ -1857,9 +1897,7 @@ async fn a_process_inside_a_git_checkout_keeps_it_until_the_process_is_gone() {
     let kept = service.run_now().await.unwrap();
     assert!(path.exists());
     assert!(
-        kept.entries
-            .iter()
-            .any(|entry| entry.reason == "A running process is using the checkout"),
+        kept.entries.iter().any(|entry| entry.reason == JOB),
         "{:?}",
         kept.entries.iter().map(|e| &e.reason).collect::<Vec<_>>()
     );
@@ -1903,12 +1941,252 @@ async fn a_process_inside_a_scratch_folder_keeps_it_until_the_process_is_gone() 
     *host.processes.occupant.lock().unwrap() = Some(job());
     let kept = service.run_now().await.unwrap();
     assert!(path.join("notes.md").exists());
-    assert!(
-        kept.entries
-            .iter()
-            .any(|entry| entry.reason == "A running process is using the checkout")
-    );
+    assert!(kept.entries.iter().any(|entry| entry.reason == JOB));
     *host.processes.occupant.lock().unwrap() = None;
     service.run_now().await.unwrap();
     assert!(!path.exists());
+}
+
+async fn scratch_folder(temp: &Path) -> (std::path::PathBuf, Arc<Host>, StorageCleanup) {
+    let scratch = temp.join("scratch");
+    let path = scratch.join("quiet-otter");
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::write(path.join("notes.md"), "scratch\n").unwrap();
+    let host = host();
+    {
+        let mut state = host.state.lock().await;
+        let mut thread = shell(&path);
+        thread.branch = None;
+        state.project_roots.push(scratch.clone());
+        state.threads.push(CleanupThread {
+            shell: thread,
+            deleted: false,
+            project_path: Some(scratch.clone()),
+        });
+        state.settings.storage_cleanup.worktree_after_days = Some(1);
+        state.settings.storage_cleanup.worktree_keep_when = WorktreeKeepWhen::TrackedChanges;
+    }
+    let service = StorageCleanup::new(
+        temp.join("userdata"),
+        host.clone(),
+        Arc::new(Time(AtomicI64::new(NOW))),
+    );
+    (path, host, service)
+}
+
+fn reasons(report: &StorageCleanupReport) -> Vec<String> {
+    report.entries.iter().map(|e| e.reason.clone()).collect()
+}
+
+#[tokio::test]
+async fn a_preview_keeps_what_the_sweep_would_keep_for_a_running_process() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_, path, host, service) = linked_repository(temp.path()).await;
+    *host.processes.occupant.lock().unwrap() = Some(job());
+    let preview = service.preview().await.unwrap();
+    let entry = preview.entries.iter().find(|e| e.reason == JOB);
+    assert!(entry.is_some(), "{:?}", reasons(&preview));
+    assert_eq!(
+        entry.unwrap().outcome,
+        StorageCleanupReportEntryOutcome::Kept
+    );
+    // Advice takes no permit, and the checkout is untouched.
+    assert_eq!(host.lease_acquisitions.load(Ordering::SeqCst), 0);
+    assert!(path.exists());
+    *host.processes.occupant.lock().unwrap() = None;
+    let preview = service.preview().await.unwrap();
+    assert!(
+        preview
+            .entries
+            .iter()
+            .any(|e| e.reason.starts_with("Would remove:")),
+        "{:?}",
+        reasons(&preview)
+    );
+    assert!(path.exists());
+}
+
+#[tokio::test]
+async fn a_preview_keeps_a_scratch_folder_a_running_process_uses() {
+    let temp = tempfile::tempdir().unwrap();
+    let (path, host, service) = scratch_folder(temp.path()).await;
+    *host.processes.occupant.lock().unwrap() = Some(job());
+    let preview = service.preview().await.unwrap();
+    assert!(
+        preview.entries.iter().any(|e| e.reason == JOB),
+        "{:?}",
+        reasons(&preview)
+    );
+    assert!(path.join("notes.md").exists());
+    *host.processes.occupant.lock().unwrap() = None;
+    let preview = service.preview().await.unwrap();
+    assert!(
+        preview
+            .entries
+            .iter()
+            .any(|e| e.reason.starts_with("Would remove:"))
+    );
+}
+
+#[tokio::test]
+async fn a_preview_says_so_when_the_process_table_cannot_be_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_, path, host, service) = linked_repository(temp.path()).await;
+    *host.processes.fault.lock().unwrap() = Some(Fault::Fail);
+    let preview = service.preview().await.unwrap();
+    assert!(
+        preview
+            .entries
+            .iter()
+            .any(|e| e.reason == "Running processes could not be inspected"),
+        "{:?}",
+        reasons(&preview)
+    );
+    assert!(path.exists());
+}
+
+#[tokio::test]
+async fn a_failed_process_scan_keeps_a_git_checkout() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_, path, host, service) = linked_repository(temp.path()).await;
+    *host.processes.fault.lock().unwrap() = Some(Fault::Fail);
+    let kept = service.run_now().await.unwrap();
+    assert!(path.exists());
+    assert_eq!(kept.counts.removed, WireNumber::Finite(0.into()));
+    assert!(
+        kept.entries
+            .iter()
+            .any(|e| e.reason == "Running processes could not be inspected"),
+        "{:?}",
+        reasons(&kept)
+    );
+    assert_eq!(host.processes.scans.lock().unwrap().len(), 1);
+    *host.processes.fault.lock().unwrap() = None;
+    let removed = service.run_now().await.unwrap();
+    assert_eq!(removed.counts.removed, WireNumber::Finite(1.into()));
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn a_failed_process_scan_keeps_a_scratch_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let (path, host, service) = scratch_folder(temp.path()).await;
+    *host.processes.fault.lock().unwrap() = Some(Fault::Fail);
+    let kept = service.run_now().await.unwrap();
+    assert!(path.join("notes.md").exists());
+    assert!(
+        kept.entries
+            .iter()
+            .any(|e| e.reason == "Running processes could not be inspected"),
+        "{:?}",
+        reasons(&kept)
+    );
+    *host.processes.fault.lock().unwrap() = None;
+    service.run_now().await.unwrap();
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn a_process_scan_that_does_not_finish_keeps_the_checkout() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_, path, host, service) = linked_repository(temp.path()).await;
+    let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    *host.processes.fault.lock().unwrap() = Some(Fault::Hang(gate.clone()));
+    *host.processes.deadline.lock().unwrap() = Some(std::time::Duration::from_millis(50));
+    let kept = service.run_now().await.unwrap();
+    assert!(path.exists());
+    assert!(
+        kept.entries
+            .iter()
+            .any(|e| e.reason == "Running processes could not be inspected in time"),
+        "{:?}",
+        reasons(&kept)
+    );
+    // Let the stuck scan return, so the runtime can shut down.
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    *host.processes.fault.lock().unwrap() = None;
+    let removed = service.run_now().await.unwrap();
+    assert_eq!(removed.counts.removed, WireNumber::Finite(1.into()));
+    assert!(!path.exists());
+}
+
+/// The fields of every event, as `name=value` text, from every test in this binary. Scoped
+/// subscribers lose events to tests that cache a callsite's interest at the same time, so one
+/// global subscriber serves them all and a test reads the lines that name its own folder.
+#[derive(Clone, Default)]
+struct Log(Arc<std::sync::Mutex<Vec<String>>>);
+impl Log {
+    fn install() -> Self {
+        static LOG: std::sync::OnceLock<Log> = std::sync::OnceLock::new();
+        LOG.get_or_init(|| {
+            let log = Log::default();
+            tracing::subscriber::set_global_default(log.clone()).unwrap();
+            log
+        })
+        .clone()
+    }
+    fn lines_naming(&self, folder: &Path) -> Vec<String> {
+        let folder = folder.to_string_lossy();
+        let lines = self.0.lock().unwrap();
+        lines
+            .iter()
+            .filter(|l| l.contains(&*folder))
+            .cloned()
+            .collect()
+    }
+}
+impl tracing::Subscriber for Log {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Fields(Vec<String>);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push(format!("{}={value:?}", field.name()));
+            }
+        }
+        let mut fields = Fields(Vec::new());
+        event.record(&mut fields);
+        self.0.lock().unwrap().push(fields.0.join(" "));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn the_log_names_the_process_that_keeps_a_checkout_and_what_the_scan_skipped() {
+    let log = Log::install();
+    let temp = tempfile::tempdir().unwrap();
+    let (_, path, host, service) = linked_repository(temp.path()).await;
+    let folder = dunce::canonicalize(&path).unwrap();
+    *host.processes.occupant.lock().unwrap() = Some(job());
+    service.run_now().await.unwrap();
+    let lines = log.lines_naming(&folder);
+    assert!(
+        lines.iter().any(|line| line.contains("pid=4242")
+            && line.contains("name=node")
+            && line.contains("has /somewhere/build.log open")),
+        "{lines:?}"
+    );
+    *host.processes.occupant.lock().unwrap() = None;
+    *host.processes.skipped.lock().unwrap() = vec![Skipped {
+        pid: 77,
+        name: "ssh-agent".into(),
+    }];
+    service.run_now().await.unwrap();
+    assert!(!path.exists());
+    let lines = log.lines_naming(&folder);
+    assert!(
+        lines.iter().any(|line| line.contains("skipped=3")
+            && line.contains("77 (ssh-agent)")
+            && line.contains("namespaces=1")),
+        "{lines:?}"
+    );
 }

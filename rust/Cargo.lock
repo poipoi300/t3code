@@ -5618,6 +5618,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "uuid",
  "zip 9.5.1",
 ]

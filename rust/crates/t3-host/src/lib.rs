@@ -40,6 +40,9 @@ pub enum Error {
     Invalid,
     #[error("operation refused: {0}")]
     Refused(&'static str),
+    /// Cleanup kept a checkout because this process still uses it.
+    #[error("operation refused: a running process is using the checkout: {0}")]
+    Occupied(occupancy::Occupant),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

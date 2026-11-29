@@ -1,7 +1,7 @@
 use crate::{
     Error, Result,
     background::Clock,
-    occupancy::{ProcessInspector, occupant_of, system_inspector},
+    occupancy::{ProcessInspector, scan_of, system_inspector},
     worktrees::validate_cleanup_worktree,
 };
 use async_trait::async_trait;
@@ -96,22 +96,56 @@ pub trait CleanupHost: Send + Sync {
     fn process_inspector(&self) -> Arc<dyn ProcessInspector> {
         Arc::from(system_inspector())
     }
+    /// How long a scan may take before cleanup treats it as failed and keeps the checkout.
+    fn process_scan_deadline(&self) -> Duration {
+        Duration::from_secs(30)
+    }
 }
-/// Refuses while a process still has its working directory, root or an open file inside `path`.
-/// The permit fences T3's writers. This covers what outlives them: a job started in a terminal,
-/// an agent's daemon, a shell opened outside T3.
+/// Refuses while a process still has its working directory, root or an open file inside `path`,
+/// or a mount of something inside it. The permit fences T3's writers. This covers what outlives
+/// them: a job started in a terminal, an agent's daemon, a shell opened outside T3, a container.
 async fn refuse_occupied(host: &dyn CleanupHost, path: &Path) -> Result<()> {
     let inspector = host.process_inspector();
-    let path = path.to_owned();
-    let scan = tokio::task::spawn_blocking(move || occupant_of(inspector.as_ref(), &path));
-    match tokio::time::timeout(Duration::from_secs(30), scan)
+    let folder = path.to_owned();
+    let scan = tokio::task::spawn_blocking(move || scan_of(inspector.as_ref(), &folder));
+    let scan = tokio::time::timeout(host.process_scan_deadline(), scan)
         .await
-        .map_err(|_| Error::Refused("running processes could not be inspected in time"))?
-        .map_err(|_| Error::Service)?
-    {
-        Ok(None) => Ok(()),
-        Ok(Some(_)) => Err(Error::Refused("a running process is using the checkout")),
-        Err(_) => Err(Error::Refused("running processes could not be inspected")),
+        .map_err(|_| {
+            tracing::warn!(path = %path.display(), "cleanup kept a checkout: the process scan timed out");
+            Error::Refused("running processes could not be inspected in time")
+        })?
+        .map_err(|_| Error::Service)?;
+    let scan = scan.map_err(|error| {
+        tracing::warn!(path = %path.display(), %error, "cleanup kept a checkout: the process scan failed");
+        Error::Refused("running processes could not be inspected")
+    })?;
+    let own_user: Vec<String> = scan
+        .skipped_own_user
+        .iter()
+        .map(|process| format!("{} ({})", process.pid, process.name))
+        .collect();
+    match scan.occupant {
+        None => {
+            tracing::info!(
+                path = %path.display(),
+                skipped = scan.skipped,
+                skipped_own_user = ?own_user,
+                namespaces = scan.namespaces,
+                "no running process uses the checkout"
+            );
+            Ok(())
+        }
+        Some(occupant) => {
+            tracing::info!(
+                path = %path.display(),
+                pid = occupant.pid,
+                name = %occupant.name,
+                occupant = %occupant,
+                skipped = scan.skipped,
+                "cleanup kept a checkout: a running process is using it"
+            );
+            Err(Error::Occupied(occupant))
+        }
     }
 }
 async fn cleanup_repository(
@@ -724,6 +758,9 @@ impl StorageCleanup {
                     }
                 }
                 Err(Error::Refused(reason)) => entry.reason = sentence(reason),
+                Err(Error::Occupied(occupant)) => {
+                    entry.reason = format!("A running process is using the checkout: {occupant}")
+                }
                 Err(_) => {
                     entry.outcome = StorageCleanupReportEntryOutcome::Failed;
                     entry.reason = "Worktree inspection or removal failed".into();
@@ -1010,6 +1047,8 @@ impl StorageCleanup {
         .map_err(|_| Error::Refused("worktree inspection timed out"))?
         .map_err(|_| Error::Service)??;
         if dry_run {
+            // Advice only, without the permit: the sweep scans again right before it deletes.
+            refuse_occupied(self.host.as_ref(), path).await?;
             return Ok((format!("Would remove: {reason}"), Some(bytes)));
         }
 
@@ -1161,6 +1200,7 @@ impl StorageCleanup {
         };
         let bytes = inspect().await?;
         if dry_run {
+            refuse_occupied(self.host.as_ref(), path).await?;
             return Ok((format!("Would remove: {reason}"), Some(bytes)));
         }
         let lease = tokio::time::timeout(
