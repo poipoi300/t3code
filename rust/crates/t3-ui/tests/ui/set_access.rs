@@ -923,10 +923,13 @@ fn Cloud(props: CloudProps) -> impl IntoElement {
         });
     }
     let client = stored(client);
-    view().flex_1().child(when(
-        move || ready.get(),
-        move || shell::screen_for(SettingsPage::Connections, &client.get()),
-    ))
+    view()
+        .flex_1()
+        .child(when(
+            move || ready.get(),
+            move || shell::screen_for(SettingsPage::Connections, &client.get()),
+        ))
+        .child(t3_ui::ui::confirm::confirm_dialog_host())
 }
 fn cloud_app(w: (f32, f32), direct: bool) -> Headless {
     let mut cfg = EngineConfig {
@@ -964,6 +967,10 @@ fn cloud_fallback(w: (f32, f32)) {
     app.wait_for("T3 Connect · Saved without T3 Connect · Relay online")
         .expect("direct route eligible for relay");
     app.press("role:button[Add route]")
+        .expect("review relay fallback");
+    app.wait_for("Add this T3 Connect environment?")
+        .expect("relay review is shown");
+    app.press("role:button[Confirm]")
         .expect("save relay fallback");
     app.wait_for("role:button[2 routes]")
         .expect("both routes saved");
