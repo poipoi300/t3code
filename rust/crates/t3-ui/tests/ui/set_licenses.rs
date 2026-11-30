@@ -12,7 +12,15 @@ fn licenses_list_contains_resolved_rust_dependencies() {
     app.type_text("label:Search open-source licenses", "qrcodegen")
         .expect("search for a direct dependency");
     let notice = "role:button[/^qrcodegen /]";
-    app.press(notice).expect("open published qrcodegen license");
-    app.wait_for("text:/Permission is hereby granted/")
-        .expect("notice text comes from the MIT license");
+    app.press(notice).expect("open the qrcodegen notice");
+    app.wait_for("text:/A complete published notice was unavailable/")
+        .expect("flag the missing attribution");
+    app.wait_for("role:button[View project source]")
+        .expect("link to the upstream attribution");
+    assert!(!app.screen().shows("<copyright holders>"));
+    app.type_text("label:Search open-source licenses", "unmatched")
+        .expect("focus the in-page search");
+    app.press_key("escape").expect("clear the search");
+    app.wait_for("text:/^\\d+ notices$/")
+        .expect("the full license list remains open");
 }
