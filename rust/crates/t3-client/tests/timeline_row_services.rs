@@ -697,6 +697,97 @@ fn assert_terminal_frame_survives_shell_end(phase: &str, shell_first: bool) {
     );
 }
 
+/// A Running setup held after preparation ended without a worktree, with its tracker open.
+fn waiting_setup(
+    h: &mut Harness,
+) -> (
+    ClientRuntime<TestPlatform>,
+    Server,
+    futures::stream::LocalBoxStream<
+        'static,
+        t3_client::thread_views::worktree_setup::WorktreeSetupView,
+    >,
+    futures::channel::mpsc::UnboundedSender<Value>,
+) {
+    let (runtime, server) = setup(h);
+    let mut preparing = json!({"status":"preparing","latestRunStartedAt":null,
+        "activityRunStatus":"preparing","activityRunStartedAt":NOW});
+    preparing["worktreePath"] = Value::Null;
+    update_setup_shell(&runtime, preparing);
+    let mut watch = runtime.worktree_setup().watch(key("t1"));
+    h.settle();
+    watch.next().now_or_never().unwrap().unwrap();
+    let stream = server.setup_streams.borrow()[0].clone();
+    stream.unbounded_send(snapshot("running", 4)).unwrap();
+    h.settle();
+    watch.next().now_or_never().unwrap().unwrap();
+    update_setup_shell(
+        &runtime,
+        json!({"worktreePath":null,"status":"interrupted","latestRunStartedAt":null,
+            "activityRunStatus":null,"activityRunStartedAt":null}),
+    );
+    h.settle();
+    while let Some(Some(_)) = watch.next().now_or_never() {}
+    assert!(
+        !stream.is_closed(),
+        "the tracker stays subscribed while it may still answer"
+    );
+    (runtime, server, watch, stream)
+}
+
+#[test]
+fn removing_the_thread_while_waiting_for_the_tracker_closes_the_subscription() {
+    let mut h = Harness::new("env");
+    let (runtime, _server, mut watch, stream) = waiting_setup(&mut h);
+    let key = key("t1");
+    let generation = runtime.store().snapshot().environments[&key.environment].session;
+    runtime
+        .store()
+        .update_shell(&key.environment, generation, |shell| {
+            Rc::make_mut(shell.snapshot.as_mut().unwrap())
+                .threads
+                .clear();
+            true
+        });
+    h.settle();
+    let mut last = None;
+    while let Some(Some(view)) = watch.next().now_or_never() {
+        last = Some(view);
+    }
+    assert!(last.expect("the card clears").snapshot.is_none());
+    assert!(
+        stream.is_closed(),
+        "a removed thread must not keep its tracker RPC"
+    );
+}
+
+#[test]
+fn a_tracker_that_ends_without_answering_releases_the_wait() {
+    let mut h = Harness::new("env");
+    let (runtime, server, mut watch, stream) = waiting_setup(&mut h);
+    stream.close_channel();
+    h.settle();
+    let mut last = None;
+    while let Some(Some(view)) = watch.next().now_or_never() {
+        last = Some(view);
+    }
+    assert!(
+        last.expect("the Running card clears").snapshot.is_none(),
+        "a tracker that ended cannot finish the Running card"
+    );
+    update_setup_shell(
+        &runtime,
+        json!({"worktreePath":"/repo/.t3/worktrees/feature","status":"preparing",
+            "latestRunStartedAt":null,"activityRunStatus":"preparing","activityRunStartedAt":NOW}),
+    );
+    h.settle();
+    assert_eq!(
+        server.setup_streams.borrow().len(),
+        2,
+        "a later worktree subscribes again"
+    );
+}
+
 #[test]
 fn cancel_answers_the_server_result_keeps_failures_typed_and_skips_finished_setups() {
     let mut h = Harness::new("env");

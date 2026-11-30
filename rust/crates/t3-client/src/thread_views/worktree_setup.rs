@@ -108,7 +108,14 @@ impl TrackedSetup {
     }
 }
 
-type SetupFrame = (Generation, Option<WorktreeSetupSnapshot>);
+/// `Ended` marks a tracker subscription that finished cleanly; the recovering stream would
+/// otherwise swallow that end and stay pending.
+enum TrackerFrame {
+    Snapshot(Option<Box<WorktreeSetupSnapshot>>),
+    Ended,
+}
+
+type SetupFrame = (Generation, TrackerFrame);
 
 /// The thread facts the web hook reads from its active thread and activity run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -169,6 +176,13 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
                 // Only a preparation that never reached a worktree waits for the tracker's
                 // terminal frame; a removed worktree still clears at once.
                 was_preparing = facts.run_preparing && !facts.has_worktree;
+                if held.as_ref().is_some_and(|held| {
+                    !facts.known
+                        || !store.session_is_current(&key.environment, held.session)
+                        || (!facts.has_worktree && held.snapshot.phase == WorktreeSetupPhase::Done)
+                }) {
+                    held = None;
+                }
                 // The shell can report that preparation ended before the tracker's terminal
                 // frame arrives (the server commits the run update before it finishes the
                 // tracker). Keep a live pre-handoff Running setup subscribed until the tracker
@@ -180,13 +194,7 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
                             && held.snapshot.phase == WorktreeSetupPhase::Running
                             && !worktree_setup_agent_started(&held.snapshot)
                     });
-                if held.as_ref().is_some_and(|held| {
-                    !facts.known
-                        || !store.session_is_current(&key.environment, held.session)
-                        || (!facts.has_worktree && held.snapshot.phase == WorktreeSetupPhase::Done)
-                }) {
-                    held = None;
-                } else if !enabled && !awaiting_terminal {
+                if !enabled && !awaiting_terminal {
                     TrackedSetup::retain_settled(&mut held);
                 }
                 if enabled && frames.is_none() {
@@ -208,7 +216,18 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
                                 session
                                     .endpoint
                                     .subscribe::<WsSubscribeWorktreeSetupRpc>(input.clone())
-                                    .map(move |frame| frame.map(|snapshot| (generation, snapshot)))
+                                    .map(move |frame| {
+                                        frame.map(|snapshot| {
+                                            (
+                                                generation,
+                                                TrackerFrame::Snapshot(snapshot.map(Box::new)),
+                                            )
+                                        })
+                                    })
+                                    .chain(futures::stream::once(futures::future::ready(Ok((
+                                        generation,
+                                        TrackerFrame::Ended,
+                                    )))))
                                     .boxed_local()
                             },
                         )
@@ -276,7 +295,7 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
                     },
                 };
                 match frame {
-                    Some(Some(Ok((session, Some(next)))))
+                    Some(Some(Ok((session, TrackerFrame::Snapshot(Some(next))))))
                         if store.session_is_current(&key.environment, session)
                             && next.thread_id == key.thread
                             && held
@@ -284,15 +303,25 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
                                 .is_none_or(|current| current.accepts(session, &next)) =>
                     {
                         held = Some(TrackedSetup {
-                            snapshot: Rc::new(next),
+                            snapshot: Rc::new(*next),
                             session,
                             frame: Some(Rc::new(())),
                         });
                     }
-                    Some(Some(Ok((session, None))))
+                    Some(Some(Ok((session, TrackerFrame::Snapshot(None)))))
                         if store.session_is_current(&key.environment, session) =>
                     {
                         TrackedSetup::retain_settled(&mut held);
+                    }
+                    // A tracker that ends without a terminal frame while preparation is over
+                    // will never answer: drop the Running card and the dead subscription so a
+                    // later worktree can subscribe again.
+                    Some(Some(Ok((session, TrackerFrame::Ended))))
+                        if awaiting_terminal
+                            && store.session_is_current(&key.environment, session) =>
+                    {
+                        TrackedSetup::retain_settled(&mut held);
+                        frames = None;
                     }
                     Some(None) => frames = None,
                     _ => {}
