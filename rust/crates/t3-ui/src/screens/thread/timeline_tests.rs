@@ -185,3 +185,202 @@ fn second_turn_edit_uses_the_previous_checkpoint_even_with_cached_history() {
     app.wait_for("text:/Reconnect .* before reverting checkpoints/")
         .expect("reconnect instruction");
 }
+
+const SETUP_STREAM: &str = "subscribeWorktreeSetup";
+const SETUP_CANCEL: &str = "worktreeSetup.cancel";
+
+fn worktree_snapshot(phase: &str, sequence: u64) -> Json {
+    let running = phase == "running";
+    json!({
+        "threadId":"thread","phase":phase,"sequence":sequence,
+        "startedAt":AT,"endedAt":if running { None } else { Some(AT) },
+        "branch":"t3/feature","baseRef":"main","worktreePath":"/repo/feature",
+        "setupScript":null,"error":if phase == "failed" { Some("Checkout failed") } else { None },
+        "stages":[{"id":"checkout","status":match phase {
+                "running" => "running",
+                "failed" => "failed",
+                _ => "skipped",
+            },
+            "startedAt":AT,"endedAt":null,"percent":42,"detail":null,"tail":[]}]
+    })
+}
+
+#[component]
+fn SetupAndCompaction() -> impl IntoElement {
+    use crate::runtime::tasks::TaskOwner;
+    use t3_client::testing::CallKind;
+
+    crate::theme::install(&Default::default());
+    let owner = TaskOwner::here();
+    let spawner: Spawner = Rc::new(move |future| owner.spawn(future));
+    let server = environment::FakeEnvironment::new("env", spawner);
+    // Cancel is server-authorized. The client does not require an operate grant to offer it.
+    server.set_permissions(&["orchestration:read"]);
+    let mut shell = environment::shell(&[("thread", "Setup")]);
+    shell["threads"][0]["worktreePath"] = json!("/repo/feature");
+    server.set_shell(shell);
+    let mut projection = environment::projection("thread", "Setup", json!([]), json!([]));
+    let item = json!({"id":"compact","type":"compaction","threadId":"thread","runId":null,
+        "nodeId":null,"providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,
+        "parentItemId":null,"ordinal":1,"status":"completed","title":null,"startedAt":AT,
+        "completedAt":AT,"updatedAt":AT,"driver":null,"beforeTokenCount":899_000,"afterTokenCount":19_000});
+    let run = json!({
+        "id":"run","threadId":"thread","ordinal":1,"providerInstanceId":"codex",
+        "modelSelection": projection["thread"]["modelSelection"],"providerThreadId":null,
+        "userMessageId":"first","rootNodeId":null,"activeAttemptId":null,"status":"running",
+        "requestedAt":AT,"startedAt":AT,"completedAt":null,"checkpointId":null,"contextHandoffId":null
+    });
+    let mut queued = run.clone();
+    queued["id"] = json!("queued");
+    queued["ordinal"] = json!(2);
+    queued["userMessageId"] = json!("followup");
+    queued["status"] = json!("queued");
+    queued["startedAt"] = Json::Null;
+    projection["runs"] = json!([run, queued]);
+    projection["turnItems"] = json!([&item]);
+    projection["visibleTurnItems"] = json!([{
+        "position":0,"visibility":"local","sourceThreadId":"thread","sourceItemId":"compact","item":item
+    }]);
+    server.set_thread("thread", projection);
+    server.register(SETUP_STREAM, CallKind::Stream);
+    server.register(SETUP_CANCEL, CallKind::Unary);
+    let progress = server.stream_updates(SETUP_STREAM);
+    let store = ClientStore::default();
+    let client = ClientRuntime::new(
+        server.platform(),
+        store.clone(),
+        OrchestrationV2CreationSource::Web,
+        Rc::new(move |future| owner.spawn(future)),
+    );
+    let key = ThreadKey {
+        environment: EnvironmentId("env".into()),
+        thread: ThreadId("thread".into()),
+    };
+    provide_context(thread_ops::worktree_setup(&client));
+    provide_context(Rt::new(
+        store.clone(),
+        Rc::new(client.clone()),
+        Choice::Demo,
+    ));
+    provide_context(Navigator::new(Route::Thread(key.clone())));
+    let pairing = client.pair(server.pairing());
+    let open = key.clone();
+    let initial = progress.clone();
+    owner.spawn(async move {
+        pairing.await.expect("paired");
+        client.open_thread(&open);
+        initial
+            .unbounded_send(worktree_snapshot("running", 1))
+            .expect("setup stream");
+    });
+    server.reply(SETUP_CANCEL, Ok(json!({"cancelled":true})));
+    let failure = progress.clone();
+    let handed_off = progress.clone();
+    let scope = key.clone();
+    view().w_full().h_full()
+        .child(nsh_base::button().test_id("settle-setup").on_press(move || {
+            assert_eq!(server.calls(SETUP_CANCEL), vec![json!({"threadId":"thread"})]);
+            progress.unbounded_send(worktree_snapshot("cancelled", 2)).expect("setup stream");
+        }).child(text(t("Settle cancel"))))
+        .child(nsh_base::button().test_id("fail-setup").on_press(move || {
+            failure.unbounded_send(worktree_snapshot("failed", 2)).expect("setup stream");
+        }).child(text(t("Fail setup"))))
+        .child(nsh_base::button().test_id("handoff-setup").on_press(move || {
+            let generation = store.snapshot().environments[&scope.environment].session;
+            store.update_shell(&scope.environment, generation, |shell| {
+                let thread = &mut Rc::make_mut(shell.snapshot.as_mut().expect("live shell")).threads[0];
+                thread.status = t3_contracts::orchestration_v2::OrchestrationV2ShellThreadStatus::Queued;
+                thread.latest_run_id = Some(RunId("queued".into()));
+                thread.active_run_id = Some(RunId("run".into()));
+                thread.activity_run_status = Some(Some(
+                    t3_contracts::orchestration_v2::ThreadShellActivityRunStatus::Running,
+                ));
+                thread.latest_run_started_at = Some(None);
+                true
+            });
+            let mut setup = worktree_snapshot("running", 2);
+            setup["stages"].as_array_mut().expect("stages").push(json!({
+                "id":"agent","status":"done","startedAt":AT,"endedAt":AT,"percent":null,"detail":null,"tail":[]
+            }));
+            handed_off.unbounded_send(setup).expect("setup stream");
+        }).child(text(t("Hand off setup"))))
+        .child(timeline(key))
+}
+
+fn start_setup_and_compaction() -> Headless {
+    Headless::start(EngineConfig {
+        ui_sets: crate::registries(),
+        viewport: size(px(1280.), px(850.)),
+        ..EngineConfig::new(Root::of::<SetupAndCompaction>())
+    })
+    .expect("timeline")
+}
+
+#[test]
+fn production_timeline_shows_setup_progress_and_cancels_without_confirmation() {
+    let mut app = start_setup_and_compaction();
+    app.wait_for("role:region[Worktree setup]")
+        .expect("named setup card");
+    app.wait_for("Setting up worktree…")
+        .expect("preparing status");
+    app.wait_for("42%").expect("checkout progress");
+    let details = "role:button[Details]";
+    assert_eq!(
+        app.screen()
+            .accessibility_state(details)
+            .expect("Details toggle")
+            .expanded,
+        Some(false)
+    );
+    app.press(details).expect("expand details");
+    app.wait_for("label:t3/feature").expect("branch details");
+    assert_eq!(
+        app.screen()
+            .accessibility_state(details)
+            .expect("Details toggle")
+            .expanded,
+        Some(true)
+    );
+    app.press("role:button[Cancel]").expect("direct cancel");
+    app.press("id:settle-setup")
+        .expect("send the next setup snapshot");
+    app.wait_for("Worktree setup cancelled")
+        .expect("settled setup header");
+    assert_eq!(app.screen().count("role:button[Cancel]"), Ok(0));
+}
+
+#[test]
+fn production_timeline_shows_setup_failure_and_removes_cancel() {
+    let mut app = start_setup_and_compaction();
+    app.wait_for("42%").expect("setup is running");
+    app.press("id:fail-setup").expect("deliver setup failure");
+    app.wait_for("Worktree setup failed")
+        .expect("settled setup header");
+    app.wait_for("Checkout failed").expect("setup error");
+    assert_eq!(app.screen().count("role:button[Cancel]"), Ok(0));
+}
+
+#[test]
+fn production_timeline_mounts_compaction_from_the_thread_projection() {
+    let mut app = start_setup_and_compaction();
+    app.wait_for("label:Context compacted 899K → 19K tokens")
+        .expect("named compaction row");
+    app.wait_for("19K tokens").expect("token count");
+    assert_eq!(app.screen().count("id:context-compaction"), Ok(1));
+}
+
+#[test]
+fn production_timeline_keeps_setup_in_the_background_with_a_queued_followup() {
+    let mut app = start_setup_and_compaction();
+    app.wait_for("42%").expect("setup is running");
+    app.press("id:handoff-setup")
+        .expect("hand off to the agent");
+    let chip = "role:button[Background setup is still running: Setup script. Show setup progress.]";
+    app.wait_for(chip).expect("background setup button");
+    assert_eq!(app.screen().count("role:region[Worktree setup]"), Ok(0));
+    app.press(chip).expect("show setup progress");
+    app.wait_for("role:region[Worktree setup]")
+        .expect("setup popover");
+    app.wait_for("42%").expect("progress continues");
+    assert_eq!(app.screen().count("role:button[Cancel]"), Ok(0));
+}

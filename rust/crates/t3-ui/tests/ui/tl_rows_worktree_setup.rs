@@ -3,9 +3,9 @@
 
 use std::rc::Rc;
 
-use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use futures::stream::LocalBoxStream;
+use futures::{FutureExt, StreamExt};
 use nsh_core::prelude::*;
 use nsh_engine::{EngineConfig, Root};
 use nsh_testing::Headless;
@@ -96,7 +96,11 @@ fn SetupFixture() -> impl IntoElement {
     let rows = computed(move || {
         let setup = snapshot(
             phase.get(),
-            if other_thread.get() { "other" } else { "thread" },
+            if other_thread.get() {
+                "other"
+            } else {
+                "thread"
+            },
         );
         let mut input = MessagesTimelineRowsInput {
             worktree_setup: Some(if handed_off.get() {
@@ -170,7 +174,8 @@ fn fixture(window: (f32, f32)) -> Headless {
         ..EngineConfig::new(Root::of::<SetupFixture>())
     })
     .expect("fixture");
-    app.wait_for("Fetch base branch").expect("stages from the client row");
+    app.wait_for("Fetch base branch")
+        .expect("stages from the client row");
     app
 }
 
@@ -178,19 +183,28 @@ fn fixture(window: (f32, f32)) -> Headless {
 fn a_running_setup_lists_its_stages_and_tail_and_cancels_through_the_client() {
     for window in [PHONE, DESKTOP] {
         let mut app = fixture(window);
-        app.wait_for("Install deps").expect("the script's name labels its stage");
-        app.wait_for("3s").expect("a finished stage keeps its duration");
-        app.wait_for("error: lockfile is stale")
+        app.wait_for("Install deps")
+            .expect("the script's name labels its stage");
+        app.wait_for("3s")
+            .expect("a finished stage keeps its duration");
+        app.wait_for("text:error: lockfile is stale")
             .expect("the running script's output tail");
-        assert!(!app.screen().shows("Setting up worktree…"), "no header while running");
-        app.press("role:button[Cancel]").expect("cancel offered while running");
+        assert!(
+            !app.screen().shows("Setting up worktree…"),
+            "no header while running"
+        );
+        app.press("role:button[Cancel]")
+            .expect("cancel offered while running");
         app.wait_for("Calls: cancel thread thread")
             .expect("the client cancels the shown snapshot's setup");
         app.press("role:button[Open terminal]")
             .expect("the setup script started, so its terminal opens");
         app.wait_for("text:/terminal thread setup-1/")
             .expect("the snapshot's terminal");
-        assert!(app.press("role:button[Work locally]").is_err(), "server threads have no local switch");
+        assert!(
+            app.press("role:button[Work locally]").is_err(),
+            "server threads have no local switch"
+        );
     }
 }
 
@@ -238,7 +252,14 @@ fn a_handed_off_finished_setup_collapses_to_its_summary() {
     let mut app = fixture(DESKTOP);
     app.press("id:fail").expect("finish");
     app.press("id:handoff").expect("agent started");
-    app.wait_for("Worktree setup failed").expect("summary label");
-    assert!(!app.screen().shows("Fetch base branch"), "stages fold into the summary");
-    assert!(app.press("role:button[Cancel]").is_err(), "embedded rows never cancel");
+    app.wait_for("Worktree setup failed")
+        .expect("summary label");
+    assert!(
+        !app.screen().shows("Fetch base branch"),
+        "stages fold into the summary"
+    );
+    assert!(
+        app.press("role:button[Cancel]").is_err(),
+        "embedded rows never cancel"
+    );
 }

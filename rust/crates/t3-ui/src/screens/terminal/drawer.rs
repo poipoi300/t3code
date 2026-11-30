@@ -42,6 +42,17 @@ use crate::{
 
 use crate::runtime::tasks::watch;
 
+#[derive(Clone)]
+pub(crate) struct TerminalFocusRequest(ThreadKey, Signal<Option<String>>);
+
+impl TerminalFocusRequest {
+    pub(crate) fn request(&self, key: &ThreadKey, terminal: &str) {
+        if &self.0 == key {
+            self.1.set(Some(terminal.to_owned()));
+        }
+    }
+}
+
 /// The drawer as the thread workspace mounts it (`screens::panel::TerminalRegistration`): the
 /// header's terminal toggle and the drawer under the composer.
 pub fn terminal_registration(
@@ -49,6 +60,7 @@ pub fn terminal_registration(
     key: ThreadKey,
 ) -> crate::screens::panel::TerminalRegistration {
     let focus_request = signal(None);
+    provide_context(TerminalFocusRequest(key.clone(), focus_request));
     crate::screens::panel::TerminalRegistration {
         control: terminal_control(services.clone(), key, focus_request),
         render: Rc::new(move |key| {

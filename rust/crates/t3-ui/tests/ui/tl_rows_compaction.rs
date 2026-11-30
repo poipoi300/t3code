@@ -16,11 +16,12 @@ use t3_ui::screens::thread::rows::compaction::context_compaction_timeline_row;
 use crate::support::{DESKTOP, PHONE};
 
 fn row(value: Value) -> MessagesTimelineRow {
-    let mut row = json!({"id":"compaction","createdAt":"2026-11-13T12:00:00Z","kind":"context-compaction"});
+    let mut row =
+        json!({"id":"compaction","createdAt":"2026-11-13T12:00:00Z","kind":"context-compaction"});
     row.as_object_mut()
-        .unwrap()
-        .extend(value.as_object().unwrap().clone());
-    serde_json::from_value(row).unwrap()
+        .expect("row object")
+        .extend(value.as_object().expect("compaction fields").clone());
+    serde_json::from_value(row).expect("compaction row")
 }
 
 fn control(label: &'static str, id: &str, action: impl Fn() + 'static) -> impl IntoElement {
@@ -42,12 +43,18 @@ fn CompactionFixture() -> impl IntoElement {
     let stage = signal("live");
     let current = computed(move || {
         let value = match stage.get() {
-            "live" => json!({"label":"Compacting before the cache expires…","tokenCounts":null,"active":true,
-                "title":"Context automatically compacted before cache expiry"}),
-            "done" => json!({"label":"Context compacted 899K → 19K tokens","tokenCounts":{"before":"899K","after":"19K"},
-                "active":false,"title":"Context automatically compacted before cache expiry"}),
-            _ => json!({"label":"Context compaction","tokenCounts":null,"active":false,"failed":true,
-                "failure":"The provider refused to compact"}),
+            "live" => {
+                json!({"label":"Compacting before the cache expires…","tokenCounts":null,"active":true,
+                "title":"Context automatically compacted before cache expiry"})
+            }
+            "done" => {
+                json!({"label":"Context compacted 899K → 19K tokens","tokenCounts":{"before":"899K","after":"19K"},
+                "active":false,"title":"Context automatically compacted before cache expiry"})
+            }
+            _ => {
+                json!({"label":"Context compaction","tokenCounts":null,"active":false,"failed":true,
+                "failure":"The provider refused to compact"})
+            }
         };
         Some(Shared(Rc::new(row(value))))
     });
@@ -64,12 +71,15 @@ fn fixture(window: (f32, f32)) -> Headless {
     let mut fixtures = Registry::new();
     fixtures.register::<CompactionFixture>();
     sets.push(fixtures);
-    Headless::start(EngineConfig {
+    let mut app = Headless::start(EngineConfig {
         ui_sets: sets,
         viewport: size(px(window.0), px(window.1)),
         ..EngineConfig::new(Root::of::<CompactionFixture>())
     })
-    .expect("fixture")
+    .expect("fixture");
+    app.wait_for("label:Compacting before the cache expires…")
+        .expect("live divider");
+    app
 }
 
 /// MessagesTimeline.browser.test.tsx: "renders automatic compaction as one live divider that
@@ -82,14 +92,16 @@ fn a_live_divider_finishes_with_its_reason_and_token_delta() {
             .expect("live divider named by its label");
         assert_eq!(app.screen().count("id:context-compaction"), Ok(1));
         app.press("id:done").expect("finish");
-        app.wait_for(
-            "label:Context automatically compacted before cache expiry 899K → 19K tokens",
-        )
-        .expect("the reason replaces the compacted prefix");
+        app.wait_for("label:Context automatically compacted before cache expiry 899K → 19K tokens")
+            .expect("the reason replaces the compacted prefix");
         app.wait_for("Context automatically compacted before cache expiry 899K")
             .expect("title and the count before");
         app.wait_for("19K tokens").expect("the count after");
-        assert_eq!(app.screen().count("id:context-compaction"), Ok(1), "still one divider");
+        assert_eq!(
+            app.screen().count("id:context-compaction"),
+            Ok(1),
+            "still one divider"
+        );
         assert!(!app.screen().shows("Compacting before the cache expires…"));
     }
 }

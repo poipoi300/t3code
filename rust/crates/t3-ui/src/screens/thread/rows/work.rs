@@ -35,7 +35,7 @@ use t3_i18n::{DateFormat, Formats, TimeZone};
 
 use crate::i18n::{Text as I18nText, Value, t, tr};
 use crate::runtime::backend::HostClient;
-use crate::runtime::{Rt, Shared};
+use crate::runtime::{Rt, Shared, rt};
 use crate::screens::thread::blocks::flatten::{BlockId, BlockKind, MessageFlattener};
 use crate::screens::thread::markdown::base::{
     chat_markdown, chat_markdown_blocks, chat_markdown_leaf, starts_with_heading,
@@ -43,7 +43,7 @@ use crate::screens::thread::markdown::base::{
 use crate::state::nav::{Navigator, Route};
 use crate::theme::{cn, tw};
 use crate::ui::button::{ButtonContent, ButtonSize, ButtonVariant, button};
-use crate::ui::icon::{Icon, icon};
+use crate::ui::icon::{Icon, icon, icon_with_class};
 use crate::ui::tooltip::{TooltipOptions, tooltip, tooltip_create_handle};
 use t3_client::thread_views::messages_timeline::{
     thread_read_label_prefix, thread_read_target_title,
@@ -1568,11 +1568,92 @@ pub fn build_tool_call_expanded_body(
     (!blocks.is_empty()).then(|| blocks.join("\n\n"))
 }
 
-/// Port of TimelineWorkGroupRows.tsx WorkingTimelineRow (the existing no-start-time variant).
 pub fn working_row() -> impl IntoElement {
+    working_row_frame(text(t("Working...")), None)
+}
+
+/// WorkingTimelineRow's setup and compaction labels, plus the background setup popover.
+pub(crate) fn live_working_row(
+    timeline_row: Memo<Option<Shared<MessagesTimelineRow>>>,
+    preparing_worktree: Memo<bool>,
+    environment: t3_client::types::EnvironmentId,
+    background_setup: impl IntoElement,
+) -> impl IntoElement {
+    let compaction_started_at = computed(move || {
+        timeline_row.with(|row| {
+            let row = row.as_ref()?;
+            matches!(
+                row.content,
+                MessagesTimelineRowContent::Working {
+                    compacting: Some(true)
+                }
+            )
+            .then(|| row.created_at.clone())
+        })
+    });
+    let client = rt().backend().client();
+    let label = dynamic(move || {
+        if preparing_worktree.get() {
+            return text(t("Setting up worktree…")).into_element();
+        }
+        let Some(start) = compaction_started_at.get() else {
+            return text(t("Working...")).into_element();
+        };
+        let client = client.clone();
+        let environment = environment.clone();
+        untracked(move || {
+            let label = if let Some(start) = start {
+                let now = move || {
+                    let now = nsh_core::time::unix_ms() as f64;
+                    client
+                        .as_ref()
+                        .and_then(|client| {
+                            crate::runtime::services::thread_ops::subagent_clock(
+                                client,
+                                &environment,
+                                now,
+                            )
+                        })
+                        .unwrap_or(now)
+                };
+                let elapsed = signal(t3_client::view_logic::clock::format_working_timer_at(
+                    &start,
+                    now(),
+                ));
+                set_interval(std::time::Duration::from_secs(1), move || {
+                    elapsed.set(t3_client::view_logic::clock::format_working_timer_at(
+                        &start,
+                        now(),
+                    ));
+                });
+                text(move || {
+                    tr(
+                        "Compacting for {duration}",
+                        &[("duration", Value::Text(elapsed.get()))],
+                    )
+                })
+                .into_element()
+            } else {
+                text(t("Compacting…")).into_element()
+            };
+            view()
+                .app_class(tw("flex flex-row items-center gap-1.5"))
+                .child(icon_with_class(Icon::Minimize2, "size-3"))
+                .child(label)
+                .into_element()
+        })
+    });
+    working_row_frame(label, Some(background_setup.into_element()))
+}
+
+fn working_row_frame(
+    label: impl IntoElement,
+    background_setup: Option<AnyElement>,
+) -> impl IntoElement {
     let row = view().app_class(tw("border-b border-border/60 pb-2 pt-1")).child(
         view().app_class(tw("flex h-6 min-w-0 items-baseline gap-2 px-1 text-sm leading-relaxed text-muted-foreground tabular-nums"))
-            .child(text(t("Working...")).app_class(tw("relative shrink-0 overflow-hidden whitespace-nowrap"))),
+            .child(view().app_class(tw("relative shrink-0 overflow-hidden whitespace-nowrap")).child(label))
+            .child(background_setup),
     );
     view().app_class(tw("w-full px-3 sm:px-12")).child(
         view()

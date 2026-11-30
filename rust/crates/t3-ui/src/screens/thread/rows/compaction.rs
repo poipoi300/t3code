@@ -111,27 +111,26 @@ fn context_compaction(row: &ContextCompactionRow) -> impl IntoElement {
         });
     content = match &row.token_counts {
         Some((before, after)) => {
-            let title = row
-                .title
-                .as_ref()
-                .map_or_else(
-                    || t("Context compacted"),
-                    |title| Text::client_key(title.clone()).resolve().to_string(),
-                );
+            let title = row.title.as_ref().map_or_else(
+                || t("Context compacted"),
+                |title| Text::client_key(title.clone()).resolve().to_string(),
+            );
             content
-                .child(text(format!("{title} {before}")))
-                .child(icon_with_class(Icon::ArrowRight, "size-3"))
-                .child(text(tr(
-                    "{count} tokens",
-                    &[("count", Value::Text(after.clone()))],
-                )))
+                .child(text(format!("{title} {before}")).app_class(tw("min-w-0 shrink")))
+                .child(icon_with_class(Icon::ArrowRight, "size-3 shrink-0"))
+                .child(
+                    text(tr(
+                        "{count} tokens",
+                        &[("count", Value::Text(after.clone()))],
+                    ))
+                    .app_class(tw("shrink-0")),
+                )
         }
         None => content.child(text(row.display_label())),
     };
     if let Some(failure) = &row.failure {
-        content = content.child(
-            text(format!("\u{b7} {failure}")).app_class(tw("min-w-0 truncate opacity-80")),
-        );
+        content = content
+            .child(text(format!("\u{b7} {failure}")).app_class(tw("min-w-0 truncate opacity-80")));
     }
     view()
         .role(AccessibilityRole::Text)
@@ -148,7 +147,7 @@ fn context_compaction(row: &ContextCompactionRow) -> impl IntoElement {
         .child(line())
         .child(
             view()
-                .app_class(tw("relative min-w-0 overflow-hidden"))
+                .app_class(tw("relative min-w-0 shrink overflow-hidden"))
                 .child(content),
         )
         .child(line())
@@ -171,12 +170,19 @@ mod tests {
     /// that finishes with its reason and token delta" (the divider's names).
     #[test]
     fn the_title_replaces_the_compacted_prefix_and_counts_stay_formatted() {
-        let live = row(json!({"label":"Compacting before the cache expires…","tokenCounts":null,"active":true,
-            "title":"Context automatically compacted before cache expiry"}));
-        assert_eq!(live.accessibility_label(), "Compacting before the cache expires…");
+        let live = row(
+            json!({"label":"Compacting before the cache expires…","tokenCounts":null,"active":true,
+            "title":"Context automatically compacted before cache expiry"}),
+        );
+        assert_eq!(
+            live.accessibility_label(),
+            "Compacting before the cache expires…"
+        );
         assert_eq!(live.token_counts, None);
-        let done = row(json!({"label":"Context compacted 899K → 19K tokens","tokenCounts":{"before":"899K","after":"19K"},
-            "active":false,"title":"Context automatically compacted before cache expiry"}));
+        let done = row(
+            json!({"label":"Context compacted 899K → 19K tokens","tokenCounts":{"before":"899K","after":"19K"},
+            "active":false,"title":"Context automatically compacted before cache expiry"}),
+        );
         assert_eq!(
             done.accessibility_label(),
             "Context automatically compacted before cache expiry 899K → 19K tokens"
@@ -186,10 +192,15 @@ mod tests {
 
     #[test]
     fn a_failure_is_named_after_the_label() {
-        let failed = row(json!({"label":"Context compaction","tokenCounts":null,"active":false,
-            "failed":true,"failure":"Provider refused"}));
+        let failed = row(
+            json!({"label":"Context compaction","tokenCounts":null,"active":false,
+            "failed":true,"failure":"Provider refused"}),
+        );
         assert!(failed.failed);
-        assert_eq!(failed.accessibility_label(), "Context compaction: Provider refused");
+        assert_eq!(
+            failed.accessibility_label(),
+            "Context compaction: Provider refused"
+        );
         let untitled = row(json!({"label":"Context compacted","tokenCounts":null,"active":false}));
         assert!(!untitled.failed);
         assert_eq!(untitled.accessibility_label(), "Context compacted");

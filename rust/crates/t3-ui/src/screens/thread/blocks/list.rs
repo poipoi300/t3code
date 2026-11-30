@@ -27,6 +27,7 @@ use crate::screens::thread::rows::assistant::{
     assistant_row, assistant_status_badge, assistant_timeline_row, html_render_timeline_row,
     mcp_app_timeline_row, sent_message_timeline_row, should_preserve_assistant_line_breaks,
 };
+use crate::screens::thread::rows::compaction::context_compaction_timeline_row;
 use crate::screens::thread::rows::embed::{
     GuestAvailability, html_render_dialog_host, html_render_frame, mcp_app_frame,
     provide_guest_availability,
@@ -38,7 +39,10 @@ use crate::screens::thread::rows::user::{UserRowContext, UserRowState, user_mess
 use crate::screens::thread::rows::viewed_images::{
     ViewedImagesContext, viewed_images_timeline_row,
 };
-use crate::screens::thread::rows::work::working_row;
+use crate::screens::thread::rows::work::live_working_row;
+use crate::screens::thread::rows::worktree_setup::{
+    WorktreeSetupContext, background_setup_chip, worktree_setup_timeline_row,
+};
 use crate::screens::thread::timeline::TimelineServices;
 use crate::screens::thread::viewport::{TimelineViewport, timeline_row_keys};
 use crate::theme::{cn, tw};
@@ -611,6 +615,9 @@ pub struct BlockListOptions {
     pub assistant: AssistantRowContext,
     pub user: UserRowContext,
     pub work: WorkGroupsContext,
+    pub worktree_setup: WorktreeSetupContext,
+    pub preparing_worktree: Memo<bool>,
+    pub background_setup: Memo<Option<Rc<t3_contracts::worktree_setup::WorktreeSetupSnapshot>>>,
     pub wrapped: Memo<bool>,
     pub themed: Memo<bool>,
     pub thread: Option<BlockListThreadContext>,
@@ -639,6 +646,9 @@ impl BlockListOptions {
             assistant: AssistantRowContext::new(AssistantRowsState::default(), services),
             user: UserRowContext::new(UserRowState::new(), services),
             work: WorkGroupsContext::new(services.groups),
+            worktree_setup: services.worktree_setup.clone(),
+            preparing_worktree: computed(|| false),
+            background_setup: computed(|| None),
             wrapped: computed(|| true),
             themed: computed(crate::theme::has_theme_id),
             thread: None,
@@ -942,7 +952,6 @@ fn kind_of(row: &MessagesTimelineRow) -> RowKind {
 
 fn unrendered(kind: RowKind, guests: impl FnOnce() -> bool) -> bool {
     match kind {
-        RowKind::WorktreeSetup | RowKind::ContextCompaction => true,
         RowKind::HtmlRender | RowKind::McpApp => !guests(),
         _ => false,
     }
@@ -993,7 +1002,7 @@ fn timeline_row_content(
         let spacing = spacing.get();
         Some(untracked(|| {
             if row_kind == RowKind::Working {
-                return working_row().into_element();
+                return standalone_row(row, row_kind, options.clone());
             }
             let body = match kind {
                 Some(0) => empty_response(row).into_element(),
@@ -1174,20 +1183,39 @@ fn standalone_row(
             |context| proposed_plan_timeline_row(row, context.plans).into_element(),
         ),
         RowKind::Work => view()
-            .child(work_group_timeline_row(row, options.work))
+            .child(when(
+                move || {
+                    !options.preparing_worktree.get()
+                        || row.with(|row| {
+                            !matches!(
+                                row.as_ref().map(|row| &row.content),
+                                Some(MessagesTimelineRowContent::Thinking { .. })
+                            )
+                        })
+                },
+                move || work_group_timeline_row(row, options.work.clone()),
+            ))
             .child(
                 options
                     .thread
                     .map(|context| approval_timeline_row(row, context.approvals)),
             )
             .into_element(),
-        RowKind::Working => working_row().into_element(),
-        RowKind::WorktreeSetup => view().into_element(),
+        RowKind::Working => {
+            let environment = options.worktree_setup.environment();
+            let background =
+                background_setup_chip(options.background_setup, options.worktree_setup);
+            live_working_row(row, options.preparing_worktree, environment, background)
+                .into_element()
+        }
+        RowKind::WorktreeSetup => {
+            worktree_setup_timeline_row(row, options.worktree_setup).into_element()
+        }
         RowKind::ViewedImages => options.thread.map_or_else(
             || view().into_element(),
             |context| viewed_images_timeline_row(row, context.viewed_images).into_element(),
         ),
-        RowKind::ContextCompaction => view().into_element(),
+        RowKind::ContextCompaction => context_compaction_timeline_row(row).into_element(),
         RowKind::HtmlRender => options.thread.map_or_else(
             || view().into_element(),
             |context| html_render_timeline_row(html_render_frame(row, context.key)).into_element(),

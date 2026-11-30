@@ -10,8 +10,10 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::Duration;
 
+use futures::StreamExt;
 use nsh_core::prelude::*;
 use t3_client::thread_views::messages_timeline::{MessagesTimelineRow, MessagesTimelineRowContent};
+use t3_client::thread_views::worktree_setup::WorktreeSetupView;
 use t3_client::types::ThreadKey;
 use t3_client::view_logic::session::timestamps::format_duration;
 use t3_contracts::worktree_setup::{
@@ -19,7 +21,7 @@ use t3_contracts::worktree_setup::{
     WorktreeSetupStageStatus,
 };
 
-use crate::i18n::t;
+use crate::i18n::{Text, Value, t, tr};
 use crate::runtime::Shared;
 use crate::runtime::services::thread_ops::{WorktreeSetupBinding, host_worktree_setup};
 use crate::theme::{cn, tw};
@@ -28,7 +30,12 @@ use crate::ui::icon::{Icon, icon_with_class};
 use crate::ui::middle_truncate::{Options as TruncateOptions, middle_truncate};
 use crate::ui::skeleton::{SpinnerSize, Tone, spinner};
 
-use crate::runtime::tasks::watch;
+use crate::runtime::tasks::{TaskOwner, watch};
+use crate::screens::terminal::drawer::TerminalFocusRequest;
+use crate::ui::collapsible::{CollapsibleHandle, collapsible_panel, collapsible_trigger};
+use crate::ui::popover::{
+    Padding, PopoverOptions, Size, popover, popover_create_handle, popover_trigger,
+};
 
 /// The client row's data: `{ kind: "worktree-setup", snapshot, embedded }`.
 #[derive(Clone, Debug, PartialEq)]
@@ -59,7 +66,8 @@ pub struct WorktreeSetupContext {
     client: Option<WorktreeSetupBinding>,
     /// WorktreeSetupCard's `detailsOpen`, by row id, so it survives recycling.
     details: Signal<BTreeSet<String>>,
-    owner: Owner,
+    tasks: TaskOwner,
+    terminal_focus: Option<TerminalFocusRequest>,
     /// ChatView passes `onWorktreeSetupWorkLocally` only while the thread is a local draft.
     pub work_locally: Option<Rc<dyn Fn()>>,
 }
@@ -76,9 +84,29 @@ impl WorktreeSetupContext {
             key,
             client,
             details: signal(BTreeSet::new()),
-            owner: Owner::current(),
+            tasks: TaskOwner::here(),
+            terminal_focus: use_context::<TerminalFocusRequest>(),
             work_locally: None,
         }
+    }
+
+    pub(crate) fn environment(&self) -> t3_client::types::EnvironmentId {
+        self.key.environment.clone()
+    }
+
+    pub(crate) fn follow(&self) -> Signal<WorktreeSetupView> {
+        let progress = signal(WorktreeSetupView::default());
+        if let Some(client) = &self.client {
+            let mut updates = client.0.watch(self.key.clone());
+            watch(async move {
+                while let Some(next) = updates.next().await {
+                    if !progress.try_set(next) {
+                        break;
+                    }
+                }
+            });
+        }
+        progress
     }
 }
 
@@ -96,7 +124,9 @@ pub fn worktree_setup_timeline_row(
     dynamic(move || {
         let setup = setup.get()?;
         let context = context.clone();
-        Some(untracked(move || worktree_setup_card(setup, context).into_element()))
+        Some(untracked(move || {
+            worktree_setup_card(setup, context).into_element()
+        }))
     })
 }
 
@@ -168,40 +198,39 @@ fn worktree_setup_card(row: WorktreeSetupRow, context: WorktreeSetupContext) -> 
     };
 
     let toggle_id = row.id.clone();
-    let owner = context.owner;
+    let details_disclosure = CollapsibleHandle::controlled(
+        move || details_open.get(),
+        || false,
+        move |open| {
+            details.update(|set| {
+                if open {
+                    set.insert(toggle_id.clone());
+                } else {
+                    set.remove(&toggle_id);
+                }
+            })
+        },
+    );
+    let tasks = context.tasks;
     let key = context.key.clone();
     let mut actions = view()
         // ml-[calc(--spacing(6)+2px-(--spacing(2)-1px))] at the 4px spacing unit.
         .app_class(tw("mt-0.5 ml-[19px] flex flex-wrap items-center gap-0.5"))
-        .child(dynamic(move || {
-            let open = details_open.get();
-            let toggle_id = toggle_id.clone();
-            Some(untracked(move || {
-                button(
-                    ButtonContent::IconLabel {
-                        icon: if open {
-                            Icon::ChevronDown
-                        } else {
-                            Icon::ChevronRight
-                        },
-                        label: t("Details"),
-                    },
-                    ButtonVariant::GhostMuted,
-                    ButtonSize::Xs,
-                    || false,
-                    move || {
-                        details.update(|set| {
-                            if !set.remove(&toggle_id) {
-                                set.insert(toggle_id.clone());
-                            }
-                        })
-                    },
-                )
-                .into_element()
-            }))
-        }));
+        .child(collapsible_trigger(
+            details_disclosure,
+            Text::from("Details"),
+            view()
+                .app_class(tw("flex flex-row items-center gap-1.5"))
+                .child(dynamic(move || {
+                    let icon = if details_open.get() { Icon::ChevronDown } else { Icon::ChevronRight };
+                    untracked(move || icon_with_class(icon, "size-3").into_element())
+                }))
+                .child(text(t("Details"))),
+            "h-6 justify-center rounded-md px-2 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-2",
+        ));
     if show_terminal && let Some((client, terminal)) = open_terminal {
         let (key, setup) = (key.clone(), snapshot.clone());
+        let focus = context.terminal_focus;
         actions = actions.child(button(
             ButtonContent::IconLabel {
                 icon: Icon::Terminal,
@@ -211,7 +240,11 @@ fn worktree_setup_card(row: WorktreeSetupRow, context: WorktreeSetupContext) -> 
             ButtonSize::Xs,
             || false,
             move || {
-                client.0.open_terminal(&key, &setup, &terminal);
+                if client.0.open_terminal(&key, &setup, &terminal)
+                    && let Some(focus) = &focus
+                {
+                    focus.request(&key, &terminal);
+                }
             },
         ));
     }
@@ -240,10 +273,8 @@ fn worktree_setup_card(row: WorktreeSetupRow, context: WorktreeSetupContext) -> 
             move || {
                 // ChatView's `void cancelWorktreeSetup()`: the web reports no failure here.
                 let cancelled = client.0.cancel(&key, &setup);
-                owner.run(|| {
-                    watch(async move {
-                        let _ = cancelled.await;
-                    })
+                tasks.spawn(async move {
+                    let _ = cancelled.await;
                 });
             },
         ));
@@ -259,16 +290,84 @@ fn worktree_setup_card(row: WorktreeSetupRow, context: WorktreeSetupContext) -> 
         .test_id("worktree-setup")
         .child(show_header.then(|| setup_header_row(&snapshot, now)))
         .child(body)
-        .child(failure.map(|error| {
-            text(error).app_class(tw("mt-1 ml-8 text-xs text-muted-foreground"))
-        }))
+        .child(
+            failure
+                .map(|error| text(error).app_class(tw("mt-1 ml-8 text-xs text-muted-foreground"))),
+        )
         .child(actions)
-        .child(dynamic(move || {
-            details_open.get().then(|| {
-                let snapshot = details_snapshot.clone();
-                untracked(move || setup_details(&snapshot))
+        .child(collapsible_panel(
+            details_disclosure,
+            false,
+            setup_details(&details_snapshot),
+        ))
+}
+
+/// The running script moves to the working header when the agent can take over.
+pub(crate) fn background_setup_chip(
+    progress: Memo<Option<Rc<WorktreeSetupSnapshot>>>,
+    context: WorktreeSetupContext,
+) -> impl IntoElement {
+    let script = computed(move || {
+        progress.with(|setup| {
+            setup.as_ref().map(|setup| {
+                setup
+                    .setup_script
+                    .as_ref()
+                    .map_or_else(|| t("Setup script"), |script| script.name.0.clone())
             })
+        })
+    });
+    dynamic(move || {
+        let script = script.get()?;
+        let context = context.clone();
+        Some(untracked(move || {
+            let handle = popover_create_handle();
+            let trigger = popover_trigger(
+                handle,
+                Text::content(tr(
+                    "Background setup is still running: {script}. Show setup progress.",
+                    &[("script", Value::Text(script))],
+                )),
+                || false,
+                view()
+                    .app_class(tw("flex flex-row items-center gap-1"))
+                    .child(spinner(SpinnerSize::Sm, Tone::Current))
+                    .child(text(t("Background setup"))),
+            );
+            view()
+                .app_class(tw("ml-auto min-w-0 shrink-0"))
+                .child(popover(
+                    handle,
+                    PopoverOptions {
+                        align: Align::End,
+                        width: Size::Lg,
+                        padding: Padding::Compact,
+                        ..Default::default()
+                    },
+                    trigger,
+                    move || {
+                        let context = context.clone();
+                        dynamic(move || {
+                            let snapshot = progress.get()?;
+                            let context = context.clone();
+                            Some(untracked(move || {
+                                worktree_setup_card(
+                                    WorktreeSetupRow {
+                                        id: "background-worktree-setup".into(),
+                                        snapshot,
+                                        embedded: true,
+                                    },
+                                    context,
+                                )
+                                .into_element()
+                            }))
+                        })
+                        .into_element()
+                    },
+                ))
+                .into_element()
         }))
+    })
 }
 
 fn unix_ms() -> i64 {
@@ -385,7 +484,10 @@ fn header_label(snapshot: &WorktreeSetupSnapshot) -> String {
 }
 
 /// Port of WorktreeSetupCard.tsx SetupHeaderRow (shown only once setup stopped running).
-fn setup_header_row(snapshot: &WorktreeSetupSnapshot, now: Option<Signal<i64>>) -> impl IntoElement {
+fn setup_header_row(
+    snapshot: &WorktreeSetupSnapshot,
+    now: Option<Signal<i64>>,
+) -> impl IntoElement {
     let running = snapshot.phase == WorktreeSetupPhase::Running;
     let failed = snapshot.phase == WorktreeSetupPhase::Failed;
     let finished_with_failed_stage = snapshot.phase == WorktreeSetupPhase::Done
@@ -432,28 +534,32 @@ fn work_log_row(
     trailing: Vec<AnyElement>,
 ) -> impl IntoElement {
     let line = view()
-        .app_class(tw("flex min-h-6 min-w-0 gap-1.5 text-sm leading-relaxed select-none items-center"))
+        .app_class(tw(
+            "flex min-h-6 min-w-0 gap-1.5 text-sm leading-relaxed select-none items-center",
+        ))
         .child(
+            view()
+                .app_class(tw("flex min-w-0 flex-1 items-baseline gap-1.5"))
+                .child(
                     view()
-                        .app_class(tw("flex min-w-0 flex-1 items-baseline gap-1.5"))
+                        .app_class(tw("relative w-6 shrink-0 leading-0"))
                         .child(
-                            view().app_class(tw("relative w-6 shrink-0 leading-0")).child(
-                                view().app_class(tw("size-6 overflow-hidden")).child(
-                                    view()
-                                        .app_class(tw("flex size-full items-center justify-center"))
-                                        .child(icon),
-                                ),
+                            view().app_class(tw("size-6 overflow-hidden")).child(
+                                view()
+                                    .app_class(tw("flex size-full items-center justify-center"))
+                                    .child(icon),
                             ),
-                        )
-                        .child(
-                            view()
-                                .app_class(tw("min-w-0 flex-1 text-secondary-label truncate"))
-                                .child(label),
                         ),
-                );
+                )
+                .child(
+                    view()
+                        .app_class(tw("min-w-0 flex-1 text-secondary-label truncate"))
+                        .child(label),
+                ),
+        );
     view()
         .app_class(tw("group/timeline-row relative w-full min-w-0 rounded-md px-0.5 text-left transition-colors py-0.5"))
-        .test_id(format!("worktree-setup-stage-{stage}-{status}"))
+        .test_id(&format!("worktree-setup-stage-{stage}-{status}"))
         .child(trailing.into_iter().fold(line, |line, part| line.child(part)))
 }
 
@@ -513,7 +619,9 @@ fn stage_row(
     if let Some(detail) = stage_trailing(stage) {
         trailing.push(
             text(detail)
-                .app_class(tw("max-w-1/2 min-w-0 truncate text-xs text-muted-foreground tabular-nums"))
+                .app_class(tw(
+                    "max-w-1/2 min-w-0 truncate text-xs text-muted-foreground tabular-nums",
+                ))
                 .into_element(),
         );
     }
@@ -541,11 +649,17 @@ fn stage_row(
         stage_name(stage.id),
         status_name(stage.status),
         view()
-            .app_class(tw(&cn([Some("text-icon-muted"), pending.then_some("opacity-40")])))
+            .app_class(tw(&cn([
+                Some("text-icon-muted"),
+                pending.then_some("opacity-40"),
+            ])))
             .child(stage_icon(stage.status))
             .into_element(),
         text(label)
-            .app_class(tw(&cn([Some("relative block truncate"), Some(stage_row_class_name(stage.status))])))
+            .app_class(tw(&cn([
+                Some("relative block truncate"),
+                Some(stage_row_class_name(stage.status)),
+            ])))
             .into_element(),
         trailing,
     )
@@ -586,12 +700,10 @@ fn setup_details(snapshot: &WorktreeSetupSnapshot) -> AnyElement {
     let truncated = |value: String| -> AnyElement {
         view()
             .app_class(tw("min-w-0 font-mono"))
-            .child(
-                view().app_class(tw("flex")).child(middle_truncate(
-                    move || SharedString::from(value.clone()),
-                    TruncateOptions::default(),
-                )),
-            )
+            .child(view().app_class(tw("flex")).child(middle_truncate(
+                move || SharedString::from(value.clone()),
+                TruncateOptions::default(),
+            )))
             .into_element()
     };
     for (term, value) in [
@@ -771,7 +883,10 @@ mod tests {
         assert_eq!(collapsed_status(&done), WorktreeSetupStageStatus::Failed);
         assert_eq!(header_label(&done), "Worktree ready, setup script failed");
         let cancelled = snapshot("cancelled", Some("2026-10-26T12:00:05.000Z"));
-        assert_eq!(collapsed_status(&cancelled), WorktreeSetupStageStatus::Failed);
+        assert_eq!(
+            collapsed_status(&cancelled),
+            WorktreeSetupStageStatus::Failed
+        );
     }
 
     #[test]

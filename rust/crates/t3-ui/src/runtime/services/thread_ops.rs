@@ -8,8 +8,10 @@ use crate::screens::thread::rows::{
 };
 use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::LocalBoxStream};
 use std::rc::Rc;
+use t3_client::thread_views::worktree_setup::{WorktreeSetup, WorktreeSetupView};
 use t3_client::types::ThreadKey;
 use t3_client::{ClientError, composition::ClientRuntime, platform::Platform};
+use t3_contracts::worktree_setup::WorktreeSetupSnapshot;
 
 struct HeaderBinding<P: Platform + Clone + 'static>(
     t3_client::thread_views::thread_ops::ThreadOperations<P>,
@@ -494,4 +496,54 @@ impl<P: Platform + Clone + 'static> crate::screens::thread::rows::link_request::
     ) -> LocalBoxFuture<'static, Vec<t3_client::thread_views::link_request::LinkableMachine>> {
         self.0.machines(environment)
     }
+}
+
+pub trait WorktreeSetupClient {
+    fn watch(&self, key: ThreadKey) -> LocalBoxStream<'static, WorktreeSetupView>;
+    fn cancel(
+        &self,
+        key: &ThreadKey,
+        setup: &WorktreeSetupSnapshot,
+    ) -> LocalBoxFuture<'static, Result<bool, ClientError>>;
+    fn open_terminal(&self, key: &ThreadKey, setup: &WorktreeSetupSnapshot, terminal: &str)
+    -> bool;
+}
+
+impl<P: Platform + Clone + 'static> WorktreeSetupClient for WorktreeSetup<P> {
+    fn watch(&self, key: ThreadKey) -> LocalBoxStream<'static, WorktreeSetupView> {
+        WorktreeSetup::watch(self, key)
+    }
+    fn cancel(
+        &self,
+        key: &ThreadKey,
+        setup: &WorktreeSetupSnapshot,
+    ) -> LocalBoxFuture<'static, Result<bool, ClientError>> {
+        WorktreeSetup::cancel(self, key, setup)
+    }
+    fn open_terminal(
+        &self,
+        key: &ThreadKey,
+        setup: &WorktreeSetupSnapshot,
+        terminal: &str,
+    ) -> bool {
+        WorktreeSetup::open_terminal(self, key, setup, terminal)
+    }
+}
+
+#[derive(Clone)]
+pub struct WorktreeSetupBinding(pub Rc<dyn WorktreeSetupClient>);
+
+pub fn worktree_setup<P: Platform + Clone + 'static>(
+    client: &ClientRuntime<P>,
+) -> WorktreeSetupBinding {
+    WorktreeSetupBinding(Rc::new(client.worktree_setup()))
+}
+
+pub fn host_worktree_setup() -> Option<WorktreeSetupBinding> {
+    nsh_core::prelude::use_context::<WorktreeSetupBinding>().or_else(|| {
+        crate::runtime::rt()
+            .backend()
+            .client()
+            .map(|client| worktree_setup(&client))
+    })
 }

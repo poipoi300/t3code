@@ -806,7 +806,7 @@ fn mixed_input(
             entries.push(mixed_entry(json!({"id":"html","kind":"html-render","createdAt":AT,"runId":null,"htmlRender":{"html":"Unrendered HTML sentinel"}})));
             entries.push(mixed_entry(json!({"id":"mcp","kind":"mcp-app","createdAt":AT,"runId":null,"sourceThreadId":"mixed","itemId":"mcp","revision":"one","mcpApp":{"title":"Unrendered MCP sentinel"}})));
             entries.push(mixed_work(
-                "Unrendered compaction sentinel",
+                "Mixed compaction",
                 "compact-run",
                 json!({"sourceActivityKind":"context-compaction"}),
             ));
@@ -845,7 +845,12 @@ fn mixed_input(
             completed_at: (!live).then(|| AT.into()),
             turn_ended: None,
         }),
-        worktree_setup: (!live).then(|| json!({"phase":"done","startedAt":AT})),
+        worktree_setup: (!live).then(|| {
+            json!({"threadId":"mixed","phase":"done","startedAt":AT,"endedAt":AT,
+                "branch":"t3/mixed","baseRef":"main","worktreePath":"/repo/mixed","setupScript":null,
+                "stages":[{"id":"checkout","status":"done","startedAt":AT,"endedAt":AT,
+                    "percent":null,"detail":null,"tail":[]}],"error":null,"sequence":1})
+        }),
         tool_call_visibility: "showAll".into(),
         ..Default::default()
     }
@@ -981,6 +986,9 @@ fn every_client_row_kind_uses_its_owner_or_an_explicit_unrendered_arm() {
                 "Mixed assistant",
                 "Mixed work detail",
                 "Working...",
+                "role:region[Worktree setup]",
+                "Check out files",
+                "Mixed compaction",
                 "Mixed interruption",
                 "Mixed plan",
                 "Mixed sent message",
@@ -1046,7 +1054,6 @@ fn every_client_row_kind_uses_its_owner_or_an_explicit_unrendered_arm() {
         for absent in [
             "Unrendered HTML sentinel",
             "Unrendered MCP sentinel",
-            "Unrendered compaction sentinel",
             "/unrendered-viewed-image.png",
         ] {
             assert!(
@@ -1069,14 +1076,10 @@ fn every_client_row_kind_uses_its_owner_or_an_explicit_unrendered_arm() {
         "work-toggle",
         "turn-fold",
         "attempt-fold",
-    ];
-    let unrendered = [
         "worktree-setup",
-        "viewed-images",
         "context-compaction",
-        "html-render",
-        "mcp-app",
     ];
+    let unrendered = ["viewed-images", "html-render", "mcp-app"];
     for kind in mounted.into_iter().chain(unrendered) {
         assert!(
             observed.contains(kind),

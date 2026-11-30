@@ -43,6 +43,7 @@ use crate::screens::thread::rows::events::EventRowContext;
 use crate::screens::thread::rows::groups::WorkGroupsState;
 use crate::screens::thread::rows::plan::{PlanContext, PlanRowsState};
 use crate::screens::thread::rows::user::ContextChipRenderer;
+use crate::screens::thread::rows::worktree_setup::WorktreeSetupContext;
 use t3_client::thread_views::threads::activity_announcement::{
     ThreadActivitySnapshot, ThreadActivityStatus, ThreadAnnouncementMemory,
     next_thread_announcement,
@@ -113,6 +114,7 @@ pub struct TimelineServices {
     pub assets: Option<AssetUrlBinding>,
     pub groups: WorkGroupsState,
     pub events: EventRowContext,
+    pub worktree_setup: WorktreeSetupContext,
 }
 
 impl TimelineServices {
@@ -156,6 +158,7 @@ impl TimelineServices {
         let mut events = EventRowContext::new(key.clone(), groups.entries);
         events.timestamp_format = timestamp_format;
         Self {
+            worktree_setup: WorktreeSetupContext::new(key.clone()),
             rewind: use_timeline_rewind(key.clone()),
             chips: user_message_chip_renderer(ChipContext::for_thread(
                 chip_data(&key),
@@ -292,6 +295,7 @@ pub fn timeline(key: ThreadKey) -> impl IntoElement {
     let rewind = rewind_inputs(key.clone(), &services);
     let run = services.run;
     let visibility = services.tool_call_visibility;
+    let setup = services.worktree_setup.follow();
     let rows = computed(move || {
         let run = run.get();
         let mut input = MessagesTimelineRowsInput {
@@ -301,6 +305,8 @@ pub fn timeline(key: ThreadKey) -> impl IntoElement {
             is_working: run.is_working,
             active_turn_started_at: run.active_turn_started_at,
             tool_call_visibility: visibility.get(),
+            worktree_setup: setup.with(|setup| setup.row_input.clone()),
+            worktree_setup_handed_off: Some(setup.with(|setup| setup.handed_off)),
             ..rewind.get()
         };
         groups.apply_to_input(&mut input);
@@ -325,6 +331,18 @@ pub fn timeline(key: ThreadKey) -> impl IntoElement {
         math_enabled: services.math_rendering_enabled,
     });
     let mut options = BlockListOptions::for_thread(&services, approvals, plan_context(&key));
+    options.preparing_worktree = computed(move || setup.with(|setup| setup.preparing));
+    options.background_setup = computed(move || {
+        setup.with(|view| {
+            view.snapshot
+                .as_ref()
+                .filter(|setup| {
+                    view.handed_off
+                        && setup.phase == t3_contracts::worktree_setup::WorktreeSetupPhase::Running
+                })
+                .cloned()
+        })
+    });
     if let Some(thread) = options.thread.as_mut() {
         let key = key.clone();
         thread.header = Some(Rc::new(move || parent_thread_divider(key.clone())));
