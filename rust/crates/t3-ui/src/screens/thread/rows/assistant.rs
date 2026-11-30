@@ -28,6 +28,7 @@ use t3_i18n::{DateFormat, Formats, TimeZone};
 
 use crate::i18n::{Text as I18nText, t};
 use crate::runtime::Shared;
+use crate::screens::panel::checkpoints::{ChangedFiles, TimelineDiffLinks, changed_files_card};
 use crate::screens::thread::blocks::code::{
     CodeHighlightState, HighlightStatus, HighlightedCode, code_chunk_row, code_syntax_theme,
 };
@@ -146,7 +147,6 @@ impl AssistantRow {
     }
 }
 
-pub type RowSlot = Rc<dyn Fn(Memo<Option<AssistantRow>>) -> AnyElement>;
 pub type DirectoryLookup = Rc<dyn Fn(&OrchestrationV2ProjectedTurnItem) -> Vec<String>>;
 
 pub type CapabilityLookup =
@@ -734,7 +734,6 @@ impl AssistantRowsState {
 pub struct ReplyService(pub ReplyHandler);
 
 /// MessagesTimeline's row context for assistant rows, from the thread's [`TimelineServices`].
-/// The changed-files card (`AssistantChangedFilesSection`) is not ported by the diff lane yet.
 #[derive(Clone)]
 pub struct AssistantRowContext {
     pub thread_ref: Option<ThreadKey>,
@@ -745,6 +744,7 @@ pub struct AssistantRowContext {
     on_fork_from_run: Option<ForkHandler>,
     on_reply_to_response: Option<ReplyHandler>,
     pub state: AssistantRowsState,
+    pub(crate) turn_diff: Option<TimelineDiffLinks>,
 }
 
 /// The item's provider thread belongs to its source, including rows inherited from a parent.
@@ -805,6 +805,7 @@ impl AssistantRowContext {
             provider_capabilities: Some(item_capabilities(services.key.environment.clone())),
             on_fork_from_run: services.rewind.fork_action(),
             on_reply_to_response: services.reply.clone(),
+            turn_diff: TimelineDiffLinks::for_thread(services.key.clone()),
             state,
         }
     }
@@ -840,6 +841,7 @@ pub fn assistant_timeline_row(
         })
     });
     let meta_context = context.clone();
+    let changed_files = assistant_changed_files_section(row, context.turn_diff);
     let show_meta =
         computed(move || row.with(|row| row.as_ref().is_some_and(|row| row.show_assistant_meta)));
     let show_interrupted = computed(move || {
@@ -857,6 +859,7 @@ pub fn assistant_timeline_row(
                 .get()
                 .map(|rendered| untracked(|| rendered.view(state)))
         })))
+        .child(changed_files)
         .child(dynamic(move || {
             show_interrupted.get().then(|| {
                 view()
@@ -1209,34 +1212,17 @@ fn assistant_tooltip(label: &'static str) -> impl IntoElement + nsh_core::elemen
     )
 }
 
-pub fn assistant_changed_files_section(
+pub(crate) fn assistant_changed_files_section(
     row: Memo<Option<AssistantRow>>,
-    render_card: RowSlot,
+    links: Option<TimelineDiffLinks>,
 ) -> impl IntoElement {
-    let has_files = computed(move || {
-        row.get().is_some_and(|row| {
-            row.assistant_turn_diff_summary
-                .as_ref()
-                .is_some_and(|summary| {
-                    summary["files"]
-                        .as_array()
-                        .is_some_and(|files| !files.is_empty())
-                })
-        })
-    });
+    let summary =
+        computed(move || row.with(|row| row.as_ref()?.assistant_turn_diff_summary.clone()));
     dynamic(move || {
-        has_files
-            .get()
-            .then(|| untracked(|| assistant_changed_files_section_inner(row, render_card.clone())))
+        let links = links.as_ref()?;
+        let files = ChangedFiles::from_summary(&summary.get()?)?;
+        Some(untracked(|| changed_files_card(files, links.clone())))
     })
-}
-
-pub fn assistant_changed_files_section_inner(
-    row: Memo<Option<AssistantRow>>,
-    render_card: RowSlot,
-) -> impl IntoElement {
-    // The card owner supplies persisted expansion, file-menu context and turn-diff operations.
-    render_card(row)
 }
 
 // JavaScript's trim/\s excludes U+0085 and includes BOM; Rust's str::trim differs on both.

@@ -205,6 +205,15 @@ impl DiffPanelBackend for Fake {
         record(format!("scope:{value}"));
         self.done()
     }
+    fn select_turn(
+        &self,
+        _: &ThreadKey,
+        run: RunId,
+        file_path: &str,
+    ) -> LocalBoxFuture<'static, Result<(), t3_client::ClientError>> {
+        record(format!("turn:{}:{file_path}", run.0));
+        self.done()
+    }
     fn set_layout(
         &self,
         layout: DiffLayout,

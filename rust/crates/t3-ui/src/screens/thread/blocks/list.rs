@@ -23,9 +23,10 @@ use crate::screens::thread::rows::approval::{
     ApprovalContext, approval_timeline_row, unmatched_pending_approval_rows,
 };
 use crate::screens::thread::rows::assistant::{
-    AssistantRowContext, AssistantRowsState, assistant_message_meta, assistant_meta_timeline_row,
-    assistant_row, assistant_status_badge, assistant_timeline_row, html_render_timeline_row,
-    mcp_app_timeline_row, sent_message_timeline_row, should_preserve_assistant_line_breaks,
+    AssistantRowContext, AssistantRowsState, assistant_changed_files_section,
+    assistant_message_meta, assistant_meta_timeline_row, assistant_row, assistant_status_badge,
+    assistant_timeline_row, html_render_timeline_row, mcp_app_timeline_row,
+    sent_message_timeline_row, should_preserve_assistant_line_breaks,
 };
 use crate::screens::thread::rows::compaction::context_compaction_timeline_row;
 use crate::screens::thread::rows::embed::{
@@ -1110,6 +1111,7 @@ fn assistant_footer(
         .label(move || SharedString::from(t("T3 Code")))
         // The message's py-0.5 is split between its header and footer, never repeated per block.
         .app_class(tw("relative min-w-0 px-1 pb-0.5"))
+        .child(assistant_changed_files_section(assistant, context.turn_diff))
         .child(dynamic(move || {
             assistant.with(|row| row.as_ref().filter(|row| !row.show_assistant_meta)
                 .and_then(|row| row.projected_item.as_ref())

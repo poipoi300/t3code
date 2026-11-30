@@ -13,7 +13,7 @@ use t3_client::{
         comments::{CommentAnnotation, Side},
     },
 };
-use t3_contracts::settings::DiffLayout;
+use t3_contracts::{base_schemas::RunId, settings::DiffLayout};
 
 struct DiffBinding<P: Platform + Clone + 'static>(DiffPanelService<P>);
 
@@ -36,6 +36,14 @@ impl<P: Platform + Clone + 'static> DiffPanelBackend for DiffBinding<P> {
         value: &str,
     ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
         self.0.select_scope(key, value)
+    }
+    fn select_turn(
+        &self,
+        key: &ThreadKey,
+        run: RunId,
+        file_path: &str,
+    ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
+        self.0.select_turn(key, run, Some(file_path))
     }
     fn set_layout(&self, layout: DiffLayout) -> LocalBoxFuture<'static, Result<(), ClientError>> {
         self.0.set_layout(layout)

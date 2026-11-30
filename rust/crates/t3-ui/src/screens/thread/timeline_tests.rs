@@ -384,3 +384,165 @@ fn production_timeline_keeps_setup_in_the_background_with_a_queued_followup() {
     app.wait_for("42%").expect("progress continues");
     assert_eq!(app.screen().count("role:button[Cancel]"), Ok(0));
 }
+
+#[component]
+fn CheckpointNavigation() -> impl IntoElement {
+    use crate::runtime::services::diff::diff_panel_runtime;
+    use crate::screens::panel::{
+        PanelHost, PanelRegistry, diff::diff_panel_registration, right_panel_tabs,
+    };
+    use t3_client::testing::CallKind;
+
+    crate::theme::install(&Default::default());
+    let owner = crate::runtime::tasks::TaskOwner::here();
+    let spawner: Spawner = Rc::new(move |future| owner.spawn(future));
+    let server = environment::FakeEnvironment::new("env", spawner.clone());
+    server.set_permissions(&["orchestration:read"]);
+    server.set_shell(environment::shell(&[("thread", "Two turns")]));
+    let mut p = projection();
+    let assistant = json!({
+        "id":"answer","type":"assistant_message","threadId":"thread","runId":"first","nodeId":null,
+        "providerThreadId":"pt","providerTurnId":null,"nativeItemRef":null,"parentItemId":null,
+        "ordinal":2,"status":"completed","title":null,"startedAt":AT,"completedAt":AT,
+        "updatedAt":AT,"messageId":"reply","text":"First reply","streaming":false
+    });
+    p["turnItems"][1]["ordinal"] = json!(3);
+    p["visibleTurnItems"][1]["item"]["ordinal"] = json!(3);
+    p["visibleTurnItems"][1]["position"] = json!(2);
+    p["turnItems"]
+        .as_array_mut()
+        .expect("items")
+        .insert(1, assistant.clone());
+    p["visibleTurnItems"].as_array_mut().expect("visible items").insert(1, json!({
+        "position":1,"visibility":"local","sourceThreadId":"thread","sourceItemId":"answer","item":assistant
+    }));
+    p["checkpoints"][0]["files"][0]["path"] = json!("src/a.rs");
+    p["checkpoints"][0]["filesTotal"]["count"] = json!(41);
+    let mut second = p["checkpoints"][0].clone();
+    second["id"] = json!("checkpoint-2");
+    second["runId"] = json!("second");
+    second["appRunOrdinal"] = json!(2);
+    second["ordinalWithinScope"] = json!(2);
+    p["checkpoints"]
+        .as_array_mut()
+        .expect("checkpoints")
+        .push(second);
+    server.set_thread("thread", p);
+    let full_diff = "orchestration.getFullThreadDiff";
+    let turn_diff = "orchestration.getTurnDiff";
+    server.register(full_diff, CallKind::Unary);
+    server.register(turn_diff, CallKind::Unary);
+    let answer = stored(Some(server.defer_reply(full_diff)));
+    // Initially folded file headers fill the viewport before the requested file.
+    let patch = (0..40)
+        .map(|i| format!("diff --git a/{i}.rs b/{i}.rs\n@@ -1 +1 @@\n-old\n+added\n"))
+        .chain(std::iter::once(
+            "diff --git a/src/a.rs b/src/a.rs\n@@ -1 +1 @@\n-old\n+new\n".into(),
+        ))
+        .collect::<String>();
+    let full = json!({"fromTurnCount":0,"toTurnCount":1,"threadId":"thread","diff":patch});
+    server.reply(full_diff, Ok(full.clone()));
+    server.reply(
+        turn_diff,
+        Err(json!({
+            "_tag":"OrchestrationGetTurnDiffError","message":"Checkpoint is missing."
+        })),
+    );
+
+    let store = ClientStore::default();
+    let client = ClientRuntime::new(
+        server.platform(),
+        store.clone(),
+        OrchestrationV2CreationSource::Web,
+        spawner.clone(),
+    );
+    let key = ThreadKey {
+        environment: EnvironmentId("env".into()),
+        thread: ThreadId("thread".into()),
+    };
+    provide_context(Rt::new(store, Rc::new(client.clone()), Choice::Demo));
+    provide_context(Navigator::new(Route::Thread(key.clone())));
+    let keyboard = crate::keys::install(crate::state::panels::Panels::new(), signal(None));
+    let host = PanelHost::new(Default::default(), |_| {});
+    provide_context(host);
+    let diff = diff_panel_runtime(&client);
+    provide_context(diff.clone());
+    let registry = PanelRegistry::new(vec![diff_panel_registration(diff, host)]);
+    let pair = client.pair(server.pairing());
+    let open = key.clone();
+    spawner(
+        async move {
+            pair.await.expect("paired");
+            client.open_thread(&open);
+        }
+        .boxed_local(),
+    );
+    let panel = host.panel(key.clone());
+    let controls = view()
+        .w_full()
+        .h_full()
+        .child(
+            nsh_base::button()
+                .test_id("answer-diff")
+                .on_press(move || {
+                    if let Some(answer) = answer.replace(None) {
+                        answer.send(Ok(full.clone())).expect("diff requested");
+                    }
+                })
+                .child(text(t("Answer diff"))),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_h(px(0.))
+                .flex_row()
+                .child(view().w(px(590.)).child(timeline(key.clone())))
+                .child(
+                    view()
+                        .flex_1()
+                        .app_class(move || {
+                            crate::theme::tw(if panel.with(|p| p.is_open) {
+                                "flex"
+                            } else {
+                                "hidden"
+                            })
+                        })
+                        .child(right_panel_tabs(host, key, registry, view())),
+                ),
+        );
+    crate::keys::bindings::keyboard_events(keyboard, controls)
+}
+
+#[test]
+fn checkpoint_file_opens_the_diff_and_turn_controls_step_through_checkpoints() {
+    let mut app = start(Root::of::<CheckpointNavigation>());
+    app.press("role:button[Expand all folders]")
+        .expect("expand the checkpoint's files");
+    app.wait_for("role:button[a.rs]")
+        .expect("checkpoint file in timeline");
+    app.press("role:button[a.rs]")
+        .expect("open the file in Diff");
+    app.wait_for("Loading checkpoint diff...")
+        .expect("pending RPC");
+    app.press("id:answer-diff")
+        .expect("return the requested patch");
+    app.wait_for("text:Turn 1").expect("selected first turn");
+    app.wait_for("text:new")
+        .expect("the opened file was revealed and unfolded");
+    app.press("role:button[Next turn]")
+        .expect("advance to turn two");
+    app.wait_for("Latest turn").expect("selected latest turn");
+    app.wait_for("text:/Checkpoint is missing/")
+        .expect("typed checkpoint failure");
+    app.press("role:button[Previous turn]")
+        .expect("return to turn one");
+    app.wait_for("text:Turn 1").expect("still on turn one");
+    app.wait_for("role:button[Diff scope: Turn 1]")
+        .expect("scope trigger reflects selection");
+    app.press_key("mod+d").expect("close Diff");
+    app.wait_for_gone("role:button[Diff scope: Turn 1]", nsh_testing::WAIT)
+        .expect("Diff closes with the default shortcut");
+    app.press_key("mod+d").expect("reopen Diff");
+    app.wait_for("role:button[Diff scope: Turn 1]")
+        .expect("reopens the same checkpoint");
+}

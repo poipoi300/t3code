@@ -22,7 +22,10 @@ use t3_client::{
         logic::{Banner, DiffBody, DiffLabel, LoadingLabel},
     },
 };
-use t3_contracts::settings::{DiffLayout, TimestampFormat};
+use t3_contracts::{
+    base_schemas::RunId,
+    settings::{DiffLayout, TimestampFormat},
+};
 
 use super::{Action, PanelHost, PanelRegistration, SurfaceContext, SurfaceKind};
 use crate::i18n::{Value, t, tr};
@@ -44,6 +47,12 @@ pub trait DiffPanelBackend {
         &self,
         key: &ThreadKey,
         value: &str,
+    ) -> LocalBoxFuture<'static, Result<(), ClientError>>;
+    fn select_turn(
+        &self,
+        key: &ThreadKey,
+        run: RunId,
+        file_path: &str,
     ) -> LocalBoxFuture<'static, Result<(), ClientError>>;
     fn set_layout(&self, layout: DiffLayout) -> LocalBoxFuture<'static, Result<(), ClientError>>;
     fn set_ignore_whitespace(&self, ignore: bool);
@@ -87,7 +96,7 @@ pub fn diff_panel_registration(runtime: DiffPanelRuntime, host: PanelHost) -> Pa
 
 /// Saved preferences report their own failures through the client's error state; a failed
 /// write leaves the in-memory choice, as the web's `useLocalStorage` does.
-fn run(owner: TaskOwner, future: LocalBoxFuture<'static, Result<(), ClientError>>) {
+pub(super) fn run(owner: TaskOwner, future: LocalBoxFuture<'static, Result<(), ClientError>>) {
     owner.spawn(async move {
         if let Err(error) = future.await {
             log::warn!("Diff panel preference was not saved: {error}");
@@ -318,6 +327,7 @@ fn diff_panel_header(
             view()
                 .app_class(tw("flex flex-row min-w-0 flex-1 items-center gap-3"))
                 .child(diff_scope_menu(runtime.clone(), key.clone(), snapshot))
+                .child(super::checkpoints::turn_navigation(runtime.clone(), key.clone(), snapshot))
                 .child(dynamic(move || {
                     header_commit.get().map(|sha| {
                         // projectCommitUrl needs the project's repository identity; the
@@ -619,9 +629,11 @@ fn diff_scope_menu(
     let commits_open = signal(false);
     menu::menu(
         // ui/button has no trailing-icon content; the label and chevron are the trigger's own.
-        menu::menu_trigger(
-            tr("Diff scope: {label}", &[("label", Value::Text(label.get_untracked()))]),
-            || false,
+        nsh_base::button()
+            .accessibility_label(move || {
+                Some(SharedString::from(tr("Diff scope: {label}", &[("label", Value::Text(label.get()))])))
+            })
+            .child(
             view()
                 .app_class(tw(
                     "flex flex-row h-7 sm:h-6 max-w-full min-w-0 items-center gap-1 rounded-md border border-transparent bg-secondary px-2 text-xs text-secondary-foreground",
