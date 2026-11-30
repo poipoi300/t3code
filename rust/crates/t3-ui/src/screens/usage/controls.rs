@@ -46,16 +46,18 @@ pub(super) fn choice(
         .into_element()
     }
 }
-pub(super) fn filters(
+pub(super) fn environment_menu(
     targets: &[(EnvironmentId, String)],
-    state: Page,
-    prices: Signal<bool>,
+    selection: Signal<Option<BTreeSet<String>>>,
+    disabled: impl Fn() -> bool + 'static,
+    label: Option<String>,
+    extra: Option<AnyElement>,
 ) -> AnyElement {
     let all = targets
         .iter()
         .map(|(id, _)| id.0.clone())
         .collect::<BTreeSet<_>>();
-    let selected = state.selected.get_untracked();
+    let selected = selection.get_untracked();
     let env_label = match selected.as_ref() {
         None => t("All environments"),
         Some(ids) if ids.len() == 1 => targets
@@ -71,12 +73,8 @@ pub(super) fn filters(
     let mut env = view()
         .child(check(
             t("All environments"),
-            move || state.selected.get().is_none(),
-            move |yes| {
-                state
-                    .selected
-                    .set(if yes { None } else { Some(BTreeSet::new()) })
-            },
+            move || selection.get().is_none(),
+            move |yes| selection.set(if yes { None } else { Some(BTreeSet::new()) }),
         ))
         .child(menu_separator());
     for (id, label) in targets {
@@ -85,31 +83,51 @@ pub(super) fn filters(
         let all = all.clone();
         env = env.child(check(
             label.clone(),
-            move || {
-                state
-                    .selected
-                    .with(|s| s.as_ref().is_none_or(|s| s.contains(&id)))
-            },
+            move || selection.with(|s| s.as_ref().is_none_or(|s| s.contains(&id))),
             move |yes| {
-                let mut selected = state
-                    .selected
-                    .get_untracked()
-                    .unwrap_or_else(|| all.clone());
+                let mut selected = selection.get_untracked().unwrap_or_else(|| all.clone());
                 if yes {
                     selected.insert(toggle.clone());
                 } else {
                     selected.remove(&toggle);
                 }
-                state.selected.set((selected != all).then_some(selected));
+                selection.set((selected != all).then_some(selected));
             },
         ));
     }
-    env = env.child(menu_separator()).child(menu_item(
+    if let Some(extra) = extra {
+        env = env.child(menu_separator()).child(extra);
+    }
+    menu_button(
+        label.unwrap_or_else(|| env_label.clone()),
+        disabled,
+        filter_trigger(env_label),
+        Default::default(),
+        menu_popup(env),
+    )
+    .into_element()
+}
+
+fn filter_trigger(label: String) -> impl IntoElement {
+    let style = if layout_class().is_compact() {
+        "max-w-12 truncate text-xs"
+    } else {
+        "truncate text-sm"
+    };
+    text(label).app_class(tw(style))
+}
+
+pub(super) fn filters(
+    targets: &[(EnvironmentId, String)],
+    state: Page,
+    prices: Signal<bool>,
+) -> AnyElement {
+    let model_prices = menu_item(
         t("Model prices"),
         Default::default(),
         text(t("Model prices")),
         move || prices.set(true),
-    ));
+    );
     let hidden = state.hidden.get_untracked();
     let provider_label = match PROVIDERS.len() - hidden.len() {
         0 => t("No providers"),
@@ -150,28 +168,20 @@ pub(super) fn filters(
             },
         ))
     }
-    let trigger = |label: String| {
-        let style = if layout_class().is_compact() {
-            "max-w-12 truncate text-xs"
-        } else {
-            "truncate text-sm"
-        };
-        text(label).app_class(tw(style))
-    };
     view()
         .app_class(tw("flex min-w-0 flex-row items-center gap-1"))
-        .child(menu_button(
-            env_label.clone(),
+        .child(environment_menu(
+            targets,
+            state.selected,
             || false,
-            trigger(env_label),
-            Default::default(),
-            menu_popup(env),
+            None,
+            Some(model_prices.into_element()),
         ))
         .child(separator())
         .child(menu_button(
             provider_label.clone(),
             || false,
-            trigger(provider_label),
+            filter_trigger(provider_label),
             Default::default(),
             menu_popup(providers),
         ))

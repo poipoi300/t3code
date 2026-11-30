@@ -11,7 +11,11 @@ use crate::{
         tasks::{TaskOwner, watch},
     },
     screens::settings::shell::region,
-    state::{layout::layout_class, nav::navigator, url::UrlState},
+    state::{
+        layout::layout_class,
+        nav::{Navigator, navigator},
+        url::UrlState,
+    },
     theme::tw,
     ui::{
         button::{ButtonContent, ButtonSize, ButtonVariant, button},
@@ -65,8 +69,7 @@ pub fn screen() -> AnyElement {
         screen_for,
     )
 }
-fn close_action() -> impl Fn() + Copy {
-    let nav = navigator();
+pub(crate) fn close_action(nav: Navigator) -> impl Fn() + Copy {
     let urls = use_context::<UrlState>();
     move || {
         if let Some(urls) = urls {
@@ -86,15 +89,16 @@ fn modal(body: AnyElement) -> AnyElement {
             "flex size-full items-center justify-center sm:p-6 lg:p-10",
         ))
         .child(panel);
+    let close = close_action(navigator());
     let backdrop = view()
         .app_class(tw("absolute inset-0 bg-background/60"))
-        .on_press(close_action());
+        .on_press(close);
     nsh_base::dialog()
         .role(AccessibilityRole::Dialog)
         .label(t("Usage"))
         .close_on_escape(true)
         .close_on_backdrop_press(true)
-        .on_cancel(close_action())
+        .on_cancel(close)
         .app_class(tw("w-full h-full"))
         .child(backdrop)
         .child(frame)
@@ -151,12 +155,9 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
     let limits_tab = computed(move || page.metric.get() == "limits");
     let limit_refresh = controls::limits_refresh(client, selected, limits_tab);
     let handled = stored(0u64);
-    let sequence = stored(0_u64);
     let pending = signal(0_usize);
-    let previous = stored(None);
+    let active_read = signal(None);
     effect(move || {
-        let key = sequence.get().wrapping_add(1);
-        sequence.replace(key);
         let use_limits = limits_tab.get();
         let reads = reads.get();
         let input = period.get();
@@ -164,35 +165,31 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
         let manual = refresh != handled.get();
         handled.replace(refresh);
         let selection = (reads.clone(), input.clone());
-        let keep = !use_limits && previous.with(|old| old.as_ref() == Some(&selection));
-        previous.replace((!use_limits).then_some(selection));
-        if !keep {
-            reports.set(Reports::new());
-        }
-        pending.set(if use_limits { 0 } else { reads.len() });
+        let keep =
+            !use_limits && active_read.with_untracked(|old| old.as_ref() == Some(&selection));
+        batch(|| {
+            if !keep {
+                reports.set(Reports::new());
+            }
+            active_read.set((!use_limits).then_some(selection));
+            pending.set(if use_limits { 0 } else { reads.len() });
+        });
         if use_limits {
             return;
         }
-        for (id, _, filter) in reads {
-            let mut input = input.clone();
-            input.model_filter = filter.map(Some);
-            let mut stream = runtime.usage_report(&id, input, manual);
+        for (id, _, _) in reads {
+            let mut stream = runtime.usage_report(&id, input.clone(), manual);
             watch(async move {
                 while let Some(mut state) = stream.next().await {
-                    if sequence.get() != key {
-                        break;
-                    }
-                    reports.update(|r| {
+                    reports.update(|reports| {
                         if keep && state.value.is_none() && state.error.is_none() {
-                            state.value = r.get(&id).and_then(|old| old.value.clone());
+                            state.value = reports.get(&id).and_then(|old| old.value.clone());
                             state.loading = true;
                         }
-                        r.insert(id.clone(), state);
+                        reports.insert(id.clone(), state);
                     });
                 }
-                if sequence.get() == key {
-                    pending.update(|n| *n -= 1);
-                }
+                pending.update(|count| *count -= 1);
             });
         }
     });
@@ -204,6 +201,7 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
         price_model.set(model);
         prices.set(true);
     };
+    let close = close_action(navigator());
     let header = region(
         move || {
             (
@@ -298,19 +296,21 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
                 ButtonVariant::Ghost,
                 ButtonSize::IconSm,
                 || false,
-                close_action(),
+                close,
             ))
         },
     );
     let runtime = client.clone();
     let status_targets = computed(move || {
+        let selection = (reads.get(), period.get());
+        let current = active_read.with(|request| request.as_ref() == Some(&selection));
         selected.with(|all| {
             reports.with(|reports| {
                 all.iter()
                     .map(|target| {
                         let report = reports
                             .get(&target.id)
-                            .filter(|_| target.connected && target.diagnostics);
+                            .filter(|_| current && target.connected && target.diagnostics);
                         ReportTarget {
                             id: target.id.clone(),
                             label: target.label.clone(),
@@ -324,6 +324,29 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
                     .collect::<Vec<_>>()
             })
         })
+    });
+    let last_report = stored(None);
+    let displayed = computed(move || {
+        let current = status_targets.get();
+        let window = period.get();
+        let scope = (reads.get(), page.selected.get(), page.hidden.get());
+        if current.iter().any(|report| report.value.is_some()) {
+            let answer = (current, window);
+            last_report.replace(Some((scope, answer.clone())));
+            return Some(answer);
+        }
+        current
+            .iter()
+            .any(ReportTarget::pending)
+            .then(|| {
+                last_report.with(|previous| {
+                    previous
+                        .as_ref()
+                        .filter(|(previous_scope, _)| previous_scope == &scope)
+                        .map(|(_, answer)| answer.clone())
+                })
+            })
+            .flatten()
     });
     let clock = client.clone();
     let limit_data = computed(move || {
@@ -360,7 +383,8 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
                 UsageContent::Reports {
                     targets: status_targets.get(),
                     hidden: page.hidden.get(),
-                    period: period.get(),
+                    displayed: displayed.get(),
+                    hourly: metric_hourly(&period.get()),
                     tokens: metric == "tokens",
                     by_time: page.by_time.get(),
                     sharing: sharing.get(),
@@ -368,7 +392,7 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
             }
         },
         move |content| {
-            let (all, hidden, period, tokens, sharing) = match content {
+            let (all, hidden, shown, hourly, tokens, sharing) = match content {
                 UsageContent::Empty {
                     no_connections,
                     limits,
@@ -385,14 +409,14 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
                 UsageContent::Reports {
                     targets,
                     hidden,
-                    period,
+                    displayed,
+                    hourly,
                     tokens,
                     sharing,
                     ..
-                } => (targets, hidden, period, tokens, sharing),
+                } => (targets, hidden, displayed, hourly, tokens, sharing),
             };
             let mut body = view().app_class(tw("flex flex-col gap-5"));
-            let summaries = answered(&all);
             for target in &all {
                 let status = if !target.connected {
                     Some(t("This environment is not connected."))
@@ -415,8 +439,9 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
                     }));
                 }
             }
-            if !summaries.is_empty() {
-                let data = merge(&summaries, &hidden, None, metric_hourly(&period));
+            let dimmed = all.iter().any(ReportTarget::pending);
+            if let Some((reports, window)) = shown {
+                let data = merge(&answered(&reports), &hidden, None, metric_hourly(&window));
                 if sharing {
                     let opener = crate::runtime::services::links::link_opener(&runtime);
                     body = body.child(
@@ -432,12 +457,13 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
                             )),
                     );
                 }
-                let dimmed = all.iter().all(|s| s.loading);
                 body = body.child(
                     view()
                         .opacity(if dimmed { 0.5 } else { 1.0 })
-                        .child(overview::overview(page, &data, &period, tokens)),
+                        .child(overview::overview(page, &data, &window, tokens)),
                 );
+            } else if dimmed {
+                body = body.child(overview::loading(tokens, hourly));
             }
             body.into_element()
         },
@@ -446,36 +472,52 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
         move || {
             (
                 page.model.get(),
-                status_targets.get(),
+                displayed.get(),
                 page.hidden.get(),
-                period.get(),
                 page.metric.get(),
             )
         },
-        move |(model, all, hidden, period, metric)| {
+        move |(model, shown, hidden, metric)| {
+            let (all, period) = shown.filter(|_| metric != "limits")?;
+            let reports = answered(&all);
             model.and_then(|(provider, model)| {
                 let data = merge(
-                    &answered(&all),
+                    &reports,
                     &hidden,
                     Some((provider, &model)),
                     metric_hourly(&period),
                 );
-                (data.totals.records > 0.0).then(|| {
-                    overview::model_dialog(
-                        page,
-                        provider,
-                        &model,
-                        &data,
-                        &period,
-                        metric == "tokens",
-                        on_price,
-                    )
-                })
+                data.models
+                    .contains_key(&(provider, model.clone()))
+                    .then(|| {
+                        let total = merge(&reports, &hidden, None, metric_hourly(&period))
+                            .totals
+                            .cost;
+                        overview::model_dialog(
+                            page,
+                            (provider, &model),
+                            &data,
+                            if total > 0.0 {
+                                data.totals.cost / total
+                            } else {
+                                0.0
+                            },
+                            &period,
+                            metric == "tokens",
+                            on_price,
+                        )
+                    })
             })
         },
     );
-    let price_dialog =
-        prices::dialog_for(client.clone(), selected, prices, price_model, page.refresh);
+    let price_dialog = prices::dialog_for(
+        client.clone(),
+        targets,
+        page.selected,
+        prices,
+        price_model,
+        page.refresh,
+    );
     modal(
         view()
             .app_class(tw("flex min-h-0 min-w-0 flex-1 flex-col"))
@@ -504,7 +546,8 @@ enum UsageContent {
     Reports {
         targets: Vec<ReportTarget>,
         hidden: BTreeSet<String>,
-        period: UsageSummaryInput,
+        displayed: Option<(Vec<ReportTarget>, UsageSummaryInput)>,
+        hourly: bool,
         tokens: bool,
         by_time: bool,
         sharing: bool,
@@ -519,6 +562,11 @@ struct ReportTarget {
     value: Option<Rc<UsageSummary>>,
     loading: bool,
     failed: bool,
+}
+impl ReportTarget {
+    fn pending(&self) -> bool {
+        self.connected && self.diagnostics && !self.failed && (self.loading || self.value.is_none())
+    }
 }
 fn answered(all: &[ReportTarget]) -> Vec<Report<'_>> {
     all.iter()
@@ -603,6 +651,15 @@ fn limit_view<P: Platform + Clone + 'static>(
                                     &[("count", Value::Int(member.credits as i64))],
                                 ))
                             }))
+                            .child((member.credits > 0).then(|| {
+                                button(
+                                    ButtonContent::Label(t("Use reset")),
+                                    ButtonVariant::Outline,
+                                    ButtonSize::Xs,
+                                    || true,
+                                    || {},
+                                )
+                            }))
                             .child(member.reset.clone().map(text))
                             .child(
                                 (member.reset.is_some() && member.restores_percent > 0.).then(
@@ -634,7 +691,10 @@ fn limit_view<P: Platform + Clone + 'static>(
                             || false,
                             move || expanded.update(|v| *v = !*v),
                         ))
-                        .child(text(format!("{:.0}%", member.remaining))),
+                        .child(text(format!(
+                            "{}%",
+                            t3_i18n::display::format_count(member.remaining)
+                        ))),
                 )
                 .child(details);
         }

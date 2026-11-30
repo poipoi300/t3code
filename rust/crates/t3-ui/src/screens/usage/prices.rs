@@ -16,7 +16,8 @@ use t3_client::{
 
 pub(super) fn dialog_for<P: Platform + Clone + 'static>(
     client: ClientRuntime<P>,
-    selected: Memo<Vec<UsageTarget>>,
+    available: Signal<Vec<UsageTarget>>,
+    initial_selection: Signal<Option<BTreeSet<String>>>,
     open: Signal<bool>,
     initial: Signal<String>,
     refresh: Signal<u64>,
@@ -29,6 +30,21 @@ pub(super) fn dialog_for<P: Platform + Clone + 'static>(
             }
             let initial_model = initial.get_untracked();
             initial.set(String::new());
+            let destinations = signal(initial_selection.get_untracked());
+            let selected = computed(move || {
+                let selection = destinations.get();
+                available.with(|targets| {
+                    targets
+                        .iter()
+                        .filter(|target| {
+                            selection
+                                .as_ref()
+                                .is_none_or(|ids| ids.contains(&target.id.0))
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+            });
             let state = EditorState {
                 edit: signal((!initial_model.is_empty()).then_some(initial_model)),
                 busy: signal(false),
@@ -65,9 +81,39 @@ pub(super) fn dialog_for<P: Platform + Clone + 'static>(
                         },
                         move |(model, targets)| price_rows(&service, model, targets, state),
                     );
+                    let scope = region(
+                        move || {
+                            (
+                                available.with(|all| {
+                                    all.iter()
+                                        .map(|t| (t.id.clone(), t.label.clone()))
+                                        .collect::<Vec<_>>()
+                                }),
+                                destinations.get(),
+                            )
+                        },
+                        move |(labels, _)| {
+                            view()
+                                .app_class(tw("flex flex-row items-center gap-2"))
+                                .child(text(t("Apply to")))
+                                .child(controls::environment_menu(
+                                    &labels,
+                                    destinations,
+                                    move || state.edit.with(Option::is_some),
+                                    Some(t("Apply to")),
+                                    None,
+                                ))
+                        },
+                    );
                     view()
                         .child(dialog_header(dialog_state, header))
-                        .child(dialog_panel(dialog_state, panel))
+                        .child(dialog_panel(
+                            dialog_state,
+                            view()
+                                .app_class(tw("flex flex-col gap-3"))
+                                .child(scope)
+                                .child(panel),
+                        ))
                 })
             });
             Some(popup.into_element())
@@ -96,15 +142,8 @@ fn price_rows<P: Platform + Clone + 'static>(
                 .map(|k| k.0.clone())
         })
         .collect();
-    let labels = targets
-        .iter()
-        .map(|t| t.label.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
     let mut body = view()
         .app_class(tw("flex min-w-0 flex-col gap-3"))
-        .child(text(t("Apply to")))
-        .child(text(labels))
         .child(text(t("USD / million tokens")));
     if targets.is_empty() {
         body = body.child(text(t(

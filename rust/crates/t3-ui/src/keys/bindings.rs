@@ -22,7 +22,7 @@ pub use t3_client::view_logic::shell::shortcuts::{
 use t3_contracts::keybindings::{KeybindingShortcut, ResolvedKeybindingRule};
 
 use crate::runtime::{backend::EnvironmentEntry, rt};
-use crate::state::nav::{Navigator, navigator};
+use crate::state::nav::{Navigator, Route, navigator};
 use crate::state::panels::Panels;
 
 use crate::runtime::tasks::watch;
@@ -600,6 +600,35 @@ pub fn install_shell_commands(keys: Keybindings, panels: Panels, nav: Navigator)
         .command("sidebar.toggle", move |event| {
             event.claim();
             panels.sidebar_open.update(|open| *open = !*open);
+            true
+        }),
+    );
+    let palette = crate::screens::palette::palette_controller();
+    let close_usage = crate::screens::usage::close_action(nav);
+    keys.register(
+        Scope {
+            when: Rc::new(move |event| !nav.top().is_standalone() && !event.inside_confirmation),
+            context: Rc::new(move || {
+                keys.context
+                    .read()
+                    .with("usagePageOpen", nav.top() == Route::Usage)
+            }),
+            ..Default::default()
+        }
+        .command("usage.open", move |event| {
+            event.claim();
+            if !event.key.repeat {
+                palette.close();
+                nav.open(Route::Usage);
+            }
+            true
+        })
+        .command("navigation.back", move |event| {
+            if nav.top() != Route::Usage {
+                return false;
+            }
+            event.claim();
+            close_usage();
             true
         }),
     );

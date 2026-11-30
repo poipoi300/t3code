@@ -3,7 +3,9 @@ use crate::{i18n::Text, ui::dialog::*};
 use nsh_core::element::ImageSrc;
 use std::fmt::Write;
 use t3_client::services::usage::overview::{Figures, Overview};
-use t3_i18n::display::{format_percent, format_tokens as tokens, format_usd as usd};
+use t3_i18n::display::{
+    format_count as count, format_percent, format_tokens as tokens, format_usd as usd,
+};
 fn stat(label: String, value: String) -> AnyElement {
     view()
         .app_class(tw("flex min-w-0 flex-col gap-0.5"))
@@ -26,6 +28,7 @@ fn shares(
     labels: &[&str],
     values: &[f64],
     format: fn(f64) -> String,
+    aside: Option<String>,
 ) -> Option<AnyElement> {
     let total: f64 = values.iter().filter(|v| **v > 0.0).sum();
     if total <= 0.0 {
@@ -55,7 +58,16 @@ fn shares(
     Some(
         view()
             .app_class(tw("flex flex-col gap-2.5"))
-            .child(text(title.clone()))
+            .child(
+                view()
+                    .app_class(tw("flex flex-row items-baseline justify-between gap-3"))
+                    .child(text(title.clone()))
+                    .child(
+                        aside.map(|aside| {
+                            text(aside).app_class(tw("text-xs text-muted-foreground"))
+                        }),
+                    ),
+            )
             .child(
                 bar.role(AccessibilityRole::Image)
                     .label(format!("{title}: {}", description.join(", "))),
@@ -70,6 +82,7 @@ fn token_share(f: &Figures) -> Option<AnyElement> {
         &["Input", "Cache read", "Cache write", "Output"],
         &f.tokens,
         tokens,
+        None,
     )
 }
 fn cost_share(f: &Figures) -> Option<AnyElement> {
@@ -85,6 +98,7 @@ fn cost_share(f: &Figures) -> Option<AnyElement> {
             if other >= 0.005 { other } else { 0.0 },
         ],
         usd,
+        None,
     )
 }
 fn speed_share(f: &Figures) -> Option<AnyElement> {
@@ -100,6 +114,10 @@ fn speed_share(f: &Figures) -> Option<AnyElement> {
             f.ultrafast,
         ],
         usd,
+        Some(tr(
+            "Premium {cost}",
+            &[("cost", Value::Text(usd(f.premium)))],
+        )),
     )
 }
 fn value(f: &Figures, is_tokens: bool) -> f64 {
@@ -148,14 +166,48 @@ fn path(values: &[f64], max: f64) -> String {
     }
     line
 }
-fn chart(data: &Overview, period: &UsageSummaryInput, is_tokens: bool) -> AnyElement {
-    let hourly = metric_hourly(period);
-    let title = match (hourly, is_tokens) {
+fn chart_title(hourly: bool, is_tokens: bool) -> String {
+    match (hourly, is_tokens) {
         (true, true) => t("Hourly processed tokens"),
         (true, false) => t("Hourly cost"),
         (false, true) => t("Daily processed tokens"),
         _ => t("Daily cost"),
-    };
+    }
+}
+
+const TOTAL_LABELS: [&str; 5] = [
+    "Processed tokens",
+    "Cached input",
+    "Uncached input",
+    "Output",
+    "Cache savings",
+];
+
+pub(super) fn loading(is_tokens: bool, hourly: bool) -> AnyElement {
+    use crate::ui::skeleton::{Shape, skeleton};
+    let mut totals = view().app_class(tw("flex flex-row flex-wrap gap-4"));
+    for label in TOTAL_LABELS {
+        totals = totals.child(
+            view()
+                .app_class(tw("flex flex-col gap-1"))
+                .child(text(t(label)))
+                .child(skeleton(Shape::Pill, px(60.0), px(20.0))),
+        );
+    }
+    view()
+        .app_class(tw("flex flex-col gap-6"))
+        .child(skeleton(Shape::Pill, px(115.0), px(34.0)))
+        .child(text(chart_title(hourly, is_tokens)))
+        .child(skeleton(Shape::Card, relative(1.0), px(164.0)))
+        .child(text(t("Totals")))
+        .child(totals)
+        .child(text(t("Breakdown")))
+        .child(skeleton(Shape::Card, relative(1.0), px(96.0)))
+        .into_element()
+}
+
+fn chart(data: &Overview, period: &UsageSummaryInput, is_tokens: bool) -> AnyElement {
+    let title = chart_title(metric_hourly(period), is_tokens);
     let periods = window::periods(period);
     let mut series: Vec<_> = data
         .providers
@@ -330,10 +382,12 @@ pub(super) fn overview(
         )
         .child(text(format!(
             "{} sessions{}",
-            data.sessions
-                .values()
-                .copied()
-                .fold(0_u64, u64::saturating_add),
+            count(
+                data.sessions
+                    .values()
+                    .copied()
+                    .fold(0_u64, u64::saturating_add) as f64
+            ),
             if is_tokens { "" } else { " · API estimate" }
         )));
     let mut providers: Vec<_> = data.providers.iter().collect();
@@ -358,7 +412,7 @@ pub(super) fn overview(
             view()
                 .app_class(tw("flex flex-col gap-1"))
                 .child(stat(
-                    format!("{provider} · {sessions} {unit}"),
+                    format!("{provider} · {} {unit}", count(sessions as f64)),
                     format!(
                         "{} · {}",
                         format(amount),
@@ -458,7 +512,10 @@ pub(super) fn overview(
                     } else {
                         usd(figures.cost)
                     }))
-                    .child(text(format_percent(fraction(value(figures, is_tokens)), 1)))
+                    .child(
+                        (is_tokens || !figures.cost_unknown())
+                            .then(|| text(format_percent(fraction(value(figures, is_tokens)), 1))),
+                    )
                     .child(text(tokens(figures.total_tokens()))),
             );
         }
@@ -473,9 +530,9 @@ pub(super) fn overview(
 }
 pub(super) fn model_dialog(
     page: Page,
-    provider: &str,
-    model: &str,
+    (provider, model): (&str, &str),
     data: &Overview,
+    cost_fraction: f64,
     period: &UsageSummaryInput,
     is_tokens: bool,
     on_price: impl Fn(String) + Copy + 'static,
@@ -525,20 +582,41 @@ pub(super) fn model_dialog(
                     .child(token_share(f))
                     .child(speed_share(f));
                 if f.unpriced_tokens > 0.0 {
-                    content = content.child(button(
-                        ButtonContent::Label(t("Set price")),
-                        ButtonVariant::Default,
-                        ButtonSize::Sm,
-                        || false,
-                        move || on_price(model.clone()),
-                    ));
+                    content = content.child(
+                        view()
+                            .app_class(tw(
+                                "flex flex-row flex-wrap items-center justify-between gap-2",
+                            ))
+                            .child(text(tr(
+                                "{tokens} tokens have no known price",
+                                &[("tokens", Value::Text(tokens(f.unpriced_tokens)))],
+                            )))
+                            .child(button(
+                                ButtonContent::Label(t("Set price")),
+                                ButtonVariant::Default,
+                                ButtonSize::Sm,
+                                || false,
+                                move || on_price(model.clone()),
+                            )),
+                    );
                 }
+                let subtitle = if f.cost_unknown() {
+                    provider.clone()
+                } else {
+                    tr(
+                        "{provider} · {share} of cost",
+                        &[
+                            ("provider", Value::Text(provider.clone())),
+                            ("share", Value::Text(format_percent(cost_fraction, 1))),
+                        ],
+                    )
+                };
                 view()
                     .child(dialog_header(
                         state,
                         view()
                             .child(dialog_title(state, move || Text::content(title.clone())))
-                            .child(text(provider.clone())),
+                            .child(text(subtitle)),
                     ))
                     .child(dialog_panel(state, content))
             },

@@ -18,16 +18,20 @@ use t3_ui::{
     theme,
 };
 
+fn usage_spawner() -> Spawner {
+    let owner = Owner::current();
+    Rc::new(move |f| {
+        owner.run(|| {
+            spawn(f);
+        })
+    })
+}
+
 #[component]
 fn UsageFixture() -> impl IntoElement {
     theme::install(&theme::ThemeChoice::default());
     provide_context(Navigator::new(Route::Usage));
-    let owner = Owner::current();
-    let spawner: Spawner = Rc::new(move |f| {
-        owner.run(|| {
-            spawn(f);
-        })
-    });
+    let spawner = usage_spawner();
     let server = FakeEnvironment::new("machine", spawner.clone());
     server.platform().fake.advance(1_781_913_600_000);
     server.set_permissions(&["orchestration:read", "diagnostics:read", "settings:write"]);
@@ -38,8 +42,8 @@ fn UsageFixture() -> impl IntoElement {
     for _ in 0..3 {
         server.reply("server.getUsageSummary",Ok(json!({
             "contractVersion":6,"readAt":"2026-06-20T00:00:00Z","timeZone":"UTC","sinceDay":"2026-05-22","untilDay":"2026-06-20",
-            "sources":[{"fingerprint":{"hostId":"host","provider":"codex","resolvedHomePath":"/transcripts","volumeId":"disk"},"status":"ok","scannedFiles":1,"skippedFiles":0,"malformedRecords":0,"distinctSessions":1,"message":null}],
-            "buckets":[{"provider":"codex","day":"2026-06-20","model":"fixture-model","costUsd":3.5,"cacheSavingsUsd":0.25,"costSource":"modelPriced","records":1,"unpricedRecords":0,"sessions":1,"totals":{"uncachedInputTokens":50,"cachedInputTokens":30,"cacheCreationTokens":0,"outputTokens":20,"reasoningTokens":10}}],
+            "sources":[{"fingerprint":{"hostId":"host","provider":"codex","resolvedHomePath":"/transcripts","volumeId":"disk"},"status":"ok","scannedFiles":1,"skippedFiles":0,"malformedRecords":0,"distinctSessions":1234,"message":null}],
+            "buckets":[{"provider":"codex","day":"2026-06-20","model":"fixture-model","costUsd":3.5,"cacheSavingsUsd":0.25,"fastCostUsd":1,"speedPremiumUsd":0.125,"costSource":"modelPriced","records":1,"unpricedRecords":0,"sessions":1,"totals":{"uncachedInputTokens":50,"cachedInputTokens":30,"cacheCreationTokens":0,"outputTokens":20,"reasoningTokens":10}}],
             "pricing":{"status":"fresh","source":"fixture","knownModels":1,"fetchedAt":null},"scanDurationMs":1
         })));
     }
@@ -113,17 +117,21 @@ fn UsageFixture() -> impl IntoElement {
         .child(text(move || seen.get()))
 }
 
-fn start(window: (f32, f32)) -> Headless {
+fn headless(root: Root, window: (f32, f32)) -> Headless {
     let mut config = EngineConfig {
         ui_sets: t3_ui::registries(),
         viewport: size(px(window.0), px(window.1)),
-        ..EngineConfig::new(Root::of::<UsageFixture>())
+        ..EngineConfig::new(root)
     };
+    config.environment.os = nsh_core::platform::Os::Linux;
     if window == DESKTOP {
-        config.environment.os = nsh_core::platform::Os::Linux;
         config.environment.idiom = nsh_core::platform::Idiom::Desktop;
     }
     Headless::start(config).expect("headless usage")
+}
+
+fn start(window: (f32, f32)) -> Headless {
+    headless(Root::of::<UsageFixture>(), window)
 }
 fn browse(window: (f32, f32)) {
     let mut app = start(window);
@@ -156,6 +164,8 @@ fn browse(window: (f32, f32)) {
     app.press("Cost").expect("cost metric");
     app.wait_for("fixture-model").expect("server summary");
     assert!(app.screen().shows("$3.50"));
+    assert!(app.screen().shows("1,234 sessions · API estimate"));
+    assert!(app.screen().shows("Premium $0.13"));
     if window == DESKTOP {
         app.hover("label:Daily cost").expect("inspect chart");
         app.wait_for("Codex · $0.00")
@@ -165,6 +175,7 @@ fn browse(window: (f32, f32)) {
     app.wait_for("Cache hit").expect("model stats");
     assert!(app.screen().shows("100"));
     assert!(app.screen().shows("Tokens by type"));
+    assert!(app.screen().shows("Codex · 100.0% of cost"));
 }
 #[test]
 fn desktop_reads_limits_usage_and_model_detail() {
@@ -212,12 +223,7 @@ fn phone_edits_model_prices() {
 fn MixedFixture() -> impl IntoElement {
     theme::install(&theme::ThemeChoice::default());
     provide_context(Navigator::new(Route::Usage));
-    let owner = Owner::current();
-    let spawner: Spawner = Rc::new(move |f| {
-        owner.run(|| {
-            spawn(f);
-        })
-    });
+    let spawner = usage_spawner();
     let first = FakeEnvironment::new("a", spawner.clone());
     let second = FakeEnvironment::at_origin("b", "https://other.test", spawner.clone());
     for (server, label, alias) in [(&first, "Home", true), (&second, "Work", false)] {
@@ -237,6 +243,9 @@ fn MixedFixture() -> impl IntoElement {
         let mut saved = serde_json::to_value(t3_contracts::settings::ServerSettings::default())
             .expect("default settings");
         saved["usageModelAliases"] = json!({"short":"canonical"});
+        if label == "Work" {
+            saved["usagePriceOverrides"] = json!({"one-host":{"inputCostPerMillionTokens":1.25,"outputCostPerMillionTokens":2}});
+        }
         server.reply("server.updateSettings", Ok(saved));
     }
     let client = ClientRuntime::new(
@@ -271,6 +280,18 @@ fn MixedFixture() -> impl IntoElement {
         assert!(store.set_config(id, env.session, config));
         status.set("Work upgraded");
     });
+    let home = first.clone();
+    let work = second.clone();
+    on_key("ctrl+shift+j", move |_| {
+        assert!(home.calls("server.updateSettings").is_empty());
+        assert_eq!(
+            work.calls("server.updateSettings"),
+            [
+                json!({"patch":{"usagePriceOverrides":{"one-host":{"inputCostPerMillionTokens":1.25,"outputCostPerMillionTokens":2}}}})
+            ]
+        );
+        status.set("Price written only to Work");
+    });
     on_key("ctrl+shift+i", move |_| {
         let expected = json!({"patch":{"usageModelAliases":{"short":"canonical"}}});
         for server in [&first, &second] {
@@ -288,16 +309,7 @@ fn MixedFixture() -> impl IntoElement {
         .child(text(move || ready.get()))
 }
 fn mixed(window: (f32, f32)) -> Headless {
-    let mut config = EngineConfig {
-        ui_sets: t3_ui::registries(),
-        viewport: size(px(window.0), px(window.1)),
-        ..EngineConfig::new(Root::of::<MixedFixture>())
-    };
-    if window == DESKTOP {
-        config.environment.os = nsh_core::platform::Os::Linux;
-        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
-    }
-    Headless::start(config).expect("headless mixed environment usage")
+    headless(Root::of::<MixedFixture>(), window)
 }
 fn partially_saved(window: (f32, f32)) -> Headless {
     let mut app = mixed(window);
@@ -352,4 +364,280 @@ fn failed_summaries_use_public_copy() {
         app.wait_for("Fake host: This environment could not report usage.")
             .expect("public failure");
     }
+}
+
+#[component]
+fn PendingFixture() -> impl IntoElement {
+    theme::install(&theme::ThemeChoice::default());
+    provide_context(Navigator::new(Route::Usage));
+    let spawner = usage_spawner();
+    let server = FakeEnvironment::new("empty", spawner.clone());
+    server.platform().fake.advance(1_781_913_600_000);
+    server.set_permissions(&["orchestration:read", "diagnostics:read"]);
+    server.register("server.getUsageSummary", CallKind::Unary);
+    let reply = stored(Some(server.defer_reply("server.getUsageSummary")));
+    let next_reply = stored(Some(server.defer_reply("server.getUsageSummary")));
+    let wire = server.clone();
+    on_key("ctrl+shift+r", move |_| {
+        let calls = wire.calls("server.getUsageSummary");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["sinceDay"], "2026-05-22");
+        reply.replace(None).expect("pending report").send(Ok(json!({
+            "contractVersion":6,"readAt":"2026-06-20T00:00:00Z","timeZone":"UTC",
+            "sinceDay":"2026-05-22","untilDay":"2026-06-20","sources":[],"buckets":[],
+            "pricing":{"status":"fresh","source":"fixture","knownModels":0,"fetchedAt":null},"scanDurationMs":1
+        }))).expect("report still pending");
+    });
+    let wire = server.clone();
+    on_key("ctrl+shift+y", move |_| {
+        let calls = wire.calls("server.getUsageSummary");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1]["sinceDay"], "2026-06-14");
+        assert_eq!(calls[1]["untilDay"], "2026-06-20");
+        assert_eq!(calls[1]["resolution"], "day");
+        next_reply.replace(None).expect("pending weekly report").send(Ok(json!({
+            "contractVersion":6,"readAt":"2026-06-20T00:00:00Z","timeZone":"UTC",
+            "sinceDay":"2026-06-14","untilDay":"2026-06-20","sources":[],"buckets":[],
+            "pricing":{"status":"fresh","source":"fixture","knownModels":0,"fetchedAt":null},"scanDurationMs":1
+        }))).expect("weekly report still pending");
+    });
+    let client = ClientRuntime::new(
+        server.platform(),
+        ClientStore::default(),
+        OrchestrationV2CreationSource::Web,
+        spawner.clone(),
+    );
+    let pairing = client.pair(server.pairing());
+    let ready = signal("");
+    spawner(
+        async move {
+            pairing.await.expect("pair usage server");
+            ready.set("Ready to report");
+        }
+        .boxed_local(),
+    );
+    view()
+        .flex_1()
+        .child(usage::screen_for(&client))
+        .child(text(move || ready.get()))
+}
+
+#[test]
+fn cold_usage_shows_a_loading_overview_before_the_empty_report() {
+    for window in [DESKTOP, PHONE] {
+        let mut app = headless(Root::of::<PendingFixture>(), window);
+        app.wait_for("Ready to report").expect("paired");
+        if window == PHONE {
+            app.press("label:Usage metric")
+                .expect("can select a metric");
+        }
+        app.press("Cost").expect("switch to cost");
+        app.wait_for("Updating…").expect("pending report");
+        assert!(app.screen().shows("Processed tokens"));
+        assert!(!app.screen().shows("No activity in this window."));
+        assert!(!app.screen().shows("$0.00"));
+        app.press_key("ctrl+shift+r").expect("deliver empty result");
+        app.wait_for("No activity in this window.")
+            .expect("empty report");
+        assert!(app.screen().shows("$0.00"));
+        assert!(!app.screen().shows("Updating…"));
+    }
+}
+
+#[test]
+fn changing_the_period_keeps_the_answered_window_while_the_next_window_loads() {
+    let mut app = headless(Root::of::<PendingFixture>(), DESKTOP);
+    app.wait_for("Ready to report").expect("paired");
+    app.press("Cost").expect("switch to cost");
+    app.wait_for("Updating…").expect("pending report");
+    app.press_key("ctrl+shift+r")
+        .expect("deliver monthly result");
+    app.wait_for("No activity in this window.")
+        .expect("monthly result");
+    app.press("7 days").expect("switch to week");
+    app.wait_for("Updating…").expect("weekly report pending");
+    assert!(
+        app.screen().shows("$0.00"),
+        "the answered window remains visible"
+    );
+    app.press_key("ctrl+shift+y")
+        .expect("deliver weekly result");
+    app.wait_for("text:Jun 14")
+        .expect("weekly chart replaces the retained window");
+    assert!(!app.screen().shows("Updating…"));
+}
+
+#[test]
+fn usage_footer_returns_to_its_origin_and_keyboard_opens_usage() {
+    for window in [DESKTOP, PHONE] {
+        let mut app = headless(Root::of::<EntryFixture>(), window);
+        app.wait_for("text:/new").expect("origin mounted");
+        app.press("role:button[Usage]").expect("footer entry");
+        app.wait_for("text:/usage").expect("usage opens");
+        app.press("role:button[Close]").expect("close usage");
+        app.wait_for("text:/new")
+            .expect("returns to the underlying route");
+        app.press_key("ctrl+u").expect("keyboard entry");
+        app.wait_for("text:/usage")
+            .expect("configured usage binding");
+        app.press_key("ctrl+u").expect("keyboard close");
+        app.wait_for("text:/new").expect("configured back binding");
+    }
+}
+
+#[component]
+fn EntryFixture() -> impl IntoElement {
+    use t3_ui::{
+        keys::bindings::{Keybindings, bindings_host, install_shell_commands},
+        screens::sidebar::chrome::{ChromeFooterSlots, sidebar_chrome_footer},
+        state::panels::Panels,
+    };
+    theme::install(&theme::ThemeChoice::default());
+    let nav = Navigator::new(Route::NewThread);
+    provide_context(nav);
+    let panels = Panels::new();
+    provide_context(panels);
+    use t3_client::{
+        connection::{ConnectionState, Phase},
+        types::EnvironmentId,
+        view_logic::shell::keybindings::compile_config,
+    };
+    use t3_ui::runtime::backend::EnvironmentEntry;
+    let id = EnvironmentId("keybinding-host".into());
+    let store = ClientStore::default();
+    let session = store.begin_session(id.clone());
+    let mut config: t3_contracts::server::ServerConfig = serde_json::from_str(
+        include_str!("../../../../fixtures/samples/ServerConfig.jsonl")
+            .lines()
+            .next()
+            .expect("config fixture"),
+    )
+    .expect("config");
+    config.environment.environment_id = id.clone();
+    config.keybindings.0 = compile_config(&[
+        serde_json::from_value(
+            json!({"key":"mod+u","command":"navigation.back","when":"usagePageOpen"}),
+        )
+        .expect("back chord"),
+        serde_json::from_value(
+            json!({"key":"mod+u","command":"usage.open","when":"!usagePageOpen"}),
+        )
+        .expect("open chord"),
+    ]);
+    assert!(store.set_config(&id, session, config));
+    let keys = Keybindings::attach(
+        store,
+        signal(vec![EnvironmentEntry {
+            id: id.clone(),
+            label: "Keybinding host".into(),
+            routes: vec![],
+            damaged: false,
+            state: ConnectionState {
+                phase: Phase::Connected,
+                ..Default::default()
+            },
+        }]),
+        signal(Some(id)),
+    );
+    install_shell_commands(keys, panels, nav);
+    provide_context(keys);
+    let spawner = usage_spawner();
+    let platform = FakeEnvironment::new("unpaired", spawner.clone()).platform();
+    let client = ClientRuntime::new(
+        platform,
+        ClientStore::default(),
+        OrchestrationV2CreationSource::Web,
+        spawner,
+    );
+    view()
+        .flex_1()
+        .child(bindings_host(keys))
+        .child(sidebar_chrome_footer(
+            false.into(),
+            Route::NewThread.into(),
+            ChromeFooterSlots::default(),
+        ))
+        .child(when(
+            move || nav.top() == Route::Usage,
+            move || usage::screen_for(&client),
+        ))
+        .child(text(move || nav.top().path()))
+}
+
+#[component]
+fn NearLimitsFixture() -> impl IntoElement {
+    theme::install(&theme::ThemeChoice::default());
+    provide_context(Navigator::new(Route::Usage));
+    let spawner = usage_spawner();
+    let server = FakeEnvironment::new("limits", spawner.clone());
+    server.platform().fake.advance(1_781_913_600_000);
+    server.edit_config(|config| {
+        config["usageLimitSources"] = json!([{"id":"hub","kind":"cliproxy","label":"Accounts","checkedAt":"2026-06-20T00:00:00Z","accounts":[
+            {"id":"near","driver":"codex","usageLimits":{"checkedAt":"2026-06-20T00:00:00Z","windows":[
+                {"id":"week","kind":"weekly","label":"Weekly plan","usedPercent":97.5,"resetsAt":"2026-06-21T00:00:00Z","windowDurationMins":10080}
+            ]}},
+            {"id":"exhausted","driver":"codex","usageLimits":{"checkedAt":"2026-06-20T00:00:00Z","resetCredits":{"availableCount":1},"windows":[
+                {"id":"week","kind":"weekly","label":"Weekly plan","usedPercent":105,"resetsAt":"2026-06-20T02:10:00Z","windowDurationMins":10080}
+            ]}}
+        ]}]);
+    });
+    let client = ClientRuntime::new(
+        server.platform(),
+        ClientStore::default(),
+        OrchestrationV2CreationSource::Web,
+        spawner.clone(),
+    );
+    let pairing = client.pair(server.pairing());
+    spawner(
+        async move {
+            pairing.await.expect("pair usage server");
+        }
+        .boxed_local(),
+    );
+    view().flex_1().child(usage::screen_for(&client))
+}
+
+#[test]
+fn quota_accounts_round_and_clamp_like_the_web_and_show_their_resets() {
+    for window in [DESKTOP, PHONE] {
+        let mut app = headless(Root::of::<NearLimitsFixture>(), window);
+        app.wait_for("Weekly plan").expect("pooled limits");
+        app.wait_for("text:3%")
+            .expect("97.5% used rounds to 3% left");
+        app.wait_for("text:0%").expect("over 100% clamps to zero");
+        app.press("role:button[near]").expect("inspect near limit");
+        app.wait_for("resets in 1d 0h").expect("weekly reset");
+        app.press("role:button[exhausted]")
+            .expect("inspect exhausted limit");
+        app.wait_for("resets in 2h 10m")
+            .expect("exhausted account reset");
+        assert!(
+            app.screen()
+                .accessibility_state("role:button[Use reset]")
+                .expect("reset control")
+                .disabled
+        );
+    }
+}
+
+#[test]
+fn price_destinations_can_change_inside_the_editor() {
+    let mut app = mixed(DESKTOP);
+    app.wait_for("Both machines paired").expect("paired");
+    app.press("role:button[All environments]")
+        .expect("usage scope menu");
+    app.press("Model prices").expect("price dialog");
+    app.press("role:button[Apply to]")
+        .expect("price destinations");
+    app.press("text:Fake host >> nth=0")
+        .expect("exclude the first paired environment from the price draft");
+    app.press("label:Add model price").expect("new row");
+    app.type_text("label:Model ID", "one-host").expect("model");
+    app.type_text("label:Input", "1.25").expect("input rate");
+    app.type_text("label:Output", "2").expect("output rate");
+    app.press("role:button[Save]").expect("save price");
+    app.wait_for("Fake host: Saved").expect("price saved");
+    app.press_key("ctrl+shift+j").expect("check destinations");
+    app.wait_for("Price written only to Work")
+        .expect("write stays scoped");
 }
