@@ -164,6 +164,50 @@ pub async fn start_on<P: Platform + Clone + 'static>(
     (runtime, paired)
 }
 
+/// What a shell adds to the native host: answers to the host actions the platform cannot give
+/// (T3 Connect's session).
+#[cfg(not(target_arch = "wasm32"))]
+pub struct ShellHost {
+    pub extension: Rc<dyn t3_platform::HostExtension>,
+    /// Called once, with the platform `extension` was handed to, when it is open.
+    pub opened: Box<dyn FnOnce(&t3_platform::NativePlatform)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type ShellHostFactory = Rc<dyn Fn() -> ShellHost>;
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static SHELL_HOST: std::cell::RefCell<Option<ShellHostFactory>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `make` is asked once for every native platform the app opens. Call on the thread that runs
+/// the UI, before the app starts.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn install_shell_host(make: impl Fn() -> ShellHost + 'static) {
+    SHELL_HOST.with(|installed| *installed.borrow_mut() = Some(Rc::new(make)));
+}
+
+/// Opens the native platform with the installed shell host, if any. Runs inside the tokio
+/// runtime the platform is to use.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn open_native(
+    mut config: t3_platform::NativeConfig,
+) -> Result<t3_platform::NativePlatform, t3_platform::OpenError> {
+    let make = SHELL_HOST.with(|installed| installed.borrow().clone());
+    let opened = make.map(|make| {
+        let ShellHost { extension, opened } = make();
+        config.extension = Some(extension);
+        opened
+    });
+    let platform = t3_platform::NativePlatform::open(config).await?;
+    if let Some(opened) = opened {
+        opened(&platform);
+    }
+    Ok(platform)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod host {
     use std::future::Future;
@@ -226,7 +270,7 @@ mod host {
         config.launch_url = launch.clone();
         let platform = Entered {
             handle: runtime.handle().clone(),
-            future: Box::pin(NativePlatform::open(config)),
+            future: Box::pin(super::open_native(config)),
         }
         .await
         .map_err(|error| format!("The client's storage did not open: {error}"))?;

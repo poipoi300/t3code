@@ -292,6 +292,10 @@ pub enum HostAction {
     StopAudio,
     CloudIdentity,
     CloudToken,
+    /// Signs in to T3 Connect, where the shell can (`HostReply::Unit` once signed in).
+    CloudSignIn,
+    /// Forgets the T3 Connect session.
+    CloudSignOut,
     RelayDeviceId,
     AnalyticsDeviceId,
     ClientPresentation,
@@ -406,6 +410,8 @@ impl std::fmt::Debug for HostAction {
             Self::StopAudio => "StopAudio",
             Self::CloudIdentity => "CloudIdentity",
             Self::CloudToken => "CloudToken",
+            Self::CloudSignIn => "CloudSignIn",
+            Self::CloudSignOut => "CloudSignOut",
             Self::RelayDeviceId => "RelayDeviceId",
             Self::AnalyticsDeviceId => "AnalyticsDeviceId",
             Self::ClientPresentation => "ClientPresentation",
