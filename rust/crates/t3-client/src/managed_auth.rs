@@ -20,7 +20,15 @@
 //!   whatever happens next) and expires;
 //! - the code is exchanged with PKCE (S256), and the ID token must carry this sign-in's
 //!   `nonce`, the configured issuer and client ID, and an unexpired time;
-//! - the post-sign-in destination is an in-app path on a redirect allowlist, never a URL.
+//! - the post-sign-in destination is an in-app path on a redirect allowlist, never a URL. Its
+//!   dot segments are resolved first and the result is matched (so `/settings/../admin` is
+//!   refused under `/settings/*`, and accepted under `/*` as `/admin`), and its query keeps only
+//!   the parameters in-app paths use (`tab`); any other makes the destination invalid;
+//! - an ID token that names an authorized party (`azp`) must name this client.
+//!
+//! Who changes the signed-in account while a request is in flight: a renewal or a code exchange
+//! notes the session's generation before it asks the provider and writes only if it is still
+//! the same, so a sign-out or another sign-in that happened meanwhile is not undone.
 mod allowlist;
 mod session;
 mod sign_in;

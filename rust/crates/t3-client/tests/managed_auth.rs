@@ -247,6 +247,25 @@ fn an_id_token_for_another_request_signs_nobody_in() {
 }
 
 #[test]
+fn an_id_token_names_this_client_as_its_authorized_party_or_none() {
+    let mut rig = rig();
+    let (_, callback) = rig.authorized();
+    rig.harness.server().identity.borrow_mut().azp = Some("another-client".into());
+    assert_eq!(
+        rig.complete(&callback).unwrap_err(),
+        SignInError::AudienceMismatch
+    );
+    assert_eq!(rig.identity().unwrap(), None);
+    assert_eq!(rig.saved_sessions(), 0);
+
+    // The state of the failed attempt is spent: a new sign-in whose token names this client.
+    let (_, callback) = rig.authorized();
+    rig.harness.server().identity.borrow_mut().azp = Some(IDENTITY_CLIENT.into());
+    rig.complete(&callback).unwrap();
+    assert_eq!(rig.identity().unwrap().as_deref(), Some(ACCOUNT));
+}
+
+#[test]
 fn an_access_token_for_another_account_than_the_id_token_signs_nobody_in() {
     let mut rig = rig();
     let (_, callback) = rig.authorized();
@@ -948,4 +967,226 @@ fn signing_out_of_the_managed_session_removes_relay_routes_and_keeps_direct_pair
             .len()
     });
     assert_eq!(remaining, 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Interleavings: a request to the provider that is still in flight when the account changes.
+// ---------------------------------------------------------------------------------------------
+
+const OTHER: &str = "user_other";
+
+type TokenSlot = Rc<std::cell::RefCell<Option<Result<Option<String>, PlatformError>>>>;
+
+impl Rig {
+    fn hold_next_token_request(&self) -> futures::channel::oneshot::Sender<()> {
+        let (release, hold) = futures::channel::oneshot::channel();
+        self.harness
+            .server()
+            .identity
+            .borrow_mut()
+            .hold_token_request = Some(hold);
+        release
+    }
+    fn spawn_token(&self) -> TokenSlot {
+        let slot = Rc::new(std::cell::RefCell::new(None));
+        let (out, session) = (slot.clone(), self.session.clone());
+        self.harness.spawn(async move {
+            *out.borrow_mut() = Some(session.token().await);
+        });
+        slot
+    }
+    fn sign_out(&mut self) {
+        let session = self.session.clone();
+        self.harness
+            .run(async move { session.sign_out().await })
+            .unwrap();
+    }
+    fn sign_in_as(&mut self, account: &str) {
+        let start = self.begin();
+        let callback = self
+            .harness
+            .server()
+            .identity_authorize(&start.authorize_url, account);
+        self.complete(&callback).unwrap();
+    }
+}
+
+fn renewing_rig() -> Rig {
+    let mut rig = rig();
+    rig.harness.server().identity.borrow_mut().lifetime_secs = Some(120);
+    rig.sign_in_as(ACCOUNT);
+    rig.harness.platform.fake.advance(100_000);
+    rig
+}
+
+#[test]
+fn a_sign_out_during_a_renewal_stays_signed_out() {
+    let mut rig = renewing_rig();
+    let release = rig.hold_next_token_request();
+    let token = rig.spawn_token();
+    rig.harness.settle();
+    assert!(
+        token.borrow().is_none(),
+        "the renewal is waiting at the provider"
+    );
+    rig.sign_out();
+    assert_eq!(rig.identity().unwrap(), None, "signed out");
+    let changes_after_sign_out = rig.changes.get();
+    release.send(()).unwrap();
+    rig.harness.settle();
+    assert_eq!(
+        rig.identity().unwrap(),
+        None,
+        "the in-flight renewal wrote the signed-out session back"
+    );
+    assert_eq!(rig.saved_sessions(), 0);
+    assert_eq!(
+        rig.changes.get(),
+        changes_after_sign_out,
+        "a dropped renewal announces nothing"
+    );
+    // The reader that was renewing is told nobody is signed in, not given the old tokens.
+    assert_eq!(token.borrow_mut().take().unwrap().unwrap(), None);
+}
+
+#[test]
+fn sign_out_completes_while_a_renewal_is_held_at_the_provider() {
+    let mut rig = renewing_rig();
+    let _release = rig.hold_next_token_request();
+    let token = rig.spawn_token();
+    rig.harness.settle();
+    let done = Rc::new(std::cell::Cell::new(None));
+    let (flag, session) = (done.clone(), rig.session.clone());
+    rig.harness.spawn(async move {
+        flag.set(Some(session.sign_out().await));
+    });
+    rig.harness.settle();
+    assert_eq!(done.take(), Some(Ok(())), "sign-out waited on the renewal");
+    assert!(token.borrow().is_none(), "the renewal is still held");
+    assert_eq!(rig.identity().unwrap(), None);
+    assert_eq!(rig.saved_sessions(), 0);
+}
+
+#[test]
+fn a_renewal_for_the_old_account_does_not_overwrite_a_new_sign_in() {
+    let mut rig = renewing_rig();
+    let release = rig.hold_next_token_request();
+    let token = rig.spawn_token();
+    rig.harness.settle();
+    rig.sign_out();
+    rig.sign_in_as(OTHER);
+    assert_eq!(rig.identity().unwrap().as_deref(), Some(OTHER));
+    let changes = rig.changes.get();
+    release.send(()).unwrap();
+    rig.harness.settle();
+    assert_eq!(
+        rig.identity().unwrap().as_deref(),
+        Some(OTHER),
+        "the old account's renewal replaced the new sign-in without a change notice"
+    );
+    assert_eq!(rig.changes.get(), changes);
+    // The reader gets the account that is signed in now, not the one it set out to renew.
+    assert!(token.borrow_mut().take().unwrap().unwrap().is_some());
+    assert_eq!(rig.saved_sessions(), 1);
+}
+
+#[test]
+fn a_revoked_renewal_for_the_old_account_does_not_sign_out_the_new_one() {
+    let mut rig = renewing_rig();
+    let release = rig.hold_next_token_request();
+    let _token = rig.spawn_token();
+    rig.harness.settle();
+    rig.sign_out();
+    rig.sign_in_as(OTHER);
+    // The old refresh token is no longer good by the time the provider answers.
+    rig.harness.server().identity.borrow_mut().revoked = true;
+    release.send(()).unwrap();
+    rig.harness.settle();
+    assert_eq!(
+        rig.identity().unwrap().as_deref(),
+        Some(OTHER),
+        "invalid_grant for the old account's refresh token erased the new account's session"
+    );
+    assert_eq!(rig.saved_sessions(), 1);
+}
+
+#[test]
+fn a_sign_out_during_the_code_exchange_cancels_the_sign_in() {
+    let mut rig = rig();
+    let (_, callback) = rig.authorized();
+    let release = rig.hold_next_token_request();
+    let slot = Rc::new(std::cell::RefCell::new(None));
+    let (out, session) = (slot.clone(), rig.session.clone());
+    rig.harness.spawn(async move {
+        *out.borrow_mut() = Some(session.complete_sign_in(&callback).await.map(|_| ()));
+    });
+    rig.harness.settle();
+    rig.sign_out();
+    let changes = rig.changes.get();
+    release.send(()).unwrap();
+    rig.harness.settle();
+    assert_eq!(*slot.borrow(), Some(Err(SignInError::Cancelled)));
+    assert_eq!(
+        rig.identity().unwrap(),
+        None,
+        "the exchange signed in after sign-out"
+    );
+    assert_eq!(rig.saved_sessions(), 0);
+    assert_eq!(rig.changes.get(), changes);
+}
+
+#[test]
+fn a_second_sign_in_cancels_a_renewal_of_the_same_account() {
+    let mut rig = renewing_rig();
+    let release = rig.hold_next_token_request();
+    let token = rig.spawn_token();
+    rig.harness.settle();
+    // Signing in again, without signing out, replaces the tokens the renewal started from.
+    rig.sign_in_as(ACCOUNT);
+    let before = rig.saved_sessions();
+    release.send(()).unwrap();
+    rig.harness.settle();
+    assert_eq!(rig.saved_sessions(), before);
+    assert!(token.borrow_mut().take().unwrap().unwrap().is_some());
+}
+
+#[test]
+fn two_racing_completes_spend_the_state_once() {
+    let mut rig = rig();
+    let (_, callback) = rig.authorized();
+    let release = rig.hold_next_token_request();
+    let slot = Rc::new(std::cell::RefCell::new(None));
+    let (out, session, first) = (slot.clone(), rig.session.clone(), callback.clone());
+    rig.harness.spawn(async move {
+        *out.borrow_mut() = Some(session.complete_sign_in(&first).await.map(|_| ()));
+    });
+    rig.harness.settle();
+    assert_eq!(
+        rig.complete(&callback).unwrap_err(),
+        SignInError::UnknownState
+    );
+    release.send(()).unwrap();
+    rig.harness.settle();
+    assert_eq!(*slot.borrow(), Some(Ok(())));
+    assert_eq!(rig.token_requests(), ["authorization_code"]);
+}
+
+#[test]
+fn concurrent_readers_renew_once() {
+    let mut rig = renewing_rig();
+    rig.harness.server().identity.borrow_mut().rotate_refresh = true;
+    let release = rig.hold_next_token_request();
+    let (a, b, c) = (rig.spawn_token(), rig.spawn_token(), rig.spawn_token());
+    rig.harness.settle();
+    release.send(()).unwrap();
+    rig.harness.settle();
+    let tokens: Vec<_> = [a, b, c]
+        .iter()
+        .map(|slot| slot.borrow_mut().take().unwrap().unwrap().unwrap())
+        .collect();
+    assert!(tokens.windows(2).all(|pair| pair[0] == pair[1]));
+    assert_eq!(
+        rig.token_requests(),
+        ["authorization_code", "refresh_token"]
+    );
 }

@@ -454,7 +454,12 @@ fn check_id_token(
             .any(|audience| audience.as_str() == Some(config.client_id.as_str())),
         _ => false,
     };
-    if !audience_ok {
+    // A token that names an authorized party must name this client (OIDC Core 3.1.3.7, 4 and 5).
+    let party_ok = match claims.get("azp") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(azp) => azp.as_str() == Some(config.client_id.as_str()),
+    };
+    if !audience_ok || !party_ok {
         return Err(SignInError::AudienceMismatch);
     }
     if claims["nonce"].as_str() != Some(nonce) {

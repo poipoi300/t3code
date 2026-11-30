@@ -10,6 +10,7 @@ use crate::platform::{
 };
 use futures::future::{FutureExt, LocalBoxFuture};
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::rc::Rc;
 
 const KIND: &str = "managed-auth-session";
@@ -156,6 +157,13 @@ impl HostSessionStore {
     }
 }
 
+/// What one read of the token found.
+enum Read {
+    Answer(Option<String>),
+    /// The signed-in account changed while the provider was asked: the answer is dropped.
+    Superseded,
+}
+
 struct Inner {
     platform: Rc<dyn Platform>,
     config: Option<ManagedAuthConfig>,
@@ -164,6 +172,13 @@ struct Inner {
     changed: Rc<dyn Fn()>,
     /// One renewal at a time: a second reader waits and finds the new token.
     renewal: futures::lock::Mutex<()>,
+    /// Orders every write of the saved session. Held only while one is made, never across a
+    /// request to the provider, so a sign-out never waits on a renewal that hangs.
+    writes: futures::lock::Mutex<()>,
+    /// Counts the changes of who is signed in: a sign-in, a sign-out, an ended session. A
+    /// request that renews or exchanges tokens notes it first and writes only if it is
+    /// unchanged, so an answer that arrives late cannot undo what happened meanwhile.
+    generation: Cell<u64>,
 }
 
 /// The managed sign-in and the host session it keeps.
@@ -198,6 +213,8 @@ impl ManagedSession {
                 config,
                 changed,
                 renewal: futures::lock::Mutex::new(()),
+                writes: futures::lock::Mutex::new(()),
+                generation: Cell::new(0),
             }),
         }
     }
@@ -228,27 +245,46 @@ impl ManagedSession {
         }
     }
 
-    /// Finishes the sign-in `callback` returns to, saves the session and announces it.
+    /// Finishes the sign-in `callback` returns to, saves the session and announces it. A
+    /// sign-out, or another sign-in, that happens while the code is being exchanged cancels
+    /// this one.
     pub async fn complete_sign_in(&self, callback: &str) -> Result<SignInOutcome, SignInError> {
+        let generation = self.inner.generation.get();
         let outcome = self.controller()?.complete(callback).await?;
-        self.inner
-            .store
-            .save(&outcome.session)
-            .await
-            .map_err(|_| SignInError::Storage)?;
+        {
+            let _writes = self.inner.writes.lock().await;
+            if self.inner.generation.get() != generation {
+                return Err(SignInError::Cancelled);
+            }
+            let saved = self.inner.store.save(&outcome.session).await;
+            self.bump();
+            saved.map_err(|_| SignInError::Storage)?;
+        }
         (self.inner.changed)();
         Ok(outcome)
     }
 
     /// Forgets the session and announces it. The provider is not told: the tokens are only
-    /// dropped here.
+    /// dropped here. It does not wait for a renewal that is in flight; that renewal finds the
+    /// session changed when the provider answers, and drops its result.
     pub async fn sign_out(&self) -> Result<(), SessionError> {
         if let Some(controller) = &self.inner.controller {
             controller.cancel_all();
         }
-        self.inner.store.clear().await?;
+        {
+            let _writes = self.inner.writes.lock().await;
+            let cleared = self.inner.store.clear().await;
+            self.bump();
+            cleared?;
+        }
         (self.inner.changed)();
         Ok(())
+    }
+
+    fn bump(&self) {
+        self.inner
+            .generation
+            .set(self.inner.generation.get().wrapping_add(1));
     }
 
     /// Who is signed in: `Ok(None)` only when the saved session was read and is absent (or has
@@ -269,8 +305,23 @@ impl ManagedSession {
 
     /// The account's current token, renewed first when it is about to expire. `Ok(None)` when
     /// nobody is signed in, or the provider ended the session; an unreachable provider is an
-    /// error and leaves the session alone.
+    /// error and leaves the session alone. A renewal whose answer arrives after the signed-in
+    /// account changed is dropped and the read starts again from what is saved now.
     pub async fn token(&self) -> Result<Option<String>, PlatformError> {
+        /// More than this many changes of account during one read is not a race but a loop.
+        const ATTEMPTS: usize = 4;
+        for _ in 0..ATTEMPTS {
+            if let Read::Answer(answer) = self.try_token().await? {
+                return Ok(answer);
+            }
+        }
+        Err(PlatformError::Network(
+            "the signed-in account kept changing while the session was renewed".into(),
+        ))
+    }
+
+    /// One read of the token.
+    async fn try_token(&self) -> Result<Read, PlatformError> {
         let config = self
             .inner
             .config
@@ -281,24 +332,24 @@ impl ManagedSession {
         };
         let now = self.inner.platform.now_epoch_ms();
         match self.inner.store.load().await? {
-            None => return Ok(None),
+            None => return Ok(Read::Answer(None)),
             Some(session) if fresh(&session, now) => {
-                return Ok(Some(session.access_token().to_owned()));
+                return Ok(Read::Answer(Some(session.access_token().to_owned())));
             }
             Some(_) => {}
         }
         let _renewal = self.inner.renewal.lock().await;
+        let generation = self.inner.generation.get();
         // Another reader may have renewed it while this one waited.
         let Some(session) = self.inner.store.load().await? else {
-            return Ok(None);
+            return Ok(Read::Answer(None));
         };
         let now = self.inner.platform.now_epoch_ms();
         if fresh(&session, now) {
-            return Ok(Some(session.access_token().to_owned()));
+            return Ok(Read::Answer(Some(session.access_token().to_owned())));
         }
         let Some(refresh_token) = session.refresh_token.as_ref() else {
-            self.end_session().await?;
-            return Ok(None);
+            return self.end_session(generation).await;
         };
         let form = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("grant_type", "refresh_token")
@@ -318,13 +369,14 @@ impl ManagedSession {
                 if renewed.refresh_token.is_none() {
                     renewed.refresh_token.clone_from(&session.refresh_token);
                 }
+                let _writes = self.inner.writes.lock().await;
+                if self.inner.generation.get() != generation {
+                    return Ok(Read::Superseded);
+                }
                 self.inner.store.save(&renewed).await?;
-                Ok(Some(renewed.access_token().to_owned()))
+                Ok(Read::Answer(Some(renewed.access_token().to_owned())))
             }
-            Err(TokenFailure::Grant) => {
-                self.end_session().await?;
-                Ok(None)
-            }
+            Err(TokenFailure::Grant) => self.end_session(generation).await,
             Err(TokenFailure::Rejected(status)) => Err(PlatformError::Network(format!(
                 "the identity provider refused to renew the session (HTTP {status})"
             ))),
@@ -337,11 +389,21 @@ impl ManagedSession {
         }
     }
 
-    /// The provider ended the session: drop it and say so, as an explicit sign-out does.
-    async fn end_session(&self) -> Result<(), SessionError> {
-        self.inner.store.clear().await?;
+    /// The provider ended the session the read began with: drop it and say so, as an explicit
+    /// sign-out does. Nothing is dropped when the account changed since, which leaves the new
+    /// session alone.
+    async fn end_session(&self, generation: u64) -> Result<Read, PlatformError> {
+        {
+            let _writes = self.inner.writes.lock().await;
+            if self.inner.generation.get() != generation {
+                return Ok(Read::Superseded);
+            }
+            let cleared = self.inner.store.clear().await;
+            self.bump();
+            cleared?;
+        }
         (self.inner.changed)();
-        Ok(())
+        Ok(Read::Answer(None))
     }
 
     /// The host's answer to `CloudIdentity` and `CloudToken`, `None` for every other action. A

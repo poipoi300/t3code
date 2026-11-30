@@ -109,8 +109,14 @@ fn relay_response(server: &FakeServer, request: &HttpRequest, path: &str) -> Htt
                 "environmentId": environment, "label": label, "endpoint": listed, "linkedAt": NOW,
             })];
             if server.state.borrow().relay_other_environment {
+                let other = server
+                    .state
+                    .borrow()
+                    .relay_other_environment_id
+                    .clone()
+                    .unwrap_or_else(|| "other".into());
                 environments.push(json!({
-                    "environmentId": "other", "label": "Other host", "endpoint": listed, "linkedAt": NOW,
+                    "environmentId": other, "label": "Other host", "endpoint": listed, "linkedAt": NOW,
                 }));
             }
             response(200, json!({"environments": environments}))
@@ -194,6 +200,8 @@ pub struct ServerState {
     pub relay_connect_endpoint: Option<Value>,
     pub relay_listed_label: Option<String>,
     pub relay_other_environment: bool,
+    /// The second environment's ID, when `relay_other_environment` lists one (`"other"`).
+    pub relay_other_environment_id: Option<String>,
     pub environment_requests: Vec<(String, String)>,
     /// The Clerk account the host reports instead of `ACCOUNT` (a switch).
     pub host_account: Option<String>,
@@ -242,6 +250,8 @@ pub struct IdentityState {
     pub nonce_override: Option<String>,
     pub issuer_override: Option<String>,
     pub audience_override: Option<String>,
+    /// The ID token carries this `azp` (authorized party); without it, none.
+    pub azp: Option<String>,
     /// The access token's `sub`, instead of the signed-in account.
     pub access_account_override: Option<String>,
     /// Every token request fails with this status.
@@ -253,6 +263,8 @@ pub struct IdentityState {
     pub lifetime_secs: Option<u64>,
     /// A refresh answers with a new refresh token.
     pub rotate_refresh: bool,
+    /// The next token request waits for this before it is answered.
+    pub hold_token_request: Option<futures::channel::oneshot::Receiver<()>>,
 }
 
 fn jwt(claims: Value) -> String {
@@ -396,13 +408,17 @@ fn identity_response(
         body["refresh_token"] = json!(token);
     }
     if let Some(nonce) = nonce {
-        body["id_token"] = json!(jwt(json!({
+        let mut claims = json!({
             "iss": identity.issuer_override.clone().unwrap_or_else(|| IDENTITY.into()),
             "aud": identity.audience_override.clone().unwrap_or_else(|| IDENTITY_CLIENT.into()),
             "sub": account,
             "nonce": identity.nonce_override.clone().unwrap_or(nonce),
             "exp": now_s + 3600,
-        })));
+        });
+        if let Some(azp) = &identity.azp {
+            claims["azp"] = json!(azp);
+        }
+        body["id_token"] = json!(jwt(claims));
     }
     Ok(response(200, body))
 }
@@ -652,6 +668,10 @@ impl Platform for TestPlatform {
                 return Ok(relay_response(&server, &request, &path));
             }
             if url.host_str() == Some("identity.test") {
+                let hold = server.identity.borrow_mut().hold_token_request.take();
+                if let Some(hold) = hold {
+                    let _ = hold.await;
+                }
                 return identity_response(&server, &request, &path, now_ms);
             }
             server.state.borrow_mut().http.push(path.clone());

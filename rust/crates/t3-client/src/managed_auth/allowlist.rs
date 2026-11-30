@@ -150,6 +150,10 @@ impl RedirectAllowlist {
             return Some(self.default_destination());
         };
         let (path, query) = in_app_path(requested)?;
+        let query = match query {
+            Some(query) => checked_query(&query)?,
+            None => None,
+        };
         self.destinations
             .iter()
             .any(|allowed| match allowed.strip_suffix("/*") {
@@ -162,6 +166,42 @@ impl RedirectAllowlist {
                 None => path,
             })
     }
+}
+
+/// The query parameters an in-app path may carry through a sign-in, with the characters their
+/// values may use. Anything else refuses the destination: a parameter such as `next` or
+/// `prompt` is read by the page it lands on, and this list is where a new one gets reviewed.
+const REDIRECT_QUERY: [(&str, usize); 1] = [("tab", 32)];
+
+/// `query` re-serialised when it holds only allowed parameters, each once; `None` (no query) for
+/// an empty one, and `None` for anything else.
+fn checked_query(query: &str) -> Option<Option<String>> {
+    let pairs: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    if pairs.is_empty() {
+        return Some(None);
+    }
+    let mut seen = Vec::new();
+    for (key, value) in &pairs {
+        let limit = REDIRECT_QUERY
+            .iter()
+            .find_map(|(name, limit)| (name == key).then_some(*limit))?;
+        let plain = !value.is_empty()
+            && value.len() <= limit
+            && value
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'));
+        if !plain || seen.contains(key) {
+            return None;
+        }
+        seen.push(key.clone());
+    }
+    let mut out = url::form_urlencoded::Serializer::new(String::new());
+    for (key, value) in &pairs {
+        out.append_pair(key, value);
+    }
+    Some(Some(out.finish()))
 }
 
 /// `raw` as a normalised in-app path and query, or `None` when it could leave the app: it must
@@ -197,4 +237,66 @@ fn in_app_path(raw: &str) -> Option<(String, Option<String>)> {
         return None;
     }
     Some((path, resolved.query().map(str::to_owned)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list(destinations: &[&str]) -> RedirectAllowlist {
+        let mut list = RedirectAllowlist::default();
+        for destination in destinations {
+            list.allow(destination).unwrap();
+        }
+        list
+    }
+
+    #[test]
+    fn a_redirect_keeps_only_the_query_parameters_in_app_paths_use() {
+        let list = list(&["/settings/connections", "/settings/*"]);
+        for (requested, expected) in [
+            ("/settings/connections", Some("/settings/connections")),
+            ("/settings/connections?", Some("/settings/connections")),
+            (
+                "/settings/connections?tab=routes",
+                Some("/settings/connections?tab=routes"),
+            ),
+            (
+                "/settings/connections?tab=a-b_9",
+                Some("/settings/connections?tab=a-b_9"),
+            ),
+            ("/settings/x?next=https://evil.test", None),
+            ("/settings/x?tab=routes&next=/admin", None),
+            ("/settings/x?tab=a&tab=b", None),
+            ("/settings/x?tab=", None),
+            ("/settings/x?tab=a%20b", None),
+            ("/settings/x?tab=https://evil.test", None),
+            ("/settings/x?prompt=hello", None),
+            ("/settings/x?TAB=routes", None),
+            ("/settings/x?tab", None),
+        ] {
+            assert_eq!(
+                list.resolve(Some(requested)).as_deref(),
+                expected,
+                "{requested}"
+            );
+        }
+    }
+
+    #[test]
+    fn dot_segments_are_resolved_and_the_result_is_matched() {
+        let exact = list(&["/settings/*"]);
+        let root = list(&["/*"]);
+        // `..` is not refused outright: the path is resolved first and then has to match.
+        assert_eq!(exact.resolve(Some("/settings/%2e%2e/admin")), None);
+        assert_eq!(exact.resolve(Some("/settings/../admin")), None);
+        assert_eq!(
+            root.resolve(Some("/settings/%2e%2e/admin")).as_deref(),
+            Some("/admin")
+        );
+        assert_eq!(
+            exact.resolve(Some("/settings/a/../b")).as_deref(),
+            Some("/settings/b")
+        );
+    }
 }
