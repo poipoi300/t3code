@@ -2,15 +2,23 @@ use super::*;
 use t3_contracts::{
     auth::AuthEnvironmentScope,
     base_schemas::ScheduledTaskId,
-    orchestration_v2::OrchestrationV2ArchivedShellSnapshot,
+    orchestration_v2::{
+        OrchestrationV2ArchivedShellSnapshot, OrchestrationV2SearchThreadsInput,
+        OrchestrationV2SearchThreadsResult,
+    },
     rpc::{
-        Empty, WsOrchestrationV2GetArchivedShellSnapshotRpc, WsScheduledTasksDeleteRpc,
+        Empty, WsOrchestrationV2GetArchivedShellSnapshotRpc, WsOrchestrationV2SearchThreadsRpc,
+        WsScheduledTasksDeleteRpc, WsScheduledTasksGetWebhookDeliveryRpc,
+        WsScheduledTasksListWebhookDeliveriesRpc, WsScheduledTasksRotateWebhookTokenRpc,
         WsScheduledTasksRunNowRpc, WsScheduledTasksSetEnabledRpc, WsScheduledTasksSubscribeRpc,
         WsScheduledTasksUpsertRpc,
     },
     scheduled_task::{
-        ScheduledTask, ScheduledTaskDeleteInput, ScheduledTaskListInput, ScheduledTaskListResult,
-        ScheduledTaskSetEnabledInput, ScheduledTaskUpsertInput,
+        ScheduledTask, ScheduledTaskDeleteInput, ScheduledTaskGetWebhookDeliveryInput,
+        ScheduledTaskGetWebhookDeliveryResult, ScheduledTaskListInput, ScheduledTaskListResult,
+        ScheduledTaskListWebhookDeliveriesInput, ScheduledTaskListWebhookDeliveriesResult,
+        ScheduledTaskSchedule, ScheduledTaskSetEnabledInput, ScheduledTaskUpsertInput,
+        ScheduledTaskWebhookDeliveryId,
     },
 };
 
@@ -19,6 +27,7 @@ pub enum ScheduledTaskAction {
     SetEnabled { id: ScheduledTaskId, enabled: bool },
     RunNow(ScheduledTaskId),
     Delete(ScheduledTaskId),
+    RotateWebhook(ScheduledTaskId),
 }
 
 impl<P: Platform + Clone + 'static> ClientRuntime<P> {
@@ -73,9 +82,9 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
     }
 
     pub fn automation_session(&self, environment: &EnvironmentId) -> Option<Generation> {
-        let client = self.client(environment)?;
-        client.session()?;
-        client.store().session_generation(environment)
+        self.client(environment)?
+            .live_store_endpoint()
+            .map(|(generation, _)| generation)
     }
 
     pub fn can_manage_scheduled_tasks(&self, environment: &EnvironmentId) -> bool {
@@ -92,7 +101,8 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         action: ScheduledTaskAction,
         confirmation: LocalBoxFuture<'static, Result<(), ClientError>>,
     ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
-        let identity = |task: &ScheduledTask| {
+        let rotate = matches!(action, ScheduledTaskAction::RotateWebhook(_));
+        let identity = move |task: &ScheduledTask| {
             (
                 task.id.clone(),
                 task.created_at.clone(),
@@ -100,18 +110,32 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                 task.schedule.clone(),
                 task.title.clone(),
                 task.prompt.clone(),
+                if rotate {
+                    task.webhook.clone().flatten()
+                } else {
+                    None
+                },
             )
         };
         let id = task.id.clone();
-        let binding = match &action {
-            ScheduledTaskAction::RunNow(target) | ScheduledTaskAction::Delete(target)
-                if target == &id =>
-            {
-                self.bind_action(&environment, identity(task))
+        let target = match &action {
+            ScheduledTaskAction::RunNow(target) | ScheduledTaskAction::Delete(target) => {
+                Some(target)
             }
-            _ => Err(ClientError::InvalidPayload(
+            ScheduledTaskAction::RotateWebhook(target)
+                if matches!(task.schedule, ScheduledTaskSchedule::Webhook(_))
+                    && task.webhook.as_ref().is_some_and(Option::is_some) =>
+            {
+                Some(target)
+            }
+            _ => None,
+        };
+        let binding = if target == Some(&id) {
+            self.bind_action(&environment, identity(task))
+        } else {
+            Err(ClientError::InvalidPayload(
                 "scheduled task confirmation target".into(),
-            )),
+            ))
         };
         let runtime = self.clone();
         async move {
@@ -132,24 +156,14 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         environment: EnvironmentId,
         action: ScheduledTaskAction,
     ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
+        let binding = self.bind_action(&environment, ());
         let client = self.clone();
         async move {
-            let endpoint = Rc::new(
-                client
-                    .client(&environment)
-                    .and_then(|client| client.session())
-                    .ok_or(ClientError::Disconnected)?,
-            );
-            let generation = client
-                .store()
-                .snapshot()
-                .environments
-                .get(&environment)
-                .ok_or(ClientError::Disconnected)?
-                .session;
+            let binding = binding?;
+            let endpoint = Rc::new(binding.endpoint(&client, Some(&()))?);
             let commands = &client.inner.commands;
-            commands.ensure_session(&environment, generation);
-            match action {
+            commands.ensure_session(&environment, binding.generation());
+            let result = match action {
                 ScheduledTaskAction::Save(input) => {
                     run_command::<WsScheduledTasksUpsertRpc>(
                         commands,
@@ -186,9 +200,100 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                     )
                     .await
                 }
-            }
+                ScheduledTaskAction::RotateWebhook(id) => {
+                    run_command::<WsScheduledTasksRotateWebhookTokenRpc>(
+                        commands,
+                        environment,
+                        endpoint,
+                        ScheduledTaskDeleteInput { id },
+                    )
+                    .await
+                }
+            };
+            binding.check(&client, Some(&()))?;
+            result
         }
         .boxed_local()
+    }
+
+    /// Only resolves the URL of a webhook in the currently connected task stream.
+    pub fn scheduled_task_webhook_address(
+        &self,
+        environment: &EnvironmentId,
+        id: &ScheduledTaskId,
+    ) -> Option<(Option<String>, Option<&'static str>)> {
+        if !self.can_manage_scheduled_tasks(environment) {
+            return None;
+        }
+        let live = self.live_scheduled_tasks(environment)?;
+        let task = live.tasks.iter().find(|task| &task.id == id)?;
+        let endpoint = task.webhook.as_ref()?.as_ref()?;
+        if let Some(url) = &endpoint.url {
+            return Some((Some(url.0.clone()), None));
+        }
+        let url = self
+            .client(environment)
+            .and_then(|client| client.http_base_url())
+            .and_then(|base| url::Url::parse(&base).ok())
+            .and_then(|base| base.join(&endpoint.path.0).ok());
+        let Some(url) = url else {
+            return Some((
+                None,
+                Some("Link this environment to T3 Connect for a public URL."),
+            ));
+        };
+        let note = if crate::thread_views::link_request::is_loopback_url(url.as_str()) {
+            "Only this computer can call this address. Link T3 Connect for a public URL."
+        } else {
+            "Works wherever this environment's address is reachable. Link T3 Connect for a public URL."
+        };
+        Some((Some(url.into()), Some(note)))
+    }
+
+    pub fn scheduled_task_deliveries(
+        &self,
+        environment: &EnvironmentId,
+        id: ScheduledTaskId,
+    ) -> QueryLease<ScheduledTaskListWebhookDeliveriesResult> {
+        self.query::<WsScheduledTasksListWebhookDeliveriesRpc>(
+            environment,
+            ScheduledTaskListWebhookDeliveriesInput {
+                id,
+                accept_any_outcome: Some(Some(true)),
+            },
+            ResourcePolicy::default(),
+        )
+    }
+
+    pub fn scheduled_task_delivery(
+        &self,
+        environment: &EnvironmentId,
+        id: ScheduledTaskId,
+        delivery_id: ScheduledTaskWebhookDeliveryId,
+    ) -> QueryLease<ScheduledTaskGetWebhookDeliveryResult> {
+        self.query::<WsScheduledTasksGetWebhookDeliveryRpc>(
+            environment,
+            ScheduledTaskGetWebhookDeliveryInput {
+                id,
+                delivery_id,
+                accept_any_outcome: Some(Some(true)),
+            },
+            ResourcePolicy::default(),
+        )
+    }
+
+    pub fn scheduled_task_thread_search(
+        &self,
+        environment: &EnvironmentId,
+        input: OrchestrationV2SearchThreadsInput,
+        shell_generation: u64,
+    ) -> QueryLease<OrchestrationV2SearchThreadsResult> {
+        self.query_scoped::<WsOrchestrationV2SearchThreadsRpc>(
+            environment,
+            input,
+            ResourcePolicy::default(),
+            Some(&format!("scheduled-task-destinations:{shell_generation}")),
+        )
     }
 
     pub fn archived_snapshot(
