@@ -717,3 +717,20 @@ fn an_answer_edited_as_written_takes_any_paste_inline() {
         app.screen().texts()
     );
 }
+
+#[test]
+fn a_large_copy_of_chips_stays_text_in_an_answer() {
+    let machine = json!({"version":1,"kind":"environment","contextId":"environment_box",
+        "label":"Box","environmentId":"box"});
+    let text = format!(
+        "{}[Box](t3-context://v1/environment/environment_box)",
+        "word ".repeat(8_000)
+    );
+    let mut app = start_question(true, false);
+    paste(&mut app, &text, &html_of(&text, &fragment(vec![machine])));
+    assert!(
+        app.screen().shows("Client files []"),
+        "copied chips are not a file"
+    );
+    assert!(shows_draft(&mut app, &text));
+}

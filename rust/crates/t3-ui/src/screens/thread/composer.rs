@@ -795,11 +795,10 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
         on_paste_fold: Prop::new(Some(ComposerPasteFoldCallback::new({
             let environment = key.environment.clone();
             move |text, html, selection| {
-                // Copied context pastes as its chips, but not into an answer, which takes none;
-                // an answer edited as written takes every paste as it is.
-                let pending = pending.get_untracked();
-                if pending.is_some_and(|p| p.3)
-                    || pending.is_none() && plan_paste(text, html, &environment).is_some()
+                // Copied context is never a file, in a message or in an answer; an answer edited
+                // as written takes every paste as it is.
+                if pending.get_untracked().is_some_and(|p| p.3)
+                    || plan_paste(text, html, &environment).is_some()
                 {
                     return false;
                 }
