@@ -31,6 +31,10 @@ const UPSERT: &str = "scheduledTasks.upsert";
 const ENABLE: &str = "scheduledTasks.setEnabled";
 const RUN: &str = "scheduledTasks.runNow";
 const DELETE: &str = "scheduledTasks.delete";
+const ROTATE: &str = "scheduledTasks.rotateWebhookToken";
+const DELIVERIES: &str = "scheduledTasks.listWebhookDeliveries";
+const DELIVERY: &str = "scheduledTasks.getWebhookDelivery";
+const SEARCH: &str = "orchestration.searchThreads";
 const DISPATCH: &str = "orchestration.dispatchCommand";
 
 fn task() -> Value {
@@ -44,6 +48,22 @@ fn task() -> Value {
         "updatedAt":"2026-11-21T00:00:00.000Z", "nextRunAt":null, "lastRunAt":null,
         "lastRunStatus":"never", "lastRunError":null, "runCount":0
     })
+}
+
+// Generated with parseWebhookFilterDrafts and JSON.stringify in the TS reference.
+const TS_FILTERS: &str = r#"[{"path":"body.action","op":"equals","value":"  opened  "},{"path":"headers.x-event","op":"notEquals","value":""},{"path":"query.kind","op":"in","value":["pr","issue","pr"]},{"path":"body.ref","op":"startsWith","value":"refs/heads/"},{"path":"body.items.[].id","op":"exists"}]"#;
+const WEBHOOK_PATH: &str = "/webhook/test-fixture-route";
+const ROTATED_PATH: &str = "/webhook/test-fixture-rotated-route";
+
+fn webhook_task(public: bool) -> Value {
+    let mut row = task();
+    row["schedule"] = json!({"type":"webhook","signature":null});
+    row["webhook"] = json!({
+        "path": if public { ROTATED_PATH } else { WEBHOOK_PATH },
+        "url": public.then(|| format!("https://example.test{ROTATED_PATH}")),
+        "hasSecret": false,
+    });
+    row
 }
 
 fn archives(scoped: bool) -> (Value, [Value; 3]) {
@@ -84,6 +104,8 @@ enum Case {
     ArchiveErrorReconnect,
     StandaloneArchive,
     TaskReconnect,
+    SaveReconnect,
+    RotateReconnect,
     TaskRepair,
     TaskScheduleChange,
     TaskScopeChange,
@@ -94,7 +116,12 @@ enum Case {
     BlockedWebhook,
     FixedTime,
     Once,
+    OnceUnscheduled,
     Webhook,
+    WebhookFilters,
+    WebhookAddress,
+    WebhookDeliveries,
+    OlderDestinations,
     EditableFocus,
 }
 
@@ -233,10 +260,47 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         }
         None
     } else {
-        server.set_shell(fixture_shell(&[]));
+        let mut shell = fixture_shell(&[]);
+        if props.case == Case::OlderDestinations {
+            shell["olderSettled"] =
+                json!({"before":"2026-11-20T00:00:00Z","asOfSequence":1,"counts":[]});
+            server.register(SEARCH, CallKind::Unary);
+            let mut threads = fixture_shell(&[
+                ("older", "Older destination"),
+                ("wrong", "Older wrong project"),
+            ])["threads"]
+                .clone();
+            threads[1]["projectId"] = json!("other");
+            let reply = stored(Some(server.defer_reply(SEARCH)));
+            on_key("ctrl+shift+t", move |_| {
+                if let Some(reply) = reply.replace(None) {
+                    let _ = reply.send(Ok(
+                        json!({"matches":[],"snapshotSequence":1,"threads":threads}),
+                    ));
+                }
+            });
+        }
+        server.set_shell(shell);
         server.register(SUBSCRIBE, CallKind::Stream);
-        for method in [UPSERT, ENABLE, RUN, DELETE] {
+        for method in [UPSERT, ENABLE, RUN, DELETE, ROTATE] {
             server.register(method, CallKind::Unary);
+        }
+        if props.case == Case::WebhookDeliveries {
+            server.register(DELIVERIES, CallKind::Unary);
+            server.register(DELIVERY, CallKind::Unary);
+            let mut entry = json!({
+                "id":"delivery", "taskId":"daily", "receivedAt":"2026-11-21T00:00:00Z",
+                "method":"POST", "contentType":null,"bodyBytes":7, "outcome":"filtered",
+                "signatureVerified":true,"missingFields":[],"error":null
+            });
+            server.reply(DELIVERIES, Ok(json!({"deliveries":[entry]})));
+            server.reply(DELIVERIES, Ok(json!({"deliveries":[]})));
+            entry["query"] = json!("");
+            entry["headers"] = json!({});
+            entry["body"] = json!("fixture body");
+            entry["bodyTruncated"] = json!(true);
+            entry["renderedPrompt"] = Value::Null;
+            server.reply(DELIVERY, Ok(json!({"delivery":entry})));
         }
         if props.case == Case::BlockedWebhook {
             server.edit_config(|config| {
@@ -260,14 +324,23 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                 ]);
             });
         }
-        if props.case == Case::Once {
+        if matches!(props.case, Case::Once | Case::OnceUnscheduled) {
             server.edit_config(|config| {
                 config["environment"]["capabilities"]["oneTimeSchedules"] = json!(true);
             });
         }
         let mut updated = task();
         updated["title"] = json!("Edited summary");
+        if props.case == Case::SaveReconnect {
+            let delayed = stored(Some(server.defer_reply(UPSERT)));
+            on_key("ctrl+shift+t", move |_| {
+                if let Some(reply) = delayed.replace(None) {
+                    let _ = reply.send(Ok(json!({"task":task()})));
+                }
+            });
+        }
         server.reply(UPSERT, Ok(json!({"task":updated})));
+        server.reply(ROTATE, Ok(json!({"task":webhook_task(true)})));
         updated["enabled"] = json!(false);
         server.reply(ENABLE, Ok(json!({"task":updated})));
         updated["enabled"] = json!(true);
@@ -359,7 +432,11 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     }
     if matches!(
         props.case,
-        Case::ArchiveReconnect | Case::StandaloneArchive | Case::TaskReconnect
+        Case::ArchiveReconnect
+            | Case::StandaloneArchive
+            | Case::TaskReconnect
+            | Case::SaveReconnect
+            | Case::RotateReconnect
     ) {
         let server = server.clone();
         let client = client.clone();
@@ -380,7 +457,16 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                     Err(json!({"_tag":"OrchestrationV2GetShellSnapshotError","message":"Archive refresh failed"})),
                 );
             } else {
-                server.stream_snapshot(SUBSCRIBE, vec![json!({"tasks":[],"timeZone":"UTC"})]);
+                let tasks = match case {
+                    Case::SaveReconnect => {
+                        let mut row = task();
+                        row["title"] = json!("Reconnected summary");
+                        vec![row]
+                    }
+                    Case::RotateReconnect => vec![webhook_task(false)],
+                    _ => vec![],
+                };
+                server.stream_snapshot(SUBSCRIBE, vec![json!({"tasks":tasks,"timeZone":"UTC"})]);
             }
             let reconnect = client.reconnect(&t3_client::types::EnvironmentId("env".into()));
             spawn(
@@ -414,10 +500,20 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         });
     }
     let observed = signal(String::new());
+    let rotations = signal(0usize);
     let refresh = server.clone();
     on_key("ctrl+shift+u", move |_| {
-        let calls = [UPSERT, ENABLE, RUN, DELETE, DISPATCH].map(|method| refresh.calls(method));
+        let mut calls = [UPSERT, ENABLE, RUN, DELETE, DISPATCH].map(|method| refresh.calls(method));
+        for save in &mut calls[0] {
+            if let Some(signature) = save
+                .pointer_mut("/schedule/signature")
+                .and_then(Value::as_object_mut)
+            {
+                signature.remove("secret");
+            }
+        }
         let calls = serde_json::to_string(&calls).expect("serialize observed RPCs");
+        rotations.set(refresh.calls(ROTATE).len());
         observed.set(format!("Settings RPCs {calls}"));
     });
     if let Some(updates) = task_updates {
@@ -432,6 +528,10 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         view()
             .flex_1()
             .child(text(move || observed.get()))
+            .child(
+                matches!(props.case, Case::WebhookAddress | Case::RotateReconnect)
+                    .then(|| text(move || format!("Rotation count {}", rotations.get()))),
+            )
             .child(bindings)
             .child(if props.case == Case::StandaloneArchive {
                 archived::screen_for(&client)
@@ -461,6 +561,12 @@ fn publish_task(updates: &mpsc::UnboundedSender<Value>, step: usize, case: Case)
         Case::BlockedWebhook | Case::Webhook => {
             row["schedule"] = json!({"type":"webhook","signature":null});
         }
+        Case::WebhookFilters => {
+            row["schedule"] = json!({"type":"webhook","signature":null,
+                "filters":serde_json::from_str::<Value>(TS_FILTERS).expect("TS filter fixture")});
+        }
+        Case::WebhookAddress | Case::WebhookDeliveries => row = webhook_task(step > 0),
+        Case::RotateReconnect => row = webhook_task(false),
         Case::TaskScheduleChange if step > 0 => {
             row["schedule"] = json!({"type":"webhook","signature":null});
         }
@@ -471,7 +577,7 @@ fn publish_task(updates: &mpsc::UnboundedSender<Value>, step: usize, case: Case)
             row["schedule"] = json!({"type":"fixed_time","timeOfDay":"09:00","weekdays":[1]});
         }
         Case::Once => {
-            row["schedule"] = json!({"type":"once","runAt":"2026-12-01T14:00:00Z"});
+            row["schedule"] = json!({"type":"once","runAt":"2026-11-01T06:30:17.100Z"});
         }
         _ => {}
     }
@@ -486,7 +592,7 @@ fn publish_task(updates: &mpsc::UnboundedSender<Value>, step: usize, case: Case)
     }
     let tasks = if step < 5 { vec![row] } else { vec![] };
     updates
-        .unbounded_send(json!({"tasks":tasks,"timeZone":"America/New_York"}))
+        .unbounded_send(json!({"tasks":tasks,"timeZone":"Europe/London"}))
         .expect("list stream is open");
 }
 
@@ -532,6 +638,12 @@ fn start_with(archive: bool, scoped: bool, error: bool, case: Case) -> Headless 
     if archive {
         config.environment.os = nsh_core::platform::Os::Linux;
         config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    }
+    if matches!(case, Case::Once | Case::OnceUnscheduled) {
+        use nsh_core::platform::{HourCycle, TimeZone};
+        config.environment.locale_settings.time_zone =
+            TimeZone::parse("America/New_York").expect("host zone");
+        config.environment.locale_settings.hour_cycle = HourCycle::H23;
     }
     Headless::start(config).expect("start settings fixture")
 }
@@ -819,16 +931,30 @@ fn editing_a_task_with_a_disabled_provider_uses_an_available_model() {
     );
 }
 
+fn replace_text(app: &mut Headless, field: &str, value: &str) {
+    app.clear(field).expect("clear field");
+    app.type_text(field, value).expect("enter field");
+}
+
+fn choose(app: &mut Headless, field: &str, option: &str) {
+    app.press(&format!("role:combobox[{field}]"))
+        .expect("open choices");
+    app.press(&format!("role:option[{option}]"))
+        .expect("choose option");
+}
+
 #[test]
 fn date_only_once_schedule_is_rejected_before_saving() {
-    let mut app = edit_task(Case::Once);
-    app.clear("label:Run at").expect("clear the date");
-    app.type_text("label:Run at", "2026-12-01")
+    let mut app = edit_task(Case::OnceUnscheduled);
+    choose(&mut app, "Schedule", "Once");
+    app.type_text("label:Run on", "2026-12-01")
         .expect("enter date without a time");
     app.press("role:button[Save task]")
         .expect("validate the schedule");
+    app.wait_for("Pick a date and time.")
+        .expect("time is required");
     let [saves, _, _, _, _] = read_calls(&mut app);
-    assert!(saves.is_empty(), "date-only schedule was saved: {saves:?}");
+    assert!(saves.is_empty(), "date-only schedule was saved");
 }
 
 #[test]
@@ -840,32 +966,222 @@ fn invalid_webhook_dedupe_and_filter_are_rejected_before_saving() {
         .expect("validate dedupe");
     app.wait_for("Use a valid request template for the replay and coalesce keys.")
         .expect("invalid template rejected");
-    app.clear("label:Duplicate request key")
-        .expect("clear template");
-    app.type_text("label:Duplicate request key", "id={{body.id}}")
-        .expect("enter a valid template");
-    let too_many = json!(vec![json!({"path":"body.id","op":"exists"}); 17]).to_string();
-    for (filter, message) in [
+    replace_text(&mut app, "label:Duplicate request key", "id={{body.id}}");
+
+    app.press("role:button[Add filter]")
+        .expect("insert a filter");
+    for (path, message) in [
         (
-            r#"[{"path":"wrong.event","op":"exists"}]"#,
+            "wrong.event",
             "Webhook filter paths must start with body, headers, or query.",
         ),
         (
-            r#"[{"path":"body.event","op":"in","value":["a,b"]}]"#,
+            "body.event",
             "Use a non-empty list of values without commas or surrounding whitespace.",
         ),
-        (&too_many, "Use at most 16 webhook filters."),
     ] {
-        app.clear("label:Webhook filters (JSON)")
-            .expect("clear filters");
-        app.type_text("label:Webhook filters (JSON)", filter)
-            .expect("enter invalid filter");
+        replace_text(&mut app, "label:Filter 1 path", path);
+        choose(&mut app, "Filter 1 test", "is one of");
+        replace_text(&mut app, "label:Filter 1 value", ", ,");
         app.press("role:button[Save task]")
-            .expect("validate the webhook");
+            .expect("validate filter");
         app.wait_for(message).expect("invalid filter rejected");
         let [saves, _, _, _, _] = read_calls(&mut app);
-        assert!(saves.is_empty(), "invalid webhook was saved: {saves:?}");
+        assert!(saves.is_empty(), "invalid webhook was saved");
     }
+}
+
+#[test]
+fn structured_filters_match_typescript_json_and_omit_untouched_rows() {
+    let mut app = edit_task(Case::Webhook);
+    for (index, (path, op, value)) in [
+        (" body.action ", "equals", "  opened  "),
+        ("headers.x-event", "does not equal", ""),
+        ("query.kind", "is one of", " pr, , issue ,pr"),
+        ("body.ref", "starts with", "refs/heads/"),
+        ("body.items.[].id", "exists", "ignored"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let index = index + 1;
+        app.press("role:button[Add filter]").expect("add filter");
+        app.type_text(&format!("label:Filter {index} path"), path)
+            .expect("set path");
+        app.type_text(&format!("label:Filter {index} value"), value)
+            .expect("set value");
+        choose(&mut app, &format!("Filter {index} test"), op);
+    }
+    app.press("role:button[Add filter]")
+        .expect("add an extra filter");
+    app.press("role:button[Remove filter 6]")
+        .expect("remove extra filter");
+    app.press("role:button[Save task]").expect("save filters");
+    let [saves, _, _, _, _] = read_calls(&mut app);
+    assert_eq!(saves.len(), 1);
+    assert_eq!(saves[0]["schedule"]["filters"].to_string(), TS_FILTERS);
+
+    let mut app = edit_task(Case::WebhookFilters);
+    assert_eq!(
+        app.screen().input_text("label:Filter 3 value"),
+        Ok(Some("pr, issue, pr"))
+    );
+    assert!(
+        !app.screen()
+            .matches("label:Filter 5 value")
+            .expect("filter value selector")
+    );
+    app.press("role:button[Save task]")
+        .expect("save untouched filters");
+    let [saves, _, _, _, _] = read_calls(&mut app);
+    assert_eq!(saves.len(), 1);
+    assert!(saves[0]["schedule"].get("filters").is_none());
+}
+
+#[test]
+fn copy_uses_current_webhook_address() {
+    let mut app = edit_task(Case::WebhookAddress);
+    app.press("role:button[Copy]")
+        .expect("copy paired route URL");
+    assert!(
+        app.screen()
+            .clipboard()
+            .is_some_and(|url| url == format!("https://server.test{WEBHOOK_PATH}")),
+        "the clipboard should resolve the relative endpoint against the paired route"
+    );
+    app.press_key("ctrl+shift+y")
+        .expect("publish current public URL");
+    app.press("role:button[Copy]").expect("copy public URL");
+    assert!(
+        app.screen()
+            .clipboard()
+            .is_some_and(|url| url == format!("https://example.test{ROTATED_PATH}")),
+        "the clipboard should use the current public endpoint"
+    );
+}
+
+#[test]
+fn rotate_requires_confirmation_and_uses_the_live_stream() {
+    let mut app = edit_task(Case::WebhookAddress);
+    app.press("role:button[Rotate]").expect("request rotation");
+    app.wait_for("Rotate this webhook URL?")
+        .expect("destructive confirmation");
+    assert!(app.screen().shows("The current URL stops working."));
+    app.press("role:alertdialog >> role:button[Cancel]")
+        .expect("decline");
+    read_calls(&mut app);
+    assert!(app.screen().shows("Rotation count 0"));
+    app.press("role:button[Rotate]")
+        .expect("request rotation again");
+    app.press("role:button[Confirm]").expect("approve rotation");
+    read_calls(&mut app);
+    assert!(app.screen().shows("Rotation count 1"));
+    assert!(app.screen().shows("Waiting for the updated URL."));
+    app.press_key("ctrl+shift+y")
+        .expect("publish the rotated endpoint");
+    app.press("role:button[Copy]").expect("copy after rotation");
+    assert!(
+        app.screen()
+            .clipboard()
+            .is_some_and(|url| url == format!("https://example.test{ROTATED_PATH}")),
+        "the replacement address should be copied after rotation"
+    );
+}
+
+#[test]
+fn reconnect_cancels_pending_webhook_rotation() {
+    let mut app = edit_task(Case::RotateReconnect);
+    app.press("role:button[Rotate]").expect("request rotation");
+    app.press_key("ctrl+shift+r")
+        .expect("reconnect while confirming");
+    app.press("role:button[Confirm]")
+        .expect("answer stale confirmation");
+    app.wait_for("Connection or selection changed. Review and try again.")
+        .expect("explain refused rotation");
+    read_calls(&mut app);
+    assert!(app.screen().shows("Rotation count 0"));
+}
+
+#[test]
+fn webhook_delivery_history_opens_details_and_refreshes() {
+    let mut app = start_with(false, false, false, Case::WebhookDeliveries);
+    app.wait_for("Loading scheduled tasks")
+        .expect("open task stream");
+    app.press_key("ctrl+shift+y").expect("publish webhook task");
+    app.press("role:button[Deliveries for Daily summary]")
+        .expect("open deliveries");
+    let row = "role:button[Filtered · POST · 2026-11-21T00:00:00Z]";
+    app.wait_for(row).expect("show the filtered request");
+    app.press(row).expect("inspect delivery");
+    app.wait_for("Body (truncated)")
+        .expect("show truncated body label");
+    assert!(app.screen().shows("fixture body"));
+    app.press("role:button[Back]").expect("back to history");
+    app.press("role:button[Refresh]")
+        .expect("refresh deliveries");
+    app.wait_for("No requests yet.")
+        .expect("show refreshed history");
+    app.press("role:button[Done]").expect("close history");
+}
+
+#[test]
+fn older_destination_search_limits_results_to_the_task_project() {
+    let mut app = edit_task(Case::OlderDestinations);
+    let mut query = nsh_core::PasteEvent::default();
+    query.text = "Older".into();
+    app.paste("label:Search threads", &query)
+        .expect("search titles");
+    app.press("role:combobox[Destination]")
+        .expect("open destinations");
+    assert!(
+        !app.screen()
+            .matches("role:option[Older destination]")
+            .expect("destination selector")
+    );
+    app.press_key("ctrl+shift+t")
+        .expect("release remote search results");
+    app.wait_for("role:option[Older destination]")
+        .expect("load older thread");
+    assert!(
+        !app.screen()
+            .matches("role:option[Older wrong project]")
+            .expect("project option selector")
+    );
+    app.press("role:option[Older destination]")
+        .expect("use older thread");
+    app.press("role:button[Save task]")
+        .expect("save destination");
+    let [saves, _, _, _, _] = read_calls(&mut app);
+    assert_eq!(saves[0]["threadId"], "older");
+}
+
+#[test]
+fn reconnect_during_save_keeps_draft_and_does_not_replay() {
+    let mut app = edit_task(Case::SaveReconnect);
+    replace_text(&mut app, "label:Title", "Keep my edit");
+    app.press("role:button[Save task]")
+        .expect("send first save");
+    let [saves, _, _, _, _] = read_calls(&mut app);
+    assert_eq!(saves.len(), 1);
+    app.press_key("ctrl+shift+r")
+        .expect("reconnect during save");
+    app.wait_for("Connection or selection changed. Review and try again.")
+        .expect("explain session change");
+    app.press_key("ctrl+shift+t")
+        .expect("release the old response");
+    app.wait_for("Reconnected summary")
+        .expect("replacement task stream");
+    assert_eq!(
+        app.screen().input_text("label:Title"),
+        Ok(Some("Keep my edit"))
+    );
+    let [saves, _, _, _, _] = read_calls(&mut app);
+    assert_eq!(saves.len(), 1, "reconnect must not replay the first save");
+    app.press("role:button[Save task]")
+        .expect("retry explicitly");
+    let [saves, _, _, _, _] = read_calls(&mut app);
+    assert_eq!(saves.len(), 2);
+    assert_eq!(saves[1]["title"], "Keep my edit");
 }
 
 #[test]
@@ -934,31 +1250,81 @@ fn scheduled_task_config_mutations_wait_for_the_serial_lane() {
 }
 
 #[test]
-fn once_uses_target_zone_and_preserves_the_saved_offset_in_a_repeated_hour() {
+fn once_rejects_invalid_dates_and_skipped_clock_times() {
     let mut app = edit_task(Case::Once);
-    for invalid in [
-        "2026-02-31T09:00:00Z",
-        "2026-03-08T02:30",
-        "9999-12-31T23:59-00:01",
-        "0000-01-01T00:00+00:01",
+    for (date, message) in [
+        ("2026-02-31", "Pick a date and time."),
+        ("2026-02-01T01:30", "Pick a date and time."),
+        ("2026-03-08", "That time does not exist in your time zone."),
     ] {
-        app.clear("label:Run at").expect("clear time");
-        app.type_text("label:Run at", invalid)
-            .expect("enter invalid time");
+        replace_text(&mut app, "label:Run on", date);
+        if date == "2026-03-08" {
+            app.press("text:01").expect("focus the clock hour");
+            app.press_keys(&["0", "2"]).expect("enter skipped hour");
+        }
         app.press("role:button[Save task]").expect("validate time");
+        app.wait_for(message).expect("show invalid date error");
         let [saves, _, _, _, _] = read_calls(&mut app);
-        assert!(
-            saves.is_empty(),
-            "invalid time {invalid} was saved: {saves:?}"
-        );
+        assert!(saves.is_empty(), "invalid date reached the server");
     }
-    app.clear("label:Run at").expect("clear time");
-    app.type_text("label:Run at", "2026-11-01T01:30")
-        .expect("enter the repeated hour in the target zone");
+}
+
+#[test]
+fn once_calendar_and_clock_use_host_zone_and_keep_the_saved_fold() {
+    let mut app = edit_task(Case::Once);
+    assert_eq!(
+        app.screen().input_text("label:Run on"),
+        Ok(Some("2026-11-01"))
+    );
+    app.press("role:button[Choose date]")
+        .expect("open the calendar");
+    app.wait_for("November 2026").expect("show saved month");
+    app.press("label:Sunday, November 1, 2026, selected")
+        .expect("pick the saved day");
+    app.press("text:30").expect("focus the minute");
+    app.press_keys(&["3", "5"])
+        .expect("enter minutes inside the repeated hour");
     app.press("role:button[Save task]").expect("save time");
     let [saves, _, _, _, _] = read_calls(&mut app);
     assert_eq!(saves.len(), 1);
-    assert_eq!(saves[0]["schedule"]["runAt"], "2026-11-01T06:30:00.000Z");
+    assert_eq!(saves[0]["schedule"]["runAt"], "2026-11-01T06:35:00.000Z");
+
+    let mut app = edit_task(Case::Once);
+    app.press("role:button[Save task]")
+        .expect("save original time");
+    let [saves, _, _, _, _] = read_calls(&mut app);
+    assert_eq!(saves[0]["schedule"]["runAt"], "2026-11-01T06:30:17.100Z");
+}
+
+#[test]
+fn calendar_can_pick_a_different_day() {
+    let mut app = edit_task(Case::Once);
+    app.press("role:button[Choose date]")
+        .expect("open the calendar");
+    app.press("label:Monday, November 2, 2026")
+        .expect("pick a different day");
+    assert_eq!(
+        app.screen().input_text("label:Run on"),
+        Ok(Some("2026-11-02"))
+    );
+    app.press("role:button[Save task]")
+        .expect("save picked date");
+    let [saves, _, _, _, _] = read_calls(&mut app);
+    assert_eq!(saves[0]["schedule"]["runAt"], "2026-11-02T06:30:00.000Z");
+}
+
+#[test]
+fn a_new_one_time_schedule_chooses_the_earlier_repeated_hour() {
+    let mut app = edit_task(Case::OnceUnscheduled);
+    choose(&mut app, "Schedule", "Once");
+    app.type_text("label:Run on", "2026-11-01")
+        .expect("date in the repeated hour");
+    app.press("text:00 >> nth=0").expect("focus hour");
+    app.press_keys(&["0", "1", "3", "0"])
+        .expect("set the clock");
+    app.press("role:button[Save task]").expect("save time");
+    let [saves, _, _, _, _] = read_calls(&mut app);
+    assert_eq!(saves[0]["schedule"]["runAt"], "2026-11-01T05:30:00.000Z");
 }
 
 #[test]

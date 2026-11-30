@@ -1,9 +1,15 @@
+mod destinations;
+mod filters;
 mod validation;
 
 use std::{collections::BTreeSet, rc::Rc};
 
+use futures::FutureExt;
+use jiff::tz::TimeZone;
+
 use nsh_core::prelude::*;
 use t3_client::{
+    ClientError,
     composition::ScheduledTaskAction,
     services::resources::Resource,
     services::settings::{
@@ -25,13 +31,17 @@ use t3_contracts::{
     server::{ServerConfig, ServerProviderAuthStatus, ServerProviderAvailability},
 };
 
-use super::{EditorTarget, Services, observe};
+use super::{EditorTarget, Services, action_error, observe};
 use crate::{
     i18n::{Text, t},
     screens::settings::shell::{SettingsContext, region},
     theme::tw,
     ui::{
         button::{ButtonContent, ButtonSize, ButtonVariant, button},
+        confirm::{
+            ConfirmDialogInitialFocus, ConfirmDialogOptions, ConfirmDialogVariant,
+            request_confirm_dialog,
+        },
         dialog::{
             PopupOptions, dialog, dialog_description, dialog_footer, dialog_header, dialog_panel,
             dialog_popup, dialog_title,
@@ -41,7 +51,8 @@ use crate::{
     },
 };
 
-use validation::{is_webhook_dedupe_template, local_run_at, once_run_at, validate_webhook_filters};
+use filters::FilterRows;
+use validation::{is_webhook_dedupe_template, local_run_at, once_run_at, parse_date};
 
 pub(super) const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
@@ -163,7 +174,8 @@ struct Draft {
     interval: Signal<String>,
     clock: Signal<String>,
     weekdays: Signal<BTreeSet<i64>>,
-    run_at: Signal<Option<String>>,
+    run_date: Signal<String>,
+    run_time: Signal<Option<nsh_base::TimeOfDay>>,
     saved_run_at: Stored<Option<String>>,
     webhook: WebhookDraft,
 }
@@ -179,12 +191,19 @@ struct WebhookDraft {
     replay: Signal<String>,
     coalesce: Signal<String>,
     window: Signal<String>,
-    filters: Signal<String>,
+    filters: FilterRows,
 }
 
 impl Draft {
-    fn new(task: Option<&ScheduledTask>) -> Self {
+    fn new(task: Option<&ScheduledTask>, zone: &TimeZone) -> Self {
         let schedule = task.map(|task| &task.schedule);
+        let saved_run_at = match schedule {
+            Some(ScheduledTaskSchedule::Once(once)) => Some(once.run_at.0.clone()),
+            _ => None,
+        };
+        let local = saved_run_at
+            .as_deref()
+            .and_then(|saved| local_run_at(saved, zone));
         let workspace = task.map(|task| &task.workspace_strategy);
         Self {
             title: signal(task.map_or_else(String::new, |task| task.title.0.clone())),
@@ -259,11 +278,16 @@ impl Draft {
                     .map_or_else(|| (0..7).collect(), |days| days.iter().copied().collect()),
                 _ => (1..6).collect(),
             }),
-            run_at: signal(None),
-            saved_run_at: stored(match schedule {
-                Some(ScheduledTaskSchedule::Once(once)) => Some(once.run_at.0.clone()),
-                _ => None,
-            }),
+            run_date: signal(local.map_or_else(String::new, |local| local.date().to_string())),
+            run_time: signal(local.and_then(|local| {
+                local
+                    .strftime("%H:%M")
+                    .to_string()
+                    .parse()
+                    .ok()
+                    .map(nsh_base::TimeOfDay)
+            })),
+            saved_run_at: stored(saved_run_at),
             webhook: WebhookDraft::new(match schedule {
                 Some(ScheduledTaskSchedule::Webhook(webhook)) => Some(webhook),
                 _ => None,
@@ -313,7 +337,7 @@ impl Draft {
         self,
         task: Option<&ScheduledTask>,
         catalog: &Catalog,
-        time_zone: Option<&str>,
+        time_zone: &TimeZone,
     ) -> Result<ScheduledTaskUpsertSchedule, &'static str> {
         Ok(match self.schedule.get_untracked().as_str() {
             "interval" => {
@@ -334,11 +358,10 @@ impl Draft {
                 if !supports_once(catalog) {
                     return Err("This environment does not support one-time schedules.");
                 }
-                let saved = self.saved_run_at.get();
-                let input = self.run_at.get_untracked();
                 let run_at = once_run_at(
-                    input.as_deref().or(saved.as_deref()).unwrap_or_default(),
-                    saved.as_deref(),
+                    &self.run_date.get_untracked(),
+                    self.run_time.get_untracked(),
+                    self.saved_run_at.get().as_deref(),
                     time_zone,
                 )?;
                 ScheduledTaskUpsertSchedule::Once(Box::new(ScheduledTaskScheduleOnce { run_at }))
@@ -414,10 +437,9 @@ impl WebhookDraft {
                     .and_then(|dedupe| dedupe.coalesce_window_seconds.flatten())
                     .map_or_else(String::new, |seconds| seconds.to_string()),
             ),
-            filters: signal(
+            filters: FilterRows::new(
                 schedule
-                    .and_then(|schedule| schedule.filters.as_ref()?.as_ref())
-                    .and_then(|filters| serde_json::to_string_pretty(filters).ok())
+                    .and_then(|schedule| schedule.filters.as_ref()?.as_deref())
                     .unwrap_or_default(),
             ),
         }
@@ -469,18 +491,6 @@ impl WebhookDraft {
         {
             return Err("Use a valid request template for the replay and coalesce keys.");
         }
-        let filters = self.filters.get_untracked();
-        let saved_filters = task.and_then(|task| match &task.schedule {
-            ScheduledTaskSchedule::Webhook(schedule) => schedule.filters.as_ref()?.as_ref(),
-            _ => None,
-        });
-        let filters = if filters.trim().is_empty() {
-            Vec::new()
-        } else {
-            serde_json::from_str::<ScheduledTaskWebhookFilters>(&filters)
-                .map_err(|_| "Enter a JSON array of valid webhook filters.")?
-        };
-        validate_webhook_filters(&filters)?;
         Ok(ScheduledTaskUpsertScheduleWebhook {
             signature: Some(signature),
             max_delivery_age_minutes: Some(age),
@@ -489,8 +499,7 @@ impl WebhookDraft {
                 coalesce_key: coalesce_key.map(Some),
                 coalesce_window_seconds: window.map(Some),
             })),
-            filters: (saved_filters.map(Vec::as_slice).unwrap_or_default() != filters.as_slice())
-                .then_some(Some(filters)),
+            filters: self.filters.edited()?.map(Some),
         })
     }
 }
@@ -632,7 +641,9 @@ pub(super) fn screen(
     target: EditorTarget,
     close: impl Fn() + Copy + 'static,
 ) -> AnyElement {
-    let draft = Draft::new(target.task.as_deref());
+    let zone_name = locale_settings().time_zone;
+    let zone = stored(TimeZone::get(zone_name.as_str()).unwrap_or(TimeZone::UTC));
+    let draft = Draft::new(target.task.as_deref(), &zone.get());
     let task = stored(target.task);
     let environment = signal(target.environment);
     let editing = task.get().is_some();
@@ -653,18 +664,24 @@ pub(super) fn screen(
             view()
         },
     );
-    let time_zone = computed(move || {
-        query.with(|state| {
-            let zone = state
-                .as_ref()?
-                .value
-                .as_ref()?
-                .time_zone
-                .as_ref()?
-                .as_ref()?;
-            Some(zone.0.clone())
-        })
+    let live_task = computed(move || {
+        let editing = task.get()?;
+        let snapshot = query.get()?.value?;
+        snapshot
+            .tasks
+            .iter()
+            .find(|row| row.id == editing.id)
+            .cloned()
+            .map(Rc::new)
     });
+    let actions = EditorActions {
+        context,
+        service,
+        environment,
+        live_task,
+        rotated_from: signal(None),
+        saving,
+    };
     let project = computed(move || {
         let current = draft.project.get();
         let catalog = machine_context.get();
@@ -723,10 +740,7 @@ pub(super) fn screen(
         let source = service.with(|service| service.0.source());
         let task = task.get();
         let request: Result<_, &'static str> = (|| {
-            let query = query.get_untracked().and_then(|query| query.value);
-            let live_task = task
-                .as_ref()
-                .and_then(|task| query.as_ref()?.tasks.iter().find(|row| row.id == task.id));
+            let live_task = live_task.get_untracked();
             let title = nonempty(&draft.title.get_untracked()).ok_or("Enter a title.")?;
             let prompt = nonempty(&draft.prompt.get_untracked()).ok_or("Enter a prompt.")?;
             let project_id = project.get_untracked().ok_or("Choose a project.")?;
@@ -761,11 +775,7 @@ pub(super) fn screen(
                 title,
                 prompt,
                 enabled: draft.enabled.get_untracked(),
-                schedule: draft.schedule(
-                    live_task,
-                    &catalog,
-                    time_zone.get_untracked().as_deref(),
-                )?,
+                schedule: draft.schedule(live_task.as_deref(), &catalog, &zone.get())?,
                 project_id,
                 thread_id: Some(thread_id),
                 thread_mode: offers_thread_modes(&catalog).then_some(Some(thread_mode)),
@@ -788,6 +798,7 @@ pub(super) fn screen(
                 return;
             }
         };
+        let saving_webhook = matches!(input.schedule, ScheduledTaskUpsertSchedule::Webhook(_));
         saving.set(true);
         error.set(None);
         let call = service.with(|service| {
@@ -807,7 +818,13 @@ pub(super) fn screen(
                     }
                 }
                 Err(reason) => {
-                    let _ = error.try_set(Some(Text::content(reason.to_string())));
+                    // A webhook upsert can contain a signing secret. Do not present any raw
+                    // rejection details for it.
+                    if saving_webhook && matches!(reason, ClientError::Rejected { .. }) {
+                        let _ = error.try_set(Some(Text::from("Could not save scheduled task")));
+                    } else {
+                        action_error("Could not save scheduled task", Err(reason));
+                    }
                 }
             }
         });
@@ -910,14 +927,8 @@ pub(super) fn screen(
             .child(text_field("Prompt", draft.prompt, saving, true))
             .child(connected)
             .child(project_picker)
-            .child(schedule_fields(
-                draft,
-                task,
-                machine_context,
-                time_zone,
-                saving,
-            ))
-            .child(destination_fields(draft, machine_context, project, saving))
+            .child(schedule_fields(draft, task, machine_context, actions))
+            .child(destination_fields(draft, machine_context, project, actions))
             .child(workspace_fields(draft, saving))
             .child(model_picker)
             .child(setting_switch("Enabled", draft.enabled, saving))
@@ -1027,9 +1038,9 @@ fn schedule_fields(
     draft: Draft,
     task: Stored<Option<Rc<ScheduledTask>>>,
     catalog: Memo<Catalog>,
-    time_zone: Memo<Option<String>>,
-    saving: Signal<bool>,
+    actions: EditorActions,
 ) -> impl IntoElement {
+    let saving = actions.saving;
     let choices = region(
         move || {
             let catalog = catalog.get();
@@ -1064,28 +1075,8 @@ fn schedule_fields(
                 "interval" => {
                     text_field("Interval (minutes)", draft.interval, saving, false).into_element()
                 }
-                "once" => view()
-                    .child(text_entry(
-                        "Run at",
-                        move || draft.run_at.get().unwrap_or_else(|| {
-                            let Some(saved) = draft.saved_run_at.get() else {
-                                return String::new();
-                            };
-                            local_run_at(&saved, time_zone.get().as_deref()).unwrap_or(saved)
-                        }),
-                        move |input| draft.run_at.set(Some(input)),
-                        saving,
-                        false,
-                    ))
-                    .child(
-                        text(move || crate::i18n::tr(
-                            "Use YYYY-MM-DDTHH:MM. Times are in {zone} unless you enter an offset.",
-                            &[("zone", t3_i18n::Value::Text(time_zone.get().unwrap_or_else(|| "UTC".into())))],
-                        ))
-                        .app_class(tw("text-xs text-muted-foreground")),
-                    )
-                    .into_element(),
-                "webhook" => webhook_fields(draft.webhook, task, saving).into_element(),
+                "once" => once_fields(draft, saving).into_element(),
+                "webhook" => webhook_fields(draft.webhook, actions).into_element(),
                 _ => {
                     let mut days = view().app_class(tw("flex flex-row flex-wrap gap-2"));
                     for day in [1, 2, 3, 4, 5, 6, 0] {
@@ -1125,33 +1116,239 @@ fn schedule_fields(
         ))
 }
 
-fn webhook_fields(
-    draft: WebhookDraft,
-    task: Stored<Option<Rc<ScheduledTask>>>,
-    saving: Signal<bool>,
-) -> impl IntoElement {
-    let endpoint = task.with(|task| {
-        task.as_ref().and_then(|task| {
-            task.webhook
-                .as_ref()?
-                .as_ref()
-                .map(|endpoint| endpoint.url.as_ref().unwrap_or(&endpoint.path).0.clone())
-        })
+fn once_fields(draft: Draft, saving: Signal<bool>) -> impl IntoElement {
+    use crate::ui::calendar::{CalendarOptions, calendar, calendar_day, local_today};
+
+    let calendar_open = signal(false);
+    let time = element_ref();
+    time.on_focus_in(move || {
+        if draft.run_time.get_untracked().is_none() {
+            draft.run_time.set(Some(nsh_base::TimeOfDay::default()));
+        }
     });
+    let selected = move || {
+        let date = parse_date(&draft.run_date.get())?;
+        Some(calendar_day(
+            i32::from(date.year()),
+            date.month() as u8,
+            date.day() as u8,
+        ))
+    };
+    let hour_cycle = if locale_settings().hour_cycle.twelve_hour() {
+        nsh_base::HourCycle::H12
+    } else {
+        nsh_base::HourCycle::H23
+    };
+    let zone = locale_settings().time_zone.to_string();
+    view()
+        .app_class(tw("flex flex-col gap-2"))
+        .child(
+            view()
+                .app_class(tw("flex flex-row items-end gap-2"))
+                .child(text_field("Run on", draft.run_date, saving, false))
+                .child(button(
+                    ButtonContent::Icon {
+                        icon: crate::ui::icon::Icon::Calendar,
+                        label: t("Choose date"),
+                    },
+                    ButtonVariant::Outline,
+                    ButtonSize::IconSm,
+                    move || saving.get(),
+                    move || calendar_open.update(|open| *open = !*open),
+                ))
+                .child(field(
+                    "Run time",
+                    view().element_ref(&time).child(
+                        crate::ui::input::time_input()
+                            .value(move || draft.run_time.get())
+                            .hour_cycle(hour_cycle)
+                            .disabled(move || saving.get())
+                            .accessibility_label(t("Run time"))
+                            .on_change(move |time: &nsh_base::TimeOfDay| {
+                                draft.run_time.set(Some(*time))
+                            })
+                            .segment_class(tw("rounded px-1 focus:bg-accent"))
+                            .app_class(tw(
+                                "h-9 min-w-24 rounded-md border border-input px-2 text-sm",
+                            )),
+                    ),
+                )),
+        )
+        .child(text(zone).app_class(tw("text-xs text-muted-foreground")))
+        .child(region(
+            move || calendar_open.get() && !saving.get(),
+            move |open| {
+                open.then(|| {
+                    let mut options = CalendarOptions::new(selected, local_today, move |day| {
+                        if let Some(day) = day {
+                            draft
+                                .run_date
+                                .set(format!("{:04}-{:02}-{:02}", day.year, day.month, day.day));
+                        }
+                        calendar_open.set(false);
+                    });
+                    options.required = true;
+                    calendar(options)
+                })
+            },
+        ))
+}
+
+#[derive(Clone, Copy)]
+struct EditorActions {
+    context: SettingsContext,
+    service: Stored<Services>,
+    environment: Signal<EnvironmentId>,
+    live_task: Memo<Option<Rc<ScheduledTask>>>,
+    rotated_from: Signal<Option<ScheduledTaskWebhookEndpoint>>,
+    saving: Signal<bool>,
+}
+
+impl EditorActions {
+    fn awaiting_rotation(self) -> bool {
+        self.rotated_from.with(|rotated| {
+            rotated.as_ref().is_some_and(|previous| {
+                self.live_task.with(|task| {
+                    task.as_ref()
+                        .and_then(|task| task.webhook.as_ref()?.as_ref())
+                        == Some(previous)
+                })
+            })
+        })
+    }
+
+    fn webhook_address(self) -> Option<(Option<String>, Option<&'static str>)> {
+        let task = self.live_task.get()?;
+        self.service
+            .with(|service| service.0.webhook_address(&self.environment.get(), &task.id))
+    }
+
+    fn rotate(self) {
+        let Some(task) = self.live_task.get_untracked() else {
+            return;
+        };
+        let Some(previous_endpoint) = task.webhook.clone().flatten() else {
+            return;
+        };
+        let Some(scope) = self.context.view().map(|view| view.search.clone()) else {
+            return;
+        };
+        let Some(answer) = request_confirm_dialog(
+            t("Rotate this webhook URL?\nThe current URL stops working."),
+            Some(ConfirmDialogOptions {
+                variant: ConfirmDialogVariant::Destructive,
+                initial_focus: Some(ConfirmDialogInitialFocus::Cancel),
+            }),
+        ) else {
+            return;
+        };
+        let environment = self.environment.get_untracked();
+        let project = task.project_id.clone();
+        let scoped_environment = environment.clone();
+        let confirmation = async move {
+            if !answer.await {
+                return Err(ClientError::Cancelled);
+            }
+            if !self.context.view().is_some_and(|view| {
+                view.search == scope && view.scope.contains_project(&scoped_environment, &project)
+            }) {
+                return Err(ClientError::SessionChanged);
+            }
+            Ok(())
+        }
+        .boxed_local();
+        let call = self.service.with(|service| {
+            service.0.task_action_after(
+                environment,
+                &task,
+                ScheduledTaskAction::RotateWebhook(task.id.clone()),
+                confirmation,
+            )
+        });
+        self.saving.set(true);
+        self.context.spawn(async move {
+            let result = call.await;
+            if !self.saving.try_set(false) {
+                return;
+            }
+            if result.is_ok() {
+                self.rotated_from.set(Some(previous_endpoint));
+            }
+            if let Err(error) = result {
+                // A server's diagnostic may contain the previous or replacement URL.
+                if !crate::ui::toast::report_session_refusal(&error) {
+                    crate::ui::toast::toast_manager().add(crate::ui::toast::ToastOptions {
+                        variant: crate::ui::toast::Variant::Error,
+                        title: Text::from("Could not rotate webhook URL"),
+                        ..Default::default()
+                    });
+                }
+            }
+        });
+    }
+}
+
+fn webhook_endpoint(actions: EditorActions) -> impl IntoElement {
+    region(
+        move || {
+            actions.context.revision();
+            actions.webhook_address().map(|(url, note)| {
+                if actions.awaiting_rotation() {
+                    (false, Some("Waiting for the updated URL."))
+                } else {
+                    (url.is_some(), note)
+                }
+            })
+        },
+        move |address| {
+            let Some((copyable, note)) = address else {
+                return text(t("The URL appears after you save."))
+                    .app_class(tw("text-xs text-muted-foreground"))
+                    .into_element();
+            };
+            view()
+                .app_class(tw("flex flex-col gap-1.5"))
+                .child(
+                    view()
+                        .app_class(tw("flex flex-row flex-wrap items-center gap-2"))
+                        .child(text(t("Webhook URL")).app_class(tw("text-sm font-medium")))
+                        .child(button(
+                            ButtonContent::Label(t("Copy")),
+                            ButtonVariant::Outline,
+                            ButtonSize::Sm,
+                            move || !copyable || actions.saving.get(),
+                            move || {
+                                untracked(|| {
+                                    if !actions.awaiting_rotation()
+                                        && let Some((Some(url), _)) = actions.webhook_address()
+                                    {
+                                        set_clipboard(url);
+                                    }
+                                });
+                            },
+                        ))
+                        .child(button(
+                            ButtonContent::Label(t("Rotate")),
+                            ButtonVariant::Outline,
+                            ButtonSize::Sm,
+                            move || actions.saving.get() || actions.awaiting_rotation(),
+                            move || actions.rotate(),
+                        )),
+                )
+                .child(
+                    note.map(|note| text(t(note)).app_class(tw("text-xs text-muted-foreground"))),
+                )
+                .into_element()
+        },
+    )
+}
+
+fn webhook_fields(draft: WebhookDraft, actions: EditorActions) -> impl IntoElement {
+    let saving = actions.saving;
     view()
         .app_class(tw("flex flex-col gap-3"))
-        .child(endpoint.map(|endpoint| {
-            field(
-                "Webhook URL",
-                crate::ui::input::editable_input()
-                    .label(t("Webhook URL"))
-                    .value(endpoint)
-                    .disabled(true)
-                    .app_class(tw(
-                        "w-full rounded-md border border-input px-3 py-2 text-sm",
-                    )),
-            )
-        }))
+        .child(webhook_endpoint(actions))
+        .child(filters::fields(draft.filters, saving))
         .child(setting_switch("Require signature", draft.signature, saving))
         .child(region(
             move || draft.signature.get(),
@@ -1200,20 +1397,15 @@ fn webhook_fields(
             saving,
             false,
         ))
-        .child(text_field(
-            "Webhook filters (JSON)",
-            draft.filters,
-            saving,
-            true,
-        ))
 }
 
 fn destination_fields(
     draft: Draft,
     catalog: Memo<Catalog>,
     project: Memo<Option<ProjectId>>,
-    saving: Signal<bool>,
+    actions: EditorActions,
 ) -> impl IntoElement {
+    let saving = actions.saving;
     const NO_THREAD: &str = " new-thread";
     let mode = region(
         move || offers_thread_modes(&catalog.get()),
@@ -1238,44 +1430,71 @@ fn destination_fields(
             })
         },
     );
+    let shown =
+        computed(move || !offers_thread_modes(&catalog.get()) || draft.destination.get() != "new");
+    let search = signal(String::new());
+    let (lease, older) = destinations::search(actions, project, shown, search);
+    let search_field = region(
+        move || shown.get() && project.get().is_some(),
+        move |show| show.then(|| text_field("Search threads", search, saving, false)),
+    );
     let thread = region(
         move || {
-            let catalog = catalog.get();
-            let supports_modes = offers_thread_modes(&catalog);
-            let destination = draft.destination.get();
-            if supports_modes && destination == "new" {
-                return None;
-            }
-            let project = project.get()?;
-            let current = draft.thread.get();
-            let mut threads = options(&[(
-                NO_THREAD,
-                if supports_modes {
-                    "Started by the first run"
-                } else {
-                    "New thread each run"
-                },
-            )]);
-            threads.extend(
-                catalog
-                    .threads
-                    .iter()
-                    .filter(|thread| thread.project_id == project)
-                    .map(|thread| (thread.id.0.clone(), thread.title.clone())),
-            );
-            if !current.is_empty() && !threads.iter().any(|(id, _)| id == &current) {
-                threads.push((current.clone(), format!("Thread {current}")));
-            }
-            Some((threads, supports_modes))
+            (shown.get() && project.get().is_some()).then(|| offers_thread_modes(&catalog.get()))
         },
-        move |options| {
-            options.map(|(choices, supported)| {
-                picker(
-                    if supported {
+        move |supported| {
+            supported.map(|supported| {
+                let choices = Prop::bind(move || {
+                    let catalog = catalog.get();
+                    let project = project.get();
+                    let current = draft.thread.get();
+                    let search = search.get();
+                    let search = t3_contracts::wire::trim_js(&search).to_lowercase();
+                    let mut candidates = catalog
+                        .threads
+                        .into_iter()
+                        .chain(older.get())
+                        .filter(|thread| project.as_ref() == Some(&thread.project_id))
+                        .filter(|thread| {
+                            thread.id.0 == current || thread.title.to_lowercase().contains(&search)
+                        })
+                        .collect::<Vec<_>>();
+                    candidates.sort_by(|left, right| {
+                        right
+                            .updated_at
+                            .0
+                            .cmp(&left.updated_at.0)
+                            .then_with(|| left.id.cmp(&right.id))
+                    });
+                    let mut items = vec![SelectItem::new(
+                        NO_THREAD,
+                        t(if supported {
+                            "Started by the first run"
+                        } else {
+                            "New thread each run"
+                        }),
+                    )];
+                    if !current.is_empty()
+                        && !candidates.iter().any(|thread| thread.id.0 == current)
+                    {
+                        items.push(SelectItem::new(
+                            current.clone(),
+                            format!("Thread {current}"),
+                        ));
+                    }
+                    items.extend(
+                        candidates
+                            .into_iter()
+                            .map(|thread| SelectItem::new(thread.id.0, thread.title)),
+                    );
+                    items
+                });
+                choice_picker(
+                    t(if supported {
                         "Destination thread"
                     } else {
                         "Destination"
-                    },
+                    }),
                     choices,
                     move || {
                         let thread = draft.thread.get();
@@ -1317,6 +1536,8 @@ fn destination_fields(
     view()
         .app_class(tw("flex flex-col gap-2"))
         .child(mode)
+        .child(lease)
+        .child(search_field)
         .child(thread)
         .child(bound)
 }
@@ -1368,7 +1589,7 @@ fn text_field(
     multiline: bool,
 ) -> impl IntoElement {
     text_entry(
-        label,
+        t(label),
         move || value.get(),
         move |text| value.set(text),
         saving,
@@ -1377,16 +1598,16 @@ fn text_field(
 }
 
 fn text_entry(
-    label: &'static str,
+    label: String,
     value: impl Fn() -> String + 'static,
     change: impl Fn(String) + 'static,
     saving: Signal<bool>,
     multiline: bool,
 ) -> impl IntoElement {
-    field(
-        label,
+    labeled_field(
+        label.clone(),
         crate::ui::input::editable_input()
-            .label(t(label))
+            .label(label)
             .multiline(multiline)
             .disabled(move || saving.get())
             .value(value)
@@ -1406,18 +1627,43 @@ fn picker(
     disabled: impl Fn() -> bool + 'static,
     change: impl Fn(String) + 'static,
 ) -> impl IntoElement {
-    let empty = options.is_empty();
-    let mut props = SelectProps::new(label);
-    props.items = options
-        .into_iter()
-        .map(|(value, label)| SelectItem::new(value, label))
-        .collect::<Vec<_>>()
-        .into();
-    props.value = Prop::bind(move || Value::Controlled(Some(SharedString::from(current()))));
-    props.disabled = Prop::bind(move || empty || disabled());
-    props.size = Size::Sm;
-    field(
+    labeled_picker(t(label), options, current, disabled, change)
+}
+
+fn labeled_picker(
+    label: String,
+    options: Options,
+    current: impl Fn() -> String + 'static,
+    disabled: impl Fn() -> bool + 'static,
+    change: impl Fn(String) + 'static,
+) -> impl IntoElement {
+    choice_picker(
         label,
+        options
+            .into_iter()
+            .map(|(value, label)| SelectItem::new(value, label))
+            .collect::<Vec<_>>()
+            .into(),
+        current,
+        disabled,
+        change,
+    )
+}
+
+fn choice_picker(
+    label: String,
+    items: Prop<Vec<SelectItem>>,
+    current: impl Fn() -> String + 'static,
+    disabled: impl Fn() -> bool + 'static,
+    change: impl Fn(String) + 'static,
+) -> impl IntoElement {
+    let mut props = SelectProps::new(label.clone());
+    props.items = items;
+    props.value = Prop::bind(move || Value::Controlled(Some(SharedString::from(current()))));
+    props.disabled = Prop::bind(move || items.with(Vec::is_empty) || disabled());
+    props.size = Size::Sm;
+    labeled_field(
+        label.clone(),
         select(props, move |next| {
             if let Some(next) = next {
                 change(next.to_string());
@@ -1447,8 +1693,12 @@ fn setting_switch(
 }
 
 fn field(label: &'static str, control: impl IntoElement) -> impl IntoElement {
+    labeled_field(t(label), control)
+}
+
+fn labeled_field(label: String, control: impl IntoElement) -> impl IntoElement {
     view()
         .app_class(tw("flex min-w-0 flex-col gap-1.5"))
-        .child(text(t(label)).app_class(tw("text-sm font-medium")))
+        .child(text(label).app_class(tw("text-sm font-medium")))
         .child(control)
 }

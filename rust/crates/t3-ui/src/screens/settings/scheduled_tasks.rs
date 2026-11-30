@@ -1,5 +1,6 @@
 //! Scheduled tasks by environment and project scope.
 
+mod deliveries;
 mod editor;
 
 use std::{collections::BTreeSet, rc::Rc};
@@ -22,9 +23,14 @@ use t3_client::{
 };
 use t3_contracts::{
     base_schemas::ScheduledTaskId,
-    orchestration_v2::{OrchestrationV2ArchivedShellSnapshot, OrchestrationV2CreationSource},
+    orchestration_v2::{
+        OrchestrationV2ArchivedShellSnapshot, OrchestrationV2CreationSource,
+        OrchestrationV2SearchThreadsInput, OrchestrationV2SearchThreadsResult,
+    },
     scheduled_task::{
-        ScheduledTask, ScheduledTaskListResult, ScheduledTaskRunStatus, ScheduledTaskSchedule,
+        ScheduledTask, ScheduledTaskGetWebhookDeliveryResult, ScheduledTaskListResult,
+        ScheduledTaskListWebhookDeliveriesResult, ScheduledTaskRunStatus, ScheduledTaskSchedule,
+        ScheduledTaskWebhookDeliveryId,
     },
 };
 
@@ -59,6 +65,11 @@ pub(super) trait Client {
     fn tasks(&self, id: &EnvironmentId) -> QueryLease<ScheduledTaskListResult>;
     fn automation_session(&self, id: &EnvironmentId) -> Option<Generation>;
     fn can_manage_tasks(&self, id: &EnvironmentId) -> bool;
+    fn webhook_address(
+        &self,
+        id: &EnvironmentId,
+        task: &ScheduledTaskId,
+    ) -> Option<(Option<String>, Option<&'static str>)>;
     fn task_action(&self, id: EnvironmentId, action: ScheduledTaskAction) -> Call;
     fn task_action_after(
         &self,
@@ -67,6 +78,23 @@ pub(super) trait Client {
         action: ScheduledTaskAction,
         confirmation: Call,
     ) -> Call;
+    fn deliveries(
+        &self,
+        environment: &EnvironmentId,
+        id: ScheduledTaskId,
+    ) -> QueryLease<ScheduledTaskListWebhookDeliveriesResult>;
+    fn delivery(
+        &self,
+        environment: &EnvironmentId,
+        id: ScheduledTaskId,
+        delivery: ScheduledTaskWebhookDeliveryId,
+    ) -> QueryLease<ScheduledTaskGetWebhookDeliveryResult>;
+    fn search_threads(
+        &self,
+        environment: &EnvironmentId,
+        input: OrchestrationV2SearchThreadsInput,
+        shell_generation: u64,
+    ) -> QueryLease<OrchestrationV2SearchThreadsResult>;
     fn archived(&self, id: &EnvironmentId) -> QueryLease<OrchestrationV2ArchivedShellSnapshot>;
     fn can_manage_archive(&self, key: &ThreadKey) -> bool;
     fn archive_binding(&self, key: &ThreadKey) -> Option<SessionBoundAction<ThreadKey>>;
@@ -89,6 +117,13 @@ impl<P: Platform + Clone + 'static> Client for ClientRuntime<P> {
     fn can_manage_tasks(&self, id: &EnvironmentId) -> bool {
         self.can_manage_scheduled_tasks(id)
     }
+    fn webhook_address(
+        &self,
+        id: &EnvironmentId,
+        task: &ScheduledTaskId,
+    ) -> Option<(Option<String>, Option<&'static str>)> {
+        self.scheduled_task_webhook_address(id, task)
+    }
     fn task_action(&self, id: EnvironmentId, action: ScheduledTaskAction) -> Call {
         self.scheduled_task_action(id, action)
     }
@@ -100,6 +135,29 @@ impl<P: Platform + Clone + 'static> Client for ClientRuntime<P> {
         confirmation: Call,
     ) -> Call {
         self.scheduled_task_action_after(id, task, action, confirmation)
+    }
+    fn deliveries(
+        &self,
+        environment: &EnvironmentId,
+        id: ScheduledTaskId,
+    ) -> QueryLease<ScheduledTaskListWebhookDeliveriesResult> {
+        self.scheduled_task_deliveries(environment, id)
+    }
+    fn delivery(
+        &self,
+        environment: &EnvironmentId,
+        id: ScheduledTaskId,
+        delivery: ScheduledTaskWebhookDeliveryId,
+    ) -> QueryLease<ScheduledTaskGetWebhookDeliveryResult> {
+        self.scheduled_task_delivery(environment, id, delivery)
+    }
+    fn search_threads(
+        &self,
+        environment: &EnvironmentId,
+        input: OrchestrationV2SearchThreadsInput,
+        shell_generation: u64,
+    ) -> QueryLease<OrchestrationV2SearchThreadsResult> {
+        self.scheduled_task_thread_search(environment, input, shell_generation)
     }
     fn archived(&self, id: &EnvironmentId) -> QueryLease<OrchestrationV2ArchivedShellSnapshot> {
         self.archived_snapshot(id)
@@ -176,6 +234,12 @@ struct EditorTarget {
 type TaskQueries = Vec<(EnvironmentId, Memo<QueryState<Rc<ScheduledTaskListResult>>>)>;
 type Pending = Signal<BTreeSet<(EnvironmentId, ScheduledTaskId)>>;
 
+#[derive(Clone, Copy)]
+struct TaskDialogs {
+    editor: Signal<Option<EditorTarget>>,
+    deliveries: Signal<Option<deliveries::Target>>,
+}
+
 pub fn screen() -> AnyElement {
     let context = use_settings();
     let Some(services) = use_context::<Services>() else {
@@ -192,6 +256,10 @@ pub fn screen() -> AnyElement {
     };
     let service = stored(services);
     let editor = signal(None::<EditorTarget>);
+    let dialogs = TaskDialogs {
+        editor,
+        deliveries: signal(None),
+    };
     let pending = signal(BTreeSet::new());
     let urls = use_context::<UrlState>();
     let link = computed(move || {
@@ -333,7 +401,7 @@ pub fn screen() -> AnyElement {
                             context,
                             service,
                             pending,
-                            editor,
+                            dialogs,
                             &view,
                             environment,
                             query,
@@ -374,6 +442,16 @@ pub fn screen() -> AnyElement {
             move || editor.get(),
             move |target| {
                 target.map(|target| editor::screen(context, service, target, close_editor))
+            },
+        ))
+        .child(region(
+            move || dialogs.deliveries.get(),
+            move |target| {
+                target.map(|target| {
+                    deliveries::screen(context, service, target, move || {
+                        dialogs.deliveries.set(None)
+                    })
+                })
             },
         ));
     settings_page_container(settings_section(
@@ -426,7 +504,7 @@ fn environment_rows(
     context: SettingsContext,
     service: Stored<Services>,
     pending: Pending,
-    editor: Signal<Option<EditorTarget>>,
+    dialogs: TaskDialogs,
     view: &SettingsScopeView,
     environment: &ScopeEnvironment,
     query: Option<&QueryState<Rc<ScheduledTaskListResult>>>,
@@ -491,7 +569,7 @@ fn environment_rows(
             context,
             service,
             pending,
-            editor,
+            dialogs,
             id.clone(),
             task,
             time_zone,
@@ -506,7 +584,7 @@ fn task_row(
     context: SettingsContext,
     service: Stored<Services>,
     pending: Pending,
-    editor: Signal<Option<EditorTarget>>,
+    dialogs: TaskDialogs,
     environment: EnvironmentId,
     task: &ScheduledTask,
     time_zone: Option<&str>,
@@ -583,6 +661,12 @@ fn task_row(
     let name = stored(task.title.0.clone());
     let enabled = task.enabled;
     let is_webhook = matches!(task.schedule, ScheduledTaskSchedule::Webhook(_));
+    let deliveries = stored(deliveries::Target {
+        environment: target.with(|target| target.environment.clone()),
+        id: task.id.clone(),
+        project: task.project_id.clone(),
+        title: task.title.0.clone(),
+    });
     let control = move || {
         let scoped_label = |label| format!("{} {}", t(label), name.get());
         let prompt = move |message| tr(message, &[("title", t3_i18n::Value::Text(name.get()))]);
@@ -614,8 +698,20 @@ fn task_row(
                 ButtonVariant::Ghost,
                 ButtonSize::IconSm,
                 disabled,
-                move || editor.set(Some(target.get())),
+                move || dialogs.editor.set(Some(target.get())),
             ))
+            .child(is_webhook.then(|| {
+                button(
+                    ButtonContent::Icon {
+                        icon: Icon::Inbox,
+                        label: scoped_label("Deliveries for"),
+                    },
+                    ButtonVariant::Ghost,
+                    ButtonSize::IconSm,
+                    disabled,
+                    move || dialogs.deliveries.set(Some(deliveries.get())),
+                )
+            }))
             .child((!is_webhook).then(|| {
                 button(
                     ButtonContent::Icon {
