@@ -8,10 +8,11 @@ use crate::{
     types::{Generation, ThreadKey},
     view_logic::shell::preview_state::bound_configured_urls,
 };
-use futures::{StreamExt, stream::LocalBoxStream};
+use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::LocalBoxStream};
 use t3_contracts::{
     auth::AuthEnvironmentScope,
     base_schemas::TrimmedNonEmptyString,
+    browser_profile::DEFAULT_BROWSER_PROFILE_ID,
     preview::{
         DiscoveredLocalServer, DiscoveredLocalServerList, PreviewCloseInput, PreviewEvent,
         PreviewListInput, PreviewListResult, PreviewOpenInput, PreviewRuntime,
@@ -22,9 +23,13 @@ use t3_contracts::{
         WsSubscribeDiscoveredLocalServersPayload, WsSubscribeDiscoveredLocalServersRpc,
         WsSubscribePreviewEventsRpc,
     },
+    settings::BrowserLinkTarget,
 };
 
-use super::open::{BrowserDefaults, EntryPoint, apply_defaults, resolve_address};
+use super::{
+    open::{BrowserDefaults, EntryPoint, apply_defaults, resolve_address},
+    settings::{BrowserCompatibility, default_profile, profile_catalog, report_profiles},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserAccess {
@@ -168,9 +173,70 @@ impl<P: Platform + Clone + 'static> BrowserPreview<P> {
             .boxed_local()
     }
 
+    /// A chat link falls back to the system when the in-app browser is unavailable.
+    pub fn open_link_in_app(
+        &self,
+        url: String,
+    ) -> Option<LocalBoxFuture<'static, Result<PreviewSessionSnapshot, BrowserCommandError>>> {
+        if !(url.starts_with("http://") || url.starts_with("https://"))
+            || self
+                .runtime
+                .settings()
+                .client_settings()
+                .browser_link_target
+                != BrowserLinkTarget::App
+            || !matches!(
+                self.runtime
+                    .browser_settings()
+                    .compatibility(&self.thread.environment),
+                BrowserCompatibility::Available(_)
+            )
+        {
+            return None;
+        }
+        let binding = self
+            .runtime
+            .bind_action(&self.thread.environment, self.thread.clone())
+            .ok()?;
+        let browser = self.clone();
+        Some(
+            async move {
+                let endpoint = binding
+                    .endpoint(&browser.runtime, Some(&browser.thread))
+                    .map_err(BrowserCommandError::Client)?;
+                browser.open_on(endpoint, url).await
+            }
+            .boxed_local(),
+        )
+    }
+
     pub async fn open(&self, url: String) -> Result<PreviewSessionSnapshot, BrowserCommandError> {
         let endpoint = self.endpoint().map_err(BrowserCommandError::Client)?;
+        self.open_on(endpoint, url).await
+    }
+
+    async fn open_on(
+        &self,
+        endpoint: SessionEndpoint,
+        url: String,
+    ) -> Result<PreviewSessionSnapshot, BrowserCommandError> {
         let settings = self.runtime.settings().client_settings();
+        let catalog = profile_catalog(&settings);
+        let profile_id = default_profile(&settings, &catalog);
+        // A device setting can outlive a server or be used on a different environment.
+        // Report the custom partitions to the same socket that will open the tab.
+        if profile_id != DEFAULT_BROWSER_PROFILE_ID
+            && matches!(
+                self.runtime
+                    .browser_settings()
+                    .compatibility(&self.thread.environment),
+                BrowserCompatibility::Available(_)
+            )
+        {
+            report_profiles(&endpoint, &settings, catalog, profile_id.clone())
+                .await
+                .map_err(BrowserCommandError::Client)?;
+        }
         let input = apply_defaults(
             PreviewOpenInput {
                 thread_id: self.thread.thread.clone(),
@@ -184,7 +250,7 @@ impl<P: Platform + Clone + 'static> BrowserPreview<P> {
             },
             &BrowserDefaults {
                 viewport: settings.browser_default_viewport.clone(),
-                profile_id: settings.browser_default_profile_id.clone(),
+                profile_id,
                 zoom_factor: settings.browser_default_zoom_factor.clone(),
                 appearance: settings.browser_default_appearance,
             },

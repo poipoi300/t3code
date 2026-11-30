@@ -4,6 +4,7 @@ pub mod browser;
 pub mod file_path;
 pub mod gesture;
 pub mod open;
+pub mod settings;
 pub mod socket;
 #[cfg(feature = "testing")]
 pub mod test_support;

@@ -140,7 +140,7 @@ fn web_url(input: &str) -> Option<String> {
     matches!(url.scheme(), "http" | "https").then(|| url.into())
 }
 
-fn valid_search_template(template: &str) -> bool {
+pub(super) fn valid_search_template(template: &str) -> bool {
     if !template.contains("%s") {
         return false;
     }
