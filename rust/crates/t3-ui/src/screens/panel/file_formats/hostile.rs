@@ -1,6 +1,7 @@
 //! Generators for hostile SQLite files: views that expand to gigabytes when SQLite compiles them
 //! (review round 2, R2-2), generated columns that do the same or run for hours (round 3, R3-1),
-//! and virtual tables written so that their SQL text does not look like one (R3-2).
+//! virtual tables written so that their SQL text does not look like one (R3-2), and values read
+//! through an overflow chain that loops (round 4, R4-1).
 
 use rusqlite::{Connection, MAIN_DB};
 
@@ -135,4 +136,95 @@ pub(super) fn disguised_virtual_tables() -> Vec<u8> {
         .execute_batch("UPDATE sqlite_schema SET rootpage = 2 WHERE name = 'rooted';")
         .expect("root page");
     connection.serialize(MAIN_DB).expect("serialize").to_vec()
+}
+
+/// A hand-built file of three 4 KiB pages: table `t`'s one row has `columns` (at most 50) text
+/// values of `bytes` each, all read through an overflow page that names itself as the next one.
+/// SQLite does not detect the loop, so the values are far longer than the file.
+pub(super) fn looped_overflow(columns: usize, bytes: usize) -> Vec<u8> {
+    const PAGE: usize = 4096;
+    const OVERFLOW: u32 = 3;
+    // What SQLite keeps of a payload this long in the cell itself.
+    const LOCAL: usize = (PAGE - 12) * 32 / 255 - 23;
+    fn varint(mut value: u64) -> Vec<u8> {
+        let mut out = vec![(value & 0x7f) as u8];
+        while value > 0x7f {
+            value >>= 7;
+            out.insert(0, 0x80 | (value & 0x7f) as u8);
+        }
+        out
+    }
+    /// A table leaf holding `cell` after `reserved` bytes of file header.
+    fn leaf(reserved: usize, cell: &[u8]) -> Vec<u8> {
+        let mut page = vec![0_u8; PAGE];
+        let start = PAGE - cell.len();
+        page[start..].copy_from_slice(cell);
+        let pointer = (start as u16).to_be_bytes();
+        page[reserved] = 0x0D;
+        page[reserved + 3..reserved + 5].copy_from_slice(&1_u16.to_be_bytes());
+        page[reserved + 5..reserved + 7].copy_from_slice(&pointer);
+        page[reserved + 8..reserved + 10].copy_from_slice(&pointer);
+        page
+    }
+
+    let names = (0..columns)
+        .map(|index| format!("c{index}"))
+        .collect::<Vec<_>>();
+    let sql = format!("CREATE TABLE t({})", names.join(","));
+    let fields: [&[u8]; 3] = [b"table", b"t", b"t"];
+    let mut types = fields
+        .iter()
+        .flat_map(|field| varint(13 + 2 * field.len() as u64))
+        .collect::<Vec<_>>();
+    types.push(1);
+    types.extend(varint(13 + 2 * sql.len() as u64));
+    let mut schema = varint(types.len() as u64 + 1);
+    schema.extend(types);
+    schema.extend(fields.concat());
+    schema.push(2);
+    schema.extend(sql.as_bytes());
+    let schema_cell = [varint(schema.len() as u64), vec![1], schema].concat();
+
+    // Every serial type here takes the same number of bytes, so the header's length is known
+    // before the last value's is. The header's own length is a two-byte varint.
+    let serial = |length: usize| varint(13 + 2 * length as u64);
+    let header = columns * serial(bytes).len() + 2;
+    assert!(
+        (128..LOCAL).contains(&header),
+        "{columns} columns of {bytes}"
+    );
+    // Padded so that the cell keeps exactly `LOCAL` bytes; the last value takes the padding,
+    // because the lengths must add up to the payload's.
+    let payload = LOCAL + (header + columns * bytes - LOCAL).div_ceil(PAGE - 4) * (PAGE - 4);
+    let mut local = varint(header as u64);
+    local.extend(serial(bytes).repeat(columns - 1));
+    local.extend(serial(payload - header - (columns - 1) * bytes));
+    assert_eq!(local.len(), header);
+    local.resize(LOCAL, b'x');
+    let row = [
+        varint(payload as u64),
+        vec![1],
+        local,
+        OVERFLOW.to_be_bytes().to_vec(),
+    ]
+    .concat();
+
+    let mut first = leaf(100, &schema_cell);
+    first[..16].copy_from_slice(b"SQLite format 3\0");
+    first[16..18].copy_from_slice(&(PAGE as u16).to_be_bytes());
+    first[18..24].copy_from_slice(&[1, 1, 0, 64, 32, 32]);
+    for (at, value) in [
+        (24, 1),
+        (28, 3),
+        (40, 1),
+        (44, 4),
+        (56, 1),
+        (92, 1),
+        (96, 3_053_002),
+    ] {
+        first[at..at + 4].copy_from_slice(&u32::to_be_bytes(value));
+    }
+    let mut overflow = vec![b'x'; PAGE];
+    overflow[..4].copy_from_slice(&OVERFLOW.to_be_bytes());
+    [first, leaf(0, &row), overflow].concat()
 }

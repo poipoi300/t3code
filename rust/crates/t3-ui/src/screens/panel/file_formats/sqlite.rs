@@ -26,6 +26,9 @@ const MAX_INSTRUCTIONS: i32 = 1_000_000;
 const MAX_SQL_BYTES: i32 = 1_000_000;
 /// Bytes of one value or row.
 const MAX_VALUE_BYTES: i32 = 50 * 1024 * 1024;
+/// The least an in-process connection allows however small its file is: a page's own sorted row
+/// of placeholders can be longer than a file of a few pages.
+const MIN_INLINE_VALUE_BYTES: i32 = 64 * 1024;
 /// `pragma_table_xinfo.hidden` of a generated column that is computed on every read.
 const VIRTUAL_GENERATED: u8 = 2;
 
@@ -120,20 +123,32 @@ impl Database {
     /// columns are shown as a placeholder: their expressions come from the file, and one function
     /// call in them can run for minutes without polling anything.
     pub(super) fn open(bytes: &[u8], stop: &Arc<Stop>) -> Result<Self, DatabaseError> {
-        Self::open_within(bytes, stop, WORK_CALLS)
+        Self::open_within(bytes, stop, WORK_CALLS, false)
     }
 
     /// Opens in the helper process, whose kill bounds anything the file's expressions do.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn open_isolated(bytes: &[u8], stop: &Arc<Stop>) -> Result<Self, DatabaseError> {
-        Self::open(bytes, stop).map(|database| Self {
-            computes_generated: true,
-            ..database
-        })
+        Self::open_within(bytes, stop, WORK_CALLS, true)
     }
 
-    fn open_within(bytes: &[u8], stop: &Arc<Stop>, calls: u32) -> Result<Self, DatabaseError> {
-        let connection = connect(bytes, stop)?;
+    fn open_within(
+        bytes: &[u8],
+        stop: &Arc<Stop>,
+        calls: u32,
+        isolated: bool,
+    ) -> Result<Self, DatabaseError> {
+        // Nothing but this limits memory in the app's own process. A stored value is no longer
+        // than its file; a longer one comes from an overflow chain that loops, which SQLite
+        // does not detect (review round 4, R4-1: 12 KB for 2 GB a page).
+        let value_bytes = if isolated {
+            MAX_VALUE_BYTES
+        } else {
+            i32::try_from(bytes.len())
+                .unwrap_or(MAX_VALUE_BYTES)
+                .clamp(MIN_INLINE_VALUE_BYTES, MAX_VALUE_BYTES)
+        };
+        let connection = connect(bytes, stop, value_bytes)?;
         limit_query_work(&connection, stop, calls)?;
         let tables = {
             // The schema table, as the TypeScript worker lists it, and not `pragma_table_list`:
@@ -185,7 +200,7 @@ impl Database {
         Ok(Self {
             tables,
             connection: Mutex::new(connection),
-            computes_generated: false,
+            computes_generated: isolated,
         })
     }
 
@@ -384,9 +399,10 @@ pub(super) fn limit_heap(bytes: i64) {
 }
 
 /// Opens a private read-only copy of `bytes` whose work `stop` can interrupt, with limits on
-/// what this connection will parse and compile. There is no memory limit here: SQLite's heap
-/// limits are for the whole process, so only the helper sets one ([`limit_heap`]).
-fn connect(bytes: &[u8], stop: &Arc<Stop>) -> Result<Connection, DatabaseError> {
+/// what this connection will parse, compile and load (`value_bytes` for one value or row). There
+/// is no total memory limit here: SQLite's heap limits are for the whole process, so only the
+/// helper sets one ([`limit_heap`]).
+fn connect(bytes: &[u8], stop: &Arc<Stop>, value_bytes: i32) -> Result<Connection, DatabaseError> {
     let mut connection = Connection::open_in_memory()?;
     let heap = HEAP_LIMIT.load(Ordering::Relaxed);
     if heap > 0 {
@@ -397,7 +413,7 @@ fn connect(bytes: &[u8], stop: &Arc<Stop>) -> Result<Connection, DatabaseError> 
     connection.deserialize_read_exact(MAIN_DB, &*without_wal_mode(bytes), bytes.len(), true)?;
     connection.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
     // Set before anything reads the schema, which these bound too.
-    connection.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES)?;
+    connection.set_limit(Limit::SQLITE_LIMIT_LENGTH, value_bytes)?;
     connection.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, MAX_SQL_BYTES)?;
     connection.set_limit(Limit::SQLITE_LIMIT_VDBE_OP, MAX_INSTRUCTIONS)?;
     Ok(connection)
@@ -727,6 +743,104 @@ mod tests {
     }
 
     #[test]
+    fn a_value_longer_than_its_file_is_refused_in_this_process() {
+        // R4-1: 12 KB whose every column reads one looping overflow page. The helper's heap
+        // limit covers it there, so the helper still reads values up to 50 MiB.
+        let bytes = super::super::hostile::looped_overflow(50, 1024 * 1024);
+        assert_eq!(bytes.len(), 3 * 4096);
+        let isolated = Database::open_isolated(&bytes, &forever()).expect("opens");
+        let page = isolated.page(0, 0, &forever()).expect("the helper's limit");
+        assert_eq!(page.rows[0], vec!["x".repeat(1024); 50]);
+        let outcome = first_page(bytes, "t");
+        assert!(
+            matches!(outcome, Err(DatabaseError::TooComplex)),
+            "{:?}",
+            outcome.map(|rows| rows.len())
+        );
+    }
+
+    /// The most memory this process has held, in KiB.
+    #[cfg(target_os = "linux")]
+    fn peak_kib() -> usize {
+        std::fs::read_to_string("/proc/self/status")
+            .expect("status")
+            .lines()
+            .find_map(|line| line.strip_prefix("VmHWM:"))
+            .and_then(|value| value.split_whitespace().next()?.parse().ok())
+            .expect("VmHWM")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_looped_value_is_not_allocated() {
+        // The peak is the process's, so the page runs in a process of its own: this test again.
+        const CHILD: &str = "T3_UI_LOOPED_VALUE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let module = module_path!().split_once("::").expect("in a crate").1;
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", "--nocapture"])
+                .arg(format!("{module}::a_refused_looped_value_is_not_allocated"))
+                .env(CHILD, "1")
+                .output()
+                .expect("child runs");
+            let printed = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && printed.contains("1 passed"),
+                "{printed}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        // 50 columns of 8 MiB: one alone is more than the page may grow by.
+        let bytes = super::super::hostile::looped_overflow(50, 8 * 1024 * 1024);
+        let database = open(&bytes).expect("opens");
+        let before = peak_kib();
+        let refused = database.page(0, 0, &forever()).is_err();
+        let grown = peak_kib() - before;
+        assert!(grown < 4 * 1024, "the page grew the peak by {grown} KiB");
+        assert!(refused);
+    }
+
+    #[test]
+    fn a_real_value_nearly_as_long_as_its_file_still_reads_in_this_process() {
+        for encoding in ["UTF-8", "UTF-16le"] {
+            // CJK is longer as UTF-8 than as UTF-16, so the conversion is covered too.
+            let bytes = serialized(&format!(
+                "PRAGMA encoding='{encoding}';
+                 CREATE TABLE t(a, b);
+                 INSERT INTO t VALUES (replace(hex(zeroblob(1500000)), '0', '一'), zeroblob(100));"
+            ));
+            assert!(
+                (6_000_000..10_000_000).contains(&bytes.len()),
+                "{}",
+                bytes.len()
+            );
+            let rows = first_page(bytes, "t").expect(encoding);
+            assert_eq!(rows, [["一".repeat(1024), "[blob: 100 bytes]".to_owned()]]);
+        }
+    }
+
+    #[test]
+    fn a_file_smaller_than_its_page_of_labels_still_reads() {
+        // 1.5 KB whose sorted row of "[blob: 0 bytes]" labels is longer than the file.
+        let columns = ["rowid", "_rowid_", "oid"]
+            .map(str::to_owned)
+            .into_iter()
+            .chain((3..50).map(|index| format!("c{index}")))
+            .collect::<Vec<_>>()
+            .join(",");
+        let bytes = serialized(&format!(
+            "PRAGMA page_size=512; PRAGMA encoding='UTF-16le';
+             CREATE TABLE t({columns});
+             INSERT INTO t VALUES ({});",
+            vec!["x''"; 50].join(",")
+        ));
+        assert!(bytes.len() < 2048, "{}", bytes.len());
+        let rows = first_page(bytes, "t").expect("a page");
+        assert_eq!(rows, [vec!["[blob: 0 bytes]"; 50]]);
+    }
+
+    #[test]
     fn preview_uses_quoted_regular_tables_and_bounded_pages() {
         let input = Connection::open_in_memory().expect("fixture");
         input
@@ -812,7 +926,7 @@ mod tests {
         let bytes = cyclic_btree(4096, 4);
         let outcome = finishes(move || {
             let stop = forever();
-            let connection = connect(&bytes, &stop).expect("opens");
+            let connection = connect(&bytes, &stop, MAX_VALUE_BYTES).expect("opens");
             // The walk is one opcode, so the handler only gets to cancel before it starts.
             let cancelling = stop.clone();
             connection
@@ -869,7 +983,7 @@ mod tests {
     fn a_statement_stops_when_its_work_budget_is_spent() {
         let bytes = rows(50_000);
         assert!(matches!(
-            Database::open_within(&bytes, &forever(), 3),
+            Database::open_within(&bytes, &forever(), 3, false),
             Err(DatabaseError::Interrupted)
         ));
         let database = open(&bytes).expect("the full budget counts 50,000 rows");
