@@ -2,6 +2,7 @@
 //! workspace evidence. A bootstrap project can look exactly like a user's only project.
 use super::*;
 use crate::{
+    services::providers::chatgpt::{SignInSessions, command_error},
     thread_views::{
         composer::preferences::{ComposerPreferences, SettingsHydration},
         threads::pending_work::background_work_holds_completion,
@@ -409,10 +410,18 @@ impl<P: Platform + Clone + 'static> FirstRun<P> {
             })
     }
 
-    async fn prepare_managed_codex(
+    pub(crate) fn handoff_attempt_id(&self) -> Result<String, ClientError> {
+        Ok(crate::operations::allocate_command_id(&self.0.inner.platform, None)?.0)
+    }
+
+    /// Waits for the managed runtime of `id`, installing or updating it first. A sign-in bound
+    /// to `sessions` refuses once one of them is replaced; `progress` sees its install.
+    pub(crate) async fn prepare_managed_codex(
         &self,
         environment: &EnvironmentId,
         id: &t3_contracts::provider_instance::ProviderInstanceId,
+        sessions: &SignInSessions<P>,
+        progress: &mut dyn FnMut(&t3_contracts::provider_setup::ProviderInstallState),
     ) -> Result<SessionEndpoint, ClientError> {
         use t3_contracts::{
             provider_setup::*,
@@ -422,6 +431,7 @@ impl<P: Platform + Clone + 'static> FirstRun<P> {
         // Mode changes republish server config. The previous CLI's capabilities cannot
         // authorize starting the managed runtime.
         let (endpoint, can_install) = loop {
+            sessions.check()?;
             let endpoint = self.management_endpoint(environment)?;
             let snapshot = self.0.store().snapshot();
             if let Some(config) = snapshot
@@ -449,13 +459,19 @@ impl<P: Platform + Clone + 'static> FirstRun<P> {
                     break (endpoint, setup.can_install);
                 }
             }
-            changes.next().await.ok_or(ClientError::Disconnected)?;
+            sessions
+                .during(changes.next())
+                .await?
+                .ok_or(ClientError::Disconnected)?;
         };
         let input = ProviderSetupInput {
             instance_id: id.clone(),
         };
         let mut installs = endpoint.subscribe::<WsProviderInstallSubscribeRpc>(input.clone());
-        let current = installs.next().await.ok_or(ClientError::Disconnected)??;
+        let current = sessions
+            .during(installs.next())
+            .await?
+            .ok_or(ClientError::Disconnected)??;
         let update = current.source.as_ref().and_then(Option::as_ref)
             != Some(&ProviderInstallSource::Local)
             && current.version.is_some()
@@ -466,7 +482,11 @@ impl<P: Platform + Clone + 'static> FirstRun<P> {
         if !can_install {
             return Err(ClientError::Unsupported("managed Codex installation"));
         }
-        let mut state = endpoint.call::<WsProviderInstallStartRpc>(input).await?;
+        sessions.check()?;
+        let mut state = endpoint
+            .command::<WsProviderInstallStartRpc>(input)
+            .await
+            .map_err(command_error)?;
         let operation = state.operation_id.clone();
         loop {
             use ProviderInstallPhase::*;
@@ -486,7 +506,13 @@ impl<P: Platform + Clone + 'static> FirstRun<P> {
                     })
                 };
             }
-            state = installs.next().await.ok_or(ClientError::Disconnected)??;
+            if state.operation_id == operation {
+                progress(&state);
+            }
+            state = sessions
+                .during(installs.next())
+                .await?
+                .ok_or(ClientError::Disconnected)??;
         }
     }
 
@@ -503,7 +529,10 @@ impl<P: Platform + Clone + 'static> FirstRun<P> {
         if !self.local_sign_in(environment) {
             return Err(ClientError::Unsupported("remote ChatGPT sign-in handoff"));
         }
-        let endpoint = self.prepare_managed_codex(environment, &id).await?;
+        let unbound = SignInSessions::unbound(&self.0, &id);
+        let endpoint = self
+            .prepare_managed_codex(environment, &id, &unbound, &mut |_| {})
+            .await?;
         let started = endpoint
             .call::<WsProviderAuthStartRpc>(ProviderAuthStartInput {
                 instance_id: id.clone(),
@@ -618,14 +647,15 @@ impl<P: Platform + Clone + 'static> FirstRun<P> {
             instance.config = Some(config.into());
         }
         self.management_endpoint(environment)?
-            .call::<WsServerUpdateSettingsRpc>(WsServerUpdateSettingsPayload {
+            .command::<WsServerUpdateSettingsRpc>(WsServerUpdateSettingsPayload {
                 patch: Default::default(),
                 provider_instance_mutation: Some(ProviderInstanceMutation::Upsert {
                     instance_id: id.clone(),
                     instance,
                 }),
             })
-            .await?;
+            .await
+            .map_err(command_error)?;
         let _ = self.refresh_providers(environment, Some(id)).await;
         Ok(())
     }

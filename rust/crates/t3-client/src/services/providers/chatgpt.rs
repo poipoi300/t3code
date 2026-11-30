@@ -1,0 +1,318 @@
+//! The managed ChatGPT account handoff (`ManagedCodexSetup` in `CodexSetupSection.tsx`).
+//! A computer that cannot receive OpenAI's callback is signed in through this computer: the
+//! primary server runs the sign-in, and its finished profile is imported into the target.
+//! The profile carries tokens, so it never leaves [`ChatGptTransfer`].
+
+use std::{future::Future, pin::pin};
+
+use futures::{
+    StreamExt,
+    future::{Either, select},
+    stream::select_all,
+};
+use t3_contracts::{
+    auth::AuthEnvironmentScope as Scope,
+    base_schemas::TrimmedNonEmptyString,
+    provider_instance::ProviderInstanceId,
+    provider_setup::{
+        ChatGptHandoffInput, ChatGptHandoffState, ChatGptImportProfileInput,
+        ChatGptReconnectProfileInput, ChatGptTransferredProfile, ProviderAuthMethod,
+        ProviderAuthPhase, ProviderAuthState, ProviderInstallCancelInput, ProviderInstallState,
+    },
+    rpc::{
+        WsChatGptHandoffSubscribeRpc, WsChatGptImportProfileRpc, WsChatGptReconnectProfileRpc,
+        WsProviderInstallCancelRpc, WsServerRefreshProvidersRpc,
+    },
+};
+
+use super::ProviderSettings;
+use crate::{
+    ClientError,
+    composition::{ClientRuntime, first_run::CodexSetupMode},
+    platform::Platform,
+    rpc::{RpcCallError, RpcEndpoint, SessionEndpoint},
+    services::sessions::SessionBoundAction,
+    types::EnvironmentId,
+};
+
+/// The primary server's sign-in stream failed or ended without a profile.
+const INTERRUPTED: &str = "ChatGPT sign-in on the primary environment was interrupted. Try again.";
+const UNFINISHED: &str = "ChatGPT sign-in could not finish. Try again.";
+
+/// How a ChatGPT sign-in for an environment reaches OpenAI (`readSignInRouting`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatGptSignInRoute {
+    /// The environment receives its own loopback callback.
+    Direct,
+    /// Sign in on this computer's server, then import the profile into the environment.
+    Handoff(EnvironmentId),
+    Unavailable,
+}
+
+/// A finished sign-in waiting to be linked. It holds the account's tokens: it has no `Debug`
+/// and no accessor, and only [`ChatGptHandoff::link`] sends it.
+pub struct ChatGptTransfer(ChatGptTransferredProfile);
+
+pub enum ChatGptHandoffStep {
+    /// The target's managed runtime is being installed.
+    Installing(ProviderInstallState),
+    /// Progress of the sign-in on the primary server.
+    Auth(Box<ProviderAuthState>),
+}
+
+/// The sessions a sign-in was started on. Empty for a sign-in that is not bound to any.
+pub(crate) struct SignInSessions<P: Platform + Clone + 'static> {
+    client: ClientRuntime<P>,
+    bound: Vec<(EnvironmentId, SessionBoundAction<ProviderInstanceId>)>,
+    instance: ProviderInstanceId,
+}
+
+impl<P: Platform + Clone + 'static> SignInSessions<P> {
+    pub(crate) fn unbound(client: &ClientRuntime<P>, instance: &ProviderInstanceId) -> Self {
+        Self {
+            client: client.clone(),
+            bound: Vec::new(),
+            instance: instance.clone(),
+        }
+    }
+
+    pub(crate) fn check(&self) -> Result<(), ClientError> {
+        self.bound
+            .iter()
+            .try_for_each(|(_, binding)| binding.check(&self.client, Some(&self.instance)))
+    }
+
+    /// Waits for `work` while every session is current. A replacement ends the wait, and a
+    /// result that arrives after one is refused.
+    pub(crate) async fn during<T>(&self, work: impl Future<Output = T>) -> Result<T, ClientError> {
+        self.check()?;
+        let mut changes = select_all(
+            self.bound
+                .iter()
+                .map(|(environment, _)| self.client.store().subscribe_environment(environment)),
+        );
+        let replaced = async {
+            while self.check().is_ok() {
+                if changes.next().await.is_none() {
+                    futures::future::pending::<()>().await;
+                }
+            }
+        };
+        let value = match select(pin!(work), pin!(replaced)).await {
+            Either::Left((value, _)) => value,
+            Either::Right(_) => return Err(ClientError::SessionChanged),
+        };
+        self.check()?;
+        Ok(value)
+    }
+}
+
+/// A command whose reply was lost may have applied. A typed setup failure is its `detail`.
+pub(crate) fn command_error(error: RpcCallError) -> ClientError {
+    match error {
+        RpcCallError::Unknown => ClientError::DeliveryUnknown,
+        error => match error.into_client_error() {
+            ClientError::Rejected {
+                detail: Some(detail),
+                ..
+            } => ClientError::Rejected {
+                message: detail,
+                detail: None,
+            },
+            error => error,
+        },
+    }
+}
+
+fn refused(message: &str) -> ClientError {
+    ClientError::Rejected {
+        message: message.into(),
+        detail: None,
+    }
+}
+
+/// One sign-in of one Codex instance through the primary server, bound to the sessions of both
+/// computers at the moment it was made.
+pub struct ChatGptHandoff<P: Platform + Clone + 'static> {
+    environment: EnvironmentId,
+    primary: EnvironmentId,
+    sessions: SignInSessions<P>,
+}
+
+impl<P: Platform + Clone + 'static> ChatGptHandoff<P> {
+    /// Refuses once either computer's session has been replaced.
+    pub fn check(&self) -> Result<(), ClientError> {
+        self.sessions.check()
+    }
+
+    fn endpoint(&self, environment: &EnvironmentId) -> Result<SessionEndpoint, ClientError> {
+        self.sessions
+            .bound
+            .iter()
+            .find(|(bound, _)| bound == environment)
+            .ok_or(ClientError::SessionChanged)?
+            .1
+            .endpoint(&self.sessions.client, Some(&self.sessions.instance))
+    }
+
+    /// Prepares the target, runs the sign-in on the primary server and returns the finished
+    /// profile. Dropping the future ends the sign-in. `method` is the chosen auth method, and
+    /// `enable` first turns on the managed Codex runtime.
+    pub async fn authorize(
+        &self,
+        method: &str,
+        enable: bool,
+        mut progress: impl FnMut(ChatGptHandoffStep),
+    ) -> Result<ChatGptTransfer, ClientError> {
+        let sessions = &self.sessions;
+        let first_run = sessions.client.first_run();
+        let instance = &sessions.instance;
+        sessions.check()?;
+        if enable {
+            first_run
+                .enable_provider(&self.environment, instance, Some(CodexSetupMode::Managed))
+                .await?;
+        }
+        let target = first_run
+            .prepare_managed_codex(&self.environment, instance, sessions, &mut |state| {
+                progress(ChatGptHandoffStep::Installing(state.clone()))
+            })
+            .await?;
+        let profile = sessions
+            .during(
+                target.call::<WsChatGptReconnectProfileRpc>(ChatGptReconnectProfileInput {
+                    instance_id: instance.clone(),
+                    method_id: method.into(),
+                }),
+            )
+            .await??;
+        let mut states = self
+            .endpoint(&self.primary)?
+            .subscribe::<WsChatGptHandoffSubscribeRpc>(ChatGptHandoffInput {
+                instance_id: instance.clone(),
+                environment_id: t3_contracts::base_schemas::EnvironmentId(
+                    self.environment.0.clone(),
+                ),
+                attempt_id: first_run.handoff_attempt_id()?,
+                // The app is not a web page the callback could send the browser back to.
+                return_url: String::new(),
+                profile,
+            });
+        loop {
+            match sessions.during(states.next()).await? {
+                Some(Ok(ChatGptHandoffState::Auth { state })) => {
+                    if matches!(
+                        state.phase,
+                        ProviderAuthPhase::Failed | ProviderAuthPhase::Cancelled
+                    ) {
+                        return Err(refused(state.message.as_deref().unwrap_or(UNFINISHED)));
+                    }
+                    progress(ChatGptHandoffStep::Auth(Box::new(state)));
+                }
+                Some(Ok(ChatGptHandoffState::Finished { profile })) => {
+                    return Ok(ChatGptTransfer(profile));
+                }
+                Some(Err(_)) | None => return Err(refused(INTERRUPTED)),
+            }
+        }
+    }
+
+    /// Imports a finished sign-in into the target, on the session the sign-in started on.
+    pub async fn link(&self, transfer: &ChatGptTransfer) -> Result<(), ClientError> {
+        // The primary's part is over; only the target has to be the same session.
+        let target = self.endpoint(&self.environment)?;
+        target
+            .command::<WsChatGptImportProfileRpc>(ChatGptImportProfileInput {
+                instance_id: self.sessions.instance.clone(),
+                profile: transfer.0.clone(),
+            })
+            .await
+            .map_err(command_error)?;
+        // The server does not refresh the provider snapshot after an import.
+        let input =
+            serde_json::from_value(serde_json::json!({"instanceId": self.sessions.instance}))?;
+        let _ = target.call::<WsServerRefreshProvidersRpc>(input).await;
+        Ok(())
+    }
+
+    /// Stops a runtime install this sign-in is waiting for.
+    pub async fn cancel_install(
+        &self,
+        operation: TrimmedNonEmptyString,
+    ) -> Result<(), ClientError> {
+        self.endpoint(&self.environment)?
+            .command::<WsProviderInstallCancelRpc>(ProviderInstallCancelInput {
+                instance_id: self.sessions.instance.clone(),
+                operation_id: operation,
+            })
+            .await
+            .map_err(command_error)?;
+        Ok(())
+    }
+}
+
+impl<P: Platform + Clone + 'static> ProviderSettings<P> {
+    pub fn chatgpt_sign_in_route(&self, environment: &EnvironmentId) -> ChatGptSignInRoute {
+        let first_run = self.0.first_run();
+        if first_run.local_sign_in(environment) {
+            return ChatGptSignInRoute::Direct;
+        }
+        self.0
+            .settings()
+            .primary_environment()
+            .filter(|primary| first_run.local_sign_in(primary) && first_run.can_manage(primary))
+            .map_or(ChatGptSignInRoute::Unavailable, ChatGptSignInRoute::Handoff)
+    }
+
+    /// Binds a handoff to the live sessions of `environment` and of this computer.
+    pub fn chatgpt_handoff(
+        &self,
+        environment: &EnvironmentId,
+        instance: &ProviderInstanceId,
+    ) -> Result<ChatGptHandoff<P>, ClientError> {
+        let ChatGptSignInRoute::Handoff(primary) = self.chatgpt_sign_in_route(environment) else {
+            return Err(ClientError::Unsupported("remote ChatGPT sign-in handoff"));
+        };
+        if !self.grants(environment, Scope::ProvidersManage) {
+            return Err(ClientError::PermissionDenied {
+                method: "providers:manage".into(),
+            });
+        }
+        let bound = [environment, &primary]
+            .into_iter()
+            .map(|id| Ok((id.clone(), self.0.bind_action(id, instance.clone())?)))
+            .collect::<Result<_, ClientError>>()?;
+        Ok(ChatGptHandoff {
+            environment: environment.clone(),
+            primary,
+            sessions: SignInSessions {
+                client: self.0.clone(),
+                bound,
+                instance: instance.clone(),
+            },
+        })
+    }
+}
+
+/// The saved ChatGPT accounts a sign-in can reuse.
+pub fn chatgpt_saved_accounts(state: Option<&ProviderAuthState>) -> Vec<&ProviderAuthMethod> {
+    state
+        .and_then(|state| state.methods.as_deref())
+        .unwrap_or_default()
+        .iter()
+        .filter(|method| method.id.0.starts_with("chatgpt-profile:"))
+        .collect()
+}
+
+/// The account the server expects the user to continue with on OpenAI.
+pub fn chatgpt_account_email<'a>(state: &'a ProviderAuthState, method: &str) -> Option<&'a str> {
+    state
+        .methods
+        .as_deref()?
+        .iter()
+        .find(|candidate| candidate.id.0 == method)?
+        .account_email
+        .as_ref()?
+        .as_ref()
+        .map(|email| email.0.as_str())
+}
