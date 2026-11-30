@@ -709,6 +709,27 @@ fn closing_a_tab_ends_its_session_and_a_failed_close_types_exit() {
 }
 
 #[test]
+fn a_queued_terminal_resize_cannot_reach_a_replacement_session() {
+    let mut h = Harness::new("env");
+    let (runtime, terminal) = setup(&mut h, OPERATE);
+    let resize = runtime
+        .terminals()
+        .resize(&key(), "term-1", TerminalGrid { cols: 80, rows: 24 });
+    let environment = key().environment;
+    let original = runtime.store().snapshot().environments[&environment].session;
+    h.run(runtime.reconnect(&environment)).unwrap();
+    h.settle();
+    assert_ne!(
+        runtime.store().snapshot().environments[&environment].session,
+        original
+    );
+
+    let result = h.run(resize);
+    assert!(requests(&terminal, "terminal.resize").is_empty());
+    assert!(matches!(result, Err(ClientError::Cancelled)), "{result:?}");
+}
+
+#[test]
 fn resizes_send_only_the_latest_grid_after_the_one_in_flight() {
     let mut h = Harness::new("env");
     let (runtime, terminal) = setup(&mut h, OPERATE);

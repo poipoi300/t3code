@@ -6,7 +6,7 @@
 //! `components/terminal/useThreadTerminalActions.ts`, and the drawer's wiring in
 //! `components/PersistentThreadTerminals.tsx`.
 use super::{
-    sessions::{EnvironmentStream, ServiceSession},
+    sessions::{EnvironmentStream, ServiceSession, SessionBoundAction},
     terminal::{
         AttachGenerations, DEFAULT_MAX_TERMINAL_BUFFER_BYTES, TerminalAttachResume,
         TerminalBufferState, TerminalGrid, TerminalOutputState, TerminalStatus,
@@ -18,7 +18,7 @@ use crate::{
     composition::ClientRuntime,
     platform::{Platform, StorageArea, StorageKey, StorageWrite},
     rpc::{RpcCallError, RpcEndpoint, RpcMethod, SessionEndpoint},
-    types::{EnvironmentId, Generation, ThreadId, ThreadKey},
+    types::{EnvironmentId, ThreadId, ThreadKey},
     view_logic::{
         session::terminal_drawer::{
             self as drawer, SessionMark, TerminalLabel, project_script_cwd,
@@ -93,7 +93,8 @@ struct UiState {
     dirty: bool,
 }
 
-type ResizeSlots = Rc<RefCell<BTreeMap<(ThreadKey, String), Option<TerminalGrid>>>>;
+type ResizeRequest = (SessionBoundAction<InputSlot>, TerminalGrid);
+type ResizeSlots = Rc<RefCell<BTreeMap<InputSlot, Option<ResizeRequest>>>>;
 type InputWrite = (
     LocalBoxFuture<'static, Result<(), ClientError>>,
     oneshot::Sender<Result<(), ClientError>>,
@@ -104,7 +105,7 @@ pub type DeferredTerminalClose =
     Box<dyn FnOnce() -> Result<LocalBoxFuture<'static, ()>, ClientError>>;
 
 struct InputQueue {
-    connection: (u64, Generation),
+    binding: SessionBoundAction<InputSlot>,
     waiting: RefCell<VecDeque<InputWrite>>,
     abort: AbortHandle,
     // Keep receiving restart and exit events while accepted input outlives a drawer mount.
@@ -808,29 +809,6 @@ impl<P: Platform + Clone + 'static> TerminalSessions<P> {
         }
     }
 
-    fn guarded<M>(
-        &self,
-        environment: &EnvironmentId,
-        input: M::Input,
-    ) -> LocalBoxFuture<'static, Result<M::Output, ClientError>>
-    where
-        M: RpcMethod + 'static,
-        M::Input: 'static,
-        M::Output: 'static,
-    {
-        let endpoint = self.endpoint(environment);
-        async move {
-            let endpoint = endpoint?;
-            // Read right before the command, so revoking operate stops it at once.
-            Self::require_operate::<M>(&endpoint)?;
-            endpoint
-                .command::<M>(input)
-                .await
-                .map_err(RpcCallError::into_client_error)
-        }
-        .boxed_local()
-    }
-
     /// `terminal.open`, `terminal.clear` and `terminal.close` of one thread run one at a time.
     fn lifecycle_lane(&self, key: &ThreadKey) -> Rc<Mutex<()>> {
         let mut lanes = self.state.lifecycle.borrow_mut();
@@ -906,21 +884,26 @@ impl<P: Platform + Clone + 'static> TerminalSessions<P> {
     where
         M::Input: 'static,
     {
-        let Some(client) = self.runtime.client(&slot.0.environment) else {
+        let Ok(binding) = self.runtime.bind_action(&slot.0.environment, slot.clone()) else {
             return futures::future::ready(Err(ClientError::Disconnected)).boxed_local();
         };
-        let Some(endpoint) = client.session() else {
-            return futures::future::ready(Err(ClientError::Disconnected)).boxed_local();
-        };
-        if let Err(error) = Self::require_operate::<M>(&endpoint) {
+        let initial = binding
+            .endpoint(&self.runtime, Some(&slot))
+            .and_then(|endpoint| Self::require_operate::<M>(&endpoint));
+        if let Err(error) = initial {
             return futures::future::ready(Err(error)).boxed_local();
         }
-        let connection = (client.serial(), client.state().generation);
+        let queued = binding.clone();
+        let queued_slot = slot.clone();
+        let runtime = self.runtime.clone();
         let command = async move {
             let _turn = match &lifecycle {
                 Some(lifecycle) => Some(lifecycle.lock().await),
                 None => None,
             };
+            let endpoint = queued
+                .endpoint(&runtime, Some(&queued_slot))
+                .map_err(|_| ClientError::Cancelled)?;
             Self::require_operate::<M>(&endpoint)?;
             endpoint
                 .command::<M>(input)
@@ -930,7 +913,7 @@ impl<P: Platform + Clone + 'static> TerminalSessions<P> {
         .boxed_local();
         let (reply, result) = oneshot::channel();
         let existing = self.state.input.borrow().get(&slot).cloned();
-        if let Some(queue) = existing.filter(|queue| queue.connection == connection) {
+        if let Some(queue) = existing.filter(|queue| queue.binding == binding) {
             queue.waiting.borrow_mut().push_back((command, reply));
         } else {
             self.state.cancel_input(&slot);
@@ -943,7 +926,7 @@ impl<P: Platform + Clone + 'static> TerminalSessions<P> {
                 .find(|session| session.slot == slot);
             let (abort, registration) = AbortHandle::new_pair();
             let queue = Rc::new(InputQueue {
-                connection,
+                binding,
                 waiting: RefCell::new(VecDeque::from([(command, reply)])),
                 abort,
                 _session: session,
@@ -1037,15 +1020,19 @@ impl<P: Platform + Clone + 'static> TerminalSessions<P> {
         grid: TerminalGrid,
     ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
         let slot = (key.clone(), terminal.to_owned());
+        let Ok(binding) = self.runtime.bind_action(&key.environment, slot.clone()) else {
+            return futures::future::ready(Err(ClientError::Disconnected)).boxed_local();
+        };
+        let request = (binding, grid);
         {
             let mut slots = self.state.resizes.borrow_mut();
             if let Some(pending) = slots.get_mut(&slot) {
-                *pending = Some(grid);
+                *pending = Some(request);
                 return futures::future::ready(Ok(())).boxed_local();
             }
             slots.insert(slot.clone(), None);
         }
-        struct Release(ResizeSlots, (ThreadKey, String));
+        struct Release(ResizeSlots, InputSlot);
         impl Drop for Release {
             fn drop(&mut self) {
                 self.0.borrow_mut().remove(&self.1);
@@ -1054,26 +1041,32 @@ impl<P: Platform + Clone + 'static> TerminalSessions<P> {
         let release = Release(self.state.resizes.clone(), slot);
         let service = self.clone();
         async move {
-            let mut grid = grid;
+            let mut request = request;
             loop {
-                let result = service
-                    .guarded::<WsTerminalResizeRpc>(
-                        &release.1.0.environment,
-                        TerminalResizeInput {
+                let (binding, grid) = request;
+                let result = async {
+                    let endpoint = binding
+                        .endpoint(&service.runtime, Some(&release.1))
+                        .map_err(|_| ClientError::Cancelled)?;
+                    Self::require_operate::<WsTerminalResizeRpc>(&endpoint)?;
+                    endpoint
+                        .command::<WsTerminalResizeRpc>(TerminalResizeInput {
                             thread_id: text(&release.1.0.thread.0),
                             terminal_id: text(&release.1.1),
                             cols: grid.cols,
                             rows: grid.rows,
-                        },
-                    )
-                    .await;
+                        })
+                        .await
+                        .map_err(RpcCallError::into_client_error)
+                }
+                .await;
                 let next = release
                     .0
                     .borrow_mut()
                     .get_mut(&release.1)
                     .and_then(Option::take);
                 match next {
-                    Some(newer) => grid = newer,
+                    Some(newer) => request = newer,
                     None => return result,
                 }
             }
