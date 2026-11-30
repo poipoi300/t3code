@@ -6,7 +6,7 @@ use std::{
 
 use nsh_core::prelude::*;
 use nsh_engine::{EngineConfig, Root};
-use nsh_testing::Headless;
+use nsh_testing::{Headless, LayoutNode};
 use serde_json::json;
 use t3_client::{
     ClientStore,
@@ -15,12 +15,17 @@ use t3_client::{
     rpc::RpcEndpoint,
     testing::{
         CallKind,
-        environment::{EnvironmentPlatform, FakeEnvironment},
+        environment::{self, EnvironmentPlatform, FakeEnvironment},
     },
-    types::EnvironmentId,
+    thread_views::composer::{
+        delivery_policy::ThreadSettings,
+        send::{FanoutTarget, SendOptions},
+    },
+    types::{EnvironmentId, ThreadKey},
 };
 use t3_contracts::{
     orchestration_v2::OrchestrationV2CreationSource,
+    provider_policy::{ProviderInteractionMode, RuntimeMode},
     rpc::{
         Empty, WsOrchestrationV2DispatchCommandRpc, WsServerProbeRpc, WsServerRefreshProvidersRpc,
     },
@@ -39,6 +44,7 @@ const PROBE: &str = "server.probe";
 const REFRESH: &str = "server.refreshProviders";
 const STARRED: &str = "sourceControl.starred";
 const STAR: &str = "sourceControl.star";
+const LAUNCH: &str = "orchestration.launchThread";
 const PROMPT: &str = "Enjoying T3 Code?";
 const SLOW: &str = "Some requests are slow";
 const NS: &str = "t3code:github-star-prompt";
@@ -56,6 +62,9 @@ struct FixtureProps {
     starred: Option<bool>,
     star_succeeds: bool,
     saved_dismissal: bool,
+    timeline: bool,
+    mobile_check: bool,
+    fanout: bool,
 }
 
 type Client = ClientRuntime<EnvironmentPlatform>;
@@ -122,16 +131,66 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     // A different answer on the first environment makes it observable which account was checked.
     primary.register(STARRED, CallKind::Unary);
     primary.reply(STARRED, Ok(json!(true)));
+    let mut held_check = None;
     if let Some(starred) = props.starred {
         secondary.register(STARRED, CallKind::Unary);
-        secondary.reply(STARRED, Ok(json!(starred)));
+        if props.mobile_check {
+            held_check = Some(secondary.defer_reply(STARRED));
+        } else {
+            secondary.reply(STARRED, Ok(json!(starred)));
+        }
         secondary.register(STAR, CallKind::Unary);
         secondary.reply(STAR, Ok(json!(props.star_succeeds)));
     }
     primary.set_label("Primary machine");
     secondary.set_label("Second machine");
     secondary.register(REFRESH, CallKind::Unary);
+    let fanout_replies = if props.fanout {
+        primary.register(LAUNCH, CallKind::Unary);
+        (0..2).map(|_| primary.defer_reply(LAUNCH)).collect()
+    } else {
+        Vec::new()
+    };
 
+    if props.timeline || props.fanout {
+        primary.set_shell(environment::shell(&[("thread", "Star activity thread")]));
+    }
+    let route = if props.timeline {
+        let at = environment::NOW;
+        let items = (0..50).map(|index| {
+            let id = format!("item-{index}");
+            let item = json!({
+                "type": "user_message", "id": id, "threadId": "thread",
+                "runId": "run", "nodeId": null, "providerThreadId": "pt",
+                "providerTurnId": null, "nativeItemRef": null, "parentItemId": null,
+                "ordinal": index, "status": "completed", "title": null,
+                "startedAt": at, "completedAt": at, "updatedAt": at,
+                "messageId": format!("message-{index}"), "text": format!("Timeline message {index}"),
+                "inputIntent": "turn_start", "attachments": [], "createdBy": "user",
+                "creationSource": "web",
+            });
+            json!({
+                "position": index, "visibility": "local", "sourceThreadId": "thread",
+                "sourceItemId": id, "item": item,
+            })
+        }).collect::<Vec<_>>();
+        let mut projection =
+            environment::projection("thread", "Star activity thread", json!([]), json!([]));
+        projection["visibleTurnItems"] = json!(items);
+        projection["messages"] = json!((0..50).map(|index| json!({
+            "id": format!("message-{index}"), "threadId": "thread", "runId": "run",
+            "nodeId": null, "role": "user", "text": format!("Timeline message {index}"),
+            "attachments": [], "streaming": false, "createdBy": "user", "creationSource": "web",
+            "createdAt": at, "updatedAt": at,
+        })).collect::<Vec<_>>());
+        primary.set_thread("thread", projection);
+        Route::Thread(ThreadKey {
+            environment: "primary".into(),
+            thread: "thread".into(),
+        })
+    } else {
+        Route::Home
+    };
     let platform = primary.platform().with_environment(&secondary);
     let clock = platform.fake.clone();
     let store = ClientStore::default();
@@ -188,6 +247,10 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     let long_call = client.clone();
     let short_reply = stored(None);
     let long_reply = stored(None);
+    let held_check = stored(held_check);
+    let fanout_replies = stored(fanout_replies.into_iter().map(Some).collect::<Vec<_>>());
+    let fanout_client = client.clone();
+    let fanout_server = primary.clone();
     let stored_result = signal(String::new());
     let set_dismissed = platform.clone();
     let snapshot = {
@@ -296,6 +359,67 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                     resume.emit(PlatformEvent::Foreground)
                 })),
         )
+        .child(props.mobile_check.then(|| {
+            control("Finish star check", move || {
+                held_check
+                    .with(Option::take)
+                    .expect("deferred forge check")
+                    .send(Ok(json!(false)))
+                    .expect("forge check has a receiver");
+            })
+        }))
+        .child(props.fanout.then(|| {
+            view()
+                .flex_row()
+                .child(control("Send fanout", move || {
+                    let service = fanout_client
+                        .messages(&"primary".into())
+                        .expect("send service");
+                    owner.spawn(async move {
+                        let model = |name: &str| {
+                            serde_json::from_value(json!({"instanceId":"codex","model":name}))
+                                .expect("model selection")
+                        };
+                        let sends = service.submit_multiple(
+                            ["gpt-5.4", "gpt-5.2"].map(|name| FanoutTarget {
+                                model: model(name),
+                                text: "One prompt for both models".into(),
+                            }).to_vec(),
+                            SendOptions {
+                                settings: Some(ThreadSettings {
+                                    model_selection: model("gpt-5.4"),
+                                    runtime_mode: RuntimeMode::FullAccess,
+                                    interaction_mode: ProviderInteractionMode::Default,
+                                }),
+                                creation: Some(serde_json::from_value(json!({
+                                    "projectId":"project","projectCwd":"/workspace/project",
+                                    "workspaceMode":"worktree","branch":"main","worktreePath":null
+                                })).expect("worktree options")),
+                                ..Default::default()
+                            },
+                        ).await.expect("submit fanout");
+                        assert!(sends.iter().all(|send| send.message.is_ok()));
+                    });
+                }))
+                .children((0..2).map(move |index| {
+                    let server = fanout_server.clone();
+                    let label = ["Ack first launch", "Ack second launch"][index];
+                    control(label, move || {
+                        let calls = server.calls(LAUNCH);
+                        let thread = calls[index]["threadId"].as_str().expect("launch thread id");
+                        fanout_replies
+                            .with(|replies| replies[index].take())
+                            .expect("scripted launch")
+                            .send(Ok(json!({
+                                "threadId": thread, "resumed": false, "sequence": index + 2,
+                                "projection": environment::projection(
+                                    thread, "Fanout model thread", json!([]), json!([])
+                                ),
+                            })))
+                            .expect("launch reply is waiting");
+                    })
+                }))
+        }))
         .child(
             view()
                 .flex_row()
@@ -349,9 +473,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         )
         .child({
             let runtime = Rt::new(store, Rc::new(client.clone()), Choice::Client);
-            app_tree(runtime, Route::Home, move || {
-                provide_client_services(&client)
-            })
+            app_tree(runtime, route, move || provide_client_services(&client))
         })
 }
 
@@ -360,6 +482,16 @@ fn start(forge: Forge) -> Headless {
 }
 
 fn start_with_dismissal(forge: Forge, saved_dismissal: bool) -> Headless {
+    start_fixture(forge, saved_dismissal, false, false, false)
+}
+
+fn start_fixture(
+    forge: Forge,
+    saved_dismissal: bool,
+    timeline: bool,
+    mobile_check: bool,
+    fanout: bool,
+) -> Headless {
     let mut fixture = Registry::new();
     fixture.register::<Fixture>();
     let mut sets = t3_ui::registries();
@@ -372,10 +504,22 @@ fn start_with_dismissal(forge: Forge, saved_dismissal: bool) -> Headless {
             starred: (forge != Forge::Missing).then_some(forge == Forge::AlreadyStarred),
             star_succeeds: forge == Forge::StarSucceeds,
             saved_dismissal,
+            timeline,
+            mobile_check,
+            fanout,
         }))
     };
-    config.environment.os = nsh_core::platform::Os::Linux;
-    config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    (config.environment.os, config.environment.idiom) = if mobile_check {
+        (
+            nsh_core::platform::Os::Android,
+            nsh_core::platform::Idiom::Phone,
+        )
+    } else {
+        (
+            nsh_core::platform::Os::Linux,
+            nsh_core::platform::Idiom::Desktop,
+        )
+    };
     let mut app = Headless::start(config).expect("headless app");
     app.wait_for("Paired test environments")
         .expect("fixture pairs");
@@ -411,6 +555,124 @@ fn gone(app: &mut Headless, message: &str) {
     app.fast_forward(Duration::from_millis(600))
         .expect("exit transition");
     assert!(!app.screen().shows(message), "{message} stayed on screen");
+}
+
+fn prompt_view(app: &mut Headless) {
+    sixth_send(app);
+    idle(app);
+    app.wait_for(PROMPT).expect("idle star prompt");
+}
+
+fn assert_dismissed(app: &mut Headless) {
+    gone(app, PROMPT);
+    press(app, "Inspect storage");
+    app.wait_for(
+        "Count 6, dismissed true, primary checks 0, secondary checks 1, stars 0, opened none",
+    )
+    .expect("dismissal was persisted");
+}
+
+#[test]
+fn swiping_the_star_prompt_persists_dismissal() {
+    let mut app = start(Forge::StarSucceeds);
+    prompt_view(&mut app);
+    app.drag("id:toast-title", point(px(190.0), px(0.0)))
+        .expect("swipe away the toast");
+    assert_dismissed(&mut app);
+}
+
+#[test]
+fn escape_inside_the_star_prompt_persists_dismissal() {
+    let mut app = start(Forge::StarSucceeds);
+    prompt_view(&mut app);
+    app.press_key("Shift+Tab").expect("focus the toast");
+    app.press_key("Escape").expect("dismiss the focused toast");
+    assert_dismissed(&mut app);
+}
+
+fn text_node(app: &Headless, label: &str) -> LayoutNode {
+    app.screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|node| node.text.as_ref().is_some_and(|t| t.text.text == label))
+        .unwrap_or_else(|| panic!("missing laid-out text {label:?}"))
+}
+
+#[test]
+fn star_uses_the_primary_button_at_the_end_of_the_stacked_action_row() {
+    let mut app = start(Forge::StarSucceeds);
+    prompt_view(&mut app);
+    let description = text_node(&app, "Give us a star on GitHub to let us know!");
+    let dismiss = text_node(&app, "Dismiss");
+    let star = text_node(&app, "Star on GitHub");
+    let color = |node: LayoutNode| node.text.expect("button text").text.uniform_color();
+    assert!(
+        dismiss.bounds.origin.x.0 > description.bounds.origin.x.0 + 100.0,
+        "the action row must be aligned to the end"
+    );
+    assert!(star.bounds.origin.x.0 > dismiss.bounds.origin.x.0);
+    assert_ne!(color(star), color(dismiss), "primary and ghost text colors");
+}
+
+#[test]
+fn timeline_wheel_resets_idle_and_still_scrolls() {
+    let mut app = start_fixture(Forge::StarSucceeds, false, true, false, false);
+    app.wait_for("Timeline message 49")
+        .expect("timeline mounted at end");
+    sixth_send(&mut app);
+    press(&mut app, "14999 ms");
+    press(&mut app, "1 ms");
+    let before = text_node(&app, "Timeline message 49").bounds.origin.y;
+    app.wheel("id:timeline", point(px(0.0), px(-120.0)))
+        .expect("wheel over timeline");
+    assert!(
+        text_node(&app, "Timeline message 49").bounds.origin.y > before,
+        "timeline scroll still moves"
+    );
+    press(&mut app, "14999 ms");
+    press(&mut app, "1 ms");
+    assert!(
+        !app.screen().shows(PROMPT),
+        "wheel restarted the idle window"
+    );
+    press(&mut app, "14999 ms");
+    assert!(!app.screen().shows(PROMPT));
+    press(&mut app, "1 ms");
+    app.wait_for(PROMPT).expect("30 seconds after scrolling");
+}
+
+#[test]
+fn mobile_suspend_during_forge_check_holds_the_prompt_until_foreground_idle() {
+    let mut app = start_fixture(Forge::StarSucceeds, false, false, true, false);
+    sixth_send(&mut app);
+    press(&mut app, "Inspect storage");
+    app.wait_for(
+        "Count 6, dismissed unset, primary checks 0, secondary checks 1, stars 0, opened none",
+    )
+    .expect("forge check still waiting for a reply");
+    press(&mut app, "Suspend");
+    press(&mut app, "Finish star check");
+    idle(&mut app);
+    assert!(
+        !app.screen().shows(PROMPT),
+        "backgrounded during forge check"
+    );
+    press(&mut app, "Resume");
+    idle(&mut app);
+    app.wait_for(PROMPT).expect("foreground idle after resume");
+}
+
+#[test]
+fn two_model_launches_from_one_submission_count_once() {
+    let mut app = start_fixture(Forge::StarSucceeds, false, false, false, true);
+    press(&mut app, "Send fanout");
+    press(&mut app, "Ack first launch");
+    press(&mut app, "Ack second launch");
+    press(&mut app, "Inspect storage");
+    app.wait_for(
+        "Count 1, dismissed unset, primary checks 0, secondary checks 0, stars 0, opened none",
+    )
+    .expect("two acknowledged launches shared the same submission");
 }
 
 #[test]
