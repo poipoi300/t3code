@@ -3,9 +3,9 @@
 
 use std::rc::Rc;
 
+use futures::StreamExt;
 use futures::future::LocalBoxFuture;
 use futures::stream::LocalBoxStream;
-use futures::{FutureExt, StreamExt};
 use nsh_core::prelude::*;
 use nsh_engine::{EngineConfig, Root};
 use nsh_testing::Headless;
@@ -57,13 +57,10 @@ impl WorktreeSetupClient for Recorder {
     }
     fn cancel(
         &self,
-        key: &ThreadKey,
-        setup: &WorktreeSetupView,
+        _: &ThreadKey,
+        _: &WorktreeSetupView,
     ) -> LocalBoxFuture<'static, Result<bool, ClientError>> {
-        let setup = setup.snapshot.as_ref().expect("displayed snapshot");
-        let call = format!("cancel {} {}", key.thread.0, setup.thread_id.0);
-        self.0.update(|calls| calls.push(call));
-        async { Ok(true) }.boxed_local()
+        panic!("a display-only row cannot cancel setup");
     }
     fn open_terminal(&self, key: &ThreadKey, _: &WorktreeSetupSnapshot, terminal: &str) -> bool {
         let call = format!("terminal {} {terminal}", key.thread.0);
@@ -181,7 +178,7 @@ fn fixture(window: (f32, f32)) -> Headless {
 }
 
 #[test]
-fn a_running_setup_lists_its_stages_and_tail_and_cancels_through_the_client() {
+fn a_display_only_running_setup_shows_progress_without_cancel() {
     for window in [PHONE, DESKTOP] {
         let mut app = fixture(window);
         app.wait_for("Install deps")
@@ -194,10 +191,7 @@ fn a_running_setup_lists_its_stages_and_tail_and_cancels_through_the_client() {
             !app.screen().shows("Setting up worktree…"),
             "no header while running"
         );
-        app.press("role:button[Cancel]")
-            .expect("cancel offered while running");
-        app.wait_for("Calls: cancel thread thread")
-            .expect("the client cancels the shown snapshot's setup");
+        assert_eq!(app.screen().count("role:button[Cancel]"), Ok(0));
         app.press("role:button[Open terminal]")
             .expect("the setup script started, so its terminal opens");
         app.wait_for("text:/terminal thread setup-1/")

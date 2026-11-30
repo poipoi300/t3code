@@ -165,9 +165,10 @@ fn worktree_setup_card(
         && setup_stage
             .as_ref()
             .is_some_and(|stage| stage.status != WorktreeSetupStageStatus::Pending);
-    let cancel = (!row.embedded && shown.snapshot.as_ref() == Some(&snapshot))
-        .then(|| context.client.clone())
-        .flatten();
+    let cancel =
+        (!row.embedded && shown.can_cancel() && shown.snapshot.as_ref() == Some(&snapshot))
+            .then(|| context.client.clone())
+            .flatten();
     let work_locally = (!row.embedded && running)
         .then(|| context.work_locally.clone())
         .flatten();

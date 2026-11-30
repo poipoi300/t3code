@@ -153,6 +153,22 @@ fn subscribes(server: &Server, tag: &str) -> usize {
         .count()
 }
 
+fn update_setup_shell(runtime: &ClientRuntime<TestPlatform>, fields: Value) {
+    let key = key("t1");
+    let mut wire = shell()["threads"][0].clone();
+    wire.as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    let generation = runtime.store().snapshot().environments[&key.environment].session;
+    runtime
+        .store()
+        .update_shell(&key.environment, generation, |shell| {
+            Rc::make_mut(shell.snapshot.as_mut().unwrap()).threads[0] =
+                serde_json::from_value(wire).unwrap();
+            true
+        });
+}
+
 #[test]
 fn setup_follows_only_threads_that_need_it_and_holds_the_newest_snapshot() {
     let mut h = Harness::new("env");
@@ -359,36 +375,37 @@ fn setup_clears_when_the_tracker_is_empty_or_the_worktree_is_removed() {
 fn retry_after_tracker_retention_accepts_the_new_attempts_reset_sequence() {
     let mut h = Harness::new("env");
     let (runtime, server) = setup(&mut h);
+    update_setup_shell(
+        &runtime,
+        json!({"status":"completed","latestRunStartedAt":NOW,
+            "activityRunStatus":null,"activityRunStartedAt":null}),
+    );
     let mut watch = runtime.worktree_setup().watch(key("t1"));
     h.settle();
-    assert!(watch.next().now_or_never().unwrap().unwrap().preparing);
+    watch.next().now_or_never().unwrap().unwrap();
     let stream = server.setup_streams.borrow()[0].clone();
-    stream.unbounded_send(snapshot("failed", 9)).unwrap();
+    let mut failed_script = snapshot("done", 9);
+    failed_script["stages"][0]["id"] = json!("setup-script");
+    failed_script["stages"][0]["status"] = json!("failed");
+    failed_script["stages"][0]["tail"] = json!(["Install failed"]);
+    stream.unbounded_send(failed_script).unwrap();
     h.settle();
-    let failed = watch
-        .next()
-        .now_or_never()
-        .unwrap()
-        .unwrap()
-        .snapshot
-        .unwrap();
-    assert_eq!(failed.sequence, 9);
+    let view = watch.next().now_or_never().unwrap().unwrap();
+    assert_eq!(
+        view.row_input.unwrap()["stages"][0]["tail"][0],
+        "Install failed"
+    );
 
     stream.unbounded_send(Value::Null).unwrap();
     h.settle();
+    let after_eviction = watch.next().now_or_never();
     assert!(
-        watch
-            .next()
-            .now_or_never()
-            .expect("clear on null")
-            .unwrap()
-            .snapshot
-            .is_none()
+        after_eviction.is_none(),
+        "keep failed script after tracker eviction: {after_eviction:?}"
     );
 
-    let mut retry = snapshot("running", 0);
-    retry["startedAt"] = json!("2026-10-26T12:05:00.000Z");
-    stream.unbounded_send(retry).unwrap();
+    // A new tracker entry can reset sequence even if the clock did not advance.
+    stream.unbounded_send(snapshot("running", 0)).unwrap();
     h.settle();
     let view = watch
         .next()
@@ -401,29 +418,16 @@ fn retry_after_tracker_retention_accepts_the_new_attempts_reset_sequence() {
 
 #[test]
 fn a_queued_followup_does_not_need_a_projection_to_show_background_setup() {
-    use t3_contracts::{
-        WireDateTime,
-        base_schemas::RunId,
-        orchestration_v2::{OrchestrationV2ShellThreadStatus, ThreadShellActivityRunStatus},
-    };
-
     let mut h = Harness::new("env");
     let (runtime, server) = setup(&mut h);
     let key = key("t1");
     assert!(runtime.store().shared_thread(&key).is_none());
-    let generation = runtime.store().snapshot().environments[&key.environment].session;
-    runtime
-        .store()
-        .update_shell(&key.environment, generation, |shell| {
-            let thread = &mut Rc::make_mut(shell.snapshot.as_mut().unwrap()).threads[0];
-            thread.status = OrchestrationV2ShellThreadStatus::Queued;
-            thread.latest_run_id = Some(RunId("followup".into()));
-            thread.latest_run_started_at = Some(None);
-            thread.active_run_id = Some(RunId("run-1".into()));
-            thread.activity_run_status = Some(Some(ThreadShellActivityRunStatus::Running));
-            thread.activity_run_started_at = Some(Some(WireDateTime(NOW.into())));
-            true
-        });
+    let activity = |status| {
+        json!({"status":"queued","latestRunId":"followup",
+        "latestRunStartedAt":null,"activeRunId":"run-1",
+        "activityRunStatus":status,"activityRunStartedAt":NOW})
+    };
+    update_setup_shell(&runtime, activity("preparing"));
     let mut watch = runtime.worktree_setup().watch(key);
     h.settle();
     watch.next().now_or_never().unwrap().unwrap();
@@ -435,13 +439,102 @@ fn a_queued_followup_does_not_need_a_projection_to_show_background_setup() {
         .unwrap();
     h.settle();
 
+    let preparing = watch.next().now_or_never().unwrap().unwrap();
+    assert!(preparing.preparing);
+    update_setup_shell(&runtime, activity("starting"));
+    h.settle();
+    let starting = watch.next().now_or_never().unwrap().unwrap();
+    assert!(!starting.preparing);
+    assert_eq!(
+        (preparing.handed_off, starting.handed_off),
+        (false, false),
+        "neither phase has a run.startedAt timestamp"
+    );
+
+    update_setup_shell(&runtime, activity("running"));
+    h.settle();
     let view = watch.next().now_or_never().unwrap().unwrap();
     assert!(view.handed_off);
     assert!(!view.preparing);
 }
 
 #[test]
-fn an_optimistic_followup_hides_settled_setup_before_its_projection_echo() {
+fn done_setup_stays_visible_while_the_run_is_starting() {
+    let mut h = Harness::new("env");
+    let (runtime, server) = setup(&mut h);
+    update_setup_shell(
+        &runtime,
+        json!({"status":"starting","latestRunStartedAt":null,
+            "activityRunStatus":"starting","activityRunStartedAt":NOW}),
+    );
+    let mut watch = runtime.worktree_setup().watch(key("t1"));
+    h.settle();
+    watch.next().now_or_never().unwrap().unwrap();
+    server.setup_streams.borrow()[0]
+        .unbounded_send(snapshot("done", 1))
+        .unwrap();
+    h.settle();
+    let view = watch
+        .next()
+        .now_or_never()
+        .expect("show done while starting")
+        .unwrap();
+    assert_eq!(view.row_input.unwrap()["phase"], "done");
+}
+
+#[test]
+fn done_setup_stays_retired_after_the_activity_run_completes() {
+    let mut h = Harness::new("env");
+    let (runtime, server) = setup(&mut h);
+    update_setup_shell(
+        &runtime,
+        json!({"status":"running","latestRunStartedAt":NOW,
+            "activityRunStatus":"running","activityRunStartedAt":NOW}),
+    );
+    let mut watch = runtime.worktree_setup().watch(key("t1"));
+    h.settle();
+    assert!(
+        watch
+            .next()
+            .now_or_never()
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .is_none()
+    );
+    server.setup_streams.borrow()[0]
+        .unbounded_send(snapshot("done", 1))
+        .unwrap();
+    h.settle();
+    assert!(
+        watch.next().now_or_never().is_none(),
+        "a started turn hides done"
+    );
+
+    update_setup_shell(
+        &runtime,
+        json!({"status":"completed","latestRunStartedAt":NOW,
+            "activityRunStatus":null,"activityRunStartedAt":null}),
+    );
+    h.settle();
+    let after_completion = watch.next().now_or_never();
+    assert!(
+        after_completion.is_none(),
+        "completion must not revive done: {after_completion:?}"
+    );
+}
+
+#[test]
+fn setup_failure_before_checkout_stays_until_an_optimistic_followup() {
+    assert_setup_survives_without_a_worktree("failed");
+}
+
+#[test]
+fn cancelled_setup_stays_until_an_optimistic_followup() {
+    assert_setup_survives_without_a_worktree("cancelled");
+}
+
+fn assert_setup_survives_without_a_worktree(phase: &str) {
     let mut h = Harness::new("env");
     h.server().state.borrow_mut().hold_dispatches = true;
     let mut thread = thread_snapshot("t1");
@@ -456,6 +549,12 @@ fn an_optimistic_followup_hides_settled_setup_before_its_projection_echo() {
         .thread_snapshots
         .insert("t1".into(), thread);
     let (runtime, server) = setup(&mut h);
+    let mut preparing = json!({"status":"preparing","latestRunStartedAt":null,
+        "activityRunStatus":"preparing","activityRunStartedAt":NOW});
+    if phase == "failed" {
+        preparing["worktreePath"] = Value::Null;
+    }
+    update_setup_shell(&runtime, preparing);
     runtime.open_thread(&key("t1"));
     h.settle();
     assert_eq!(
@@ -471,16 +570,37 @@ fn an_optimistic_followup_hides_settled_setup_before_its_projection_echo() {
     h.settle();
     watch.next().now_or_never().unwrap().unwrap();
     let stream = server.setup_streams.borrow()[0].clone();
-    stream.unbounded_send(snapshot("failed", 5)).unwrap();
+    let mut settled = snapshot(phase, 5);
+    if phase == "failed" {
+        settled["worktreePath"] = Value::Null;
+        settled["error"] = json!("Fetch failed");
+    }
+    stream.unbounded_send(settled).unwrap();
     h.settle();
+    let view = watch.next().now_or_never().unwrap().unwrap();
+    assert_eq!(view.row_input.unwrap()["phase"], phase);
+
+    update_setup_shell(
+        &runtime,
+        json!({"worktreePath":null,"status":phase,"latestRunStartedAt":null,
+            "activityRunStatus":null,"activityRunStartedAt":null}),
+    );
+    h.settle();
+    let view = watch
+        .next()
+        .now_or_never()
+        .expect("preparing ends")
+        .unwrap();
+    assert!(!view.preparing);
+    assert_eq!(
+        view.row_input
+            .as_ref()
+            .and_then(|input| input["phase"].as_str()),
+        Some(phase)
+    );
     assert!(
-        watch
-            .next()
-            .now_or_never()
-            .unwrap()
-            .unwrap()
-            .snapshot
-            .is_some()
+        stream.is_closed(),
+        "the settled card outlives the subscription"
     );
 
     h.run(runtime.send_message(&key("t1"), "Second prompt".into()))

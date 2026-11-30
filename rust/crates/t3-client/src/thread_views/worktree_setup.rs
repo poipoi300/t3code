@@ -2,8 +2,8 @@
 //! snapshot a thread's timeline shows, its cancellation and its terminal.
 //!
 //! The snapshot follows `subscribeWorktreeSetup` while the thread's run is preparing or the
-//! thread has a worktree, exactly when the web hook enables its query. The current tracker
-//! snapshot belongs to the subscription's session and is cleared when the tracker is empty.
+//! thread has a worktree. A settled snapshot can outlast that subscription or its tracker
+//! entry until the timeline retires the card.
 use crate::{
     ClientError,
     composition::ClientRuntime,
@@ -56,6 +56,10 @@ impl WorktreeSetupView {
             ..Self::default()
         }
     }
+
+    pub fn can_cancel(&self) -> bool {
+        self.cancellation.is_some()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -75,21 +79,32 @@ impl PartialEq for SetupCancellation {
 struct TrackedSetup {
     snapshot: Rc<WorktreeSetupSnapshot>,
     session: Generation,
-    frame: Rc<()>,
+    // A settled snapshot can outlast its tracker frame.
+    frame: Option<Rc<()>>,
 }
 
 impl TrackedSetup {
     fn accepts(&self, session: Generation, next: &WorktreeSetupSnapshot) -> bool {
-        if session != self.session {
+        // An evicted entry has no sequence to compare with the next attempt.
+        if session != self.session || self.frame.is_none() {
             return true;
         }
         let current = self.snapshot.as_ref();
-        // Tracker retention can reset the sequence.
+        // A new attempt can arrive without an intervening null frame.
         next != current
             && (next.sequence >= current.sequence
                 || crate::time::epoch_ms(&next.started_at.0)
                     .zip(crate::time::epoch_ms(&current.started_at.0))
                     .is_some_and(|(next, current)| next > current))
+    }
+
+    fn retain_settled(held: &mut Option<Self>) {
+        match held {
+            Some(current) if current.snapshot.phase != WorktreeSetupPhase::Running => {
+                current.frame = None;
+            }
+            _ => *held = None,
+        }
     }
 }
 
@@ -144,12 +159,14 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
             loop {
                 let facts = thread_facts(&runtime, &key);
                 let enabled = facts.setup_enabled();
-                if !enabled
-                    || held.as_ref().is_some_and(|held| {
-                        !store.session_is_current(&key.environment, held.session)
-                    })
-                {
+                if held.as_ref().is_some_and(|held| {
+                    !facts.known
+                        || !store.session_is_current(&key.environment, held.session)
+                        || (!facts.has_worktree && held.snapshot.phase == WorktreeSetupPhase::Done)
+                }) {
                     held = None;
+                } else if !enabled {
+                    TrackedSetup::retain_settled(&mut held);
                 }
                 if enabled && frames.is_none() {
                     let input = WorktreeSetupSubscribeInput {
@@ -191,10 +208,11 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
                         snapshot.is_some() && held.snapshot.phase == WorktreeSetupPhase::Running
                     })
                     .and_then(|held| {
+                        let frame = held.frame.as_ref()?;
                         let action = runtime.bind_action(&key.environment, key.clone()).ok()?;
                         (action.generation() == held.session).then(|| SetupCancellation {
                             action,
-                            frame: Rc::downgrade(&held.frame),
+                            frame: Rc::downgrade(frame),
                         })
                     });
                 let handed_off = facts.turn_started
@@ -245,13 +263,13 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
                         held = Some(TrackedSetup {
                             snapshot: Rc::new(next),
                             session,
-                            frame: Rc::new(()),
+                            frame: Some(Rc::new(())),
                         });
                     }
                     Some(Some(Ok((session, None))))
                         if store.session_is_current(&key.environment, session) =>
                     {
-                        held = None;
+                        TrackedSetup::retain_settled(&mut held);
                     }
                     Some(None) => frames = None,
                     _ => {}
@@ -337,11 +355,19 @@ fn thread_facts<P: Platform + Clone + 'static>(
                 thread.latest_run_id.is_some()
                     && thread.status == OrchestrationV2ShellThreadStatus::Preparing,
             ),
-        turn_started: thread
-            .activity_run_started_at
-            .as_ref()
-            .or(thread.latest_run_started_at.as_ref())
-            .is_some_and(Option::is_some),
+        // The activity timestamp anchors the sidebar timer and can be requestedAt.
+        turn_started: match activity {
+            Some(ThreadShellActivityRunStatus::Running | ThreadShellActivityRunStatus::Waiting) => {
+                true
+            }
+            Some(
+                ThreadShellActivityRunStatus::Preparing | ThreadShellActivityRunStatus::Starting,
+            ) => false,
+            None => thread
+                .latest_run_started_at
+                .as_ref()
+                .is_some_and(Option::is_some),
+        },
     }
 }
 
