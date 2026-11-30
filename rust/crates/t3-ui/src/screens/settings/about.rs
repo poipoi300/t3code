@@ -14,7 +14,7 @@ use crate::{
 
 pub fn screen() -> AnyElement {
     let context = use_settings();
-    let version = option_env!("T3_APP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+    let version = crate::runtime::client::app_version();
     settings_page_container(
         view()
             .app_class(tw("flex flex-col gap-8"))

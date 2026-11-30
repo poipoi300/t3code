@@ -17,6 +17,13 @@ use super::host::{Choice, Started};
 
 use crate::runtime::tasks::watch;
 
+const RELEASE_VERSION: Option<&str> = option_env!("T3_APP_VERSION");
+
+/// Development builds use the same version sentinel as the TypeScript client.
+pub(crate) fn app_version() -> &'static str {
+    RELEASE_VERSION.unwrap_or("0.0.0")
+}
+
 pub(crate) async fn read_desktop_environment() -> Option<t3_client::types::EnvironmentId> {
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     {
@@ -229,9 +236,6 @@ mod host {
         Ok((platform, lasting))
     }
 
-    /// A release build sets it; development builds report `0.0.0`, which the host does not show.
-    const APP_VERSION: Option<&str> = option_env!("T3_APP_VERSION");
-
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     fn config(dir: std::path::PathBuf) -> (NativeConfig, bool) {
         (NativeConfig::desktop(dir), true)
@@ -239,7 +243,7 @@ mod host {
 
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     fn presentation_for_host() -> t3_contracts::auth::AuthClientPresentationMetadata {
-        presentation::desktop(std::env::consts::OS, APP_VERSION.unwrap_or("0.0.0"))
+        presentation::desktop(std::env::consts::OS, super::app_version())
     }
 
     /// The Android Keystore or the iOS Keychain.
@@ -336,7 +340,7 @@ mod host {
         } else {
             ("android", None)
         };
-        presentation::mobile(os, version, None, device, APP_VERSION)
+        presentation::mobile(os, version, None, device, super::RELEASE_VERSION)
     }
 
     #[cfg(not(any(
@@ -358,7 +362,7 @@ mod host {
         target_os = "ios"
     )))]
     fn presentation_for_host() -> t3_contracts::auth::AuthClientPresentationMetadata {
-        presentation::desktop(std::env::consts::OS, APP_VERSION.unwrap_or("0.0.0"))
+        presentation::desktop(std::env::consts::OS, super::app_version())
     }
     #[cfg(test)]
     mod tests {
@@ -442,14 +446,27 @@ mod host {
 
 #[cfg(target_arch = "wasm32")]
 mod host {
+    use t3_client::{connection::presentation, navigation::prompt_links::HOSTED_APP_URL};
     use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
-    use t3_platform::{WebConfig, WebPlatform};
+    use t3_platform::{WebConfig, WebPlatform, browser_identity};
 
     pub const SOURCE: OrchestrationV2CreationSource = OrchestrationV2CreationSource::Web;
 
     /// The platform, and whether what it saves outlives this run (the browser's storage does).
     pub async fn open() -> Result<(WebPlatform, bool), String> {
-        WebPlatform::open(WebConfig::default())
+        let hosted = nsh_core::prelude::app_url().await.is_some_and(|url| {
+            url.strip_prefix(HOSTED_APP_URL)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
+        });
+        let config = WebConfig {
+            presentation: Some(presentation::web(
+                &browser_identity(),
+                hosted,
+                super::app_version(),
+            )),
+            ..WebConfig::default()
+        };
+        WebPlatform::open(config)
             .await
             .map(|platform| (platform, true))
             .map_err(|error| format!("The client's storage did not open: {error}"))

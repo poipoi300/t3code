@@ -423,8 +423,8 @@ pub fn filter_available_settings_search_items(
     let a = availability;
     SETTINGS_SEARCH_ITEMS
         .iter()
-        // S11 owns applying a release-track change.
-        .filter(|item| item.id != "update-track")
+        // About only renders Version and Open source licenses from this table.
+        .filter(|item| !matches!(item.id, "update-track" | "privacy-policy" | "welcome-page"))
         .filter(|item| {
             (!item.cloud_only || a.has_cloud_public_config)
                 && (!item.environment_only || a.has_environment)
@@ -852,10 +852,12 @@ mod tests {
     }
 
     #[test]
-    fn search_hides_the_unavailable_update_track() {
+    fn search_hides_about_rows_that_are_unavailable() {
         let items =
             filter_available_settings_search_items(&SettingsSearchAvailability::everything());
-        assert!(items.iter().all(|item| item.id != "update-track"));
+        for id in ["update-track", "privacy-policy", "welcome-page"] {
+            assert!(items.iter().all(|item| item.id != id), "{id}");
+        }
     }
 
     #[test]

@@ -9,7 +9,7 @@ fn about_shows_the_application_version_and_links_to_licenses() {
     let mut app = start(DESKTOP, SettingsPage::About);
     app.wait_for(&format!(
         "text:{}",
-        option_env!("T3_APP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+        option_env!("T3_APP_VERSION").unwrap_or("0.0.0")
     ))
     .expect("application version");
     app.wait_for(&format!("text:{}", env!("T3_BUILD_TARGET")))
