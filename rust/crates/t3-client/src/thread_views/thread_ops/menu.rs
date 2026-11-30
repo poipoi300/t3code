@@ -218,7 +218,7 @@ pub(super) fn build_batch(
         ("unpin", "Unpin"),
         ("settle", "Settle"),
         ("snooze", "Snooze"),
-        ("regenerate-title", "Regenerate title"),
+        ("regenerate-title", "Regenerate titles"),
         ("mark-unread", "Mark unread"),
         ("delete", "Delete"),
     ] {
@@ -229,15 +229,23 @@ pub(super) fn build_batch(
         if matches!(id, "unpin" | "regenerate-title") && matching.is_empty() {
             continue;
         }
-        if id == "snooze"
-            && (matching.len() != count || matching.iter().any(|item| item.disabled == Some(true)))
-        {
+        if id == "snooze" && matching.len() != count {
             continue;
         }
-        let matching_count = if matches!(id, "unpin" | "regenerate-title") {
-            matching.len()
-        } else {
-            count
+        let (label, matching_count) = match id {
+            "unpin" => (label, matching.len()),
+            "regenerate-title" => {
+                let actionable = matching
+                    .iter()
+                    .filter(|item| item.label != "Regenerating…")
+                    .count();
+                if actionable == 0 {
+                    ("Regenerating…", matching.len())
+                } else {
+                    (label, actionable)
+                }
+            }
+            _ => (label, count),
         };
         let mut row = item(id, &format!("{label} ({matching_count})"), "");
         row.disabled = Some(batch_targets(menus, id).map_or(true, |keys| keys.is_empty()));
@@ -256,6 +264,48 @@ pub(super) fn build_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn batch_menu_counts_regeneratable_titles_and_keeps_a_refused_snooze_visible() {
+        use crate::{
+            thread_views::thread_ops::actions::ThreadActionMenu,
+            types::{EnvironmentId, ThreadId, ThreadKey},
+        };
+
+        let target = |id: &str, regenerating, can_operate| {
+            (
+                ThreadKey {
+                    environment: EnvironmentId("env".into()),
+                    thread: ThreadId(id.into()),
+                },
+                ThreadActionMenu {
+                    items: build(&MenuState {
+                        title_regeneration: true,
+                        regenerating,
+                        snooze: true,
+                        can_snooze: true,
+                        can_operate,
+                        ..Default::default()
+                    }),
+                    unavailable_reason: None,
+                },
+            )
+        };
+        let menu = build_batch(&[target("a", true, true), target("b", false, true)]);
+        assert_eq!(
+            batch_item(&menu, "regenerate-title").map(|item| item.label.as_str()),
+            Some("Regenerate titles (1)"),
+        );
+        let menu = build_batch(&[target("a", true, true), target("b", true, false)]);
+        assert_eq!(
+            batch_item(&menu, "regenerate-title").map(|item| item.label.as_str()),
+            Some("Regenerating… (2)"),
+        );
+        assert_eq!(
+            batch_item(&menu, "snooze").and_then(|item| item.disabled),
+            Some(true),
+        );
+    }
+
     #[test]
     fn source_both_lifecycle_directions_without_permission() {
         for reversed in [false, true] {

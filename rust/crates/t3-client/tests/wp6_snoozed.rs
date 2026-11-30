@@ -273,3 +273,31 @@ fn picking_a_duration_restarts_it_but_picking_a_set_time_keeps_the_shown_day() {
         assert_eq!(picked.wake_ms, at("2026-08-31T09:00:00Z"));
     });
 }
+
+#[test]
+fn custom_snooze_rejects_a_rolled_wall_time_and_keeps_duration_elapsed_across_dst() {
+    let now = at("2027-03-13T20:00:00Z");
+    let spring_gap = at("2027-03-14T10:30:00Z");
+    let date = "2027-03-14";
+    let local_epoch = |_: &str, _: &str| Some(spring_gap);
+    let local_date_time = |_| (date.into(), "03:30".into());
+    assert_eq!(
+        resolve_custom_snooze_date(date, "02:30", now, local_epoch, local_date_time),
+        None,
+    );
+    assert_eq!(
+        resolve_custom_snooze_date(date, "03:30", now, local_epoch, local_date_time),
+        Some(spring_gap),
+    );
+    assert_eq!(
+        resolve_custom_snooze_duration("1", 86_400_000, now),
+        Some(at("2027-03-14T20:00:00Z")),
+    );
+    assert_eq!(
+        resolve_custom_snooze_duration("0.5", 3_600_000, now),
+        Some(at("2027-03-13T20:30:00Z")),
+    );
+    for amount in ["", "0", "NaN", "1e300"] {
+        assert_eq!(resolve_custom_snooze_duration(amount, 3_600_000, now), None);
+    }
+}

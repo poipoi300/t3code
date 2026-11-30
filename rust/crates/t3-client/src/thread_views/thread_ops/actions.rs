@@ -120,6 +120,7 @@ enum Confirmation {
     Preferences,
     Skip,
     ArchivePanel,
+    SidebarBatch(u64),
 }
 
 pub type ConfirmationPort =
@@ -460,6 +461,9 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
             ..Default::default()
         };
         let mut items = menu::build(&state);
+        if matches!(surface, MenuSurface::Batch) && !state.can_snooze {
+            items.retain(|item| item.id != "snooze");
+        }
         for item in &mut items {
             if calendar.is_none()
                 && item.id == "snooze"
@@ -788,6 +792,25 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
         .boxed_local()
     }
 
+    // The durable queue's optimistic delete hides the row before the RPC is sent.
+    fn batch_mutation_is_current(&self, key: &ThreadKey, session: u64, action: &Action) -> bool {
+        let snapshot = self.runtime.store().snapshot();
+        let Some(environment) = snapshot.environments.get(&key.environment) else {
+            return false;
+        };
+        environment.session.0 == session
+            && environment.shell.session.0 == session
+            && environment.shell.snapshot.as_ref().is_some_and(|shell| {
+                shell.threads.iter().any(|row| {
+                    row.id == key.thread
+                        && row.archived_at.is_none()
+                        && row.deleted_at.is_none()
+                        && (!matches!(action, Action::Lifecycle(ThreadLifecycleAction::Unpin))
+                            || row.pinned_at.as_ref().is_some_and(Option::is_some))
+                })
+            })
+    }
+
     pub fn perform_sidebar_batch(
         &self,
         keys: Vec<ThreadKey>,
@@ -810,6 +833,14 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
             };
             let targets = menu::batch_targets(&service.sidebar_batch_menus(&keys, None), &id)?;
             let settings = service.runtime.composer_preferences().snapshot();
+            if targets.is_empty() {
+                return Err(ClientError::Cancelled);
+            }
+            let sessions = targets
+                .iter()
+                .map(|key| service.session_generation(&key.environment))
+                .collect::<Option<Vec<_>>>()
+                .ok_or(ClientError::Cancelled)?;
             let count = targets.len();
             let confirmation = match id.as_str() {
                 "delete" if settings.confirm_thread_delete => Some((
@@ -829,9 +860,21 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
                     return Err(ClientError::Cancelled);
                 }
             }
-            let targets = menu::batch_targets(&service.sidebar_batch_menus(&targets, None), &id)?;
+            if targets.iter().zip(&sessions).any(|(key, session)| {
+                service.session_generation(&key.environment) != Some(*session)
+            }) {
+                return Err(ClientError::Cancelled);
+            }
+            let current = menu::batch_targets(&service.sidebar_batch_menus(&targets, None), &id)?;
+            if current != targets {
+                return Err(ClientError::Cancelled);
+            }
             let mut report = BatchReport::default();
-            for key in targets {
+            for (key, session) in targets.into_iter().zip(sessions) {
+                if service.session_generation(&key.environment) != Some(session) {
+                    report.failed.push((key, ClientError::Cancelled));
+                    continue;
+                }
                 match menu::batch_targets(
                     &service.sidebar_batch_menus(std::slice::from_ref(&key), None),
                     &id,
@@ -843,7 +886,12 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
                     }
                     Ok(_) => {}
                 }
-                match service.dispatch_action(key.clone(), action.clone(), Confirmation::Skip, true).await {
+                let confirmation = if matches!(id.as_str(), "delete" | "unpin") {
+                    Confirmation::SidebarBatch(session)
+                } else {
+                    Confirmation::Skip
+                };
+                match service.dispatch_action(key.clone(), action.clone(), confirmation, true).await {
                     Ok(()) => report.completed.push(key),
                     Err(error) => report.failed.push((key, error)),
                 }
@@ -951,12 +999,17 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
         let service = self.clone();
         async move {
             let from_archive = confirmation == Confirmation::ArchivePanel;
+            if let Confirmation::SidebarBatch(session) = confirmation
+                && !service.batch_mutation_is_current(&key, session, &action)
+            {
+                return Err(ClientError::Cancelled);
+            }
             let lookup_row = || if from_archive { service.archived_thread_shell(&key) } else { service.thread_shell(&key) };
             let row = lookup_row().ok_or_else(|| Self::refused("This thread is no longer available."))?;
             if service.unsupported(&key.environment,"orchestration.dispatchCommand") { return Err(ClientError::Unsupported("orchestration.dispatchCommand")); }
             if !matches!(action,Action::MarkRead|Action::MarkUnread) && !service.can_operate(&key) {return Err(ClientError::PermissionDenied{method:"orchestration.dispatchCommand".into()});}
             let confirmed_session = service.session_generation(&key.environment);
-            if confirmation != Confirmation::Skip {
+            if matches!(confirmation, Confirmation::Preferences | Confirmation::ArchivePanel) {
                 let settings = service.runtime.composer_preferences().snapshot();
                 let request = match &action {
                     Action::Delete if from_archive || settings.confirm_thread_delete => Some((format!("Delete thread \"{}\"?\nThis permanently clears conversation history for this thread.",row.title),true)),
@@ -1028,16 +1081,25 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
             let generation = service.runtime.store().snapshot().environments.get(&key.environment).map(|e| e.shell.generation).ok_or(ClientError::Disconnected)?;
             let undo = service.begin_thread_undo(&key,&action,&row,notices);
             let runtime = deletion.as_ref().map(|_| service.runtime.clone());
-            let still_valid = from_archive.then(|| {
-                let service = service.clone();
-                let key = key.clone();
-                let archived_at = row.archived_at.clone();
-                Box::new(move || {
-                    session == service.session_generation(&key.environment)
-                        && service.archived_thread_shell(&key)
-                            .is_some_and(|current| current.archived_at == archived_at)
-                }) as Box<dyn Fn() -> bool>
-            });
+            let still_valid: Option<Box<dyn Fn() -> bool>> = match confirmation {
+                Confirmation::ArchivePanel => {
+                    let service = service.clone();
+                    let key = key.clone();
+                    let archived_at = row.archived_at.clone();
+                    Some(Box::new(move || {
+                        session == service.session_generation(&key.environment)
+                            && service.archived_thread_shell(&key)
+                                .is_some_and(|current| current.archived_at == archived_at)
+                    }))
+                }
+                Confirmation::SidebarBatch(expected) => {
+                    let service = service.clone();
+                    let key = key.clone();
+                    let action = action.clone();
+                    Some(Box::new(move || service.batch_mutation_is_current(&key, expected, &action)))
+                }
+                _ => None,
+            };
             let delivery = async move {
                 let intent = Intent { key: key.clone(), action:action.clone(), now: WireDateTime(crate::time::iso_from_epoch_ms(service.platform.now_epoch_ms())), now_ms: service.platform.now_epoch_ms() };
                 let queue = service.queue(&key.environment);

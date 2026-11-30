@@ -343,18 +343,25 @@ fn source_notice_groups_contiguous_actions_claims_shortcut_and_expires() {
     config.environment.capabilities.thread_settlement = Some(true);
     c.store()
         .set_config(&environment("env"), generation, config);
-    for (index, id) in ["t1", "t2"].into_iter().enumerate() {
+    let targets = ["t1", "t2"]
+        .into_iter()
+        .map(|id| ThreadKey {
+            thread: thread(id),
+            ..key()
+        })
+        .collect::<Vec<_>>();
+    for sequence in [2, 3] {
         script(
             &h,
             "orchestration.dispatchCommand",
-            Ok(json!({"sequence":index+2})),
+            Ok(json!({"sequence":sequence})),
         );
-        h.run(service.settle_thread(ThreadKey {
-            environment: environment("env"),
-            thread: thread(id),
-        }))
-        .unwrap();
     }
+    let report = h
+        .run(service.perform_sidebar_batch(targets.clone(), "settle".into(), None))
+        .unwrap();
+    assert_eq!(report.completed, targets);
+    assert!(report.failed.is_empty());
     let notice = service.thread_undo_notice().unwrap();
     assert_eq!(notice.action, "Settled");
     assert_eq!(notice.count, 2);
@@ -392,6 +399,100 @@ fn source_notice_groups_contiguous_actions_claims_shortcut_and_expires() {
     assert!(service.thread_undo_notice().is_some());
     h.run(c.remove(&environment("env"))).unwrap();
     assert!(service.thread_undo_notice().is_none());
+}
+
+#[test]
+fn sidebar_batch_confirmation_cannot_delete_in_a_reconnected_session() {
+    use futures::{FutureExt, StreamExt};
+
+    let mut h = Harness::new("env");
+    let client = paired(&mut h);
+    let service = client.thread_actions();
+    let environment = environment("env");
+    let before = client.store().snapshot().environments[&environment].session;
+    let reconnecting = client.clone();
+    service.bind_confirmation(Rc::new(move |_, destructive| {
+        assert!(destructive);
+        let client = reconnecting.clone();
+        async move {
+            let key = key();
+            let mut changes = client.store().subscribe_environment(&key.environment);
+            client.reconnect(&key.environment).await?;
+            let actions = client.thread_actions();
+            while changes.next().await.is_some() {
+                let snapshot = client.store().snapshot();
+                let state = &snapshot.environments[&key.environment];
+                if state.session != before
+                    && state.shell.status == t3_client::types::SyncStatus::Live
+                    && actions.can_operate(&key)
+                    && actions.thread_shell(&key).is_some()
+                {
+                    return Ok(true);
+                }
+            }
+            Err(ClientError::Disconnected)
+        }
+        .boxed_local()
+    }));
+    let dispatch = "orchestration.dispatchCommand";
+    script(&h, dispatch, Ok(json!({"sequence": 2})));
+
+    let result = h.run(service.perform_sidebar_batch(vec![key()], "delete".into(), None));
+
+    assert_ne!(
+        client.store().snapshot().environments[&environment].session,
+        before
+    );
+    let calls = h.server().state.borrow();
+    assert!(
+        !calls.rpc_calls.iter().any(|(method, _)| method == dispatch),
+        "confirmation from the old session dispatched a delete",
+    );
+    assert!(matches!(result, Err(ClientError::Cancelled)));
+}
+
+#[test]
+fn sidebar_batch_confirmation_is_invalidated_when_any_target_disappears() {
+    use futures::FutureExt;
+
+    let mut h = Harness::new("env");
+    let client = paired(&mut h);
+    let service = client.thread_actions();
+    let environment = key().environment;
+    let session = client.store().snapshot().environments[&environment].session;
+    let install = |ids: &[&str], sequence| {
+        let mut snapshot = shell_snapshot(ids);
+        snapshot["snapshotSequence"] = json!(sequence);
+        serde_json::from_value(json!({"kind":"snapshot","snapshot":snapshot})).unwrap()
+    };
+    let removed = install(&["t1"], 3);
+    client
+        .store()
+        .apply_shell(&environment, session, vec![install(&["t1", "t2"], 2)]);
+    let store = client.store().clone();
+    service.bind_confirmation(Rc::new(move |message, _| {
+        assert!(message.contains("Delete 2 threads?"));
+        store.apply_shell(&environment, session, vec![removed.clone()]);
+        async { Ok(true) }.boxed_local()
+    }));
+    let dispatch = "orchestration.dispatchCommand";
+    script(&h, dispatch, Ok(json!({"sequence": 4})));
+    let second = ThreadKey {
+        thread: thread("t2"),
+        ..key()
+    };
+
+    let result = h.run(service.perform_sidebar_batch(vec![key(), second], "delete".into(), None));
+
+    assert!(
+        !h.server()
+            .state
+            .borrow()
+            .rpc_calls
+            .iter()
+            .any(|(method, _)| method == dispatch)
+    );
+    assert!(matches!(result, Err(ClientError::Cancelled)));
 }
 
 #[test]
