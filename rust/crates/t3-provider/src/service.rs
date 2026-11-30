@@ -6,7 +6,6 @@ use crate::{
 };
 use async_trait::async_trait;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
-use t3_contracts::log_safe::LogError as _;
 use t3_contracts::{
     provider_instance::ProviderInstanceId, rpc::WsServerRefreshProvidersPayload, server::*,
 };

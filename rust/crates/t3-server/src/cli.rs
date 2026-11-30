@@ -29,7 +29,7 @@ pub enum CliError {
     Unavailable(String),
     #[error(transparent)]
     Server(#[from] crate::Error),
-    #[error(transparent)]
+    #[error("{0}")]
     Io(#[from] std::io::Error),
 }
 impl CliError {

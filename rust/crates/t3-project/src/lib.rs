@@ -60,7 +60,7 @@ pub enum Error {
     Git(#[from] t3_git::GitError),
     #[error(transparent)]
     Config(#[from] t3_config::Error),
-    #[error(transparent)]
+    #[error("{0}")]
     Json(#[from] serde_json::Error),
     #[error("Project operation was cancelled")]
     Cancelled,
@@ -71,4 +71,28 @@ pub enum Error {
     },
     #[error("Project task failed: {0}")]
     Task(#[from] tokio::task::JoinError),
+}
+
+impl Error {
+    /// What a log line may say about this error: the variant, the static operation name, and the
+    /// rendering of the wrapped error; never a project id, a path or a message. The match is
+    /// exhaustive on purpose: a new variant must be classified before it is logged.
+    pub fn loggable(&self) -> t3_contracts::log_safe::LogText {
+        use t3_contracts::log_safe::{LogError as _, LogText, json_fact, task_failure};
+        LogText::new(match self {
+            Self::NotFound(_) => "project not found".to_owned(),
+            Self::Conflict { .. } => "workspace already belongs to a project".to_owned(),
+            Self::NotEmpty(_) => "project is not empty".to_owned(),
+            Self::Invalid(_) => "invalid project input".to_owned(),
+            Self::Unavailable(backend) => format!("required backend is unavailable ({backend})"),
+            Self::Orchestration(error) => error.loggable().to_string(),
+            Self::Workspace(error) => error.loggable().to_string(),
+            Self::Git(error) => error.loggable().to_string(),
+            Self::Config(error) => error.loggable().to_string(),
+            Self::Json(error) => json_fact(error),
+            Self::Cancelled => "project operation was cancelled".to_owned(),
+            Self::Operation { operation, .. } => format!("{operation} failed"),
+            Self::Task(error) => task_failure(error.is_panic()).to_owned(),
+        })
+    }
 }

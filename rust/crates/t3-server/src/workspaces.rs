@@ -16,7 +16,6 @@ mod authority {
         path::{Path, PathBuf},
         sync::Arc,
     };
-    use t3_contracts::log_safe::LogError as _;
     use t3_workspace::paths::{absolute, canonicalize, within};
 
     pub struct EnvironmentWorkspaces {

@@ -231,7 +231,7 @@ impl Launchers for FileLaunchers {
         // TypeScript treats closing an unreachable agent launcher as best effort.
         let Some(node) = self.node.resolve() else {
             tracing::warn!(
-                launcher,
+                launcher = %Path::new(launcher).display(),
                 cause = "Device automation requires Node.js",
                 "Could not end the agent-device session"
             );

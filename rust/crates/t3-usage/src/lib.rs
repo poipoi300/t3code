@@ -27,9 +27,9 @@ pub enum Error {
     InvalidWindow(String),
     #[error("Usage scan failed: {0}")]
     ScanFailed(String),
-    #[error(transparent)]
+    #[error("{0}")]
     Io(#[from] std::io::Error),
-    #[error(transparent)]
+    #[error("{0}")]
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Database(#[from] rusqlite::Error),

@@ -30,7 +30,7 @@ pub enum Error {
         "T3 Code cannot use the managed policy at {path}: {reason}. It will not start until an administrator fixes this."
     )]
     ManagedPolicy { path: String, reason: String },
-    #[error(transparent)]
+    #[error("{0}")]
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Watch(#[from] notify::Error),
@@ -39,6 +39,38 @@ pub enum Error {
     #[error("blocking configuration task failed: {0}")]
     Task(#[from] tokio::task::JoinError),
 }
+impl Error {
+    /// What a log line may say about this error: the variant, the operation T3 named, the JSON
+    /// category and position, the I/O kind, the watcher's closed error kind and the persistence
+    /// code; never a path, a detail or a message, which can quote a setting's value. The match is
+    /// exhaustive on purpose: a new variant must be classified before it is logged.
+    pub fn loggable(&self) -> t3_contracts::log_safe::LogText {
+        use t3_contracts::log_safe::{LogText, io_fact, json_fact, task_failure};
+        LogText::new(match self {
+            Self::Io {
+                operation, source, ..
+            } => format!("{operation} failed: {}", io_fact(source)),
+            Self::Invalid { .. } => "invalid configuration value".to_owned(),
+            Self::ManagedPolicy { .. } => "managed policy refused".to_owned(),
+            Self::Json(error) => json_fact(error),
+            Self::Watch(error) => format!(
+                "file watch failed: {}",
+                match &error.kind {
+                    notify::ErrorKind::Generic(_) => "generic".to_owned(),
+                    notify::ErrorKind::Io(io) => io_fact(io),
+                    notify::ErrorKind::PathNotFound => "path not found".to_owned(),
+                    notify::ErrorKind::WatchNotFound => "watch not found".to_owned(),
+                    notify::ErrorKind::InvalidConfig(_) =>
+                        "invalid watcher configuration".to_owned(),
+                    notify::ErrorKind::MaxFilesWatch => "watch limit reached".to_owned(),
+                }
+            ),
+            Self::Persistence(error) => error.loggable().to_string(),
+            Self::Task(error) => task_failure(error.is_panic()).to_owned(),
+        })
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 pub(crate) fn invalid(context: impl Into<String>, detail: impl Into<String>) -> Error {

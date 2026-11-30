@@ -29,7 +29,10 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use t3_contracts::usage::{USAGE_CONTRACT_VERSION, UsagePricing, UsageSummary, UsageSummaryInput};
+use t3_contracts::{
+    log_safe::LogError,
+    usage::{USAGE_CONTRACT_VERSION, UsagePricing, UsageSummary, UsageSummaryInput},
+};
 use tokio::sync::Mutex;
 
 pub const RATES_URL: &str =
@@ -254,7 +257,7 @@ impl UsageService {
                         Ok(())
                     })
                 {
-                    tracing::warn!(kind = ?error.kind(), "Usage rates cache write failed");
+                    tracing::warn!(error = %error.loggable(), "Usage rates cache write failed");
                 }
             })
             .await
@@ -1137,7 +1140,7 @@ fn persist(
     if let Err(error) = atomic_write(&config.state_dir.join(SCAN_CACHE_FILE_NAME), |w| {
         write_scan_cache(w, &state.cache, extra)
     }) {
-        tracing::warn!(kind = ?error.kind(), "Usage scan cache write failed");
+        tracing::warn!(error = %error.loggable(), "Usage scan cache write failed");
         return false;
     }
     if !cleaned.swap(true, Ordering::Relaxed) {
@@ -1211,7 +1214,7 @@ fn host_identity(config: &ServiceConfig) -> String {
         }
     })();
     if let Err(error) = publish {
-        tracing::warn!(kind = ?error.kind(), "Usage host identity could not be saved");
+        tracing::warn!(error = %error.loggable(), "Usage host identity could not be saved");
     }
     fs::read_to_string(path)
         .ok()

@@ -288,3 +288,44 @@ fn terminal_paths_and_pending_upload_sweep() {
     assert!(!pending.exists());
     assert!(!partial.exists());
 }
+
+/// The telemetry warnings are logged after the subscriber is installed, so they reach OTLP logs
+/// when an exporter is configured. They must name the variable and never quote its value: the
+/// log audit trusts them on that basis.
+#[test]
+fn telemetry_warnings_never_quote_the_environment_values() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut input = inputs(temp.path());
+    for (name, value) in [
+        ("T3CODE_OTEL_SDK_DISABLED", "SENTINEL-flag-4242"),
+        (
+            "OTEL_RESOURCE_ATTRIBUTES",
+            "SENTINEL-attributes-no-equals-4242",
+        ),
+        (
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+            "http://user:SENTINEL-url-4242@[not-an-ip",
+        ),
+        (
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+            "ftp://SENTINEL-scheme-4242.example",
+        ),
+        ("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "http://ok.example"),
+        ("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "SENTINEL-protocol-4242"),
+        ("OTEL_EXPORTER_OTLP_HEADERS", "SENTINEL-headers-4242"),
+    ] {
+        input.env.insert(name.to_owned(), value.to_owned());
+    }
+    let config = resolve_config(&input).unwrap();
+    let warnings = config.telemetry.warnings;
+    assert!(
+        warnings.len() >= 3,
+        "the hostile values must raise warnings: {warnings:?}"
+    );
+    for warning in &warnings {
+        assert!(
+            !warning.contains("SENTINEL"),
+            "a warning quoted an environment value: {warning}"
+        );
+    }
+}

@@ -15,7 +15,6 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
-use t3_contracts::log_safe::LogError as _;
 use t3_contracts::{
     base_schemas::{CommandId, ProjectId, ThreadId, TrimmedNonEmptyString},
     git::VcsCreateWorktreeInput,

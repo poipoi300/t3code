@@ -13,7 +13,6 @@ use std::{
     },
     time::Duration,
 };
-use t3_contracts::log_safe::LogError as _;
 use tokio::sync::watch;
 
 pub(crate) type Key = (String, String);
@@ -378,7 +377,7 @@ impl TerminalManager {
                     })
                     .await;
                     if let Err(error) = &result {
-                        tracing::error!(error = %error.loggable(), "terminal worker panicked");
+                        tracing::error!(error = %t3_contracts::log_safe::task_failure(error.is_panic()), "terminal worker panicked");
                     }
                     if let Ok(Err(error)) = &result {
                         tracing::warn!(error = %error.loggable(),"terminal background worker failed");

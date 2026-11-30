@@ -29,7 +29,7 @@ pub enum Error {
     Persistence(#[from] t3_persistence::Error),
     #[error(transparent)]
     Sqlite(#[from] t3_persistence::rusqlite::Error),
-    #[error(transparent)]
+    #[error("{0}")]
     Json(#[from] serde_json::Error),
     #[error("Schedule task not found: {0}")]
     NotFound(String),

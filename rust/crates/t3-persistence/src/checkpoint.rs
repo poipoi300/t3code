@@ -13,6 +13,8 @@ pub(crate) struct CheckpointWorker {
     sender: Option<mpsc::SyncSender<()>>,
     thread: Option<JoinHandle<()>>,
     warning: Arc<Mutex<Option<String>>>,
+    /// The log-safe form of the failure behind `warning`.
+    cause: Arc<Mutex<Option<String>>>,
 }
 
 impl CheckpointWorker {
@@ -37,6 +39,8 @@ impl CheckpointWorker {
         let (sender, receiver) = mpsc::sync_channel(1);
         let warning = Arc::new(Mutex::new(None));
         let error = warning.clone();
+        let cause = Arc::new(Mutex::new(None));
+        let failure = cause.clone();
         let path = path.to_owned();
         let thread = std::thread::Builder::new().name("sqlite-checkpoint".into()).spawn(move || {
             let run = || -> Result<()> {
@@ -61,6 +65,7 @@ impl CheckpointWorker {
                 Ok(())
             };
             if let Err(cause) = run() {
+                *failure.lock().unwrap_or_else(|error| error.into_inner()) = Some(cause.loggable().to_string());
                 *error.lock().unwrap_or_else(|error| error.into_inner()) = Some(format!("SQLite checkpoint worker unavailable; the writer checkpoints its own WAL: {cause}"));
             }
         })?;
@@ -68,6 +73,7 @@ impl CheckpointWorker {
             sender: Some(sender),
             thread: Some(thread),
             warning,
+            cause,
         })
     }
 
@@ -75,6 +81,13 @@ impl CheckpointWorker {
         if let Some(sender) = &self.sender {
             let _ = sender.try_send(());
         }
+    }
+
+    pub(crate) fn cause(&self) -> Option<String> {
+        self.cause
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     pub(crate) fn warning(&self) -> Option<String> {
@@ -108,4 +121,25 @@ pub(crate) fn check(connection: &Connection, force: bool) -> Result<bool> {
         state = frames()?;
     }
     Ok(state.0 > state.1 && (!force || state.1 > before.1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A worker that cannot open the database records the failure twice: SQLite's own text for the
+    /// legacy warning (which quotes the path), and the log-safe cause `Database::degradations` logs.
+    #[test]
+    fn a_failed_worker_keeps_a_cause_that_names_the_code_and_not_the_path() {
+        let path = Path::new("/nonexistent-t3-dir/a harmless example sentence/db.sqlite");
+        let worker = CheckpointWorker::start(path).unwrap();
+        worker.notify();
+        let (warning, cause) = (worker.warning.clone(), worker.cause.clone());
+        // Dropping the worker joins its thread, so both are set by now.
+        drop(worker);
+        let warning = warning.lock().unwrap().clone().unwrap();
+        let cause = cause.lock().unwrap().clone().unwrap();
+        assert!(warning.contains("a harmless example sentence"), "{warning}");
+        assert_eq!(cause, "SQLite error CannotOpen");
+    }
 }

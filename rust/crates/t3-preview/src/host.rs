@@ -8,7 +8,6 @@ use crate::{
     installer::{ManagedBrowserDriver, PreviewBrowser, UnavailableBrowserDriver},
 };
 use std::{path::PathBuf, sync::Arc, time::Duration};
-use t3_contracts::log_safe::LogError as _;
 
 /// Anchor module lookup at the installed server package, never a project or desktop cwd.
 #[derive(Clone, Debug)]

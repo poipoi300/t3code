@@ -82,9 +82,9 @@ pub enum Error {
     Persistence(#[from] t3_persistence::Error),
     #[error(transparent)]
     Sql(#[from] t3_persistence::rusqlite::Error),
-    #[error(transparent)]
+    #[error("{0}")]
     Json(#[from] serde_json::Error),
-    #[error(transparent)]
+    #[error("{0}")]
     Io(#[from] std::io::Error),
     #[error("invalid persisted {entity}: {detail}")]
     Decode {
@@ -160,16 +160,14 @@ impl Error {
 /// How a background task ended badly, without the panic message: a panic's text is whatever the
 /// panicking code formatted, which can quote a stored value.
 pub fn task_failure(error: &tokio::task::JoinError) -> &'static str {
-    if error.is_panic() {
-        "the task panicked"
-    } else {
-        "the task was cancelled"
-    }
+    t3_contracts::log_safe::task_failure(error.is_panic())
 }
 
 /// The log-safe rendering of an [`Error`]; see [`Error::loggable`]. The match is exhaustive on
 /// purpose: a new variant must be classified before it can be logged.
 pub struct Loggable<'a>(&'a Error);
+
+impl t3_contracts::log_safe::LogSafe for Loggable<'_> {}
 
 fn sql(
     error: &t3_persistence::rusqlite::Error,

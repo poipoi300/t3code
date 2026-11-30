@@ -74,6 +74,17 @@ struct Inner {
     writer: Mutex<Connection>,
     reader_warning: Option<String>,
     checkpoint_warning: Option<String>,
+    /// The log-safe forms of the failures behind the two warnings.
+    reader_cause: Option<String>,
+    checkpoint_cause: Option<String>,
+}
+
+/// A fallback the database chose when it opened, in a form a log line may carry: the subsystem
+/// and the failure's kind or SQLite result code, never the message the warnings quote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Degradation {
+    pub subsystem: &'static str,
+    pub cause: String,
 }
 
 #[derive(Clone)]
@@ -105,23 +116,25 @@ impl Database {
             std::fs::create_dir_all(parent)?;
         }
         let mut writer = Connection::open(path)?;
-        let (checkpoint, checkpoint_warning) = if !memory && rusqlite::version_number() >= 3_051_000
+        let (checkpoint, checkpoint_warning, checkpoint_cause) = if !memory
+            && rusqlite::version_number() >= 3_051_000
         {
             match checkpoint::CheckpointWorker::start(path) {
                 Ok(worker) => {
                     // Match nodeSqliteClient's worker backstop before Sqlite.ts's ordered setup.
                     writer.execute_batch("PRAGMA wal_autocheckpoint = 10000;")?;
-                    (Some(worker), None)
+                    (Some(worker), None, None)
                 }
                 Err(error) => (
                     None,
                     Some(format!(
                         "SQLite checkpoint worker unavailable; the writer checkpoints its own WAL: {error}"
                     )),
+                    Some(t3_contracts::log_safe::io_fact(&error)),
                 ),
             }
         } else {
-            (None, None)
+            (None, None, None)
         };
         setup(&writer)?;
         {
@@ -154,8 +167,8 @@ impl Database {
             }
             Ok(readers)
         };
-        let (readers, reader_warning) = if memory || options.readers == 0 {
-            (None, None)
+        let (readers, reader_warning, reader_cause) = if memory || options.readers == 0 {
+            (None, None, None)
         } else {
             match readers() {
                 Ok(readers) => (
@@ -164,12 +177,14 @@ impl Database {
                         ready: Condvar::new(),
                     }),
                     None,
+                    None,
                 ),
                 Err(error) => (
                     None,
                     Some(format!(
                         "SQLite reader worker unavailable; reads use the writer: {error}"
                     )),
+                    Some(error.loggable().to_string()),
                 ),
             }
         };
@@ -181,6 +196,8 @@ impl Database {
             readers,
             reader_warning,
             checkpoint_warning,
+            reader_cause,
+            checkpoint_cause,
         })))
     }
 
@@ -195,6 +212,32 @@ impl Database {
                 .as_ref()
                 .and_then(checkpoint::CheckpointWorker::warning)
         })
+    }
+
+    /// The fallbacks the database chose, each with the kind of failure behind it; empty when
+    /// healthy. [`Self::reader_warning`] and [`Self::checkpoint_warning`] carry the same facts as
+    /// SQLite's and the file system's own text, which can quote paths and values.
+    pub fn degradations(&self) -> Vec<Degradation> {
+        let mut found = Vec::new();
+        if let Some(cause) = &self.0.reader_cause {
+            found.push(Degradation {
+                subsystem: "reader connections",
+                cause: cause.clone(),
+            });
+        }
+        let checkpoint = self.0.checkpoint_cause.clone().or_else(|| {
+            self.0
+                .checkpoint
+                .as_ref()
+                .and_then(checkpoint::CheckpointWorker::cause)
+        });
+        if let Some(cause) = checkpoint {
+            found.push(Degradation {
+                subsystem: "checkpoint worker",
+                cause,
+            });
+        }
+        found
     }
 
     pub fn with_writer<T>(

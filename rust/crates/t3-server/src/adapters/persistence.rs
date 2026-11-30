@@ -6,10 +6,14 @@ pub async fn open(path: std::path::PathBuf) -> crate::Result<Database> {
     let database = tokio::task::spawn_blocking(move || Database::open_v2(path, Default::default()))
         .await?
         .map_err(service_error)?;
-    // The warnings are SQLite and file-system error text, which can quote paths and values.
-    let degraded = warnings(&database).len();
-    if degraded > 0 {
-        tracing::warn!(warnings = degraded, "database opened in a degraded mode");
+    // `warnings` is SQLite and file-system error text, which can quote paths and values, so the
+    // log names the subsystem and the kind of failure `degradations` reduced it to.
+    for degradation in database.degradations() {
+        tracing::warn!(
+            subsystem = degradation.subsystem,
+            cause = %degradation.cause,
+            "database opened in a degraded mode"
+        );
     }
     Ok(database)
 }

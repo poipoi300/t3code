@@ -5,7 +5,6 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
 };
-use t3_contracts::log_safe::LogError as _;
 use t3_contracts::{
     base_schemas::{CommandId, EventId, ProjectId},
     orchestration_project::OrchestrationProjectShell,

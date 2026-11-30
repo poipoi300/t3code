@@ -6,7 +6,6 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-use t3_contracts::log_safe::LogError as _;
 
 pub const REDACTED: &str = "••••••";
 fn encode(s: &str) -> String {

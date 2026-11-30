@@ -7,7 +7,7 @@ use axum::{
 use serde_json::Value;
 use std::hash::{BuildHasher, Hasher};
 use t3_auth::Error;
-use t3_contracts::log_safe::LogError as _;
+use t3_contracts::log_safe::{LogError as _, LogSafe};
 use t3_contracts::{
     base_schemas::TrimmedNonEmptyString,
     environment_http::{self as h, EnvironmentInternalErrorReason as Internal},
@@ -36,17 +36,16 @@ impl ApiError {
         Self::internal_because(reason, None)
     }
     /// `failEnvironmentInternal`: the trace id the client receives is logged with the reason
-    /// and the cause, so an operator can find the failure a user reports.
-    pub fn internal_because(
-        reason: Internal,
-        cause: Option<&(dyn std::error::Error + 'static)>,
-    ) -> Self {
+    /// and the cause, so an operator can find the failure a user reports. The cause is already
+    /// redacted (`source.loggable()`), so it keeps the error's own classification instead of
+    /// being coerced to `dyn Error`, and nothing it carried can be quoted here.
+    pub fn internal_because(reason: Internal, cause: Option<&dyn LogSafe>) -> Self {
         let trace_id = trace_id();
         match cause {
             Some(cause) => tracing::error!(
                 ?reason,
                 trace_id = %trace_id.0,
-                cause = %cause.loggable(),
+                cause = %cause,
                 "environment api operation failed"
             ),
             None => tracing::error!(
@@ -146,7 +145,7 @@ impl ApiError {
                     },
                 )
             }
-            other => Self::internal_because(internal, Some(&other)),
+            other => Self::internal_because(internal, Some(&other.loggable())),
         }
     }
     pub fn dpop_failed(&self) -> bool {
@@ -234,7 +233,7 @@ mod tests {
         let _guard = tracing::subscriber::set_default(logged.clone());
         let cause = serde_json::from_value::<bool>(serde_json::json!(STORED)).unwrap_err();
         assert!(cause.to_string().contains(STORED));
-        let error = ApiError::internal_because(Internal::InternalError, Some(&cause));
+        let error = ApiError::internal_because(Internal::InternalError, Some(&cause.loggable()));
         assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
         let lines = logged.0.lock().unwrap().clone();
         assert_eq!(lines.len(), 1, "{lines:?}");
@@ -243,6 +242,40 @@ mod tests {
             "stored text reached the log: {lines:?}"
         );
         assert!(lines[0].contains("JSON data error"), "{lines:?}");
+    }
+
+    /// The review's live finding on the production path: `HttpReadError::Internal` carries a
+    /// `t3_orchestration::Error`, and coercing it to `&dyn Error` logged `cause="dyn Error"`
+    /// for every failure. The cause now arrives redacted, with the error's own classification.
+    #[test]
+    fn an_orchestration_failure_logs_its_real_cause_class_not_dyn_error() {
+        const STORED: &str = "benign stored review sentence";
+        let json = serde_json::from_value::<bool>(serde_json::json!(STORED)).unwrap_err();
+        let syntax = serde_json::from_str::<Value>("{\n  oops").unwrap_err();
+        let io = std::io::Error::from(std::io::ErrorKind::NotFound);
+        for (cause, expected) in [
+            (
+                t3_orchestration::error::Error::Json(json),
+                "JSON data error",
+            ),
+            (
+                t3_orchestration::error::Error::Json(syntax),
+                "JSON syntax error at line 2 column 3",
+            ),
+            (
+                t3_orchestration::error::Error::Io(io),
+                "I/O error (entity not found)",
+            ),
+        ] {
+            let logged = Logged::default();
+            let _guard = tracing::subscriber::set_default(logged.clone());
+            ApiError::internal_because(Internal::InternalError, Some(&cause.loggable()));
+            let lines = logged.0.lock().unwrap().clone();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].contains(expected), "{expected}: {lines:?}");
+            assert!(!lines[0].contains("dyn Error"), "{lines:?}");
+            assert!(!lines[0].contains(STORED), "{lines:?}");
+        }
     }
 
     #[test]

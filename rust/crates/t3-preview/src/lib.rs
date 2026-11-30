@@ -69,6 +69,30 @@ fn invalid_url_message(reason: &str, length: usize, protocol: Option<&str>) -> S
 }
 
 impl Error {
+    /// What a log line may say about this error: the variant and the closed reasons it carries,
+    /// never a URL, a message, a tab id or the driver's own text (`Operation`, `Io`, `Timeout`
+    /// and `InvalidInput` wrap strings that can quote a page). The match is exhaustive on
+    /// purpose: a new variant must be classified before it is logged.
+    pub fn loggable(&self) -> t3_contracts::log_safe::LogText {
+        use t3_contracts::log_safe::LogText;
+        LogText::new(match self {
+            Self::Mcp(_) => "MCP error".to_owned(),
+            Self::InvalidUrl { input_length, .. } => {
+                format!("invalid preview URL ({input_length} characters)")
+            }
+            Self::NodeRequired => "Node.js and playwright-core are required".to_owned(),
+            Self::TabNotFound => "preview tab not found".to_owned(),
+            Self::ControlRequired => "server control required".to_owned(),
+            Self::Control(reason) => format!("browser control changed ({reason:?})"),
+            Self::Operation { .. } => "preview operation failed".to_owned(),
+            Self::Timeout(_) => "preview operation timed out".to_owned(),
+            Self::Disconnected => "browser driver disconnected".to_owned(),
+            Self::Io(_) => "browser driver I/O failed".to_owned(),
+            Self::InvalidInput(_) => "invalid preview input".to_owned(),
+            Self::Stop(reason) => format!("could not stop local server ({reason:?})"),
+        })
+    }
+
     pub fn operation(tag: &str, message: impl Into<String>) -> Self {
         Self::Operation {
             tag: tag.into(),

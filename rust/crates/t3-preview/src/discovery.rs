@@ -9,7 +9,6 @@ use std::{
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
-use t3_contracts::log_safe::LogError as _;
 use t3_contracts::preview::*;
 use tokio::{sync::mpsc, time::Instant};
 use tokio_util::sync::CancellationToken;

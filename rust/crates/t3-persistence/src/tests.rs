@@ -1564,3 +1564,53 @@ fn incomplete_backup_has_a_specific_error_instead_of_invalid_query() {
         Err(Error::IncompleteBackup)
     ));
 }
+
+/// The review's catalogue: a database that opened degraded logged only `warnings = 1`, hiding
+/// which subsystem fell back and why. `degradations` names both without the warnings' text,
+/// which quotes the path.
+#[test]
+fn degradations_name_the_subsystem_and_the_kind_of_failure() {
+    use std::sync::Mutex;
+    let healthy = Database(Arc::new(crate::Inner {
+        checkpoint: None,
+        readers: None,
+        writer: Mutex::new(Connection::open_in_memory().unwrap()),
+        reader_warning: None,
+        checkpoint_warning: None,
+        reader_cause: None,
+        checkpoint_cause: None,
+    }));
+    assert!(healthy.degradations().is_empty());
+    let io = std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "a harmless example sentence",
+    );
+    let degraded = Database(Arc::new(crate::Inner {
+        checkpoint: None,
+        readers: None,
+        writer: Mutex::new(Connection::open_in_memory().unwrap()),
+        reader_warning: Some(
+            "SQLite reader worker unavailable: a harmless example sentence".into(),
+        ),
+        checkpoint_warning: Some(format!("SQLite checkpoint worker unavailable: {io}")),
+        reader_cause: Some(
+            Error::ReaderWithoutWal("delete".into())
+                .loggable()
+                .to_string(),
+        ),
+        checkpoint_cause: Some(t3_contracts::log_safe::io_fact(&io)),
+    }));
+    assert_eq!(
+        degraded.degradations(),
+        vec![
+            crate::Degradation {
+                subsystem: "reader connections",
+                cause: "reader connection is not in WAL mode".into()
+            },
+            crate::Degradation {
+                subsystem: "checkpoint worker",
+                cause: "I/O error (permission denied)".into()
+            },
+        ]
+    );
+}

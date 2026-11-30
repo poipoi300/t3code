@@ -20,7 +20,7 @@ pub enum Error {
         entity: &'static str,
         detail: String,
     },
-    #[error(transparent)]
+    #[error("{0}")]
     Json(#[from] serde_json::Error),
 }
 pub type Result<T> = std::result::Result<T, Error>;

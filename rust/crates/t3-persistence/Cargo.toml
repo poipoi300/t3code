@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+t3-contracts = { path = "../t3-contracts" }
 rusqlite = { version = "0.40", features = ["bundled", "backup"] }
 thiserror = "2"
 tempfile = "3"

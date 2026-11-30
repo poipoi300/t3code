@@ -24,7 +24,7 @@ pub enum Error {
     #[cfg(feature = "local-services")]
     #[error(transparent)]
     Bootstrap(#[from] cli::bootstrap::BootstrapError),
-    #[error(transparent)]
+    #[error("{0}")]
     Io(#[from] std::io::Error),
     #[error("service startup or shutdown failed: {0}")]
     Service(String),

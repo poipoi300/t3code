@@ -80,11 +80,12 @@ impl LaunchingBackend {
 }
 
 /// The run's recorded error, as TypeScript's `errorMessage` renders the launch failure.
-fn launch_failure(command_id: &str, error: &OrchestrationError) -> Error {
+fn launch_failure(command_id: &CommandId, error: &OrchestrationError) -> Error {
     match error {
         OrchestrationError::Service { operation, .. } if LAUNCH_OPERATIONS.contains(operation) => {
             Error::Dispatch(format!(
-                "Thread launch {command_id} failed during {operation}."
+                "Thread launch {} failed during {operation}.",
+                command_id.0
             ))
         }
         OrchestrationError::Service {
@@ -92,8 +93,8 @@ fn launch_failure(command_id: &str, error: &OrchestrationError) -> Error {
             detail,
         } => Error::Dispatch(detail.clone()),
         error => {
-            tracing::warn!(error = %error.loggable(), command_id, "scheduled thread launch failed");
-            Error::Dispatch(format!("Thread launch {command_id} failed."))
+            tracing::warn!(error = %error.loggable(), command_id = %command_id.0, "scheduled thread launch failed");
+            Error::Dispatch(format!("Thread launch {} failed.", command_id.0))
         }
     }
 }
@@ -168,7 +169,7 @@ impl Orchestration for LaunchingBackend {
                 delegated_from: None,
             })
             .await
-            .map_err(|error| launch_failure(&request.command_id, &error))?;
+            .map_err(|error| launch_failure(&CommandId(request.command_id.clone()), &error))?;
         Ok(DispatchReceipt {
             thread_id: launched.thread_id,
         })

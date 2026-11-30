@@ -1,7 +1,6 @@
 //! Package A: `projectClone.{start, cancel, retry}` and `subscribeProjectClones` over the project
 //! service's clone tracker, whose backend is the forge registry's (`adapters/forge.rs`).
 use crate::{registry::HandlerRegistry, services::Domains};
-use t3_contracts::log_safe::LogError as _;
 use t3_contracts::rpc::*;
 
 #[cfg(all(feature = "project", feature = "forge"))]

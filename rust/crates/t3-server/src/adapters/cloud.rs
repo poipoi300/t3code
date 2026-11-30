@@ -16,7 +16,6 @@ use t3_cloud::{
     relay_client::{NativeDownload, NativeProbe, RelayClient, RelayClientOptions, pinned_asset},
     store::SecretStore,
 };
-use t3_contracts::log_safe::LogError as _;
 
 pub use t3_cloud::Error as CloudError;
 

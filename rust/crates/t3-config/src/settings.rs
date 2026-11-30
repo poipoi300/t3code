@@ -4,7 +4,6 @@ use crate::{
 };
 use serde_json::{Map, Value, json};
 use std::{path::PathBuf, sync::Arc};
-use t3_contracts::log_safe::LogError as _;
 use t3_contracts::{
     provider_instance::ProviderInstanceMutation,
     settings::{ServerSettings, ServerSettingsPatch},

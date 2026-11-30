@@ -5712,6 +5712,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sysinfo 0.37.2",
+ "t3-contracts",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

@@ -6,7 +6,6 @@
 //! Nothing a client or a forge sends becomes part of the command.
 use std::{path::Path, sync::Arc};
 use t3_contracts::base_schemas::ThreadId;
-use t3_contracts::log_safe::LogError as _;
 use t3_project::scripts::{ProjectSetupScriptRunner, SetupScriptInput};
 use t3_workspace::scripts::{RunScriptResult, ScriptRunner, ScriptTrigger};
 

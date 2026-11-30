@@ -183,16 +183,3 @@ pub fn normalize_model_metric_label(model: Option<&str>) -> Option<&'static str>
         "other"
     })
 }
-pub fn report_defect(tag: &str) {
-    let tag = if tag.len() <= 128
-        && !tag.is_empty()
-        && tag
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"._:/-".contains(&c))
-    {
-        tag
-    } else {
-        "UnknownError"
-    };
-    tracing::error!(error_tag = tag, "Unhandled defect");
-}

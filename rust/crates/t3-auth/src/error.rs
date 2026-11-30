@@ -63,7 +63,7 @@ pub enum Error {
     InvalidSigningKey,
     #[error("Failed to generate random bytes: {0}")]
     Random(String),
-    #[error(transparent)]
+    #[error("{0}")]
     Json(#[from] serde_json::Error),
     #[error("Invalid date: {0}")]
     Date(String),

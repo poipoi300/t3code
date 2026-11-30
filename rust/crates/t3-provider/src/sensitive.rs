@@ -91,4 +91,13 @@ pub enum ServiceError {
     ActivatingPlugins,
 }
 
+impl ServiceError {
+    /// The variant's name. The enum is closed and carries no data, so this is a fixed vocabulary
+    /// (the same category `diagnostics` logs), where the blanket rendering would print only the
+    /// type's name.
+    pub fn loggable(&self) -> t3_contracts::log_safe::LogText {
+        t3_contracts::log_safe::LogText::new(format!("{self:?}"))
+    }
+}
+
 pub type ServiceResult<T> = Result<T, ServiceError>;

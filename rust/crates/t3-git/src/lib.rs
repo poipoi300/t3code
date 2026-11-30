@@ -10,6 +10,8 @@ mod core;
 mod diagnostics;
 mod diff;
 mod followups;
+#[cfg(test)]
+mod loggable_tests;
 mod progress;
 mod registry;
 mod remotes;
@@ -92,6 +94,80 @@ pub enum GitError {
     /// The launch guard of [`ExecuteOptions::before_launch`] refused; no process was started.
     #[error("Git was not launched: {0}")]
     LaunchRefused(&'static str),
+}
+impl GitError {
+    /// What a log line may say about this error: the variant, the exit status, the classified
+    /// failure kind or reason, byte counts and the launch guard's fixed reason; never stderr,
+    /// arguments, a path or a message (Git quotes refs, remotes and file names).
+    /// The match is exhaustive on purpose: a new variant must be classified before it is logged.
+    pub fn loggable(&self) -> t3_contracts::log_safe::LogText {
+        use t3_contracts::{
+            log_safe::{LogText, io_fact},
+            vcs::VcsError,
+        };
+        LogText::new(match self {
+            Self::Vcs(failure) => format!(
+                "Git VCS failure ({})",
+                match &failure.error {
+                    VcsError::Spawn(_) => "spawn".to_owned(),
+                    VcsError::Exit(exit) => format!(
+                        "exit, {}",
+                        match exit.failure_kind.clone().flatten() {
+                            Some(kind) => format!("{kind:?}"),
+                            None => "unclassified".to_owned(),
+                        }
+                    ),
+                    VcsError::Timeout(_) => "timeout".to_owned(),
+                    VcsError::StdinWrite(_) => "stdin write".to_owned(),
+                    VcsError::OutputRead(_) => "output read".to_owned(),
+                    VcsError::OutputLimit(_) => "output limit".to_owned(),
+                    VcsError::MissingExitCode(_) => "missing exit code".to_owned(),
+                    VcsError::RepositoryDetection(_) => "repository detection".to_owned(),
+                    VcsError::UnsupportedOperation(_) => "unsupported operation".to_owned(),
+                }
+            ),
+            Self::Command(command) => format!(
+                "Git command failed (exit {:?}, reason {:?}, {} argument(s), {} stdout and {} stderr byte(s))",
+                command.exit_code,
+                command.reason,
+                command.argument_count,
+                command.stdout_length,
+                command.stderr_length
+            ),
+            Self::Process(error) => match error {
+                ProcessError::NotFound { .. } => "Git executable not found".to_owned(),
+                ProcessError::Spawn { source, .. } => {
+                    format!("Git could not be started: {}", io_fact(source))
+                }
+                ProcessError::Io { stream, source } => {
+                    format!("Git {stream} failed: {}", io_fact(source))
+                }
+                ProcessError::NonZeroExit { code, .. } => format!("Git exited with {code:?}"),
+                ProcessError::Timeout { timeout } => {
+                    format!("Git timed out after {} ms", timeout.as_millis())
+                }
+                ProcessError::Cancelled => "Git was cancelled".to_owned(),
+                ProcessError::OutputLimit {
+                    stream,
+                    max_bytes,
+                    observed_bytes,
+                } => format!("Git {stream} produced {observed_bytes} bytes, over {max_bytes}"),
+            },
+            Self::Exit { code, stderr } => {
+                format!("Git exited with {code:?} ({} stderr byte(s))", stderr.len())
+            }
+            Self::Io(error) => format!("Git filesystem operation failed: {}", io_fact(error)),
+            Self::InvalidOutput(_) => "invalid Git output".to_owned(),
+            Self::Unsupported(_) => "unsupported checkpoint".to_owned(),
+            Self::UnsafeRestore(_) => "unsafe restore".to_owned(),
+            Self::RepositoryChanged { detail, .. } => {
+                format!("repository identity changed ({detail})")
+            }
+            Self::InvalidArgument(_) => "invalid Git argument".to_owned(),
+            Self::Unavailable(_) => "checkpoint range is unavailable".to_owned(),
+            Self::LaunchRefused(reason) => format!("Git was not launched ({reason})"),
+        })
+    }
 }
 impl From<CommandError> for GitError {
     fn from(error: CommandError) -> Self {

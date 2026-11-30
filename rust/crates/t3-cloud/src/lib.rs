@@ -75,6 +75,50 @@ pub enum Error {
     Io,
 }
 
+impl Error {
+    /// What a log line may say about this error. Every variant is a closed classification, so the
+    /// log names the variant and the closed reason, status or code it carries (the rejection, the
+    /// managed endpoint's status, the peer's failure code, the guest failure), never a message.
+    /// The match is exhaustive on purpose: a new variant must be classified before it is logged.
+    pub fn loggable(&self) -> t3_contracts::log_safe::LogText {
+        use t3_contracts::log_safe::LogText;
+        LogText::new(match self {
+            Self::Remote {
+                rejection,
+                retry_after_ms,
+            } => match retry_after_ms {
+                Some(ms) => format!("remote request failed ({rejection:?}, retry after {ms} ms)"),
+                None => format!("remote request failed ({rejection:?})"),
+            },
+            // `Failed` carries the connector's own text, so only the state is named.
+            Self::EndpointUnavailable { status } => format!(
+                "managed endpoint is unavailable ({})",
+                match status {
+                    managed::EndpointStatus::Disabled => "disabled",
+                    managed::EndpointStatus::Running { .. } => "running",
+                    managed::EndpointStatus::Failed { .. } => "failed",
+                    managed::EndpointStatus::Unsupported { .. } => "unsupported",
+                }
+            ),
+            Self::Configuration => "invalid remote configuration".to_owned(),
+            Self::Proof => "remote proof rejected".to_owned(),
+            Self::Replay => "remote proof replayed".to_owned(),
+            Self::Storage => "secret storage operation failed".to_owned(),
+            Self::Protocol => "remote response has an invalid shape".to_owned(),
+            Self::PeerFailure { code } => format!("remote MCP call refused ({code:?})"),
+            Self::NotLinked => "environment is not linked".to_owned(),
+            Self::Superseded => "remote operation was superseded".to_owned(),
+            Self::Disabled => "remote operation is disabled".to_owned(),
+            Self::Identity => "remote identity or capabilities do not match".to_owned(),
+            Self::Expired => "remote credential expired".to_owned(),
+            Self::LoginRequired => "cloud authorization must be renewed".to_owned(),
+            Self::Guest(failure) => format!("guest access rejected ({failure:?})"),
+            Self::Process => "owned connector process failed".to_owned(),
+            Self::Io => "connection I/O failed".to_owned(),
+        })
+    }
+}
+
 /// Explicit exposure is required at serialization or transport boundaries.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(transparent)]
