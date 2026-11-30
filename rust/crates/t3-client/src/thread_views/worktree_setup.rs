@@ -165,6 +165,8 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
             let mut sent: Option<WorktreeSetupView> = None;
             let mut was_preparing = false;
             let mut preparation_ended = false;
+            // The current tracker subscription ended cleanly; it can never answer again.
+            let mut tracker_ended = false;
             loop {
                 let facts = thread_facts(&runtime, &key);
                 let enabled = facts.setup_enabled();
@@ -189,6 +191,7 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
                 // answers, or the Failed/Cancelled card would be lost with the subscription.
                 let awaiting_terminal = preparation_ended
                     && frames.is_some()
+                    && !tracker_ended
                     && held.as_ref().is_some_and(|held| {
                         held.frame.is_some()
                             && held.snapshot.phase == WorktreeSetupPhase::Running
@@ -198,6 +201,7 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
                     TrackedSetup::retain_settled(&mut held);
                 }
                 if enabled && frames.is_none() {
+                    tracker_ended = false;
                     let input = WorktreeSetupSubscribeInput {
                         thread_id: key.thread.clone(),
                     };
@@ -313,15 +317,13 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
                     {
                         TrackedSetup::retain_settled(&mut held);
                     }
-                    // A tracker that ends without a terminal frame while preparation is over
-                    // will never answer: drop the Running card and the dead subscription so a
+                    // A tracker that ended cleanly will never answer. Once preparation is over
+                    // the next pass drops the Running card and the dead subscription, so a
                     // later worktree can subscribe again.
                     Some(Some(Ok((session, TrackerFrame::Ended))))
-                        if awaiting_terminal
-                            && store.session_is_current(&key.environment, session) =>
+                        if store.session_is_current(&key.environment, session) =>
                     {
-                        TrackedSetup::retain_settled(&mut held);
-                        frames = None;
+                        tracker_ended = true;
                     }
                     Some(None) => frames = None,
                     _ => {}

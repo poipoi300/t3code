@@ -789,6 +789,55 @@ fn a_tracker_that_ends_without_answering_releases_the_wait() {
 }
 
 #[test]
+fn a_tracker_that_ended_before_preparation_ends_does_not_start_a_wait() {
+    for same_batch in [false, true] {
+        let mut h = Harness::new("env");
+        let (runtime, server) = setup(&mut h);
+        let mut preparing = json!({"status":"preparing","latestRunStartedAt":null,
+            "activityRunStatus":"preparing","activityRunStartedAt":NOW});
+        preparing["worktreePath"] = Value::Null;
+        update_setup_shell(&runtime, preparing);
+        let mut watch = runtime.worktree_setup().watch(key("t1"));
+        h.settle();
+        watch.next().now_or_never().unwrap().unwrap();
+        let stream = server.setup_streams.borrow()[0].clone();
+        stream.unbounded_send(snapshot("running", 4)).unwrap();
+        h.settle();
+        watch.next().now_or_never().unwrap().unwrap();
+        stream.close_channel();
+        if !same_batch {
+            h.settle();
+        }
+        update_setup_shell(
+            &runtime,
+            json!({"worktreePath":null,"status":"interrupted","latestRunStartedAt":null,
+                "activityRunStatus":null,"activityRunStartedAt":null}),
+        );
+        h.settle();
+        let mut last = None;
+        while let Some(Some(view)) = watch.next().now_or_never() {
+            last = Some(view);
+        }
+        assert!(
+            last.expect("the Running card clears").snapshot.is_none(),
+            "an ended tracker cannot finish the card (same batch: {same_batch})"
+        );
+        update_setup_shell(
+            &runtime,
+            json!({"worktreePath":"/repo/.t3/worktrees/feature","status":"preparing",
+                "latestRunStartedAt":null,"activityRunStatus":"preparing",
+                "activityRunStartedAt":NOW}),
+        );
+        h.settle();
+        assert_eq!(
+            server.setup_streams.borrow().len(),
+            2,
+            "a later worktree subscribes again (same batch: {same_batch})"
+        );
+    }
+}
+
+#[test]
 fn cancel_answers_the_server_result_keeps_failures_typed_and_skips_finished_setups() {
     let mut h = Harness::new("env");
     let (runtime, server) = setup(&mut h);
