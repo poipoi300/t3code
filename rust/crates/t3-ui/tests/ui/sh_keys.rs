@@ -231,7 +231,8 @@ fn raw_event_adapter_preserves_physical_identity_repeats_and_releases() {
     raw.modifiers.cmd = false;
     raw.modifiers.ctrl = true;
     raw.modifiers.alt = true;
-    assert!(t3_ui::keys::bindings::client_event(&raw, true, false).alt_graph);
+    // No layout base or AltGraph state accompanies this transition.
+    assert!(!t3_ui::keys::bindings::client_event(&raw, true, false).alt_graph);
 
     raw.key = "8".into();
     assert!(!t3_ui::keys::bindings::client_event(&raw, true, false).alt_graph);

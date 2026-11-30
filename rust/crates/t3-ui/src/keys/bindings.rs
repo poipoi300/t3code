@@ -113,6 +113,7 @@ pub struct KeyContext {
     pub values: Signal<MatchContext>,
     pub selection_collapsed: Signal<Option<bool>>,
     pub modifiers: Signal<ModifierState>,
+    alt_graph: Signal<bool>,
     pub modifiers_outside_editable: Signal<ModifierState>,
 }
 
@@ -123,6 +124,7 @@ impl Default for KeyContext {
             values: signal(MatchContext::default()),
             selection_collapsed: signal(None),
             modifiers: signal(ModifierState::default()),
+            alt_graph: signal(false),
             modifiers_outside_editable: signal(ModifierState {
                 ignore_editable: true,
                 ..Default::default()
@@ -156,14 +158,17 @@ impl KeyContext {
     }
 
     /// Port of shortcutModifierState.ts: the host also calls reset on paste and window blur.
-    pub fn keyboard(self, event: &nsh_core::KeyEvent, down: bool) {
-        let event = client_event(event, down, self.read().get("editableFocus"));
+    fn keyboard(self, raw: &nsh_core::KeyEvent, down: bool) -> KeyEvent {
+        let mut event = client_event(raw, down, self.read().get("editableFocus"));
+        track_alt_graph(self.alt_graph, &mut event, down);
         self.modifiers.update(|state| state.keyboard(&event));
         self.modifiers_outside_editable
             .update(|state| state.keyboard(&event));
+        event
     }
 
     pub fn reset_modifiers(self) {
+        self.alt_graph.set(false);
         self.modifiers.update(ModifierState::reset);
         self.modifiers_outside_editable.update(ModifierState::reset);
     }
@@ -480,22 +485,7 @@ pub(crate) fn parse_native_shortcut(
 pub fn client_event(event: &nsh_core::KeyEvent, down: bool, editable_focus: bool) -> KeyEvent {
     let key = event.key.to_string();
     let code = event.code.to_string();
-    // This NSH revision has no modifier-state field for AltGraph. It names the
-    // modifier transition, and Windows/web can report its output as Ctrl+Alt.
-    let alt_graph = key == "AltGraph"
-        || (event.modifiers.ctrl
-            && event.modifiers.alt
-            && !nsh_core::element::try_apple_keys().unwrap_or(false)
-            && key.chars().count() == 1
-            && keybindings::physical_key(&code).is_some_and(|physical| {
-                let base = physical.chars().next().unwrap_or_default();
-                let expected = if event.modifiers.shift {
-                    nsh_core::keymap::shifted(base)
-                } else {
-                    base
-                };
-                !key.eq_ignore_ascii_case(&expected.to_string())
-            }));
+    let alt_graph = key == "AltGraph";
     KeyEvent {
         key,
         code,
@@ -510,6 +500,14 @@ pub fn client_event(event: &nsh_core::KeyEvent, down: bool, editable_focus: bool
         editable_focus,
         alt_graph,
     }
+}
+
+// NSH reports AltGraph transitions where the host identifies the modifier.
+pub(crate) fn track_alt_graph(state: Signal<bool>, event: &mut KeyEvent, down: bool) {
+    if event.alt_graph || (!down && event.code == "AltRight") {
+        state.set(down);
+    }
+    event.alt_graph |= state.get_untracked();
 }
 
 /// Mount once beside the root content; changes replace only bindings, never the workspace tree.
@@ -552,16 +550,17 @@ pub fn keyboard_events(keys: Keybindings, children: impl IntoElement) -> impl In
         .w_full()
         .h_full()
         .on_key_down(move |raw: &nsh_core::KeyEvent| {
-            keys.context.keyboard(raw, true);
             let mut event = DispatchEvent {
-                key: client_event(raw, true, keys.context.read().get("editableFocus")),
+                key: keys.context.keyboard(raw, true),
                 default_prevented: raw.default_prevented,
                 propagation_stopped: false,
                 inside_confirmation: crate::ui::confirm::is_confirm_dialog_active(),
             };
             keys.dispatch(&mut event);
         })
-        .on_key_up(move |raw: &nsh_core::KeyEvent| keys.context.keyboard(raw, false))
+        .on_key_up(move |raw: &nsh_core::KeyEvent| {
+            keys.context.keyboard(raw, false);
+        })
         .child(children)
         .child(bindings_host(keys))
 }

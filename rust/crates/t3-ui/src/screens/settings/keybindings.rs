@@ -28,7 +28,7 @@ use super::shell::{
 };
 use crate::{
     i18n::t,
-    keys::bindings::{Keybindings, client_event, parse_native_shortcut},
+    keys::bindings::{Keybindings, client_event, parse_native_shortcut, track_alt_graph},
     theme::tw,
     ui::{
         button::{ButtonContent, ButtonSize, ButtonVariant, button},
@@ -543,22 +543,16 @@ fn recorder(
                 })
                 .on_blur(finish)
                 .on_key_up(move |event: &nsh_core::KeyEvent| {
-                    if event.key.as_ref() == "AltGraph" || event.code.as_ref() == "AltRight" {
-                        alt_graph.set(false);
-                    }
+                    track_alt_graph(alt_graph, &mut client_event(event, false, false), false);
                 })
                 .on_key_down(move |event: &nsh_core::KeyEvent| {
                     let mut key = client_event(event, true, false);
-                    match key.key.as_str() {
-                        "Escape" | "Esc" => {
-                            error.set(None);
-                            finish();
-                            return;
-                        }
-                        "AltGraph" => alt_graph.set(true),
-                        _ => {}
+                    if matches!(key.key.as_str(), "Escape" | "Esc") {
+                        error.set(None);
+                        finish();
+                        return;
                     }
-                    key.alt_graph |= alt_graph.get_untracked();
+                    track_alt_graph(alt_graph, &mut key, true);
                     match record_input(&key, platform, host) {
                         Ok(Some(input)) => batch(|| {
                             error.set(None);
@@ -603,15 +597,29 @@ fn record_input(
     if let Some(physical) = keybindings::physical_key(&event.code) {
         let base = physical.chars().next().unwrap_or_default();
         let shifted = nsh_core::keymap::shifted(base);
-        let layout_symbol = logical != physical && !matches!(logical.as_bytes(), [b'a'..=b'z']);
+        let latin_letter = matches!(logical.as_bytes(), [b'a'..=b'z']);
+        let layout_symbol = logical != physical && !latin_letter;
         let physical_shift = modifiers.shift && event.key == shifted.to_string();
-        if layout_symbol
-            || physical_shift
-            || (host == Os::Web && (modifiers.alt || modifiers.shift))
+        if modifiers.shift
+            && logical == physical
+            && base.is_ascii_digit()
+            && matches!(host, Os::Linux | Os::MacOs)
         {
-            // GTK derives shortcuts from the active layout and Windows uses
-            // virtual keys. Neither exposes the resolved shortcut on raw events.
-            if (matches!(host, Os::Linux | Os::Windows) && !physical_shift)
+            // Shift produces this digit on the current layout. The native
+            // trigger names the level-zero key, which the raw event lacks.
+            return Err(t(
+                "This key cannot be bound on the current keyboard layout.",
+            ));
+        }
+        if layout_symbol || physical_shift {
+            let mut logical_chars = logical.chars();
+            let non_latin_letter = logical_chars.next().is_some_and(char::is_alphabetic)
+                && logical_chars.next().is_none()
+                && base.is_ascii_lowercase();
+            // GTK and Windows can match their Latin shortcut key even when
+            // the logical key is a non-Latin letter. Other layout symbols
+            // need a known unshifted trigger.
+            if (matches!(host, Os::Linux | Os::Windows) && !physical_shift && !non_latin_letter)
                 || (matches!(host, Os::Web | Os::MacOs)
                     && !modifiers.shift
                     && !modifiers.alt
@@ -881,78 +889,207 @@ mod tests {
     }
 
     #[test]
-    fn recorded_shortcuts_round_trip_through_the_native_keymap() {
-        for (platform, host, apple) in [
-            ("Linux", Os::Linux, false),
-            ("Win32", Os::Windows, false),
-            ("MacIntel", Os::MacOs, true),
-            ("MacIntel", Os::Web, true),
-            ("Linux", Os::Web, false),
+    fn control_alt_records_letters_on_non_us_layouts() {
+        for (layout, key, code, expected) in [
+            ("AZERTY", "a", "KeyQ", "mod+alt+a"),
+            ("AZERTY", "m", "Semicolon", "mod+alt+m"),
+            ("QWERTZ", "z", "KeyY", "mod+alt+z"),
+            ("Dvorak", "q", "KeyX", "mod+alt+q"),
+            ("Cyrillic", "ф", "KeyA", "mod+alt+a"),
         ] {
-            for (key, code) in [
-                ("&", "Digit1"),
-                ("é", "Digit2"),
-                ("+", "BracketRight"),
-                ("Dead", "KeyN"),
-                ("∫", "KeyB"),
-                ("a", "KeyA"),
-                ("?", "Slash"),
-                ("F24", "F24"),
-                ("ArrowUp", "ArrowUp"),
-                (" ", "Space"),
-            ] {
-                for flags in 0..16 {
-                    let event = keybindings::KeyEvent {
-                        key: key.into(),
-                        code: code.into(),
-                        modifiers: keybindings::Modifiers {
-                            meta: flags & 1 != 0,
-                            ctrl: flags & 2 != 0,
-                            alt: flags & 4 != 0,
-                            shift: flags & 8 != 0,
-                        },
-                        ..Default::default()
-                    };
-                    if let Ok(Some(input)) = record_input(&event, platform, host) {
-                        let native = Keystroke::parse_with(&input, apple).expect("native shortcut");
-                        let shortcut = parse_shortcut(&input).expect("wire shortcut");
-                        let stroke = native_stroke_for(&shortcut, platform, host)
-                            .expect("registered shortcut");
-                        let registered =
-                            Keystroke::parse_with(&stroke, apple).expect("keymap registration");
-                        let keymap =
-                            Keymap::new(vec![KeyBinding::new(1, registered, When::Always, false)]);
-                        assert_eq!(
-                            keymap.find(native, true, false).fired(),
-                            Some(1),
-                            "{event:?}"
-                        );
-                    }
-                }
-            }
+            let mut raw = nsh_core::KeyEvent::default();
+            raw.key = key.into();
+            raw.code = code.into();
+            raw.modifiers.ctrl = true;
+            raw.modifiers.alt = true;
+            let event = client_event(&raw, true, false);
+            let shortcut = parse_shortcut(expected).expect("wire shortcut");
+            assert!(
+                keybindings::matches_shortcut(&event, &shortcut, "Linux"),
+                "{layout}"
+            );
+            assert_eq!(
+                record_input(&event, "Linux", Os::Linux),
+                Ok(Some(expected.into())),
+                "{layout}"
+            );
         }
+    }
 
-        let mut event = keybindings::KeyEvent {
-            key: "∫".into(),
-            code: "KeyB".into(),
+    #[test]
+    fn azerty_shifted_digits_do_not_record_dead_native_shortcuts() {
+        for (platform, host) in [("MacIntel", Os::MacOs), ("Linux", Os::Linux)] {
+            let event = keybindings::KeyEvent {
+                key: "1".into(),
+                code: "Digit1".into(),
+                modifiers: keybindings::Modifiers {
+                    meta: host == Os::MacOs,
+                    ctrl: host == Os::Linux,
+                    shift: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let registered = Keystroke::parse_with("mod+shift+1", host == Os::MacOs)
+                .expect("a shortcut accepted by the native syntax");
+            let keymap = Keymap::new(vec![KeyBinding::new(1, registered, When::Always, false)]);
+            let native = Keystroke {
+                key: nsh_core::keymap::Key::Char('&'),
+                modifiers: registered.modifiers,
+            };
+            assert_eq!(keymap.find(native, true, false).fired(), None, "{host:?}");
+            assert!(record_input(&event, platform, host).is_err(), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn web_records_logical_shift_and_alt_letters() {
+        for (alt, shift, expected) in [(false, true, "mod+shift+a"), (true, false, "mod+alt+a")] {
+            let event = keybindings::KeyEvent {
+                key: if shift { "A" } else { "a" }.into(),
+                code: "KeyQ".into(),
+                modifiers: keybindings::Modifiers {
+                    ctrl: true,
+                    alt,
+                    shift,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert_eq!(
+                record_input(&event, "Linux", Os::Web),
+                Ok(Some(expected.into()))
+            );
+            let shortcut = parse_shortcut(expected).expect("wire shortcut");
+            assert!(keybindings::matches_shortcut(&event, &shortcut, "Linux"));
+        }
+    }
+
+    #[test]
+    fn recorded_shortcuts_round_trip_through_the_native_keymap() {
+        use nsh_core::keymap::{Key, Modifiers as NativeModifiers};
+
+        // These are what the backends supply for the press. In particular,
+        // macOS takes the character with Option/Shift removed.
+        for (platform, host, key, code, modifiers, pressed, expected) in [
+            (
+                "Linux",
+                Os::Linux,
+                "?",
+                "Slash",
+                NativeModifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..Default::default()
+                },
+                Key::Char('/'),
+                "mod+shift+/",
+            ),
+            (
+                "Linux",
+                Os::Linux,
+                "A",
+                "KeyQ",
+                NativeModifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..Default::default()
+                },
+                Key::Char('a'),
+                "mod+shift+a",
+            ),
+            (
+                "MacIntel",
+                Os::MacOs,
+                "∫",
+                "KeyB",
+                NativeModifiers {
+                    cmd: true,
+                    alt: true,
+                    ..Default::default()
+                },
+                Key::Char('b'),
+                "mod+alt+b",
+            ),
+            (
+                "MacIntel",
+                Os::MacOs,
+                "Dead",
+                "KeyN",
+                NativeModifiers {
+                    cmd: true,
+                    alt: true,
+                    ..Default::default()
+                },
+                Key::Char('n'),
+                "mod+alt+n",
+            ),
+            (
+                "Linux",
+                Os::Web,
+                "1",
+                "Digit1",
+                NativeModifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..Default::default()
+                },
+                Key::Char('1'),
+                "mod+shift+1",
+            ),
+            (
+                "Win32",
+                Os::Windows,
+                "F24",
+                "F24",
+                NativeModifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+                Key::F(24),
+                "mod+f24",
+            ),
+        ] {
+            let mut raw = nsh_core::KeyEvent::default();
+            raw.key = key.into();
+            raw.code = code.into();
+            raw.modifiers = modifiers;
+            let event = client_event(&raw, true, false);
+            let input = record_input(&event, platform, host)
+                .expect("recordable chord")
+                .expect("not a modifier");
+            assert_eq!(input, expected);
+            let shortcut = parse_shortcut(&input).expect("wire shortcut");
+            assert!(keybindings::matches_shortcut(&event, &shortcut, platform));
+            let stroke = native_stroke_for(&shortcut, platform, host).expect("registered shortcut");
+            let registered = Keystroke::parse_with(&stroke, keybindings::is_mac_platform(platform))
+                .expect("keymap registration");
+            let keymap = Keymap::new(vec![KeyBinding::new(1, registered, When::Always, false)]);
+            let native = Keystroke {
+                key: pressed,
+                modifiers,
+            };
+            assert_eq!(
+                keymap.find(native, true, false).fired(),
+                Some(1),
+                "{event:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn recorder_rejects_a_reported_alt_graph_chord() {
+        let event = keybindings::KeyEvent {
+            key: "@".into(),
+            code: "KeyQ".into(),
             modifiers: keybindings::Modifiers {
-                meta: true,
+                ctrl: true,
                 alt: true,
                 ..Default::default()
             },
+            alt_graph: true,
             ..Default::default()
         };
-        assert_eq!(
-            record_input(&event, "MacIntel", Os::MacOs).expect("Option+B"),
-            Some("mod+alt+b".into())
-        );
-        event.key = "Dead".into();
-        event.code = "KeyN".into();
-        assert_eq!(
-            record_input(&event, "MacIntel", Os::MacOs).expect("Option+N"),
-            Some("mod+alt+n".into())
-        );
-        event.alt_graph = true;
         assert!(
             record_input(&event, "Linux", Os::Linux)
                 .expect_err("AltGr is refused")
