@@ -133,6 +133,34 @@ test("a document script cannot hook the built-ins the channel uses to reach the 
   }
 });
 
+// LOW-8 of the T06 re-review: a document can post the offer to itself before the host does.
+for (const engine of ["web", "linux"]) {
+  test(`a second offer never reaches the document on ${engine}`, () => {
+    const outer = {};
+    const { window, offer } = boot({ hash: engine === "web" ? "#nsh-guest=n" : "", outer });
+    const seen = [];
+    window.addEventListener("message", (event) => seen.push(event.data));
+    offer(engine === "web" ? outer : window, new FakeMessagePort());
+    offer(outer, new FakeMessagePort());
+    offer(window, new FakeMessagePort());
+    assert.deepEqual(seen, []);
+  });
+}
+
+test("on web only the parent's offer is taken", () => {
+  const outer = {};
+  const { window, offer } = boot({ hash: "#nsh-guest=n", outer });
+  const seen = [];
+  window.addEventListener("message", (event) => seen.push(event.data));
+  const own = new FakeMessagePort();
+  const real = new FakeMessagePort();
+  offer(window, own);
+  offer(outer, real);
+  assert.deepEqual(own.posted, [], "the nonce went to the document's own port");
+  assert.equal(real.posted[0]?.nshGuestHello, "n");
+  assert.deepEqual(seen, []);
+});
+
 // guest_html.js against a minimal DOM: what a click on a link tells the host. Listeners are called
 // directly so an exception thrown by the page script reaches the test.
 function clickThroughHtmlBootstrap(link) {
@@ -437,7 +465,9 @@ async function hostileDocument(hooks) {
     sandbox.window.parent.postMessage({ jsonrpc: "2.0", id: 1, method: "queued" }, "*");
     sandbox.window.parent.postMessage({ jsonrpc: "2.0", id: 2, method: "queued too" }, "*");
     sandbox.window.dispatchEvent(asTrusted(Object.assign(new Event("message"), { source: outer, data: "nsh-guest-port", ports: [port] })));
-    port.handler({ data: { jsonrpc: "2.0", id: 1, result: {} } });
+    port.handler({ data: runInContext(`({ jsonrpc: "2.0", id: 1, result: {} })`, sandbox) });
+    port.handler({ data: runInContext(`({ nshGuestNonce: "next" })`, sandbox) });
+    port.handler({ data: null });
     return { hooked: sandbox.hooked, posted: port.posted, received };
   } finally {
     Object.defineProperty(typed, "length", length);
@@ -451,7 +481,7 @@ test("the channel does not look anything up on Array, TypedArray or Object proto
     Array.prototype[Symbol.iterator] = function () { seen("Array.prototype[Symbol.iterator]"); return iterator.call(this); };
     const push = Array.prototype.push;
     Array.prototype.push = function (...args) { seen("Array.prototype.push"); return push.apply(this, args); };
-    for (const name of ["lastEventId", "source", "ports", "enumerable", "configurable", "get", "set"]) {
+    for (const name of ["nshGuestNonce", "jsonrpc", "lastEventId", "source", "ports", "enumerable", "configurable", "get", "set"]) {
       Object.defineProperty(Object.prototype, name, { configurable: true, get() { seen("Object.prototype." + name); }, set(value) { seen("Object.prototype." + name + "="); } });
     }
     Object.defineProperty(Array.prototype, "0", { configurable: true, get() { seen("Array.prototype[0]"); }, set(value) { seen("Array.prototype[0]="); } });
@@ -461,6 +491,60 @@ test("the channel does not look anything up on Array, TypedArray or Object proto
   assert.equal(posted.length, 3, "hello and both queued messages reach the port");
   assert.deepEqual(posted.slice(1).map((text) => JSON.parse(text).id), [1, 2]);
   assert.equal(received.length, 1, "the reply is delivered");
+});
+
+test("a document offering itself a port first gets neither the nonce nor the host's port in Chromium", chromium, async () => {
+  const { execFile } = await import("node:child_process");
+  const { createServer } = await import("node:http");
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { promisify } = await import("node:util");
+  const fixture = createServer((req, res) => {
+    res.writeHead(200, req.url === "/" ? { "content-type": "text/html" } : HTML_RENDER_HEADERS);
+    if (req.url === "/hostile") {
+      // The image holds `load` back until the self-offer has been delivered.
+      res.end(`<!doctype html><script>${source()}</script><script>
+        const stolen = [];
+        const mine = new MessageChannel();
+        mine.port1.onmessage = ({ data }) => stolen.push("nonce " + data.nshGuestHello);
+        window.addEventListener("message", (event) => { if (event.data === "nsh-guest-port") stolen.push("offer"); });
+        window.postMessage("nsh-guest-port", "*", [mine.port2]);
+        setTimeout(() => window.parent.postMessage({ jsonrpc: "2.0", method: "probe", params: { stolen } }, "*"), 300);
+      </script><img src="/slow">`);
+    } else if (req.url === "/slow") {
+      setTimeout(() => res.end(), 200);
+    } else {
+      res.end(`<!doctype html><body><output id="probe"></output><script>
+        const frame = document.createElement("iframe");
+        frame.setAttribute("sandbox", "allow-scripts");
+        frame.src = "/hostile#nsh-guest=n";
+        frame.onload = () => {
+          const { port1, port2 } = new MessageChannel();
+          let open = false;
+          port1.onmessage = ({ data }) => {
+            if (!open) { open = data.nshGuestHello === "n"; return; }
+            const rpc = JSON.parse(data);
+            if (rpc.method === "probe") document.getElementById("probe").textContent = JSON.stringify(rpc.params.stolen);
+          };
+          frame.contentWindow.postMessage("nsh-guest-port", "*", [port2]);
+        };
+        document.body.append(frame);
+      </script>`);
+    }
+  });
+  const profile = await mkdtemp(join(tmpdir(), "t3-guest-self-offer-"));
+  try {
+    await new Promise((resolve) => fixture.listen(0, "127.0.0.1", resolve));
+    const { stdout } = await promisify(execFile)(process.env.T3_TEST_CHROMIUM, [
+      "--headless", "--mute-audio", "--disable-gpu", "--disable-dev-shm-usage", "--no-first-run",
+      `--user-data-dir=${profile}`, "--virtual-time-budget=5000", "--dump-dom", `http://127.0.0.1:${fixture.address().port}/`,
+    ], { timeout: 20_000 });
+    assert.match(stdout, /<output id="probe">\[\]<\/output>/);
+  } finally {
+    fixture.close();
+    await rm(profile, { recursive: true, force: true });
+  }
 });
 
 // LOW-6: a theme value reaches the page's stylesheet through guest_html.js on the fragment and the

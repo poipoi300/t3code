@@ -10,7 +10,7 @@
   // Capture every built-in used below now, before any document script runs: a script could
   // otherwise hook these to read the port or the next nonce as they pass through.
   const apply = Reflect.apply;
-  const { defineProperty, getOwnPropertyDescriptor } = Object;
+  const { defineProperty, getOwnPropertyDescriptor, hasOwn } = Object;
   const stringify = JSON.stringify;
   // `length` is a getter on %TypedArray%.prototype: a page could hook it once it runs.
   const byteLength = getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "length").get;
@@ -65,14 +65,19 @@
     if (source !== outer && source !== window && source !== parent) apply(stopImmediate, event, []);
   }, true]);
   apply(addListener, window, ["message", (event) => {
-    if (port || !event.isTrusted || read(event, "data") !== "nsh-guest-port" || read(event, "ports").length !== 1) return;
+    if (!event.isTrusted || read(event, "data") !== "nsh-guest-port" || read(event, "ports").length !== 1) return;
     const source = read(event, "source");
     if (source !== outer && source !== window) return;
+    // No offer reaches the document, a second one included: it carries a live port.
     apply(stopImmediate, event, []);
+    // The web offers from the parent and names a nonce; only WebKitGTK's isolated world, which names
+    // none, offers from this window. A document must not hand itself the nonce.
+    if (port || (nonce !== null && source !== outer)) return;
     port = read(event, "ports")[0];
     apply(setOnMessage, port, [(event) => {
       const data = read(event, "data");
-      if (data?.nshGuestNonce !== undefined || data?.jsonrpc !== "2.0") return;
+      // Own properties only: a page's Object.prototype getter would otherwise see each reply.
+      if (data == null || hasOwn(data, "nshGuestNonce") || !hasOwn(data, "jsonrpc") || data.jsonrpc !== "2.0") return;
       // MessageEvent accepts only Window/MessagePort as source; the SDK compares it to its transport target.
       const message = new Message("message", { __proto__: null, data, origin: "null" });
       defineProperty(message, "source", { __proto__: null, value: parent });
