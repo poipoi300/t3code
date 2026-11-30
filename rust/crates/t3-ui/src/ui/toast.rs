@@ -70,6 +70,14 @@ pub(crate) fn show_session_refusal() {
     });
 }
 
+pub(crate) fn show_unknown_delivery() {
+    toast_manager().add(ToastOptions {
+        variant: Variant::Warning,
+        title: Text::client_key(t3_client::ClientError::DeliveryUnknown.to_string()),
+        ..Default::default()
+    });
+}
+
 /// Handles expected interruption outcomes before callers report other errors.
 pub(crate) fn report_session_refusal(error: &t3_client::ClientError) -> bool {
     match error {

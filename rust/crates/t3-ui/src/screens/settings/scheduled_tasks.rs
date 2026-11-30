@@ -150,6 +150,10 @@ pub(super) fn action_error(title: &'static str, outcome: Result<(), ClientError>
     if let Err(error) = outcome
         && !crate::ui::toast::report_session_refusal(&error)
     {
+        if matches!(error, ClientError::DeliveryUnknown) {
+            crate::ui::toast::show_unknown_delivery();
+            return;
+        }
         toast_manager().add(ToastOptions {
             variant: ToastVariant::Error,
             title: Text::from(title),

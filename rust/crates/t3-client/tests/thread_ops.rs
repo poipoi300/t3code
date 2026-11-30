@@ -1938,7 +1938,7 @@ fn offline_thread_actions_report_disconnected() {
 }
 
 #[test]
-fn a_lost_thread_command_reply_is_disconnected() {
+fn a_lost_thread_command_reply_reports_unknown_delivery() {
     use std::cell::RefCell;
 
     let mut h = Harness::new("env");
@@ -1967,10 +1967,10 @@ fn a_lost_thread_command_reply_is_disconnected() {
     assert!(result.borrow().is_none());
     h.server().hang_up();
     h.settle();
-    assert!(
-        matches!(*result.borrow(), Some(Err(ClientError::Disconnected))),
-        "{:?}",
-        result.borrow()
+    let error = result.borrow_mut().take().unwrap().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Connection lost. The change may not have applied."
     );
     h.run(runtime.reconnect(&key().environment)).unwrap();
     h.settle();

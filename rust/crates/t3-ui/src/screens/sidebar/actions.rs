@@ -707,6 +707,10 @@ pub(super) fn failed(title: &'static str, error: t3_client::ClientError) {
     if crate::ui::toast::report_session_refusal(&error) {
         return;
     }
+    if matches!(error, t3_client::ClientError::DeliveryUnknown) {
+        crate::ui::toast::show_unknown_delivery();
+        return;
+    }
     use crate::ui::toast::{ToastOptions, Variant, toast_manager};
     toast_manager().add(ToastOptions {
         variant: Variant::Error,
@@ -726,13 +730,21 @@ pub(super) fn batch_failed(
     {
         crate::ui::toast::show_session_refusal();
     }
+    if failures
+        .iter()
+        .any(|(_, error)| matches!(error, t3_client::ClientError::DeliveryUnknown))
+    {
+        crate::ui::toast::show_unknown_delivery();
+    }
     let mut errors = failures
         .into_iter()
         .map(|(_, error)| error)
         .filter(|error| {
             !matches!(
                 error,
-                t3_client::ClientError::Cancelled | t3_client::ClientError::SessionChanged
+                t3_client::ClientError::Cancelled
+                    | t3_client::ClientError::SessionChanged
+                    | t3_client::ClientError::DeliveryUnknown
             )
         });
     let Some(first) = errors.next() else {

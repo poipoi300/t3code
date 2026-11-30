@@ -885,6 +885,28 @@ fn renames_pins_and_confirms_permanent_deletion(window: (f32, f32)) {
 }
 
 #[test]
+fn live_sidebar_lost_rename_reply_reports_unknown_delivery() {
+    let mut app = start_sidebar(DESKTOP, Root::of::<DeferredBatchSidebar>());
+    open_row_menu(&mut app, DESKTOP, "Alpha thread");
+    app.press("role:menuitem[Rename thread]")
+        .expect("rename from row");
+    app.clear("label:Thread title").expect("replace title");
+    app.type_text("label:Thread title", "Renamed thread")
+        .expect("enter new title");
+    app.press_key("enter").expect("send rename");
+    assert_commands(&mut app, "thread.metadata.update:alpha");
+
+    app.press_key("ctrl+f8")
+        .expect("replace the session before the reply");
+    app.wait_for("Replacement session ready")
+        .expect("reconnected");
+    app.wait_for("Connection lost. The change may not have applied.")
+        .expect("the rename outcome is unknown");
+    assert!(!app.screen().shows("Failed to rename thread"));
+    assert_commands(&mut app, "thread.metadata.update:alpha");
+}
+
+#[test]
 fn live_sidebar_undo_shortcut_uses_the_client_notice() {
     for window in [DESKTOP, PHONE] {
         let mut app = start_live_sidebar(window);

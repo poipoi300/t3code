@@ -52,6 +52,7 @@ impl Default for ThreadHeaderState {
 pub enum HeaderError {
     Interrupted,
     SessionChanged,
+    DeliveryUnknown,
     Failed {
         title: String,
         detail: Option<I18nText>,
@@ -243,24 +244,24 @@ impl HeaderController {
 }
 
 fn report_header_error(error: HeaderError, title: Option<&str>) {
-    if matches!(error, HeaderError::SessionChanged) {
-        toast::show_session_refusal();
-        return;
-    }
-    if let HeaderError::Failed {
-        title: failure_title,
-        detail,
-    } = error
-    {
-        let detail = detail.unwrap_or_else(|| "An error occurred.".into());
-        toast::toast_manager().add(ToastOptions {
-            variant: toast::Variant::Error,
-            title: crate::i18n::Text::client_key(title.unwrap_or(&failure_title).to_owned()),
-            description_content: Some(
-                Rc::new(move || text(detail.resolve()).into_element()) as toast::Slot
-            ),
-            ..Default::default()
-        });
+    match error {
+        HeaderError::Interrupted => {}
+        HeaderError::SessionChanged => toast::show_session_refusal(),
+        HeaderError::DeliveryUnknown => toast::show_unknown_delivery(),
+        HeaderError::Failed {
+            title: failure_title,
+            detail,
+        } => {
+            let detail = detail.unwrap_or_else(|| "An error occurred.".into());
+            toast::toast_manager().add(ToastOptions {
+                variant: toast::Variant::Error,
+                title: crate::i18n::Text::client_key(title.unwrap_or(&failure_title).to_owned()),
+                description_content: Some(
+                    Rc::new(move || text(detail.resolve()).into_element()) as toast::Slot
+                ),
+                ..Default::default()
+            });
+        }
     }
 }
 
@@ -760,8 +761,12 @@ fn guest_share_indicator(
                                                     .close_guest_share(controller.key.get())
                                                     .await;
                                                 controller.closing_share.set(false);
-                                                if let Err(error @ HeaderError::Failed { .. }) = result {
-                                                    log::warn!("[atom-command] stop guest share failed: {error:?}");
+                                                match result {
+                                                    Err(HeaderError::DeliveryUnknown) => toast::show_unknown_delivery(),
+                                                    Err(error @ HeaderError::Failed { .. }) => {
+                                                        log::warn!("[atom-command] stop guest share failed: {error:?}");
+                                                    }
+                                                    _ => {}
                                                 }
                                             })
                                         });

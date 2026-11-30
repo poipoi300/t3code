@@ -5,6 +5,8 @@ pub enum ClientError {
     Platform(#[from] PlatformError),
     #[error("RPC disconnected")]
     Disconnected,
+    #[error("Connection lost. The change may not have applied.")]
+    DeliveryUnknown,
     #[error("authorization denied for {method}")]
     PermissionDenied { method: String },
     #[error("{0}")]

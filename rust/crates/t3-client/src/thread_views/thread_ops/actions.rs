@@ -246,6 +246,7 @@ impl RpcEndpoint for RecordedEndpoint {
                     })
                 }
                 Err(RpcCallError::Interrupted) => Some(ClientError::Cancelled),
+                Err(RpcCallError::Unknown) => Some(ClientError::DeliveryUnknown),
                 _ => None,
             };
             result

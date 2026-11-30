@@ -96,6 +96,7 @@ fn header_error(action: &str, error: ClientError) -> HeaderError {
     match error {
         ClientError::Cancelled => HeaderError::Interrupted,
         ClientError::SessionChanged => HeaderError::SessionChanged,
+        ClientError::DeliveryUnknown => HeaderError::DeliveryUnknown,
         error => HeaderError::Failed {
             title: t3_client::thread_views::thread_ops::header::action_failure_title(action).into(),
             detail: Some(crate::i18n::Text::content(display_error(error))),
@@ -167,6 +168,10 @@ pub fn guest_message_resolver<P: Platform + Clone + 'static>(
             async move {
                 match resolve.await {
                     Err(ClientError::Cancelled) | Ok(()) => Ok(()),
+                    Err(ClientError::DeliveryUnknown) => {
+                        crate::ui::toast::show_unknown_delivery();
+                        Ok(())
+                    }
                     Err(error) => Err(display_error(error)),
                 }
             }
