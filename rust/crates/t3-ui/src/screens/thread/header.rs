@@ -51,6 +51,7 @@ impl Default for ThreadHeaderState {
 #[derive(Clone, Debug)]
 pub enum HeaderError {
     Interrupted,
+    SessionChanged,
     Failed {
         title: String,
         detail: Option<I18nText>,
@@ -242,6 +243,10 @@ impl HeaderController {
 }
 
 fn report_header_error(error: HeaderError, title: Option<&str>) {
+    if matches!(error, HeaderError::SessionChanged) {
+        toast::show_session_refusal();
+        return;
+    }
     if let HeaderError::Failed {
         title: failure_title,
         detail,

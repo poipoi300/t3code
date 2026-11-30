@@ -63,6 +63,7 @@ pub struct RewindAvailability {
     /// The client includes worktree isolation AND checkpoint readiness in this answer.
     pub can_restore_files: bool,
     pub reason: Option<RewindError>,
+    pub session_changed: bool,
 }
 
 pub use t3_client::thread_views::thread_ops::rewind::RewindState;
@@ -82,7 +83,7 @@ pub trait TimelineRewindClient {
         key: ThreadKey,
         target: RewindTarget,
         restore_files: bool,
-    ) -> LocalBoxFuture<'static, Result<String, RewindError>>;
+    ) -> LocalBoxFuture<'static, Result<Option<String>, RewindError>>;
     fn fork(
         &self,
         viewed: ThreadKey,
@@ -247,7 +248,11 @@ impl TimelineRewind {
             let key = &confirmation.key;
             let availability = confirmation.client.availability(key, &target);
             if !availability.can_rewind || (restore_files && !availability.can_restore_files) {
-                self.error.set(availability.reason);
+                if availability.session_changed {
+                    crate::ui::toast::show_session_refusal();
+                } else {
+                    self.error.set(availability.reason);
+                }
                 return;
             }
             self.error.set(None);
@@ -258,7 +263,7 @@ impl TimelineRewind {
                 .rewind(key.clone(), target, restore_files)
                 .await
             {
-                Ok(prompt) if self.nav.top().thread() == Some(key) => {
+                Ok(Some(prompt)) if self.nav.top().thread() == Some(key) => {
                     self.restored_prompt.set(Some(prompt))
                 }
                 Ok(_) => {}

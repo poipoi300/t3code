@@ -59,6 +59,29 @@ pub enum Variant {
     Loading,
 }
 
+pub(crate) const SESSION_REFUSAL_NOTICE: &str =
+    "Connection or selection changed. Review and try again.";
+
+pub(crate) fn show_session_refusal() {
+    toast_manager().add(ToastOptions {
+        variant: Variant::Info,
+        title: Text::client_key(SESSION_REFUSAL_NOTICE),
+        ..Default::default()
+    });
+}
+
+/// Handles expected interruption outcomes before callers report other errors.
+pub(crate) fn report_session_refusal(error: &t3_client::ClientError) -> bool {
+    match error {
+        t3_client::ClientError::Cancelled => true,
+        t3_client::ClientError::SessionChanged => {
+            show_session_refusal();
+            true
+        }
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Position {
     TopLeft,

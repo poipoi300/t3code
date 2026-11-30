@@ -48,6 +48,7 @@ impl TimelineRewindClient for Client {
     }
     fn availability(&self, _: &ThreadKey, _: &RewindTarget) -> RewindAvailability {
         RewindAvailability {
+            session_changed: false,
             can_rewind: self.allowed.get_untracked(),
             can_restore_files: self.files.get_untracked(),
             reason: (!self.allowed.get_untracked()).then(|| RewindError {
@@ -64,7 +65,7 @@ impl TimelineRewindClient for Client {
         thread: ThreadKey,
         target: RewindTarget,
         files: bool,
-    ) -> LocalBoxFuture<'static, Result<String, RewindError>> {
+    ) -> LocalBoxFuture<'static, Result<Option<String>, RewindError>> {
         assert_eq!(thread, key("parent"));
         self.calls
             .update(|calls| calls.push((target.message_id.0, target.turn_count, files)));
@@ -74,7 +75,7 @@ impl TimelineRewindClient for Client {
                 detail: Some("Settings".into()),
             })
         } else {
-            Ok("Restored prompt from client".into())
+            Ok(Some("Restored prompt from client".into()))
         })
         .boxed_local()
     }

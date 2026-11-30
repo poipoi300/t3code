@@ -95,6 +95,7 @@ pub fn bind_confirmation<P: Platform + Clone + 'static>(client: &ClientRuntime<P
 fn header_error(action: &str, error: ClientError) -> HeaderError {
     match error {
         ClientError::Cancelled => HeaderError::Interrupted,
+        ClientError::SessionChanged => HeaderError::SessionChanged,
         error => HeaderError::Failed {
             title: t3_client::thread_views::thread_ops::header::action_failure_title(action).into(),
             detail: Some(crate::i18n::Text::content(display_error(error))),
@@ -283,11 +284,20 @@ impl<P: Platform + Clone + 'static> crate::screens::thread::rewind::TimelineRewi
         key: &ThreadKey,
         target: &crate::screens::thread::rewind::RewindTarget,
     ) -> crate::screens::thread::rewind::RewindAvailability {
+        let state = self.0.rewind_availability(
+            key,
+            &t3_client::thread_views::thread_ops::rewind::RewindTarget {
+                message_id: target.message_id.clone(),
+                turn_count: target.turn_count,
+            },
+        );
         // Cached history remains editable with an operate grant. Check connectivity again
         // on activation, including when the thread falls out of sync with the dialog open.
         let snapshot = self.1.store().snapshot();
         let thread = t3_client::state::selectors::thread(&snapshot, key);
-        if thread.is_some_and(|t| t.status != t3_client::types::SyncStatus::Live) {
+        if state.reason.is_some()
+            && thread.is_some_and(|t| t.status != t3_client::types::SyncStatus::Live)
+        {
             let label = self
                 .1
                 .environments()
@@ -305,16 +315,10 @@ impl<P: Platform + Clone + 'static> crate::screens::thread::rewind::TimelineRewi
                 ..Default::default()
             };
         }
-        let state = self.0.rewind_availability(
-            key,
-            &t3_client::thread_views::thread_ops::rewind::RewindTarget {
-                message_id: target.message_id.clone(),
-                turn_count: target.turn_count,
-            },
-        );
         crate::screens::thread::rewind::RewindAvailability {
             can_rewind: state.can_rewind,
             can_restore_files: state.can_restore_files,
+            session_changed: state.session_changed,
             reason: state
                 .reason
                 .map(|message| crate::screens::thread::rewind::RewindError {
@@ -334,7 +338,8 @@ impl<P: Platform + Clone + 'static> crate::screens::thread::rewind::TimelineRewi
         key: ThreadKey,
         target: crate::screens::thread::rewind::RewindTarget,
         restore_files: bool,
-    ) -> LocalBoxFuture<'static, Result<String, crate::screens::thread::rewind::RewindError>> {
+    ) -> LocalBoxFuture<'static, Result<Option<String>, crate::screens::thread::rewind::RewindError>>
+    {
         self.0
             .rewind(
                 key,
@@ -344,7 +349,11 @@ impl<P: Platform + Clone + 'static> crate::screens::thread::rewind::TimelineRewi
                 },
                 restore_files,
             )
-            .map(|r| r.map_err(rewind_error))
+            .map(|result| match result {
+                Ok(prompt) => Ok(Some(prompt)),
+                Err(error) if crate::ui::toast::report_session_refusal(&error) => Ok(None),
+                Err(error) => Err(rewind_error(error)),
+            })
             .boxed_local()
     }
     fn fork(

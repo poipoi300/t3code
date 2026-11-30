@@ -95,6 +95,7 @@ impl TimelineRewindClient for Rewind {
     }
     fn availability(&self, _: &ThreadKey, _: &RewindTarget) -> RewindAvailability {
         RewindAvailability {
+            session_changed: false,
             can_rewind: true,
             can_restore_files: false,
             reason: None,
@@ -108,10 +109,10 @@ impl TimelineRewindClient for Rewind {
         _: ThreadKey,
         target: RewindTarget,
         _: bool,
-    ) -> LocalBoxFuture<'static, Result<String, RewindError>> {
+    ) -> LocalBoxFuture<'static, Result<Option<String>, RewindError>> {
         assert_eq!(target.turn_count, 0);
         self.0.update(|count| *count += 1);
-        futures::future::ready(Ok(String::new())).boxed_local()
+        futures::future::ready(Ok(Some(String::new()))).boxed_local()
     }
     fn fork(
         &self,

@@ -704,7 +704,7 @@ pub(super) fn action_failed(action: &str, error: t3_client::ClientError) {
 }
 
 pub(super) fn failed(title: &'static str, error: t3_client::ClientError) {
-    if matches!(error, t3_client::ClientError::Cancelled) {
+    if crate::ui::toast::report_session_refusal(&error) {
         return;
     }
     use crate::ui::toast::{ToastOptions, Variant, toast_manager};
@@ -720,10 +720,21 @@ pub(super) fn batch_failed(
     action: &str,
     failures: Vec<(t3_client::types::ThreadKey, t3_client::ClientError)>,
 ) {
+    if failures
+        .iter()
+        .any(|(_, error)| matches!(error, t3_client::ClientError::SessionChanged))
+    {
+        crate::ui::toast::show_session_refusal();
+    }
     let mut errors = failures
         .into_iter()
         .map(|(_, error)| error)
-        .filter(|error| !matches!(error, t3_client::ClientError::Cancelled));
+        .filter(|error| {
+            !matches!(
+                error,
+                t3_client::ClientError::Cancelled | t3_client::ClientError::SessionChanged
+            )
+        });
     let Some(first) = errors.next() else {
         return;
     };

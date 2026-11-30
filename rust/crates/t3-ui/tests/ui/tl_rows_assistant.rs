@@ -77,7 +77,7 @@ impl TimelineRewindClient for Forks {
         _: ThreadKey,
         _: RewindTarget,
         _: bool,
-    ) -> LocalBoxFuture<'static, Result<String, RewindError>> {
+    ) -> LocalBoxFuture<'static, Result<Option<String>, RewindError>> {
         futures::future::pending().boxed_local()
     }
     fn fork(
