@@ -850,13 +850,18 @@ impl<P: Platform + Clone + 'static> Watch<P> {
         }
     }
 
-    fn renderable(&mut self, patch: &Rc<str>) -> Option<RenderablePatch> {
+    fn renderable(&mut self, patch: &Rc<str>, checkpoint: bool) -> Option<RenderablePatch> {
         if let Some((text, parsed)) = &self.parsed
             && Rc::ptr_eq(text, patch)
         {
             return parsed.clone();
         }
-        let parsed = renderable_patch(patch);
+        let parsed =
+            if checkpoint && let Some(prefix) = super::files::complete_checkpoint_patch(patch) {
+                renderable_patch(&Rc::from(prefix))
+            } else {
+                renderable_patch(patch)
+            };
         self.parsed = Some((patch.clone(), parsed.clone()));
         parsed
     }
@@ -900,7 +905,7 @@ impl<P: Platform + Clone + 'static> Watch<P> {
                 let runtime = service.runtime.clone();
                 let thread = key.clone();
                 self.activate(identity, move || {
-                    let ignore = ignore_whitespace.then_some(true);
+                    let ignore = Some(ignore_whitespace);
                     ActiveQuery::Checkpoint(if from == 0 {
                         runtime.query_scoped::<WsOrchestrationV2GetFullThreadDiffRpc>(
                             &thread.environment,
@@ -1028,7 +1033,10 @@ impl<P: Platform + Clone + 'static> Watch<P> {
         }
         let resolved = resolve_selection(&key, &selection, &turns, commit_subject.as_deref());
         let access = service.file_access(&key, git_input.as_ref());
-        let renderable = patch.patch.clone().and_then(|p| self.renderable(&p));
+        let renderable = patch
+            .patch
+            .as_ref()
+            .and_then(|p| self.renderable(p, resolved.turn_selected()));
         let view = resolve_body(
             thread_present,
             true,

@@ -184,6 +184,17 @@ fn a_query_shares_one_driver_across_leases_and_stops_with_the_last() {
     harness.settle();
     assert!(std::rc::Rc::ptr_eq(first.resource(), second.resource()));
     assert_eq!(harness.server().state.borrow().turn_diffs, 1, "one driver");
+    assert_eq!(
+        harness
+            .server()
+            .state
+            .borrow()
+            .rpc_calls
+            .iter()
+            .find(|(tag, _)| tag == "orchestration.getTurnDiff")
+            .and_then(|(_, payload)| payload.get("ignoreWhitespace")),
+        Some(&serde_json::json!(false))
+    );
     let value = first.resource().snapshot().value.unwrap();
     assert_eq!(value.diff, "diff --git a/x b/x");
     assert_eq!(value.to_turn_count, 2);

@@ -6,6 +6,7 @@
 //! so hiding files joins byte ranges instead of re-reading the patch.
 
 use std::{ops::Range, rc::Rc};
+use t3_contracts::checkpoint_diff::CHECKPOINT_DIFF_TRUNCATED_MARKER;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileChangeType {
@@ -158,6 +159,71 @@ pub fn renderable_patch(patch: &Rc<str>) -> Option<RenderablePatch> {
             files,
         }))
     })
+}
+
+/// The displayable prefix of a server-truncated Git patch. NSH requires whole hunks.
+pub(super) fn complete_checkpoint_patch(patch: &str) -> Option<&str> {
+    let cut = patch.strip_suffix(CHECKPOINT_DIFF_TRUNCATED_MARKER)?;
+    let line_end = cut.rfind('\n').map_or(0, |at| at + 1);
+    let (lines, cut_line) = cut.split_at(line_end);
+    let git_header = "diff --git ";
+    if !cut_line.is_empty()
+        && (git_header.starts_with(cut_line) || cut_line.starts_with(git_header))
+    {
+        return Some(lines);
+    }
+    let file_start = lines.rfind("\ndiff --git ").map_or(0, |at| at + 1);
+    let file = &lines[file_start..];
+    let Some(hunk_start) = file.rfind("\n@@ ").map(|at| at + 1) else {
+        let metadata_only = file.lines().any(|line| {
+            line.starts_with("new mode ")
+                || line.starts_with("rename to ")
+                || line.starts_with("copy to ")
+                || (line.starts_with("Binary files ") && line.ends_with(" differ"))
+        });
+        return Some(if metadata_only {
+            lines
+        } else {
+            &lines[..file_start]
+        });
+    };
+    if complete_hunk(&file[hunk_start..]) {
+        return Some(lines);
+    }
+    let earlier_hunk = file[..hunk_start].contains("\n@@ ");
+    Some(
+        &lines[..if earlier_hunk {
+            file_start + hunk_start
+        } else {
+            file_start
+        }],
+    )
+}
+
+fn complete_hunk(hunk: &str) -> bool {
+    let mut lines = hunk.lines();
+    let Some(header) = lines.next().and_then(parse_hunk_header) else {
+        return false;
+    };
+    let (mut old, mut new) = (header.deletion_count, header.addition_count);
+    for line in lines {
+        if (old, new) == (0, 0) {
+            break;
+        }
+        let (before, after) = match line.as_bytes().first() {
+            Some(b' ') => (1, 1),
+            Some(b'-') => (1, 0),
+            Some(b'+') => (0, 1),
+            Some(b'\\') => continue,
+            _ => return false,
+        };
+        let (Some(old_left), Some(new_left)) = (old.checked_sub(before), new.checked_sub(after))
+        else {
+            return false;
+        };
+        (old, new) = (old_left, new_left);
+    }
+    (old, new) == (0, 0)
 }
 
 pub fn parse_patch_files(data: &str) -> Vec<PatchFile> {
@@ -608,6 +674,34 @@ fn split_unified_files(contents: &str) -> Vec<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_truncated_checkpoint_drops_the_cut_line_and_its_incomplete_hunk() {
+        let complete = concat!(
+            "diff --git a/first b/first\n@@ -1 +1 @@\n-old\n+new\n",
+            "diff --git a/second b/second\n@@ -1,2 +1,2 @@\n same\n-old\n+new\n",
+        );
+        for tail in [
+            "@@ -9 +9 @@\n-old\n+cut",
+            "@@ -9 +9",
+            "diff --git a/third b/thi",
+            "diff --git a/third b/third\n@@ -1 +1 @@\n-old\n+cut",
+        ] {
+            let patch = format!("{complete}{tail}{CHECKPOINT_DIFF_TRUNCATED_MARKER}");
+            assert_eq!(
+                complete_checkpoint_patch(&patch),
+                Some(complete),
+                "{tail:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_truncated_checkpoint_can_retain_a_complete_metadata_only_file() {
+        let complete = "diff --git a/binary b/binary\nBinary files a/binary and b/binary differ\n";
+        let patch = format!("{complete}{CHECKPOINT_DIFF_TRUNCATED_MARKER}");
+        assert_eq!(complete_checkpoint_patch(&patch), Some(complete));
+    }
 
     fn files(patch: &str) -> Vec<PatchFile> {
         match renderable_patch(&Rc::from(patch)) {

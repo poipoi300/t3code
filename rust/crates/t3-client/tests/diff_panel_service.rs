@@ -5,7 +5,7 @@
 mod support {
     pub mod fake_server;
 }
-use futures::{StreamExt, stream::LocalBoxStream};
+use futures::{StreamExt, channel::mpsc, stream::LocalBoxStream};
 use serde_json::json;
 use std::rc::Rc;
 use support::fake_server::*;
@@ -14,6 +14,7 @@ use t3_client::{
     composition::ClientRuntime,
     connection::PairingInput,
     types::ThreadKey,
+    view_logic::shell::diff_state::Selection,
     workspace::diff_panel::{
         DiffPanelSnapshot,
         comments::Side,
@@ -47,10 +48,18 @@ fn script(h: &Harness, tag: &str, result: Result<serde_json::Value, serde_json::
         .push_back(result);
 }
 
-fn paired(h: &mut Harness) -> ClientRuntime<TestPlatform> {
+fn snapshot_with_checkpoints() -> serde_json::Value {
     let mut snapshot = thread_snapshot("t1");
     snapshot["projection"]["checkpoints"] =
         json!([checkpoint("c1", "r1", 1), checkpoint("c2", "r2", 2)]);
+    snapshot
+}
+
+fn paired(h: &mut Harness) -> ClientRuntime<TestPlatform> {
+    pair_with_snapshot(h, snapshot_with_checkpoints())
+}
+
+fn pair_with_snapshot(h: &mut Harness, snapshot: serde_json::Value) -> ClientRuntime<TestPlatform> {
     h.server()
         .state
         .borrow_mut()
@@ -167,6 +176,53 @@ fn the_first_turn_reads_the_full_thread_diff_and_shows_its_typed_failure() {
 }
 
 #[test]
+fn checkpoint_diff_requests_send_false_when_showing_whitespace() {
+    let mut h = Harness::new("env");
+    let full = "orchestration.getFullThreadDiff";
+    let turn = "orchestration.getTurnDiff";
+    h.server()
+        .state
+        .borrow_mut()
+        .extra_methods
+        .push((full, t3_rpc::CallKind::Unary));
+    let c = paired(&mut h);
+    let service = c.diff_panel();
+    service.set_ignore_whitespace(false);
+
+    script(
+        &h,
+        full,
+        Ok(json!({"fromTurnCount":0,"toTurnCount":1,"threadId":"t1","diff":PATCH})),
+    );
+    script(
+        &h,
+        turn,
+        Ok(json!({"fromTurnCount":1,"toTurnCount":2,"threadId":"t1","diff":PATCH})),
+    );
+    h.run(service.select_turn(&key(), RunId("r1".into()), None))
+        .unwrap();
+    let (_, watch) = until(&mut h, service.watch(key()), |s| s.shown_patch.is_some());
+    h.run(service.select_turn(&key(), RunId("r2".into()), None))
+        .unwrap();
+    let (_, _watch) = until(&mut h, watch, |s| {
+        s.resolved.section_id == "turn:r2" && s.shown_patch.is_some()
+    });
+    let state = h.server().state.borrow();
+    for method in [full, turn] {
+        let (_, input) = state
+            .rpc_calls
+            .iter()
+            .find(|(tag, _)| tag == method)
+            .unwrap();
+        assert_eq!(
+            input.get("ignoreWhitespace"),
+            Some(&json!(false)),
+            "{method} payload: {input}"
+        );
+    }
+}
+
+#[test]
 fn hiding_test_files_folds_and_review_comments_follow_the_client_state() {
     let mut h = Harness::new("env");
     let c = paired(&mut h);
@@ -268,8 +324,6 @@ fn an_unserved_diff_method_shows_its_unsupported_reason_not_an_empty_success() {
 
 #[test]
 fn a_removed_turn_falls_back_to_the_latest_and_saves_the_replacement() {
-    use t3_client::view_logic::shell::diff_state::Selection;
-
     let mut h = Harness::new("env");
     let c = paired(&mut h);
     let service = c.diff_panel();
@@ -297,6 +351,97 @@ fn a_removed_turn_falls_back_to_the_latest_and_saves_the_replacement() {
     .diff_panel();
     let (_, _watch) = until(&mut h, restored.watch(key()), |_| true);
     assert_eq!(restored.selection(&key()), service.selection(&key()));
+}
+
+#[test]
+fn bounded_history_preserves_the_saved_selection_for_an_unloaded_turn() {
+    let mut h = Harness::new("env");
+    let mut bounded = snapshot_with_checkpoints();
+    bounded["hasMoreHistory"] = json!(true);
+    bounded["historyCursor"] = json!("older");
+    let c = pair_with_snapshot(&mut h, bounded);
+    let service = c.diff_panel();
+    h.run(service.select_turn(&key(), RunId("older".into()), Some("src/a.ts")))
+        .unwrap();
+    let (_, _watch) = until(&mut h, service.watch(key()), |s| s.turns.len() == 2);
+
+    let selection = Selection::Turn {
+        turn_id: RunId("older".into()),
+        file_path: Some("src/a.ts".into()),
+        reveal_request_id: 1,
+    };
+    assert_eq!(service.selection(&key()), selection);
+    let restored = ClientRuntime::new(
+        h.platform.clone(),
+        ClientStore::default(),
+        OrchestrationV2CreationSource::Web,
+        h.spawner(),
+    )
+    .diff_panel();
+    let (_, _watch) = until(&mut h, restored.watch(key()), |_| true);
+    assert_eq!(restored.selection(&key()), selection);
+}
+
+#[test]
+fn reusing_a_checkpoint_ordinal_on_the_same_stream_reads_a_fresh_patch() {
+    let mut h = Harness::new("env");
+    let (updates, stream) = mpsc::unbounded();
+    h.server()
+        .state
+        .borrow_mut()
+        .thread_updates
+        .insert("t1".into(), stream);
+    let c = paired(&mut h);
+    let service = c.diff_panel();
+    let turn_diff = "orchestration.getTurnDiff";
+    script(
+        &h,
+        turn_diff,
+        Ok(json!({"fromTurnCount":1,"toTurnCount":2,"threadId":"t1","diff":PATCH})),
+    );
+    h.run(service.select_turn(&key(), RunId("r2".into()), None))
+        .unwrap();
+    let (old, watch) = until(&mut h, service.watch(key()), |s| s.shown_patch.is_some());
+    assert_eq!(old.resolved.section_id, "turn:r2");
+
+    let mut rewound = snapshot_with_checkpoints();
+    rewound["snapshotSequence"] = json!(2);
+    rewound["projection"]["checkpoints"][1] = checkpoint("c3", "r3", 2);
+    let new_patch = PATCH.replace("+new", "+rewound");
+    script(
+        &h,
+        turn_diff,
+        Ok(json!({"fromTurnCount":1,"toTurnCount":2,"threadId":"t1","diff":new_patch})),
+    );
+    updates
+        .unbounded_send(vec![rewound, json!({"kind":"synchronized"})])
+        .unwrap();
+    let (first, watch) = until(&mut h, watch, |s| s.resolved.section_id == "turn:r3");
+    assert_ne!(
+        first.shown_patch, old.shown_patch,
+        "ordinal 2 still shows the old patch"
+    );
+    let fresh = if first.shown_patch.is_some() {
+        first
+    } else {
+        until(&mut h, watch, |s| s.shown_patch.is_some()).0
+    };
+    assert!(
+        fresh.shown_patch.as_deref().unwrap().contains("+rewound"),
+        "the replacement checkpoint must show its own patch"
+    );
+    assert_eq!(h.server().thread_subscribes("t1"), 1);
+    let state = h.server().state.borrow();
+    let calls: Vec<_> = state
+        .rpc_calls
+        .iter()
+        .filter(|(tag, _)| tag == turn_diff)
+        .collect();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[0].1, calls[1].1,
+        "the RPC input reuses the same ordinals"
+    );
 }
 
 #[test]

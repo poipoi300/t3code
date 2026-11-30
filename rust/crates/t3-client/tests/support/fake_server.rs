@@ -234,6 +234,7 @@ pub struct ServerState {
     pub rpc_script: BTreeMap<String, std::collections::VecDeque<Result<Value, Value>>>,
     pub rpc_calls: Vec<(String, Value)>,
     pub thread_snapshots: BTreeMap<String, Value>,
+    pub thread_updates: BTreeMap<String, mpsc::UnboundedReceiver<Vec<Value>>>,
     pub permissions: Option<Vec<String>>,
     /// Ends every socket the server holds, as a dropped connection does.
     hangups: Vec<mpsc::UnboundedSender<()>>,
@@ -1098,7 +1099,18 @@ impl Handler for FakeHandler {
                     .unwrap_or_else(|| thread_snapshot(&thread)),
                 json!({"kind":"synchronized"}),
             ];
-            if server.state.borrow().thread_streams_end {
+            let updates = server.state.borrow_mut().thread_updates.remove(&thread);
+            if let Some(updates) = updates {
+                HandlerOutput::Stream(
+                    futures::stream::once(async move { Ok(items) })
+                        .chain(updates.map(Ok))
+                        .map(move |item| {
+                            let _ = &guard;
+                            item
+                        })
+                        .boxed_local(),
+                )
+            } else if server.state.borrow().thread_streams_end {
                 HandlerOutput::Stream(
                     futures::stream::once(async move {
                         let _ = &guard;

@@ -1428,7 +1428,7 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                 from_turn_count,
                 to_turn_count,
                 thread_id: key.thread.clone(),
-                ignore_whitespace: ignore_whitespace.then_some(true),
+                ignore_whitespace: Some(ignore_whitespace),
             },
             ResourcePolicy::default(),
         )
