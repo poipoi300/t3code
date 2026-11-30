@@ -84,10 +84,7 @@ fn PaletteFixture() -> impl IntoElement {
             command_claimed.set(consumed && event.default_prevented && event.propagation_stopped);
         },
     );
-    let theme_select = palette
-        .command_handlers()
-        .remove("theme.select")
-        .expect("theme picker handler");
+    let theme_select = palette.command_handlers().remove("theme.select");
     on_key_with(
         "f9",
         KeyOptions {
@@ -101,8 +98,9 @@ fn PaletteFixture() -> impl IntoElement {
                 propagation_stopped: false,
                 inside_confirmation: false,
             };
-            event.key.repeat = true;
-            let consumed = theme_select(&mut event);
+            let consumed = theme_select
+                .as_ref()
+                .is_some_and(|handler| handler(&mut event));
             command_claimed.set(consumed && event.default_prevented && event.propagation_stopped);
         },
     );
@@ -328,12 +326,14 @@ fn toggling_an_open_child_mode_closes_it_and_the_next_toggle_opens_cleanly() {
     app.press_key("escape")
         .expect("direct child escapes to root");
     assert_eq!(input_value(&app), "");
-    app.type_text("role:combobox[Command palette]", "retained")
-        .expect("query before repeat");
-    app.press_key("f9")
-        .expect("repeat of theme shortcut is consumed without replacing root");
-    assert_eq!(input_value(&app), "retained");
-    assert!(app.screen().shows("claimed: true"));
+}
+
+#[test]
+fn theme_shortcut_is_unavailable_without_theme_state() {
+    let mut app = fixture(PHONE);
+    app.press_key("f9").expect("dispatch the theme shortcut");
+    assert!(app.screen().shows("claimed: false"));
+    assert_eq!(app.screen().count("role:dialog"), Ok(0));
 }
 
 #[test]

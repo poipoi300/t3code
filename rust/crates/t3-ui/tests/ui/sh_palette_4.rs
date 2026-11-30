@@ -1229,6 +1229,9 @@ fn palette_theme_commands_open_choices_and_toggle_the_editor() {
                 .expect("editor closes");
         }
     }
+    app.press_key("mod+alt+a").expect("open the theme picker");
+    app.wait_for("role:option[T3 Code]")
+        .expect("the theme shortcut is available when theme state is installed");
 }
 
 #[test]

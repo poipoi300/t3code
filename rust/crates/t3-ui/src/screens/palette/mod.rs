@@ -107,13 +107,17 @@ impl Palette {
     /// SH-KEYS supplies effective bindings; the integrator installs these in its mounted Scope.
     pub fn command_handlers(self) -> BTreeMap<String, PaletteCommandHandler> {
         [
-            "commandPalette.toggle",
-            "filePicker.toggle",
-            "projectSearch.toggle",
-            "theme.select",
+            ("commandPalette.toggle", true),
+            ("filePicker.toggle", true),
+            ("projectSearch.toggle", true),
+            (
+                "theme.select",
+                use_context::<crate::theme::ThemeState>().is_some(),
+            ),
         ]
         .into_iter()
-        .map(|command| {
+        .filter(|(_, available)| *available)
+        .map(|(command, _)| {
             let handler: PaletteCommandHandler = Rc::new(move |event| {
                 if !self.is_mounted() {
                     return false;
