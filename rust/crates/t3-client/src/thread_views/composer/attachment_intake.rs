@@ -727,12 +727,14 @@ impl AttachmentSession {
             )
         }
     }
-    /// Port of textPaste.ts and useComposerAttachmentIntake.foldPastedText.
+    /// Port of textPaste.ts and useComposerAttachmentIntake.foldPastedText. `can_stage` is false
+    /// where no file can be added, as for a question that takes none.
     pub fn prepare_text_paste(
         &self,
         text: &str,
         bypass: bool,
         selection: Option<(usize, usize)>,
+        can_stage: bool,
     ) -> Result<Option<IncomingFile>, ClientError> {
         if bypass || text.is_empty() {
             return Ok(None);
@@ -752,7 +754,7 @@ impl AttachmentSession {
             return Ok(None);
         }
         let limit = self.capabilities().staging_limit();
-        if self.count() >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS || limit.is_none() {
+        if !can_stage || self.count() >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS || limit.is_none() {
             return if exceeds {
                 Err(ClientError::InvalidPayload(
                     "Pasted text is too large for this message".into(),
@@ -1730,24 +1732,24 @@ mod tests {
             let large = "界".repeat(11_000);
             assert!(
                 client
-                    .prepare_text_paste(&large, true, None)
+                    .prepare_text_paste(&large, true, None, true)
                     .unwrap()
                     .is_none()
             );
             assert!(
                 client
-                    .prepare_text_paste("small", false, None)
+                    .prepare_text_paste("small", false, None, true)
                     .unwrap()
                     .is_none()
             );
             let first = client
-                .prepare_text_paste(&large, false, Some((1, 3)))
+                .prepare_text_paste(&large, false, Some((1, 3)), true)
                 .unwrap()
                 .unwrap();
             assert_eq!(first.name, "pasted-text.txt");
             assert_eq!(first.bytes, large.as_bytes());
             let second = client
-                .prepare_text_paste(&large, false, None)
+                .prepare_text_paste(&large, false, None, true)
                 .unwrap()
                 .unwrap();
             assert_eq!(second.name, "pasted-text-2.txt");

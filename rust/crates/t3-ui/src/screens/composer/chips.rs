@@ -79,6 +79,18 @@ pub struct ChipData {
     pub draft_attachments: Vec<AttachmentItem>,
 }
 
+impl ChipData {
+    /// Adds what another draft's chips are shown from, as an open question's answer has its own.
+    pub fn include(&mut self, other: &ChipData) {
+        self.records.extend(other.records.clone());
+        self.previews.extend(other.previews.clone());
+        self.video_attachments
+            .extend(other.video_attachments.iter().cloned());
+        self.draft_attachments
+            .extend(other.draft_attachments.iter().cloned());
+    }
+}
+
 #[derive(Clone)]
 pub struct ChipContext {
     pub data: Memo<ChipData>,

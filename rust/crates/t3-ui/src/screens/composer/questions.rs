@@ -39,6 +39,9 @@ pub struct PendingUserInputView {
     pub response_disabled: bool,
     pub is_responding: bool,
     pub dismissible: bool,
+    /// The draft the current question's answer is written in, which holds its files.
+    pub question_draft_key: String,
+    pub accepts_attachments: bool,
 }
 
 /// The client retains scoped answers/position, returns displaced text, projects context and sends.

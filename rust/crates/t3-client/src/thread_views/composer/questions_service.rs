@@ -35,6 +35,8 @@ pub struct PendingUserInputView {
     pub is_responding: bool,
     pub dismissible: bool,
     pub question_draft_key: String,
+    /// Whether the question's answer can take files.
+    pub accepts_attachments: bool,
     pub can_previous: bool,
     pub is_last_question: bool,
     pub is_complete: bool,
@@ -311,6 +313,11 @@ impl<P: Platform + Clone + 'static> PendingUserInputSession<P> {
                 input.request.response_capability,
                 RuntimeRequestResponseCapability::NotResumable(_)
             );
+        let accepts_attachments = supports_attachments
+            && !progress.responding
+            && view
+                .active_question
+                .is_some_and(|question| question.allow_custom_answer);
         let next = PendingUserInputView {
             request_id: request.clone(),
             questions: Rc::new(input.item.questions.clone()),
@@ -324,6 +331,7 @@ impl<P: Platform + Clone + 'static> PendingUserInputSession<P> {
             is_responding: progress.responding,
             dismissible: input.dismissible,
             question_draft_key,
+            accepts_attachments,
             can_previous: view.question_index > 0,
             is_last_question: view.is_last_question,
             is_complete: view.is_complete,

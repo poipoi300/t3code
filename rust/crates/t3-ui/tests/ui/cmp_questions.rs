@@ -123,6 +123,8 @@ fn QuestionHarness(props: QuestionHarnessProps) -> impl IntoElement {
             response_disabled: false,
             is_responding: false,
             dismissible: true,
+            question_draft_key: String::new(),
+            accepts_attachments: false,
         }))),
         changes: Default::default(),
         choices: Cell::new(0),

@@ -42,12 +42,12 @@ fn thread_b() -> ThreadKey {
     }
 }
 
-fn projection(question: bool) -> Value {
+fn projection(question: bool, literal: bool) -> Value {
     if !question {
         return environment::projection("thread-a", "Composer thread", json!([]), json!([]));
     }
     let at = environment::NOW;
-    environment::projection(
+    let mut projection = environment::projection(
         "thread-a",
         "Composer thread",
         json!([{"id":"request","nodeId":"node","providerTurnId":null,"nativeRequestRef":null,
@@ -60,7 +60,15 @@ fn projection(question: bool) -> Value {
             "completedAt":null,"updatedAt":at,"requestId":"request",
             "questions":[{"id":"scope","header":"Scope","question":"Which scope should change?",
                 "options":[{"label":"Parser only","description":"Touch the parser","value":"parser"}]}]}]),
-    )
+    );
+    if literal {
+        let item = projection["turnItems"]
+            .as_array_mut()
+            .and_then(|items| items.last_mut())
+            .expect("the question's item");
+        item["questions"][0]["initialAnswer"] = json!("Seed");
+    }
+    projection
 }
 
 #[derive(Clone, PartialEq, Props)]
@@ -71,6 +79,10 @@ struct FixtureProps {
     question: bool,
     /// The largest file the environment stages, when it accepts files.
     upload_limit: u64,
+    /// Whether the environment lets an answer carry files.
+    answer_files: bool,
+    /// Whether the question starts from an answer to edit as written.
+    literal: bool,
 }
 
 /// The production composer, with the client's draft prompt and context-record ids on screen.
@@ -97,8 +109,9 @@ fn PasteFixture(props: FixtureProps) -> impl IntoElement {
         ("thread-a", "Composer thread"),
         ("thread-b", "Parser rewrite"),
     ]));
-    server.set_thread("thread-a", projection(props.question));
+    server.set_thread("thread-a", projection(props.question, props.literal));
     server.edit_config(|config| {
+        config["environment"]["capabilities"]["questionAttachments"] = json!(props.answer_files);
         if props.files {
             config["environment"]["capabilities"]["fileAttachments"] =
                 json!({"maxUploadBytes":props.upload_limit});
@@ -148,6 +161,7 @@ fn PasteFixture(props: FixtureProps) -> impl IntoElement {
     }
     let draft = signal(String::new());
     let records = signal(String::from("[]"));
+    let attached = signal(String::from("[]"));
     {
         let drafts = client.composer_drafts();
         let mut changes = drafts.changes();
@@ -164,6 +178,19 @@ fn PasteFixture(props: FixtureProps) -> impl IntoElement {
                 .map(|records| records.into_keys().collect::<Vec<_>>())
                 .unwrap_or_default();
                 records.set(format!("{ids:?}"));
+                let files: Vec<String> =
+                    document["draftsByThreadKey"]
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|(key, draft)| {
+                            let owner = if key == &id { "editor" } else { "other" };
+                            draft["files"].as_array().into_iter().flatten().filter_map(
+                                move |file| Some(format!("{owner}:{}", file["name"].as_str()?)),
+                            )
+                        })
+                        .collect();
+                attached.set(format!("{files:?}"));
             }
         });
     }
@@ -188,6 +215,7 @@ fn PasteFixture(props: FixtureProps) -> impl IntoElement {
                 "No session"
             }
         }))
+        .child(text(move || format!("Client files {}", attached.get())))
         .child(text(move || format!("Client draft {:?}", draft.get())))
         .child(text(move || format!("Client records {}", records.get())))
         .child(thread_composer(client, key()));
@@ -206,14 +234,34 @@ fn start_with(files: bool, question: bool) -> Headless {
 }
 
 fn start_staging(files: bool, question: bool, upload_limit: u64) -> Headless {
+    start_fixture(FixtureProps {
+        files,
+        question,
+        upload_limit,
+        answer_files: true,
+        literal: false,
+    })
+}
+
+/// A question that owns the composer, on an environment that stages large files.
+fn start_question(answer_files: bool, literal: bool) -> Headless {
+    let mut app = start_fixture(FixtureProps {
+        files: true,
+        question: true,
+        upload_limit: 1 << 20,
+        answer_files,
+        literal,
+    });
+    app.wait_for("text:Which scope should change?")
+        .expect("the question owns the composer");
+    app
+}
+
+fn start_fixture(props: FixtureProps) -> Headless {
     let mut config = EngineConfig {
         ui_sets: t3_ui::registries(),
         viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
-        ..EngineConfig::new(Root::new::<PasteFixture>(move || FixtureProps {
-            files,
-            question,
-            upload_limit,
-        }))
+        ..EngineConfig::new(Root::new::<PasteFixture>(move || props.clone()))
     };
     config.environment.os = nsh_core::platform::Os::Linux;
     config.environment.idiom = nsh_core::platform::Idiom::Desktop;
@@ -600,4 +648,72 @@ fn a_paste_too_large_to_edit_becomes_a_text_file_unless_pasted_as_text() {
         "pasted as text on request"
     );
     assert!(!app.screen().shows("pasted-text.txt"));
+}
+
+const TOO_LARGE: &str = "Pasted text is too large for this message";
+const NO_FILES: &str = "This question cannot accept attachments.";
+
+#[test]
+fn a_large_paste_into_an_answer_joins_the_answers_files() {
+    let mut app = start_question(true, false);
+    paste(&mut app, &"word ".repeat(8_000), "");
+    app.wait_for("text:pasted-text.txt")
+        .expect("the strip shows the answer's file");
+    assert!(
+        app.screen()
+            .shows("Client files [\"editor:pasted-text.txt\"]"),
+        "the question's draft holds the file, {:?}",
+        app.screen().texts()
+    );
+    // The fake server takes no upload, so the answer is not ready: Enter does nothing.
+    app.press_key("enter").expect("Enter on an unready answer");
+    app.settle();
+    assert!(
+        !app.screen().shows("cancelled"),
+        "{:?}",
+        app.screen().texts()
+    );
+}
+
+#[test]
+fn an_answer_that_takes_no_files_keeps_a_large_paste_or_refuses_one_past_the_limit() {
+    let mut app = start_question(false, false);
+    let large = "word ".repeat(8_000);
+    paste(&mut app, &large, "");
+    assert!(shows_draft(&mut app, &large), "the paste stays text");
+    assert!(app.screen().shows("Client files []"));
+    assert!(!app.screen().shows(TOO_LARGE));
+
+    let mut app = start_question(false, false);
+    paste(&mut app, &"word ".repeat(25_000), "");
+    assert!(app.screen().shows(TOO_LARGE), "{:?}", app.screen().texts());
+    assert!(shows_draft(&mut app, ""));
+    assert!(app.screen().shows("Client files []"));
+}
+
+#[test]
+fn an_answer_that_takes_no_files_refuses_a_pasted_one() {
+    let mut app = start_question(false, false);
+    let mut event = nsh_core::PasteEvent::default();
+    event.files = vec![nsh_core::PastedFile::new(
+        "notes.pdf",
+        "application/pdf",
+        b"%PDF".to_vec(),
+    )];
+    paste_event(&mut app, &event);
+    assert!(app.screen().shows(NO_FILES), "{:?}", app.screen().texts());
+    assert!(app.screen().shows("Client files []"));
+}
+
+#[test]
+fn an_answer_edited_as_written_takes_any_paste_inline() {
+    let mut app = start_question(true, true);
+    let huge = "word ".repeat(25_000);
+    paste(&mut app, &huge, "");
+    assert!(!app.screen().shows(TOO_LARGE));
+    assert!(
+        app.screen().shows("Client files []"),
+        "{:?}",
+        app.screen().texts()
+    );
 }

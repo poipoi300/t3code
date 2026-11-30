@@ -144,6 +144,8 @@ pub fn question_view(
         response_disabled: view.disabled || view.is_responding,
         is_responding: view.is_responding,
         dismissible: view.dismissible,
+        question_draft_key: view.question_draft_key.clone(),
+        accepts_attachments: view.accepts_attachments,
     }
 }
 
@@ -763,6 +765,7 @@ mod tests {
             is_responding: false,
             dismissible: true,
             question_draft_key: String::new(),
+            accepts_attachments: false,
             can_previous: false,
             is_last_question: true,
             is_complete: false,

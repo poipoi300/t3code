@@ -44,17 +44,19 @@ fn left_out_toast(title: &'static str, description: &'static str) {
 /// useComposerAttachmentIntake.foldPastedText's refusal for pasted text the platform left out as
 /// past its limit. Without an attachment session there is nowhere to stage it.
 pub fn left_out_text_toast(attachments: Option<ComposerAttachments>) {
-    let (title, description) = attachments.map_or(
-        (
-            "Pasted text is too large for this message",
-            "Remove some text or an attachment, then paste again.",
-        ),
-        |attachments| {
-            attachments
-                .client
-                .with(|client| client.left_out_text_notice())
-        },
-    );
+    let (title, description) = attachments
+        .filter(|attachments| !attachments.refuses())
+        .map_or(
+            (
+                "Pasted text is too large for this message",
+                "Remove some text or an attachment, then paste again.",
+            ),
+            |attachments| {
+                attachments
+                    .client
+                    .with(|client| client.left_out_text_notice())
+            },
+        );
     left_out_toast(title, description);
 }
 
@@ -68,6 +70,15 @@ pub fn left_out_files_toast() {
     );
 }
 
+/// useComposerAttachmentIntake.addComposerAttachments for a question that takes no files.
+fn refused_toast() {
+    toast::toast_manager().add(toast::stacked_thread_toast(ToastOptions {
+        variant: toast::Variant::Error,
+        title: "This question cannot accept attachments.".into(),
+        ..Default::default()
+    }));
+}
+
 /// The thread host shares this handle with the footer, strip and editor's file-paste callback.
 #[derive(Clone, Copy)]
 pub struct ComposerAttachments {
@@ -79,6 +90,8 @@ pub struct ComposerAttachments {
     preview: Signal<Option<AttachmentItem>>,
     preview_open: Signal<bool>,
     picking: Signal<bool>,
+    /// For a question's answer: whether it takes files.
+    accepts: Option<Signal<bool>>,
     owner: TaskOwner,
 }
 
@@ -110,12 +123,23 @@ impl ComposerAttachments {
             preview: signal(None),
             preview_open: signal(false),
             picking: signal(false),
+            accepts: None,
             owner: TaskOwner::here(),
         }
     }
 
+    /// The same handle for an answer, which takes files only while `accepts` holds.
+    pub fn accepting(mut self, accepts: Signal<bool>) -> Self {
+        self.accepts = Some(accepts);
+        self
+    }
+
+    fn refuses(self) -> bool {
+        self.accepts.is_some_and(|accepts| !accepts.get_untracked())
+    }
+
     pub fn picker_available(self) -> bool {
-        crate::host::file_picker_granted()
+        self.accepts.is_none_or(|accepts| accepts.get()) && crate::host::file_picker_granted()
     }
 
     pub fn items(self) -> Rc<Vec<AttachmentItem>> {
@@ -308,9 +332,10 @@ impl ComposerAttachments {
         if self.disabled.get_untracked() {
             return false;
         }
+        let can_stage = !self.refuses();
         match self
             .client
-            .with(|client| client.prepare_text_paste(text, bypass, selection))
+            .with(|client| client.prepare_text_paste(text, bypass, selection, can_stage))
         {
             Ok(Some(file)) => {
                 self.intake(vec![file], Vec::new());
@@ -332,6 +357,12 @@ impl ComposerAttachments {
     }
 
     fn intake(self, files: Vec<IncomingFile>, resources: Vec<HostResource>) {
+        if self.refuses() {
+            if !files.is_empty() || !resources.is_empty() {
+                refused_toast();
+            }
+            return;
+        }
         let client = self.client.get();
         self.error.set(None);
         self.owner.spawn(async move {

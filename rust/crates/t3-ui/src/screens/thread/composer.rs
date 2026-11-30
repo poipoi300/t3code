@@ -423,6 +423,19 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
         suggestions.enabled.set(!disabled);
     });
 
+    // The open question's draft, which holds what its answer attaches.
+    let question_target = {
+        let environment = key.environment.clone();
+        computed(move || {
+            questions.view.with(|view| {
+                view.as_ref().map(|view| ComposerTarget::Draft {
+                    draft_id: view.question_draft_key.clone(),
+                    environment_id: Some(environment.clone()),
+                })
+            })
+        })
+    };
+
     // CMP-CHIPS over the client's chip session.
     let chip_session = client.composer_chips(target.clone());
     let chip_view = {
@@ -436,27 +449,89 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
             )
         })
     };
-    let chip_data = computed(move || chip_view.with(|data| ChipData::clone(data)));
+    let answer_chips = signal(None::<Signal<Shared<ChipData>>>);
+    {
+        let client = client.clone();
+        effect(move || {
+            let target = question_target.get();
+            untracked(|| {
+                answer_chips.set(target.map(|target| {
+                    let session = client.composer_chips(target);
+                    let source = session.clone();
+                    owner.run(|| {
+                        watch(session.changes(), move || {
+                            Rc::new(
+                                source
+                                    .snapshot()
+                                    .map(|view| bindings::chip_data(&view))
+                                    .unwrap_or_default(),
+                            )
+                        })
+                    })
+                }));
+            });
+        });
+    }
+    let chip_data = computed(move || {
+        let mut data = chip_view.with(|data| ChipData::clone(data));
+        if let Some(answer) = answer_chips.get() {
+            answer.with(|answer| data.include(answer));
+        }
+        data
+    });
     let chips = ChipContext::for_thread(chip_data, key.clone());
 
-    // CMP-ATTACH: one client session for this draft.
+    // CMP-ATTACH: one client session for each draft the composer writes.
     let attachments_disabled = signal(false);
-    effect(move || attachments_disabled.set(drafts.disabled() || busy.get()));
+    effect(move || {
+        let responding = pending.get().is_some_and(|p| p.2);
+        attachments_disabled.set(drafts.disabled() || busy.get() || responding);
+    });
+    let answer_takes_files = signal(false);
+    effect(move || {
+        answer_takes_files.set(
+            questions
+                .view
+                .with(|view| view.as_ref().is_some_and(|view| view.accepts_attachments)),
+        );
+    });
     // The client opens a draft's attachment session only once drafts are writable, which can be
-    // after the composer mounts (a cold start); open it then, under the composer's owner.
+    // after the composer mounts (a cold start); open it then, under the composer's owner. While a
+    // question is open, files go to its answer.
     let attachments = signal(None::<ComposerAttachments>);
     {
         let client = client.clone();
         let target = target.clone();
+        let opened = stored(Vec::<(ComposerTarget, ComposerAttachments)>::new());
         effect(move || {
-            if drafts.disabled() || attachments.with_untracked(Option::is_some) {
+            let answer = question_target.get();
+            if drafts.disabled() {
                 return;
             }
             untracked(|| {
-                if let Ok(session) = bindings::composer_attachments(&client, &target) {
-                    let opened =
-                        owner.run(|| ComposerAttachments::new(session, attachments_disabled));
-                    attachments.set(Some(opened));
+                let for_answer = answer.is_some();
+                let target = answer.unwrap_or_else(|| target.clone());
+                let found = opened.with(|opened| {
+                    opened
+                        .iter()
+                        .find(|(open, _)| *open == target)
+                        .map(|(_, handle)| *handle)
+                });
+                let handle = found.or_else(|| {
+                    let session = bindings::composer_attachments(&client, &target).ok()?;
+                    let handle = owner.run(|| {
+                        let handle = ComposerAttachments::new(session, attachments_disabled);
+                        if for_answer {
+                            handle.accepting(answer_takes_files)
+                        } else {
+                            handle
+                        }
+                    });
+                    opened.with(|opened| opened.push((target, handle)));
+                    Some(handle)
+                });
+                if attachments.get_untracked() != handle {
+                    attachments.set(handle);
                 }
             });
         });
@@ -570,8 +645,10 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
                     let Some(question) = view.questions.get(view.question_index) else {
                         return false;
                     };
-                    if let Err(error) = question_session.advance(&view.request_id, &question.id.0) {
-                        validation.set(Some(Text::content(error.to_string())));
+                    match question_session.advance(&view.request_id, &question.id.0) {
+                        // An answer that is not ready, or a question already gone: nothing to say.
+                        Ok(()) | Err(t3_client::ClientError::Cancelled) => {}
+                        Err(error) => validation.set(Some(Text::content(error.to_string()))),
                     }
                     return true;
                 }
@@ -718,10 +795,11 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
         on_paste_fold: Prop::new(Some(ComposerPasteFoldCallback::new({
             let environment = key.environment.clone();
             move |text, html, selection| {
-                // Copied context pastes as its chips. While a question owns the composer the
-                // paste stays text, since its answer may not take attachments.
-                if pending.get_untracked().is_some()
-                    || plan_paste(text, html, &environment).is_some()
+                // Copied context pastes as its chips, but not into an answer, which takes none;
+                // an answer edited as written takes every paste as it is.
+                let pending = pending.get_untracked();
+                if pending.is_some_and(|p| p.3)
+                    || pending.is_none() && plan_paste(text, html, &environment).is_some()
                 {
                     return false;
                 }
