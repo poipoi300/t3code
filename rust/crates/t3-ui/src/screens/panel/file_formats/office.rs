@@ -4,8 +4,9 @@
 //!
 //! A desktop host runs this in the preview's helper process under [`Limits::HELPER`]. Elsewhere
 //! it runs in the app's own process under [`Limits::INLINE`]: nothing here recurses, every part
-//! is inflated under a byte cap, XML entities are never expanded and each loop polls the
-//! [`Stop`], so the work is bounded by those limits alone.
+//! is inflated under a byte cap, the compressed bytes read are budgeted however often a part is
+//! named, XML entities are never expanded and each loop polls the [`Stop`], so the work is
+//! bounded by those limits alone.
 
 use std::{
     borrow::Cow,
@@ -33,31 +34,35 @@ pub(super) const MAX_COLUMNS: u32 = 1024;
 pub(super) const ROW_PAGE: u32 = 100;
 pub(super) const COLUMN_PAGE: u32 = 50;
 const MAX_GRID: u64 = 8_000_000;
-const MAX_SHEETS: usize = 100;
-const MAX_SLIDES: usize = 500;
+pub(super) const MAX_SHEETS: usize = 100;
+pub(super) const MAX_SLIDES: usize = 500;
 /// Paragraphs and table pieces of one slide.
 const MAX_SLIDE_BLOCKS: usize = 500;
 /// TS caps XML nesting at 64.
 const MAX_DEPTH: usize = 64;
 const MAX_ATTRIBUTES: usize = 256;
-const MAX_CELL_BYTES: usize = 4096;
+pub(super) const MAX_CELL_BYTES: usize = 4096;
 /// TS: the workbook's cell text budget.
-const MAX_CELL_TEXT: usize = 1024 * 1024;
+pub(super) const MAX_CELL_TEXT: usize = 1024 * 1024;
 const MAX_SHARED_STRINGS: usize = 1_000_000;
 const MAX_SHARED_TEXT: usize = 8 * 1024 * 1024;
 const MAX_BLOCKS: usize = 50_000;
-const MAX_PARAGRAPH_BYTES: usize = 128 * 1024;
+pub(super) const MAX_PARAGRAPH_BYTES: usize = 128 * 1024;
 const MAX_DOCUMENT_TEXT: usize = 4 * 1024 * 1024;
-const MAX_TABLE_COLUMNS: usize = 64;
-const MAX_TABLE_CELL_BYTES: usize = 1024;
-const TABLE_ROWS_PER_BLOCK: usize = 50;
-const MAX_TITLE_BYTES: usize = 200;
+pub(super) const MAX_TABLE_COLUMNS: usize = 64;
+pub(super) const MAX_TABLE_CELL_BYTES: usize = 1024;
+pub(super) const TABLE_ROWS_PER_BLOCK: usize = 50;
+pub(super) const MAX_TITLE_BYTES: usize = 200;
 /// A page of blocks closes at this weight (a line or a table row is one) or this much text.
-const PAGE_WEIGHT: usize = 60;
-const PAGE_TEXT: usize = 32 * 1024;
+pub(super) const PAGE_WEIGHT: usize = 60;
+pub(super) const PAGE_TEXT: usize = 32 * 1024;
 /// TS: `total > max(bytes * 200, 8 MiB)`.
 const MAX_RATIO: usize = 200;
 const RATIO_FLOOR: usize = 8 * 1024 * 1024;
+/// Compressed bytes of every part read together, as `max(bytes * 2, 1 MiB)`. Parts that are each
+/// read once fit in the file's own length.
+const READ_RATIO: usize = 2;
+const READ_FLOOR: usize = 1024 * 1024;
 
 /// What one open may read and produce.
 #[derive(Clone, Copy)]
@@ -206,7 +211,7 @@ pub(super) enum Block {
 }
 
 impl Block {
-    fn weight(&self) -> usize {
+    pub(super) fn weight(&self) -> usize {
         match self {
             Self::Table(rows) => rows.len().max(1),
             Self::Heading { text, .. } | Self::Paragraph(text) | Self::Item { text, .. } => {
@@ -215,7 +220,7 @@ impl Block {
         }
     }
 
-    fn text_bytes(&self) -> usize {
+    pub(super) fn text_bytes(&self) -> usize {
         match self {
             Self::Table(rows) => rows.iter().flatten().map(String::len).sum(),
             Self::Heading { text, .. } | Self::Paragraph(text) | Self::Item { text, .. } => {
@@ -333,12 +338,15 @@ impl Document {
     }
 }
 
-/// The package: parts are inflated one at a time, each under its cap and all under one budget.
+/// The package: parts are inflated one at a time, each under its cap, with one budget for what
+/// all of them inflate to and one for the compressed bytes read to get there.
 struct Package<'a> {
     zip: ZipArchive<Cursor<&'a [u8]>>,
     limits: Limits,
     expanded: usize,
     expanded_max: usize,
+    read: usize,
+    read_max: usize,
     events: usize,
     stop: &'a Stop,
 }
@@ -366,6 +374,8 @@ impl<'a> Package<'a> {
             limits,
             expanded: 0,
             expanded_max: total.min(bytes.len().saturating_mul(MAX_RATIO).max(RATIO_FLOOR)),
+            read: 0,
+            read_max: bytes.len().saturating_mul(READ_RATIO).max(READ_FLOOR),
             events: 0,
             stop,
         })
@@ -379,6 +389,14 @@ impl<'a> Package<'a> {
             Err(zip::result::ZipError::FileNotFound) => return Ok(None),
             Err(_) => return Err(OfficeError::Damaged),
         };
+        // Inflating costs by what goes in, not by what comes out: a stream padded with empty
+        // blocks yields next to nothing. Each read is charged, so that a package whose slides or
+        // sheets name one such part over and over stops early.
+        let compressed = usize::try_from(file.compressed_size()).unwrap_or(usize::MAX);
+        self.read = self.read.saturating_add(compressed);
+        if self.read > self.read_max {
+            return Err(OfficeError::TooMuch);
+        }
         let room = self.expanded_max - self.expanded;
         let limit = cap.min(room);
         let mut source = file.take(limit as u64 + 1);

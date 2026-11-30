@@ -1019,3 +1019,171 @@ fn a_bomb_is_refused_without_allocating_what_it_claims() {
     assert!(after_helper < 256 * 1024, "{after_helper} KiB");
     assert!(after_inline < 32 * 1024, "{after_inline} KiB");
 }
+
+/// A package whose parts are deflate streams padded with that many empty stored blocks: 5 bytes
+/// each, nothing out, and read through again every time the part is.
+fn padded_package(parts: &[(&str, &[u8], usize)]) -> Vec<u8> {
+    fn crc32(bytes: &[u8]) -> u32 {
+        !bytes.iter().fold(!0_u32, |crc, byte| {
+            (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+                (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg())
+            })
+        })
+    }
+    fn u16s(into: &mut Vec<u8>, values: &[usize]) {
+        for value in values {
+            into.extend(u16::try_from(*value).expect("u16").to_le_bytes());
+        }
+    }
+    fn u32s(into: &mut Vec<u8>, values: &[usize]) {
+        for value in values {
+            into.extend(u32::try_from(*value).expect("u32").to_le_bytes());
+        }
+    }
+    let (mut body, mut central) = (Vec::new(), Vec::new());
+    for (name, data, padding) in parts {
+        let mut stream = [0, 0, 0, 0xff, 0xff].repeat(*padding);
+        // The final block holds the part, stored.
+        let length = u16::try_from(data.len()).expect("one block");
+        stream.push(1);
+        stream.extend(length.to_le_bytes());
+        stream.extend((!length).to_le_bytes());
+        stream.extend_from_slice(data);
+        let sizes = [crc32(data) as usize, stream.len(), data.len()];
+        let offset = body.len();
+        u32s(&mut body, &[0x0403_4b50]);
+        u16s(&mut body, &[20, 0, 8, 0, 0]);
+        u32s(&mut body, &sizes);
+        u16s(&mut body, &[name.len(), 0]);
+        body.extend(name.as_bytes());
+        body.extend(stream);
+        u32s(&mut central, &[0x0201_4b50]);
+        u16s(&mut central, &[20, 20, 0, 8, 0, 0]);
+        u32s(&mut central, &sizes);
+        u16s(&mut central, &[name.len(), 0, 0, 0, 0]);
+        u32s(&mut central, &[0, offset]);
+        central.extend(name.as_bytes());
+    }
+    let (offset, size) = (body.len(), central.len());
+    body.extend(central);
+    u32s(&mut body, &[0x0605_4b50]);
+    u16s(&mut body, &[0, 0, parts.len(), parts.len()]);
+    u32s(&mut body, &[size, offset]);
+    u16s(&mut body, &[0]);
+    body
+}
+
+/// A presentation naming one slide part `ids` times, that part padded to 5 x `padding` bytes.
+fn padded_pptx(ids: usize, padding: usize) -> Vec<u8> {
+    let list = r#"<p:sldId r:id="rId1"/>"#.repeat(ids);
+    let presentation = format!("<p:presentation><p:sldIdLst>{list}</p:sldIdLst></p:presentation>");
+    let rels = rels(&[("rId1", "slide", "slides/slide1.xml")]);
+    padded_package(&[
+        ("ppt/presentation.xml", presentation.as_bytes(), 0),
+        ("ppt/_rels/presentation.xml.rels", rels.as_bytes(), 0),
+        ("ppt/slides/slide1.xml", b"<p:sld/>", padding),
+    ])
+}
+
+#[test]
+fn a_part_named_again_and_again_is_charged_for_every_read() {
+    for limits in [Limits::INLINE, Limits::HELPER] {
+        let opened = |bytes: &[u8]| {
+            open_under(OfficeKind::Presentation, bytes, limits).map(|d| d.outline.sections.len())
+        };
+        // A 100 kB part: ten reads fit under the 1 MiB floor, eleven do not.
+        assert_eq!(opened(&padded_pptx(10, 20_000)), Ok(10));
+        assert_eq!(opened(&padded_pptx(11, 20_000)), Err(OfficeError::TooMuch));
+        // A 1.5 MB part: past the floor the budget is twice the file.
+        assert_eq!(opened(&padded_pptx(1, 300_000)), Ok(1));
+        assert_eq!(opened(&padded_pptx(3, 300_000)), Err(OfficeError::TooMuch));
+        // The review's shape: every one of 500 slides.
+        assert_eq!(opened(&padded_pptx(500, 60_000)), Err(OfficeError::TooMuch));
+    }
+    let sheets = (0..100)
+        .map(|n| format!(r#"<sheet name="S{n}" r:id="rId1"/>"#))
+        .collect::<String>();
+    let workbook = format!("<workbook><sheets>{sheets}</sheets></workbook>");
+    let rels = rels(&[("rId1", "worksheet", "worksheets/sheet1.xml")]);
+    let bytes = padded_package(&[
+        ("xl/workbook.xml", workbook.as_bytes(), 0),
+        ("xl/_rels/workbook.xml.rels", rels.as_bytes(), 0),
+        ("xl/worksheets/sheet1.xml", b"<worksheet/>", 60_000),
+    ]);
+    assert_eq!(
+        open(OfficeKind::Workbook, &bytes).map(|_| ()),
+        Err(OfficeError::TooMuch)
+    );
+}
+
+/// The reader's bounds on a page are what the host takes from a helper, so a document that
+/// presses each of them still crosses.
+#[test]
+fn the_largest_pages_the_reader_makes_cross_the_helper_wire() {
+    use super::super::wire;
+
+    let text = |bytes: usize| "t".repeat(bytes);
+    let cell = format!("<w:tc>{}</w:tc>", paragraph(&text(1100)));
+    let row = format!("<w:tr>{}</w:tr>", cell.repeat(64));
+    let word = docx(&format!(
+        "{}{}<w:tbl>{}</w:tbl>{}",
+        paragraph("a").repeat(61),
+        paragraph(&text(200_000)),
+        row.repeat(51),
+        paragraph("after").repeat(2),
+    ));
+    let shape = |kind: &str, body: &str| {
+        format!(r#"<p:sp><p:ph type="{kind}"/><a:p><a:r><a:t>{body}</a:t></a:r></a:p></p:sp>"#)
+    };
+    let slide = format!(
+        "<p:sld>{}{}</p:sld>",
+        shape("title", &text(600)),
+        shape("body", "item").repeat(130)
+    );
+    let cells = (1..=100)
+        .map(|row| {
+            let cells = format!(r#"<c t="str"><v>{}</v></c>"#, text(300)).repeat(60);
+            format!(r#"<row r="{row}">{cells}</row>"#)
+        })
+        .collect::<String>();
+    let sheets = (0..100)
+        .map(|_| format!(r#"<sheet name="{}" r:id="rId1"/>"#, text(300)))
+        .collect::<String>();
+    let workbook = format!("<workbook><sheets>{sheets}</sheets></workbook>");
+    let rels = rels(&[("rId1", "worksheet", "worksheets/sheet1.xml")]);
+    let long = format!(
+        r#"<worksheet><sheetData><row><c t="str"><v>{}</v></c></row></sheetData></worksheet>"#,
+        text(5000)
+    );
+    let one_sheet_each = package(&[
+        ("xl/workbook.xml", workbook.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", rels.as_bytes()),
+        ("xl/worksheets/sheet1.xml", long.as_bytes()),
+    ]);
+    for (kind, bytes) in [
+        (OfficeKind::Word, word),
+        (OfficeKind::Presentation, pptx(500, &slide)),
+        (OfficeKind::Workbook, xlsx(&cells)),
+        (OfficeKind::Workbook, one_sheet_each),
+    ] {
+        let document = open(kind, &bytes).expect("opens");
+        let outline = &document.outline;
+        assert_eq!(
+            wire::read_outline_reply(&wire::outline_reply(Ok(outline))),
+            Some(Ok(outline.clone())),
+            "{kind:?}"
+        );
+        for (section, info) in outline.sections.iter().enumerate().take(3) {
+            for page in 0..info.pages {
+                for column in 0..info.columns.div_ceil(COLUMN_PAGE).max(1) {
+                    let part = document.part(section, page, column).expect("a page");
+                    assert_eq!(
+                        wire::read_part_reply(&wire::part_reply(Ok(part.clone()))),
+                        Some(part),
+                        "{kind:?} {section} {page} {column}"
+                    );
+                }
+            }
+        }
+    }
+}

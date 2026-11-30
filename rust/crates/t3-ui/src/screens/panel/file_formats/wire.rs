@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use super::{
     font::{Op, Raw, RawGlyph, Refusal},
-    office::{Block, OfficeError, OfficeKind, Outline, Part, Section},
+    office::{self, Block, OfficeError, OfficeKind, Outline, Part, Section},
     pdf_page::{PageImage, PdfError},
     sqlite::{DatabaseError, Page, Table},
 };
@@ -32,12 +32,6 @@ const MAX_OPS: usize = 4_100;
 const MAX_TABLES: usize = 128;
 const MAX_COLUMNS: usize = 64;
 const MAX_ROWS: usize = 64;
-const MAX_SECTIONS: usize = 512;
-const MAX_BLOCKS: usize = 256;
-const MAX_TABLE_ROWS: usize = 64;
-const MAX_TABLE_COLUMNS: usize = 64;
-const MAX_GRID_ROWS: usize = 128;
-const MAX_GRID_COLUMNS: usize = 64;
 const MAX_PDF_PAGES: usize = 2000;
 
 #[derive(Default)]
@@ -98,7 +92,12 @@ impl<'a> Reader<'a> {
     }
 
     fn text(&mut self) -> Option<String> {
-        let length = self.u32()?;
+        self.text_within(usize::MAX)
+    }
+
+    /// A text of at most `max` bytes.
+    fn text_within(&mut self, max: usize) -> Option<String> {
+        let length = self.u32().filter(|length| *length <= max)?;
         String::from_utf8(self.take(length)?.to_vec()).ok()
     }
 
@@ -409,7 +408,12 @@ pub(super) fn read_outline_reply(reply: &[u8]) -> Option<Result<Outline, OfficeE
     let truncated = reader.u8()? == 1;
     let count = reader.u32()?;
     // The viewer indexes the first section, and its arithmetic trusts the extents.
-    if count == 0 || count > MAX_SECTIONS {
+    let sections = match kind {
+        OfficeKind::Word => 1,
+        OfficeKind::Workbook => office::MAX_SHEETS,
+        OfficeKind::Presentation => office::MAX_SLIDES,
+    };
+    if count == 0 || count > sections {
         return None;
     }
     let bounded = |reader: &mut Reader<'_>, max: u32| {
@@ -420,10 +424,10 @@ pub(super) fn read_outline_reply(reply: &[u8]) -> Option<Result<Outline, OfficeE
     let sections = (0..count)
         .map(|_| {
             Some(Section {
-                title: reader.text()?,
-                rows: bounded(&mut reader, super::office::MAX_ROWS)?,
-                columns: bounded(&mut reader, super::office::MAX_COLUMNS)?,
-                pages: bounded(&mut reader, super::office::MAX_ROWS)?,
+                title: reader.text_within(office::MAX_TITLE_BYTES)?,
+                rows: bounded(&mut reader, office::MAX_ROWS)?,
+                columns: bounded(&mut reader, office::MAX_COLUMNS)?,
+                pages: bounded(&mut reader, office::MAX_ROWS)?,
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -449,6 +453,7 @@ fn read_cells(
     reader: &mut Reader<'_>,
     max_rows: usize,
     max_columns: usize,
+    max_cell: usize,
 ) -> Option<Vec<Vec<String>>> {
     let count = reader.u32()?;
     if count > max_rows {
@@ -460,7 +465,47 @@ fn read_cells(
             if columns > max_columns {
                 return None;
             }
-            (0..columns).map(|_| reader.text()).collect()
+            (0..columns).map(|_| reader.text_within(max_cell)).collect()
+        })
+        .collect()
+}
+
+fn read_block(reader: &mut Reader<'_>) -> Option<Block> {
+    let paragraph = office::MAX_PARAGRAPH_BYTES;
+    Some(match reader.u8()? {
+        0 => Block::Heading {
+            level: reader.u8()?,
+            text: reader.text_within(paragraph)?,
+        },
+        1 => Block::Paragraph(reader.text_within(paragraph)?),
+        2 => Block::Item {
+            // The viewer indents by the level.
+            level: reader.u8()?.min(8),
+            text: reader.text_within(paragraph)?,
+        },
+        3 => Block::Table(read_cells(
+            reader,
+            office::TABLE_ROWS_PER_BLOCK,
+            office::MAX_TABLE_COLUMNS,
+            office::MAX_TABLE_CELL_BYTES,
+        )?),
+        _ => return None,
+    })
+}
+
+/// One page of blocks. The reader closes a page before a further block would take it past either
+/// page limit, so only a block alone on its page may be larger.
+fn read_blocks(reader: &mut Reader<'_>) -> Option<Vec<Block>> {
+    // Every block weighs at least one.
+    let count = reader.u32().filter(|count| *count <= office::PAGE_WEIGHT)?;
+    let (mut weight, mut text) = (0, 0);
+    (0..count)
+        .map(|index| {
+            let block = read_block(reader)?;
+            weight += block.weight();
+            text += block.text_bytes();
+            (index == 0 || (weight <= office::PAGE_WEIGHT && text <= office::PAGE_TEXT))
+                .then_some(block)
         })
         .collect()
 }
@@ -510,45 +555,30 @@ pub(super) fn part_reply(reply: Result<Part, OfficeError>) -> Vec<u8> {
 pub(super) fn read_part_reply(reply: &[u8]) -> Option<Part> {
     let mut reader = Reader::new(reply);
     let part = match reader.u8()? {
-        1 => {
-            let count = reader.u32()?;
-            if count > MAX_BLOCKS {
+        1 => Part::Blocks(read_blocks(&mut reader)?),
+        2 => {
+            let first_row = u32::try_from(reader.u32()?)
+                .ok()
+                .filter(|row| *row < office::MAX_ROWS)?;
+            let first_column = u32::try_from(reader.u32()?)
+                .ok()
+                .filter(|column| *column < office::MAX_COLUMNS)?;
+            let rows = read_cells(
+                &mut reader,
+                office::ROW_PAGE as usize,
+                office::COLUMN_PAGE as usize,
+                office::MAX_CELL_BYTES,
+            )?;
+            // All of a workbook's cell text is under one budget, so a page of it is too.
+            if rows.iter().flatten().map(String::len).sum::<usize>() > office::MAX_CELL_TEXT {
                 return None;
             }
-            Part::Blocks(
-                (0..count)
-                    .map(|_| {
-                        Some(match reader.u8()? {
-                            0 => Block::Heading {
-                                level: reader.u8()?,
-                                text: reader.text()?,
-                            },
-                            1 => Block::Paragraph(reader.text()?),
-                            2 => Block::Item {
-                                // The viewer indents by the level.
-                                level: reader.u8()?.min(8),
-                                text: reader.text()?,
-                            },
-                            3 => Block::Table(read_cells(
-                                &mut reader,
-                                MAX_TABLE_ROWS,
-                                MAX_TABLE_COLUMNS,
-                            )?),
-                            _ => return None,
-                        })
-                    })
-                    .collect::<Option<Vec<_>>>()?,
-            )
+            Part::Grid {
+                first_row,
+                first_column,
+                rows,
+            }
         }
-        2 => Part::Grid {
-            first_row: u32::try_from(reader.u32()?)
-                .ok()
-                .filter(|row| *row < super::office::MAX_ROWS)?,
-            first_column: u32::try_from(reader.u32()?)
-                .ok()
-                .filter(|column| *column < super::office::MAX_COLUMNS)?,
-            rows: read_cells(&mut reader, MAX_GRID_ROWS, MAX_GRID_COLUMNS)?,
-        },
         _ => return None,
     };
     reader.finished()?;
@@ -773,6 +803,94 @@ mod tests {
         let mut writer = Writer::default();
         writer.u8(1).u32(1).text("a").u32(1).u32(1_000_000);
         assert!(read_page_reply(&writer.0).is_none());
+    }
+
+    /// Whether the host takes the page a helper claims.
+    fn takes(part: Part) -> bool {
+        read_part_reply(&part_reply(Ok(part))).is_some()
+    }
+
+    /// Whether the host takes an outline of `count` sections each titled with `title` bytes.
+    fn takes_outline(kind: OfficeKind, count: usize, title: usize) -> bool {
+        let section = Section {
+            title: "t".repeat(title),
+            rows: 0,
+            columns: 0,
+            pages: 1,
+        };
+        let outline = Outline {
+            kind,
+            truncated: false,
+            sections: vec![section; count],
+        };
+        read_outline_reply(&outline_reply(Ok(&outline))).is_some()
+    }
+
+    #[test]
+    fn an_office_outline_cannot_claim_more_than_an_honest_helper_sends() {
+        for (kind, most) in [
+            (OfficeKind::Word, 1),
+            (OfficeKind::Workbook, 100),
+            (OfficeKind::Presentation, 500),
+        ] {
+            assert!(takes_outline(kind, most, 200), "{kind:?}");
+            assert!(!takes_outline(kind, most + 1, 0), "{kind:?}");
+            assert!(!takes_outline(kind, 1, 201), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_page_of_blocks_cannot_claim_more_than_an_honest_helper_sends() {
+        let paragraph = |bytes: usize| Block::Paragraph("p".repeat(bytes));
+        let table = |rows: usize, columns: usize, cell: usize| {
+            Block::Table(vec![vec!["c".repeat(cell); columns]; rows])
+        };
+        let blocks = |blocks: Vec<Block>| takes(Part::Blocks(blocks));
+        assert!(blocks(vec![paragraph(1); 60]));
+        assert!(!blocks(vec![paragraph(1); 61]));
+        // One block alone may be as large as the reader makes one, and no larger.
+        assert!(blocks(vec![paragraph(128 * 1024)]));
+        assert!(!blocks(vec![paragraph(128 * 1024 + 1)]));
+        assert!(blocks(vec![table(50, 64, 1024)]));
+        assert!(!blocks(vec![table(51, 1, 0)]));
+        assert!(!blocks(vec![table(1, 65, 0)]));
+        assert!(!blocks(vec![table(1, 1, 1025)]));
+        // Together they stay within the page's rows and text.
+        assert!(blocks(vec![table(30, 1, 0), table(30, 1, 0)]));
+        assert!(!blocks(vec![table(30, 1, 0), table(31, 1, 0)]));
+        assert!(blocks(vec![paragraph(100), table(1, 32, 1020)]));
+        assert!(!blocks(vec![paragraph(200), table(1, 32, 1024)]));
+        for heading in [
+            Block::Heading {
+                level: 1,
+                text: "h".repeat(128 * 1024 + 1),
+            },
+            Block::Item {
+                level: 1,
+                text: "i".repeat(128 * 1024 + 1),
+            },
+        ] {
+            assert!(!blocks(vec![heading]));
+        }
+    }
+
+    #[test]
+    fn a_page_of_cells_cannot_claim_more_than_an_honest_helper_sends() {
+        let grid = |rows: usize, columns: usize, cell: usize| {
+            takes(Part::Grid {
+                first_row: 0,
+                first_column: 0,
+                rows: vec![vec!["c".repeat(cell); columns]; rows],
+            })
+        };
+        assert!(grid(100, 50, 8));
+        assert!(!grid(101, 1, 0));
+        assert!(!grid(1, 51, 0));
+        assert!(grid(1, 1, 4096));
+        assert!(!grid(1, 1, 4097));
+        // A workbook keeps 1 MiB of cell text in all.
+        assert!(grid(16, 16, 4096));
+        assert!(!grid(16, 17, 4096));
     }
 
     #[test]
