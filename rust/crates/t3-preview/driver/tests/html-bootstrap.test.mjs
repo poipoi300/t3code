@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
-import { injectHtmlRenderBootstrap } from "../html-bootstrap.mjs";
+import { injectHtmlRenderBootstrap, themeValueOk } from "../html-bootstrap.mjs";
 
 const asset = readFileSync(new URL("../../assets/bootstrap.html", import.meta.url), "utf8");
 const darkFragment = readFileSync(new URL("../../assets/dark-fragment.txt", import.meta.url), "utf8").trim();
@@ -84,5 +84,51 @@ test("every value T3 itself sends is still applied", () => {
   const { style } = load({ hash: "#t3-theme=" + encodeURIComponent(JSON.stringify(theme)) });
   for (const [name, value] of Object.entries(theme.variables)) {
     assert.ok(style.textContent.includes(`${name}:${value};`), name);
+  }
+});
+
+// LOW-6 of the T06 re-review: an unbalanced quote, parenthesis or bracket survived the denylist and
+// swallowed the `}` that closes `:root` plus the base sheet that follows it.
+const BALANCED_PAIRS = ['"', "'", "(", "[", "rgb(", 'rgb("', "calc(", "a\"b", "'a\"", "\"a'"];
+
+test("a theme value with an unbalanced delimiter is dropped before it can swallow the base sheet", () => {
+  for (const hostile of BALANCED_PAIRS) {
+    const { style, send, parent } = load();
+    send(parent, { "--a": hostile, "--background": "#224466" });
+    assert.doesNotMatch(style.textContent, /--a:/, hostile);
+    assert.match(style.textContent, /--background:#224466;}html\{box-sizing:border-box;padding:8px/, hostile);
+  }
+});
+
+test("the initial fragment cannot swallow the base sheet either", () => {
+  for (const hostile of BALANCED_PAIRS) {
+    const theme = { appearance: "dark", variables: { "--a": hostile, "--background": "#224466" } };
+    const { style } = load({ hash: "#t3-theme=" + encodeURIComponent(JSON.stringify(theme)) });
+    assert.doesNotMatch(style.textContent, /--a:/, hostile);
+    assert.match(style.textContent, /--background:#224466;}html\{box-sizing:border-box/, hostile);
+  }
+});
+
+test("only colour functions may be called in a theme value", () => {
+  for (const ok of ["rgb(1 2 3)", "RGBA(1, 2, 3, 0.5)", "hsl(0 0% 0%)", "hwb(0 0% 0%)", "lab(1 2 3)", "lch(1 2 3)",
+    "oklab(1 2 3)", "oklch(0.7 0.1 250 / 50%)", "color(srgb 1 0 0)", "light-dark(#fff, #000)",
+    "color-mix(in oklab, rgb(1 2 3) 40%, light-dark(#111, white))"]) {
+    assert.equal(themeValueOk(ok), true, ok);
+  }
+  for (const bad of ["calc(1px + 2px)", "var(--x)", "env(x)", "attr(a)", "url(x)", "u rl(x)", "rgb (1 2 3)",
+    "rgb(1 2 3))", "rgb(rgb(rgb(rgb(rgb(1)))))", "-webkit-image-set(x)", "1rgb(1)", "rgb(1)(2)", "image-set(x)"]) {
+    assert.equal(themeValueOk(bad), false, bad);
+  }
+});
+
+test("the allowlist accepts the value shapes T3 sends and nothing that can end a declaration", () => {
+  for (const ok of ["#0a0a0a", "#fff", "#12345678", "transparent", "currentColor", "0.625rem", "8px", "0", "-1.5em",
+    '-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif',
+    '"SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace', "'Fira Code', monospace"]) {
+    assert.equal(themeValueOk(ok), true, ok);
+  }
+  for (const bad of ["", " ", "red;", "red}", "{red", "<x>", "a[0]", "a\\b", "red /* x */", "a/b", "@import x", "red!important",
+    'a"b;c"', '"unterminated', '"a(b"', '"a\\"', "a:b", "a=b", "\u0000", "é", "x".repeat(600), 7, null, undefined, {}]) {
+    assert.equal(themeValueOk(bad), false, String(bad));
   }
 });

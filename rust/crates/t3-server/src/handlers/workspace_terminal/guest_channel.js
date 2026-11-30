@@ -12,6 +12,8 @@
   const apply = Reflect.apply;
   const { defineProperty, getOwnPropertyDescriptor } = Object;
   const stringify = JSON.stringify;
+  // `length` is a getter on %TypedArray%.prototype: a page could hook it once it runs.
+  const byteLength = getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "length").get;
   const addListener = EventTarget.prototype.addEventListener;
   const dispatch = EventTarget.prototype.dispatchEvent;
   const stopImmediate = Event.prototype.stopImmediatePropagation;
@@ -19,7 +21,9 @@
   const setOnMessage = getOwnPropertyDescriptor(MessagePort.prototype, "onmessage").set;
   const encode = TextEncoder.prototype.encode;
   const Message = MessageEvent;
-  const readers = {};
+  // Objects the channel keeps or hands to built-ins have no prototype: a page that hooks
+  // Object.prototype or Array.prototype after this script ran must find nothing to hook on them.
+  const readers = { __proto__: null };
   for (const name of ["data", "source", "ports"]) {
     readers[name] = getOwnPropertyDescriptor(Message.prototype, name)?.get;
   }
@@ -29,21 +33,21 @@
   };
   const limit = 256 * 1024;
   const encoder = new TextEncoder();
-  const pending = [];
+  const pending = { __proto__: null };
+  let queued = 0;
   let pendingBytes = 0;
   let port;
-  let delivering = null;
   const parent = Object.freeze({
     postMessage(message) {
       if (message?.jsonrpc !== "2.0") return;
       let text;
       try { text = stringify(message); } catch { return; }
       if (typeof text !== "string" || text.length > limit) return;
-      const bytes = apply(encode, encoder, [text]).length;
+      const bytes = apply(byteLength, apply(encode, encoder, [text]), []);
       if (bytes > limit) return;
       if (port) apply(postToPort, port, [text]);
-      else if (pending.length < 16 && pendingBytes + bytes <= limit) {
-        pending.push(text);
+      else if (queued < 16 && pendingBytes + bytes <= limit) {
+        pending[queued++] = text;
         pendingBytes += bytes;
       }
     },
@@ -51,10 +55,12 @@
   // Legacy HTML snapshots and MCP SDKs send to window.parent. Expose only port-backed postMessage.
   defineProperty(window, "parent", { value: parent });
   // First in the capture phase, ahead of every script of the document, stored snapshots included:
-  // other frames of a web page can post to this window, and only the embedding parent, the window
-  // itself and our own port deliveries may reach the document's listeners.
+  // other frames of a web page can post to this window, and only the embedding parent and the window
+  // itself may reach the document's listeners. Only events the browser delivers are screened: they are
+  // trusted, and a page's own synthetic events (ours from the port included) never are, so they cannot
+  // come from another frame and keep reaching the page's listeners.
   apply(addListener, window, ["message", (event) => {
-    if (event === delivering) return;
+    if (event.isTrusted !== true) return;
     const source = read(event, "source");
     if (source !== outer && source !== window && source !== parent) apply(stopImmediate, event, []);
   }, true]);
@@ -68,14 +74,13 @@
       const data = read(event, "data");
       if (data?.nshGuestNonce !== undefined || data?.jsonrpc !== "2.0") return;
       // MessageEvent accepts only Window/MessagePort as source; the SDK compares it to its transport target.
-      const message = new Message("message", { data, origin: "null" });
-      defineProperty(message, "source", { value: parent });
-      delivering = message;
-      try { apply(dispatch, window, [message]); } finally { delivering = null; }
+      const message = new Message("message", { __proto__: null, data, origin: "null" });
+      defineProperty(message, "source", { __proto__: null, value: parent });
+      apply(dispatch, window, [message]);
     }]);
     apply(postToPort, port, [{ nshGuestHello: nonce }]);
-    for (const text of pending) apply(postToPort, port, [text]);
-    pending.length = 0;
+    for (let i = 0; i < queued; i++) apply(postToPort, port, [pending[i]]);
+    queued = 0;
     pendingBytes = 0;
   }, true]);
 })();

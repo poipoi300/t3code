@@ -1,6 +1,37 @@
 (() => {
   const parent = window.parent;
   if (parent === window) return;
+  // theme-value:begin
+  function themeValueOk(value) {
+    if (typeof value !== "string" || value.trim() === "" || value.length > 512) return false;
+    var depth = 0;
+    var name = "";
+    for (var i = 0; i < value.length; i++) {
+      var c = value.charAt(i);
+      if (c === '"' || c === "'") {
+        var end = value.indexOf(c, i + 1);
+        if (depth > 0 || end < 0 || !/^[A-Za-z0-9 _.+-]*$/.test(value.slice(i + 1, end))) return false;
+        i = end;
+        name = "";
+      } else if (c === "(") {
+        if (depth >= 4 || !/^(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark)$/i.test(name)) return false;
+        depth++;
+        name = "";
+      } else if (c === ")") {
+        if (depth === 0) return false;
+        depth--;
+        name = "";
+      } else if (/[A-Za-z0-9_-]/.test(c)) {
+        name += c;
+      } else if (/[ \t\r\n#%.,+]/.test(c) || (c === "/" && depth > 0)) {
+        name = "";
+      } else {
+        return false;
+      }
+    }
+    return depth === 0;
+  }
+  // theme-value:end
   document.addEventListener("DOMContentLoaded", () => {
     // Published snapshots already implement these messages through the port-backed parent.
     if (document.getElementById("t3-theme")) return;
@@ -9,8 +40,9 @@
     function applyTheme(theme, variables) {
       if (theme !== "light" && theme !== "dark" || !variables || typeof variables !== "object") return;
       const declarations = Object.entries(variables)
-        .filter(([name]) => /^--[a-z0-9-]+$/.test(name))
-        .map(([name, value]) => name + ":" + String(value).replace(/[;{}<>]/g, ""));
+        .map(([name, value]) => [name, String(value)])
+        .filter(([name, value]) => /^--[a-z0-9-]+$/.test(name) && themeValueOk(value))
+        .map(([name, value]) => name + ":" + value);
       style.textContent = ":root{color-scheme:" + theme + ";" + declarations.join(";") + "}";
     }
     try {

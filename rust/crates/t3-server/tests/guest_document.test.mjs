@@ -62,19 +62,34 @@ for (const engine of ["web", "linux"]) {
   });
 }
 
+const asTrusted = (event) => Object.defineProperty(event, "isTrusted", { value: true });
+
 test("the guest channel drops messages from any other window before document listeners", () => {
   const outer = {};
   const { window, offer } = boot({ hash: "#nsh-guest=n", outer });
   const seen = [];
   window.addEventListener("message", (event) => seen.push(event.data));
-  const post = (source, data) => window.dispatchEvent(Object.assign(new Event("message"), { source, data }));
+  // The browser marks every cross-window delivery trusted.
+  const post = (source, data) => window.dispatchEvent(asTrusted(Object.assign(new Event("message"), { source, data })));
   post({}, "sibling frame");
   post(null, "no source");
   post(outer, "parent");
   post(window, "self");
   offer(outer, new FakeMessagePort());
   post({}, "sibling after the port");
+  post(null, "no source after the port");
   assert.deepEqual(seen, ["parent", "self"]);
+});
+
+// LOW-7 of the T06 re-review: a page that builds its own `new MessageEvent("message", { data })` (it has
+// no source and is never trusted) reaches its own listeners; only browser deliveries are screened.
+test("synthetic same-document message events still reach the document", () => {
+  const { window } = boot({ hash: "#nsh-guest=n", outer: {} });
+  const seen = [];
+  window.addEventListener("message", (event) => seen.push(event.data));
+  window.dispatchEvent(new MessageEvent("message", { data: "synthetic" }));
+  window.dispatchEvent(Object.assign(new Event("message"), { source: {}, data: "synthetic with a source" }));
+  assert.deepEqual(seen, ["synthetic", "synthetic with a source"]);
 });
 
 test("a document script cannot hook the built-ins the channel uses to reach the port", () => {
@@ -235,7 +250,7 @@ const HTML_RENDER_HEADERS = {
   "content-security-policy": "sandbox allow-scripts; form-action 'none'; frame-src 'none'",
 };
 
-async function siblingExfiltration(victim) {
+async function siblingExfiltration(victimMarkup, fragmentFor = () => "") {
   const { execFile } = await import("node:child_process");
   const { createServer } = await import("node:http");
   const { mkdtemp, rm } = await import("node:fs/promises");
@@ -252,7 +267,7 @@ async function siblingExfiltration(victim) {
     }
     res.writeHead(200, req.url === "/" ? { "content-type": "text/html" } : HTML_RENDER_HEADERS);
     if (req.url === "/victim") {
-      res.end(victim);
+      res.end(typeof victimMarkup === "function" ? victimMarkup(port) : victimMarkup);
     } else if (req.url === "/attacker") {
       res.end(`<!doctype html><script>
         const fake = { jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { theme: "dark",
@@ -270,7 +285,7 @@ async function siblingExfiltration(victim) {
         for (const name of ["victim", "attacker"]) {
           const frame = document.createElement("iframe");
           frame.setAttribute("sandbox", "allow-scripts");
-          frame.src = "/" + name;
+          frame.src = "/" + name + (name === "victim" ? ${JSON.stringify(fragmentFor(port))} : "");
           document.body.append(frame);
         }
       </script>`);
@@ -331,10 +346,11 @@ test("a hostile document hooking the built-ins before the port arrives learns no
     if (req.url === "/hostile") {
       res.end(`<!doctype html><script>${source()}</script><script>
         const seen = [];
+        window.parent.postMessage({ jsonrpc: "2.0", method: "early" }, "*");
         const watch = (target, name, kind) => {
           const descriptor = Object.getOwnPropertyDescriptor(target, name);
           Object.defineProperty(target, name, { ...descriptor, [kind]: function (...args) {
-            seen.push(name);
+            seen[seen.length] = name;
             return descriptor[kind].apply(this, args);
           } });
         };
@@ -345,12 +361,18 @@ test("a hostile document hooking the built-ins before the port arrives learns no
         watch(MessageEvent.prototype, "ports", "get");
         watch(MessageEvent.prototype, "data", "get");
         watch(MessageEvent.prototype, "source", "get");
+        // The queue of messages posted before the port arrives, and the byte count of each.
+        const iterator = Array.prototype[Symbol.iterator];
+        Array.prototype[Symbol.iterator] = function () { seen[seen.length] = "iterator"; return iterator.call(this); };
+        const push = Array.prototype.push;
+        Array.prototype.push = function (...args) { seen[seen.length] = "push"; return push.apply(this, args); };
+        watch(Object.getPrototypeOf(Uint8Array.prototype), "length", "get");
         const encode = TextEncoder.prototype.encode;
-        TextEncoder.prototype.encode = function (text) { seen.push("encode"); return encode.call(this, text); };
+        TextEncoder.prototype.encode = function (text) { seen[seen.length] = "encode"; return encode.call(this, text); };
         const stringify = JSON.stringify;
-        JSON.stringify = function (...args) { seen.push("stringify"); return stringify.apply(this, args); };
+        JSON.stringify = function (...args) { seen[seen.length] = "stringify"; return stringify.apply(this, args); };
         setTimeout(() => {
-          const report = [...seen];
+          const report = seen.slice();
           window.parent.postMessage({ jsonrpc: "2.0", method: "probe", params: { report } }, "*");
         }, 300);
       </script>`);
@@ -389,4 +411,127 @@ test("a hostile document hooking the built-ins before the port arrives learns no
     fixture.close();
     await rm(profile, { recursive: true, force: true });
   }
+});
+
+// LOW-7: a document script runs between the channel script and the port handshake. Each built-in the
+// channel touches afterwards must be captured, or avoided, before that script can hook it. The context
+// uses its own Object/Array/JSON so prototype lookups are the realm's, as in a browser.
+async function hostileDocument(hooks) {
+  const { createContext, runInContext } = await import("node:vm");
+  const sandbox = { MessageEvent, Event, EventTarget, MessagePort: FakeMessagePort, TextEncoder,
+    location: { hash: "#nsh-guest=n", href: "https://guest.example/asset?t3-guest=1#nsh-guest=n" },
+    history: { replaceState() {} }, hooked: [] };
+  sandbox.window = Object.assign(new EventTarget(), { parent: {} });
+  const outer = sandbox.window.parent;
+  createContext(sandbox);
+  runInContext(source(), sandbox);
+  // Hooks installed after the channel ran, as a document script would.
+  runInContext(hooks, sandbox);
+  const typed = Object.getPrototypeOf(Uint8Array.prototype);
+  const length = Object.getOwnPropertyDescriptor(typed, "length");
+  Object.defineProperty(typed, "length", { configurable: true, get() { sandbox.hooked.push("TypedArray.prototype.length"); return length.get.call(this); } });
+  try {
+    const port = new FakeMessagePort();
+    const received = [];
+    sandbox.window.addEventListener("message", (event) => received.push(event.data));
+    sandbox.window.parent.postMessage({ jsonrpc: "2.0", id: 1, method: "queued" }, "*");
+    sandbox.window.parent.postMessage({ jsonrpc: "2.0", id: 2, method: "queued too" }, "*");
+    sandbox.window.dispatchEvent(asTrusted(Object.assign(new Event("message"), { source: outer, data: "nsh-guest-port", ports: [port] })));
+    port.handler({ data: { jsonrpc: "2.0", id: 1, result: {} } });
+    return { hooked: sandbox.hooked, posted: port.posted, received };
+  } finally {
+    Object.defineProperty(typed, "length", length);
+  }
+}
+
+test("the channel does not look anything up on Array, TypedArray or Object prototypes once a page can hook them", async () => {
+  const { hooked, posted, received } = await hostileDocument(`
+    const seen = (name) => hooked.push(name);
+    const iterator = Array.prototype[Symbol.iterator];
+    Array.prototype[Symbol.iterator] = function () { seen("Array.prototype[Symbol.iterator]"); return iterator.call(this); };
+    const push = Array.prototype.push;
+    Array.prototype.push = function (...args) { seen("Array.prototype.push"); return push.apply(this, args); };
+    for (const name of ["lastEventId", "source", "ports", "enumerable", "configurable", "get", "set"]) {
+      Object.defineProperty(Object.prototype, name, { configurable: true, get() { seen("Object.prototype." + name); }, set(value) { seen("Object.prototype." + name + "="); } });
+    }
+    Object.defineProperty(Array.prototype, "0", { configurable: true, get() { seen("Array.prototype[0]"); }, set(value) { seen("Array.prototype[0]="); } });
+    hooked.length = 0; // installing the hooks tripped some of them
+  `);
+  assert.deepEqual(hooked, []);
+  assert.equal(posted.length, 3, "hello and both queued messages reach the port");
+  assert.deepEqual(posted.slice(1).map((text) => JSON.parse(text).id), [1, 2]);
+  assert.equal(received.length, 1, "the reply is delivered");
+});
+
+// LOW-6: a theme value reaches the page's stylesheet through guest_html.js on the fragment and the
+// parent's updates alike.
+function themeThroughHtmlBootstrap({ hash = "", variables, theme = "dark" } = {}) {
+  const listeners = new Map();
+  const target = () => ({
+    addEventListener: (type, listener) => listeners.set(type, [...(listeners.get(type) ?? []), listener]),
+  });
+  const parent = { postMessage() {} };
+  const window = Object.assign(target(), { parent });
+  const style = { textContent: "" };
+  const document = Object.assign(target(), {
+    getElementById: () => null, baseURI: "https://guest.example/page", head: { append() {} },
+    documentElement: { scrollHeight: 1, clientHeight: 1, getBoundingClientRect: () => ({ height: 1 }) },
+    createElement: () => style,
+  });
+  runInNewContext(htmlBootstrapSource(), {
+    window, document, location: { hash, href: "https://guest.example/page" + hash }, URL, JSON, URLSearchParams,
+    Object, Math, String, ResizeObserver: class { observe() {} },
+  });
+  const fire = (type, event) => (listeners.get(type) ?? []).forEach((listener) => listener(event));
+  fire("DOMContentLoaded", {});
+  const send = (source, values) => fire("message", {
+    source, data: { jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { theme, styles: { variables: values } } },
+  });
+  if (variables) send(parent, variables);
+  return { style, send, parent };
+}
+
+const fragmentOf = (variables) => "#t3-theme=" + encodeURIComponent(JSON.stringify({ appearance: "dark", variables }));
+
+test("guest_html.js drops theme values that fetch resources or break out of the declaration", () => {
+  for (const hostile of ["url(http://127.0.0.1/exfil)", "image-set(\"x\" 1x)", "red;--b:url(x)", "\"", "(", "[", "\\75rl(x)", "red /* x */"]) {
+    for (const style of [
+      themeThroughHtmlBootstrap({ hash: fragmentOf({ "--background": hostile, "--foreground": "#abcdef" }) }).style,
+      themeThroughHtmlBootstrap({ variables: { "--background": hostile, "--foreground": "#abcdef" } }).style,
+    ]) {
+      assert.doesNotMatch(style.textContent, /--background/, hostile);
+      assert.match(style.textContent, /^:root\{color-scheme:dark;--foreground:#abcdef\}$/, hostile);
+    }
+  }
+});
+
+test("guest_html.js still applies every value T3 sends", () => {
+  const variables = {
+    "--background": "#0a0a0a", "--ring": "rgba(52, 107, 241, 0.5)", "--radius": "0.625rem",
+    "--font-sans": '-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif',
+    "--font-mono": '"SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace',
+    "--card": "oklch(0.7 0.1 250 / 50%)", "--muted": "color-mix(in srgb, #111 40%, white)",
+  };
+  const expected = Object.entries(variables).map(([name, value]) => `${name}:${value}`).join(";");
+  assert.equal(themeThroughHtmlBootstrap({ hash: fragmentOf(variables) }).style.textContent, `:root{color-scheme:dark;${expected}}`);
+  assert.equal(themeThroughHtmlBootstrap({ variables }).style.textContent, `:root{color-scheme:dark;${expected}}`);
+});
+
+test("guest_html.js carries the same theme value check as the published bootstrap", async () => {
+  const { themeValueOk } = await import("../../t3-preview/driver/html-bootstrap.mjs");
+  const text = htmlBootstrapSource();
+  const begin = text.indexOf("// theme-value:begin\n");
+  const end = text.indexOf("// theme-value:end");
+  assert.ok(begin >= 0 && end > begin, "guest_html.js marks its copy of themeValueOk");
+  const copy = text.slice(begin + "// theme-value:begin\n".length, end).split("\n").map((line) => line.replace(/^  /, "")).join("\n").trim();
+  assert.equal(copy, themeValueOk.toString());
+});
+
+test("a raw HTML render cannot be made to fetch by its #t3-theme fragment", chromium, async () => {
+  const exfil = (port) => ({ "--background": `url(http://127.0.0.1:${port}/exfil?from=guest_html_fragment)` });
+  const hits = await siblingExfiltration(
+    (port) => `<!doctype html>${guestChannel()}<script>${htmlBootstrapSource()}</script><style>html{background:var(--background)}</style><main>raw</main>`,
+    (port) => fragmentOf(exfil(port)),
+  );
+  assert.deepEqual(hits, []);
 });
