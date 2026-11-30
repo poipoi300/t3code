@@ -228,13 +228,12 @@ fn themed_tree(nav: Navigator) -> AnyElement {
         // ThreadNotificationCoordinator, started once from the app root (hidden, effects only).
         .child(crate::screens::notifications::thread_notifications())
         .into_element();
-    crate::ui::toast::toast_provider(
+    crate::screens::star_prompt::monitor_input(crate::ui::toast::toast_provider(
         crate::ui::toast::anchored_toast_provider(crate::keys::bindings::keyboard_events(
             keys, content,
         )),
         crate::ui::toast::Position::TopRight,
-    )
-    .into_element()
+    ))
 }
 
 /// The client services every screen reads from context, bound once above the routes
@@ -247,6 +246,8 @@ pub fn provide_client_services<P: Platform + Clone + 'static>(client: &ClientRun
     use crate::screens::panel::{self, PanelRegistry};
     let host = use_context::<DesktopEnvironmentId>().map(|id| id.0);
     theme::bind(client, host);
+    crate::screens::star_prompt::mount(client);
+    crate::screens::slow_rpc::mount(client.slow_rpc_requests());
     provide_context(crate::screens::pull_requests::list::bind(client));
     thread_ops::bind_confirmation(client);
     {

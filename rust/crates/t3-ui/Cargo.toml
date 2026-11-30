@@ -50,6 +50,10 @@ tokio = { version = "1", default-features = false, features = ["rt-multi-thread"
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
 hayro = "0.9"
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = ["AddEventListenerOptions", "Document", "Element", "Event", "EventTarget", "Navigator", "UserActivation", "Window"] }
+
 [target.'cfg(target_os = "android")'.dependencies]
 nsh = { package = "nsh-platform-android", git = "https://github.com/poipoi300/nsh", rev = "613d0155f257f2e7d667fd3ca22561e583be0eef", default-features = false }
 
