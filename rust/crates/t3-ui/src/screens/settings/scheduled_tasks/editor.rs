@@ -1,8 +1,11 @@
+mod validation;
+
 use std::{collections::BTreeSet, rc::Rc};
 
 use nsh_core::prelude::*;
 use t3_client::{
     composition::ScheduledTaskAction,
+    services::resources::Resource,
     services::settings::{
         scope::settings_scope_environment_label, scoped::resolve_project_settings,
     },
@@ -38,6 +41,8 @@ use crate::{
     },
 };
 
+use validation::{is_webhook_dedupe_template, local_run_at, once_run_at, validate_webhook_filters};
+
 pub(super) const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 type Options = Vec<(String, String)>;
@@ -50,6 +55,13 @@ struct Catalog {
 }
 
 impl Catalog {
+    fn provider_disabled(&self, selection: &ModelSelection) -> bool {
+        self.config
+            .iter()
+            .flat_map(|config| &config.providers.0)
+            .any(|provider| provider.instance_id == selection.instance_id && !provider.enabled)
+    }
+
     fn options(&self, current: Option<&ModelSelection>) -> Vec<(ModelSelection, String, bool)> {
         let mut result: Vec<_> = self
             .config
@@ -89,7 +101,7 @@ impl Catalog {
                     })
             })
             .collect();
-        if let Some(current) = current
+        if let Some(current) = current.filter(|current| !self.provider_disabled(current))
             && !result
                 .iter()
                 .any(|(model, _, _)| model_key(model) == model_key(current))
@@ -151,7 +163,8 @@ struct Draft {
     interval: Signal<String>,
     clock: Signal<String>,
     weekdays: Signal<BTreeSet<i64>>,
-    run_at: Signal<String>,
+    run_at: Signal<Option<String>>,
+    saved_run_at: Stored<Option<String>>,
     webhook: WebhookDraft,
 }
 
@@ -246,9 +259,10 @@ impl Draft {
                     .map_or_else(|| (0..7).collect(), |days| days.iter().copied().collect()),
                 _ => (1..6).collect(),
             }),
-            run_at: signal(match schedule {
-                Some(ScheduledTaskSchedule::Once(once)) => once.run_at.0.clone(),
-                _ => String::new(),
+            run_at: signal(None),
+            saved_run_at: stored(match schedule {
+                Some(ScheduledTaskSchedule::Once(once)) => Some(once.run_at.0.clone()),
+                _ => None,
             }),
             webhook: WebhookDraft::new(match schedule {
                 Some(ScheduledTaskSchedule::Webhook(webhook)) => Some(webhook),
@@ -289,7 +303,7 @@ impl Draft {
             _ => Workspace::Worktree(Box::new(ThreadLaunchWorkspaceStrategyWorktree {
                 base_ref: nonempty(&self.base_ref.get_untracked())
                     .unwrap_or_else(|| TrimmedNonEmptyString("main".into())),
-                branch,
+                branch: None,
                 start_from_origin: Some(Some(self.start_from_origin.get_untracked())),
             })),
         })
@@ -299,6 +313,7 @@ impl Draft {
         self,
         task: Option<&ScheduledTask>,
         catalog: &Catalog,
+        time_zone: Option<&str>,
     ) -> Result<ScheduledTaskUpsertSchedule, &'static str> {
         Ok(match self.schedule.get_untracked().as_str() {
             "interval" => {
@@ -316,16 +331,20 @@ impl Draft {
                 }))
             }
             "once" => {
-                if !offers_once(catalog, task) {
+                if !supports_once(catalog) {
                     return Err("This environment does not support one-time schedules.");
                 }
-                let run_at = nonempty(&self.run_at.get_untracked())
-                    .filter(|date| t3_client::time::epoch_ms(&date.0).is_some())
-                    .ok_or("Enter a date and time with a time zone offset.")?;
+                let saved = self.saved_run_at.get();
+                let input = self.run_at.get_untracked();
+                let run_at = once_run_at(
+                    input.as_deref().or(saved.as_deref()).unwrap_or_default(),
+                    saved.as_deref(),
+                    time_zone,
+                )?;
                 ScheduledTaskUpsertSchedule::Once(Box::new(ScheduledTaskScheduleOnce { run_at }))
             }
             "webhook" => {
-                if webhook_denied(catalog) {
+                if self.enabled.get_untracked() && webhook_denied(catalog) {
                     return Err("This environment's policy blocks webhook tasks.");
                 }
                 ScheduledTaskUpsertSchedule::Webhook(Box::new(self.webhook.schedule(task)?))
@@ -441,6 +460,15 @@ impl WebhookDraft {
             .map_err(|()| "Enter a valid maximum delivery age in whole minutes.")?;
         let window = integer(self.window, 10, 3600)
             .map_err(|()| "Enter a coalesce window between 10 and 3600 seconds.")?;
+        let replay_key = nonempty(&self.replay.get_untracked()).map(|value| value.0);
+        let coalesce_key = nonempty(&self.coalesce.get_untracked()).map(|value| value.0);
+        if [&replay_key, &coalesce_key]
+            .into_iter()
+            .flatten()
+            .any(|key| !is_webhook_dedupe_template(key))
+        {
+            return Err("Use a valid request template for the replay and coalesce keys.");
+        }
         let filters = self.filters.get_untracked();
         let saved_filters = task.and_then(|task| match &task.schedule {
             ScheduledTaskSchedule::Webhook(schedule) => schedule.filters.as_ref()?.as_ref(),
@@ -452,12 +480,13 @@ impl WebhookDraft {
             serde_json::from_str::<ScheduledTaskWebhookFilters>(&filters)
                 .map_err(|_| "Enter a JSON array of valid webhook filters.")?
         };
+        validate_webhook_filters(&filters)?;
         Ok(ScheduledTaskUpsertScheduleWebhook {
             signature: Some(signature),
             max_delivery_age_minutes: Some(age),
             dedupe: Some(Some(ScheduledTaskWebhookDedupe {
-                replay_key: nonempty(&self.replay.get_untracked()).map(|value| Some(value.0)),
-                coalesce_key: nonempty(&self.coalesce.get_untracked()).map(|value| Some(value.0)),
+                replay_key: replay_key.map(Some),
+                coalesce_key: coalesce_key.map(Some),
                 coalesce_window_seconds: window.map(Some),
             })),
             filters: (saved_filters.map(Vec::as_slice).unwrap_or_default() != filters.as_slice())
@@ -494,11 +523,15 @@ fn thread_mode(task: &ScheduledTask) -> ScheduledTaskThreadMode {
     })
 }
 
-fn offers_once(catalog: &Catalog, task: Option<&ScheduledTask>) -> bool {
+fn supports_once(catalog: &Catalog) -> bool {
     catalog
         .config
         .as_ref()
         .is_some_and(|config| config.environment.capabilities.one_time_schedules == Some(true))
+}
+
+fn offers_once(catalog: &Catalog, task: Option<&ScheduledTask>) -> bool {
+    supports_once(catalog)
         || task.is_some_and(|task| matches!(task.schedule, ScheduledTaskSchedule::Once(_)))
 }
 
@@ -525,6 +558,7 @@ fn catalog(
     environment: &EnvironmentId,
     current: Option<&ScheduledTask>,
 ) -> Catalog {
+    context.revision();
     let view = context.view();
     let selected = view.as_ref().and_then(|view| {
         view.selected
@@ -613,11 +647,24 @@ pub(super) fn screen(
     let lease = region(
         move || environment.get(),
         move |id| {
-            let data = observe(service.with(|service| service.0.tasks(&id)));
+            let lease = service.with(|service| service.0.tasks(&id));
+            let data = observe(context, service, &id, lease, Resource::snapshot_for_session);
             effect(move || query.set(Some(data.get())));
             view()
         },
     );
+    let time_zone = computed(move || {
+        query.with(|state| {
+            let zone = state
+                .as_ref()?
+                .value
+                .as_ref()?
+                .time_zone
+                .as_ref()?
+                .as_ref()?;
+            Some(zone.0.clone())
+        })
+    });
     let project = computed(move || {
         let current = draft.project.get();
         let catalog = machine_context.get();
@@ -633,11 +680,14 @@ pub(super) fn screen(
     });
     let model = computed(move || {
         let id = draft.model.get();
-        let source = task.get().map(|task| task.model_selection.clone());
+        let catalog = machine_context.get();
+        let source = task
+            .get()
+            .map(|task| task.model_selection.clone())
+            .filter(|source| !catalog.provider_disabled(source));
         if let Some(source) = source.as_ref().filter(|source| model_key(source) == id) {
             return Some(source.clone());
         }
-        let catalog = machine_context.get();
         catalog
             .options(source.as_ref())
             .into_iter()
@@ -646,6 +696,7 @@ pub(super) fn screen(
             .or_else(|| catalog.default_model(&project.get()?))
     });
     let disabled = move || {
+        context.revision();
         let id = environment.get();
         saving.get()
             || machine_context.get().config.is_none()
@@ -710,7 +761,11 @@ pub(super) fn screen(
                 title,
                 prompt,
                 enabled: draft.enabled.get_untracked(),
-                schedule: draft.schedule(live_task, &catalog)?,
+                schedule: draft.schedule(
+                    live_task,
+                    &catalog,
+                    time_zone.get_untracked().as_deref(),
+                )?,
                 project_id,
                 thread_id: Some(thread_id),
                 thread_mode: offers_thread_modes(&catalog).then_some(Some(thread_mode)),
@@ -760,6 +815,7 @@ pub(super) fn screen(
     let form = move || {
         let connected = region(
             move || {
+                context.revision();
                 context
                     .view()
                     .map(|view| {
@@ -854,7 +910,13 @@ pub(super) fn screen(
             .child(text_field("Prompt", draft.prompt, saving, true))
             .child(connected)
             .child(project_picker)
-            .child(schedule_fields(draft, task, machine_context, saving))
+            .child(schedule_fields(
+                draft,
+                task,
+                machine_context,
+                time_zone,
+                saving,
+            ))
             .child(destination_fields(draft, machine_context, project, saving))
             .child(workspace_fields(draft, saving))
             .child(model_picker)
@@ -965,6 +1027,7 @@ fn schedule_fields(
     draft: Draft,
     task: Stored<Option<Rc<ScheduledTask>>>,
     catalog: Memo<Catalog>,
+    time_zone: Memo<Option<String>>,
     saving: Signal<bool>,
 ) -> impl IntoElement {
     let choices = region(
@@ -1002,10 +1065,22 @@ fn schedule_fields(
                     text_field("Interval (minutes)", draft.interval, saving, false).into_element()
                 }
                 "once" => view()
-                    .child(text_field("Run at", draft.run_at, saving, false))
+                    .child(text_entry(
+                        "Run at",
+                        move || draft.run_at.get().unwrap_or_else(|| {
+                            let Some(saved) = draft.saved_run_at.get() else {
+                                return String::new();
+                            };
+                            local_run_at(&saved, time_zone.get().as_deref()).unwrap_or(saved)
+                        }),
+                        move |input| draft.run_at.set(Some(input)),
+                        saving,
+                        false,
+                    ))
                     .child(
-                        text(t(
-                            "Use ISO date, time and offset, for example 2026-12-01T09:00:00-05:00.",
+                        text(move || crate::i18n::tr(
+                            "Use YYYY-MM-DDTHH:MM. Times are in {zone} unless you enter an offset.",
+                            &[("zone", t3_i18n::Value::Text(time_zone.get().unwrap_or_else(|| "UTC".into())))],
                         ))
                         .app_class(tw("text-xs text-muted-foreground")),
                     )
@@ -1032,7 +1107,7 @@ fn schedule_fields(
                                         draft.weekdays.update(|days| {
                                             if checked {
                                                 days.insert(day);
-                                            } else {
+                                            } else if days.len() > 1 {
                                                 days.remove(&day);
                                             }
                                         })
@@ -1292,14 +1367,30 @@ fn text_field(
     saving: Signal<bool>,
     multiline: bool,
 ) -> impl IntoElement {
+    text_entry(
+        label,
+        move || value.get(),
+        move |text| value.set(text),
+        saving,
+        multiline,
+    )
+}
+
+fn text_entry(
+    label: &'static str,
+    value: impl Fn() -> String + 'static,
+    change: impl Fn(String) + 'static,
+    saving: Signal<bool>,
+    multiline: bool,
+) -> impl IntoElement {
     field(
         label,
         nsh_base::input()
             .label(t(label))
             .multiline(multiline)
             .disabled(move || saving.get())
-            .value(move || value.get())
-            .on_change(move |value_text: &str| value.set(value_text.to_owned()))
+            .value(value)
+            .on_change(move |value_text: &str| change(value_text.to_owned()))
             .app_class(tw(if multiline {
                 "min-h-20 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
             } else {

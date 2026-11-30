@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use nsh_core::prelude::*;
 use t3_client::{
-    services::settings::scope::settings_scope_environment_labels,
+    services::{resources::Resource, settings::scope::settings_scope_environment_labels},
     thread_views::threads::archived::{ArchivedSettings, archived_groups},
     types::{EnvironmentId, ThreadKey},
 };
@@ -49,12 +49,20 @@ pub fn screen() -> AnyElement {
                 .into_iter()
                 .map(|environment| {
                     let lease = service.with(|service| service.0.archived(&environment));
-                    (environment, observe(lease))
+                    let state = observe(
+                        context,
+                        service,
+                        &environment,
+                        lease,
+                        Resource::settled_snapshot_for_session,
+                    );
+                    (environment, state)
                 })
                 .collect();
             let queries = stored(queries);
             region(
                 move || {
+                    context.revision();
                     let view = context.view()?;
                     let mut queries = queries.with(|queries| {
                         queries
@@ -84,23 +92,26 @@ pub fn screen() -> AnyElement {
                         environments,
                     )) = state
                     else {
-                        return empty("No archived threads", "Archived threads will appear here.")
-                            .into_element();
+                        return empty("No archived threads", "Archived threads will appear here.");
                     };
-                    if groups.is_empty() {
-                        return if loading {
-                            empty(
-                                "Loading archived threads",
-                                "Checking connected environments.",
-                            )
-                        } else if let Some(error) = error {
-                            empty("Could not load archived threads", error)
-                        } else {
+                    let status = if let Some(error) = error {
+                        Some(empty(
+                            "Could not load archived threads",
+                            Text::content(error),
+                        ))
+                    } else if loading {
+                        Some(empty(
+                            "Loading archived threads",
+                            "Checking connected environments.",
+                        ))
+                    } else {
+                        groups.is_empty().then(|| {
                             empty("No archived threads", "Archived threads will appear here.")
-                        }
-                        .into_element();
-                    }
+                        })
+                    };
                     let mut body = view().app_class(tw("flex flex-col gap-6"));
+                    let has_status = status.is_some();
+                    body = body.child(status);
                     for (index, group) in groups.into_iter().enumerate() {
                         let mut rows = view();
                         for (index, (environment, row)) in group.threads.into_iter().enumerate() {
@@ -135,7 +146,11 @@ pub fn screen() -> AnyElement {
                             ));
                         }
                         body = body.child(settings_section(
-                            if index == 0 { "archive" } else { "" },
+                            if index == 0 && !has_status {
+                                "archive"
+                            } else {
+                                ""
+                            },
                             Text::content(group.title),
                             rows,
                         ));
@@ -148,16 +163,18 @@ pub fn screen() -> AnyElement {
     settings_page_container(body).into_element()
 }
 
-fn empty(title: &'static str, description: &'static str) -> impl IntoElement {
+fn empty(title: &'static str, description: impl Into<Text>) -> AnyElement {
+    let description = description.into();
     settings_section(
         "archive",
         Text::from("Archive"),
         settings_row(
             SettingsRowProps::titled("", Text::from(title))
-                .description(move || Text::from(description))
+                .description(move || description.clone())
                 .first(),
         ),
     )
+    .into_element()
 }
 
 fn thread_row(

@@ -1,6 +1,9 @@
 //! Archived thread settings interactions over the live client.
 
-use crate::set_scheduled_tasks::{error_fixture, read_calls, start};
+use crate::set_scheduled_tasks::{
+    error_fixture, live_change_archive_fixture, mixed_archive_fixture, read_calls,
+    reconnect_archive_fixture, start,
+};
 
 #[test]
 fn groups_archives_and_restores_or_deletes_with_confirmation() {
@@ -17,6 +20,12 @@ fn groups_archives_and_restores_or_deletes_with_confirmation() {
         .expect("ask to delete");
     app.wait_for("Delete thread \"Older archive\"?")
         .expect("delete asks before sending");
+    app.press("role:button[Cancel]")
+        .expect("keep archived thread");
+    let [_, _, _, _, dispatches] = read_calls(&mut app);
+    assert_eq!(dispatches.len(), 1, "cancelling leaves the thread archived");
+    app.press("role:button[Delete Older archive]")
+        .expect("ask again");
     app.press("role:button[Confirm]").expect("delete");
     app.wait_for("No archived threads")
         .expect("refreshed empty state");
@@ -58,5 +67,50 @@ fn archive_loading_and_error_are_distinct_from_empty() {
         .expect("answer archive request with an error");
     app.wait_for("Could not load archived threads")
         .expect("failure shown");
+    assert!(app.screen().shows("Archive read failed"));
     assert!(!app.screen().shows("No archived threads"));
+}
+
+#[test]
+fn hides_live_and_deleted_rows_in_archived_snapshot() {
+    let mut app = mixed_archive_fixture();
+    app.wait_for("Still archived")
+        .expect("archive snapshot arrived");
+    assert!(!app.screen().shows("Older archive"));
+    assert!(!app.screen().shows("Newer archive"));
+}
+
+#[test]
+fn archive_failed_refresh_after_reconnect_hides_stale_rows() {
+    let mut app = reconnect_archive_fixture();
+    app.wait_for("Older archive")
+        .expect("initial archive snapshot");
+    app.press_key("ctrl+shift+r")
+        .expect("reconnect with a live thread and archive error");
+    app.wait_for("Archive refresh failed")
+        .expect("new session's server error");
+    assert!(!app.screen().shows("Older archive"));
+    assert!(!app.screen().shows("Newer archive"));
+}
+
+#[test]
+fn archived_delete_cancels_when_live_shell_restores_the_thread() {
+    let mut app = live_change_archive_fixture();
+    app.wait_for("Older archive")
+        .expect("thread starts archived");
+    app.press("role:button[Delete Older archive]")
+        .expect("open confirmation");
+    app.press_key("ctrl+shift+r")
+        .expect("restore outside the archive panel");
+    app.wait_for_gone("role:button[Delete Older archive]", nsh_testing::WAIT)
+        .expect("restored thread disappears from the archive");
+    app.wait_for("Newer archive")
+        .expect("unrelated archived row remains");
+    app.press("role:button[Confirm]")
+        .expect("confirm stale delete");
+    let [_, _, _, _, actions] = read_calls(&mut app);
+    assert!(
+        actions.is_empty(),
+        "archive delete reached the live thread: {actions:?}"
+    );
 }
