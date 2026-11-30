@@ -1406,10 +1406,18 @@ impl PluginSpec for ComposerDocumentPlugin {
         if text.is_empty() {
             return true;
         }
-        // Code and literal text are pasted verbatim; their HTML is never read.
-        let code = state.selection().resolved_from().parent().ty().spec().code;
+        // Code and literal text are pasted verbatim; their HTML is never read. So is one plain line
+        // pasted into shown Markdown source, which the web inserts before it looks for context.
+        let from = state.selection().resolved_from();
+        let verbatim = from.parent().ty().spec().code
+            || (!text.contains('\n')
+                && source::collect_atoms(&format!("{text}\n")).is_empty()
+                && from
+                    .marks()
+                    .iter()
+                    .any(|mark| mark.ty().name() == markdown_source::SOURCE_MARK));
         let text = match context {
-            Some(import) if !code && mode != EditorMode::Literal => import(&text, &event.html),
+            Some(import) if !verbatim && mode != EditorMode::Literal => import(&text, &event.html),
             _ => text,
         };
         let slice = self
@@ -2153,6 +2161,31 @@ mod tests {
         assert_eq!(paste_event(&code, &copied(text, "<p>x</p>")), (true, 1));
         assert!(lock(&imports).is_empty());
         assert_eq!(code.read_snapshot().value, format!("```\n{text}\n```"));
+    }
+
+    #[test]
+    fn one_line_pasted_into_shown_markdown_source_never_reads_the_html() {
+        let link = "https://app.t3.codes/threads/env/thread-b";
+        let editor = editor("");
+        paste(&editor, "**bold** after");
+        editor.select_markdown_offset(4).expect("reveal bold");
+        let state = editor.session.state();
+        assert!(
+            state
+                .selection()
+                .resolved_from()
+                .marks()
+                .iter()
+                .any(|mark| mark.ty().name() == markdown_source::SOURCE_MARK),
+            "the caret is in shown source"
+        );
+        let imports = importing(&editor, "never");
+        assert_eq!(paste_event(&editor, &copied(link, "<p>x</p>")), (true, 1));
+        assert!(lock(&imports).is_empty());
+        assert_eq!(
+            editor.session.state().doc().text_content(),
+            format!("**bo{link}ld** after")
+        );
     }
 
     #[test]

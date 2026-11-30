@@ -58,12 +58,13 @@ pub fn left_out_text_toast(attachments: Option<ComposerAttachments>) {
     left_out_toast(title, description);
 }
 
-/// Files or URLs the platform left out of a paste, past its limits. The web is handed every file
-/// and names the one that is too large; here only the fact arrives.
+/// Files or URLs the platform left out of a paste, past its size or count limits, possibly beside
+/// others it kept. The web is handed every file and names the one that is too large; here only the
+/// fact arrives.
 pub fn left_out_files_toast() {
     left_out_toast(
-        "Pasted files are too large to attach",
-        "Reduce the clipboard contents or attach the files from the file picker.",
+        "Some pasted files were left out",
+        "They were too large or too many to paste. Attach them from the file picker.",
     );
 }
 

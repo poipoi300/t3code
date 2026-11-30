@@ -182,7 +182,7 @@ fn a_draft_composer_says_when_a_paste_was_left_out() {
     files_left_out.dropped.files = 1;
     app.paste("id:composer-editor", &files_left_out)
         .expect("paste");
-    app.wait_for("Pasted files are too large to attach")
+    app.wait_for("Some pasted files were left out")
         .expect("the files toast");
     assert!(app.screen().shows("Retain this draft"));
 }

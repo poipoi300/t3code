@@ -113,17 +113,17 @@ impl ComposerDrafts {
         if untracked(|| self.disabled()) {
             return;
         }
-        // So a draft change back to an earlier prompt still reaches the editor.
         let draft_key = self.view.with_untracked(|view| view.draft_key.clone());
-        self.agreed.replace(Some((
-            draft_key,
-            snapshot.value.as_str().into(),
-            snapshot.cursor,
-        )));
+        let sent = (draft_key, snapshot.value.as_str().into(), snapshot.cursor);
         let result = self.client.with(|client| {
             self.key
                 .with(|key| client.set_prompt(key, snapshot.value, snapshot.cursor))
         });
+        // So a draft change back to an earlier prompt still reaches the editor. A refused write
+        // agrees on nothing: the draft's older prompt must not replace what is typed.
+        if result.is_ok() {
+            self.agreed.replace(Some(sent));
+        }
         self.error.set(result.err().map(client_error));
     }
 

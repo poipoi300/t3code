@@ -452,8 +452,9 @@ fn files_all_left_out_reach_the_file_handler_and_take_its_toast() {
     let mut event = nsh_core::PasteEvent::default();
     event.dropped.files = 2;
     paste_event(&mut app, &event);
+    // Too large and too many look the same here, so the toast claims neither.
     assert!(
-        app.screen().shows("Pasted files are too large to attach"),
+        app.screen().shows("Some pasted files were left out"),
         "{:?}",
         app.screen().texts()
     );

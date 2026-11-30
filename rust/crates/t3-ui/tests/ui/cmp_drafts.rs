@@ -46,6 +46,7 @@ struct DraftClient {
     changes: Changes,
     loaded: Cell<bool>,
     denied: Cell<bool>,
+    failing: Cell<bool>,
     revision: Cell<u64>,
     views: RefCell<BTreeMap<String, Rc<ComposerDraftView>>>,
 }
@@ -96,6 +97,9 @@ impl ComposerDraftClient for DraftClient {
         if self.denied.get() {
             return Err(ClientError::InvalidPayload("Draft is read only".into()));
         }
+        if self.failing.get() {
+            return Err(ClientError::InvalidPayload("Draft write failed".into()));
+        }
         let key = Self::key(key);
         web_models::set_prompt(&mut self.document.borrow_mut(), &key, &prompt);
         self.document.borrow_mut()["draftsByThreadKey"][&key]["cursor"] = json!(cursor);
@@ -120,6 +124,7 @@ fn DraftHarness(props: DraftHarnessProps) -> impl IntoElement {
         changes: Default::default(),
         loaded: Cell::new(!props.loading),
         denied: Cell::new(false),
+        failing: Cell::new(false),
         revision: Cell::new(0),
         views: RefCell::default(),
     });
@@ -128,6 +133,8 @@ fn DraftHarness(props: DraftHarnessProps) -> impl IntoElement {
     let view_client = client.clone();
     let denied = client.clone();
     let loaded = client.clone();
+    let failing = client.clone();
+    let bumped = client.clone();
     let state = client.clone();
     let revision = signal(0usize);
     let mut changes = client.changes.subscribe();
@@ -221,6 +228,19 @@ fn DraftHarness(props: DraftHarnessProps) -> impl IntoElement {
                     denied.notify();
                 }),
         )
+        .child(
+            nsh_base::button()
+                .accessibility_label(Some("Fail writes".into()))
+                .child(text(String::from("Fail writes")))
+                .on_press(move || failing.failing.set(true)),
+        )
+        // A draft change that leaves the prompt alone, as an added record is.
+        .child(
+            nsh_base::button()
+                .accessibility_label(Some("Bump revision".into()))
+                .child(text(String::from("Bump revision")))
+                .on_press(move || bumped.notify()),
+        )
         .child(text(move || {
             revision.get();
             format!(
@@ -307,4 +327,24 @@ fn hydration_and_permission_changes_gate_edits_without_clearing_saved_text() {
         assert!(app.screen().shows("Client draft saved 😀 loaded"));
         assert!(!app.screen().shows("discard"));
     }
+}
+
+#[test]
+fn text_the_draft_refused_stays_in_the_editor_when_the_draft_changes() {
+    let mut app = start(DESKTOP, false);
+    app.wait_for("saved 😀")
+        .expect("client hydration reaches the editor");
+    app.press("role:button[Fail writes]").expect("fail writes");
+    app.type_text("id:composer-editor", " unsaved")
+        .expect("edit");
+    app.wait_for("Draft write failed")
+        .expect("the failure shows");
+    app.press("role:button[Bump revision]")
+        .expect("unrelated draft change");
+    app.settle();
+    app.press("role:button[Inspect editor]")
+        .expect("inspect native document");
+    app.wait_for("Editor text \"saved 😀 unsaved\"")
+        .expect("the typed text is still there");
+    assert!(app.screen().shows("Draft write failed"));
 }
