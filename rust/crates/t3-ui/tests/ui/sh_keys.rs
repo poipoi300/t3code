@@ -442,6 +442,46 @@ fn editable_focus_raw_input_constructors_stay_at_the_focus_boundary() {
             }
         }
     }
+    // An import would let a bare `input(` call skip the pattern above, so imports of the
+    // raw constructors are refused outside the focus boundary as well. (The NSH preludes
+    // don't export them, so glob imports can't reach them.)
+    let import =
+        regex::Regex::new(r"\buse\s+(?:nsh_base|nsh_core)\b[^;]*;").expect("NSH import pattern");
+    let name = regex::Regex::new(r"\b(input|number_input|time_field)\b(\s*::)?")
+        .expect("raw constructor name pattern");
+    let mut dirs = vec![root.clone()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).expect("source directory") {
+            let entry = entry.expect("source entry");
+            let path = entry.path();
+            if entry.file_type().expect("source entry type").is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|ext| ext != "rs") {
+                continue;
+            }
+            let file = path.strip_prefix(&root).expect("path below src");
+            if file == Path::new("ui/input.rs") {
+                continue;
+            }
+            let source = fs::read_to_string(&path).expect("read Rust source");
+            for statement in import.find_iter(&source) {
+                // `input::Something` names a module path, not the constructor.
+                let imported = name
+                    .captures_iter(statement.as_str())
+                    .find(|capture| capture.get(2).is_none());
+                if let Some(capture) = imported {
+                    let line = source[..statement.start()]
+                        .bytes()
+                        .filter(|byte| *byte == b'\n')
+                        .count()
+                        + 1;
+                    violations.push(format!("{}:{line}: use {}", file.display(), &capture[1]));
+                }
+            }
+        }
+    }
     violations.sort();
     assert!(
         violations.is_empty(),
