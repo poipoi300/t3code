@@ -13,6 +13,7 @@ use t3_client::thread_views::composer::attachment_intake::{
     AttachmentItem, AttachmentSession, FileKind, IncomingFile, UploadState, classify,
     resource_from_uri, should_handle_paste,
 };
+use t3_client::thread_views::composer::paste_context::plan_paste;
 use t3_contracts::chat_attachment::{
     PROVIDER_SEND_TURN_MAX_ATTACHMENTS, PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
 };
@@ -347,6 +348,12 @@ impl ComposerAttachments {
                 true
             }
         }
+    }
+
+    /// Whether this paste is copied context, which is pasted as its chips and never as a file.
+    pub fn copied_context(self, text: &str, html: &str) -> bool {
+        self.client
+            .with(|client| plan_paste(text, html, client.environment()).is_some())
     }
 
     pub fn drop_resources(self, resources: Vec<HostResource>) {

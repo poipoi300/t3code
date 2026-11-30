@@ -9,8 +9,12 @@ use nsh_core::prelude::*;
 use nsh_engine::{EngineConfig, Root};
 use nsh_testing::Headless;
 use t3_client::{
-    operations::ComposerDispatchMode, thread_views::composer::attachment_intake::AttachmentSession,
-    types::ThreadKey, workspace::ProjectKey,
+    navigation::palette_service::clipboard_html,
+    operations::ComposerDispatchMode,
+    testing::FakePlatform,
+    thread_views::composer::attachment_intake::{AttachmentSession, Capabilities},
+    types::{EnvironmentId, ThreadKey},
+    workspace::ProjectKey,
 };
 use t3_ui::{
     i18n::Text,
@@ -29,6 +33,7 @@ struct RejectedDraft {
     updates: mpsc::UnboundedSender<Rc<NewThreadView>>,
     receiver: RefCell<Option<mpsc::UnboundedReceiver<Rc<NewThreadView>>>>,
     calls: Signal<usize>,
+    files: Option<AttachmentSession>,
 }
 
 impl NewThreadClient for RejectedDraft {
@@ -74,7 +79,7 @@ impl NewThreadClient for RejectedDraft {
         .boxed_local()
     }
     fn attachments(&self, _: &str) -> Option<AttachmentSession> {
-        None
+        self.files.clone()
     }
     fn model_picker(&self, _: &str) -> Option<PickerProps> {
         None
@@ -84,6 +89,29 @@ impl NewThreadClient for RejectedDraft {
 #[derive(Clone, PartialEq, Props)]
 struct HarnessProps {
     denied: bool,
+    /// Whether the draft can take files.
+    files: bool,
+}
+
+/// A draft's attachment intake on an environment that stages large files.
+fn staging() -> AttachmentSession {
+    let session = AttachmentSession::new(
+        Rc::new(FakePlatform::default()),
+        Rc::new(RefCell::new(
+            serde_json::json!({"draftsByThreadKey":{"saved":{"prompt":""}}}),
+        )),
+        "saved".into(),
+        EnvironmentId("env".into()),
+    );
+    session.set_connection(
+        Capabilities {
+            known: true,
+            uploads: true,
+            max_file_bytes: Some(1 << 20),
+        },
+        None,
+    );
+    session
 }
 
 #[component]
@@ -114,6 +142,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         updates,
         receiver: RefCell::new(Some(receiver)),
         calls,
+        files: props.files.then(staging),
     })));
     // The sized wrapper keeps the screen's full height; the provider itself is only a fragment.
     view()
@@ -133,9 +162,48 @@ fn start(window: (f32, f32), denied: bool) -> Headless {
     Headless::start(EngineConfig {
         ui_sets: t3_ui::registries(),
         viewport: size(px(window.0), px(window.1)),
-        ..EngineConfig::new(Root::new::<Harness>(move || HarnessProps { denied }))
+        ..EngineConfig::new(Root::new::<Harness>(move || HarnessProps {
+            denied,
+            files: false,
+        }))
     })
     .expect("draft harness")
+}
+
+#[test]
+fn a_large_copy_of_chips_pastes_into_a_draft_as_text() {
+    let mut app = Headless::start(EngineConfig {
+        ui_sets: t3_ui::registries(),
+        viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
+        ..EngineConfig::new(Root::new::<Harness>(|| HarnessProps {
+            denied: false,
+            files: true,
+        }))
+    })
+    .expect("draft harness");
+    app.wait_for("Retain this draft").expect("saved draft");
+    let text = format!(
+        "{}[Box](t3-context://v1/environment/environment_box)",
+        "word ".repeat(8_000)
+    );
+    let fragment = serde_json::json!({"version":1,"source":{"environmentId":"env"},"records":[
+        {"version":1,"kind":"environment","contextId":"environment_box","label":"Box",
+            "environmentId":"box"}]});
+    let mut copied = nsh_core::PasteEvent::default();
+    copied.html = clipboard_html(&text, &fragment.to_string());
+    copied.text = text;
+    app.paste("id:composer-editor", &copied).expect("paste");
+    app.settle();
+    assert!(
+        !app.screen().shows("pasted-text.txt"),
+        "copied chips are not a file: {:?}",
+        app.screen().texts()
+    );
+    // The same text without them is one.
+    copied.html = String::new();
+    app.paste("id:composer-editor", &copied).expect("paste");
+    app.wait_for("text:pasted-text.txt")
+        .expect("a plain large paste is a file");
 }
 
 #[test]

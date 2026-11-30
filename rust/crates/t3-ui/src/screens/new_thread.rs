@@ -512,9 +512,10 @@ fn draft_chat_view(
                 left_out_text_toast(attachments);
             }))),
             on_paste_fold: Prop::new(Some(ComposerPasteFoldCallback::new(
-                move |text, _, selection| {
+                move |text, html, selection| {
                     attachments.is_some_and(|attachments| {
-                        attachments.fold_pasted_text(text, false, Some(selection))
+                        !attachments.copied_context(text, html)
+                            && attachments.fold_pasted_text(text, false, Some(selection))
                     })
                 },
             ))),

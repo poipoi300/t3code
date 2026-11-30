@@ -576,6 +576,10 @@ impl AttachmentSession {
     pub fn capabilities(&self) -> Capabilities {
         self.0.capabilities.borrow().clone()
     }
+    /// The environment the draft's files are staged in.
+    pub fn environment(&self) -> &EnvironmentId {
+        &self.0.environment
+    }
     pub fn draft(&self) -> Value {
         super::web_models::draft(&self.0.drafts.borrow(), &self.0.key)
     }
