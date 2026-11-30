@@ -294,6 +294,9 @@ pub fn merge(
         }
         let count = out.sessions.entry(provider).or_default();
         *count = count.saturating_add(sessions);
+        if sessions > 0 && model.is_none() {
+            out.providers.entry(provider).or_default();
+        }
     }
     let skipped = malformed.values().copied().fold(0_u64, u64::saturating_add);
     if skipped > 0 {
@@ -312,6 +315,39 @@ fn malformed_warning(count: u64) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn usage_numbers_match_en_us_grouping_and_web_rounding() {
+        use t3_i18n::display::{format_count, format_percent, format_tokens, format_usd};
+
+        assert_eq!(format_count(12_345.5), "12,346");
+        assert_eq!(format_usd(1_234.005), "$1,234.01");
+        assert_eq!(format_tokens(999_999.0), "1M");
+        assert_eq!(format_percent(0.0005, 1), "<0.1%");
+    }
+
+    #[test]
+    fn providers_with_sessions_remain_visible_without_a_bucket_in_the_window() {
+        let summary: UsageSummary = serde_json::from_value(json!({
+            "contractVersion":6,"readAt":"2026-06-20T00:00:00Z","timeZone":"UTC",
+            "sinceDay":"2026-06-19","untilDay":"2026-06-20",
+            "sources":[{"fingerprint":{"hostId":"host","provider":"codex","resolvedHomePath":"/src","volumeId":"disk"},
+                "status":"ok","scannedFiles":1,"skippedFiles":0,"malformedRecords":0,
+                "distinctSessions":3,"message":null}],
+            "buckets":[],
+            "pricing":{"status":"fresh","source":"fixture","knownModels":0,"fetchedAt":null},"scanDurationMs":1
+        })).expect("summary");
+        let reports = [Report {
+            id: "a",
+            label: "Host",
+            summary: &summary,
+        }];
+        let data = merge(&reports, &Default::default(), None, false);
+        assert_eq!(data.sessions["Codex"], 3);
+        assert_eq!(data.providers.get("Codex"), Some(&Figures::default()));
+        let hidden = merge(&reports, &BTreeSet::from(["Codex".into()]), None, false);
+        assert!(hidden.sessions.is_empty() && hidden.providers.is_empty());
+    }
 
     #[test]
     fn pathless_legacy_bucket_counts_once_across_owned_directories() {
