@@ -120,3 +120,46 @@ fn a_context_record_array_is_refused_at_the_first_record_past_the_limit() {
         assert!(error.contains("too many context records"), "{error}");
     }
 }
+
+#[test]
+fn a_clipboard_record_is_read_as_the_kind_it_names() {
+    use t3_contracts::composer_context_clipboard::ComposerContextClipboardFragment;
+    let record = |kind: &str, fields: &str| {
+        format!(r#"{{"version":1,"kind":"{kind}","contextId":"c","label":"L"{fields}}}"#)
+    };
+    // The kinds of the records a fragment of one record decodes to, from text and from a value.
+    let kinds = |record: String| {
+        let json =
+            format!(r#"{{"version":1,"source":{{"environmentId":"e"}},"records":[{record}]}}"#);
+        let decoded: ComposerContextClipboardFragment =
+            serde_json::from_str(&json).expect("fragment");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("value");
+        let again: ComposerContextClipboardFragment =
+            serde_json::from_value(value).expect("fragment from a value");
+        assert_eq!(decoded, again);
+        decoded
+            .records
+            .iter()
+            .map(|record| record.kind().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let skill = record("skill", r#","name":"n","junk":[1,{"a":2}]"#);
+    assert_eq!(kinds(skill), ["skill"]);
+    // A known kind with the wrong fields is not an unknown record.
+    assert!(kinds(record("skill", r#","payload":{}"#)).is_empty());
+    assert!(kinds("null".into()).is_empty());
+    assert_eq!(kinds(record("later", r#","payload":[1]"#)), ["later"]);
+    let payload = |units: usize, space: usize| {
+        let fields = format!(
+            r#","payload":[{}"{}"]"#,
+            " ".repeat(space),
+            "x".repeat(units)
+        );
+        kinds(record("later", &fields)).len()
+    };
+    // Four characters of the payload are not the string's: `[""]`.
+    assert_eq!(payload(63_996, 0), 1);
+    assert_eq!(payload(63_997, 0), 0);
+    assert_eq!(payload(63_996, 1_000_000), 1);
+    assert_eq!(payload(1_000_000, 0), 0);
+}

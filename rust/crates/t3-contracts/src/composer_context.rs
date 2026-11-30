@@ -962,7 +962,8 @@ impl ComposerContextRecord {
                             .as_deref()
                             .is_none_or(|language| fits(language, 64))
                         && record.pull_request.as_ref().is_none_or(|pull_request| {
-                            safe_integer(pull_request.number)
+                            pull_request.number >= 1
+                                && safe_integer(pull_request.number)
                                 && short(&pull_request.title)
                                 && short(&pull_request.url)
                                 && short(&pull_request.head_branch)
@@ -999,6 +1000,24 @@ impl ComposerContextRecord {
             }
     }
 
+    /// The record's `kind`.
+    pub fn kind(&self) -> &str {
+        match self {
+            Self::Image(_) => "image",
+            Self::File(_) => "file",
+            Self::Terminal(_) => "terminal",
+            Self::Element(_) => "element",
+            Self::PreviewAnnotation(_) => "preview-annotation",
+            Self::ReviewComment(_) => "review-comment",
+            Self::Mention(_) => "mention",
+            Self::Skill(_) => "skill",
+            Self::Thread(_) => "thread",
+            Self::Environment(_) => "environment",
+            Self::Response(_) => "response",
+            Self::Unknown(record) => &record.kind.0.0,
+        }
+    }
+
     pub fn context_id(&self) -> &ComposerContextId {
         match self {
             Self::Image(record) => &record.context_id,
@@ -1017,14 +1036,20 @@ impl ComposerContextRecord {
     }
 }
 
-/// A records array of at most `COMPOSER_CONTEXT_MAX_RECORDS` entries. It stops at the first entry
-/// past the limit, so a longer array is never built.
-fn deserialize_record_values<'de, D: serde::Deserializer<'de>>(
+/// A records array of at most `COMPOSER_CONTEXT_MAX_RECORDS` entries, each read as a `T` and
+/// kept as what `keep` makes of it. It stops at the first entry past the limit, so a longer array
+/// is never built.
+fn deserialize_bounded_records<'de, D, T, R>(
     deserializer: D,
-) -> Result<Vec<serde_json::Value>, D::Error> {
-    struct Bounded;
-    impl<'de> serde::de::Visitor<'de> for Bounded {
-        type Value = Vec<serde_json::Value>;
+    keep: fn(T) -> Option<R>,
+) -> Result<Vec<R>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    struct Bounded<T, R>(fn(T) -> Option<R>);
+    impl<'de, T: serde::Deserialize<'de>, R> serde::de::Visitor<'de> for Bounded<T, R> {
+        type Value = Vec<R>;
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             formatter.write_str("an array of context records")
         }
@@ -1032,46 +1057,113 @@ fn deserialize_record_values<'de, D: serde::Deserializer<'de>>(
             self,
             mut sequence: A,
         ) -> Result<Self::Value, A::Error> {
-            let mut values = Vec::new();
-            while values.len() < COMPOSER_CONTEXT_MAX_RECORDS {
-                let Some(value) = sequence.next_element()? else {
-                    return Ok(values);
+            let mut records = Vec::new();
+            for _ in 0..COMPOSER_CONTEXT_MAX_RECORDS {
+                let Some(entry) = sequence.next_element::<T>()? else {
+                    return Ok(records);
                 };
-                values.push(value);
+                records.extend((self.0)(entry));
             }
             if sequence.next_element::<serde::de::IgnoredAny>()?.is_some() {
                 return Err(serde::de::Error::custom("too many context records"));
             }
-            Ok(values)
+            Ok(records)
         }
     }
-    deserializer.deserialize_seq(Bounded)
+    deserializer.deserialize_seq(Bounded(keep))
 }
 
-fn decode_context_records(values: Vec<serde_json::Value>) -> Vec<ComposerContextRecord> {
-    values
-        .into_iter()
-        .filter_map(|value| serde_json::from_value(value).ok())
-        .collect()
+/// The most bytes an unknown record's payload can take without its whitespace: 64,000 UTF-16
+/// units, each written as a `\\uXXXX` escape at worst.
+const UNKNOWN_PAYLOAD_MAX_BYTES: usize = 64_000 * 6;
+
+/// Whether `json` is longer than `limit` bytes, not counting the whitespace between its tokens.
+fn compact_len_exceeds(json: &str, limit: usize) -> bool {
+    let (mut length, mut string, mut escaped) = (0, false, false);
+    for byte in json.bytes() {
+        if string {
+            string = escaped || byte != b'"';
+            escaped = !escaped && byte == b'\\';
+        } else if byte.is_ascii_whitespace() {
+            continue;
+        } else {
+            string = byte == b'"';
+        }
+        length += 1;
+        if length > limit {
+            return true;
+        }
+    }
+    false
 }
 
+/// One record, read as the kind it names. Unlike the untagged `Deserialize`, nothing is buffered:
+/// a field the record does not have is skipped without being built.
+fn record_from_json(json: &str) -> serde_json::Result<ComposerContextRecord> {
+    use ComposerContextRecord as Record;
+    #[derive(serde::Deserialize)]
+    struct Tag<'a> {
+        #[serde(borrow)]
+        kind: std::borrow::Cow<'a, str>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Payload<'a> {
+        #[serde(borrow)]
+        payload: &'a serde_json::value::RawValue,
+    }
+    fn read<'a, T: serde::Deserialize<'a>>(
+        json: &'a str,
+        wrap: fn(T) -> ComposerContextRecord,
+    ) -> serde_json::Result<ComposerContextRecord> {
+        serde_json::from_str(json).map(wrap)
+    }
+    match serde_json::from_str::<Tag<'_>>(json)?.kind.as_ref() {
+        "image" => read(json, Record::Image),
+        "file" => read(json, Record::File),
+        "terminal" => read(json, Record::Terminal),
+        "element" => read(json, Record::Element),
+        "preview-annotation" => read(json, Record::PreviewAnnotation),
+        "review-comment" => read(json, Record::ReviewComment),
+        "mention" => read(json, Record::Mention),
+        "skill" => read(json, Record::Skill),
+        "thread" => read(json, Record::Thread),
+        "environment" => read(json, Record::Environment),
+        "response" => read(json, Record::Response),
+        _ => {
+            let payload = serde_json::from_str::<Payload<'_>>(json)?.payload;
+            if compact_len_exceeds(payload.get(), UNKNOWN_PAYLOAD_MAX_BYTES) {
+                return Err(serde::de::Error::custom(
+                    "unknown context payload exceeds size limit",
+                ));
+            }
+            read(json, Record::Unknown)
+        }
+    }
+}
+
+/// A clipboard fragment's records: a record the contract does not accept is left out.
 pub(crate) fn deserialize_context_records<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<ComposerContextRecord>, D::Error> {
-    deserialize_record_values(deserializer).map(decode_context_records)
+    deserialize_bounded_records(deserializer, |raw: Box<serde_json::value::RawValue>| {
+        record_from_json(raw.get()).ok()
+    })
 }
 
 fn deserialize_message_records<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<ComposerContextRecord>, D::Error> {
-    let values = deserialize_record_values(deserializer)?;
+    let values: Vec<serde_json::Value> = deserialize_bounded_records(deserializer, Some)?;
     let encoded = serde_json::to_string(&values).map_err(serde::de::Error::custom)?;
     if encoded.encode_utf16().count() > 16_000_000 {
         return Err(serde::de::Error::custom(
             "context records exceed the serialized size limit",
         ));
     }
-    let records = decode_context_records(values);
+    let records: Vec<ComposerContextRecord> = values
+        .into_iter()
+        .filter_map(|value| serde_json::from_value(value).ok())
+        .collect();
     let mut ids = std::collections::BTreeSet::new();
     if records
         .iter()
