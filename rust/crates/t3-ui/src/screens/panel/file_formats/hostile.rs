@@ -228,3 +228,178 @@ pub(super) fn looped_overflow(columns: usize, bytes: usize) -> Vec<u8> {
     overflow[..4].copy_from_slice(&OVERFLOW.to_be_bytes());
     [first, leaf(0, &row), overflow].concat()
 }
+
+/// A PDF of the numbered `objects`, object 1 its catalog, with a correct cross-reference table.
+pub(super) fn pdf(objects: &[(usize, Vec<u8>)]) -> Vec<u8> {
+    let mut body = b"%PDF-1.7\n".to_vec();
+    let size = objects.iter().map(|(number, _)| *number).max().unwrap_or(0) + 1;
+    let mut offsets = vec![0; size];
+    for (number, object) in objects {
+        offsets[*number] = body.len();
+        body.extend(format!("{number} 0 obj\n").bytes());
+        body.extend(object);
+        body.extend(b"\nendobj\n");
+    }
+    let xref = body.len();
+    body.extend(format!("xref\n0 {size}\n0000000000 65535 f \n").bytes());
+    for offset in &offsets[1..] {
+        body.extend(format!("{offset:010} 00000 n \n").bytes());
+    }
+    body.extend(
+        format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").bytes(),
+    );
+    body
+}
+
+pub(super) fn pdf_stream(dictionary: &str, data: &[u8]) -> Vec<u8> {
+    let mut object = format!("<< {dictionary} /Length {} >>\nstream\n", data.len()).into_bytes();
+    object.extend(data);
+    object.extend(b"\nendstream");
+    object
+}
+
+/// One 200 × 200 point page drawing `content` with `resources`, plus `extra` objects from 5 up.
+pub(super) fn one_page_pdf(
+    resources: &str,
+    content: Vec<u8>,
+    extra: Vec<(usize, Vec<u8>)>,
+) -> Vec<u8> {
+    let mut objects = vec![
+        (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+        (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+        (
+            3,
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources {resources} >>")
+                .into_bytes(),
+        ),
+        (4, content),
+    ];
+    objects.extend(extra);
+    pdf(&objects)
+}
+
+fn deflate(chunks: impl IntoIterator<Item = Vec<u8>>) -> Vec<u8> {
+    use std::io::Write as _;
+
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    for chunk in chunks {
+        encoder.write_all(&chunk).expect("deflate");
+    }
+    encoder.finish().expect("deflate")
+}
+
+/// A few megabytes whose page content inflates to about 1 GiB of path operators.
+pub(super) fn pdf_content_bomb() -> Vec<u8> {
+    let operators = b"0 0 m 100 100 l S\n".repeat(60_000);
+    let data = deflate(std::iter::repeat_n(operators, 1000));
+    one_page_pdf(
+        "<< >>",
+        pdf_stream("/Filter /FlateDecode", &data),
+        Vec::new(),
+    )
+}
+
+/// Forms that each draw the next ten times, twelve deep: 10^11 paths from 3 KB.
+pub(super) fn pdf_form_fan_out() -> Vec<u8> {
+    let forms = (0..12)
+        .map(|level| {
+            let number = 5 + level;
+            let (body, resources) = if level < 11 {
+                (
+                    b"/X Do ".repeat(10),
+                    format!("/Resources << /XObject << /X {} 0 R >> >>", number + 1),
+                )
+            } else {
+                (b"0 0 m 100 100 l S ".to_vec(), String::new())
+            };
+            let dictionary =
+                format!("/Type /XObject /Subtype /Form /BBox [0 0 200 200] {resources}");
+            (number, pdf_stream(&dictionary, &body))
+        })
+        .collect();
+    one_page_pdf(
+        "<< /XObject << /X 5 0 R >> >>",
+        pdf_stream("", b"/X Do"),
+        forms,
+    )
+}
+
+/// Structures that refer to themselves or nest without end, by name.
+pub(super) fn pdf_cycles() -> Vec<(&'static str, Vec<u8>)> {
+    let page_tree = pdf(&[
+        (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+        (
+            2,
+            b"<< /Type /Pages /Kids [2 0 R 2 0 R] /Count 2 >>".to_vec(),
+        ),
+    ]);
+    let self_form = one_page_pdf(
+        "<< /XObject << /X 5 0 R >> >>",
+        pdf_stream("", b"/X Do"),
+        vec![(
+            5,
+            pdf_stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Resources << /XObject << /X 5 0 R >> >>",
+                b"/X Do",
+            ),
+        )],
+    );
+    // A stream whose length is itself, and two references that are each other.
+    let references = one_page_pdf(
+        "<< /XObject << /X 5 0 R >> >>",
+        b"<< /Length 4 0 R >>\nstream\n/X Do\nendstream".to_vec(),
+        vec![(5, b"6 0 R".to_vec()), (6, b"5 0 R".to_vec())],
+    );
+    // The cross-reference table names itself as the previous one.
+    let mut previous = one_page_pdf("<< >>", pdf_stream("", b"q Q"), Vec::new());
+    let at = previous
+        .windows(6)
+        .rposition(|window| window == b"\nxref\n")
+        .expect("xref")
+        + 1;
+    let root = previous
+        .windows(13)
+        .rposition(|window| window == b"/Root 1 0 R >")
+        .expect("trailer")
+        + 12;
+    previous.splice(root..root, format!("/Prev {at} ").into_bytes());
+    let deep = [b"[".repeat(500_000), b"]".repeat(500_000)].concat();
+    let deep_array = pdf(&[
+        (
+            1,
+            [
+                b"<< /Type /Catalog /Pages 2 0 R /Deep ".to_vec(),
+                deep,
+                b" >>".to_vec(),
+            ]
+            .concat(),
+        ),
+        (2, b"<< /Type /Pages /Kids [] /Count 0 >>".to_vec()),
+    ]);
+    let nested_dictionaries = format!("{}{}", "<< /A ".repeat(200_000), ">>".repeat(200_000));
+    let deep_resources = one_page_pdf(&nested_dictionaries, pdf_stream("", b"q Q"), Vec::new());
+    let deep_content = one_page_pdf(
+        "<< >>",
+        pdf_stream("/Filter /FlateDecode", &deflate([b"[".repeat(2_000_000)])),
+        Vec::new(),
+    );
+    const DEPTH: usize = 50_000;
+    let mut levels = vec![(1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec())];
+    levels.extend((2..DEPTH).map(|n| {
+        (
+            n,
+            format!("<< /Type /Pages /Kids [{} 0 R] /Count 1 >>", n + 1).into_bytes(),
+        )
+    }));
+    levels.push((DEPTH, b"<< /Type /Page /MediaBox [0 0 200 200] >>".to_vec()));
+    vec![
+        ("page tree cycle", page_tree),
+        ("form that draws itself", self_form),
+        ("reference cycles", references),
+        ("xref cycle", previous),
+        ("deep array", deep_array),
+        ("deep resources", deep_resources),
+        ("deep content", deep_content),
+        ("deep page tree", pdf(&levels)),
+    ]
+}

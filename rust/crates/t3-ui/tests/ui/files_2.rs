@@ -104,8 +104,15 @@ fn asset_path(resource: &AssetResource) -> Option<&str> {
         AssetResource::WorkspaceFile { path, .. } => Some(&path.0),
         AssetResource::MediaFile { path, .. }
             if !path.0.starts_with("/repo/")
-                || t3_client::workspace::project_files::preview::is_workspace_audio_preview_path(&path.0)
-                || t3_client::workspace::project_files::preview::is_workspace_video_preview_path(&path.0) =>
+                || t3_client::workspace::project_files::preview::is_workspace_audio_preview_path(
+                    &path.0,
+                )
+                || t3_client::workspace::project_files::preview::is_workspace_video_preview_path(
+                    &path.0,
+                )
+                || t3_client::workspace::project_files::preview::is_pdf_preview_file(&path.0)
+                || t3_client::workspace::project_files::preview::office_preview_kind(&path.0)
+                    .is_some_and(|kind| kind != "ipynb") =>
         {
             Some(&path.0)
         }

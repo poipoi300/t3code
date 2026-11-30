@@ -1,4 +1,4 @@
-//! Where a preview parses an untrusted font or database.
+//! Where a preview parses an untrusted font, database or document.
 //!
 //! On a desktop host that is a helper process the host kills at the deadline and when the viewer
 //! closes (`helper`, `t3_platform::isolated`): nothing the file does to the parser can outlive
@@ -12,6 +12,11 @@
 //! schema text. Everything else is refused with a message that names the desktop app. The
 //! TypeScript reference terminated a web worker; this client has no worker to terminate, and a
 //! size limit alone does not help (the review's fonts are 2 KB).
+//!
+//! Documents follow the same split. The office readers are this crate's own and bounded in
+//! themselves (`office`), so in process they run under smaller limits: files up to 2 MB that
+//! inflate to at most 8 MB. A PDF is drawn only in a helper: its rasterizer neither polls a
+//! stop nor bounds what it allocates (`pdf`), so without a helper it is refused.
 
 use std::sync::Arc;
 
@@ -19,12 +24,14 @@ use std::sync::Arc;
 use super::sqlite::DatabaseError;
 use super::{
     font::{FontSpecimen, Mode, Raw, Refusal},
+    office::{Document, Limits, OfficeError, OfficeKind, Outline, Part},
     sqlite::{Database, Page, Table},
     stop::{OPEN_LIMIT, PAGE_LIMIT, guarded, limit},
 };
 #[cfg(not(target_arch = "wasm32"))]
 use super::{
     helper::{PreviewHelper, default_launcher},
+    pdf_page::PdfError,
     wire,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -42,6 +49,19 @@ pub(super) const FONT_NEEDS_HELPER: &str = "This font can't be previewed here.";
 const DATABASE_NEEDS_HELPER: &str = "Databases over 8 MB can only be previewed in the desktop app.";
 #[cfg(not(target_arch = "wasm32"))]
 const DATABASE_NEEDS_HELPER: &str = "Databases over 8 MB can't be previewed here.";
+#[cfg(target_arch = "wasm32")]
+const DOCUMENT_NEEDS_HELPER: &str =
+    "Documents this large or complex can only be previewed in the desktop app.";
+#[cfg(not(target_arch = "wasm32"))]
+const DOCUMENT_NEEDS_HELPER: &str = "Documents this large or complex can't be previewed here.";
+#[cfg(target_arch = "wasm32")]
+const PDF_NEEDS_HELPER: &str = "PDFs need the desktop app to preview.";
+#[cfg(not(target_arch = "wasm32"))]
+const PDF_NEEDS_HELPER: &str = "PDFs can't be previewed here.";
+#[cfg(not(target_arch = "wasm32"))]
+const DOCUMENT_TOO_LONG: &str = "This document took too long to preview. Open it in another app.";
+#[cfg(not(target_arch = "wasm32"))]
+const PDF_TOO_LONG: &str = "This PDF took too long to load. Try again.";
 /// Databases the preview parses in its own process are at most this large.
 const INLINE_DATABASE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -241,6 +261,186 @@ impl Opened {
                     |page| page.map_err(|error| error.to_string()),
                 )
             }
+        }
+    }
+}
+
+/// An opened office document, wherever it lives.
+pub(super) struct OfficeSession {
+    pub outline: Outline,
+    engine: OfficeEngine,
+}
+
+enum OfficeEngine {
+    Inline(Box<Document>),
+    /// A helper process holding the document; it is killed when this is dropped.
+    #[cfg(not(target_arch = "wasm32"))]
+    Helper(Worker),
+}
+
+pub(super) async fn open_office(
+    helper: Helper,
+    kind: OfficeKind,
+    bytes: Arc<Vec<u8>>,
+) -> Result<OfficeSession, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(launcher) = helper.launcher.clone()
+        && let Some(opened) = helper_office(launcher, kind, bytes.clone()).await
+    {
+        return opened;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = helper;
+    let opened = guarded(limit(OPEN_LIMIT), move |stop| {
+        Document::open(kind, &bytes, Limits::INLINE, &stop)
+    })
+    .await
+    .unwrap_or(Err(OfficeError::Stopped));
+    match opened {
+        Ok(document) => Ok(OfficeSession {
+            outline: document.outline.clone(),
+            engine: OfficeEngine::Inline(Box::new(document)),
+        }),
+        // The helper's larger budget might have read it.
+        Err(error) if error.is_budget() => Err(DOCUMENT_NEEDS_HELPER.to_owned()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// `None` when no helper could be started.
+#[cfg(not(target_arch = "wasm32"))]
+async fn helper_office(
+    launcher: Launcher,
+    kind: OfficeKind,
+    bytes: Arc<Vec<u8>>,
+) -> Option<Result<OfficeSession, String>> {
+    let worker = Worker::new(launcher);
+    let payload = Payload::new(wire::office_head(kind), bytes);
+    let unreadable = || Some(Err(OfficeError::Damaged.to_string()));
+    match worker
+        .call(payload.clone(), limit(OPEN_LIMIT), wire::MAX_REPLY)
+        .await
+    {
+        Ok(reply) => match wire::read_outline_reply(&reply) {
+            Some(Ok(outline)) => {
+                worker.set_prelude(Some((payload, limit(OPEN_LIMIT))));
+                Some(Ok(OfficeSession {
+                    outline,
+                    engine: OfficeEngine::Helper(worker),
+                }))
+            }
+            Some(Err(error)) => Some(Err(error.to_string())),
+            None => unreadable(),
+        },
+        Err(CallError::Unavailable) => None,
+        Err(CallError::Deadline) => Some(Err(DOCUMENT_TOO_LONG.to_owned())),
+        Err(CallError::TooLarge | CallError::Failed) => unreadable(),
+    }
+}
+
+impl OfficeSession {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn helper(&self) -> Option<&Worker> {
+        match &self.engine {
+            OfficeEngine::Helper(worker) => Some(worker),
+            OfficeEngine::Inline(_) => None,
+        }
+    }
+
+    /// One page of a section.
+    pub(super) async fn part(
+        self: Arc<Self>,
+        section: usize,
+        page: u32,
+        column_page: u32,
+    ) -> Result<Part, String> {
+        let unreadable = || OfficeError::Damaged.to_string();
+        match &self.engine {
+            #[cfg(not(target_arch = "wasm32"))]
+            OfficeEngine::Helper(worker) => {
+                let payload = Payload::from(wire::part_head(section, page, column_page));
+                match worker
+                    .call(payload, limit(PAGE_LIMIT), wire::MAX_REPLY)
+                    .await
+                {
+                    Ok(reply) => wire::read_part_reply(&reply).ok_or_else(unreadable),
+                    Err(CallError::Deadline) => Err(DOCUMENT_TOO_LONG.to_owned()),
+                    Err(_) => Err(unreadable()),
+                }
+            }
+            // A page is a bounded copy out of the parsed document.
+            OfficeEngine::Inline(document) => document
+                .part(section, page, column_page)
+                .ok_or_else(unreadable),
+        }
+    }
+}
+
+/// An opened PDF: the pages are drawn by the helper process that holds it.
+pub(super) struct PdfSession {
+    pub pages: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    worker: Worker,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) async fn open_pdf(helper: Helper, bytes: Arc<Vec<u8>>) -> Result<PdfSession, String> {
+    let refused = || PDF_NEEDS_HELPER.to_owned();
+    let worker = Worker::new(helper.launcher.ok_or_else(refused)?);
+    let payload = Payload::new(wire::pdf_head(), bytes);
+    match worker
+        .call(payload.clone(), limit(OPEN_LIMIT), wire::MAX_REPLY)
+        .await
+    {
+        Ok(reply) => match wire::read_pdf_reply(&reply) {
+            Some(Ok(pages)) => {
+                worker.set_prelude(Some((payload, limit(OPEN_LIMIT))));
+                Ok(PdfSession { pages, worker })
+            }
+            Some(Err(error)) => Err(error.to_string()),
+            None => Err(PdfError::Damaged.to_string()),
+        },
+        Err(CallError::Unavailable) => Err(refused()),
+        Err(CallError::Deadline) => Err(PDF_TOO_LONG.to_owned()),
+        Err(CallError::TooLarge | CallError::Failed) => Err(PdfError::Damaged.to_string()),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) async fn open_pdf(_: Helper, _: Arc<Vec<u8>>) -> Result<PdfSession, String> {
+    Err(PDF_NEEDS_HELPER.to_owned())
+}
+
+impl PdfSession {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn helper(&self) -> &Worker {
+        &self.worker
+    }
+
+    /// One page as PNG bytes, which the caller checks before they reach a decoder.
+    pub(super) async fn page(&self, page: usize) -> Result<Vec<u8>, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let failed = || PdfError::Page.to_string();
+            let payload = Payload::from(wire::pdf_page_head(page));
+            match self
+                .worker
+                .call(payload, limit(PAGE_LIMIT), wire::MAX_REPLY)
+                .await
+            {
+                Ok(reply) => match wire::read_pdf_page_reply(&reply) {
+                    Some(image) => image.map_err(|error| error.to_string()),
+                    None => Err(failed()),
+                },
+                // A page that runs out of time or memory costs the helper; the next request
+                // starts another and the rest of the document still reads.
+                Err(_) => Err(failed()),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = page;
+            Err(PDF_NEEDS_HELPER.to_owned())
         }
     }
 }

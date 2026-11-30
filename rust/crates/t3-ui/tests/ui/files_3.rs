@@ -126,7 +126,7 @@ fn an_unsupported_notebook_says_why() {
         .expect("reason");
 }
 
-fn asset_case(path: &str, bytes: Vec<u8>) -> Setup {
+pub fn asset_case(path: &str, bytes: Vec<u8>) -> Setup {
     let viewer = FakeViewer::default();
     viewer
         .assets

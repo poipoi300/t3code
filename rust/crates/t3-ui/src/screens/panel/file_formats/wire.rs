@@ -8,24 +8,37 @@ use std::collections::BTreeMap;
 
 use super::{
     font::{Op, Raw, RawGlyph, Refusal},
+    office::{Block, OfficeError, OfficeKind, Outline, Part, Section},
+    pdf_page::{PageImage, PdfError},
     sqlite::{DatabaseError, Page, Table},
 };
 
 pub(super) const FONT: u8 = 1;
 pub(super) const OPEN: u8 = 2;
 pub(super) const PAGE: u8 = 3;
+const OFFICE_OPEN: u8 = 4;
+const OFFICE_PART: u8 = 5;
+const PDF_OPEN: u8 = 6;
+const PDF_PAGE: u8 = 7;
 /// Runs a statement and counts its rows. Only the test helper answers it.
 #[cfg(test)]
 pub(super) const SQL: u8 = 9;
 
-/// The largest reply the host accepts: a font's outlines or one page of cells, both bounded far
-/// below this by what the helper produces.
+/// The largest reply the host accepts: a font's outlines, one page of cells or blocks, or one
+/// drawn PDF page, each bounded below this by what the helper produces.
 pub(super) const MAX_REPLY: usize = 16 * 1024 * 1024;
 const MAX_GLYPHS: usize = 512;
 const MAX_OPS: usize = 4_100;
 const MAX_TABLES: usize = 128;
 const MAX_COLUMNS: usize = 64;
 const MAX_ROWS: usize = 64;
+const MAX_SECTIONS: usize = 512;
+const MAX_BLOCKS: usize = 256;
+const MAX_TABLE_ROWS: usize = 64;
+const MAX_TABLE_COLUMNS: usize = 64;
+const MAX_GRID_ROWS: usize = 128;
+const MAX_GRID_COLUMNS: usize = 64;
+const MAX_PDF_PAGES: usize = 2000;
 
 #[derive(Default)]
 struct Writer(Vec<u8>);
@@ -122,6 +135,21 @@ pub(super) enum Request<'a> {
         table: usize,
         page: usize,
     },
+    OfficeOpen {
+        kind: OfficeKind,
+        bytes: &'a [u8],
+    },
+    OfficePart {
+        section: usize,
+        page: u32,
+        column_page: u32,
+    },
+    PdfOpen {
+        bytes: &'a [u8],
+    },
+    PdfPage {
+        page: usize,
+    },
     #[cfg(test)]
     Sql {
         statement: &'a [u8],
@@ -146,6 +174,32 @@ pub(super) fn parse_request(request: &[u8]) -> Option<Request<'_>> {
             let page = reader.u32()?;
             reader.finished()?;
             Some(Request::Page { table, page })
+        }
+        OFFICE_OPEN => {
+            let kind = OfficeKind::from_code(reader.u8()?)?;
+            Some(Request::OfficeOpen {
+                kind,
+                bytes: &request[reader.at..],
+            })
+        }
+        OFFICE_PART => {
+            let section = reader.u32()?;
+            let page = u32::try_from(reader.u32()?).ok()?;
+            let column_page = u32::try_from(reader.u32()?).ok()?;
+            reader.finished()?;
+            Some(Request::OfficePart {
+                section,
+                page,
+                column_page,
+            })
+        }
+        PDF_OPEN => Some(Request::PdfOpen {
+            bytes: &request[1..],
+        }),
+        PDF_PAGE => {
+            let page = reader.u32()?;
+            reader.finished()?;
+            Some(Request::PdfPage { page })
         }
         #[cfg(test)]
         SQL => Some(Request::Sql {
@@ -295,6 +349,262 @@ pub(super) fn read_open_reply(reply: &[u8]) -> Option<Result<Vec<Table>, Databas
         .collect::<Option<Vec<_>>>()?;
     reader.finished()?;
     Some(Ok(tables))
+}
+
+pub(super) fn office_head(kind: OfficeKind) -> Vec<u8> {
+    vec![OFFICE_OPEN, kind as u8]
+}
+
+pub(super) fn part_head(section: usize, page: u32, column_page: u32) -> Vec<u8> {
+    let mut head = Writer::default();
+    head.u8(OFFICE_PART)
+        .u32(section)
+        .u32(page as usize)
+        .u32(column_page as usize);
+    head.0
+}
+
+pub(super) fn pdf_head() -> Vec<u8> {
+    vec![PDF_OPEN]
+}
+
+pub(super) fn pdf_page_head(page: usize) -> Vec<u8> {
+    let mut head = Writer::default();
+    head.u8(PDF_PAGE).u32(page);
+    head.0
+}
+
+pub(super) fn outline_reply(reply: Result<&Outline, &OfficeError>) -> Vec<u8> {
+    let mut writer = Writer::default();
+    match reply {
+        Err(error) => {
+            writer.u8(0).u8(*error as u8);
+        }
+        Ok(outline) => {
+            writer
+                .u8(1)
+                .u8(outline.kind as u8)
+                .u8(u8::from(outline.truncated))
+                .u32(outline.sections.len());
+            for section in &outline.sections {
+                writer
+                    .text(&section.title)
+                    .u32(section.rows as usize)
+                    .u32(section.columns as usize)
+                    .u32(section.pages as usize);
+            }
+        }
+    }
+    writer.0
+}
+
+pub(super) fn read_outline_reply(reply: &[u8]) -> Option<Result<Outline, OfficeError>> {
+    let mut reader = Reader::new(reply);
+    if reader.u8()? == 0 {
+        let error = OfficeError::from_code(reader.u8()?)?;
+        reader.finished()?;
+        return Some(Err(error));
+    }
+    let kind = OfficeKind::from_code(reader.u8()?)?;
+    let truncated = reader.u8()? == 1;
+    let count = reader.u32()?;
+    // The viewer indexes the first section, and its arithmetic trusts the extents.
+    if count == 0 || count > MAX_SECTIONS {
+        return None;
+    }
+    let bounded = |reader: &mut Reader<'_>, max: u32| {
+        u32::try_from(reader.u32()?)
+            .ok()
+            .filter(|value| *value <= max)
+    };
+    let sections = (0..count)
+        .map(|_| {
+            Some(Section {
+                title: reader.text()?,
+                rows: bounded(&mut reader, super::office::MAX_ROWS)?,
+                columns: bounded(&mut reader, super::office::MAX_COLUMNS)?,
+                pages: bounded(&mut reader, super::office::MAX_ROWS)?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    reader.finished()?;
+    Some(Ok(Outline {
+        kind,
+        truncated,
+        sections,
+    }))
+}
+
+fn cells(writer: &mut Writer, rows: &[Vec<String>]) {
+    writer.u32(rows.len());
+    for row in rows {
+        writer.u32(row.len());
+        for cell in row {
+            writer.text(cell);
+        }
+    }
+}
+
+fn read_cells(
+    reader: &mut Reader<'_>,
+    max_rows: usize,
+    max_columns: usize,
+) -> Option<Vec<Vec<String>>> {
+    let count = reader.u32()?;
+    if count > max_rows {
+        return None;
+    }
+    (0..count)
+        .map(|_| {
+            let columns = reader.u32()?;
+            if columns > max_columns {
+                return None;
+            }
+            (0..columns).map(|_| reader.text()).collect()
+        })
+        .collect()
+}
+
+pub(super) fn part_reply(reply: Result<Part, OfficeError>) -> Vec<u8> {
+    let mut writer = Writer::default();
+    match reply {
+        Err(_) => {
+            writer.u8(0);
+        }
+        Ok(Part::Blocks(blocks)) => {
+            writer.u8(1).u32(blocks.len());
+            for block in &blocks {
+                match block {
+                    Block::Heading { level, text } => {
+                        writer.u8(0).u8(*level).text(text);
+                    }
+                    Block::Paragraph(text) => {
+                        writer.u8(1).text(text);
+                    }
+                    Block::Item { level, text } => {
+                        writer.u8(2).u8(*level).text(text);
+                    }
+                    Block::Table(rows) => {
+                        writer.u8(3);
+                        cells(&mut writer, rows);
+                    }
+                }
+            }
+        }
+        Ok(Part::Grid {
+            first_row,
+            first_column,
+            rows,
+        }) => {
+            writer
+                .u8(2)
+                .u32(first_row as usize)
+                .u32(first_column as usize);
+            cells(&mut writer, &rows);
+        }
+    }
+    writer.0
+}
+
+/// `None` for a refusal as well as for a reply no helper writes.
+pub(super) fn read_part_reply(reply: &[u8]) -> Option<Part> {
+    let mut reader = Reader::new(reply);
+    let part = match reader.u8()? {
+        1 => {
+            let count = reader.u32()?;
+            if count > MAX_BLOCKS {
+                return None;
+            }
+            Part::Blocks(
+                (0..count)
+                    .map(|_| {
+                        Some(match reader.u8()? {
+                            0 => Block::Heading {
+                                level: reader.u8()?,
+                                text: reader.text()?,
+                            },
+                            1 => Block::Paragraph(reader.text()?),
+                            2 => Block::Item {
+                                // The viewer indents by the level.
+                                level: reader.u8()?.min(8),
+                                text: reader.text()?,
+                            },
+                            3 => Block::Table(read_cells(
+                                &mut reader,
+                                MAX_TABLE_ROWS,
+                                MAX_TABLE_COLUMNS,
+                            )?),
+                            _ => return None,
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()?,
+            )
+        }
+        2 => Part::Grid {
+            first_row: u32::try_from(reader.u32()?)
+                .ok()
+                .filter(|row| *row < super::office::MAX_ROWS)?,
+            first_column: u32::try_from(reader.u32()?)
+                .ok()
+                .filter(|column| *column < super::office::MAX_COLUMNS)?,
+            rows: read_cells(&mut reader, MAX_GRID_ROWS, MAX_GRID_COLUMNS)?,
+        },
+        _ => return None,
+    };
+    reader.finished()?;
+    Some(part)
+}
+
+pub(super) fn pdf_reply(reply: Result<usize, &PdfError>) -> Vec<u8> {
+    let mut writer = Writer::default();
+    match reply {
+        Err(error) => {
+            writer.u8(0).u8(*error as u8);
+        }
+        Ok(pages) => {
+            writer.u8(1).u32(pages);
+        }
+    }
+    writer.0
+}
+
+pub(super) fn read_pdf_reply(reply: &[u8]) -> Option<Result<usize, PdfError>> {
+    let mut reader = Reader::new(reply);
+    let result = if reader.u8()? == 0 {
+        Err(PdfError::from_code(reader.u8()?)?)
+    } else {
+        Ok(reader
+            .u32()
+            .filter(|pages| (1..=MAX_PDF_PAGES).contains(pages))?)
+    };
+    reader.finished()?;
+    Some(result)
+}
+
+pub(super) fn pdf_page_reply(reply: Result<&PageImage, &PdfError>) -> Vec<u8> {
+    let mut writer = Writer::default();
+    match reply {
+        Err(error) => {
+            writer.u8(0).u8(*error as u8);
+        }
+        Ok(image) => {
+            writer.u8(1);
+            writer.0.extend_from_slice(&image.png);
+        }
+    }
+    writer.0
+}
+
+/// The PNG bytes, which are checked as an image before anything decodes them.
+pub(super) fn read_pdf_page_reply(reply: &[u8]) -> Option<Result<Vec<u8>, PdfError>> {
+    let (&ok, rest) = reply.split_first()?;
+    if ok == 1 {
+        return Some(Ok(rest.to_vec()));
+    }
+    match rest {
+        [code] => PdfError::from_code(*code).map(Err),
+        _ => None,
+    }
 }
 
 pub(super) fn page_reply(reply: &Result<Page, DatabaseError>) -> Vec<u8> {

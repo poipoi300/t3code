@@ -16,6 +16,8 @@ mod font_work_tests;
 #[cfg(not(target_arch = "wasm32"))]
 mod helper;
 #[cfg(all(test, target_os = "linux"))]
+mod helper_documents_tests;
+#[cfg(all(test, target_os = "linux"))]
 mod helper_tests;
 #[cfg(test)]
 mod hostile;
@@ -23,6 +25,13 @@ mod image;
 mod isolate;
 mod media;
 mod notebook;
+mod office;
+mod office_view;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod pdf;
+#[cfg(not(target_arch = "wasm32"))]
+mod pdf_page;
+mod pdf_view;
 mod sqlite;
 mod stop;
 #[cfg(not(target_arch = "wasm32"))]
@@ -37,6 +46,9 @@ pub use helper::{
 pub(super) use image::image_preview;
 pub use media::{FileMediaPlatform, FileMediaRuntime, PlaybackKind};
 pub(super) use media::{font_preview, playback_preview};
+pub(super) use office::OfficeKind;
+pub(super) use office_view::office_preview;
+pub(super) use pdf_view::pdf_preview;
 
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
@@ -47,10 +59,15 @@ use t3_client::workspace::project_files::{
         CellKind, DelimitedLimits, NOTEBOOK_MAX_BYTES, Notebook, NotebookCell,
         notebook_cell_language, open_notebook, parse_delimited_preview,
     },
+    preview::FILE_TEXT_PREVIEW_MAX_BYTES,
 };
+use t3_contracts::project::ProjectReadFileResult;
 
-use super::file_viewer::{PreviewAsset, file_code_chunks, file_surface_loading};
+use super::file_viewer::{
+    PreviewAsset, file_code_chunks, file_surface_loading, read_only_source_preview,
+};
 use crate::i18n::{Value, t, tr};
+use crate::runtime::Shared;
 use crate::screens::thread::blocks::code::{CodeHighlightState, code_chunk_row, highlighted_chunk};
 use crate::theme::{cn, tw};
 use crate::ui::button::{ButtonContent, ButtonSize, ButtonVariant, button};
@@ -84,15 +101,31 @@ pub fn delimited_table_preview(source: &str, delimiter: char) -> impl IntoElemen
 
 fn preview_table(header: Option<Vec<String>>, rows: Vec<Vec<String>>) -> impl IntoElement {
     let columns = header.iter().chain(&rows).map(Vec::len).max().unwrap_or(0);
+    let status = format!(
+        "{} · {}",
+        count_label(rows.len(), "{count} row", "{count} rows"),
+        count_label(columns, "{count} column", "{count} columns")
+    );
+    view()
+        .app_class(tw("relative flex min-h-0 flex-1 flex-col"))
+        .child(
+            text(status)
+                .app_class(tw("flex min-h-10 shrink-0 flex-wrap items-center gap-x-1 border-b border-border/60 px-3 py-2 text-xs text-muted-foreground tabular-nums")),
+        )
+        .child((columns >= TABLE_LIMITS.max_columns).then(|| {
+            file_surface_notice(t("Showing the first 1,024 columns. Source and Save retain every column."))
+        }))
+        .child(grid(header, rows, 0))
+}
+
+/// The sticky header row and virtualised body rows of a table. `first_row` is the number of rows
+/// before these in the table they are a page of.
+fn grid(header: Option<Vec<String>>, rows: Vec<Vec<String>>, first_row: usize) -> impl IntoElement {
+    let columns = header.iter().chain(&rows).map(Vec::len).max().unwrap_or(0);
     let rows = Rc::new(rows);
     let count = rows.len();
     let width = ROW_HEADER_WIDTH + columns as f32 * COLUMN_WIDTH;
-    let status = format!(
-        "{} · {}",
-        count_label(count, "{count} row", "{count} rows"),
-        count_label(columns, "{count} column", "{count} columns")
-    );
-    let body = if header.is_none() {
+    if header.is_none() {
         view()
             .app_class(tw(
                 "flex flex-1 items-center justify-center p-6 text-xs text-muted-foreground",
@@ -119,7 +152,7 @@ fn preview_table(header: Option<Vec<String>>, rows: Vec<Vec<String>>) -> impl In
                     (index % 2 == 1).then_some("bg-muted/30"),
                 ])))
                 .child(
-                    text(crate::i18n::formats().decimal((index + 1) as f64))
+                    text(crate::i18n::formats().decimal((first_row + index + 1) as f64))
                         .app_class(tw("relative z-1 w-14 shrink-0 border-r border-border bg-background px-2 py-1.5 text-right font-normal text-muted-foreground tabular-nums select-none")),
                 )
                 .children((0..columns).map(move |column| {
@@ -140,17 +173,7 @@ fn preview_table(header: Option<Vec<String>>, rows: Vec<Vec<String>>) -> impl In
                     .child(list.app_class(tw("min-h-0 flex-1"))),
             )
             .into_element()
-    };
-    view()
-        .app_class(tw("relative flex min-h-0 flex-1 flex-col"))
-        .child(
-            text(status)
-                .app_class(tw("flex min-h-10 shrink-0 flex-wrap items-center gap-x-1 border-b border-border/60 px-3 py-2 text-xs text-muted-foreground tabular-nums")),
-        )
-        .child((columns >= TABLE_LIMITS.max_columns).then(|| {
-            file_surface_notice(t("Showing the first 1,024 columns. Source and Save retain every column."))
-        }))
-        .child(body)
+    }
 }
 
 /// VirtualTablePreview's `columnLabel`: A, B, … Z, AA, …
@@ -163,6 +186,64 @@ fn column_label(column: usize) -> String {
         n = (n - 1) / 26;
     }
     label
+}
+
+/// Said above a Mermaid file's source: nothing in this client lays diagrams out.
+pub(super) fn mermaid_notice() -> impl IntoElement {
+    file_surface_notice(t(
+        "Mermaid diagrams can't be drawn here yet. This is the source.",
+    ))
+}
+
+/// What a text attachment is shown as.
+#[derive(Clone, Copy)]
+pub(super) enum TextAttachment {
+    Table(char),
+    Mermaid,
+}
+
+/// A sent CSV, TSV or Mermaid file, read whole under the workspace text cap.
+pub(super) fn text_attachment_preview(
+    asset: PreviewAsset,
+    name: String,
+    shown: TextAttachment,
+) -> impl IntoElement {
+    let limit = usize::try_from(FILE_TEXT_PREVIEW_MAX_BYTES).unwrap_or(usize::MAX);
+    asset_preview(asset, limit, move |result| match result {
+        Err(AssetReadError::TooLarge) => {
+            asset_failure(t("Preview limited to files under 1 MB.")).into_element()
+        }
+        Err(AssetReadError::Unavailable) => {
+            asset_failure(t("The file could not be loaded. Close it and try again.")).into_element()
+        }
+        Ok(bytes) => match std::str::from_utf8(&bytes) {
+            Err(_) => asset_failure(t(
+                "This file is not UTF-8 text. Open it in another app to view its contents.",
+            ))
+            .into_element(),
+            Ok(source) => match shown {
+                TextAttachment::Table(delimiter) => {
+                    delimited_table_preview(source, delimiter).into_element()
+                }
+                TextAttachment::Mermaid => view()
+                    .app_class(tw("flex min-h-0 flex-1 flex-col"))
+                    .child(mermaid_notice())
+                    .child(read_only_source_preview(
+                        name.clone(),
+                        Shared(Rc::new(ProjectReadFileResult {
+                            relative_path: name.clone(),
+                            contents: source.to_owned(),
+                            byte_length: source.len() as u64,
+                            truncated: false,
+                            exists: None,
+                        })),
+                        computed(|| false),
+                        None,
+                    ))
+                    .into_element(),
+            },
+        },
+    })
 }
 
 /// fileSurfaceChrome.tsx FileSurfaceNotice.

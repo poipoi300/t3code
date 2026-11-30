@@ -179,7 +179,7 @@ fn zip_entries(bytes: &[u8], limit: usize) -> Result<Vec<Item>, ArchiveError> {
     Ok(entries)
 }
 
-fn check_zip_directory(bytes: &[u8]) -> Result<(), ArchiveError> {
+pub(super) fn check_zip_directory(bytes: &[u8]) -> Result<(), ArchiveError> {
     fn u16_at(bytes: &[u8], at: usize) -> Option<usize> {
         Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?) as usize)
     }

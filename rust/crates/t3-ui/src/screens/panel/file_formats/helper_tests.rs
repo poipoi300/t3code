@@ -19,7 +19,8 @@ use super::{
     font_fixtures::{composite_font, missing_components_font, subroutine_chain},
     font_work_tests::{fd_array_without_ros, repeated_charstrings},
     hostile::{generated_chain, nested_views},
-    isolate::{Helper, load_font, open_database},
+    isolate::{Helper, load_font, open_database, open_office, open_pdf},
+    office::OfficeKind,
     stop::Stop,
     wire,
 };
@@ -51,7 +52,7 @@ fn serve_as_the_preview_helper() {
     }
 }
 
-fn launcher() -> Launcher {
+pub(super) fn launcher() -> Launcher {
     Launcher::current_exe(["--exact", SERVE_TEST, "--nocapture", "--test-threads=1"])
         .expect("this test binary")
         .env(ENTRY, "1")
@@ -82,33 +83,41 @@ fn rss_kib(pid: u32) -> Option<u64> {
         .ok()
 }
 
-fn exists(pid: u32) -> bool {
+pub(super) fn exists(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.contains(") Z"))
 }
 
 /// What a sampling thread saw of one helper.
 #[derive(Default, Clone, Copy, Debug)]
-struct Seen {
-    pid: u32,
-    cpu: f64,
-    rss_kib: u64,
+pub(super) struct Seen {
+    pub pid: u32,
+    pub cpu: f64,
+    pub rss_kib: u64,
 }
 
 /// Samples whichever helper `worker` has running, every 20 ms, until [`Watch::stop`].
-struct Watch {
+pub(super) struct Watch {
     seen: Arc<Mutex<Seen>>,
     done: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Watch {
-    fn start(worker: &Arc<Worker>) -> Self {
+    pub(super) fn start(worker: &Arc<Worker>) -> Self {
+        Self::of(worker.clone(), |worker| worker.pid())
+    }
+
+    /// Samples the helper `pid` names on `owner`, which need not hand its worker out.
+    pub(super) fn of<T: Send + Sync + 'static>(
+        owner: Arc<T>,
+        pid: impl Fn(&T) -> Option<u32> + Send + 'static,
+    ) -> Self {
         let seen = Arc::new(Mutex::new(Seen::default()));
         let done = Arc::new(AtomicBool::new(false));
-        let (worker, shared, stop) = (worker.clone(), seen.clone(), done.clone());
+        let (shared, stop) = (seen.clone(), done.clone());
         let thread = std::thread::spawn(move || {
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                if let Some(pid) = worker.pid()
+                if let Some(pid) = pid(&owner)
                     && let Ok(mut seen) = shared.lock()
                 {
                     seen.pid = pid;
@@ -125,7 +134,7 @@ impl Watch {
         }
     }
 
-    fn stop(mut self) -> Seen {
+    pub(super) fn stop(mut self) -> Seen {
         self.done.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             thread.join().expect("sampler");
@@ -283,6 +292,12 @@ fn assert_dropping_kills_the_helper<T>(
 fn closing_the_viewer_kills_the_helper_that_is_working() {
     let bytes = Arc::new(composite_font(4, 2, false));
     let font = bytes.clone();
+    let office = bytes.clone();
+    let pdf = bytes.clone();
+    assert_dropping_kills_the_helper("office", move |helper| {
+        Box::pin(open_office(helper, OfficeKind::Word, office))
+    });
+    assert_dropping_kills_the_helper("pdf", move |helper| Box::pin(open_pdf(helper, pdf)));
     assert_dropping_kills_the_helper("font", move |helper| Box::pin(load_font(helper, font)));
     assert_dropping_kills_the_helper("database", move |helper| {
         Box::pin(open_database(helper, bytes))

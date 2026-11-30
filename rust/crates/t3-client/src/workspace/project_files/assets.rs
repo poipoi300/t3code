@@ -83,7 +83,7 @@ pub fn preview_data_url(mime: &str, bytes: &[u8]) -> String {
 }
 
 /// Extended formats mounted for sent files, with the web's MIME normalization.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttachmentPreview {
     Raster,
     Notebook,
@@ -91,6 +91,47 @@ pub enum AttachmentPreview {
     Audio,
     Video,
     Font,
+    Pdf,
+    /// `docx`, `xlsx` or `pptx`.
+    Office(&'static str),
+    /// A `.mmd` or `.mermaid` source file.
+    Mermaid,
+    /// CSV or TSV, with its delimiter.
+    Table(char),
+}
+
+/// filePreview.ts `officePreviewKind` for the Office Open XML formats: by MIME type, or by name
+/// when the type says nothing.
+fn office_attachment(name: &str, mime: &str, generic: bool) -> Option<&'static str> {
+    [
+        (
+            "docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ),
+        (
+            "xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ),
+        (
+            "pptx",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ),
+    ]
+    .into_iter()
+    .find(|(kind, office)| {
+        mime == *office || (generic && super::preview::office_preview_kind(name) == Some(*kind))
+    })
+    .map(|(kind, _)| kind)
+}
+
+/// delimitedPreview.ts `filePreviewDelimiter`.
+fn attachment_delimiter(name: &str, mime: &str, generic: bool) -> Option<char> {
+    match mime {
+        "text/csv" => Some(','),
+        "text/tab-separated-values" => Some('\t'),
+        _ if generic => super::preview::file_preview_delimiter(name),
+        _ => None,
+    }
 }
 
 pub fn attachment_preview(name: &str, mime: &str) -> Option<AttachmentPreview> {
@@ -119,13 +160,19 @@ pub fn attachment_preview(name: &str, mime: &str) -> Option<AttachmentPreview> {
         _ if generic => preview::binary_preview_kind(name),
         _ => None,
     };
-    if mime == "application/x-ipynb+json"
+    if let Some(office) = office_attachment(name, &mime, generic) {
+        Some(AttachmentPreview::Office(office))
+    } else if mime == "application/x-ipynb+json"
         || ((generic || mime == "application/json")
             && preview::office_preview_kind(name) == Some("ipynb"))
     {
         Some(AttachmentPreview::Notebook)
     } else if let Some(binary) = binary {
         Some(AttachmentPreview::Binary(Some(binary)))
+    } else if mime == "application/pdf" || (generic && kinds.pdf) {
+        Some(AttachmentPreview::Pdf)
+    } else if mime == "text/vnd.mermaid" || (generic && kinds.mermaid) {
+        Some(AttachmentPreview::Mermaid)
     } else if mime.starts_with("font/")
         || (generic && preview::is_workspace_font_preview_path(name))
         || (mime == "application/vnd.oasis.opendocument.formula-template"
@@ -138,6 +185,8 @@ pub fn attachment_preview(name: &str, mime: &str) -> Option<AttachmentPreview> {
         Some(AttachmentPreview::Video)
     } else if mime.starts_with("audio/") || (generic && kinds.audio) {
         Some(AttachmentPreview::Audio)
+    } else if let Some(delimiter) = attachment_delimiter(name, &mime, generic) {
+        Some(AttachmentPreview::Table(delimiter))
     } else if mime == "application/octet-stream"
         && !kinds.document
         && !kinds.pdf
@@ -154,6 +203,38 @@ mod tests {
     use super::*;
     use crate::{platform::HttpResponse, testing::FakePlatform};
     use futures::executor::block_on;
+
+    #[test]
+    fn sent_documents_and_text_files_pick_their_viewer_by_type_then_name() {
+        use AttachmentPreview::{Mermaid, Office, Pdf, Table};
+        const WORD: &str =
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+        for (name, mime, expected) in [
+            ("a.pdf", "application/pdf", Some(Pdf)),
+            ("upload", "Application/PDF; x=1", Some(Pdf)),
+            ("A.PDF", "application/octet-stream", Some(Pdf)),
+            ("upload", WORD, Some(Office("docx"))),
+            // The type wins over the name.
+            ("sheet.xlsx", WORD, Some(Office("docx"))),
+            (
+                "book.xlsx",
+                "application/octet-stream",
+                Some(Office("xlsx")),
+            ),
+            ("deck.pptx", "", Some(Office("pptx"))),
+            ("deck.pptx", "image/png", Some(AttachmentPreview::Raster)),
+            ("flow.mmd", "text/plain", Some(Mermaid)),
+            ("flow", "text/vnd.mermaid", Some(Mermaid)),
+            ("a.csv", "text/csv", Some(Table(','))),
+            ("upload", "text/tab-separated-values", Some(Table('\t'))),
+            ("a.tsv", "", Some(Table('\t'))),
+            ("a.csv", "application/json", None),
+            // OpenDocument has no viewer.
+            ("a.odt", "application/octet-stream", None),
+        ] {
+            assert_eq!(attachment_preview(name, mime), expected, "{name} {mime:?}");
+        }
+    }
 
     #[test]
     fn refused_preview_bodies_never_reach_the_viewer() {

@@ -1,4 +1,5 @@
-//! The helper process that parses untrusted fonts and databases, and the host's side of starting it.
+//! The helper process that parses untrusted fonts, databases, office documents and PDFs, and
+//! the host's side of starting it.
 //!
 //! The preview cannot stop ttf-parser or SQLite once they run, and no check made before them can
 //! be trusted to predict their work (review round 2: three fonts under 3 KB and a 28 KB database
@@ -22,6 +23,8 @@ use t3_platform::isolated::{self, Launcher, Limits};
 
 use super::{
     font::{Mode, Raw},
+    office::{self, OfficeError},
+    pdf_page::PdfError,
     sqlite::{self, Database, DatabaseError},
     stop::Stop,
     wire::{self, Request},
@@ -83,24 +86,30 @@ pub fn serve_preview_helper() -> i32 {
 
 pub(super) fn serve() -> i32 {
     sqlite::limit_heap(SQLITE_HEAP);
-    let mut database = None;
+    let mut held = Held::default();
     let result = isolated::serve(
         Limits {
             memory_bytes: Some(MEMORY),
         },
-        |request, deadline| handle(&mut database, request, deadline),
+        |request, deadline| handle(&mut held, request, deadline),
     );
     i32::from(result.is_err())
 }
 
+/// What a helper keeps open between requests.
+#[derive(Default)]
+pub(super) struct Held {
+    database: Option<Arc<Database>>,
+    document: Option<office::Document>,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    pdf: Option<super::pdf::Document>,
+}
+
 /// Answers one request. `deadline` is the host's: the work stops at it by itself where it can,
 /// and the host kills the process where it cannot.
-pub(super) fn handle(
-    database: &mut Option<Arc<Database>>,
-    request: &[u8],
-    deadline: Duration,
-) -> Vec<u8> {
+pub(super) fn handle(held: &mut Held, request: &[u8], deadline: Duration) -> Vec<u8> {
     let stop = Stop::after(deadline);
+    let database = &mut held.database;
     match wire::parse_request(request) {
         Some(Request::Font { precheck, bytes }) => {
             wire::font_reply(&Raw::decode(bytes, &stop, Mode::Helper { precheck }))
@@ -123,6 +132,44 @@ pub(super) fn handle(
                     db.page(table, page, &stop)
                 });
             wire::page_reply(&reply)
+        }
+        Some(Request::OfficeOpen { kind, bytes }) => {
+            held.document = None;
+            let opened = office::Document::open(kind, bytes, office::Limits::HELPER, &stop);
+            let reply = wire::outline_reply(opened.as_ref().map(|document| &document.outline));
+            held.document = opened.ok();
+            reply
+        }
+        Some(Request::OfficePart {
+            section,
+            page,
+            column_page,
+        }) => wire::part_reply(
+            held.document
+                .as_ref()
+                .and_then(|document| document.part(section, page, column_page))
+                .ok_or(OfficeError::Damaged),
+        ),
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        Some(Request::PdfOpen { bytes }) => {
+            held.pdf = None;
+            let opened = super::pdf::Document::open(bytes);
+            let reply = wire::pdf_reply(opened.as_ref().map(super::pdf::Document::pages));
+            held.pdf = opened.ok();
+            reply
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        Some(Request::PdfPage { page }) => wire::pdf_page_reply(
+            held.pdf
+                .as_ref()
+                .ok_or(PdfError::Page)
+                .and_then(|pdf| pdf.render(page))
+                .as_ref(),
+        ),
+        // No mobile host starts a helper, so none is asked for a PDF.
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        Some(Request::PdfOpen { .. } | Request::PdfPage { .. }) => {
+            wire::pdf_reply(Err(&PdfError::Damaged))
         }
         #[cfg(test)]
         Some(Request::Sql { statement }) => {

@@ -62,6 +62,8 @@ mod files_1;
 mod files_2;
 #[path = "ui/files_3.rs"]
 mod files_3;
+#[path = "ui/files_4.rs"]
+mod files_4;
 #[path = "ui/git_1.rs"]
 mod git_1;
 #[path = "ui/git_2.rs"]

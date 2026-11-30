@@ -37,12 +37,18 @@ zip = { version = "9.5.1", default-features = false, features = ["deflate-flate2
 rusqlite = { version = "0.40", features = ["bundled", "serialize", "hooks", "limits"] }
 thiserror = "2"
 ttf-parser = "0.25"
+# P12 office previews: a pull reader with no entity expansion, under the preview's own bounds.
+quick-xml = "0.42"
 jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 regex = "1"
 
 # The client's network and storage runtime on native hosts (`runtime/client.rs`).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread"] }
+
+# P12 PDF pages, drawn only in the preview's helper process, which desktop hosts alone can start.
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+hayro = "0.9"
 
 [target.'cfg(target_os = "android")'.dependencies]
 nsh = { package = "nsh-platform-android", git = "https://github.com/poipoi300/nsh", rev = "613d0155f257f2e7d667fd3ca22561e583be0eef", default-features = false }

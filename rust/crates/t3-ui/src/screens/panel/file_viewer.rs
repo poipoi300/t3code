@@ -386,7 +386,6 @@ fn file_surface(props: SurfaceProps) -> impl IntoElement {
     let render_markdown = preference_bool(&files, preview::RENDER_MARKDOWN_STORAGE_KEY, false);
     let render_browser = preference_bool(&files, preview::RENDER_BROWSER_FILE_STORAGE_KEY, true);
     let render_table = preference_bool(&files, preview::RENDER_TABLE_STORAGE_KEY, true);
-    let render_mermaid = preference_bool(&files, preview::RENDER_MERMAID_STORAGE_KEY, true);
     let word_wrap = signal(false);
     let handled_reveal = signal(None::<(String, u64)>);
     let reveal_handled = {
@@ -397,12 +396,11 @@ fn file_surface(props: SurfaceProps) -> impl IntoElement {
             line.is_none() || handled_reveal.get() == path.clone().map(|p| (p, request))
         })
     };
-    let rendered_mode = kinds.rendered_mode();
+    // Nothing here lays Mermaid out, so a diagram has no rendered mode to switch to.
+    let rendered_mode = kinds
+        .rendered_mode()
+        .filter(|mode| *mode != RenderedMode::Mermaid);
     let (rendered, rendered_pref) = match rendered_mode {
-        Some(RenderedMode::Mermaid) => (
-            computed(move || render_mermaid.get() && reveal_handled.get()),
-            Some((render_mermaid, preview::RENDER_MERMAID_STORAGE_KEY)),
-        ),
         Some(RenderedMode::Markdown) => (
             computed(move || render_markdown.get() && reveal_handled.get()),
             Some((render_markdown, preview::RENDER_MARKDOWN_STORAGE_KEY)),
@@ -415,7 +413,7 @@ fn file_surface(props: SurfaceProps) -> impl IntoElement {
             computed(move || render_browser.get() && reveal_handled.get()),
             Some((render_browser, preview::RENDER_BROWSER_FILE_STORAGE_KEY)),
         ),
-        None => (computed(|| false), None),
+        Some(RenderedMode::Mermaid) | None => (computed(|| false), None),
     };
     let render_browser_file = computed(move || kinds.pdf || (kinds.html && rendered.get()));
     let shows_raw_text = computed(move || {
@@ -593,6 +591,13 @@ fn file_surface(props: SurfaceProps) -> impl IntoElement {
         },
     );
 
+    let mermaid_banner = kinds.mermaid.then(|| {
+        when(
+            move || preview_path.with(Option::is_some) && relative_path_is_some(&file),
+            file_formats::mermaid_notice,
+        )
+    });
+
     let content = {
         let relative_path = relative_path.clone();
         let viewer = viewer.clone();
@@ -633,6 +638,12 @@ fn file_surface(props: SurfaceProps) -> impl IntoElement {
                     let asset = asset(resource, mutation.get());
                     return Some(untracked(|| file_formats::playback_preview(asset, kind, path, visible).into_element()));
                 }
+                let name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
+                if kinds.pdf {
+                    let resource = preview::workspace_asset_resource(AssetKind::MediaFile, &thread_id, false, &cwd, &absolute);
+                    let asset = asset(resource, mutation.get());
+                    return Some(untracked(|| file_formats::pdf_preview(asset, name).into_element()));
+                }
                 if render_browser_file.get() {
                     return None;
                 }
@@ -654,6 +665,20 @@ fn file_surface(props: SurfaceProps) -> impl IntoElement {
                         }
                     }));
                 }
+                let office = preview::office_preview_kind(&path).filter(|_| !notebook);
+                if let Some(office) = office
+                    && (binary_read || data.is_some())
+                {
+                    return Some(match file_formats::OfficeKind::of(office) {
+                        Some(kind) => {
+                            let resource = preview::workspace_asset_resource(AssetKind::MediaFile, &thread_id, false, &cwd, &absolute);
+                            let asset = asset(resource, mutation.get());
+                            untracked(|| file_formats::office_preview(asset, kind).into_element())
+                        }
+                        // OpenDocument, EPUB and RTF have no viewer here.
+                        None => untracked(|| file_formats::no_preview(t("Open it in an app that supports this format.")).into_element()),
+                    });
+                }
                 if data.is_none() && (error.is_some() || missing) {
                     let message = match (&read_error, missing) {
                         (_, true) => Text::content(tr("'{path}' does not exist.", &[("path", Value::Text(path.clone()))])),
@@ -670,10 +695,6 @@ fn file_surface(props: SurfaceProps) -> impl IntoElement {
                 let Some(data) = data else {
                     return Some(untracked(|| file_surface_loading().into_element()));
                 };
-                if kinds.document && !notebook {
-                    // Office documents are handled separately from notebooks.
-                    return None;
-                }
                 if notebook && data.truncated {
                     let resource = preview::workspace_asset_resource(AssetKind::WorkspaceFile, &thread_id, false, &cwd, &absolute);
                     let asset = asset(resource, mutation.get());
@@ -762,6 +783,7 @@ fn file_surface(props: SurfaceProps) -> impl IntoElement {
         .child(subheader)
         .child(read_only_banner)
         .child(truncated_banner)
+        .child(mermaid_banner)
         .child(
             view()
                 .app_class(tw("flex min-h-0 flex-1 flex-row overflow-hidden"))
@@ -967,6 +989,26 @@ fn attachment_file_preview(
             file_formats::binary_preview(asset, name.clone(), kind).into_element()
         }
         Some(AttachmentPreview::Font) => file_formats::font_preview(asset).into_element(),
+        Some(AttachmentPreview::Pdf) => {
+            file_formats::pdf_preview(asset, name.clone()).into_element()
+        }
+        Some(AttachmentPreview::Office(office)) => match file_formats::OfficeKind::of(office) {
+            Some(kind) => file_formats::office_preview(asset, kind).into_element(),
+            None => file_formats::no_preview(t("Open it in an app that supports this format."))
+                .into_element(),
+        },
+        Some(AttachmentPreview::Table(delimiter)) => file_formats::text_attachment_preview(
+            asset,
+            name.clone(),
+            file_formats::TextAttachment::Table(delimiter),
+        )
+        .into_element(),
+        Some(AttachmentPreview::Mermaid) => file_formats::text_attachment_preview(
+            asset,
+            name.clone(),
+            file_formats::TextAttachment::Mermaid,
+        )
+        .into_element(),
         Some(format @ (AttachmentPreview::Audio | AttachmentPreview::Video)) => {
             let kind = if matches!(format, AttachmentPreview::Audio) {
                 PlaybackKind::Audio
