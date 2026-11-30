@@ -4726,13 +4726,20 @@ dependencies = [
 name = "t3-desktop"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "futures",
  "nsh-platform-linux",
  "nsh-platform-macos",
  "nsh-platform-windows",
+ "serde_json",
  "t3-client",
  "t3-desktop-backend",
+ "t3-platform",
  "t3-ui",
+ "tempfile",
+ "thiserror 2.0.21",
  "tokio",
+ "url",
 ]
 
 [[package]]

@@ -11,7 +11,11 @@ publish = false
 t3-ui = { path = "../../crates/t3-ui" }
 t3-client = { path = "../../crates/t3-client" }
 t3-desktop-backend = { path = "../../crates/t3-desktop-backend" }
-tokio = { version = "1", features = ["rt-multi-thread", "time", "net"] }
+t3-platform = { path = "../../crates/t3-platform" }
+futures = "0.3"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "time", "net"] }
+url = "2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 nsh-platform-windows = { git = "@NSH_GIT@", rev = "@NSH_REV@", default-features = false, features = ["svg"] }
@@ -21,6 +25,11 @@ nsh-platform-macos = { git = "@NSH_GIT@", rev = "@NSH_REV@", default-features = 
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nsh-platform-linux = { git = "@NSH_GIT@", rev = "@NSH_REV@", default-features = false, features = ["svg", "webview"] }
+
+[dev-dependencies]
+base64 = "0.22"
+serde_json = "1"
+tempfile = "3"
 
 [profile.dev]
 debug = 0

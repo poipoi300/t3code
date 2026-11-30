@@ -1,4 +1,6 @@
 mod backend;
+mod cloud;
+mod loopback;
 
 #[cfg(target_os = "linux")]
 use nsh_platform_linux as platform;
@@ -19,6 +21,7 @@ fn main() -> impl std::process::Termination {
     // window, the server or the single-instance check run.
     t3_ui::screens::panel::file_formats::run_preview_helper_if_requested();
     platform::set_ui_sets(t3_ui::registries());
+    cloud::install();
     // Dropped after the window closes: the server and its process group stop with the app.
     let _backend = backend::start();
     platform::run_app(
