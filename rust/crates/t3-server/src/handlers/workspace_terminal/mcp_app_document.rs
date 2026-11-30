@@ -1,18 +1,40 @@
 //! Keep the captured CSP ahead of the bootstraps from packages/shared/src/mcpApp.ts.
+//!
+//! Only the start of a document is read and rewritten: HTML renders may be 25 MiB, so the route holds a
+//! bounded window of raw bytes and streams the remainder from the file.
+use axum::body::{Body, Bytes};
+use futures::StreamExt;
+use tokio::io::{AsyncRead, AsyncReadExt, Take};
+use tokio_util::io::ReaderStream;
 
 /// MCP app snapshots: `MCP_APP_MAX_HTML_BYTES` (5 MiB) plus space for the stored CSP metadata.
 const MCP_APP_READ_LIMIT: usize = 5 * 1024 * 1024 + 128 * 1024;
 /// Published HTML renders: the ceiling `t3-preview` enforces when it publishes a page (25 MiB, images
-/// inlined). The TypeScript server streams these without a cap; this route buffers the file to
-/// inject the bootstrap, so it keeps the publish ceiling as its bound.
+/// inlined). The TypeScript server streams these without a cap; this route keeps the publish ceiling
+/// as its bound.
 const HTML_RENDER_READ_LIMIT: usize = 25 * 1024 * 1024;
 
-/// The most bytes the route reads before refusing with 413.
-pub(super) const fn read_limit(mcp: bool) -> usize {
-    if mcp {
+/// The largest file the route serves; a larger one is refused with 413 before any byte is read.
+pub(super) const fn read_limit(mcp: bool) -> u64 {
+    (if mcp {
         MCP_APP_READ_LIMIT
     } else {
         HTML_RENDER_READ_LIMIT
+    }) as u64
+}
+
+/// Room for a byte order mark, whitespace and a doctype ahead of the splice point.
+const HTML_PREFIX_BYTES: usize = 16 * 1024;
+/// The stored CSP metadata of an MCP app (see `MCP_APP_READ_LIMIT`) follows the doctype.
+const MCP_CSP_BYTES: usize = 128 * 1024;
+
+/// How much of the start of a document is ever held in memory. The bootstrap is spliced into this
+/// window and the rest of the file streams from disk untouched.
+pub(super) const fn prefix_window(mcp: bool) -> usize {
+    if mcp {
+        HTML_PREFIX_BYTES + MCP_CSP_BYTES
+    } else {
+        HTML_PREFIX_BYTES
     }
 }
 
@@ -46,68 +68,272 @@ const THEME_BOOTSTRAP: &str = r#"<script>
 })();
 </script>"#;
 
-pub(super) fn render(bytes: &[u8], mcp: bool) -> String {
-    let html = String::from_utf8_lossy(bytes);
-    let html = html.strip_prefix('\u{feff}').unwrap_or(&html);
-    let leading = html.trim_start();
-    let doctype_end = doctype_tail(leading).map(|tail| html.len() - tail.len());
-    let after_doctype = &html[doctype_end.unwrap_or(0)..];
-    let meta = after_doctype.trim_start();
-    let tail = if mcp {
-        csp_meta_tail(meta).unwrap_or(after_doctype)
+/// A document ready to send: the rewritten start, then the unread rest of the file.
+pub(super) struct Document<R> {
+    first: Vec<u8>,
+    rest: Take<R>,
+}
+
+pub(super) enum Prepared<R> {
+    Ready(Document<R>),
+    /// The captured CSP does not fit the window, so it cannot be kept first.
+    CspTooLarge,
+}
+
+impl<R: AsyncRead + Unpin + Send + 'static> Document<R> {
+    /// The exact size of the body, known without reading the rest of the file.
+    pub(super) fn content_length(&self) -> u64 {
+        self.first.len() as u64 + self.rest.limit()
+    }
+
+    pub(super) fn into_body(self) -> Body {
+        let first = futures::stream::once(std::future::ready(Ok::<_, std::io::Error>(
+            Bytes::from(self.first),
+        )));
+        Body::from_stream(first.chain(ReaderStream::new(self.rest)))
+    }
+}
+
+/// Read at most `prefix_window` bytes of `reader`, which holds `size` bytes, and splice the bootstraps in.
+pub(super) async fn prepare<R: AsyncRead + Unpin>(
+    mut reader: R,
+    size: u64,
+    mcp: bool,
+) -> std::io::Result<Prepared<R>> {
+    let window_len = size.min(prefix_window(mcp) as u64);
+    let mut window = Vec::with_capacity(window_len as usize);
+    (&mut reader)
+        .take(window_len)
+        .read_to_end(&mut window)
+        .await?;
+    let Some(first) = splice(&window, mcp, size > window_len) else {
+        return Ok(Prepared::CspTooLarge);
+    };
+    Ok(Prepared::Ready(Document {
+        first,
+        rest: reader.take(size - window_len),
+    }))
+}
+
+/// The window with the bootstraps spliced in. `truncated` says the file continues past the window.
+/// None when the captured CSP starts in the window but does not end in it.
+fn splice(window: &[u8], mcp: bool, truncated: bool) -> Option<Vec<u8>> {
+    let bom = if window.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        3
+    } else {
+        0
+    };
+    let html = &window[bom..];
+    let leading = skip_whitespace(html);
+    let doctype_end = doctype_len(&html[leading..]).map(|len| leading + len);
+    let after_doctype = doctype_end.unwrap_or(0);
+    let meta_at = after_doctype + skip_whitespace(&html[after_doctype..]);
+    let split = if mcp {
+        match csp_meta_len(&html[meta_at..]) {
+            CspMeta::Complete(len) => meta_at + len,
+            CspMeta::Open if truncated => return None,
+            CspMeta::Open | CspMeta::Absent => after_doctype,
+        }
     } else {
         after_doctype
     };
-    let (prefix, body) = html.split_at(html.len() - tail.len());
+    let (prefix, body) = html.split_at(split);
 
-    let mut output = String::with_capacity(
-        html.len() + CHANNEL_BOOTSTRAP.len() + COOKIE_BOOTSTRAP.len() + THEME_BOOTSTRAP.len(),
+    let mut output = Vec::with_capacity(
+        html.len() + CHANNEL_BOOTSTRAP.len() + COOKIE_BOOTSTRAP.len() + THEME_BOOTSTRAP.len() + 64,
     );
     if doctype_end.is_none() {
-        output.push_str("<!doctype html>");
+        output.extend_from_slice(b"<!doctype html>");
     }
-    output.push_str(prefix);
-    output.push_str("<script>");
-    output.push_str(CHANNEL_BOOTSTRAP);
+    output.extend_from_slice(prefix);
+    output.extend_from_slice(b"<script>");
+    output.extend_from_slice(CHANNEL_BOOTSTRAP.as_bytes());
     if !mcp {
-        output.push_str(HTML_BOOTSTRAP);
+        output.extend_from_slice(HTML_BOOTSTRAP.as_bytes());
     }
-    output.push_str("</script>");
+    output.extend_from_slice(b"</script>");
     if mcp {
-        output.push_str(COOKIE_BOOTSTRAP);
-        output.push_str(THEME_BOOTSTRAP);
+        output.extend_from_slice(COOKIE_BOOTSTRAP.as_bytes());
+        output.extend_from_slice(THEME_BOOTSTRAP.as_bytes());
     }
-    output.push_str(body);
-    output
+    output.extend_from_slice(body);
+    Some(output)
 }
 
-/// The text after a leading doctype, matched like `t3_mcp::apps::inject_csp` does it: any spelling up
+fn skip_whitespace(text: &[u8]) -> usize {
+    text.iter()
+        .take_while(|byte| byte.is_ascii_whitespace())
+        .count()
+}
+
+fn starts_with_ignore_case(text: &[u8], prefix: &[u8]) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+}
+
+/// The length of a leading doctype, matched like `t3_mcp::apps::inject_csp` does it: any spelling up
 /// to the first `>`, so the captured CSP that follows it is always found and kept first.
-fn doctype_tail(text: &str) -> Option<&str> {
-    let rest = strip_prefix(text, "<!doctype")?;
-    Some(&rest[rest.find('>')? + 1..])
-}
-
-fn strip_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
-    text.get(..prefix.len())?
-        .eq_ignore_ascii_case(prefix)
-        .then(|| &text[prefix.len()..])
-}
-
-fn csp_meta_tail(text: &str) -> Option<&str> {
-    let attributes = strip_prefix(text, "<meta")?;
-    let trimmed = attributes.trim_start();
-    if trimmed.len() == attributes.len() {
+fn doctype_len(text: &[u8]) -> Option<usize> {
+    const OPEN: &[u8] = b"<!doctype";
+    if !starts_with_ignore_case(text, OPEN) {
         return None;
     }
-    let value = strip_prefix(trimmed, "http-equiv=\"Content-Security-Policy\" content=\"")?;
-    let (_, after_value) = value.split_once('"')?;
-    after_value.strip_prefix('>')
+    let close = text[OPEN.len()..].iter().position(|&byte| byte == b'>')?;
+    Some(OPEN.len() + close + 1)
+}
+
+enum CspMeta {
+    Absent,
+    /// The tag starts like the captured CSP but the text ends before it does.
+    Open,
+    Complete(usize),
+}
+
+fn csp_meta_len(text: &[u8]) -> CspMeta {
+    const OPEN: &[u8] = b"<meta";
+    const ATTRIBUTES: &[u8] = b"http-equiv=\"Content-Security-Policy\" content=\"";
+    if !starts_with_ignore_case(text, OPEN) {
+        return CspMeta::Absent;
+    }
+    let gap = skip_whitespace(&text[OPEN.len()..]);
+    let attributes_at = OPEN.len() + gap;
+    if gap == 0 || !starts_with_ignore_case(&text[attributes_at..], ATTRIBUTES) {
+        return CspMeta::Absent;
+    }
+    let value_at = attributes_at + ATTRIBUTES.len();
+    let value = &text[value_at..];
+    match value.iter().position(|&byte| byte == b'"') {
+        None => CspMeta::Open,
+        Some(quote) if value.get(quote + 1) == Some(&b'>') => {
+            CspMeta::Complete(value_at + quote + 2)
+        }
+        Some(_) => CspMeta::Absent,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::render;
+    use super::{Prepared, prefix_window, prepare, read_limit, splice};
+    use std::pin::Pin;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    fn render(input: &[u8], mcp: bool) -> String {
+        String::from_utf8(splice(input, mcp, false).expect("a complete document")).unwrap()
+    }
+
+    /// Counts the bytes the route takes from the file.
+    struct Counting<R> {
+        inner: R,
+        reads: Arc<AtomicU64>,
+    }
+
+    impl<R: AsyncRead + Unpin> AsyncRead for Counting<R> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let before = buf.filled().len();
+            let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+            self.reads
+                .fetch_add((buf.filled().len() - before) as u64, Ordering::SeqCst);
+            poll
+        }
+    }
+
+    fn endless(size: u64) -> (Counting<tokio::io::Take<tokio::io::Repeat>>, Arc<AtomicU64>) {
+        let reads = Arc::new(AtomicU64::new(0));
+        let reader = Counting {
+            inner: tokio::io::AsyncReadExt::take(tokio::io::repeat(b'x'), size),
+            reads: reads.clone(),
+        };
+        (reader, reads)
+    }
+
+    #[tokio::test]
+    async fn preparing_a_document_never_reads_more_than_the_prefix_window() {
+        for mcp in [false, true] {
+            let size = read_limit(mcp);
+            let (reader, reads) = endless(size);
+            let Prepared::Ready(document) = prepare(reader, size, mcp).await.unwrap() else {
+                panic!("a document without a CSP is ready");
+            };
+            let window = prefix_window(mcp) as u64;
+            assert_eq!(reads.load(Ordering::SeqCst), window, "mcp={mcp}");
+            let added = document.first.len() as u64 - window;
+            assert!(added < 32 * 1024, "the bootstraps stay small: {added}");
+            assert_eq!(document.content_length(), size + added, "mcp={mcp}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_body_streams_the_rest_of_the_file_in_small_chunks() {
+        let size = 3 * 1024 * 1024;
+        let (reader, reads) = endless(size);
+        let Prepared::Ready(document) = prepare(reader, size, false).await.unwrap() else {
+            panic!("ready");
+        };
+        let length = document.content_length();
+        let mut stream = document.into_body().into_data_stream();
+        let (mut total, mut largest) = (0, 0);
+        while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
+            let chunk = chunk.unwrap();
+            total += chunk.len() as u64;
+            largest = largest.max(chunk.len());
+            assert!(
+                reads.load(Ordering::SeqCst) <= total.max(prefix_window(false) as u64) + 64 * 1024,
+                "the file is read ahead of the client"
+            );
+        }
+        assert_eq!(total, length);
+        assert_eq!(reads.load(Ordering::SeqCst), size);
+        assert!(largest <= prefix_window(false) + 32 * 1024, "{largest}");
+    }
+
+    #[tokio::test]
+    async fn a_captured_csp_that_does_not_fit_the_window_is_refused() {
+        let mut bytes =
+            b"<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"".to_vec();
+        bytes.resize(prefix_window(true) + 1024, b'a');
+        let size = bytes.len() as u64;
+        assert!(matches!(
+            prepare(bytes.as_slice(), size, true).await.unwrap(),
+            Prepared::CspTooLarge
+        ));
+        // A document that merely ends inside the tag is as malformed as before.
+        let short = &bytes[..200];
+        assert!(matches!(
+            prepare(short, short.len() as u64, true).await.unwrap(),
+            Prepared::Ready(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_doctype_that_does_not_end_in_the_window_gets_its_own() {
+        let mut bytes = b"<!doctype html".to_vec();
+        bytes.resize(prefix_window(false) * 2, b' ');
+        let size = bytes.len() as u64;
+        let Prepared::Ready(document) = prepare(bytes.as_slice(), size, false).await.unwrap()
+        else {
+            panic!("ready");
+        };
+        assert!(document.first.starts_with(b"<!doctype html><script>"));
+        assert!(document.first.ends_with(&bytes[..prefix_window(false)]));
+        assert_eq!(document.rest.limit(), size - prefix_window(false) as u64);
+    }
+
+    #[test]
+    fn bytes_that_are_not_utf8_are_kept() {
+        let mut input = b"<!doctype html><p>".to_vec();
+        input.extend_from_slice(&[0xff, 0xfe]);
+        let output = splice(&input, false, false).unwrap();
+        assert!(output.ends_with(b"<p>\xff\xfe"));
+    }
 
     const META: &str = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; connect-src 'none'\">";
 

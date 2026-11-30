@@ -367,6 +367,15 @@ async fn mcp_app_file_response(
     download: bool,
     intent: Option<&str>,
 ) -> (tempfile::TempDir, axum::response::Response) {
+    guest_file_response(bytes, download, intent, &axum::http::Method::GET).await
+}
+
+async fn guest_file_response(
+    bytes: &[u8],
+    download: bool,
+    intent: Option<&str>,
+    method: &axum::http::Method,
+) -> (tempfile::TempDir, axum::response::Response) {
     use t3_server::handlers::workspace_terminal::asset_response;
     use t3_workspace::assets::{OpenMediaFile, ResolvedAsset};
 
@@ -383,7 +392,7 @@ async fn mcp_app_file_response(
             file,
             render_intent: intent.map(str::to_owned),
         },
-        &axum::http::Method::GET,
+        method,
         &axum::http::HeaderMap::new(),
     )
     .await
@@ -418,6 +427,89 @@ async fn published_html_renders_up_to_the_publish_limit_are_served() {
         .await
         .unwrap();
     assert_eq!(body, "HTML render is too large to preview.");
+}
+
+/// MEDIUM-2 of the T06 re-review: the route read a 25 MiB file into a `Vec`, copied it into a `String`
+/// and held it until the client drained it, for GET and HEAD alike. Only the leading bytes the bootstrap
+/// is spliced into may be held; the rest streams from the file.
+#[tokio::test]
+async fn large_guest_documents_stream_instead_of_buffering() {
+    use futures::StreamExt;
+    const MIB: usize = 1024 * 1024;
+    // Large enough that a full copy is unmistakable, small enough to keep the test quick.
+    for (intent, size) in [("html-render", 25 * MIB), ("mcp-app", 5 * MIB)] {
+        let mut bytes = b"<!doctype html><main>".to_vec();
+        bytes.resize(size, b'x');
+        let (_directory, response) = mcp_app_file_response(&bytes, false, Some(intent)).await;
+        assert_eq!(response.status(), 200, "{intent}");
+        let length: usize = response.headers()["content-length"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut stream = response.into_body().into_data_stream();
+        let (mut total, mut largest) = (0, 0);
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.unwrap();
+            total += chunk.len();
+            largest = largest.max(chunk.len());
+        }
+        assert_eq!(total, length, "{intent}: content-length is exact");
+        assert!(total > size, "{intent}: the bootstrap is spliced in");
+        assert!(
+            largest <= 256 * 1024,
+            "{intent}: a {largest} byte chunk means the document was buffered"
+        );
+    }
+}
+
+#[tokio::test]
+async fn head_for_a_guest_document_reports_the_exact_length_without_a_body() {
+    use axum::http::Method;
+    let mut large = b"\xEF\xBB\xBF  <!DocType html >".to_vec();
+    large.resize(25 * 1024 * 1024, b'y');
+    let mut large_app = large.clone();
+    large_app.truncate(5 * 1024 * 1024);
+    let mut invalid = b"<!doctype html><p>".to_vec();
+    invalid.extend_from_slice(&[0xff, 0xfe, b'z']);
+    for (intent, bytes) in [
+        ("html-render", large.clone()),
+        ("mcp-app", large_app),
+        ("html-render", invalid.clone()),
+        ("html-render", Vec::new()),
+        ("mcp-app", invalid),
+    ] {
+        let (_get_directory, get) =
+            guest_file_response(&bytes, false, Some(intent), &Method::GET).await;
+        let (_head_directory, head) =
+            guest_file_response(&bytes, false, Some(intent), &Method::HEAD).await;
+        assert_eq!(get.status(), 200);
+        assert_eq!(head.status(), 200);
+        let head_length = head.headers()["content-length"].clone();
+        assert_eq!(head_length, get.headers()["content-length"], "{intent}");
+        let head_body = axum::body::to_bytes(head.into_body(), 1024).await.unwrap();
+        assert!(head_body.is_empty(), "{intent}: HEAD has no body");
+        let get_body = axum::body::to_bytes(get.into_body(), 64 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            head_length.to_str().unwrap(),
+            get_body.len().to_string(),
+            "{intent}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn invalid_utf8_after_the_prefix_reaches_the_browser_unchanged() {
+    // The old path rewrote every invalid byte to U+FFFD while copying the whole file.
+    let mut bytes = b"<!doctype html><p>".to_vec();
+    bytes.extend_from_slice(&[0xff, 0xfe, b'z']);
+    let (_directory, response) = mcp_app_file_response(&bytes, false, Some("html-render")).await;
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert!(body.ends_with(&[b'<', b'p', b'>', 0xff, 0xfe, b'z']));
 }
 
 #[tokio::test]

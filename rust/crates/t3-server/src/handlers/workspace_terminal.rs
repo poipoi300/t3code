@@ -488,32 +488,33 @@ mod http_transport {
                     && let Some(intent @ ("mcp-app" | "html-render")) = render_intent.as_deref()
                 {
                     let mcp = intent == "mcp-app";
-                    let limit = mcp_app_document::read_limit(mcp);
-                    let mut bytes = Vec::new();
-                    (&mut file)
-                        .take(limit as u64 + 1)
-                        .read_to_end(&mut bytes)
-                        .await?;
-                    if bytes.len() > limit {
-                        return Ok((
-                            StatusCode::PAYLOAD_TOO_LARGE,
-                            if mcp {
-                                "MCP app is too large to preview."
-                            } else {
-                                "HTML render is too large to preview."
-                            },
-                        )
-                            .into_response());
+                    // The size comes from the open descriptor, so a refusal costs no read.
+                    let size = file.metadata().await?.len();
+                    if size > mcp_app_document::read_limit(mcp) {
+                        return Ok(too_large(if mcp {
+                            "MCP app is too large to preview."
+                        } else {
+                            "HTML render is too large to preview."
+                        }));
                     }
-                    let body = mcp_app_document::render(&bytes, mcp);
-                    insert(&mut headers, "content-length", &body.len().to_string())?;
+                    let document = match mcp_app_document::prepare(file, size, mcp).await? {
+                        mcp_app_document::Prepared::Ready(document) => document,
+                        mcp_app_document::Prepared::CspTooLarge => {
+                            return Ok(too_large("MCP app metadata is too large to preview."));
+                        }
+                    };
+                    insert(
+                        &mut headers,
+                        "content-length",
+                        &document.content_length().to_string(),
+                    )?;
                     return Ok(response(
                         StatusCode::OK,
                         headers,
                         if method == Method::HEAD {
                             Body::empty()
                         } else {
-                            Body::from(body)
+                            document.into_body()
                         },
                     ));
                 }
@@ -591,6 +592,9 @@ mod http_transport {
                 ))
             }
         }
+    }
+    fn too_large(message: &'static str) -> Response {
+        (StatusCode::PAYLOAD_TOO_LARGE, message).into_response()
     }
     fn response(status: StatusCode, headers: HeaderMap, body: Body) -> Response {
         let mut response = Response::new(body);
