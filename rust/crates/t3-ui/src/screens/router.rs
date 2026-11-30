@@ -18,12 +18,7 @@ pub fn screen(route: &Route) -> AnyElement {
         Route::NewThread | Route::NotFound(_) if urls.is_some() => crate::state::url::screen(route),
         Route::NewThread => new_thread::screen(None),
         Route::Draft(id) => new_thread::screen(Some(id)),
-        Route::Thread(key) => {
-            if let Some(urls) = urls {
-                urls.bind_diff_panel(super::panel::workspace_panel_host());
-            }
-            thread::screen(key.clone())
-        }
+        Route::Thread(key) => thread::screen(key.clone()),
         Route::ThreadPanel(_, panel) => not_built(match panel {
             ThreadPanel::Files => "Files",
             ThreadPanel::Diff => "Diff",

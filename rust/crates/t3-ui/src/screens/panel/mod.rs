@@ -25,6 +25,7 @@ pub use t3_client::view_logic::shell::panels::{
 };
 
 use crate::i18n::{Text as I18nText, Value, t, tr};
+use crate::state::{nav::Route, url::UrlState};
 use crate::theme::{cn, palette, tw};
 use crate::ui::button::{ButtonContent, ButtonSize, ButtonVariant, button};
 use crate::ui::icon::{Icon, icon, icon_with_class};
@@ -172,6 +173,26 @@ fn MountedThreadWorkspace(props: MountedThreadWorkspaceProps) -> impl IntoElemen
     let registry = registry.unwrap_or_else(|| PanelRegistry::new(vec![]));
     let thread_id = key.thread.clone();
     let shell = runtime.store.shell(key.environment.clone());
+    let urls = use_context::<UrlState>();
+    host.diff_url.replace(urls);
+    if let Some(urls) = urls {
+        let key = key.clone();
+        effect(move || {
+            let marked = urls.location.with(|location| {
+                matches!(&location.route, Route::Thread(target) if target == &key)
+                    && location.thread_diff_open()
+            });
+            if marked
+                && shell.with(|shell| {
+                    shell.as_ref().is_some_and(|shell| {
+                        shell.threads.iter().any(|thread| thread.id == key.thread)
+                    })
+                })
+            {
+                host.restore_diff(&key);
+            }
+        });
+    }
     let has_project = computed(move || {
         shell.with(|shell| {
             shell.as_ref().is_some_and(|shell| {
@@ -333,7 +354,7 @@ pub struct PanelHost {
     state: Signal<PanelStore>,
     changed: Stored<Rc<dyn Fn(PanelChange)>>,
     new_surface: Signal<Option<ThreadKey>>,
-    diff_url: Stored<Option<crate::state::url::UrlState>>,
+    diff_url: Stored<Option<UrlState>>,
 }
 
 impl PartialEq for PanelHost {
@@ -374,18 +395,14 @@ impl PanelHost {
         }
     }
 
-    pub(crate) fn bind_diff_url(self, url: crate::state::url::UrlState) {
-        self.diff_url.replace(Some(url));
-    }
-
-    pub(crate) fn restore_diff(self, thread: &ThreadKey, open: bool) {
-        if self.diff_open(thread) != open {
-            let action = if open {
-                Action::Open("diff".into())
-            } else {
-                Action::Close
-            };
-            self.apply_panel(thread, action);
+    fn restore_diff(self, thread: &ThreadKey) {
+        // An old entry can still carry the marker after the user closes Diff or selects another tab.
+        let untouched = self.state.with_untracked(|store| {
+            let scope = store.host_ref(thread);
+            store.user_revision(scope) == 0 && !store.by_thread.contains_key(scope)
+        });
+        if untouched {
+            self.apply_panel(thread, Action::Open("diff".into()));
         }
     }
 
