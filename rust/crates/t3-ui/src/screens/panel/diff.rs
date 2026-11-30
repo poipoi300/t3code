@@ -1143,59 +1143,61 @@ fn diff_files(
     });
     let shown = computed(move || snapshot.with(|s| s.as_ref().map(|s| s.shown_files.clone())));
     let collapsed = computed(move || snapshot.with(|s| s.as_ref().map(|s| s.collapsed.clone())));
-    let diff = component_ref::<DiffView>();
-    let laid_out = signal(0_u64);
-    // The client owns which files are folded; the view's own fold state follows it. Runs once
-    // per change of the fold set or the files, never per frame or scroll.
-    effect(move || {
-        laid_out.get();
-        let (Some(shown), Some(collapsed)) = (shown.get(), collapsed.get()) else {
-            return;
-        };
-        let Some(api) = diff.api::<DiffViewApi>() else {
-            return;
-        };
-        for file in api.files() {
-            let Some((key, path)) = shown.get(file.index as usize) else {
-                continue;
-            };
-            if path.as_str() != file.path.as_ref() {
-                continue;
-            }
-            let want = collapsed.contains(key);
-            if want != file.collapsed {
-                if want {
-                    api.collapse_file(path.clone());
-                } else {
-                    api.expand_file(path.clone());
-                }
-            }
-        }
+    let requested = computed(move || {
+        snapshot.with(|s| {
+            let s = s.as_ref()?;
+            Some((
+                s.resolved.collapse_scope.clone(),
+                s.resolved.file_path.clone()?,
+                s.resolved.reveal_request_id,
+            ))
+        })
     });
-    // A file another view asked to reveal (a chat diff link): once the diff holds it, then not
-    // again until a new request, so it does not undo what the user did since.
+    let diff = component_ref::<DiffView>();
+    let stats_changed = signal(0_u64);
+    let sync_pending = stored(false);
     let revealed = stored(None::<(String, String, u64)>);
     let reveal_runtime = runtime.clone();
     effect(move || {
-        laid_out.get();
-        let Some(s) = snapshot.get() else {
-            return;
-        };
-        let Some(path) = s.resolved.file_path.clone() else {
-            revealed.replace(None);
-            return;
-        };
-        let request = (
-            s.resolved.collapse_scope.clone(),
-            path.clone(),
-            s.resolved.reveal_request_id,
-        );
-        if revealed.get() == Some(request.clone()) {
+        patch.with(|_| ());
+        shown.with(|_| ());
+        collapsed.with(|_| ());
+        requested.with(|_| ());
+        stats_changed.get();
+        if sync_pending.replace(true) {
             return;
         }
-        if super::diff_tree::reveal_diff_file(&reveal_runtime, &s.0, diff, &path) {
-            revealed.replace(Some(request));
-        }
+        let runtime = reveal_runtime.clone();
+        // DiffView receives its patch after this effect runs. A cached patch can have the
+        // same stats, so waiting for a stats event alone misses those switches.
+        after_answer(move || {
+            sync_pending.replace(false);
+            let (Some(s), Some(api)) = (snapshot.get_untracked(), diff.api::<DiffViewApi>()) else {
+                return;
+            };
+            for file in api.files() {
+                let Some((key, path)) = s.shown_files.get(file.index as usize) else {
+                    continue;
+                };
+                if path.as_str() != file.path.as_ref() {
+                    continue;
+                }
+                match (s.collapsed.contains(key), file.collapsed) {
+                    (true, false) => api.collapse_file(path.clone()),
+                    (false, true) => api.expand_file(path.clone()),
+                    _ => {}
+                }
+            }
+            let Some(request) = requested.get_untracked() else {
+                revealed.replace(None);
+                return;
+            };
+            if !revealed.with(|handled| handled.as_ref() == Some(&request))
+                && super::diff_tree::reveal_diff_file(&runtime, &s.0, diff, &request.1)
+            {
+                revealed.replace(Some(request));
+            }
+        });
     });
     let tree_runtime = runtime.clone();
     let header_runtime = runtime.clone();
@@ -1254,7 +1256,9 @@ fn diff_files(
                     .render_file_header(move |file: &DiffFile| {
                         diff_file_header(header_runtime.clone(), snapshot, diff, file.clone())
                     })
-                    .on_stats_change(move |_: &nsh_base::DiffStats| laid_out.update(|n| *n += 1))
+                    .on_stats_change(move |_: &nsh_base::DiffStats| {
+                        stats_changed.update(|n| *n += 1)
+                    })
                     .component_ref(&diff)
                     .size_full(),
             ),

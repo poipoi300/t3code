@@ -540,7 +540,23 @@ fn production_timeline_retry_reports_read_only_permission() {
 
 #[component]
 fn CheckpointNavigation() -> impl IntoElement {
+    checkpoint_navigation_fixture(CheckpointDiffs::FailSecond)
+}
+
+#[component]
+fn TruncatedCheckpointNavigation() -> impl IntoElement {
+    checkpoint_navigation_fixture(CheckpointDiffs::Truncated)
+}
+
+#[derive(Clone, Copy)]
+enum CheckpointDiffs {
+    FailSecond,
+    Truncated,
+}
+
+fn checkpoint_navigation_fixture(diffs: CheckpointDiffs) -> impl IntoElement {
     use crate::runtime::services::diff::diff_panel_runtime;
+    use crate::screens::palette::{command_palette, palette_controller};
     use crate::screens::panel::{
         PanelHost, PanelRegistry, diff::diff_panel_registration, right_panel_tabs,
     };
@@ -570,7 +586,11 @@ fn CheckpointNavigation() -> impl IntoElement {
         "position":1,"visibility":"local","sourceThreadId":"thread","sourceItemId":"answer","item":assistant
     }));
     p["checkpoints"][0]["files"][0]["path"] = json!("src/a.rs");
-    p["checkpoints"][0]["filesTotal"]["count"] = json!(41);
+    p["checkpoints"][0]["files"]
+        .as_array_mut()
+        .expect("checkpoint files")
+        .push(json!({"path":"0.rs","kind":"modified","additions":1,"deletions":1}));
+    p["checkpoints"][0]["filesTotal"]["count"] = json!(122);
     let mut second = p["checkpoints"][0].clone();
     second["id"] = json!("checkpoint-2");
     second["runId"] = json!("second");
@@ -587,12 +607,22 @@ fn CheckpointNavigation() -> impl IntoElement {
     server.register(turn_diff, CallKind::Unary);
     let answer = stored(Some(server.defer_reply(full_diff)));
     // Initially folded file headers fill the viewport before the requested file.
-    let patch = (0..40)
+    let patch = (0..121)
         .map(|i| format!("diff --git a/{i}.rs b/{i}.rs\n@@ -1 +1 @@\n-old\n+added\n"))
         .chain(std::iter::once(
             "diff --git a/src/a.rs b/src/a.rs\n@@ -1 +1 @@\n-old\n+new\n".into(),
         ))
         .collect::<String>();
+    let patch = if matches!(diffs, CheckpointDiffs::Truncated) {
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n@@ -1 +1 @@\n-old\n+complete_file\n",
+            "diff --git a/src/large.rs b/src/large.rs\n@@ -1 +1 @@\n-old\n+complete_hunk\n",
+            "@@ -9,3 +9,3 @@\n-old\n+partial\n\n[truncated]",
+        )
+        .to_owned()
+    } else {
+        patch
+    };
     let full = json!({"fromTurnCount":0,"toTurnCount":1,"threadId":"thread","diff":patch});
     server.reply(full_diff, Ok(full.clone()));
     server.reply(
@@ -614,8 +644,10 @@ fn CheckpointNavigation() -> impl IntoElement {
         thread: ThreadId("thread".into()),
     };
     provide_context(Rt::new(store, Rc::new(client.clone()), Choice::Demo));
-    provide_context(Navigator::new(Route::Thread(key.clone())));
+    let nav = Navigator::new(Route::Thread(key.clone()));
+    provide_context(nav);
     let keyboard = crate::keys::install(crate::state::panels::Panels::new(), signal(None));
+    let palette = palette_controller();
     let host = PanelHost::new(Default::default(), |_| {});
     provide_context(host);
     let diff = diff_panel_runtime(&client);
@@ -645,6 +677,22 @@ fn CheckpointNavigation() -> impl IntoElement {
                 .child(text(t("Answer diff"))),
         )
         .child(
+            nsh_base::button()
+                .test_id("checkpoint-settings")
+                .on_press(move || {
+                    nav.open(Route::Settings(crate::state::nav::SettingsPage::General))
+                })
+                .child(text(t("Settings"))),
+        )
+        .child(
+            nsh_base::button()
+                .test_id("checkpoint-palette")
+                .on_press(move || {
+                    palette.dispatch(crate::screens::palette::UiAction::SetOpen(true))
+                })
+                .child(text(t("Command palette"))),
+        )
+        .child(
             view()
                 .flex_1()
                 .min_h(px(0.))
@@ -663,12 +711,10 @@ fn CheckpointNavigation() -> impl IntoElement {
                         .child(right_panel_tabs(host, key, registry, view())),
                 ),
         );
-    crate::keys::bindings::keyboard_events(keyboard, controls)
+    crate::keys::bindings::keyboard_events(keyboard, command_palette(controls))
 }
 
-#[test]
-fn checkpoint_file_opens_the_diff_and_turn_controls_step_through_checkpoints() {
-    let mut app = start(Root::of::<CheckpointNavigation>());
+fn open_first_checkpoint(app: &mut Headless) {
     app.press("role:button[Expand all folders]")
         .expect("expand the checkpoint's files");
     app.wait_for("role:button[a.rs]")
@@ -679,6 +725,12 @@ fn checkpoint_file_opens_the_diff_and_turn_controls_step_through_checkpoints() {
         .expect("pending RPC");
     app.press("id:answer-diff")
         .expect("return the requested patch");
+}
+
+#[test]
+fn checkpoint_file_opens_the_diff_and_turn_controls_step_through_checkpoints() {
+    let mut app = start(Root::of::<CheckpointNavigation>());
+    open_first_checkpoint(&mut app);
     app.wait_for("text:Turn 1").expect("selected first turn");
     app.wait_for("text:new")
         .expect("the opened file was revealed and unfolded");
@@ -698,4 +750,87 @@ fn checkpoint_file_opens_the_diff_and_turn_controls_step_through_checkpoints() {
     app.press_key("mod+d").expect("reopen Diff");
     app.wait_for("role:button[Diff scope: Turn 1]")
         .expect("reopens the same checkpoint");
+}
+
+#[test]
+fn checkpoint_truncated_patch_keeps_complete_files_and_hunks_visible() {
+    let mut app = start(Root::of::<TruncatedCheckpointNavigation>());
+    open_first_checkpoint(&mut app);
+    app.wait_for("This preview exceeds the size limit. Changes shown are incomplete.")
+        .expect("the notice remains visible");
+    app.wait_for("text:complete_file")
+        .expect("the complete file before the cut is visible");
+    app.wait_for("text:src/large.rs")
+        .expect("the file has a complete hunk");
+    app.press("role:button[Expand src/large.rs]")
+        .expect("open the last retained file");
+    app.wait_for("text:complete_hunk")
+        .expect("its complete hunk is visible");
+    assert!(!app.screen().shows("partial"));
+}
+
+#[test]
+fn checkpoint_shortcut_stays_in_the_top_thread_route() {
+    let mut app = start(Root::of::<CheckpointNavigation>());
+    let scope = "role:button[Diff scope: Turn 1]";
+    app.press("role:button[Open diff]")
+        .expect("open the checkpoint Diff");
+    app.wait_for(scope).expect("Diff is open");
+    app.press("id:checkpoint-settings")
+        .expect("push Settings over the thread");
+    app.press_key("mod+d")
+        .expect("press the shortcut on Settings");
+    assert_eq!(
+        app.screen().count(scope),
+        Ok(1),
+        "Settings must leave Diff open"
+    );
+}
+
+#[test]
+fn checkpoint_shortcut_keeps_the_diff_open_while_the_palette_is_open() {
+    let mut app = start(Root::of::<CheckpointNavigation>());
+    let scope = "role:button[Diff scope: Turn 1]";
+    app.press("role:button[Open diff]")
+        .expect("open the checkpoint Diff");
+    app.wait_for(scope).expect("Diff is open");
+    let palette = "role:combobox[Command palette]";
+    app.press("id:checkpoint-palette")
+        .expect("open the palette");
+    app.wait_for(palette).expect("the palette has focus");
+    app.press_key("mod+d")
+        .expect("press the shortcut in the palette");
+    app.press_key("escape").expect("close the palette");
+    app.wait_for_gone(palette, nsh_testing::WAIT)
+        .expect("the palette is gone");
+    assert_eq!(
+        app.screen().count(scope),
+        Ok(1),
+        "the palette must leave Diff open"
+    );
+}
+
+#[test]
+fn checkpoint_file_rows_reserve_the_same_chevron_space_as_folders() {
+    let mut app = start(Root::of::<CheckpointNavigation>());
+    app.press("role:button[Expand all folders]")
+        .expect("expand the card");
+    app.wait_for("role:button[a.rs]")
+        .expect("the nested file is visible");
+    let nodes = app.screen().layout_nodes();
+    let label_x = |label| {
+        nodes
+            .iter()
+            .find(|node| {
+                node.text
+                    .as_ref()
+                    .is_some_and(|text| text.text.text == label)
+            })
+            .expect("changed-files label")
+            .bounds
+            .origin
+            .x
+    };
+    assert_eq!(label_x("0.rs"), label_x("src"));
+    assert_eq!(label_x("a.rs"), label_x("src") + px(14.));
 }

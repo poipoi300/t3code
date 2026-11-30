@@ -1,6 +1,7 @@
 //! DIFF-1/2/3: the diff panel as the right panel mounts it, fed by snapshots the client's own
 //! derivations build (selection, body, files, tree, comment annotations).
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -39,7 +40,9 @@ pub fn key() -> ThreadKey {
 pub struct Inputs {
     pub thread: bool,
     pub repo: bool,
-    pub patch: Option<&'static str>,
+    pub patch: Option<Cow<'static, str>>,
+    pub turns: Vec<TurnSummary>,
+    pub selection: Selection,
     pub pending: bool,
     pub git_preview: bool,
     pub collapsed: BTreeSet<String>,
@@ -54,7 +57,17 @@ impl Default for Inputs {
         Self {
             thread: true,
             repo: true,
-            patch: Some(PATCH),
+            patch: Some(PATCH.into()),
+            turns: vec![TurnSummary {
+                run_id: RunId("r1".into()),
+                turn_count: 1,
+                completed_at: "2026-11-14T10:00:00.000Z".into(),
+            }],
+            selection: Selection::Turn {
+                turn_id: RunId("r1".into()),
+                file_path: None,
+                reveal_request_id: 1,
+            },
             pending: false,
             git_preview: false,
             collapsed: BTreeSet::new(),
@@ -68,22 +81,13 @@ impl Default for Inputs {
 
 /// The client's derivations over the inputs, as `DiffPanelService::watch` composes them.
 pub fn snapshot(inputs: &Inputs) -> DiffPanelSnapshot {
-    let turns = vec![TurnSummary {
-        run_id: RunId("r1".into()),
-        turn_count: 1,
-        completed_at: "2026-11-14T10:00:00.000Z".into(),
-    }];
     let selection = if inputs.git_preview {
         Selection::default()
     } else {
-        Selection::Turn {
-            turn_id: RunId("r1".into()),
-            file_path: None,
-            reveal_request_id: 1,
-        }
+        inputs.selection.clone()
     };
-    let resolved = resolve_selection(&key(), &selection, &turns, None);
-    let patch = inputs.patch.map(Rc::<str>::from);
+    let resolved = resolve_selection(&key(), &selection, &inputs.turns, None);
+    let patch = inputs.patch.as_deref().map(Rc::<str>::from);
     let state = PatchState {
         pending: inputs.pending,
         answered: patch.is_some(),
@@ -100,7 +104,7 @@ pub fn snapshot(inputs: &Inputs) -> DiffPanelSnapshot {
         inputs.thread,
         inputs.repo,
         &resolved,
-        &turns,
+        &inputs.turns,
         &access,
         &state,
         renderable.as_ref(),
@@ -127,7 +131,7 @@ pub fn snapshot(inputs: &Inputs) -> DiffPanelSnapshot {
     };
     DiffPanelSnapshot {
         thread_present: inputs.thread,
-        turns: Rc::new(turns),
+        turns: Rc::new(inputs.turns.clone()),
         view,
         shown_patch: patch.filter(|_| shown.is_some()),
         shown_files: Rc::new(shown_files),
@@ -492,6 +496,78 @@ fn a_turn_diff_shows_its_scope_totals_and_file_headers_at_both_sizes() {
     }
 }
 
+#[component]
+fn CachedCheckpointDiff() -> impl IntoElement {
+    t3_ui::theme::install(&Default::default());
+    let large_patch = |target| {
+        (0..121)
+            .map(|i| format!("diff --git a/{i}.rs b/{i}.rs\n@@ -1 +1 @@\n-old\n+added\n"))
+            .chain(std::iter::once(format!(
+                "diff --git a/{target} b/{target}\n@@ -1 +1 @@\n-old\n+revealed_line\n"
+            )))
+            .collect::<String>()
+    };
+    let mut first = Inputs {
+        patch: Some(large_patch("src/first.rs").into()),
+        ..Inputs::default()
+    };
+    first.turns.insert(
+        0,
+        TurnSummary {
+            run_id: RunId("r2".into()),
+            turn_count: 2,
+            completed_at: "2026-11-14T11:00:00.000Z".into(),
+        },
+    );
+    let mut second = Inputs {
+        patch: Some(large_patch("src/second.rs").into()),
+        selection: Selection::Turn {
+            turn_id: RunId("r2".into()),
+            file_path: Some("src/second.rs".into()),
+            reveal_request_id: 2,
+        },
+        ..first.clone()
+    };
+    first.collapsed = snapshot(&first).file_keys.iter().cloned().collect();
+    second.collapsed = snapshot(&second).file_keys.iter().cloned().collect();
+    let fake = Fake::new(first);
+    let switch = fake.clone();
+    view()
+        .w_full()
+        .h_full()
+        .child(
+            nsh_base::button()
+                .child(text("Show cached checkpoint"))
+                .on_press(move || {
+                    *switch.inputs.borrow_mut() = second.clone();
+                    switch.publish();
+                }),
+        )
+        .child(diff_panel(DiffPanelRuntime(fake), key(), computed(|| true)))
+}
+
+#[test]
+fn checkpoint_reveal_scrolls_on_a_cached_turn_switch_with_equal_totals() {
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = Headless::start(EngineConfig {
+        ui_sets: t3_ui::registries(),
+        viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
+        ..EngineConfig::new(Root::of::<CachedCheckpointDiff>())
+    })
+    .expect("cached checkpoint fixture");
+    app.wait_for("role:button[Diff scope: Turn 1]")
+        .expect("the first checkpoint is selected");
+    app.wait_for("text:0.rs")
+        .expect("the top of the first patch is visible");
+    assert!(!app.screen().shows("revealed_line"));
+    app.press("role:button[Show cached checkpoint]")
+        .expect("select the cached turn");
+    app.wait_for("role:button[Diff scope: Latest turn]")
+        .expect("the new checkpoint is selected");
+    app.wait_for("text:revealed_line")
+        .expect("reveal must wait for the new patch even when its totals match the old patch");
+}
+
 #[test]
 fn the_empty_states_follow_the_web_order() {
     let cases: [(Inputs, &str); 4] = [
@@ -519,7 +595,7 @@ fn the_empty_states_follow_the_web_order() {
         ),
         (
             Inputs {
-                patch: Some(""),
+                patch: Some("".into()),
                 ..Default::default()
             },
             "No net changes in this selection.",

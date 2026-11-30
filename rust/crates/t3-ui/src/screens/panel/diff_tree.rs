@@ -50,10 +50,21 @@ pub fn reveal_diff_file(
     let Some((key, _)) = snapshot.shown_files.iter().find(|(_, p)| p == path) else {
         return false;
     };
+    let Some(api) = diff.api::<DiffViewApi>() else {
+        return false;
+    };
+    let Some(file) = api
+        .files()
+        .into_iter()
+        .find(|file| file.path.as_ref() == path)
+    else {
+        return false;
+    };
     runtime.0.unfold_file(snapshot, key);
-    if let Some(api) = diff.api::<DiffViewApi>() {
-        api.scroll_to_file(path.to_owned());
+    if file.collapsed {
+        api.expand_file(path.to_owned());
     }
+    api.scroll_to_file(path.to_owned());
     true
 }
 

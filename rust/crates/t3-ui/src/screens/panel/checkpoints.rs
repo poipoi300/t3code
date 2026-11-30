@@ -27,6 +27,8 @@ use crate::{
     i18n::{Value, t, tr},
     keys::bindings::{Keybindings, Scope},
     runtime::{Shared, tasks::TaskOwner},
+    screens::palette::palette_controller,
+    state::nav::{Navigator, Route},
     theme::tw,
     ui::{
         button::{ButtonContent, ButtonSize, ButtonVariant, button},
@@ -48,13 +50,21 @@ impl TimelineDiffLinks {
         let host = use_context::<PanelHost>()?;
         let runtime = use_context::<DiffPanelRuntime>()?;
         let owner = TaskOwner::here();
-        if let Some(keys) = use_context::<Keybindings>() {
+        if let Some((keys, nav)) = use_context::<Keybindings>().zip(use_context::<Navigator>()) {
             let key = key.clone();
-            keys.register(Scope::default().command("diff.toggle", move |event| {
-                event.claim();
-                host.apply(&key, Action::Toggle("diff".into()));
-                true
-            }));
+            let route = Route::Thread(key.clone());
+            let palette = palette_controller();
+            keys.register(
+                Scope {
+                    when: Rc::new(move |_| !palette.is_open() && nav.top() == route),
+                    ..Default::default()
+                }
+                .command("diff.toggle", move |event| {
+                    event.claim();
+                    host.apply(&key, Action::Toggle("diff".into()));
+                    true
+                }),
+            );
         }
         Some(Self {
             open: Rc::new(move |turn, path| {
@@ -254,6 +264,7 @@ pub(crate) fn changed_files_card(
                             node,
                             stats.get(&node.id).copied(),
                             depth,
+                            has_folders,
                             open,
                             on_press,
                         )
@@ -286,6 +297,7 @@ fn changed_files_row(
     node: &DiffTreeNode,
     stat: Option<DiffLineStat>,
     depth: usize,
+    has_folders: bool,
     open: bool,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
@@ -297,6 +309,8 @@ fn changed_files_row(
         .child(node.is_directory().then(|| icon_with_class(
             Icon::ChevronRight, if open {"size-3.5 shrink-0 rotate-90"} else {"size-3.5 shrink-0"},
         )))
+        .child((!node.is_directory() && (has_folders || depth > 0))
+            .then(|| view().accessible(false).app_class(tw("size-3.5 shrink-0"))))
         .child(icon_with_class(
             if !node.is_directory() { Icon::File } else if open { Icon::Folder } else { Icon::FolderClosed },
             "size-3.5 shrink-0 text-muted-foreground",
