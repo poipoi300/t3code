@@ -452,6 +452,237 @@ fn sidebar_batch_confirmation_cannot_delete_in_a_reconnected_session() {
 }
 
 #[test]
+fn sidebar_single_delete_confirmation_cannot_delete_in_a_reconnected_session() {
+    delete_confirmation_reconnects(false);
+}
+
+#[test]
+fn sidebar_worktree_confirmation_cancels_on_reconnect() {
+    delete_confirmation_reconnects(true);
+}
+
+fn delete_confirmation_reconnects(worktree: bool) {
+    use futures::{FutureExt, StreamExt};
+
+    let mut h = Harness::new("env");
+    if worktree {
+        enable_worktree_cleanup(&h);
+    }
+    let client = paired(&mut h);
+    let target = key();
+    let service = client.thread_actions();
+    if worktree {
+        let mut snapshot = shell_snapshot(&["t1", "t2"]);
+        snapshot["snapshotSequence"] = json!(2);
+        snapshot["threads"][0]["worktreePath"] = json!("/workspace/worktrees/lane");
+        let session = client.store().snapshot().environments[&target.environment].session;
+        client.store().apply_shell(
+            &target.environment,
+            session,
+            vec![serde_json::from_value(json!({"kind":"snapshot","snapshot":snapshot})).unwrap()],
+        );
+    }
+    let original = client.store().snapshot().environments[&target.environment].session;
+    let watched = Rc::new(std::cell::Cell::new(false));
+    let prompted = watched.clone();
+    let reconnecting = client.clone();
+    service.bind_confirmation(Rc::new(move |message, destructive| {
+        assert!(destructive);
+        let replace = !worktree || message.contains("Delete the worktree too?");
+        let prompted = prompted.clone();
+        let client = reconnecting.clone();
+        async move {
+            if replace {
+                prompted.set(true);
+                let key = key();
+                let mut changes = client.store().subscribe_environment(&key.environment);
+                client.reconnect(&key.environment).await?;
+                let actions = client.thread_actions();
+                while changes.next().await.is_some() {
+                    if client.store().snapshot().environments[&key.environment].session != original
+                        && actions.can_operate(&key)
+                        && actions.thread_shell(&key).is_some()
+                    {
+                        return Ok(true);
+                    }
+                }
+                return Err(ClientError::Disconnected);
+            }
+            Ok(true)
+        }
+        .boxed_local()
+    }));
+    let dispatch = "orchestration.dispatchCommand";
+    script(&h, dispatch, Ok(json!({"sequence": 3})));
+    let result = if worktree {
+        h.run(service.perform_sidebar_batch(vec![target.clone()], "delete".into(), None))
+            .and_then(|report| {
+                assert!(report.completed.is_empty());
+                Err(report
+                    .failed
+                    .into_iter()
+                    .next()
+                    .expect("cancelled target")
+                    .1)
+            })
+    } else {
+        h.run(service.delete_thread(target.clone()))
+    };
+    assert!(watched.get(), "the intended confirmation was reached");
+    assert_ne!(
+        client.store().snapshot().environments[&target.environment].session,
+        original
+    );
+    assert!(matches!(result, Err(ClientError::Cancelled)), "{result:?}");
+    assert!(
+        !h.server()
+            .state
+            .borrow()
+            .rpc_calls
+            .iter()
+            .any(|(method, _)| { method == dispatch || method == "vcs.removeWorktree" })
+    );
+}
+
+fn enable_worktree_cleanup(h: &Harness) {
+    let server = h.server();
+    let mut state = server.state.borrow_mut();
+    state
+        .extra_methods
+        .push(("vcs.removeWorktree", t3_rpc::CallKind::Unary));
+    state.permissions = Some(
+        [
+            "orchestration:read",
+            "orchestration:operate",
+            "source-control:write",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+    );
+}
+
+#[test]
+fn sidebar_worktree_confirmation_refuses_a_moved_worktree() {
+    worktree_confirmation_target_changes(false);
+}
+
+#[test]
+fn sidebar_worktree_confirmation_invalidates_a_batch_when_another_target_disappears() {
+    worktree_confirmation_target_changes(true);
+}
+
+fn worktree_confirmation_target_changes(bulk: bool) {
+    use futures::FutureExt;
+
+    let mut h = Harness::new("env");
+    enable_worktree_cleanup(&h);
+    let client = paired(&mut h);
+    let first = key();
+    let second = ThreadKey {
+        thread: thread("t2"),
+        ..first.clone()
+    };
+    let mut initial = shell_snapshot(&["t1", "t2"]);
+    initial["snapshotSequence"] = json!(2);
+    initial["threads"][0]["worktreePath"] = json!("/workspace/worktrees/lane");
+    let mut changed = initial.clone();
+    changed["snapshotSequence"] = json!(3);
+    if bulk {
+        changed["threads"].as_array_mut().unwrap().pop();
+    } else {
+        changed["threads"][0]["worktreePath"] = json!("/workspace/worktrees/other");
+    }
+    let store = client.store().clone();
+    let environment = first.environment.clone();
+    let session = store.snapshot().environments[&environment].session;
+    let publish = move |snapshot| {
+        store.apply_shell(
+            &environment,
+            session,
+            vec![serde_json::from_value(json!({"kind":"snapshot","snapshot":snapshot})).unwrap()],
+        );
+    };
+    publish(initial);
+    let prompted = Rc::new(std::cell::Cell::new(false));
+    let seen = prompted.clone();
+    let service = client.thread_actions();
+    service.bind_confirmation(Rc::new(move |message, _| {
+        if message.contains("Delete the worktree too?") {
+            seen.set(true);
+            publish(changed.clone());
+        }
+        async { Ok(true) }.boxed_local()
+    }));
+    let dispatch = "orchestration.dispatchCommand";
+    script(&h, dispatch, Ok(json!({"sequence": 4})));
+    script(&h, "vcs.removeWorktree", Ok(serde_json::Value::Null));
+
+    if bulk {
+        let report = h
+            .run(service.perform_sidebar_batch(vec![first, second], "delete".into(), None))
+            .unwrap();
+        assert!(report.completed.is_empty(), "{:?}", report.completed);
+        assert!(matches!(
+            report.failed.as_slice(),
+            [(_, ClientError::Cancelled), ..]
+        ));
+    } else {
+        assert!(matches!(
+            h.run(service.delete_thread(first)),
+            Err(ClientError::Cancelled)
+        ));
+    }
+    assert!(prompted.get(), "the worktree prompt was reached");
+    assert!(
+        !h.server()
+            .state
+            .borrow()
+            .rpc_calls
+            .iter()
+            .any(|(method, _)| { method == dispatch || method == "vcs.removeWorktree" })
+    );
+}
+
+#[test]
+fn sidebar_batch_unpins_a_thread_before_its_pin_is_echoed() {
+    let mut h = Harness::new("env");
+    let client = paired(&mut h);
+    let environment = key().environment;
+    let snapshot = client.store().snapshot();
+    let state = &snapshot.environments[&environment];
+    let mut config = state.config.as_deref().unwrap().clone();
+    config.environment.capabilities.thread_pinning = Some(true);
+    client
+        .store()
+        .set_config(&environment, state.session, config);
+    let service = client.thread_actions();
+    let dispatch = "orchestration.dispatchCommand";
+    script(&h, dispatch, Ok(json!({"sequence": 2})));
+    script(&h, dispatch, Ok(json!({"sequence": 3})));
+    h.run(service.set_thread_pinned(key(), true)).unwrap();
+    assert!(
+        service
+            .thread_shell(&key())
+            .unwrap()
+            .pinned_at
+            .as_ref()
+            .is_some_and(Option::is_some)
+    );
+    let report = h
+        .run(service.perform_sidebar_batch(vec![key()], "unpin".into(), None))
+        .unwrap();
+    assert_eq!(report.completed, [key()], "{:?}", report.failed);
+    assert!(
+        h.server()
+            .state
+            .borrow()
+            .rpc_calls
+            .iter()
+            .any(|(method, input)| { method == dispatch && input["type"] == "thread.unpin" })
+    );
+}
+
+#[test]
 fn sidebar_batch_confirmation_is_invalidated_when_any_target_disappears() {
     use futures::FutureExt;
 

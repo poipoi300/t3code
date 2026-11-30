@@ -86,6 +86,7 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
         key: &ThreadKey,
         row: &OrchestrationV2ThreadShell,
         endpoint: &SessionEndpoint,
+        worktree_is_current: impl Fn() -> bool,
     ) -> Result<Deletion, ClientError> {
         let snapshot = self.runtime.store().snapshot();
         let config = snapshot
@@ -96,7 +97,7 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
             .as_ref()
             .is_some_and(|config| config.shell_thread_families == Some(true));
         let worktree = self
-            .confirm_orphaned_worktree(key, row, endpoint, config.as_deref())
+            .confirm_orphaned_worktree(key, row, endpoint, config.as_deref(), worktree_is_current)
             .await?;
         // The confirmation can sit open while the server adds more side chats.
         let mut deleted = BTreeSet::from([key.clone()]);
@@ -134,6 +135,7 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
         row: &OrchestrationV2ThreadShell,
         endpoint: &SessionEndpoint,
         config: Option<&t3_contracts::server::ServerConfig>,
+        is_current: impl Fn() -> bool,
     ) -> Result<Option<OrphanedWorktree>, ClientError> {
         let project = ProjectKey {
             environment: key.environment.clone(),
@@ -182,12 +184,18 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
         {
             return Ok(None);
         }
+        if !is_current() {
+            return Err(ClientError::Cancelled);
+        }
         let approved = confirm(
             format!("This thread is the only one linked to this worktree:\n{}\n\nDelete the worktree too?",
                 format_worktree_path_for_display(path)),
             true,
-        ).await?;
-        Ok(approved.then_some(OrphanedWorktree {
+        ).await;
+        if !is_current() {
+            return Err(ClientError::Cancelled);
+        }
+        Ok(approved?.then_some(OrphanedWorktree {
             input,
             check_server,
         }))
