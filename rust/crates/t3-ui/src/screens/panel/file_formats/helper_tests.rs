@@ -18,7 +18,7 @@ use super::{
     font::{Raw, Refusal},
     font_fixtures::{composite_font, missing_components_font, subroutine_chain},
     font_work_tests::{fd_array_without_ros, repeated_charstrings},
-    hostile::nested_views,
+    hostile::{generated_chain, nested_views},
     isolate::{Helper, load_font, open_database},
     stop::Stop,
     wire,
@@ -394,6 +394,39 @@ fn a_database_opens_pages_and_survives_the_helper_being_killed() {
     let last = block_on(opened.clone().page(0, 2)).expect("a page after the kill");
     assert_eq!(last.rows.len(), 20);
     assert_ne!(opened.helper().and_then(Worker::pid), Some(before));
+}
+
+/// The page of the generated chain's table, as the viewer asks for it.
+fn chain_page(helper: Helper) -> Result<Vec<Vec<String>>, String> {
+    let opened =
+        Arc::new(block_on(open_database(helper, Arc::new(generated_chain(30)))).expect("opens"));
+    let table = opened
+        .tables
+        .iter()
+        .position(|table| table.name == "x0")
+        .expect("listed");
+    block_on(opened.page(table, 0)).map(|page| page.rows)
+}
+
+#[test]
+fn a_generated_column_chain_is_refused_by_the_helper() {
+    assert_eq!(
+        chain_page(Helper::provided(launcher())),
+        Err("This database is too large or complex to preview.".to_owned())
+    );
+}
+
+#[test]
+fn a_generated_column_chain_pages_without_a_helper() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let _enter = runtime.enter();
+    let missing = Helper::provided(Launcher::new("/nonexistent/helper", [] as [&str; 0]));
+    let rows = chain_page(missing).expect("a page");
+    assert_eq!(rows[0][1..], vec!["[generated column]"; 30]);
+    runtime.shutdown_background();
 }
 
 #[test]

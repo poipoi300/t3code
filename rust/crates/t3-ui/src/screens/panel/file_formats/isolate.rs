@@ -3,11 +3,13 @@
 //! On a desktop host that is a helper process the host kills at the deadline and when the viewer
 //! closes (`helper`, `t3_platform::isolated`): nothing the file does to the parser can outlive
 //! either. Anywhere else (WebAssembly, mobile, or an executable that does not start helpers) the
-//! parse runs in this process, and nothing can interrupt it there, so only what is bounded
-//! without help is parsed: TrueType outlines up to 2 MB, and databases up to 8 MB, which SQLite
-//! stops itself through its progress handler. Everything else is refused with a message that
-//! names the desktop app. The TypeScript reference terminated a web worker; this client has no
-//! worker to terminate, and a size limit alone does not help (the review's fonts are 2 KB).
+//! parse runs in this process, and nothing can kill it there, so only what is bounded without
+//! help is parsed: TrueType outlines up to 2 MB, and databases up to 8 MB. For those, SQLite's
+//! per-connection limits bound what it compiles, the file's generated-column expressions are not
+//! run, and its progress handler stops a statement's loops (`sqlite`). Memory has no limit of
+//! its own there. Everything else is refused with a message that names the desktop app. The
+//! TypeScript reference terminated a web worker; this client has no worker to terminate, and a
+//! size limit alone does not help (the review's fonts are 2 KB).
 
 use std::sync::Arc;
 

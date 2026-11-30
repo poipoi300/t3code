@@ -107,7 +107,7 @@ pub(super) fn handle(
         }
         Some(Request::Open { bytes }) => {
             *database = None;
-            match Database::open(bytes, &stop) {
+            match Database::open_isolated(bytes, &stop) {
                 Ok(opened) => {
                     let reply = wire::open_reply(&Ok(&opened.tables));
                     *database = Some(Arc::new(opened));

@@ -18,6 +18,16 @@ const MAX_CHARS: usize = 1_024;
 pub(super) const MAX_COUNT: usize = 1_000_000;
 /// Progress-handler calls, one per 1,000 VM operations, one statement may spend.
 const WORK_CALLS: u32 = 10_000;
+/// Instructions one statement may compile to. A page needs a few thousand; a file's generated
+/// columns can ask for billions, and compiling polls neither the progress handler nor the
+/// interrupt (review round 3, R3-1: 8 KB for 2 GiB and 3 s).
+const MAX_INSTRUCTIONS: i32 = 1_000_000;
+/// Bytes of one statement, the file's own `CREATE` texts included.
+const MAX_SQL_BYTES: i32 = 1_000_000;
+/// Bytes of one value or row.
+const MAX_VALUE_BYTES: i32 = 50 * 1024 * 1024;
+/// `pragma_table_xinfo.hidden` of a generated column that is computed on every read.
+const VIRTUAL_GENERATED: u8 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum DatabaseError {
@@ -67,9 +77,10 @@ impl From<rusqlite::Error> for DatabaseError {
             {
                 Self::Interrupted
             }
-            // The helper limits SQLite's heap: a file that needs more is not previewed.
+            // The helper's heap limit, or one of the limits `connect` sets: a file that needs
+            // more is not previewed.
             rusqlite::Error::SqliteFailure(failure, _)
-                if failure.code == ErrorCode::OutOfMemory =>
+                if matches!(failure.code, ErrorCode::OutOfMemory | ErrorCode::TooBig) =>
             {
                 Self::TooComplex
             }
@@ -100,11 +111,25 @@ pub(super) struct Page {
 pub(super) struct Database {
     pub tables: Vec<Table>,
     connection: Mutex<Connection>,
+    /// Whether a page computes the file's virtual generated columns.
+    computes_generated: bool,
 }
 
 impl Database {
+    /// Opens for a process that cannot be killed, such as the app's own. Virtual generated
+    /// columns are shown as a placeholder: their expressions come from the file, and one function
+    /// call in them can run for minutes without polling anything.
     pub(super) fn open(bytes: &[u8], stop: &Arc<Stop>) -> Result<Self, DatabaseError> {
         Self::open_within(bytes, stop, WORK_CALLS)
+    }
+
+    /// Opens in the helper process, whose kill bounds anything the file's expressions do.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn open_isolated(bytes: &[u8], stop: &Arc<Stop>) -> Result<Self, DatabaseError> {
+        Self::open(bytes, stop).map(|database| Self {
+            computes_generated: true,
+            ..database
+        })
     }
 
     fn open_within(bytes: &[u8], stop: &Arc<Stop>, calls: u32) -> Result<Self, DatabaseError> {
@@ -117,21 +142,23 @@ impl Database {
             // R2-2). Nothing here compiles a view. Virtual tables would load their module, so
             // they are left out; their shadow tables are ordinary tables and are listed.
             let mut schema = connection.prepare(
-                "SELECT name, sql FROM sqlite_schema
+                "SELECT name, rootpage = 0, sql FROM sqlite_schema
                 WHERE type='table' AND substr(name, 1, 7) != 'sqlite_'
-                  AND sql NOT LIKE 'CREATE VIRTUAL TABLE%'
-                ORDER BY name LIMIT 101",
+                ORDER BY name",
             )?;
-            let names = schema
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        without_rowid(&row.get::<_, String>(1)?),
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            if names.len() > MAX_TABLES {
-                return Err(DatabaseError::TableLimit);
+            let mut rows = schema.query([])?;
+            let mut names = Vec::new();
+            while let Some(row) = rows.next()? {
+                let sql = row.get::<_, String>(2)?;
+                // A virtual table has no b-tree of its own, but SQLite also loads one whose row
+                // claims a root page, so the words it parses decide too.
+                if row.get::<_, bool>(1)? || declares_virtual(&sql) {
+                    continue;
+                }
+                names.push((row.get::<_, String>(0)?, without_rowid(&sql)));
+                if names.len() > MAX_TABLES {
+                    return Err(DatabaseError::TableLimit);
+                }
             }
             names
                 .into_iter()
@@ -158,6 +185,7 @@ impl Database {
         Ok(Self {
             tables,
             connection: Mutex::new(connection),
+            computes_generated: false,
         })
     }
 
@@ -197,22 +225,33 @@ impl Database {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let columns = fields
+        let shown = fields
             .iter()
             .filter(|(_, _, hidden)| *hidden != 1)
             .take(MAX_COLUMNS)
-            .map(|(name, _, _)| name.clone())
             .collect::<Vec<_>>();
-        if columns.is_empty() {
+        if shown.is_empty() {
             return Err(DatabaseError::TableUnavailable);
         }
-        let projections = columns.iter().map(|name| {
-            let field = quote(name);
-            format!(
-                "CASE WHEN typeof({field}) = 'blob' THEN '[blob: ' || length({field}) || ' bytes]' \
-                 ELSE substr(CAST({field} AS TEXT), 1, {MAX_CHARS}) END",
-            )
-        }).collect::<Vec<_>>().join(",");
+        let columns = shown
+            .iter()
+            .map(|(name, _, _)| name.clone())
+            .collect::<Vec<_>>();
+        let projections = shown
+            .iter()
+            .map(|(name, _, hidden)| {
+                if *hidden == VIRTUAL_GENERATED && !self.computes_generated {
+                    return "'[generated column]'".to_owned();
+                }
+                let field = quote(name);
+                format!(
+                    "CASE WHEN typeof({field}) = 'blob' \
+                     THEN '[blob: ' || length({field}) || ' bytes]' \
+                     ELSE substr(CAST({field} AS TEXT), 1, {MAX_CHARS}) END",
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
         let mut primary = fields
             .iter()
             .filter(|(_, key, _)| *key != 0)
@@ -265,29 +304,45 @@ impl Database {
     }
 }
 
+/// The words of SQL text as SQLite reads keywords: runs of ASCII letters, digits and `_`, with
+/// comments skipped and everything else between them taken as a separator.
+fn words(sql: &str) -> impl Iterator<Item = &str> {
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut rest = sql;
+    std::iter::from_fn(move || {
+        loop {
+            if let Some(after) = rest.strip_prefix("--") {
+                rest = after.split_once('\n').map_or("", |(_, next)| next);
+            } else if let Some(after) = rest.strip_prefix("/*") {
+                rest = after.split_once("*/").map_or("", |(_, next)| next);
+            } else {
+                let mut characters = rest.chars();
+                let first = characters.next()?;
+                if !is_word(first) {
+                    rest = characters.as_str();
+                    continue;
+                }
+                let end = rest.find(|c| !is_word(c)).unwrap_or(rest.len());
+                let (word, after) = rest.split_at(end);
+                rest = after;
+                return Some(word);
+            }
+        }
+    })
+}
+
+/// Whether SQLite reads this schema text as `CREATE VIRTUAL TABLE`, however it is spaced.
+fn declares_virtual(sql: &str) -> bool {
+    words(sql)
+        .nth(1)
+        .is_some_and(|word| word.eq_ignore_ascii_case("virtual"))
+}
+
 /// Whether a table's `CREATE TABLE` text ends in `WITHOUT ROWID`. The options follow the last `)`.
 /// A wrong answer only changes the row order, which `page` falls back from when there is no key.
 fn without_rowid(sql: &str) -> bool {
     let tail = sql.rfind(')').map_or(sql, |close| &sql[close + 1..]);
-    let mut words = Vec::new();
-    let mut rest = tail;
-    while !rest.is_empty() {
-        if let Some(after) = rest.strip_prefix("--") {
-            rest = after.split_once('\n').map_or("", |(_, next)| next);
-        } else if let Some(after) = rest.strip_prefix("/*") {
-            rest = after.split_once("*/").map_or("", |(_, next)| next);
-        } else {
-            let end = rest
-                .find(|c: char| c.is_whitespace() || c == ',' || c == '-' || c == '/')
-                .map_or(rest.len(), |at| at.max(1));
-            let word = rest[..end].trim_matches(|c: char| c.is_whitespace() || c == ',');
-            if !word.is_empty() {
-                words.push(word);
-            }
-            rest = &rest[end..];
-        }
-    }
-    words.windows(2).any(|pair| {
+    words(tail).collect::<Vec<_>>().windows(2).any(|pair| {
         pair[0].eq_ignore_ascii_case("without") && pair[1].eq_ignore_ascii_case("rowid")
     })
 }
@@ -328,7 +383,9 @@ pub(super) fn limit_heap(bytes: i64) {
     HEAP_LIMIT.store(bytes, Ordering::Relaxed);
 }
 
-/// Opens a private read-only copy of `bytes` whose work `stop` can interrupt.
+/// Opens a private read-only copy of `bytes` whose work `stop` can interrupt, with limits on
+/// what this connection will parse and compile. There is no memory limit here: SQLite's heap
+/// limits are for the whole process, so only the helper sets one ([`limit_heap`]).
 fn connect(bytes: &[u8], stop: &Arc<Stop>) -> Result<Connection, DatabaseError> {
     let mut connection = Connection::open_in_memory()?;
     let heap = HEAP_LIMIT.load(Ordering::Relaxed);
@@ -339,7 +396,10 @@ fn connect(bytes: &[u8], stop: &Arc<Stop>) -> Result<Connection, DatabaseError> 
     stop.on_cancel(move || handle.interrupt());
     connection.deserialize_read_exact(MAIN_DB, &*without_wal_mode(bytes), bytes.len(), true)?;
     connection.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
-    connection.set_limit(Limit::SQLITE_LIMIT_LENGTH, 50 * 1024 * 1024)?;
+    // Set before anything reads the schema, which these bound too.
+    connection.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES)?;
+    connection.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, MAX_SQL_BYTES)?;
+    connection.set_limit(Limit::SQLITE_LIMIT_VDBE_OP, MAX_INSTRUCTIONS)?;
     Ok(connection)
 }
 
@@ -549,6 +609,120 @@ mod tests {
                 ("shadowed".to_owned(), 0, false),
                 ("shadowed_keyed".to_owned(), 0, true),
             ]
+        );
+    }
+
+    #[test]
+    fn virtual_tables_are_recognised_however_their_schema_text_is_written() {
+        // R3-2.
+        let bytes = super::super::hostile::disguised_virtual_tables();
+        // SQLite itself reads each of them as virtual.
+        let mut oracle = Connection::open_in_memory().expect("memory");
+        oracle
+            .deserialize_read_exact(MAIN_DB, &*bytes, bytes.len(), true)
+            .expect("load");
+        let kinds = oracle
+            .prepare("SELECT name FROM pragma_table_list WHERE type='virtual' AND schema='main' ORDER BY name")
+            .expect("prepare")
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("query")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("names");
+        assert_eq!(kinds, super::super::hostile::DISGUISED);
+
+        let names = listed(&bytes)
+            .into_iter()
+            .map(|(name, ..)| name)
+            .collect::<Vec<_>>();
+        for name in super::super::hostile::DISGUISED {
+            assert!(
+                !names.iter().any(|listed| listed == name),
+                "{name}: {names:?}"
+            );
+        }
+        for name in ["plain", "virtual", "lines_node", "spaced_data"] {
+            assert!(
+                names.iter().any(|listed| listed == name),
+                "{name}: {names:?}"
+            );
+        }
+    }
+
+    /// The first page of the table called `name`, failing instead of hanging.
+    fn first_page(bytes: Vec<u8>, name: &'static str) -> Result<Vec<Vec<String>>, DatabaseError> {
+        finishes(move || {
+            let database = open(&bytes).expect("opens");
+            let at = database
+                .tables
+                .iter()
+                .position(|table| table.name == name)
+                .expect("listed");
+            database.page(at, 0, &forever()).map(|page| page.rows)
+        })
+    }
+
+    #[test]
+    fn a_chain_of_generated_columns_is_not_compiled_in_this_process() {
+        // R3-1: 8 KB that made `prepare` take 3 s and 2 GiB, polling nothing.
+        let rows = first_page(super::super::hostile::generated_chain(30), "x0").expect("a page");
+        assert_eq!(rows[0][0], "1");
+        assert_eq!(rows[0][1..], vec!["[generated column]"; 30]);
+    }
+
+    #[test]
+    fn a_generated_column_that_runs_for_minutes_is_not_run_in_this_process() {
+        let rows = first_page(super::super::hostile::generated_search(), "t").expect("a page");
+        assert_eq!(
+            rows,
+            [[
+                "1",
+                "[generated column]",
+                "[generated column]",
+                "[generated column]"
+            ]]
+        );
+    }
+
+    #[test]
+    fn the_helper_computes_generated_columns() {
+        let database =
+            Database::open_isolated(&super::super::hostile::generated_chain(3), &forever())
+                .expect("opens");
+        assert_eq!(database.tables[1].name, "x0");
+        let page = database.page(1, 0, &forever()).expect("page");
+        assert_eq!(page.rows, [["1", "2", "4", "8"]]);
+    }
+
+    #[test]
+    fn a_statement_that_compiles_past_the_instruction_limit_is_refused() {
+        // 2^20 reads of `a`: about 3 million instructions, which compiles and runs without the
+        // limit.
+        let bytes = super::super::hostile::generated_chain(20);
+        let outcome = finishes(move || {
+            Database::open_isolated(&bytes, &forever())
+                .expect("opens")
+                .page(1, 0, &forever())
+                .map(|page| page.rows)
+        });
+        assert!(
+            matches!(outcome, Err(DatabaseError::TooComplex)),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn a_schema_statement_over_a_megabyte_is_refused() {
+        let bytes = serialized(&format!(
+            "CREATE TABLE t(a CHECK (a != '{}'));",
+            "x".repeat(1_000_000)
+        ));
+        let outcome = open(&bytes).map(|database| database.tables.len());
+        assert!(
+            matches!(
+                outcome,
+                Err(DatabaseError::TooComplex | DatabaseError::Read)
+            ),
+            "{outcome:?}"
         );
     }
 
