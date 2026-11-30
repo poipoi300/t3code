@@ -394,8 +394,15 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
                 ))?;
             let mut hydrated = saved.state().clone();
             if let Some(drafts) = hydrated["draftsByThreadKey"].as_object_mut() {
-                for draft in drafts.values_mut() {
-                    *draft = web_drafts::hydrate_draft(draft);
+                for (key, draft) in drafts {
+                    // A draft storage has not changed since is still the one held here, with the
+                    // records it keeps for undo.
+                    let unchanged = self.baseline.borrow().state()["draftsByThreadKey"].get(key)
+                        == Some(draft);
+                    *draft = match self.baseline_live.borrow()["draftsByThreadKey"].get(key) {
+                        Some(held) if unchanged => held.clone(),
+                        _ => web_drafts::hydrate_draft(draft),
+                    };
                 }
             }
             retain_picked_file_bytes(&mut hydrated, &self.document.borrow());
@@ -484,9 +491,11 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
         let saved = SavedDraftDocument::decode_web(&saved)?;
         let current = self.document.borrow().clone();
         let mut hydrated = saved.state().clone();
+        // What this write stores: the persistence normalizes the drafts it is given.
+        let stored = local.migrate_web("1970-01-01T00:00:00.000Z")?;
         if let Some(drafts) = hydrated["draftsByThreadKey"].as_object_mut() {
             for (key, draft) in drafts {
-                *draft = if local.state()["draftsByThreadKey"].get(key) == Some(draft) {
+                *draft = if stored.state()["draftsByThreadKey"].get(key) == Some(draft) {
                     captured["draftsByThreadKey"][key.as_str()].clone()
                 } else {
                     web_drafts::hydrate_draft(draft)

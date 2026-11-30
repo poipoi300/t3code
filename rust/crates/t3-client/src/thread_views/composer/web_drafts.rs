@@ -3,6 +3,7 @@ use super::super::{
     drafts::web_has_user_content,
     outbox::{strip_inline_attachment_bytes, uploaded_reference},
 };
+use super::web_context::Kind;
 use crate::view_logic::context_references::collect_references;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -854,6 +855,42 @@ pub fn hydrate_image(attachment: &Value) -> Option<HydratedImage> {
         preview_url: data.into(),
     })
 }
+/// Leaves out of storage the records whose chips were deleted. The web drops them from the draft
+/// and keeps them aside for undo; here the draft keeps them for undo, and a stored one would have
+/// [`hydrate_draft`] append its chip again.
+fn drop_records_without_chips(drafts: &mut Map<String, Value>) {
+    let referenced = |draft: &Value| -> BTreeSet<String> {
+        collect_references(draft["prompt"].as_str().unwrap_or_default())
+            .iter()
+            .map(|reference| reference.context_id.to_owned())
+            .collect()
+    };
+    // A question's answer, a draft of its own, may name its thread's review comments.
+    let answered: BTreeSet<String> = drafts
+        .iter()
+        .filter(|(key, _)| key.contains(":question-"))
+        .flat_map(|(_, draft)| referenced(draft))
+        .collect();
+    for draft in drafts.values_mut() {
+        let chips = referenced(draft);
+        for kind in [
+            Kind::Terminal,
+            Kind::Preview,
+            Kind::Review,
+            Kind::Thread,
+            Kind::Environment,
+        ] {
+            let Some(records) = draft.get_mut(kind.field()).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            records.retain(|record| {
+                let id = kind.id(record);
+                chips.contains(&id)
+                    || matches!(kind, Kind::Preview | Kind::Review) && answered.contains(&id)
+            });
+        }
+    }
+}
 pub fn partialize_state(state: &Value, open_previews: &BTreeSet<String>) -> Value {
     let mut result = record(state);
     let mut sessions = record(&state["draftThreadsByThreadKey"]);
@@ -877,6 +914,7 @@ pub fn partialize_state(state: &Value, open_previews: &BTreeSet<String>) -> Valu
         sessions.remove(&key);
         drafts.remove(&key);
     }
+    drop_records_without_chips(&mut drafts);
     for value in drafts.values_mut() {
         if !value.is_object() {
             continue;
