@@ -17,13 +17,14 @@ use crate::{
     platform::{Platform, StorageArea, StorageKey, StorageWrite},
     services::resources::ResourcePolicy,
     thread_views::composer::send::Changes,
-    types::ThreadKey,
+    types::{SyncStatus, ThreadKey},
     view_logic::shell::diff_state::{DiffStore, STORAGE_KEY, Selection},
     workspace::git_panel::GitPanelState,
 };
 use futures::{
     FutureExt, StreamExt,
     future::{Either, LocalBoxFuture},
+    lock::Mutex,
     stream::{LocalBoxStream, SelectAll},
 };
 use std::{
@@ -56,6 +57,7 @@ pub struct DiffPanelState {
     file_tree_open: Cell<bool>,
     hide_test_files: Cell<bool>,
     loaded: Cell<bool>,
+    selection_storage: Mutex<()>,
     comment_sequence: Cell<u64>,
     changes: Changes,
 }
@@ -150,7 +152,11 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
 
     /// Restores the persisted selection and toggles once; entries made before it finished win.
     async fn load(&self) {
-        if self.state().loaded.replace(true) {
+        if self.state().loaded.get() {
+            return;
+        }
+        let _storage = self.state().selection_storage.lock().await;
+        if self.state().loaded.get() {
             return;
         }
         if let Ok(Some(bytes)) = self
@@ -182,6 +188,7 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
                 cell.set(value.payload);
             }
         }
+        self.state().loaded.set(true);
         self.changed();
     }
 
@@ -191,23 +198,29 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
     }
 
     fn save_selection(&self) -> LocalBoxFuture<'static, Result<(), ClientError>> {
-        let platform = self.platform.clone();
-        let encoded = self.store().borrow().encode();
-        async move {
-            let value: serde_json::Value = serde_json::from_str(&encoded?)?;
-            let record = Record::new("diff-panel-state", None, STORAGE_KEY, 2, value);
-            platform
-                .write(
-                    StorageArea::Ordinary,
-                    vec![StorageWrite {
-                        key: storage_key(STORAGE_KEY),
-                        value: Some(serde_json::to_vec(&record)?),
-                    }],
-                )
-                .await?;
-            Ok(())
-        }
-        .boxed_local()
+        let service = self.clone();
+        self.runtime.owned(
+            async move {
+                service.load().await;
+                let _storage = service.state().selection_storage.lock().await;
+                let encoded = service.store().borrow().encode();
+                let value: serde_json::Value = serde_json::from_str(&encoded?)?;
+                let record = Record::new("diff-panel-state", None, STORAGE_KEY, 2, value);
+                service
+                    .platform
+                    .write(
+                        StorageArea::Ordinary,
+                        vec![StorageWrite {
+                            key: storage_key(STORAGE_KEY),
+                            value: Some(serde_json::to_vec(&record)?),
+                        }],
+                    )
+                    .await?;
+                Ok(())
+            }
+            .boxed_local(),
+            || Err(ClientError::Cancelled),
+        )
     }
 
     fn save_toggle(
@@ -247,10 +260,7 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
                 self.store().borrow_mut().select_git(key.clone(), unstaged)
             }
             ScopeAction::Commit(sha) => self.store().borrow_mut().select_commit(key.clone(), sha),
-            ScopeAction::Turn(run) => self
-                .store()
-                .borrow_mut()
-                .select_turn(key.clone(), run, None),
+            ScopeAction::Turn(run) => return self.select_turn(key, run, None),
             ScopeAction::Nothing => return async { Ok(()) }.boxed_local(),
         }
         self.changed();
@@ -524,6 +534,24 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
             .shared_thread(key)
             .map(|thread| ordered_turn_summaries(thread.checkpoints.iter().map(|c| c.as_ref())))
             .unwrap_or_default()
+    }
+
+    fn reconcile_turn(
+        &self,
+        key: &ThreadKey,
+        turns: &[TurnSummary],
+        selection: &Selection,
+    ) -> bool {
+        let Selection::Turn { turn_id, .. } = selection else {
+            return false;
+        };
+        if turns.is_empty() || turns.iter().any(|turn| &turn.run_id == turn_id) {
+            return false;
+        }
+        let run_ids: Vec<_> = turns.iter().map(|turn| turn.run_id.clone()).collect();
+        self.store().borrow_mut().reconcile_turn(key, &run_ids);
+        self.changed();
+        true
     }
 
     /// The thread's checkout: its worktree, else its project's root.
@@ -837,30 +865,44 @@ impl<P: Platform + Clone + 'static> Watch<P> {
         let service = self.service.clone();
         let key = self.key.clone();
         let settings = service.runtime.composer_preferences().snapshot();
-        let selection = service.selection(&key);
+        let mut selection = service.selection(&key);
         let turns = service.turns(&key);
+        let store = service.runtime.store().snapshot();
+        let environment = store.environments.get(&key.environment);
+        let thread = environment.and_then(|env| env.threads.get(&key.thread));
+        let live = thread.filter(|thread| thread.status == SyncStatus::Live);
+        // A missing run in a cached or bounded projection may still exist on the server.
+        if live.is_some_and(|thread| !thread.history.partial())
+            && service.reconcile_turn(&key, &turns, &selection)
+        {
+            selection = service.selection(&key);
+            drop(service.save_selection());
+        }
         let checkout = service.cwd(&key);
         let thread_present = checkout.is_some();
         let ignore_whitespace = service.ignore_whitespace();
-        let git_input = {
-            let resolved = resolve_selection(&key, &selection, &turns, None);
-            service.git_input(&key, &resolved)
-        };
+        let resolved = resolve_selection(&key, &selection, &turns, None);
+        let git_input = service.git_input(&key, &resolved);
         let mut patch = PatchState::default();
         let mut commit_subject = None;
         let mut comparison_head = None;
         let mut source_base = None;
-        let resolved = resolve_selection(&key, &selection, &turns, None);
         match (&resolved.query, &git_input) {
-            (DiffQuery::Checkpoint { from, to }, _) if thread_present => {
+            (DiffQuery::Checkpoint { from, to }, _) if thread_present && let Some(live) = live => {
                 let (from, to) = (*from, *to);
-                let identity = format!("checkpoint:{from}:{to}:{ignore_whitespace}");
+                // Ordinals can be reused after rewind. Scope the query to the live projection
+                // and selected run so the first response cannot belong to the displaced turn.
+                let scope = format!(
+                    "{}:{}:{}",
+                    live.session.0, live.generation, resolved.section_id
+                );
+                let identity = format!("checkpoint:{from}:{to}:{ignore_whitespace}:{scope}");
                 let runtime = service.runtime.clone();
                 let thread = key.clone();
                 self.activate(identity, move || {
                     let ignore = ignore_whitespace.then_some(true);
                     ActiveQuery::Checkpoint(if from == 0 {
-                        runtime.query::<WsOrchestrationV2GetFullThreadDiffRpc>(
+                        runtime.query_scoped::<WsOrchestrationV2GetFullThreadDiffRpc>(
                             &thread.environment,
                             OrchestrationGetFullThreadDiffInput {
                                 thread_id: thread.thread.clone(),
@@ -868,9 +910,10 @@ impl<P: Platform + Clone + 'static> Watch<P> {
                                 ignore_whitespace: ignore,
                             },
                             ResourcePolicy::default(),
+                            Some(&scope),
                         )
                     } else {
-                        runtime.query::<WsOrchestrationV2GetTurnDiffRpc>(
+                        runtime.query_scoped::<WsOrchestrationV2GetTurnDiffRpc>(
                             &thread.environment,
                             OrchestrationGetTurnDiffInput {
                                 from_turn_count: from,
@@ -879,6 +922,7 @@ impl<P: Platform + Clone + 'static> Watch<P> {
                                 ignore_whitespace: ignore,
                             },
                             ResourcePolicy::default(),
+                            Some(&scope),
                         )
                     })
                 });
@@ -892,12 +936,32 @@ impl<P: Platform + Clone + 'static> Watch<P> {
                     self.activate(identity, move || ActiveQuery::Git(lease));
                 }
             }
+            _ if resolved.turn_selected() && live.is_none() => {
+                self.active = None;
+                let connection = environment.and_then(|env| env.connection.as_deref());
+                patch.error = thread.and_then(|thread| thread.error.clone()).or_else(|| {
+                    let connection = connection?;
+                    matches!(
+                        connection.phase,
+                        Phase::Blocked | Phase::Offline | Phase::Available
+                    )
+                    .then(|| {
+                        connection.last_failure.as_ref().map_or_else(
+                            || "This environment is not connected.".into(),
+                            |failure| failure.detail.clone(),
+                        )
+                    })
+                });
+                patch.pending = patch.error.is_none();
+            }
             _ => self.active = None,
         }
         if let Some(Active { query, text, .. }) = self.active.as_mut() {
             match query {
                 ActiveQuery::Checkpoint(lease) => {
-                    let state = lease.resource().snapshot();
+                    let state = lease
+                        .resource()
+                        .snapshot_for_session(live.map(|thread| thread.session));
                     patch.pending =
                         state.loading || (state.value.is_none() && state.error.is_none());
                     patch.answered = state.value.is_some();

@@ -422,7 +422,7 @@ pub fn resolve_body(
     if !is_git_repo && !resolved.is_tool_call() {
         return view(DiffBody::NotGitRepo);
     }
-    if resolved.turn_selected() && turns.is_empty() {
+    if resolved.turn_selected() && turns.is_empty() && !state.pending && state.error.is_none() {
         return view(DiffBody::NoTurns);
     }
     if resolved.is_git() && !access.allowed {
@@ -460,7 +460,7 @@ pub fn resolve_body(
         Some(RenderablePatch::Raw(text)) => DiffBody::Raw(text.clone()),
         None if loading => DiffBody::Loading(if resolved.is_tool_call() {
             LoadingLabel::ToolCall
-        } else if resolved.selected_turn.is_some() {
+        } else if resolved.turn_selected() {
             LoadingLabel::Checkpoint
         } else {
             match resolved.git_scope {

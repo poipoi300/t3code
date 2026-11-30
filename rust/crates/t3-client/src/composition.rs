@@ -1146,7 +1146,7 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
     /// closing window, an app sent to the background) cannot leave it half done: a removal
     /// stopped at the driver's end left the environment's config and session in the store.
     /// `stopped` answers if the runtime itself stops first.
-    fn owned<T: 'static>(
+    pub(crate) fn owned<T: 'static>(
         &self,
         work: LocalBoxFuture<'static, T>,
         stopped: fn() -> T,
@@ -1326,18 +1326,37 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         M::Input: Clone + serde::Serialize,
         M::Output: PartialEq + serde::Serialize + 'static,
     {
-        self.share_query::<M>(environment, &input, policy, |resource| {
+        self.query_scoped::<M>(environment, input, policy, None)
+    }
+
+    pub(crate) fn query_scoped<M>(
+        &self,
+        environment: &EnvironmentId,
+        input: M::Input,
+        policy: ResourcePolicy,
+        scope: Option<&str>,
+    ) -> QueryLease<M::Output>
+    where
+        M: RpcMethod + 'static,
+        M::Input: Clone + serde::Serialize,
+        M::Output: PartialEq + serde::Serialize + 'static,
+    {
+        let mut identity = query_identity::<M>(environment, &input);
+        if let Some(scope) = scope {
+            identity.push('\0');
+            identity.push_str(scope);
+        }
+        self.share_query_by_identity(identity, policy, |resource| {
             let connections = self.query_connections(environment);
             let platform = self.inner.platform.clone();
             let target = environment.clone();
-            let request = input.clone();
             async move {
                 let _ = drive_query::<M, SessionEndpoint, P>(
                     &resource,
                     &platform,
                     target,
                     connections,
-                    request,
+                    input,
                     None,
                     |_| {},
                 )
@@ -1358,8 +1377,16 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
     where
         M::Output: 'static,
     {
-        let identity = query_identity::<M>(environment, input);
-        if let Some(lease) = self.mounted_query::<M::Output>(&identity) {
+        self.share_query_by_identity(query_identity::<M>(environment, input), policy, drive)
+    }
+
+    fn share_query_by_identity<T: 'static>(
+        &self,
+        identity: String,
+        policy: ResourcePolicy,
+        drive: impl FnOnce(Rc<Resource<T>>) -> LocalBoxFuture<'static, ()>,
+    ) -> QueryLease<T> {
+        if let Some(lease) = self.mounted_query(&identity) {
             return lease;
         }
         let resource = Rc::new(Resource::new(policy, Generation(0)));

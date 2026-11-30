@@ -265,3 +265,88 @@ fn an_unserved_diff_method_shows_its_unsupported_reason_not_an_empty_success() {
         }
     );
 }
+
+#[test]
+fn a_removed_turn_falls_back_to_the_latest_and_saves_the_replacement() {
+    use t3_client::view_logic::shell::diff_state::Selection;
+
+    let mut h = Harness::new("env");
+    let c = paired(&mut h);
+    let service = c.diff_panel();
+    h.run(service.select_turn(&key(), RunId("removed".into()), Some("src/a.ts")))
+        .unwrap();
+
+    let (_, _watch) = until(&mut h, service.watch(key()), |s| {
+        s.resolved.scope_label == DiffLabel::LatestTurn
+    });
+    assert_eq!(
+        service.selection(&key()),
+        Selection::Turn {
+            turn_id: RunId("r2".into()),
+            file_path: Some("src/a.ts".into()),
+            reveal_request_id: 1,
+        }
+    );
+
+    let restored = ClientRuntime::new(
+        h.platform.clone(),
+        ClientStore::default(),
+        OrchestrationV2CreationSource::Web,
+        h.spawner(),
+    )
+    .diff_panel();
+    let (_, _watch) = until(&mut h, restored.watch(key()), |_| true);
+    assert_eq!(restored.selection(&key()), service.selection(&key()));
+}
+
+#[test]
+fn reconnect_checks_the_new_checkpoint_before_showing_its_patch() {
+    let mut h = Harness::new("env");
+    let c = paired(&mut h);
+    let service = c.diff_panel();
+    script(
+        &h,
+        "orchestration.getTurnDiff",
+        Ok(json!({"fromTurnCount":1,"toTurnCount":2,"threadId":"t1","diff":PATCH})),
+    );
+    h.run(service.select_turn(&key(), RunId("r2".into()), None))
+        .unwrap();
+    let (_, mut watch) = until(&mut h, service.watch(key()), |s| s.shown_patch.is_some());
+
+    h.server().hang_up();
+    h.settle();
+    let disconnected = h.run(async move { (watch.next().await.unwrap(), watch) });
+    assert!(disconnected.0.shown_patch.is_none());
+
+    let mut snapshot = thread_snapshot("t1");
+    snapshot["projection"]["checkpoints"] =
+        json!([checkpoint("c1", "r1", 1), checkpoint("c3", "r3", 2)]);
+    h.server()
+        .state
+        .borrow_mut()
+        .thread_snapshots
+        .insert("t1".into(), snapshot);
+    script(
+        &h,
+        "orchestration.getTurnDiff",
+        Ok(json!({"fromTurnCount":1,"toTurnCount":2,"threadId":"t1","diff":""})),
+    );
+    h.advance(10_000);
+    let (snapshot, _watch) = until(&mut h, disconnected.1, |s| {
+        s.view.body
+            == DiffBody::Empty {
+                no_net_changes: true,
+            }
+    });
+    assert_eq!(snapshot.resolved.section_id, "turn:r3");
+    assert_eq!(
+        h.server()
+            .state
+            .borrow()
+            .rpc_calls
+            .iter()
+            .filter(|(tag, _)| tag == "orchestration.getTurnDiff")
+            .count(),
+        2
+    );
+}
