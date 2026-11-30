@@ -92,7 +92,15 @@ pub fn rejection(errors: &[Value]) -> ClientError {
     let text =
         |error: &Value, field: &str| error.get(field).and_then(Value::as_str).map(str::to_owned);
     let reason = errors.iter().find_map(|error| {
-        let (message, detail) = (text(error, "message"), text(error, "detail"));
+        let message = text(error, "message").or_else(|| {
+            matches!(
+                error["_tag"].as_str(),
+                Some("ServerSelfUpdateError" | "ServerNpmReleaseError")
+            )
+            .then(|| text(error, "reason"))
+            .flatten()
+        });
+        let detail = text(error, "detail");
         (message.is_some() || detail.is_some()).then_some((message, detail))
     });
     match reason {

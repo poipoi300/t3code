@@ -645,7 +645,9 @@ fn progress_completion_survives_handoff_but_a_protocol_failure_does_not() {
             if transport_loss {
                 assert_eq!(
                     service.state(env()).snapshot().value.as_deref(),
-                    Some(&ServerUpdateState::Idle)
+                    Some(&ServerUpdateState::Succeeded {
+                        target_version: "2".into()
+                    })
                 );
             }
         }

@@ -33,7 +33,7 @@ use futures::{
     future::LocalBoxFuture,
 };
 use serde_json::{Value, json};
-use t3_rpc::{CallKind, Exit, Frame, Handler, HandlerOutput, Request};
+use t3_rpc::{CallKind, Exit, Frame, Handler, HandlerOutput, Request, ResponseStream};
 
 use super::FakePlatform;
 use crate::composition::Spawner;
@@ -69,7 +69,7 @@ impl TerminalStream {
 
 enum ScriptedReply {
     Stream(Vec<Value>),
-    Updates(mpsc::UnboundedReceiver<Value>),
+    Updates(ResponseStream),
     Ready(Result<Value, Value>),
     Deferred(oneshot::Receiver<Result<Value, Value>>),
 }
@@ -87,6 +87,8 @@ struct State {
     calls: Vec<(String, Value)>,
     deferred_reads: BTreeMap<StorageKey, DeferredRead>,
     deferred_socket: Option<oneshot::Receiver<()>>,
+    socket_lifetimes: Vec<oneshot::Sender<()>>,
+    lifecycle_ready: Option<Value>,
     terminal_streams: BTreeMap<TerminalStream, VecDeque<mpsc::UnboundedReceiver<Value>>>,
     sequence: u64,
     signed_in: bool,
@@ -214,14 +216,41 @@ impl FakeEnvironment {
     /// Send wire values to the next subscription while a mounted test is running.
     pub fn stream_updates(&self, method: &str) -> mpsc::UnboundedSender<Value> {
         let (send, receive) = mpsc::unbounded();
+        self.script_stream(method, receive.map(|value| Ok(vec![value])).boxed_local());
+        send
+    }
+
+    /// Send values or a typed server failure on the next subscription.
+    pub fn stream_results(&self, method: &str) -> mpsc::UnboundedSender<Result<Value, Value>> {
+        let (send, receive) = mpsc::unbounded::<Result<Value, Value>>();
+        self.script_stream(
+            method,
+            receive
+                .map(|result| result.map(|value| vec![value]).map_err(Exit::fail))
+                .boxed_local(),
+        );
+        send
+    }
+
+    fn script_stream(&self, method: &str, stream: ResponseStream) {
         self.server
             .state
             .borrow_mut()
             .script
             .entry(method.into())
             .or_default()
-            .push_back(ScriptedReply::Updates(receive));
-        send
+            .push_back(ScriptedReply::Updates(stream));
+    }
+
+    /// Ready frame for lifecycle subscribers on new sockets. Without one the host stays
+    /// pending, as it would before it reaches its readiness barrier.
+    pub fn set_lifecycle_ready(&self, ready: Value) {
+        self.server.state.borrow_mut().lifecycle_ready = Some(ready);
+    }
+
+    /// Simulate the host dropping its transport while the client's normal reconnect runs.
+    pub fn disconnect_sockets(&self) {
+        self.server.state.borrow_mut().socket_lifetimes.clear();
     }
 
     /// Holds the next ordinary storage read of this key until the test supplies a result.
@@ -563,10 +592,19 @@ impl Platform for EnvironmentPlatform {
             }
             let (to_server, server_incoming) = mpsc::unbounded::<Frame>();
             let (server_outgoing, from_server) = mpsc::unbounded::<Frame>();
-            let handler = FakeHandler {
-                server: Rc::downgrade(&server),
+            let (socket_lifetime, closed) = oneshot::channel();
+            let (handler, methods) = {
+                let mut state = server.state.borrow_mut();
+                state
+                    .socket_lifetimes
+                    .retain(|socket| !socket.is_canceled());
+                state.socket_lifetimes.push(socket_lifetime);
+                let handler = FakeHandler {
+                    server: Rc::downgrade(&server),
+                    lifecycle_ready: state.lifecycle_ready.clone(),
+                };
+                (handler, state.methods.clone())
             };
-            let methods = server.state.borrow().methods.clone();
             let serve = async move {
                 let mut rpc = t3_rpc::AsyncServer::new(
                     server_outgoing.sink_map_err(|error| error.to_string()),
@@ -607,7 +645,11 @@ impl Platform for EnvironmentPlatform {
                 }
                 let _ = rpc.run().await;
             };
-            (server.spawn)(serve.boxed_local());
+            (server.spawn)(
+                futures::future::select(serve.boxed_local(), closed)
+                    .map(|_| ())
+                    .boxed_local(),
+            );
             Ok(Box::new(Socket {
                 to_server: Some(to_server),
                 from_server,
@@ -679,6 +721,7 @@ impl WebSocket for Socket {
 
 struct FakeHandler {
     server: Weak<Server>,
+    lifecycle_ready: Option<Value>,
 }
 
 /// Answers `items`, then stays open.
@@ -733,7 +776,7 @@ impl Handler for FakeHandler {
         match scripted {
             Some(ScriptedReply::Stream(items)) => return live(items),
             Some(ScriptedReply::Updates(frames)) => {
-                return HandlerOutput::Stream(frames.map(|frame| Ok(vec![frame])).boxed_local());
+                return HandlerOutput::Stream(frames);
             }
             Some(ScriptedReply::Ready(answer)) => return unary(answer),
             Some(ScriptedReply::Deferred(reply)) => {
@@ -795,6 +838,11 @@ impl Handler for FakeHandler {
             unary(Ok(config()))
         } else if tag == WsServerProbeRpc::TAG {
             unary(Ok(json!({})))
+        } else if tag == WsSubscribeServerLifecycleRpc::TAG {
+            self.lifecycle_ready.as_ref().map_or_else(
+                || HandlerOutput::Stream(futures::stream::pending().boxed_local()),
+                |ready| live(vec![ready.clone()]),
+            )
         } else if tag == WsSubscribeServerConfigRpc::TAG {
             live(vec![
                 json!({"version":1,"type":"snapshot","config":config()}),

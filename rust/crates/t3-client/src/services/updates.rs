@@ -29,6 +29,9 @@ pub enum ServerUpdateState {
         from_version: String,
         target_version: String,
     },
+    Succeeded {
+        target_version: String,
+    },
     Failed {
         stage: ServerUpdateStage,
         from_version: String,
@@ -114,16 +117,14 @@ pub fn validate_update_ready(
     {
         return Ok(());
     }
+    if let Some(reason) = outcome.and_then(|outcome| outcome.reason.as_ref()) {
+        return Err(ClientError::Rejected {
+            message: reason.0.clone(),
+            detail: None,
+        });
+    }
     Err(ClientError::InvalidPayload(
-        outcome
-            .and_then(|outcome| outcome.reason.as_ref())
-            .map_or_else(
-                || {
-                    "The service launcher resumed without committing the requested server version."
-                        .into()
-                },
-                |reason| reason.0.clone(),
-            ),
+        "The service launcher resumed without committing the requested server version.".into(),
     ))
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,7 +209,10 @@ pub trait UpdateHost {
     fn retry_now(&self) -> LocalBoxFuture<'_, Result<(), ClientError>>;
 }
 pub fn legacy_handoff(error: &ClientError) -> bool {
-    matches!(error, ClientError::Disconnected | ClientError::Cancelled)
+    matches!(
+        error,
+        ClientError::Disconnected | ClientError::DeliveryUnknown | ClientError::Cancelled
+    )
 }
 fn resume_timeout(target: &str) -> ClientError {
     ClientError::InvalidPayload(format!(
@@ -367,6 +371,15 @@ impl ServerUpdateService {
             })
             .clone()
     }
+    pub fn dismiss_result(&self, environment: &EnvironmentId) {
+        let state = self.state(environment.clone());
+        if matches!(
+            state.snapshot().value.as_deref(),
+            Some(ServerUpdateState::Succeeded { .. } | ServerUpdateState::Failed { .. })
+        ) {
+            set_update_state(&state, ServerUpdateState::Idle);
+        }
+    }
     pub async fn run(
         &self,
         environment: EnvironmentId,
@@ -383,7 +396,10 @@ impl ServerUpdateService {
             .clone();
         let state = self.state(environment);
         let session = host.session()?;
-        let _lock = lock.lock().await;
+        let _lock = lock.try_lock().ok_or_else(|| ClientError::Rejected {
+            message: "A server update is already in progress.".into(),
+            detail: None,
+        })?;
         if state.is_closed() {
             return Err(ClientError::Cancelled);
         }
@@ -419,16 +435,18 @@ impl ServerUpdateService {
                 .as_ref()
                 .filter(|(generation, _)| *generation == session.generation)
                 .map(|(_, at)| at.as_str());
+            let can_resume = matches!(
+                session.method,
+                ServerSelfUpdateMethod::BootService | ServerSelfUpdateMethod::Respawn
+            );
+            let mut lost_reply = false;
             let result = if session.progress {
                 let mut stream = host.progress(session.generation, input.clone());
                 let mut terminal = None;
-                let mut received_progress = false;
                 let mut error = None;
                 while let Some(event) = stream.next().await {
                     match event {
                         Ok(event) => {
-                            received_progress |=
-                                matches!(event, ServerSelfUpdateProgressEvent::Progress(_));
                             let next = update_state_for_progress(&from, &target, &event);
                             if let ServerUpdateState::Running {
                                 stage: next_stage, ..
@@ -451,16 +469,12 @@ impl ServerUpdateService {
                     if !legacy_handoff(&failure) {
                         return Err(failure);
                     }
+                    lost_reply = terminal.is_none();
                     UpdateStreamEnd::TransportHandoff
                 } else {
                     UpdateStreamEnd::Complete
                 };
-                let accepted = (received_progress
-                    && matches!(
-                        session.method,
-                        ServerSelfUpdateMethod::BootService | ServerSelfUpdateMethod::Respawn
-                    ))
-                .then(|| ServerSelfUpdateResult {
+                let accepted = can_resume.then(|| ServerSelfUpdateResult {
                     target_version: input.target_version.clone(),
                     method: session.method.clone(),
                     update_id: None,
@@ -470,14 +484,8 @@ impl ServerUpdateService {
             } else {
                 match host.update(session.generation, input).await {
                     Ok(result) => result,
-                    Err(error)
-                        if legacy_handoff(&error)
-                            && matches!(
-                                session.method,
-                                ServerSelfUpdateMethod::BootService
-                                    | ServerSelfUpdateMethod::Respawn
-                            ) =>
-                    {
+                    Err(error) if legacy_handoff(&error) && can_resume => {
+                        lost_reply = true;
                         ServerSelfUpdateResult {
                             target_version: t3_contracts::base_schemas::TrimmedNonEmptyString(
                                 target.clone(),
@@ -534,7 +542,11 @@ impl ServerUpdateService {
                 {
                     wait_for_desktop_update_target(host, platform, &result, accepted_at).await?
                 } else {
-                    next_ready(host, platform, &result, accepted_at).await?
+                    match next_ready(host, platform, &result, accepted_at).await {
+                        Ok(ready) => ready,
+                        Err(_) if lost_reply => return Err(ClientError::DeliveryUnknown),
+                        Err(error) => return Err(error),
+                    }
                 };
                 validate_update_ready(&result, &ready)?;
                 Ok(result)
@@ -552,9 +564,10 @@ impl ServerUpdateService {
         })
         .await;
         let next = match &operation {
-            Ok(_) | Err(ClientError::Cancelled | ClientError::SessionChanged) => {
-                ServerUpdateState::Idle
-            }
+            Ok(result) => ServerUpdateState::Succeeded {
+                target_version: result.target_version.0.clone(),
+            },
+            Err(ClientError::Cancelled | ClientError::SessionChanged) => ServerUpdateState::Idle,
             Err(error) => ServerUpdateState::Failed {
                 stage,
                 from_version: from,
