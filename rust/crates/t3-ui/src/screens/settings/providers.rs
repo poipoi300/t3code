@@ -11,7 +11,8 @@ use t3_client::{
     platform::Platform,
     services::{
         providers::{
-            ProviderSettings, ProviderSettingsRow, ProviderStatusTone, provider_driver_allowed,
+            ProviderConfirmation, ProviderConfirmationTarget, ProviderSettings,
+            ProviderSettingsRow, ProviderStatusTone, provider_driver_allowed,
             provider_override_patch, provider_settings_rows, provider_settings_status,
         },
         settings::{scope::ScopeKind, scoped::SettingsPatch, service::SettingsScopeView},
@@ -92,6 +93,8 @@ type States<T> = LocalBoxStream<'static, Result<T, ClientError>>;
 type Request<I, T = ()> = Rc<dyn Fn(EnvironmentId, I) -> Call<T>>;
 type Follow<T> = Rc<dyn Fn(&EnvironmentId, ProviderSetupInput) -> States<T>>;
 type Grants = Rc<dyn Fn(&EnvironmentId, Scope) -> bool>;
+type BindConfirmation =
+    Rc<dyn Fn(&EnvironmentId, ProviderConfirmationTarget) -> ProviderConfirmation>;
 type OpenSetupTerminal = Rc<
     dyn Fn(
         &SetupTerminal,
@@ -101,6 +104,7 @@ type OpenSetupTerminal = Rc<
 #[derive(Clone)]
 pub(super) struct Services {
     grants: Grants,
+    confirmation: BindConfirmation,
     command: Request<Command>,
     auth: Request<AuthCommand, ProviderAuthState>,
     install: Request<InstallCommand, ProviderInstallState>,
@@ -118,6 +122,7 @@ impl Services {
     pub(super) fn new<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> Self {
         let settings = ProviderSettings::new(client);
         let grants = settings.clone();
+        let confirmation = settings.clone();
         let commands = settings.clone();
         let client_settings = client.settings();
         let first_run = client.first_run();
@@ -131,6 +136,9 @@ impl Services {
         let import_session = settings.clone();
         Self {
             grants: Rc::new(move |environment, scope| grants.grants(environment, scope)),
+            confirmation: Rc::new(move |environment, target| {
+                confirmation.bind_confirmation(environment, target)
+            }),
             command: Rc::new(move |environment, command| {
                 let settings = commands.clone();
                 let client_settings = client_settings.clone();
@@ -238,6 +246,7 @@ impl Services {
 #[derive(Clone)]
 struct Page {
     services: Services,
+    context: SettingsContext,
     tasks: TaskOwner,
     selected: Signal<Option<ProviderInstanceId>>,
     refreshing: Signal<bool>,
@@ -245,6 +254,14 @@ struct Page {
 }
 
 impl Page {
+    fn spawn_action(&self, confirmed: bool, task: impl std::future::Future<Output = ()> + 'static) {
+        if confirmed {
+            self.context.spawn(task);
+        } else {
+            self.tasks.spawn(task);
+        }
+    }
+
     fn request(&self, env: EnvironmentId, command: Command, error: &'static str) {
         let future = (self.services.command)(env, command);
         self.tasks.spawn(async move {
@@ -256,6 +273,9 @@ impl Page {
 }
 
 fn show_error(title: &'static str, error: ClientError) {
+    if crate::ui::toast::report_session_refusal(&error) {
+        return;
+    }
     toast_manager().add(ToastOptions {
         variant: Variant::Error,
         title: Text::from(title),
@@ -287,6 +307,7 @@ pub fn screen() -> AnyElement {
     let page = services.map(|services| {
         Rc::new(Page {
             services,
+            context,
             tasks: TaskOwner::here(),
             selected: signal(None),
             refreshing: signal(false),
@@ -1040,8 +1061,16 @@ fn instance_info(
                     if let Some(confirmation) = request_confirm_dialog(message, Some(options)) {
                         let (page, env, id, cleanup) =
                             (page.clone(), env.clone(), id.clone(), cleanup.clone());
-                        page.tasks.spawn(async move {
+                        let bound = (page.services.confirmation)(
+                            &env,
+                            ProviderConfirmationTarget::Instance(id.clone()),
+                        );
+                        page.context.spawn(async move {
                             if confirmation.await {
+                                if let Err(error) = bound.check() {
+                                    show_error("Could not update provider instance", error);
+                                    return;
+                                }
                                 if let Err(error) = (page.services.command)(
                                     env.clone(),
                                     Command::Instance(ProviderInstanceMutation::Remove {
@@ -1053,6 +1082,12 @@ fn instance_info(
                                     show_error("Could not update provider instance", error);
                                 } else {
                                     let _ = page.selected.try_set(None);
+                                    if cleanup.is_some()
+                                        && let Err(error) = bound.check_session()
+                                    {
+                                        crate::ui::toast::report_session_refusal(&error);
+                                        return;
+                                    }
                                     if let Some(input) = cleanup
                                         && let Err(error) = (page.services.command)(
                                             env,
@@ -1472,12 +1507,24 @@ impl Account {
         self.pending.set(true);
         self.error.set(None);
         let account = self.clone();
-        self.page.tasks.spawn(async move {
-            if let Some(confirmation) = confirmation
-                && !confirmation.await
-            {
-                let _ = account.pending.try_set(false);
-                return;
+        let confirmed = confirmation.map(|answer| {
+            let binding = (self.page.services.confirmation)(
+                &self.env,
+                ProviderConfirmationTarget::Instance(self.target.instance_id.clone()),
+            );
+            (answer, binding)
+        });
+        self.page.spawn_action(confirmed.is_some(), async move {
+            if let Some((answer, binding)) = confirmed {
+                if !answer.await {
+                    let _ = account.pending.try_set(false);
+                    return;
+                }
+                if let Err(error) = binding.check() {
+                    crate::ui::toast::report_session_refusal(&error);
+                    let _ = account.pending.try_set(false);
+                    return;
+                }
             }
             match (account.page.services.auth)(account.env.clone(), command).await {
                 Ok(value) => {
@@ -1840,6 +1887,7 @@ fn install_row(
     let pending = signal(false);
     let query_error = signal(None::<String>);
     let request_error = signal(None::<String>);
+    let instance = target.instance_id.clone();
     let mut events = (page.services.install_state)(&env, target.clone());
     watch(async move {
         while let Some(event) = events.next().await {
@@ -1860,25 +1908,35 @@ fn install_row(
             pending.set(true);
             request_error.set(None);
             let (page, env) = (page.clone(), env.clone());
-            page.tasks.spawn({
-                let call = page.services.install.clone();
-                async move {
-                    if let Some(confirmation) = confirmation
-                        && !confirmation.await
-                    {
+            let call = page.services.install.clone();
+            let confirmed = confirmation.map(|answer| {
+                let binding = (page.services.confirmation)(
+                    &env,
+                    ProviderConfirmationTarget::Instance(instance.clone()),
+                );
+                (answer, binding)
+            });
+            page.spawn_action(confirmed.is_some(), async move {
+                if let Some((answer, binding)) = confirmed {
+                    if !answer.await {
                         let _ = pending.try_set(false);
                         return;
                     }
-                    match call(env, op).await {
-                        Ok(result) => {
-                            let _ = state.try_set(Some(result));
-                        }
-                        Err(reason) => {
-                            let _ = request_error.try_set(Some(reason.to_string()));
-                        }
+                    if let Err(error) = binding.check() {
+                        crate::ui::toast::report_session_refusal(&error);
+                        let _ = pending.try_set(false);
+                        return;
                     }
-                    let _ = pending.try_set(false);
                 }
+                match call(env, op).await {
+                    Ok(result) => {
+                        let _ = state.try_set(Some(result));
+                    }
+                    Err(reason) => {
+                        let _ = request_error.try_set(Some(reason.to_string()));
+                    }
+                }
+                let _ = pending.try_set(false);
             });
         },
     );
@@ -2373,8 +2431,16 @@ fn usage_source_rows(
                         }),
                     ) {
                         let (page, env, id) = (page.clone(), env.clone(), id.clone());
-                        page.tasks.spawn(async move {
+                        let bound = (page.services.confirmation)(
+                            &env,
+                            ProviderConfirmationTarget::UsageLimitSource(id.clone()),
+                        );
+                        page.context.spawn(async move {
                             if confirmation.await {
+                                if let Err(error) = bound.check() {
+                                    show_error("Could not update usage providers", error);
+                                    return;
+                                }
                                 let patch = SettingsPatch::from_iter([(
                                     "usageLimitSources".into(),
                                     json!({id.0: null}),
@@ -2764,8 +2830,24 @@ fn acp_sessions(
                                 }
                                 subject.pending.set(true);
                                 let (s, session_id) = (subject.clone(), session.session_id.clone());
-                                subject.page.tasks.spawn(async move {
+                                let bound = (s.page.services.confirmation)(
+                                    &s.env,
+                                    ProviderConfirmationTarget::Instance(s.instance.clone()),
+                                );
+                                subject.page.context.spawn(async move {
                                     if confirmation.await {
+                                        let current = s.project.try_get().flatten().as_ref()
+                                            == Some(&project_id)
+                                            && s.result.try_get().flatten().is_some_and(|list| {
+                                                list.sessions
+                                                    .iter()
+                                                    .any(|session| session.session_id == session_id)
+                                            });
+                                        if !current || bound.check().is_err() {
+                                            crate::ui::toast::show_session_refusal();
+                                            let _ = s.pending.try_set(false);
+                                            return;
+                                        }
                                         let command =
                                             Command::DeleteSession(AcpRegistryDeleteSessionInput {
                                                 instance_id: s.instance.clone(),

@@ -227,6 +227,31 @@ pub fn device_tool_update_policy(tools: Option<&DeviceToolVersions>) -> &'static
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub enum ProviderConfirmationTarget {
+    Instance(ProviderInstanceId),
+    UsageLimitSource(t3_contracts::usage_limit_source_id::UsageLimitSourceId),
+}
+
+#[derive(PartialEq)]
+enum ProviderConfirmationState {
+    Instance(Option<ProviderInstanceConfig>, Option<ProviderDriverKind>),
+    UsageLimitSource(t3_contracts::settings::UsageLimitSourceConfig),
+}
+
+pub struct ProviderConfirmation(Box<dyn Fn(bool) -> Result<(), ClientError>>);
+
+impl ProviderConfirmation {
+    pub fn check(&self) -> Result<(), ClientError> {
+        (self.0)(true)
+    }
+
+    /// Cleanup of an accepted removal can proceed after its target has been deleted.
+    pub fn check_session(&self) -> Result<(), ClientError> {
+        (self.0)(false)
+    }
+}
+
 /// Provider settings operations target one environment. The live config subscription supplies
 /// the rows and observes committed settings changes.
 #[derive(Clone)]
@@ -235,6 +260,51 @@ pub struct ProviderSettings<P: Platform + Clone + 'static>(ClientRuntime<P>);
 impl<P: Platform + Clone + 'static> ProviderSettings<P> {
     pub fn new(client: &ClientRuntime<P>) -> Self {
         Self(client.clone())
+    }
+
+    pub fn bind_confirmation(
+        &self,
+        environment: &EnvironmentId,
+        target: ProviderConfirmationTarget,
+    ) -> ProviderConfirmation {
+        let state = self.confirmation_state(environment, &target);
+        let binding = self.0.bind_action(environment, target.clone());
+        let settings = self.clone();
+        let environment = environment.clone();
+        ProviderConfirmation(Box::new(move |validate_target| {
+            let binding = binding.as_ref().map_err(|_| ClientError::SessionChanged)?;
+            let matches = !validate_target
+                || (state.is_some() && settings.confirmation_state(&environment, &target) == state);
+            binding.check(&settings.0, matches.then_some(&target))
+        }))
+    }
+
+    fn confirmation_state(
+        &self,
+        environment: &EnvironmentId,
+        target: &ProviderConfirmationTarget,
+    ) -> Option<ProviderConfirmationState> {
+        let snapshot = self.0.store().snapshot();
+        let config = snapshot.environments.get(environment)?.config.as_ref()?;
+        match target {
+            ProviderConfirmationTarget::Instance(id) => {
+                let instance = config.settings.provider_instances.get(id).cloned();
+                let reported = config
+                    .providers
+                    .0
+                    .iter()
+                    .find(|provider| provider.instance_id == *id)
+                    .map(|provider| provider.driver.clone());
+                (instance.is_some() || reported.is_some())
+                    .then_some(ProviderConfirmationState::Instance(instance, reported))
+            }
+            ProviderConfirmationTarget::UsageLimitSource(id) => config
+                .settings
+                .usage_limit_sources
+                .get(id)
+                .cloned()
+                .map(ProviderConfirmationState::UsageLimitSource),
+        }
     }
 
     fn session(&self, environment: &EnvironmentId) -> Result<SessionEndpoint, ClientError> {
@@ -307,8 +377,13 @@ impl<P: Platform + Clone + 'static> ProviderSettings<P> {
             .ok_or(ClientError::Disconnected)?
             .settings;
         if settings.favorites.is_none() || settings.provider_model_preferences.is_none() {
+            let binding = self.0.bind_action(environment, ())?;
             let preferences = self.0.composer_preferences();
-            preferences.load().await?;
+            let loaded = preferences.load().await;
+            binding
+                .check(&self.0, Some(&()))
+                .map_err(|_| ClientError::Cancelled)?;
+            loaded?;
             let legacy = preferences.snapshot();
             let mut migration = SettingsPatch::default();
             if settings.favorites.is_none() && !legacy.favorites.is_empty() {
@@ -1007,6 +1082,51 @@ mod provider_settings_tests {
                 ready.next().await.expect("config publication");
             }
             check(ProviderSettings::new(&client), environment, server).await;
+        });
+    }
+
+    #[test]
+    fn model_preferences_cancel_if_the_session_changes_during_device_read() {
+        use crate::platform::StorageKey;
+        use futures::{FutureExt, StreamExt};
+
+        with_paired_provider(&["settings:write"], |settings, id, server| {
+            async move {
+                let client = &settings.0;
+                let snapshot = client.store().snapshot();
+                let environment = &snapshot.environments[&id];
+                let original = environment.session;
+                let mut config = environment.config.as_deref().expect("live config").clone();
+                config.settings.favorites = None;
+                config.settings.provider_model_preferences = None;
+                assert!(client.store().set_config(&id, original, config));
+                let read = server.defer_read(StorageKey::new(
+                    "client-settings",
+                    None,
+                    "t3code:client-settings:v1",
+                ));
+                let patch = SettingsPatch::from_iter([("favorites".to_owned(), json!([]))]);
+                let mut update = std::pin::pin!(settings.update_model_preferences(&id, patch));
+                assert!(futures::poll!(update.as_mut()).is_pending());
+                let mut changes = client.store().subscribe_environment(&id);
+                client.reconnect(&id).await.expect("reconnect");
+                while client
+                    .client(&id)
+                    .and_then(|client| client.live_store_endpoint())
+                    .is_none_or(|(generation, _)| generation == original)
+                {
+                    changes.next().await.expect("replacement live session");
+                }
+                read.send(None).expect("the preferences read is pending");
+
+                let outcome = update.await;
+                assert!(server.calls("server.updateSettings").is_empty());
+                assert!(
+                    matches!(outcome, Err(ClientError::Cancelled)),
+                    "{outcome:?}"
+                );
+            }
+            .boxed_local()
         });
     }
 

@@ -321,6 +321,35 @@ fn Providers(props: ProvidersFixture) -> impl IntoElement {
         }
         assert!(store.set_config(&id, environment.session, config));
     });
+    let reconnected = signal(false);
+    if props.scenario == "reconnect-confirmation" {
+        let runtime = client.clone();
+        let spawn = spawner.clone();
+        on_key("ctrl+shift+r", move |_| {
+            let runtime = runtime.clone();
+            spawn(
+                async move {
+                    let id = EnvironmentId("provider-machine".into());
+                    let mut changes = runtime.store().subscribe_environment(&id);
+                    let prior = runtime.store().snapshot().environments[&id].session;
+                    runtime.reconnect(&id).await.expect("reconnect");
+                    while changes.next().await.is_some() {
+                        let snapshot = runtime.store().snapshot();
+                        if snapshot.environments[&id].session != prior
+                            && runtime
+                                .client(&id)
+                                .and_then(|client| client.session())
+                                .is_some()
+                        {
+                            reconnected.set(true);
+                            break;
+                        }
+                    }
+                }
+                .boxed_local(),
+            );
+        });
+    }
     let pairing = client.pair(server.pairing());
     let connecting = client.clone();
     let legacy = props.scenario == "model-prefs";
@@ -373,6 +402,13 @@ fn Providers(props: ProvidersFixture) -> impl IntoElement {
             .flex_1()
             .child(untracked(|| {
                 shell::screen_for(SettingsPage::Providers, &client)
+            }))
+            .child(text(move || {
+                if reconnected.get() {
+                    "Provider environment reconnected"
+                } else {
+                    ""
+                }
             }))
             .child(t3_ui::ui::confirm::confirm_dialog_host()),
         t3_ui::ui::toast::Position::TopRight,
@@ -1023,6 +1059,27 @@ fn project_provider_toggle_and_reset_write_overrides() {
         requests[1]["patch"]["projectSettingsOverrides"],
         json!({"project":null})
     );
+}
+
+#[test]
+fn provider_reset_refuses_the_replacement_session() {
+    let (mut app, probe) = start_scenario(
+        1280.0,
+        nsh_core::platform::Idiom::Desktop,
+        "reconnect-confirmation",
+    );
+    app.wait_for("role:button[Reset provider settings]")
+        .unwrap();
+    app.press("role:button[Reset provider settings]").unwrap();
+    app.wait_for("role:button[Confirm]").unwrap();
+    app.press_key("ctrl+shift+r").unwrap();
+    app.wait_for("Provider environment reconnected").unwrap();
+    app.press("role:button[Confirm]").unwrap();
+
+    assert!(calls(&mut app, &probe, "server.updateSettings").is_empty());
+    assert!(!app.screen().shows("Could not update provider instance"));
+    app.wait_for("Connection or selection changed. Review and try again.")
+        .expect("an informational refusal");
 }
 
 #[test]
