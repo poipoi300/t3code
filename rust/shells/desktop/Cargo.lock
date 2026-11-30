@@ -4680,6 +4680,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "t3-contracts",
+ "t3-i18n",
  "t3-rpc",
  "t3-shared",
  "thiserror 2.0.21",

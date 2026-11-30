@@ -487,40 +487,12 @@ pub(crate) fn context_compaction_token_counts(item: &Value) -> Option<(String, S
     }
     let before = item["beforeTokenCount"].as_f64()?;
     let after = item["afterTokenCount"].as_f64()?;
-    Some((format_tokens(before), format_tokens(after)))
+    Some((
+        t3_i18n::display::format_tokens(before),
+        t3_i18n::display::format_tokens(after),
+    ))
 }
 
-fn format_tokens(n: f64) -> String {
-    let rounded = (n + 0.5).floor();
-    if rounded.abs() < 1000. {
-        return format!("{rounded:.0}");
-    }
-    let trim = |n: f64| {
-        let p = if n.abs() < 10. {
-            2
-        } else if n.abs() < 100. {
-            1
-        } else {
-            0
-        };
-        let text = format!("{n:.p$}");
-        if text
-            .split_once('.')
-            .is_some_and(|(_, f)| f.bytes().all(|b| b == b'0'))
-        {
-            text.split('.').next().unwrap_or_default().to_owned()
-        } else {
-            text
-        }
-    };
-    let mut scaled = n / 1000.;
-    let mut unit = 0;
-    while trim(scaled).parse::<f64>().unwrap_or_default().abs() >= 1000. && unit < 3 {
-        scaled /= 1000.;
-        unit += 1;
-    }
-    format!("{}{}", trim(scaled), ["K", "M", "B", "T"][unit])
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,6 +506,18 @@ mod tests {
                 "afterTokenCount": 19_000,
             })),
             "Context compacted 899K → 19K tokens"
+        );
+    }
+
+    #[test]
+    fn compaction_label_rounds_token_count_ties_like_typescript() {
+        assert_eq!(
+            context_compaction_label(&serde_json::json!({
+                "status": "completed",
+                "beforeTokenCount": 100_500,
+                "afterTokenCount": 102_500,
+            })),
+            "Context compacted 101K → 103K tokens"
         );
     }
 }

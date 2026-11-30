@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 t3-contracts = { path = "../t3-contracts" }
+t3-i18n = { path = "../t3-i18n", default-features = false }
 t3-rpc = { path = "../t3-rpc" }
 t3-shared = { path = "../t3-shared" }
 serde = { version = "1", features = ["derive", "rc"] }
