@@ -95,6 +95,7 @@ impl<R: AsyncRead + Unpin + Send + 'static> Document<R> {
 }
 
 /// Read at most `prefix_window` bytes of `reader`, which holds `size` bytes, and splice the bootstraps in.
+/// Fails if the file ends inside the window, short of `size`: the declared length would be wrong.
 pub(super) async fn prepare<R: AsyncRead + Unpin>(
     mut reader: R,
     size: u64,
@@ -106,6 +107,9 @@ pub(super) async fn prepare<R: AsyncRead + Unpin>(
         .take(window_len)
         .read_to_end(&mut window)
         .await?;
+    if (window.len() as u64) < window_len {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
     let Some(first) = splice(&window, mcp, size > window_len) else {
         return Ok(Prepared::CspTooLarge);
     };
@@ -116,7 +120,7 @@ pub(super) async fn prepare<R: AsyncRead + Unpin>(
 }
 
 /// The window with the bootstraps spliced in. `truncated` says the file continues past the window.
-/// None when the captured CSP starts in the window but does not end in it.
+/// None when the window ends where the captured CSP is, or may be, still unfinished.
 fn splice(window: &[u8], mcp: bool, truncated: bool) -> Option<Vec<u8>> {
     let bom = if window.starts_with(&[0xEF, 0xBB, 0xBF]) {
         3
@@ -184,7 +188,7 @@ fn doctype_len(text: &[u8]) -> Option<usize> {
 
 enum CspMeta {
     Absent,
-    /// The tag starts like the captured CSP but the text ends before it does.
+    /// The text ends before the captured CSP does, or before it can be told apart from it.
     Open,
     Complete(usize),
 }
@@ -192,22 +196,38 @@ enum CspMeta {
 fn csp_meta_len(text: &[u8]) -> CspMeta {
     const OPEN: &[u8] = b"<meta";
     const ATTRIBUTES: &[u8] = b"http-equiv=\"Content-Security-Policy\" content=\"";
-    if !starts_with_ignore_case(text, OPEN) {
-        return CspMeta::Absent;
+    if let Err(found) = expect_ignore_case(text, OPEN) {
+        return found;
     }
     let gap = skip_whitespace(&text[OPEN.len()..]);
     let attributes_at = OPEN.len() + gap;
-    if gap == 0 || !starts_with_ignore_case(&text[attributes_at..], ATTRIBUTES) {
+    if gap == 0 && attributes_at < text.len() {
         return CspMeta::Absent;
+    }
+    if let Err(found) = expect_ignore_case(&text[attributes_at..], ATTRIBUTES) {
+        return found;
     }
     let value_at = attributes_at + ATTRIBUTES.len();
     let value = &text[value_at..];
-    match value.iter().position(|&byte| byte == b'"') {
-        None => CspMeta::Open,
-        Some(quote) if value.get(quote + 1) == Some(&b'>') => {
-            CspMeta::Complete(value_at + quote + 2)
-        }
+    let Some(quote) = value.iter().position(|&byte| byte == b'"') else {
+        return CspMeta::Open;
+    };
+    match value.get(quote + 1) {
+        Some(&b'>') => CspMeta::Complete(value_at + quote + 2),
         Some(_) => CspMeta::Absent,
+        None => CspMeta::Open,
+    }
+}
+
+/// `Open` when the text ends while still matching `expected`, `Absent` when it differs.
+fn expect_ignore_case(text: &[u8], expected: &[u8]) -> Result<(), CspMeta> {
+    let seen = text.len().min(expected.len());
+    if !text[..seen].eq_ignore_ascii_case(&expected[..seen]) {
+        Err(CspMeta::Absent)
+    } else if seen < expected.len() {
+        Err(CspMeta::Open)
+    } else {
+        Ok(())
     }
 }
 
@@ -311,6 +331,57 @@ mod tests {
             prepare(short, short.len() as u64, true).await.unwrap(),
             Prepared::Ready(_)
         ));
+    }
+
+    // LOW-8: wherever the window cuts the captured CSP tag, the document is refused.
+    #[tokio::test]
+    async fn a_captured_csp_cut_anywhere_by_the_window_is_refused() {
+        const DOCTYPE: &str = "<!doctype html>";
+        let window = prefix_window(true);
+        for inside in 0..=META.len() + 1 {
+            let pad = " ".repeat(window - DOCTYPE.len() - inside);
+            let bytes = format!("{DOCTYPE}{pad}{META}<script>vendor()</script>").into_bytes();
+            let size = bytes.len() as u64;
+            match prepare(bytes.as_slice(), size, true).await.unwrap() {
+                Prepared::CspTooLarge => assert!(inside < META.len(), "inside={inside}"),
+                Prepared::Ready(document) => {
+                    assert!(
+                        inside >= META.len(),
+                        "served with {inside} bytes of the tag"
+                    );
+                    let first = String::from_utf8(document.first).unwrap();
+                    assert!(first.find(META).unwrap() < first.find("<script>").unwrap());
+                }
+            }
+        }
+        // A cut tag that is not the captured CSP's is no reason to refuse.
+        for other in ["<p>", "<metadata>", "<meta charset=\"utf-8\">"] {
+            let pad = " ".repeat(window - DOCTYPE.len() - other.len());
+            let bytes = format!("{DOCTYPE}{pad}{other}<p>rest</p>").into_bytes();
+            let size = bytes.len() as u64;
+            assert!(
+                matches!(
+                    prepare(bytes.as_slice(), size, true).await.unwrap(),
+                    Prepared::Ready(_)
+                ),
+                "{other}"
+            );
+        }
+    }
+
+    // LOW-8: the length is declared from the size seen at open; a shorter file must not be served.
+    #[tokio::test]
+    async fn a_file_that_shrank_before_the_window_was_read_fails() {
+        let bytes = b"<!doctype html><p>short</p>";
+        let window = prefix_window(false) as u64;
+        for size in [bytes.len() as u64 + 1, window, window * 2] {
+            let error = prepare(bytes.as_slice(), size, false).await.err();
+            assert_eq!(
+                error.map(|error| error.kind()),
+                Some(std::io::ErrorKind::UnexpectedEof),
+                "size={size}"
+            );
+        }
     }
 
     #[tokio::test]
