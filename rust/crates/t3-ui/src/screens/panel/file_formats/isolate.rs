@@ -17,8 +17,9 @@
 //! themselves (`office`), so in process they run under smaller limits: files up to 2 MB that
 //! inflate to at most 8 MB. A PDF is drawn only in a helper held to its memory limit: its
 //! rasterizer neither polls a stop nor bounds what it allocates (`pdf`), so without such a
-//! helper it is refused. That is so on WebAssembly and mobile, and on macOS and Windows, where
-//! the helper's limit is not enforced (`isolated::memory_limit_enforced`).
+//! helper it is refused. That is so on WebAssembly and mobile, on macOS and Windows, where
+//! the helper's limit is not enforced (`isolated::memory_limit_enforced`), and in a sandbox
+//! that refuses the limit, which the helper finds out and reports.
 
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]

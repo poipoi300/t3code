@@ -7,7 +7,7 @@ use futures::executor::block_on;
 use t3_platform::isolated::{CallError, Launcher, Payload, Slots, Worker};
 
 use super::{
-    helper_tests::{Watch, exists, launcher},
+    helper_tests::{ENTRY, Watch, exists, launcher},
     hostile,
     isolate::{Helper, open_office, open_pdf},
     office::{Block, Document, Limits, OfficeKind, Part, tests::docx},
@@ -164,6 +164,21 @@ fn a_pdf_is_refused_where_the_helpers_memory_limit_is_not_enforced() {
     let helper = Helper::provided(launcher()).on("linux");
     assert_eq!(helper.pdf_refusal(), None);
     assert!(block_on(open_pdf(helper, bytes)).is_ok());
+}
+
+/// As in a sandbox that refuses the call setting the limit: the host sees only that its OS
+/// enforces one, and the helper finds that this one is not in force. The helper here is given no
+/// limit to set; `t3_platform::isolated` tests how a refused call is found out.
+#[test]
+fn a_helper_without_its_memory_limit_draws_no_pdf() {
+    let uncapped = Helper::provided(launcher().env(ENTRY, "uncapped"));
+    assert_eq!(uncapped.pdf_refusal(), None);
+    let refused = block_on(open_pdf(uncapped.clone(), Arc::new(PAGES.to_vec()))).err();
+    assert_eq!(refused.as_deref(), Some("PDFs can't be previewed here."));
+    // Other previews still use such a helper.
+    let session =
+        block_on(open_office(uncapped, OfficeKind::Word, Arc::new(docx("")))).expect("opens");
+    assert!(session.helper().is_some());
 }
 
 #[test]

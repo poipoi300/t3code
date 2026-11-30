@@ -34,49 +34,50 @@ fn serve_as_the_fixture_helper() {
         .and_then(|mib| mib.parse::<u64>().ok())
         .map(|mib| mib * 1024 * 1024);
     let mut flag = 0_u8;
-    let served =
-        t3_platform::isolated::serve(Limits { memory_bytes }, move |request, _deadline| {
-            match request.first() {
-                // Echo the rest.
-                Some(0) => request[1..].to_vec(),
-                // Spin on the CPU until killed.
-                Some(1) => loop {
-                    black_box(0_u64.wrapping_add(1));
-                },
-                // Touch that many times 16 MiB.
-                Some(2) => {
-                    let mib = usize::from(request[1]) * 16;
-                    let mut memory = vec![0_u8; mib * 1024 * 1024];
-                    for byte in memory.iter_mut().step_by(4096) {
-                        *byte = 1;
-                    }
-                    black_box(&memory);
-                    b"ok".to_vec()
+    let served = t3_platform::isolated::serve(Limits { memory_bytes }, move |request, context| {
+        match request.first() {
+            // Echo the rest.
+            Some(0) => request[1..].to_vec(),
+            // Spin on the CPU until killed.
+            Some(1) => loop {
+                black_box(0_u64.wrapping_add(1));
+            },
+            // Touch that many times 16 MiB.
+            Some(2) => {
+                let mib = usize::from(request[1]) * 16;
+                let mut memory = vec![0_u8; mib * 1024 * 1024];
+                for byte in memory.iter_mut().step_by(4096) {
+                    *byte = 1;
                 }
-                // Sleep until killed.
-                Some(3) => loop {
-                    std::thread::sleep(Duration::from_secs(3600));
-                },
-                // Remember a fact.
-                Some(4) => {
-                    flag = request[1];
-                    Vec::new()
-                }
-                // Say it.
-                Some(5) => vec![flag],
-                // Reply with 16 * n KiB.
-                Some(6) => vec![7; usize::from(request[1]) * 16 * 1024],
-                // Say this process's id.
-                Some(7) => std::process::id().to_le_bytes().to_vec(),
-                // Take n tenths of a second (three without n), then answer.
-                Some(8) => {
-                    let tenths = request.get(1).copied().map_or(3, u64::from);
-                    std::thread::sleep(Duration::from_millis(100 * tenths));
-                    b"slow".to_vec()
-                }
-                _ => Vec::new(),
+                black_box(&memory);
+                b"ok".to_vec()
             }
-        });
+            // Sleep until killed.
+            Some(3) => loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            },
+            // Remember a fact.
+            Some(4) => {
+                flag = request[1];
+                Vec::new()
+            }
+            // Say it.
+            Some(5) => vec![flag],
+            // Reply with 16 * n KiB.
+            Some(6) => vec![7; usize::from(request[1]) * 16 * 1024],
+            // Say this process's id.
+            Some(7) => std::process::id().to_le_bytes().to_vec(),
+            // Take n tenths of a second (three without n), then answer.
+            Some(8) => {
+                let tenths = request.get(1).copied().map_or(3, u64::from);
+                std::thread::sleep(Duration::from_millis(100 * tenths));
+                b"slow".to_vec()
+            }
+            // Say whether the memory limit holds.
+            Some(9) => vec![u8::from(context.memory_limited)],
+            _ => Vec::new(),
+        }
+    });
     std::process::exit(i32::from(served.is_err()));
 }
 
@@ -272,6 +273,39 @@ fn only_linux_and_android_are_said_to_enforce_the_memory_limit() {
         memory_limit_enforced(),
         memory_limit_enforced_on(std::env::consts::OS)
     );
+}
+
+/// What a helper started by `launcher` says about its memory limit.
+fn says_memory_limited(launcher: Launcher) -> bool {
+    let worker = Worker::new(launcher);
+    block_on(worker.call(request(&[9]), LONG, REPLY)).expect("an answer") == [1]
+}
+
+#[test]
+fn a_helper_knows_whether_its_memory_limit_holds() {
+    assert_eq!(
+        says_memory_limited(launcher().env("FIXTURE_MEMORY_MIB", "512")),
+        memory_limit_enforced()
+    );
+    assert!(!says_memory_limited(launcher()), "none was asked for");
+}
+
+/// The parent's hard limit is below what the helper asks for, so asking fails; the parent's
+/// holds all the same.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_tighter_inherited_memory_limit_counts() {
+    let this = std::env::current_exe().expect("this test binary");
+    let args = ["-c", "ulimit -v 4194304 && exec \"$0\" \"$@\""]
+        .map(std::ffi::OsString::from)
+        .into_iter()
+        .chain([this.into_os_string()])
+        .chain(SERVE.map(std::ffi::OsString::from));
+    let launcher = Launcher::new("sh", args)
+        .env(ENTRY, "1")
+        .env("FIXTURE_MEMORY_MIB", "8192")
+        .slots(Slots::new(1));
+    assert!(says_memory_limited(launcher));
 }
 
 #[test]

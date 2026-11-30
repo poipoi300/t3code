@@ -15,6 +15,9 @@ pub(super) enum PdfError {
     TooManyPages = 3,
     #[error("This PDF page could not render.")]
     Page = 4,
+    /// The helper's memory limit is not in force, so it draws none.
+    #[error("PDFs can't be previewed here.")]
+    NoMemoryLimit = 5,
 }
 
 impl PdfError {
@@ -24,6 +27,7 @@ impl PdfError {
             Self::Encrypted,
             Self::TooManyPages,
             Self::Page,
+            Self::NoMemoryLimit,
         ]
         .into_iter()
         .find(|error| *error as u8 == code)

@@ -16,10 +16,9 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
 
-use t3_platform::isolated::{self, Launcher, Limits};
+use t3_platform::isolated::{self, Context, Launcher, Limits};
 
 use super::{
     font::{Mode, Raw},
@@ -35,7 +34,8 @@ pub const HELPER_FLAG: &str = "--t3-preview-helper";
 /// The address space the helper may map beyond the executable and libraries it starts with.
 /// The largest request is a 50 MB database held twice, and SQLite is held to [`SQLITE_HEAP`] by
 /// its own limit, so this is room and not a target. The PDF rasterizer has no limit of its own
-/// and can reach this one, so hosts keep few of its helpers and ask only where it is enforced.
+/// and can reach this one, so hosts keep few of its helpers and ask only where it is enforced,
+/// and a helper that finds the limit is not in force draws no PDF.
 const MEMORY: u64 = 2 * 1024 * 1024 * 1024;
 /// What SQLite may allocate for one database in the helper.
 const SQLITE_HEAP: i64 = 768 * 1024 * 1024;
@@ -86,14 +86,18 @@ pub fn serve_preview_helper() -> i32 {
 }
 
 pub(super) fn serve() -> i32 {
+    serve_within(Limits {
+        memory_bytes: Some(MEMORY),
+    })
+}
+
+/// [`serve`] under `limits`; a test takes the memory limit away.
+pub(super) fn serve_within(limits: Limits) -> i32 {
     sqlite::limit_heap(SQLITE_HEAP);
     let mut held = Held::default();
-    let result = isolated::serve(
-        Limits {
-            memory_bytes: Some(MEMORY),
-        },
-        |request, deadline| handle(&mut held, request, deadline),
-    );
+    let result = isolated::serve(limits, |request, context| {
+        handle(&mut held, request, context)
+    });
     i32::from(result.is_err())
 }
 
@@ -106,10 +110,10 @@ pub(super) struct Held {
     pdf: Option<super::pdf::Document>,
 }
 
-/// Answers one request. `deadline` is the host's: the work stops at it by itself where it can,
+/// Answers one request. The deadline is the host's: the work stops at it by itself where it can,
 /// and the host kills the process where it cannot.
-pub(super) fn handle(held: &mut Held, request: &[u8], deadline: Duration) -> Vec<u8> {
-    let stop = Stop::after(deadline);
+fn handle(held: &mut Held, request: &[u8], context: Context) -> Vec<u8> {
+    let stop = Stop::after(context.deadline);
     let database = &mut held.database;
     match wire::parse_request(request) {
         Some(Request::Font { precheck, bytes }) => {
@@ -154,7 +158,14 @@ pub(super) fn handle(held: &mut Held, request: &[u8], deadline: Duration) -> Vec
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         Some(Request::PdfOpen { bytes }) => {
             held.pdf = None;
-            let opened = super::pdf::Document::open(bytes);
+            // The rasterizer bounds nothing itself (`pdf`): without the memory limit the file
+            // is not even parsed. The host asks only where the OS enforces one, but a sandbox
+            // can refuse it, which shows only here.
+            let opened = if context.memory_limited {
+                super::pdf::Document::open(bytes)
+            } else {
+                Err(PdfError::NoMemoryLimit)
+            };
             let reply = wire::pdf_reply(opened.as_ref().map(super::pdf::Document::pages));
             held.pdf = opened.ok();
             reply

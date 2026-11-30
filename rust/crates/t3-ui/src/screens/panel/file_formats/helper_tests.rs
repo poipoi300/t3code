@@ -25,7 +25,7 @@ use super::{
     wire,
 };
 
-const ENTRY: &str = "T3_UI_TEST_PREVIEW_HELPER";
+pub(super) const ENTRY: &str = "T3_UI_TEST_PREVIEW_HELPER";
 const MARK: &str = "T3_UI_TEST_PREVIEW_MARK";
 const SERVE_TEST: &str = "screens::panel::file_formats::helper_tests::serve_as_the_preview_helper";
 const HANG_GUARD: Duration = Duration::from_secs(120);
@@ -34,7 +34,8 @@ const DEADLINE: Duration = Duration::from_secs(2);
 
 /// Not a test of its own: [`launcher`] starts this binary on it, and it serves requests the way
 /// a shell's `main` does through `run_preview_helper_if_requested`. With the value `spin` it
-/// answers nothing: every request keeps it busy until it is killed. An ordinary run returns.
+/// answers nothing: every request keeps it busy until it is killed. With `uncapped` it serves
+/// with no memory limit. An ordinary run returns.
 #[test]
 fn serve_as_the_preview_helper() {
     match std::env::var(ENTRY).as_deref() {
@@ -46,6 +47,10 @@ fn serve_as_the_preview_helper() {
                 }
             });
             std::process::exit(i32::from(served.is_err()));
+        }
+        Ok("uncapped") => {
+            let limits = t3_platform::isolated::Limits { memory_bytes: None };
+            std::process::exit(super::helper::serve_within(limits));
         }
         Ok(_) => std::process::exit(super::helper::serve()),
         Err(_) => {}

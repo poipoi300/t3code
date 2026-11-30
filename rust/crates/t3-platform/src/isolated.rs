@@ -508,6 +508,9 @@ async fn receive(live: &mut Live, max_reply: usize) -> Result<Vec<u8>, CallError
 /// Whether this OS holds a helper to its [`Limits::memory_bytes`]. Where it does not, only the
 /// deadline stops a parser that keeps allocating, and it can take all of the machine's memory
 /// well before then: do not hand a helper input whose parser has no bound of its own.
+///
+/// This goes by the OS alone. A sandbox can still refuse the call that sets the limit, which only
+/// the helper can see: it checks [`Context::memory_limited`].
 pub fn memory_limit_enforced() -> bool {
     memory_limit_enforced_on(std::env::consts::OS)
 }
@@ -529,17 +532,26 @@ pub struct Limits {
     pub memory_bytes: Option<u64>,
 }
 
-/// The helper's main loop: answers each request frame with `handler`'s reply (given the host's
-/// deadline for it) until the host closes the pipe. Call it first thing in `main`, before anything else starts.
+/// What [`serve`] tells its handler about a request, beside the bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct Context {
+    /// How long the host waits for the reply.
+    pub deadline: Duration,
+    /// Whether this helper is held to [`Limits::memory_bytes`]: its OS enforces such a limit
+    /// ([`memory_limit_enforced`]) and the limit read back as set, which it does not where a
+    /// sandbox refused it. False when no limit was asked for.
+    pub memory_limited: bool,
+}
+
+/// The helper's main loop: answers each request frame with `handler`'s reply (given the
+/// request's [`Context`]) until the host closes the pipe. Call it first thing in `main`, before
+/// anything else starts.
 ///
 /// A request that outlives its deadline by [`SELF_EXIT_SLACK`] ends the process, so a helper
 /// whose host died or failed to kill it does not spin on. On Linux the helper also dies with its
 /// host.
-pub fn serve(
-    limits: Limits,
-    mut handler: impl FnMut(&[u8], Duration) -> Vec<u8>,
-) -> io::Result<()> {
-    restrict(limits);
+pub fn serve(limits: Limits, mut handler: impl FnMut(&[u8], Context) -> Vec<u8>) -> io::Result<()> {
+    let memory_limited = restrict(limits);
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     output.write_all(MAGIC)?;
@@ -569,7 +581,13 @@ pub fn serve(
                 end_at_once();
             }
         });
-        let reply = handler(&request, deadline);
+        let reply = handler(
+            &request,
+            Context {
+                deadline,
+                memory_limited,
+            },
+        );
         let _ = finished.send(());
         let length = u32::try_from(reply.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply too large"))?;
@@ -588,17 +606,38 @@ fn end_at_once() -> ! {
     std::process::abort()
 }
 
+/// Applies `limits` to this process. Whether it is now held to the memory limit.
 #[cfg(unix)]
-fn restrict(limits: Limits) {
-    if let Some(extra) = limits.memory_bytes {
-        let bytes = address_space_now().unwrap_or(0).saturating_add(extra);
-        let bytes = nix::libc::rlim_t::try_from(bytes).unwrap_or(nix::libc::rlim_t::MAX);
-        // macOS accepts this and does not enforce it; there is nothing else to do here.
-        let _ =
-            nix::sys::resource::setrlimit(nix::sys::resource::Resource::RLIMIT_AS, bytes, bytes);
-    }
+fn restrict(limits: Limits) -> bool {
+    use nix::sys::resource::{Resource, getrlimit, setrlimit};
+
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let _ = nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGKILL);
+    limits.memory_bytes.is_some_and(|extra| {
+        let bytes = address_space_now().unwrap_or(0).saturating_add(extra);
+        let bytes = nix::libc::rlim_t::try_from(bytes).unwrap_or(nix::libc::rlim_t::MAX);
+        let limited = limit_address_space(
+            bytes,
+            |bytes| setrlimit(Resource::RLIMIT_AS, bytes, bytes),
+            || getrlimit(Resource::RLIMIT_AS),
+        );
+        // macOS reads the limit back and does not enforce it.
+        limited && memory_limit_enforced()
+    })
+}
+
+/// Sets the address-space limit to `bytes` and reads it back (soft, hard): whether one of at most
+/// `bytes` is in force. A tighter limit inherited from the parent holds although setting this one
+/// fails. A sandbox that refuses the call, or the read, leaves no limit to count on.
+#[cfg(unix)]
+fn limit_address_space(
+    bytes: nix::libc::rlim_t,
+    set: impl FnOnce(nix::libc::rlim_t) -> nix::Result<()>,
+    get: impl FnOnce() -> nix::Result<(nix::libc::rlim_t, nix::libc::rlim_t)>,
+) -> bool {
+    // What counts is the limit read back, not what asking for it returned.
+    let _ = set(bytes);
+    get().is_ok_and(|(soft, _)| soft != nix::libc::RLIM_INFINITY && soft <= bytes)
 }
 
 /// The address space this process has mapped, in bytes (`VmSize`), where `/proc` says.
@@ -616,4 +655,37 @@ fn address_space_now() -> Option<u64> {
 }
 
 #[cfg(not(unix))]
-fn restrict(_limits: Limits) {}
+fn restrict(_limits: Limits) -> bool {
+    false
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use nix::{errno::Errno, libc::RLIM_INFINITY};
+
+    use super::limit_address_space;
+
+    #[test]
+    fn a_limit_counts_only_when_it_reads_back() {
+        let set = |_| Ok(());
+        let denied = |_| Err(Errno::EPERM);
+        let reads = |soft| move || Ok((soft, soft));
+        assert!(limit_address_space(100, set, reads(100)));
+        // A sandbox refuses the call, and no limit was there before.
+        assert!(!limit_address_space(100, denied, reads(RLIM_INFINITY)));
+        // The call is accepted and dropped.
+        assert!(!limit_address_space(100, set, reads(RLIM_INFINITY)));
+        assert!(!limit_address_space(100, set, reads(101)));
+        // The sandbox refuses the read as well (glibc makes both with `prlimit64`).
+        assert!(!limit_address_space(100, denied, || Err(Errno::EPERM)));
+        assert!(!limit_address_space(100, set, || Err(Errno::EPERM)));
+        // A tighter limit inherited from the parent holds.
+        assert!(limit_address_space(100, denied, reads(50)));
+        // A size past what a limit can say is no limit.
+        assert!(!limit_address_space(
+            RLIM_INFINITY,
+            set,
+            reads(RLIM_INFINITY)
+        ));
+    }
+}
