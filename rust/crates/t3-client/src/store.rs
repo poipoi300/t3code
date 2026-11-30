@@ -79,6 +79,7 @@ struct Inner {
     thread_views: BTreeMap<ThreadKey, Rc<crate::state::sharing::SharedThreadProjection>>,
     sync_owners: BTreeMap<Scope, u64>,
     next_owner: u64,
+    last_session: Generation,
     replacements: BTreeMap<ThreadKey, crate::state::sharing::StreamReplacement>,
 }
 #[derive(Clone, Default)]
@@ -216,12 +217,16 @@ impl ClientStore {
         self.inner.borrow().sync_owners.get(scope) == Some(&owner)
     }
     pub fn session_is_current(&self, environment: &EnvironmentId, session: Generation) -> bool {
+        self.session_generation(environment) == Some(session)
+    }
+
+    pub(crate) fn session_generation(&self, environment: &EnvironmentId) -> Option<Generation> {
         self.inner
             .borrow()
             .snapshot
             .environments
             .get(environment)
-            .is_some_and(|state| state.session == session)
+            .map(|state| state.session)
     }
 
     pub fn update_thread<F>(&self, key: &ThreadKey, session: Generation, update: F) -> SyncAction
@@ -499,6 +504,9 @@ impl ClientStore {
     pub fn begin_session(&self, environment: EnvironmentId) -> Generation {
         let generation = {
             let mut inner = self.inner.borrow_mut();
+            // An environment can be removed and paired again while old work still holds its session.
+            inner.last_session.0 += 1;
+            let session = inner.last_session;
             let env = Rc::make_mut(
                 inner
                     .snapshot
@@ -507,7 +515,7 @@ impl ClientStore {
                     .or_default(),
             );
             env.welcome = None;
-            env.session.0 += 1;
+            env.session = session;
             Rc::make_mut(&mut env.shell).begin_session(env.session);
             for thread in env.threads.values_mut() {
                 Rc::make_mut(thread).begin_session(env.session);
@@ -520,7 +528,12 @@ impl ClientStore {
     pub fn disconnect(&self, environment: &EnvironmentId, session: Generation) -> SyncAction {
         {
             let mut inner = self.inner.borrow_mut();
-            let Some(env) = inner.snapshot.environments.get_mut(environment) else {
+            let Inner {
+                snapshot,
+                last_session,
+                ..
+            } = &mut *inner;
+            let Some(env) = snapshot.environments.get_mut(environment) else {
                 return SyncAction::StaleSession;
             };
             let env = Rc::make_mut(env);
@@ -528,7 +541,8 @@ impl ClientStore {
                 return SyncAction::StaleSession;
             }
             env.welcome = None;
-            env.session.0 += 1;
+            last_session.0 += 1;
+            env.session = *last_session;
             let shell = Rc::make_mut(&mut env.shell);
             shell.session = env.session;
             shell.disconnect();

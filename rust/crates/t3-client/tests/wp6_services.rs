@@ -183,6 +183,33 @@ fn resource_generation_and_invalidation_reject_late_answers() {
     assert!(resource.snapshot().value.is_none());
 }
 #[test]
+fn session_snapshot_hides_an_invalidated_answer_until_replaced() {
+    let session = Generation(1);
+    let resource = Resource::new(ResourcePolicy::default(), session);
+    assert!(resource.finish(resource.begin(), 1, 0, false));
+    assert_eq!(
+        resource
+            .snapshot_for_session(Some(session))
+            .value
+            .as_deref(),
+        Some(&1)
+    );
+
+    resource.invalidate();
+    assert_eq!(resource.snapshot().value.as_deref(), Some(&1));
+    assert!(resource.snapshot_for_session(Some(session)).value.is_none());
+
+    assert!(resource.emit(resource.begin(), 2));
+    assert!(resource.snapshot_for_session(Some(session)).loading);
+    assert_eq!(
+        resource
+            .snapshot_for_session(Some(session))
+            .value
+            .as_deref(),
+        Some(&2)
+    );
+}
+#[test]
 fn resource_observers_coalesce_and_idle_invalidation_waits_for_demand() {
     let resource = Resource::new(ResourcePolicy::default(), Generation(1));
     let mut reader = resource.observe(0);

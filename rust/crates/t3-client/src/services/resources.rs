@@ -194,8 +194,8 @@ impl<T> Resource<T> {
             revision: inner.state.revision,
         }
     }
-    /// Reads an answer only if it belongs to the active session. The normal snapshot may retain
-    /// cached data for callers that can display it after a disconnect or refresh.
+    /// Reads a fresh answer from the active session. The normal snapshot may retain cached data
+    /// for callers that can display it after a disconnect or invalidation.
     pub fn snapshot_for_session(&self, session: Option<Generation>) -> QueryState<Rc<T>> {
         let mut snapshot = self.snapshot();
         let inner = self.inner.borrow();
@@ -203,6 +203,7 @@ impl<T> Resource<T> {
             snapshot.error = None;
         }
         if inner.closed
+            || inner.dirty
             || session != Some(inner.session)
             || session != inner.value_session
             || snapshot.error.is_some()
@@ -462,11 +463,11 @@ impl<T: PartialEq> Resource<T> {
             inner.value_session = Some(token.session);
             inner.state.loading = at.is_none();
             inner.state.error = None;
+            inner.dirty = false;
             if let Some(at) = at {
                 inner.answered_at = Some(at);
                 inner.completed = completed;
                 inner.active = None;
-                inner.dirty = false;
             }
         });
         true

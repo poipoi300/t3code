@@ -655,3 +655,17 @@ fn disconnect_invalidates_inflight_session_and_preserves_cache() -> Result<(), C
     assert_eq!(store.snapshot().revision, current.revision);
     Ok(())
 }
+
+#[test]
+fn removing_and_readding_an_environment_does_not_reuse_its_session() {
+    let store = ClientStore::default();
+    let env = EnvironmentId("env".into());
+    let old = store.begin_session(env.clone());
+    store.remove_environment(&env);
+    let replacement = store.begin_session(env.clone());
+
+    assert!(replacement.0 > old.0);
+    assert!(!store.session_is_current(&env, old));
+    assert_eq!(store.disconnect(&env, old), SyncAction::StaleSession);
+    assert!(store.session_is_current(&env, replacement));
+}

@@ -1522,13 +1522,18 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                     .as_ref()
                     .map(ConnectedClient::state)
                     .unwrap_or_default();
-                let endpoint = client.as_ref().and_then(ConnectedClient::session);
-                let generation = endpoint.as_ref().map(|_| state.generation);
+                let live = client.as_ref().and_then(|client| {
+                    Some((
+                        client.session()?,
+                        client.store().session_generation(&environment)?,
+                    ))
+                });
+                let generation = live.as_ref().map(|(_, generation)| *generation);
                 if session.as_ref().map(|session| session.identity.generation) != generation {
-                    session = endpoint.map(|endpoint| ServiceSession {
+                    session = live.map(|(endpoint, generation)| ServiceSession {
                         identity: crate::environment::SessionIdentity {
                             environment: environment.clone(),
-                            generation: state.generation,
+                            generation,
                             account: None,
                             dpop_thumbprint: None,
                         },

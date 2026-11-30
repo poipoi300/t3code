@@ -75,7 +75,7 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
     pub fn automation_session(&self, environment: &EnvironmentId) -> Option<Generation> {
         let client = self.client(environment)?;
         client.session()?;
-        Some(client.state().generation)
+        client.store().session_generation(environment)
     }
 
     pub fn can_manage_scheduled_tasks(&self, environment: &EnvironmentId) -> bool {

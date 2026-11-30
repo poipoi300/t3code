@@ -16,7 +16,9 @@ impl<P: Platform + Clone + 'static> ComposerUpdateHost<P> {
             .runtime
             .client(&self.environment)
             .ok_or(ClientError::Disconnected)?;
-        if generation.is_some_and(|generation| client.state().generation != generation) {
+        if generation.is_some_and(|generation| {
+            client.store().session_generation(&self.environment) != Some(generation)
+        }) {
             return Err(ClientError::Cancelled);
         }
         client.session().ok_or(ClientError::Disconnected)
@@ -68,12 +70,7 @@ impl<P: Platform + Clone + 'static> UpdateHost for ComposerUpdateHost<P> {
             None => return Err(ClientError::Unsupported("server self-update")),
         };
         Ok(UpdateSession {
-            generation: self
-                .runtime
-                .client(&self.environment)
-                .ok_or(ClientError::Disconnected)?
-                .state()
-                .generation,
+            generation: environment.session,
             version: config.environment.server_version.0.clone(),
             method,
             progress: config.environment.capabilities.server_self_update_progress == Some(true),
