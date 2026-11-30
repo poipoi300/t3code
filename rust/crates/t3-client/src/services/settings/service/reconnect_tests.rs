@@ -186,3 +186,31 @@ fn queued_toggle(reconnect: ReconnectWith) -> (SettingsUpdateOutcome, Vec<Value>
         .collect();
     (outcome, writes)
 }
+
+#[test]
+fn settings_summary_names_failed_and_refused_environments_in_one_toast() {
+    let outcome = summarize_writes(vec![
+        (
+            "Office".into(),
+            Err(SettingsSaveError::Failed("Disk is full.".into())),
+        ),
+        ("Studio".into(), Err(SettingsSaveError::SessionChanged)),
+        ("Laptop".into(), Ok(())),
+    ]);
+    assert!(outcome.failed);
+    assert_eq!(outcome.saved_environments, ["Laptop"]);
+    let toast = outcome.toast.expect("combined outcome");
+    assert!(toast.error);
+    assert_eq!(
+        toast
+            .description
+            .iter()
+            .map(SettingsText::english)
+            .collect::<Vec<_>>(),
+        [
+            "Could not save on Office: Disk is full.",
+            "Connection changed on Studio. Review and try again.",
+            "Saved on Laptop.",
+        ],
+    );
+}

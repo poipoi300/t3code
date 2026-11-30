@@ -8,9 +8,6 @@
 pub mod project_actions;
 pub mod source_control;
 
-#[cfg(test)]
-mod reconnect_tests;
-
 use super::{
     panels::{LAST_ENABLED_PROJECT_GROUPING_MODE_KEY, last_enabled_project_grouping_mode},
     scope::{
@@ -962,39 +959,6 @@ fn summarize_writes(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn settings_summary_names_failed_and_refused_environments_in_one_toast() {
-        let outcome = summarize_writes(vec![
-            (
-                "Office".into(),
-                Err(SettingsSaveError::Failed("Disk is full.".into())),
-            ),
-            ("Studio".into(), Err(SettingsSaveError::SessionChanged)),
-            ("Laptop".into(), Ok(())),
-        ]);
-        assert!(outcome.failed);
-        assert_eq!(outcome.saved_environments, ["Laptop"]);
-        let toast = outcome.toast.expect("combined outcome");
-        assert!(toast.error);
-        assert_eq!(
-            toast
-                .description
-                .iter()
-                .map(SettingsText::english)
-                .collect::<Vec<_>>(),
-            [
-                "Could not save on Office: Disk is full.",
-                "Connection changed on Studio. Review and try again.",
-                "Saved on Laptop.",
-            ],
-        );
-    }
-}
-
 /// `persistClientSettingsPatch`: the patch over the saved record, read first so defaults never
 /// overwrite preferences that were not loaded yet.
 async fn persist_client_patch<P: Platform + 'static>(
@@ -1017,3 +981,6 @@ async fn persist_client_patch<P: Platform + 'static>(
         .await?;
     decoded
 }
+
+#[cfg(test)]
+mod reconnect_tests;
