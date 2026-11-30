@@ -42,7 +42,7 @@ pub struct ScheduledTaskWebhookFilterExists {
     pub path: crate::base_schemas::TrimmedNonEmptyString,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "op")]
 pub enum ScheduledTaskWebhookFilter {
     #[serde(rename = "equals")]
@@ -55,6 +55,46 @@ pub enum ScheduledTaskWebhookFilter {
     In(Box<ScheduledTaskWebhookFilterIn>),
     #[serde(rename = "exists")]
     Exists(Box<ScheduledTaskWebhookFilterExists>),
+}
+// The TypeScript filter schema emits path, op, then value.
+impl Serialize for ScheduledTaskWebhookFilter {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Fields<'a, V> {
+            path: &'a crate::base_schemas::TrimmedNonEmptyString,
+            op: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            value: Option<V>,
+        }
+
+        let (op, filter) = match self {
+            Self::Equals(filter) => ("equals", filter),
+            Self::NotEquals(filter) => ("notEquals", filter),
+            Self::StartsWith(filter) => ("startsWith", filter),
+            Self::In(filter) => {
+                return Fields {
+                    path: &filter.path,
+                    op: "in",
+                    value: Some(&filter.value),
+                }
+                .serialize(serializer);
+            }
+            Self::Exists(filter) => {
+                return Fields::<&str> {
+                    path: &filter.path,
+                    op: "exists",
+                    value: None,
+                }
+                .serialize(serializer);
+            }
+        };
+        Fields {
+            path: &filter.path,
+            op,
+            value: Some(&filter.value),
+        }
+        .serialize(serializer)
+    }
 }
 impl crate::wire::TaggedUnion for ScheduledTaskWebhookFilter {
     const TAG: &'static str = "op";
