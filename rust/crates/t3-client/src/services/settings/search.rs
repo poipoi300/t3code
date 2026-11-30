@@ -424,7 +424,10 @@ pub fn filter_available_settings_search_items(
     SETTINGS_SEARCH_ITEMS
         .iter()
         // About only renders Version and Open source licenses from this table.
-        .filter(|item| !matches!(item.id, "update-track" | "privacy-policy" | "welcome-page"))
+        .filter(|item| {
+            item.to != "/settings/about"
+                || matches!(item.id, "app-version" | "open-source-licenses")
+        })
         .filter(|item| {
             (!item.cloud_only || a.has_cloud_public_config)
                 && (!item.environment_only || a.has_environment)
@@ -855,9 +858,13 @@ mod tests {
     fn search_hides_about_rows_that_are_unavailable() {
         let items =
             filter_available_settings_search_items(&SettingsSearchAvailability::everything());
-        for id in ["update-track", "privacy-policy", "welcome-page"] {
-            assert!(items.iter().all(|item| item.id != id), "{id}");
-        }
+        let mut about: Vec<_> = items
+            .iter()
+            .filter(|item| item.to == "/settings/about")
+            .map(|item| item.id)
+            .collect();
+        about.sort_unstable();
+        assert_eq!(about, ["app-version", "open-source-licenses"]);
     }
 
     #[test]
