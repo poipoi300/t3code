@@ -69,7 +69,7 @@ const DOCUMENT_TOO_LONG: &str = "This document took too long to preview. Open it
 const PDF_TOO_LONG: &str = "This PDF took too long to load. Try again.";
 /// No PDF helper came free in time: nothing is known about this file.
 #[cfg(not(target_arch = "wasm32"))]
-const PDF_BUSY: &str = "Another PDF preview is still working. Close this file and try again.";
+const PDF_BUSY: &str = "Another PDF preview is still working. Try again when it finishes.";
 /// Databases the preview parses in its own process are at most this large.
 const INLINE_DATABASE_BYTES: usize = 8 * 1024 * 1024;
 /// PDF helpers alive at once. A few hundred bytes can make one map all that its memory limit

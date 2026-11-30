@@ -181,7 +181,7 @@ fn a_helper_without_its_memory_limit_draws_no_pdf() {
     assert!(session.helper().is_some());
 }
 
-const BUSY: &str = "Another PDF preview is still working. Close this file and try again.";
+const BUSY: &str = "Another PDF preview is still working. Try again when it finishes.";
 
 #[test]
 fn a_preview_that_gets_no_pdf_helper_in_time_says_busy_and_not_that_it_failed() {
