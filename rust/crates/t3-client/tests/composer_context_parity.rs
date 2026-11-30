@@ -435,3 +435,13 @@ fn a_token_that_ends_a_line_is_a_chip() {
         assert!(build("a\n@README.md", styling).is_empty());
     }
 }
+
+#[test]
+fn a_citation_link_cut_by_any_space_is_text() {
+    for space in [" ", "\n", "\u{a0}", "\u{2028}", "\u{3000}", "\u{feff}"] {
+        let source =
+            format!("[Assistant quote](t3-citation://v1/{space}) [Assistant quote](x{space}");
+        assert!(chips_of(&source).is_empty(), "{space:?}");
+        assert!(collect_atoms(&source).is_empty(), "{space:?}");
+    }
+}

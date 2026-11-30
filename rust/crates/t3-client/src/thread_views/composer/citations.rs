@@ -1,4 +1,5 @@
 use super::super::document::{AtomRange, utf16_len};
+use crate::view_logic::is_js_whitespace;
 use t3_contracts::assistant_citations::{
     ASSISTANT_CITATION_CONTEXT_LENGTH, ASSISTANT_CITATION_MAX_COMMENT_LENGTH,
     ASSISTANT_CITATION_MAX_ID_LENGTH, ASSISTANT_CITATION_MAX_TEXT_LENGTH, AssistantCitation,
@@ -143,13 +144,15 @@ pub fn collect(text: &str) -> Vec<CitationMatch> {
         let start = offset + at;
         let href_start = start + 18;
         let tail = &text[href_start..];
-        let Some(end) = tail.find(|c: char| c == ')' || c.is_whitespace()) else {
+        // The web's `[^\s)]` up to `\)`: spacing, of any width, leaves the link open.
+        let Some(end) = tail.find(|c: char| c == ')' || is_js_whitespace(c)) else {
             break;
         };
-        offset = href_start + end + 1;
+        offset = href_start + end;
         if tail.as_bytes()[end] != b')' {
             continue;
         }
+        offset += 1;
         if let Some(citation) = parse_href(&tail[..end]) {
             let start_units = units + utf16_len(&text[counted..start]);
             units = start_units + utf16_len(&text[start..offset]);
