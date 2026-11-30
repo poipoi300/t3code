@@ -30,6 +30,11 @@ struct FixtureProps {
     resolves: bool,
     maintain: bool,
     unsupported_host: bool,
+    /// Stream a live snapshot without granting maintenance.
+    stream: bool,
+    otlp: bool,
+    /// Put the executable under a directory whose name contains a space.
+    spaced_path: bool,
 }
 
 #[component]
@@ -57,7 +62,12 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         grants.push("environment:maintain");
     }
     server.set_permissions(&grants);
-    server.edit_config(|config| {
+    let otlp = props.otlp;
+    server.edit_config(move |config| {
+        if otlp {
+            config["settings"]["observability"]["otlpTracesUrl"] = json!(OTLP_URL);
+            config["environment"]["capabilities"]["otlpEndpointCheck"] = json!(true);
+        }
         config["environment"]["platform"]["os"] = json!(if props.unsupported_host { "unknown" } else { "linux" });
         config["secretProviderSettings"] = json!(true);
         config["secretReferences"] = json!(true);
@@ -75,8 +85,12 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         }),
     );
     server.register("subscribeResourceTelemetry", CallKind::Stream);
-    if props.maintain {
-        server.stream_snapshot("subscribeResourceTelemetry", vec![snapshot()]);
+    if props.maintain || props.stream {
+        let mut sample = snapshot();
+        if props.spaced_path {
+            sample["processes"][0]["command"] = json!(SPACED_COMMAND);
+        }
+        server.stream_snapshot("subscribeResourceTelemetry", vec![sample]);
     }
     server.register("server.signalProcess", CallKind::Unary);
     server.reply(
@@ -93,7 +107,11 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             "totalCpuPercent":5,"processes":[{
                 "pid":2,"startTimeMs":42,"ppid":1,"pgid":{"_tag":"None"},"status":"R",
                 "cpuPercent":5,"rssBytes":1024,"elapsed":"00:01","depth":1,"childPids":[],
-                "command":"agent /home/private-user/project --token seeded-token Authorization: Bearer seeded-header"
+                "command": if props.spaced_path {
+                    SPACED_COMMAND
+                } else {
+                    "agent /home/private-user/project --token seeded-token Authorization: Bearer seeded-header"
+                }
             }],"error":{"_tag":"None"}
         })),
     );
@@ -126,6 +144,19 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                 })],
         );
     });
+    let untouched = signal(false);
+    let killed = signal(false);
+    let quiet = server.clone();
+    on_key("ctrl+shift+n", move |_| {
+        untouched.set(quiet.calls("server.signalProcess").is_empty());
+    });
+    let kills = server.clone();
+    on_key("ctrl+shift+k", move |_| {
+        killed.set(
+            kills.calls("server.signalProcess")
+                == vec![json!({"pid":2,"startTimeMs":42,"signal":"SIGKILL"})],
+        );
+    });
     on_key("ctrl+shift+u", move |_| {
         requested.set(
             server.calls("server.checkSecretSource")
@@ -136,7 +167,6 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     });
     view()
         .flex_1()
-        .child(t3_ui::ui::confirm::confirm_dialog_host())
         .child(text(move || {
             if signaled.get() {
                 "Process interrupted"
@@ -154,10 +184,20 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                 ""
             }
         }))
+        .child(text(move || {
+            if untouched.get() {
+                "Nothing signaled"
+            } else {
+                ""
+            }
+        }))
+        .child(text(move || if killed.get() { "Kill sent" } else { "" }))
         .child(when(
             move || paired.get(),
             move || untracked(|| shell::screen_for(page, &client)),
         ))
+        // After the page, so the dialog is on top and receives the presses.
+        .child(t3_ui::ui::confirm::confirm_dialog_host())
 }
 
 fn start(page: SettingsPage, writable: bool) -> Headless {
@@ -167,6 +207,9 @@ fn start(page: SettingsPage, writable: bool) -> Headless {
         resolves: false,
         maintain: false,
         unsupported_host: false,
+        stream: false,
+        otlp: false,
+        spaced_path: false,
     })
 }
 
@@ -224,14 +267,9 @@ fn verification_calls_the_selected_environment_and_never_echoes_errors() {
 }
 
 #[test]
-fn process_diagnostics_hide_sensitive_text_and_unauthorized_controls() {
+fn process_diagnostics_hide_sensitive_text() {
     let mut app = start(SettingsPage::Diagnostics, false);
     app.wait_for("agent · PID 2").expect("observed process");
-    assert!(
-        !app.screen()
-            .matches("role:button[Send SIGKILL]")
-            .expect("signal selector")
-    );
     app.press("role:button[Copy diagnostics]")
         .expect("copy report");
     let screen = app.screen();
@@ -319,6 +357,9 @@ fn a_resolved_reference_reports_success() {
         resolves: true,
         maintain: false,
         unsupported_host: false,
+        stream: false,
+        otlp: false,
+        spaced_path: false,
     });
     app.press("role:button[Verify reference]")
         .expect("open verification");
@@ -338,6 +379,9 @@ fn controls_follow_the_environment_and_send_the_sampled_process_identity() {
             resolves: false,
             maintain: true,
             unsupported_host,
+            stream: false,
+            otlp: false,
+            spaced_path: false,
         });
         app.wait_for("T3 processes").expect("live sample");
         if unsupported_host {
@@ -349,6 +393,112 @@ fn controls_follow_the_environment_and_send_the_sampled_process_identity() {
             app.wait_for("Process signal sent.").expect("result");
             app.press_key("ctrl+shift+i").expect("inspect fake wire");
             app.wait_for("Process interrupted").expect("identity sent");
+        }
+    }
+}
+
+const OTLP_URL: &str =
+    "https://user:otlp-seeded-secret@collector.example.com/v1/traces?api_key=otlp-seeded-key";
+const SPACED_COMMAND: &str = "/Users/Jane Doe/bin/agent --token seeded-token";
+
+fn diagnostics_props(writable: bool, maintain: bool, stream: bool, otlp: bool) -> FixtureProps {
+    FixtureProps {
+        diagnostics: true,
+        writable,
+        resolves: false,
+        maintain,
+        unsupported_host: false,
+        stream,
+        otlp,
+        spaced_path: false,
+    }
+}
+
+#[test]
+fn kill_requires_confirmation_and_cancel_sends_nothing() {
+    let mut app = start_fixture(diagnostics_props(false, true, false, false));
+    app.wait_for("T3 processes").expect("live sample");
+    app.press("role:button[Send SIGKILL]").expect("kill");
+    app.wait_for("Send SIGKILL to process 2?")
+        .expect("confirm shown");
+    app.press("role:button[Cancel]").expect("cancel");
+    app.press_key("ctrl+shift+n").expect("inspect");
+    app.wait_for("Nothing signaled")
+        .expect("cancel sends nothing");
+    app.press("role:button[Send SIGKILL]").expect("kill again");
+    app.press("role:button[Confirm]").expect("confirm");
+    app.wait_for("Process signal sent.").expect("result");
+    app.press_key("ctrl+shift+k").expect("inspect");
+    app.wait_for("Kill sent").expect("kill identity sent");
+}
+
+#[test]
+fn no_signal_controls_without_maintain_even_with_live_rows() {
+    let mut app = start_fixture(diagnostics_props(false, false, true, false));
+    app.wait_for("T3 processes").expect("live sample");
+    app.wait_for("agent · PID 2").expect("live row");
+    assert!(!app.screen().shows("Send SIGINT"));
+    assert!(!app.screen().shows("Send SIGKILL"));
+}
+
+#[test]
+fn configured_otlp_endpoint_is_never_rendered() {
+    for writable in [false, true] {
+        let mut app = start_fixture(diagnostics_props(writable, false, false, true));
+        app.wait_for("OpenTelemetry export").expect("section");
+        app.press("role:button[Environment scope: All environments]")
+            .expect("scope menu");
+        app.press("role:menuitemradio[Fake host]")
+            .expect("pick environment");
+        app.wait_for("Traces endpoint").expect("export section");
+        let screen = app.screen();
+        for private in [
+            "otlp-seeded-secret",
+            "otlp-seeded-key",
+            "collector.example.com",
+        ] {
+            assert!(!screen.texts().iter().any(|t| t.contains(private)));
+        }
+        if writable {
+            // Input values are not part of `texts()`, so read the field itself.
+            assert_eq!(
+                screen
+                    .input_text("label:Traces endpoint")
+                    .expect("one field"),
+                Some("")
+            );
+            assert!(
+                screen
+                    .matches("text:Configured endpoint")
+                    .expect("selector")
+            );
+        } else {
+            assert!(screen.shows("Configured"));
+        }
+        app.press("role:button[Copy diagnostics]").expect("copy");
+        assert!(
+            !app.screen()
+                .clipboard()
+                .unwrap_or_default()
+                .contains("otlp-seeded")
+        );
+    }
+}
+
+#[test]
+fn process_names_come_from_the_executable_not_a_cut_command_line() {
+    for (stream, row) in [(true, "agent · PID 2"), (false, "Process · PID 2")] {
+        let mut app = start_fixture(FixtureProps {
+            spaced_path: true,
+            ..diagnostics_props(false, false, stream, false)
+        });
+        if stream {
+            app.wait_for("T3 processes").expect("live sample");
+        }
+        app.wait_for(row).expect("process row");
+        let screen = app.screen();
+        for private in ["Jane", "Doe", "seeded-token"] {
+            assert!(!screen.texts().iter().any(|text| text.contains(private)));
         }
     }
 }

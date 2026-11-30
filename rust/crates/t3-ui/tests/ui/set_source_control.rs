@@ -34,6 +34,7 @@ struct SourceControlFixtureProps {
     read_only: bool,
     multiple: bool,
     missing_cli: bool,
+    hold_save: bool,
 }
 
 #[component]
@@ -74,7 +75,12 @@ fn SourceControlFixture(props: SourceControlFixtureProps) -> impl IntoElement {
     saved["sourceControlHosts"]["github"] = json!({
         "tokens": {"github.com":"••••••","code.example.test":"••••••"}
     });
-    server.reply("server.updateSettings", Ok(saved));
+    let held_save = if props.hold_save {
+        Some(server.defer_reply("server.updateSettings"))
+    } else {
+        server.reply("server.updateSettings", Ok(saved));
+        None
+    };
     server.register("server.discoverSourceControl", CallKind::Unary);
     let empty = json!({"_tag":"None"});
     let discovery = json!({
@@ -136,7 +142,7 @@ fn SourceControlFixture(props: SourceControlFixtureProps) -> impl IntoElement {
     );
     let result = signal("");
     on_key("ctrl+shift+u", move |_| {
-        let _keep_reply_pending = &pending;
+        let _keep_replies_pending = (&pending, &held_save);
         let access = server.calls("sourceControl.appAccess");
         let calls = server.calls("server.updateSettings");
         let other_calls = other.calls("server.updateSettings");
@@ -201,6 +207,7 @@ fn start_fixture(window: (f32, f32), read_only: bool, multiple: bool) -> Headles
             read_only,
             multiple,
             missing_cli: false,
+            hold_save: false,
         },
     )
 }
@@ -262,6 +269,42 @@ fn replace_token(window: (f32, f32)) {
         .expect("check the credential write");
     app.wait_for("Token request verified")
         .expect("replacement and sibling marker reached the environment");
+}
+
+#[test]
+fn the_token_field_is_cleared_at_submit_before_the_save_answers() {
+    let mut app = start_configured_fixture(
+        DESKTOP,
+        SourceControlFixtureProps {
+            read_only: false,
+            multiple: false,
+            missing_cli: false,
+            hold_save: true,
+        },
+    );
+    expand_github(&mut app);
+    app.wait_for("label:GitHub token")
+        .expect("the masked replacement field");
+    app.type_text("label:GitHub token", FIXTURE_TOKEN)
+        .expect("enter a replacement");
+    let typed = app.screen();
+    assert_eq!(
+        typed.input_text("label:GitHub token").expect("one field"),
+        Some(FIXTURE_TOKEN)
+    );
+    app.press("role:button[Save]")
+        .expect("save the replacement");
+    app.settle();
+    assert_eq!(
+        app.screen()
+            .input_text("label:GitHub token")
+            .expect("one field"),
+        Some("")
+    );
+    app.press_key("ctrl+shift+u")
+        .expect("check the credential write");
+    app.wait_for("Token request verified")
+        .expect("the literal was sent before the field was cleared");
 }
 
 #[test]
@@ -374,6 +417,7 @@ fn missing_cli_still_allows_tokens_but_hides_cli_accounts() {
             read_only: false,
             multiple: false,
             missing_cli: true,
+            hold_save: false,
         },
     );
     expand_github(&mut app);

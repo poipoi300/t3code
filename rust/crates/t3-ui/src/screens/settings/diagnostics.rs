@@ -571,19 +571,66 @@ fn process_actions(
 }
 
 // Only executable basenames are needed for the process table. The full command can carry secrets.
+// The wire joins arguments with spaces, so a path containing one can be impossible to split off:
+// return nothing then, rather than a path fragment or part of an argument.
 fn executable(command: &str) -> &str {
-    command
-        .split_whitespace()
+    let command = command.trim_start();
+    let path = if let Some(quote) = command.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+        command[1..].split(quote).next().unwrap_or_default()
+    } else {
+        unquoted_executable(command)
+    };
+    path.rsplit(['/', '\\']).next().unwrap_or_default()
+}
+
+fn unquoted_executable(command: &str) -> &str {
+    let first = command
+        .split(char::is_whitespace)
         .next()
-        .unwrap_or_default()
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if !absolute(first) {
+        return first;
+    }
+    let mut end = 0;
+    for word in command.split_inclusive(char::is_whitespace) {
+        let token = word.trim_end();
+        if end > 0 && (token.starts_with('-') || token.contains("://") || absolute(token)) {
+            break;
+        }
+        end += word.len();
+        // A Windows image name marks where a spaced path stops. A space after the last
+        // separator would mean the span swallowed arguments.
+        let path = command[..end].trim_end();
+        if token.to_ascii_lowercase().ends_with(".exe")
+            && path
+                .rsplit(['/', '\\'])
+                .next()
+                .is_some_and(|name| !name.contains(char::is_whitespace))
+        {
+            return path;
+        }
+    }
+    // A later separator means the first space may sit inside the executable's path.
+    if command[first.len()..end].contains(['/', '\\']) {
+        ""
+    } else {
+        first
+    }
+}
+
+fn absolute(token: &str) -> bool {
+    token.starts_with(['/', '\\'])
+        || matches!(token.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
 }
 
 fn scrub_snapshot(mut value: ResourceTelemetrySnapshot) -> ResourceTelemetrySnapshot {
     for process in &mut value.processes {
-        process.command = executable(&process.command).to_owned();
+        // As in the TypeScript resource view, the sampler's own name wins over the command line.
+        let name = match process.name.trim() {
+            "" => executable(&process.command),
+            name => name,
+        };
+        process.command = name.to_owned();
         process.name.clear();
         process.status.clear();
         process.electron_service_name = None;
@@ -662,4 +709,35 @@ fn action(
         run,
     )
     .into_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::executable;
+
+    #[test]
+    fn executable_names_never_include_arguments_or_path_fragments() {
+        for (command, name) in [
+            ("agent /home/private/project --token fake", "agent"),
+            ("/usr/bin/agent --token fake", "agent"),
+            ("/usr/bin/node /srv/app/main.js", "node"),
+            ("/usr/bin/fetch https://host.test/path", "fetch"),
+            ("\"/Users/Jane Doe/bin/agent\" --token fake", "agent"),
+            ("'/Users/Jane Doe/bin/agent' run", "agent"),
+            (
+                r#""C:\Program Files\x\agent.exe" --token fake"#,
+                "agent.exe",
+            ),
+            (r"C:\Program Files\x\agent.exe --token fake", "agent.exe"),
+            (r"C:\tools\node.exe app\main.js", "node.exe"),
+            ("/Users/Jane Doe/bin/agent --token fake", ""),
+            ("/Users/Mary Jane Doe/bin/agent", ""),
+            ("/usr/bin/fetch host.test/path?key=fake", ""),
+            ("/usr/bin/wine setup.exe", "wine"),
+            (r"C:\tools\run fake-value other.exe", "run"),
+            ("", ""),
+        ] {
+            assert_eq!(executable(command), name, "{command}");
+        }
+    }
 }
