@@ -20,8 +20,7 @@ const STREAM: &str = "orchestration.subscribeCommandOutput";
 const AT: &str = "2026-01-01T00:00:00Z";
 const COMMAND: &str = "echo one\r\necho two";
 /// Untrusted input: padding, a paste-end marker, a direction override, a lone CR and a CRLF.
-const HOSTILE: &str =
-    "  echo safe \u{202e}# evil\rhidden\nprintf '\x1b[201~'\r\nnext\x00\x7f\n\n";
+const HOSTILE: &str = "  echo safe \u{202e}# evil\rhidden\nprintf '\x1b[201~'\r\nnext\x00\x7f\n\n";
 
 fn command_row(exit: Option<i32>, command: &str) -> MessagesTimelineRow {
     let entry = Rc::new(serde_json::from_value(json!({
@@ -182,7 +181,8 @@ fn copy_command_copies_what_the_header_shows_not_the_raw_input() {
     // `ShellCommandBlock`: `withVisibleControlCharacters(command.trim())`. A CRLF pair stays;
     // the paste-end marker, direction override, lone CR and trailing controls cannot reach the
     // clipboard raw.
-    let shown = "echo safe \\u{202e}# evil\u{240d}hidden\nprintf '\u{241b}[201~'\r\nnext\u{2400}\u{2421}";
+    let shown =
+        "echo safe \\u{202e}# evil\u{240d}hidden\nprintf '\u{241b}[201~'\r\nnext\u{2400}\u{2421}";
     let mut app = start_hostile();
     app.wait_for("connected").expect("paired and configured");
     app.press("id:work-entry-command").expect("expand command");
