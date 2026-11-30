@@ -150,6 +150,11 @@ impl<P: Platform + Clone + 'static> ChatGptHandoff<P> {
             .endpoint(&self.sessions.client, Some(&self.sessions.instance))
     }
 
+    /// Fails once either computer's session is no longer the one this sign-in started on.
+    pub fn check(&self) -> Result<(), ClientError> {
+        self.sessions.check()
+    }
+
     /// Prepares the target, runs the sign-in on the primary server and returns the finished
     /// profile. Dropping the future ends the sign-in. `method` is the chosen auth method, and
     /// `enable` first turns on the managed Codex runtime.
@@ -310,4 +315,108 @@ pub fn chatgpt_account_email<'a>(state: &'a ProviderAuthState, method: &str) -> 
         .as_ref()?
         .as_ref()
         .map(|email| email.0.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::environment::FakeEnvironment;
+    use futures::task::LocalSpawnExt;
+    use serde_json::json;
+    use std::rc::Rc;
+    use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
+    use t3_rpc::CallKind;
+
+    #[test]
+    fn a_finished_sign_in_links_only_to_the_session_it_started_on() {
+        let mut tasks = futures::executor::LocalPool::new();
+        let local = tasks.spawner();
+        let spawn: crate::composition::Spawner = Rc::new(move |future| {
+            local.spawn_local(future).expect("schedule the fixture");
+        });
+        let server = |id: &str, origin: &str| {
+            let server = FakeEnvironment::at_origin(id, origin, spawn.clone());
+            server.set_permissions(&["orchestration:read", "providers:manage"]);
+            server.edit_config(|config| {
+                config["settings"]["providerInstances"]["codex"] =
+                    json!({"driver":"codex","config":{"setupMode":"managed"}});
+                config["providers"] = json!([{
+                    "instanceId":"codex","driver":"codex","enabled":true,"installed":true,
+                    "version":"1.0.0","status":"warning","auth":{"status":"unauthenticated"},
+                    "checkedAt":"2026-11-21T00:00:00.000Z",
+                    "setup":{"canAuthenticate":true,"canInstall":false},
+                    "models":[],"slashCommands":[],"skills":[]
+                }]);
+            });
+            for (method, kind) in [
+                ("provider.install.subscribe", CallKind::Stream),
+                ("provider.chatgpt.handoff.subscribe", CallKind::Stream),
+                ("provider.chatgpt.reconnect-profile", CallKind::Unary),
+                ("provider.chatgpt.import-profile", CallKind::Unary),
+            ] {
+                server.register(method, kind);
+            }
+            server
+        };
+        let primary = server("primary", "http://localhost:3499");
+        let target = server("target", "https://server.test");
+        target.stream_snapshot(
+            "provider.install.subscribe",
+            vec![json!({
+                "driver":"codex","phase":"idle","operationId":null,"downloadedBytes":0,
+                "totalBytes":null,"version":"2.0.0","installedVersion":"2.0.0",
+                "canRemove":false,"message":null
+            })],
+        );
+        target.reply("provider.chatgpt.reconnect-profile", Ok(json!(null)));
+        primary.stream_snapshot(
+            "provider.chatgpt.handoff.subscribe",
+            vec![json!({"phase":"finished","profile":{
+                "registration":{"clientId":"oaiapp_fixture"},
+                "credentials":{
+                    "clientId":"oaiapp_fixture","accessToken":"secret-access",
+                    "refreshToken":"secret-refresh","idToken":"secret-identity",
+                    "issuer":"https://auth.openai.test","expiresAt":4102444800000_u64,
+                    "earliestRefreshAt":null,"scopes":["openid"],"subject":"subject","email":null
+                }
+            }})],
+        );
+        let store = crate::ClientStore::default();
+        let client = ClientRuntime::new(
+            primary.platform().with_environment(&target),
+            store.clone(),
+            OrchestrationV2CreationSource::Web,
+            spawn,
+        );
+        tasks.run_until(async {
+            let this_computer = client.pair(primary.pairing()).await.expect("pair");
+            let remote = client.pair(target.pairing()).await.expect("pair");
+            client.supply_test_primary_route(&this_computer);
+            let connected = || client.client(&remote).and_then(|c| c.session()).is_some();
+            let mut changes = store.subscribe_environment(&remote);
+            while !connected() || store.snapshot().environments[&remote].config.is_none() {
+                changes.next().await.expect("connected");
+            }
+            let handoff = ProviderSettings::new(&client)
+                .chatgpt_handoff(&remote, &ProviderInstanceId("codex".into()))
+                .expect("bind");
+            let transfer = handoff
+                .authorize("chatgpt", false, |_| {})
+                .await
+                .expect("finished sign-in");
+            handoff.check().expect("both sessions are live");
+
+            let prior = store.snapshot().environments[&remote].session;
+            client.reconnect(&remote).await.expect("reconnect");
+            while store.snapshot().environments[&remote].session == prior || !connected() {
+                changes.next().await.expect("a new session");
+            }
+            assert!(matches!(handoff.check(), Err(ClientError::SessionChanged)));
+            assert!(matches!(
+                handoff.link(&transfer).await,
+                Err(ClientError::SessionChanged)
+            ));
+            assert!(target.calls("provider.chatgpt.import-profile").is_empty());
+        });
+    }
 }

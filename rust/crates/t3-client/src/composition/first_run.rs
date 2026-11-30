@@ -50,7 +50,7 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
 
     /// Test hosts have no native primary discovery. Supply the host route of their real,
     /// already paired supervisor without treating arbitrary saved computers as primary.
-    #[cfg(feature = "testing")]
+    #[cfg(any(test, feature = "testing"))]
     pub fn supply_test_primary_route(&self, environment: &EnvironmentId) {
         let mut entries = self.inner.environments.borrow_mut();
         let entry = entries
