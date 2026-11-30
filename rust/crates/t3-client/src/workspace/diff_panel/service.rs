@@ -394,7 +394,10 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
         let selection = self.selection(key);
         let resolved = resolve_selection(key, &selection, &self.turns(key), None);
         if let Some(input) = self.git_input(key, &resolved) {
-            self.git_lease(key, input).resource().invalidate();
+            let mutation = self.runtime.project_files().workspace_mutation(key);
+            self.git_lease(key, input, mutation.as_deref())
+                .resource()
+                .invalidate();
         }
     }
 
@@ -615,11 +618,13 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
         &self,
         key: &ThreadKey,
         input: ReviewDiffPreviewInput,
+        mutation: Option<&str>,
     ) -> QueryLease<ReviewDiffPreviewResult> {
-        self.runtime.query::<WsReviewGetDiffPreviewRpc>(
+        self.runtime.query_scoped::<WsReviewGetDiffPreviewRpc>(
             &key.environment,
             input,
             ResourcePolicy::default(),
+            mutation,
         )
     }
 
@@ -765,13 +770,14 @@ enum ActiveQuery {
 struct Active {
     identity: String,
     ignore_whitespace: bool,
+    workspace_mutation: Option<String>,
     query: ActiveQuery,
     changes: LocalBoxStream<'static, u64>,
     /// The answer's diff as shared text, kept while the answer is the same allocation (held
     /// here, so a later answer cannot take its address).
     text: Option<(TextSource, Rc<str>)>,
     last_patch: Option<PatchState>,
-    updating_whitespace: bool,
+    awaiting_replacement: bool,
 }
 
 struct WatchedCheckout {
@@ -838,13 +844,14 @@ impl<P: Platform + Clone + 'static> Watch<P> {
         &mut self,
         identity: String,
         ignore_whitespace: bool,
+        workspace_mutation: Option<&str>,
         query: impl FnOnce() -> ActiveQuery,
     ) {
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|a| a.identity == identity && a.ignore_whitespace == ignore_whitespace)
-        {
+        if self.active.as_ref().is_some_and(|a| {
+            a.identity == identity
+                && a.ignore_whitespace == ignore_whitespace
+                && a.workspace_mutation.as_deref() == workspace_mutation
+        }) {
             return;
         }
         let last_patch = self
@@ -861,10 +868,11 @@ impl<P: Platform + Clone + 'static> Watch<P> {
         self.active = Some(Active {
             identity,
             ignore_whitespace,
+            workspace_mutation: workspace_mutation.map(str::to_owned),
             query,
             changes,
             text: None,
-            updating_whitespace: last_patch.is_some(),
+            awaiting_replacement: last_patch.is_some(),
             last_patch,
         });
     }
@@ -978,7 +986,7 @@ impl<P: Platform + Clone + 'static> Watch<P> {
                 let identity = format!("checkpoint:{from}:{to}:{scope}");
                 let runtime = service.runtime.clone();
                 let thread = key.clone();
-                self.activate(identity, ignore_whitespace, move || {
+                self.activate(identity, ignore_whitespace, None, move || {
                     let ignore = Some(ignore_whitespace);
                     ActiveQuery::Checkpoint(if from == 0 {
                         runtime.query_scoped::<WsOrchestrationV2GetFullThreadDiffRpc>(
@@ -1008,8 +1016,9 @@ impl<P: Platform + Clone + 'static> Watch<P> {
             }
             (DiffQuery::Git { .. }, Some(input)) if access.allowed => {
                 let identity = format!("git:{session:?}:{cwd:?}:{:?}", resolved.query);
-                self.activate(identity, ignore_whitespace, || {
-                    ActiveQuery::Git(service.git_lease(&key, input.clone()))
+                let mutation = service.runtime.project_files().workspace_mutation(&key);
+                self.activate(identity, ignore_whitespace, mutation.as_deref(), || {
+                    ActiveQuery::Git(service.git_lease(&key, input.clone(), mutation.as_deref()))
                 });
             }
             _ if resolved.turn_selected() && live.is_none() => {
@@ -1036,7 +1045,7 @@ impl<P: Platform + Clone + 'static> Watch<P> {
             query,
             text,
             last_patch,
-            updating_whitespace,
+            awaiting_replacement,
             ..
         }) = self.active.as_mut()
         {
@@ -1109,14 +1118,14 @@ impl<P: Platform + Clone + 'static> Watch<P> {
                 }
             }
             if patch.answered || patch.error.is_some() {
-                *updating_whitespace = false;
+                *awaiting_replacement = false;
                 *last_patch = patch
                     .patch
                     .as_ref()
                     .filter(|p| !p.is_empty())
                     .map(|_| patch.clone());
-            } else if *updating_whitespace && let Some(previous) = last_patch {
-                // Keep the code view mounted until the new whitespace setting has an answer.
+            } else if *awaiting_replacement && let Some(previous) = last_patch {
+                // Keep the code view mounted while refreshing the same selection.
                 patch = PatchState {
                     pending: true,
                     ..previous.clone()
@@ -1126,12 +1135,13 @@ impl<P: Platform + Clone + 'static> Watch<P> {
         let resolved = resolve_selection(&key, &selection, &turns, commit_subject.as_deref());
         if resolved.is_git()
             && access.allowed
+            && patch.answered
+            && !patch.pending
             && patch.error.is_none()
             && patch.patch.is_none()
             && let Some(error) = status.as_ref().and_then(|status| status.error.clone())
         {
             patch.error = Some(error);
-            patch.pending = false;
         }
         let renderable = patch
             .patch

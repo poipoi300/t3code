@@ -7,12 +7,13 @@ mod support {
 }
 use futures::{StreamExt, channel::mpsc, stream::LocalBoxStream};
 use serde_json::json;
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 use support::fake_server::*;
 use t3_client::{
     ClientStore,
     composition::ClientRuntime,
     connection::PairingInput,
+    permissions::SessionGrants,
     types::ThreadKey,
     view_logic::shell::diff_state::Selection,
     workspace::diff_panel::{
@@ -380,6 +381,109 @@ fn bounded_history_preserves_the_saved_selection_for_an_unloaded_turn() {
     .diff_panel();
     let (_, _watch) = until(&mut h, restored.watch(key()), |_| true);
     assert_eq!(restored.selection(&key()), selection);
+}
+
+#[test]
+fn changes_rereads_its_patch_after_a_new_checkpoint() {
+    assert_git_patch_updates("branch", "branch-range");
+}
+
+#[test]
+fn uncommitted_rereads_its_patch_after_a_new_checkpoint() {
+    assert_git_patch_updates("unstaged", "working-tree");
+}
+
+fn assert_git_patch_updates(scope: &str, source: &str) {
+    const PREVIEW: &str = "review.getDiffPreview";
+    let mut h = Harness::new("env");
+    let (updates, stream) = mpsc::unbounded();
+    {
+        let mut state = h.server().state.borrow_mut();
+        state.thread_updates.insert("t1".into(), stream);
+        state.extra_methods.push((PREVIEW, t3_rpc::CallKind::Unary));
+    }
+    let client = paired(&mut h);
+    client
+        .client(&key().environment)
+        .unwrap()
+        .session()
+        .unwrap()
+        .update_grants(SessionGrants {
+            valid: true,
+            scopes: ["orchestration:read".into(), "filesystem:read".into()].into(),
+        });
+    let service = client.diff_panel();
+    h.run(service.select_scope(&key(), scope)).unwrap();
+    let preview = |diff| {
+        Ok(
+            json!({"cwd":"/workspace/project","generatedAt":NOW,"sources":[{
+                "id":source,"kind":source,"title":"Git diff","baseRef":null,"headRef":null,
+                "diff":diff,"diffHash":"hash","truncated":false
+            }]}),
+        )
+    };
+    script(&h, PREVIEW, preview(PATCH));
+    let latest = Rc::new(RefCell::new(None));
+    let record = latest.clone();
+    let mut watch = service.watch(key());
+    h.spawn(async move {
+        while let Some(snapshot) = watch.next().await {
+            record.replace(Some(snapshot));
+        }
+    });
+    let shown = || latest.borrow().as_ref().and_then(|s| s.shown_patch.clone());
+    h.settle();
+    assert!(shown().is_some_and(|p| p.contains("+new")));
+
+    let send_checkpoint = |sequence, new_checkpoint| {
+        let mut snapshot = snapshot_with_checkpoints();
+        snapshot["snapshotSequence"] = json!(sequence);
+        snapshot["projection"]["checkpoints"]
+            .as_array_mut()
+            .unwrap()
+            .push(new_checkpoint);
+        updates
+            .unbounded_send(vec![snapshot, json!({"kind":"synchronized"})])
+            .unwrap();
+    };
+    let mut next = checkpoint("c3", "r3", 3);
+    next["capturedAt"] = json!("2026-11-30T12:00:00.000Z");
+    let new_patch = PATCH.replace("+new", "+after_checkpoint");
+    script(&h, PREVIEW, preview(new_patch.as_str()));
+    send_checkpoint(2, next.clone());
+    h.settle();
+    let previews = |h: &Harness| {
+        h.server()
+            .state
+            .borrow()
+            .rpc_calls
+            .iter()
+            .filter(|(tag, _)| tag == PREVIEW)
+            .map(|(_, payload)| payload.clone())
+            .collect::<Vec<_>>()
+    };
+    let calls = previews(&h);
+    assert_eq!(
+        calls.len(),
+        2,
+        "a new checkpoint refetches the {scope} patch"
+    );
+    assert_eq!(calls[1]["sourceKind"], source);
+    assert!(shown().is_some_and(|p| p.contains("+after_checkpoint")));
+
+    send_checkpoint(3, next);
+    h.settle();
+    assert_eq!(
+        previews(&h).len(),
+        2,
+        "a repeated checkpoint does not refetch the patch"
+    );
+
+    script(&h, PREVIEW, preview(PATCH));
+    service.refresh(&key());
+    h.settle();
+    assert_eq!(previews(&h).len(), 3);
+    assert!(shown().is_some_and(|p| p.contains("+new")));
 }
 
 #[test]
