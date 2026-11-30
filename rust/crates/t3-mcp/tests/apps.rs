@@ -281,3 +281,35 @@ fn app_snapshot_validates_resources_bounds_html_and_injects_csp_before_content()
     );
     assert!(store.snapshot(&ThreadId("test".into()),"todos","show","ui://todos",&[json!({"mimeType":"text/html;profile=mcp-app","text":"界".repeat(MCP_APP_MAX_HTML_BYTES/2)})]).unwrap().is_none());
 }
+
+#[test]
+fn csp_meta_stays_in_head_when_a_doctype_follows_non_html_whitespace() {
+    // HTML5 skips only ASCII whitespace before the doctype. Any other leading
+    // character (NBSP, vertical tab, other Unicode spaces) opens <body>, and a
+    // CSP <meta> placed after it is ignored by the browser.
+    for lead in ["\u{a0}", "\u{b}", "\u{2003}", "\u{3000}", "\u{feff}\u{a0}"] {
+        let html = inject_csp(&format!("{lead}<!doctype html><p>x</p>"), None);
+        assert!(
+            html.starts_with("<!doctype html><meta http-equiv=\"Content-Security-Policy\""),
+            "lead {lead:?}: {html:?}"
+        );
+    }
+    for lead in [
+        "",
+        " ",
+        "\t",
+        "\n",
+        "\u{c}",
+        "\r",
+        "\u{feff}",
+        "\u{feff} \n",
+    ] {
+        let html = inject_csp(&format!("{lead}<!DOCTYPE html ><p>x</p>"), None);
+        assert!(
+            html.starts_with(&format!(
+                "{lead}<!DOCTYPE html ><meta http-equiv=\"Content-Security-Policy\""
+            )),
+            "lead {lead:?}: {html:?}"
+        );
+    }
+}

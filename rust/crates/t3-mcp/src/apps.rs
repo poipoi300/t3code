@@ -352,7 +352,10 @@ pub fn inject_csp(html: &str, csp: Option<&AppCsp>) -> String {
     let meta = format!("<meta http-equiv=\"Content-Security-Policy\" content=\"{policy}\">");
     static DOCTYPE: OnceLock<regex::Regex> = OnceLock::new();
     let doctype = DOCTYPE.get_or_init(|| {
-        regex::Regex::new(r"(?i)^\u{feff}?\s*<!doctype[^>]*>").expect("doctype pattern")
+        // HTML5 skips only ASCII whitespace before the doctype; `\s` would also
+        // match NBSP and other Unicode spaces, which open <body> and leave the
+        // CSP <meta> outside <head>, where browsers ignore it.
+        regex::Regex::new(r"(?i)^\u{feff}?[ \t\n\x0c\r]*<!doctype[^>]*>").expect("doctype pattern")
     });
     if let Some(prefix) = doctype.find(html) {
         format!("{}{meta}{}", prefix.as_str(), &html[prefix.end()..])
