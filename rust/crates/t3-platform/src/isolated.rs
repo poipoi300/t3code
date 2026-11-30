@@ -505,13 +505,27 @@ async fn receive(live: &mut Live, max_reply: usize) -> Result<Vec<u8>, CallError
     Ok(reply)
 }
 
+/// Whether this OS holds a helper to its [`Limits::memory_bytes`]. Where it does not, only the
+/// deadline stops a parser that keeps allocating, and it can take all of the machine's memory
+/// well before then: do not hand a helper input whose parser has no bound of its own.
+pub fn memory_limit_enforced() -> bool {
+    memory_limit_enforced_on(std::env::consts::OS)
+}
+
+/// [`memory_limit_enforced`] for the OS [`std::env::consts::OS`] calls `os`. Linux and Android
+/// enforce the address-space limit; macOS accepts it and does not, and Windows is given none.
+/// An OS not named here has not been shown to.
+pub fn memory_limit_enforced_on(os: &str) -> bool {
+    matches!(os, "linux" | "android")
+}
+
 /// What a helper limits about itself.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// How much more address space the helper may map than it had when it started, in bytes: the
     /// app's own executable and the libraries it loads are already mapped when it begins, and
-    /// what they take is not the parser's. Enforced where the OS enforces it (Linux, Android,
-    /// BSD); where it does not (macOS), a parser's own heap limit is the bound.
+    /// what they take is not the parser's. Enforced where [`memory_limit_enforced`] says so;
+    /// elsewhere a parser's own heap limit is the only bound.
     pub memory_bytes: Option<u64>,
 }
 

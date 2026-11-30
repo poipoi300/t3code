@@ -5,7 +5,10 @@
 use std::{hint::black_box, path::PathBuf, sync::Arc, time::Duration};
 
 use futures::{FutureExt, executor::block_on};
-use t3_platform::isolated::{CallError, Launcher, Limits, Payload, Slots, Worker};
+use t3_platform::isolated::{
+    CallError, Launcher, Limits, Payload, Slots, Worker, memory_limit_enforced,
+    memory_limit_enforced_on,
+};
 
 /// Set in a helper's environment: [`serve_as_the_fixture_helper`] then serves.
 const ENTRY: &str = "T3_PLATFORM_TEST_HELPER";
@@ -255,6 +258,20 @@ fn dropping_the_worker_kills_a_busy_helper() {
     started_working(pid);
     drop(viewing);
     gone(pid);
+}
+
+#[test]
+fn only_linux_and_android_are_said_to_enforce_the_memory_limit() {
+    for os in ["linux", "android"] {
+        assert!(memory_limit_enforced_on(os), "{os}");
+    }
+    for os in ["macos", "windows", "ios", "freebsd", ""] {
+        assert!(!memory_limit_enforced_on(os), "{os}");
+    }
+    assert_eq!(
+        memory_limit_enforced(),
+        memory_limit_enforced_on(std::env::consts::OS)
+    );
 }
 
 #[test]
