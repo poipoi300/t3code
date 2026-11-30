@@ -190,9 +190,12 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
                     .filter(|held| {
                         snapshot.is_some() && held.snapshot.phase == WorktreeSetupPhase::Running
                     })
-                    .map(|held| SetupCancellation {
-                        action: SessionBoundAction::new(held.session, key.clone()),
-                        frame: Rc::downgrade(&held.frame),
+                    .and_then(|held| {
+                        let action = runtime.bind_action(&key.environment, key.clone()).ok()?;
+                        (action.generation() == held.session).then(|| SetupCancellation {
+                            action,
+                            frame: Rc::downgrade(&held.frame),
+                        })
                     });
                 let handed_off = facts.turn_started
                     && snapshot
@@ -279,17 +282,13 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
                 return Ok(false);
             };
             if cancellation.frame.upgrade().is_none()
-                || !cancellation
-                    .action
-                    .is_current(runtime.store(), &key.environment, &key)
                 || !thread_facts(&runtime, &key).setup_enabled()
             {
                 return Ok(false);
             }
-            let endpoint = runtime
-                .client(&key.environment)
-                .and_then(|client| client.session())
-                .ok_or(ClientError::Disconnected)?;
+            let Ok(endpoint) = cancellation.action.endpoint(&runtime, Some(&key)) else {
+                return Ok(false);
+            };
             let input = WorktreeSetupCancelInput {
                 thread_id: key.thread,
             };
