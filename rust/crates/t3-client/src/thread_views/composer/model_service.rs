@@ -612,8 +612,13 @@ impl<P: Platform + Clone + 'static> ComposerModelsSession<P> {
         replace: bool,
     ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
         let this = self.clone();
+        let binding = self
+            .runtime
+            .bind_action(&self.key.environment, self.key.clone());
         async move {
-            let endpoint=this.endpoint()?;let view=this.snapshot();
+            let binding = binding?;
+            let endpoint = binding.endpoint(&this.runtime, Some(&this.key))?;
+            let view = this.snapshot();
             if !replace && (view.selection.instance_id!=selection.instance_id || view.selection.model!=selection.model) {return Err(ClientError::Cancelled);}
             if replace && selection.options.is_none() && view.selection.instance_id==selection.instance_id && view.selection.model==selection.model {selection.options=view.selection.options.clone();}
             let command_id=crate::operations::allocate_command_id(&this.platform,None)?;
@@ -630,7 +635,8 @@ impl<P: Platform + Clone + 'static> ComposerModelsSession<P> {
             if !same_instance {drafts.flush().await?;return Ok(());}
             let command=serde_json::from_value(json!({"type":"thread.model-selection.set","commandId":command_id,"threadId":this.key.thread,"modelSelection":selection}))?;
             let _permit=this.permit(format!("thread:{}",this.key.thread.0)).await;
-            match this.endpoint()?.command::<WsOrchestrationV2DispatchCommandRpc>(command).await {
+            let endpoint = binding.endpoint(&this.runtime, Some(&this.key))?;
+            match endpoint.command::<WsOrchestrationV2DispatchCommandRpc>(command).await {
                 Ok(_)=>{this.state.failures.borrow_mut().remove(&this.key.environment);if let Some(pick)=pick {this.state.applied.borrow_mut().insert(this.key.clone(),pick);}drafts.flush().await?;this.state.changes.notify();Ok(())},
                 Err(error)=>{let error=error.into_client_error();this.failure(&error);Err(error)}
             }
@@ -642,9 +648,16 @@ impl<P: Platform + Clone + 'static> ComposerModelsSession<P> {
         model: String,
     ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
         let this = self.clone();
+        let binding = self.runtime.bind_action(&self.key.environment, ());
         async move {
-            let config=this.config().ok_or(ClientError::Disconnected)?;
-            if config.settings.favorites.is_none()||config.settings.provider_model_preferences.is_none(){this.runtime.composer_preferences().load().await?;}
+            let binding = binding?;
+            let mut endpoint = binding.endpoint(&this.runtime, Some(&()))?;
+            let config = this.config().ok_or(ClientError::Disconnected)?;
+            if config.settings.favorites.is_none() || config.settings.provider_model_preferences.is_none() {
+                let loaded = this.runtime.composer_preferences().load().await;
+                endpoint = binding.endpoint(&this.runtime, Some(&()))?;
+                loaded?;
+            }
             let legacy=this.runtime.composer_preferences().snapshot();let id=(this.key.environment.clone(),instance.clone(),model.clone());
             let prior=this.state.favorites.borrow().get(&id).cloned();
             let favorite=prior.as_ref().filter(|p|p.pending||p.baseline==config.settings.favorites).map_or_else(||config.settings.favorites.as_ref().unwrap_or(&legacy.favorites).iter().any(|f|f.provider==instance&&f.model.0==model),|p|p.desired);
@@ -654,12 +667,18 @@ impl<P: Platform + Clone + 'static> ComposerModelsSession<P> {
             if config.settings.favorites.is_none()&&!legacy.favorites.is_empty(){migrate["favorites"]=json!(legacy.favorites);}
             if config.settings.provider_model_preferences.is_none()&&!legacy.provider_model_preferences.is_empty(){migrate["providerModelPreferences"]=json!(legacy.provider_model_preferences);}
             if migrate.as_object().is_some_and(|m|!m.is_empty()){patch["migrateModelPreferences"]=migrate;}
-            let input=serde_json::from_value(json!({"patch":patch}))?;let endpoint=this.endpoint()?;
+            let input = serde_json::from_value(json!({"patch":patch}))?;
             if !endpoint.available::<WsServerUpdateSettingsRpc>(&input){return Err(ClientError::PermissionDenied{method:"server.updateSettings".into()});}
             this.state.favorites.borrow_mut().insert(id.clone(),Favorite{desired:!favorite,pending:true,baseline:config.settings.favorites.clone(),serial});this.state.changes.notify();
             let mut attempt=FavoriteAttempt{state:this.state.clone(),key:id.clone(),serial,prior:prior.clone(),settled:false};
             let _permit=this.permit("config".into()).await;
-            let result=match this.endpoint(){Ok(endpoint)=>endpoint.command::<WsServerUpdateSettingsRpc>(input).await.map_err(RpcCallError::into_client_error),Err(error)=>Err(error)};
+            let result = match binding.endpoint(&this.runtime, Some(&())) {
+                Ok(endpoint) => endpoint
+                    .command::<WsServerUpdateSettingsRpc>(input)
+                    .await
+                    .map_err(RpcCallError::into_client_error),
+                Err(error) => Err(error),
+            };
             let mut favorites=this.state.favorites.borrow_mut();
             if favorites.get(&id).is_some_and(|p|p.serial==serial){if result.is_ok(){if let Some(pending)=favorites.get_mut(&id){pending.pending=false;}}else if let Some(prior)=prior.filter(|p|!p.pending){favorites.insert(id,prior);}else{favorites.remove(&id);}}
             drop(favorites);attempt.settled=true;this.state.changes.notify();result.map(|_|())
@@ -709,5 +728,70 @@ impl<P: Platform + Clone + 'static> ComposerModelsSession<P> {
             }
         }
         .boxed_local()
+    }
+}
+
+#[cfg(test)]
+mod session_binding_tests {
+    use super::*;
+    use crate::{
+        ClientStore, composition::Spawner, platform::StorageKey,
+        testing::environment::FakeEnvironment, types::ThreadId,
+    };
+    use futures::{executor::LocalPool, task::LocalSpawnExt};
+
+    #[test]
+    fn model_favorite_refuses_session_change_during_device_read() {
+        let mut pool = LocalPool::new();
+        let spawner = pool.spawner();
+        let spawn: Spawner = Rc::new(move |task| spawner.spawn_local(task).expect("test task"));
+        let server = FakeEnvironment::new("models", spawn.clone());
+        server.set_permissions(&["orchestration:read", "settings:write", "providers:manage"]);
+        server.edit_config(|config| {
+            config["settings"]
+                .as_object_mut()
+                .unwrap()
+                .remove("favorites");
+        });
+        let runtime = ClientRuntime::new(
+            server.platform(),
+            ClientStore::default(),
+            OrchestrationV2CreationSource::Web,
+            spawn,
+        );
+        pool.run_until(runtime.pair(server.pairing())).unwrap();
+        pool.run_until_stalled();
+        let key = ThreadKey {
+            environment: EnvironmentId("models".into()),
+            thread: ThreadId("thread".into()),
+        };
+        let models = runtime.composer_models(&key);
+        let read = server.defer_read(StorageKey::new(
+            "client-settings",
+            None,
+            "t3code:client-settings:v1",
+        ));
+        let mut toggle =
+            models.toggle_model_favorite(ProviderInstanceId("codex".into()), "model".into());
+        assert!(toggle.as_mut().now_or_never().is_none());
+        let generation = runtime.store().session_generation(&key.environment);
+        pool.run_until(runtime.reconnect(&key.environment)).unwrap();
+        pool.run_until_stalled();
+        assert_ne!(
+            runtime.store().session_generation(&key.environment),
+            generation
+        );
+        assert!(runtime.bind_action(&key.environment, ()).is_ok());
+        read.send(None).unwrap();
+
+        // The action should refuse as soon as it resumes from reading device settings, before
+        // publishing an optimistic change or waiting for the write lane.
+        let result = toggle.now_or_never();
+        assert!(
+            matches!(result, Some(Err(ClientError::SessionChanged))),
+            "{result:?}"
+        );
+        assert!(models.snapshot().favorites.is_empty());
+        assert!(server.calls("server.updateSettings").is_empty());
     }
 }

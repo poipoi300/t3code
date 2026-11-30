@@ -485,3 +485,82 @@ fn trait_change_rejects_body_ultrathink_and_strips_only_a_controlled_prefix() {
     input.prompt = "Keep ultrathink in this body";
     assert!(plan_model_trait_change(&input, change).is_none());
 }
+
+#[test]
+fn queued_model_selection_refuses_a_replacement_session() {
+    use futures::FutureExt;
+    use t3_client::ClientError;
+
+    let (mut h, runtime, key, _) = model_runtime();
+    let models = runtime.composer_models(&key);
+    let mut selection = models.snapshot().selection.clone();
+    selection.model = "alternate".into();
+    h.server().state.borrow_mut().hold_dispatches = true;
+    let mut first = models.set_model_selection(selection.clone());
+    assert!(first.as_mut().now_or_never().is_none());
+    h.settle();
+    let dispatch_count = |h: &fake_server::Harness| {
+        h.server()
+            .state
+            .borrow()
+            .rpc_calls
+            .iter()
+            .filter(|(tag, _)| tag == "orchestration.dispatchCommand")
+            .count()
+    };
+    assert_eq!(dispatch_count(&h), 1);
+
+    let mut second = models.set_model_selection(selection);
+    assert!(second.as_mut().now_or_never().is_none());
+    h.settle();
+    assert_eq!(dispatch_count(&h), 1, "the second selection is queued");
+    h.server().state.borrow_mut().hold_dispatches = false;
+    h.run(runtime.reconnect(&key.environment)).unwrap();
+    h.settle();
+    assert!(matches!(h.run(first), Err(ClientError::Disconnected)));
+    let result = h.run(second);
+
+    assert_eq!(dispatch_count(&h), 1);
+    assert!(
+        matches!(result, Err(ClientError::SessionChanged)),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn queued_model_favorite_refuses_a_replacement_session() {
+    use futures::FutureExt;
+    use t3_client::ClientError;
+    use t3_contracts::provider_instance::ProviderInstanceId;
+
+    let (mut h, runtime, key, _) = model_runtime();
+    let models = runtime.composer_models(&key);
+    let mut first =
+        models.toggle_model_favorite(ProviderInstanceId("codex".into()), "gpt-5.4".into());
+    let mut second =
+        models.toggle_model_favorite(ProviderInstanceId("codex".into()), "alternate".into());
+    assert!(first.as_mut().now_or_never().is_none());
+    assert!(second.as_mut().now_or_never().is_none());
+    assert_eq!(models.snapshot().favorites.len(), 2, "optimistic favorites");
+    h.run(runtime.reconnect(&key.environment)).unwrap();
+    h.settle();
+    drop(first);
+    let result = h.run(second);
+
+    let server = h.server().state.borrow();
+    let favorites = server
+        .rpc_calls
+        .iter()
+        .filter(|(tag, _)| tag == "server.updateSettings")
+        .map(|(_, input)| &input["patch"]["setModelFavorites"][0]["model"])
+        .collect::<Vec<_>>();
+    assert_eq!(favorites, vec![&json!("gpt-5.4")]);
+    assert!(
+        matches!(result, Err(ClientError::SessionChanged)),
+        "{result:?}"
+    );
+    assert!(
+        models.snapshot().favorites.is_empty(),
+        "optimistic changes rolled back"
+    );
+}
