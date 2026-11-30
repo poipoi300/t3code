@@ -223,8 +223,54 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Whether `next` is text that the editor would join to `previous`.
+fn joins(previous: &Value, next: &Value) -> bool {
+    let marks = |node: &Value| {
+        node["marks"]
+            .as_array()
+            .is_some_and(|marks| !marks.is_empty())
+    };
+    previous["type"] == "text"
+        && next["type"] == "text"
+        && (previous["marks"] == next["marks"] || (!marks(previous) && !marks(next)))
+}
+
+fn has_joins(node: &Value) -> bool {
+    node["content"].as_array().is_some_and(|content| {
+        content.windows(2).any(|pair| joins(&pair[0], &pair[1])) || content.iter().any(has_joins)
+    })
+}
+
+/// Joins each run of text with the same marks at once. NSH joins them a pair at a time, copying
+/// everything before each, and masked formulas leave a run as long as the paste.
+fn join_text(node: &mut Value) {
+    let Some(content) = node.get_mut("content").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut joined: Vec<Value> = Vec::with_capacity(content.len());
+    for mut next in std::mem::take(content) {
+        if let Some(previous) = joined.last_mut()
+            && joins(previous, &next)
+            && let Value::String(text) = &mut previous["text"]
+        {
+            text.push_str(next["text"].as_str().unwrap_or_default());
+            continue;
+        }
+        join_text(&mut next);
+        joined.push(next);
+    }
+    *content = joined;
+}
+
 fn tree(schema: &Schema, value: &Value) -> Result<Node, StateError> {
-    let node = schema.node_from_json(value).map_err(invalid)?;
+    let node = if has_joins(value) {
+        let mut value = value.clone();
+        join_text(&mut value);
+        schema.node_from_json(&value)
+    } else {
+        schema.node_from_json(value)
+    }
+    .map_err(invalid)?;
     node.check().map_err(invalid)?;
     Ok(node)
 }
@@ -2553,6 +2599,73 @@ mod tests {
         drop(editor);
         let other = self::editor("");
         assert!(!weak.submit(&other.session.state()));
+    }
+
+    #[test]
+    fn joining_text_runs_first_gives_the_tree_the_editor_would_have_joined() {
+        let schema = composer_schema(EditorMode::Rich).expect("T3 schema");
+        for source in [
+            "a $x$ b $y$ c",
+            "**a $x$ b** $y$",
+            "> $a$$b$\n- $c$ d\n```\n$e$\n```",
+        ] {
+            let value = document::build_document(
+                source,
+                EditorMode::Rich.options(),
+                |_| None,
+                |_, _| false,
+            );
+            assert!(has_joins(&value), "{source}");
+            let direct = schema.node_from_json(&value).expect("native document");
+            let joined = tree(&schema, &value).expect("joined document");
+            assert!(joined.eq(&direct), "{source}");
+            assert_eq!(
+                document::serialize_document(&joined.to_json()).value,
+                source
+            );
+        }
+    }
+
+    /// What the editor itself does with hostile text, native tree and transactions included.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "timing: run with --release")]
+    fn hostile_text_reaches_the_editor_in_bounded_time() {
+        let repeat =
+            |unit: &str, length: usize| unit.repeat(length / unit.len() + 1)[..length].to_owned();
+        let mut failures = Vec::new();
+        for family in [
+            "$a$ ", "$a$", "**a**", "`", "` ", "[a](", "[a](<", "$a ", "**a** ", "\n", "- a\n",
+            "> a\n", "a ",
+        ] {
+            for (length, budget) in [(50_000, 1_000), (200_000, 4_000)] {
+                let text = repeat(family, length);
+                let mut timed = |operation: &str, run: &mut dyn FnMut()| {
+                    let started = std::time::Instant::now();
+                    run();
+                    let spent = started.elapsed();
+                    println!("{family:8?} {operation:12} {length:>7} {spent:>12.1?}");
+                    if spent.as_millis() > budget {
+                        failures.push(format!("{family:?}/{operation}: {spent:.1?} at {length}"));
+                    }
+                };
+                let mut opened = None;
+                timed("open", &mut || opened = Some(editor(&text)));
+                let editor = opened.expect("opened");
+                timed("snapshot", &mut || drop(editor.read_snapshot()));
+                timed("caret end", &mut || editor.focus_at_end().expect("end"));
+                timed("type", &mut || type_text(&editor, "x"));
+                timed("select all", &mut || {
+                    let state = editor.session.state();
+                    let mut tr = state.tr();
+                    let all = Selection::from_json(tr.doc(), &json!({"type":"all"}));
+                    tr.set_selection(all.expect("all selection"));
+                    editor.dispatch(tr).expect("select all");
+                });
+                let empty = self::editor("");
+                timed("paste", &mut || paste(&empty, &text));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]
