@@ -750,13 +750,10 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
     let editor_boundary = element_ref();
     if let Some(keys) = keys {
         keys.context.focus_within(editor_boundary, "editableFocus");
-        editor_boundary.on_focus_in(move || {
-            keys.context.set(
-                "composerRichTextFocus",
-                mode.get_untracked() == EditorMode::Rich,
-            )
-        });
-        editor_boundary.on_focus_out(move || keys.context.set("composerRichTextFocus", false));
+        let report = keys.context.focus_claim("composerRichTextFocus");
+        let blur = report.clone();
+        editor_boundary.on_focus_in(move || report(mode.get_untracked() == EditorMode::Rich));
+        editor_boundary.on_focus_out(move || blur(false));
     }
     // `composerMenuAnchor`: the body's element and measured width anchor the menus.
     let anchor = element_ref();

@@ -495,24 +495,22 @@ fn recorder(
     error: Signal<Option<String>>,
 ) -> AnyElement {
     let recording = signal(false);
-    let keys = use_context::<Keybindings>().map(|keys| keys.context);
-    let release_capture = move || {
-        if let Some(keys) = keys
-            && untracked(|| keys.values.try_get())
-                .is_some_and(|context| context.get("keybindingCapture"))
-        {
-            keys.set("keybindingCapture", false);
+    let capture =
+        use_context::<Keybindings>().map(|keys| keys.context.focus_claim("keybindingCapture"));
+    let finish = {
+        let capture = capture.clone();
+        move || {
+            let _ = recording.try_set(false);
+            if let Some(report) = &capture {
+                report(false);
+            }
         }
     };
-    let finish = move || {
-        let _ = recording.try_set(false);
-        release_capture();
-    };
-    cleanup(release_capture);
     region(
         move || recording.get(),
         move |active| {
             if !active {
+                let capture = capture.clone();
                 return action(
                     t("Record shortcut"),
                     ButtonVariant::Outline,
@@ -520,8 +518,8 @@ fn recorder(
                     move || {
                         recording.set(true);
                         error.set(None);
-                        if let Some(keys) = keys {
-                            keys.set("keybindingCapture", true);
+                        if let Some(report) = &capture {
+                            report(true);
                         }
                     },
                 );
@@ -529,6 +527,7 @@ fn recorder(
             let focus = element_ref();
             let attached = signal(false);
             let alt_graph = signal(false);
+            let finish = finish.clone();
             view()
                 .focusable(true)
                 .element_ref(&focus)
@@ -541,7 +540,7 @@ fn recorder(
                         focus.focus();
                     }
                 })
-                .on_blur(finish)
+                .on_blur(finish.clone())
                 .on_key_up(move |event: &nsh_core::KeyEvent| {
                     track_alt_graph(alt_graph, &mut client_event(event, false, false), false);
                 })

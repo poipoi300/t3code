@@ -1,5 +1,6 @@
 //! Port of apps/web/src/shortcuts/dispatcher.ts and keybindings.ts (NSH event bindings).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -110,7 +111,8 @@ impl Scope {
 #[derive(Clone, Copy)]
 pub struct KeyContext {
     window: Stored<WindowRef>,
-    pub values: Signal<MatchContext>,
+    values: Signal<MatchContext>,
+    focus_counts: Stored<BTreeMap<&'static str, usize>>,
     pub selection_collapsed: Signal<Option<bool>>,
     pub modifiers: Signal<ModifierState>,
     alt_graph: Signal<bool>,
@@ -122,6 +124,7 @@ impl Default for KeyContext {
         Self {
             window: stored(current_window()),
             values: signal(MatchContext::default()),
+            focus_counts: stored(BTreeMap::new()),
             selection_collapsed: signal(None),
             modifiers: signal(ModifierState::default()),
             alt_graph: signal(false),
@@ -140,21 +143,54 @@ impl KeyContext {
         context
     }
 
-    pub fn set(self, name: &str, value: bool) {
-        self.values.update(|context| {
-            context.0.insert(name.into(), value);
+    /// Report one mounted control's focus. Blur and cleanup can both release the same claim.
+    pub(crate) fn focus_claim(self, name: &'static str) -> impl Fn(bool) + Clone {
+        let active = Rc::new(Cell::new(false));
+        let report = move |focused| {
+            if active.replace(focused) != focused {
+                self.update_focus_count(name, focused);
+            }
+        };
+        let release = report.clone();
+        cleanup(move || release(false));
+        report
+    }
+
+    fn update_focus_count(self, name: &'static str, focused: bool) {
+        let changed = self.focus_counts.try_with(|counts| {
+            let count = counts.entry(name).or_default();
+            if focused {
+                *count += 1;
+                *count == 1
+            } else {
+                *count -= 1;
+                *count == 0
+            }
         });
-        if name == "editableFocus" {
-            self.modifiers_outside_editable
-                .update(|state| state.focus(value));
+        if changed != Some(true) {
+            return;
         }
+        untracked(|| {
+            if let Some(mut context) = self.values.try_get() {
+                context.0.insert(name.into(), focused);
+                let _ = self.values.try_set(context);
+            }
+            if name == "editableFocus"
+                && focused
+                && let Some(mut modifiers) = self.modifiers_outside_editable.try_get()
+            {
+                modifiers.focus(true);
+                let _ = self.modifiers_outside_editable.try_set(modifiers);
+            }
+        });
     }
 
     /// Register on the actual editable, terminal, preview or model-picker focus boundary.
     pub fn focus_within(self, element: ElementRef, name: &'static str) {
-        element.on_focus_in(move || self.set(name, true));
-        element.on_focus_out(move || self.set(name, false));
-        cleanup(move || self.set(name, false));
+        let report = self.focus_claim(name);
+        let blur = report.clone();
+        element.on_focus_in(move || report(true));
+        element.on_focus_out(move || blur(false));
     }
 
     /// Port of shortcutModifierState.ts: the host also calls reset on paste and window blur.

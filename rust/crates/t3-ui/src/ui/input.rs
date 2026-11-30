@@ -6,7 +6,6 @@ use crate::{
     keys::bindings::Keybindings,
     theme::{metrics, palette},
 };
-use std::{cell::Cell, rc::Rc};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum InputSize {
@@ -87,22 +86,11 @@ fn field(
     let Some(keys) = use_context::<Keybindings>() else {
         return input;
     };
-    let focused = Rc::new(Cell::new(false));
-    let blur = {
-        let focused = focused.clone();
-        move || {
-            if focused.replace(false) {
-                keys.context.set("editableFocus", false);
-            }
-        }
-    };
-    cleanup(blur.clone());
+    let report = keys.context.focus_claim("editableFocus");
+    let blur = report.clone();
     input
-        .on_focus(move || {
-            focused.set(true);
-            keys.context.set("editableFocus", true);
-        })
-        .on_blur(blur)
+        .on_focus(move || report(true))
+        .on_blur(move || blur(false))
 }
 
 pub(crate) fn escape_input(

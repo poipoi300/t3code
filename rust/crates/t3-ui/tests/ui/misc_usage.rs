@@ -845,6 +845,215 @@ fn text_fields_report_editable_focus_to_shared_keybindings() {
     assert_eq!(app.screen().input_text("label:Model ID"), Ok(Some("az")));
 }
 
+#[component]
+fn ComposerSecretFocusFixture() -> impl IntoElement {
+    use t3_client::testing::environment;
+    use t3_client::types::{EnvironmentId, ThreadId, ThreadKey};
+    use t3_contracts::orchestration_v2::{ProjectedTurnItemVisibility, TurnItemSecretRequest};
+    use t3_ui::keys::bindings::keyboard_events;
+    use t3_ui::runtime::{Rt, backend::Unavailable, host::Choice};
+    use t3_ui::screens::thread::{
+        composer::thread_composer, rows::secret_request::secret_request_card,
+    };
+
+    theme::install(&Default::default());
+    let keys = focus_test_bindings();
+    let store = ClientStore::default();
+    provide_context(Rt::new(
+        store.clone(),
+        Rc::new(Unavailable("fixture".into())),
+        Choice::Demo,
+    ));
+    let spawner = usage_spawner();
+    let server = FakeEnvironment::new("env", spawner.clone());
+    let key = ThreadKey {
+        environment: EnvironmentId("env".into()),
+        thread: ThreadId("thread-a".into()),
+    };
+    let at = environment::NOW;
+    server.set_shell(environment::shell(&[("thread-a", "Composer thread")]));
+    server.set_thread(
+        "thread-a",
+        environment::projection(
+            "thread-a",
+            "Composer thread",
+            json!([{"id":"request","nodeId":"node","providerTurnId":null,"nativeRequestRef":null,
+                "kind":"user_input","status":"pending",
+                "responseCapability":{"type":"live","providerSessionId":"session"},
+                "createdAt":at,"resolvedAt":null}]),
+            json!([{"type":"user_input_request","id":"input-item","threadId":"thread-a","runId":null,
+                "nodeId":"node","providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,
+                "parentItemId":null,"ordinal":0,"status":"running","title":null,"startedAt":null,
+                "completedAt":null,"updatedAt":at,"requestId":"request",
+                "questions":[{"id":"scope","header":"Scope","question":"Which scope should change?",
+                    "options":[{"label":"Parser only","description":"Touch the parser","value":"parser"}]}]}]),
+        ),
+    );
+    let client = ClientRuntime::new(
+        server.platform(),
+        store,
+        OrchestrationV2CreationSource::Web,
+        spawner.clone(),
+    );
+    let pairing = client.pair(server.pairing());
+    let opening = client.clone();
+    let thread = key.clone();
+    spawner(
+        async move {
+            pairing.await.expect("pair composer server");
+            opening.open_thread(&thread);
+        }
+        .boxed_local(),
+    );
+    let secret: TurnItemSecretRequest = serde_json::from_value(json!({
+        "id":"secret","threadId":"thread-a","runId":null,"nodeId":null,
+        "providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,"parentItemId":null,
+        "ordinal":1,"status":"waiting","title":null,"startedAt":at,"completedAt":null,
+        "updatedAt":at,"label":"API key","reason":"Needed for the fixture","secretStatus":"pending"
+    }))
+    .expect("secret request");
+    keyboard_events(
+        keys,
+        view()
+            .child(secret_request_card(
+                key.environment.clone(),
+                Rc::new(secret),
+                &ProjectedTurnItemVisibility::Local,
+                None,
+            ))
+            .child(thread_composer(client, key)),
+    )
+}
+
+fn focus_test_bindings() -> t3_ui::keys::bindings::Keybindings {
+    use t3_ui::keys::bindings::Scope;
+    let nav = Navigator::new(Route::Home);
+    provide_context(nav);
+    let keys = usage_bindings(nav);
+    keys.register(Scope::default().command("workspace.focusNext", |event| {
+        event.claim();
+        true
+    }));
+    keys
+}
+
+fn composer_secret_focus() -> Headless {
+    let mut app = headless(Root::of::<ComposerSecretFocusFixture>(), DESKTOP);
+    app.wait_for("Which scope should change?")
+        .expect("pending composer question");
+    app
+}
+
+#[test]
+fn editable_focus_composer_to_secret_keeps_digit_and_shortcut_letter() {
+    let mut app = composer_secret_focus();
+    app.type_text("id:composer-editor", "")
+        .expect("focus composer");
+    app.type_text("label:API key", "sk-")
+        .expect("focus secret field");
+    app.press_key("1")
+        .expect("type question digit in secret field");
+    app.press_key("z")
+        .expect("type shortcut letter in secret field");
+    assert_eq!(app.screen().input_text("label:API key"), Ok(Some("sk-1z")));
+}
+
+#[test]
+fn editable_focus_secret_to_composer_and_back() {
+    let mut app = composer_secret_focus();
+    app.type_text("label:API key", "sk-")
+        .expect("focus secret field");
+    app.type_text("id:composer-editor", "")
+        .expect("focus composer");
+    app.press_key("z")
+        .expect("type shortcut letter in composer");
+    assert_eq!(app.screen().input_text("id:composer-editor"), Ok(Some("z")));
+    app.type_text("label:API key", "")
+        .expect("return to secret field");
+    app.press_key("1")
+        .expect("type question digit in secret field");
+    assert_eq!(app.screen().input_text("label:API key"), Ok(Some("sk-1")));
+}
+
+#[component]
+fn EditableBoundaryFixture() -> impl IntoElement {
+    use t3_ui::keys::bindings::keyboard_events;
+    use t3_ui::ui::input::{InputSize, text_field};
+
+    theme::install(&Default::default());
+    let keys = focus_test_bindings();
+    let boundary = element_ref();
+    let editor = element_ref();
+    let show_first = signal(true);
+    keys.context.focus_within(boundary, "editableFocus");
+    keyboard_events(
+        keys,
+        view()
+            .child(
+                view()
+                    .element_ref(&boundary)
+                    .child(when(
+                        move || show_first.get(),
+                        move || {
+                            text_field(
+                                signal(String::new()),
+                                "".into(),
+                                "First field".into(),
+                                InputSize::Default,
+                                move || editor.focus(),
+                            )
+                        },
+                    ))
+                    .child(
+                        nsh_base::input()
+                            .element_ref(&editor)
+                            .test_id("editor")
+                            .on_focus(move || show_first.set(false)),
+                    ),
+            )
+            .child(text_field(
+                signal(String::new()),
+                "".into(),
+                "Second field".into(),
+                InputSize::Default,
+                || {},
+            )),
+    )
+}
+
+fn editable_boundary() -> Headless {
+    let mut app = headless(Root::of::<EditableBoundaryFixture>(), DESKTOP);
+    app.first_render().expect("editable boundary mounted");
+    app
+}
+
+#[test]
+fn editable_focus_unmounting_focused_field_keeps_containing_editor_claim() {
+    let mut app = editable_boundary();
+    app.type_text("label:First field", "a")
+        .expect("focus first field");
+    app.submit("label:First field")
+        .expect("remove field and focus editor in one step");
+    assert_eq!(app.screen().input_text("label:First field"), Ok(None));
+    app.press_key("z").expect("type shortcut letter in editor");
+    assert_eq!(app.screen().input_text("id:editor"), Ok(Some("z")));
+}
+
+#[test]
+fn editable_focus_moves_between_two_mounted_fields() {
+    let mut app = editable_boundary();
+    app.type_text("label:First field", "a")
+        .expect("focus first field");
+    app.type_text("label:Second field", "b")
+        .expect("focus second field");
+    app.press_key("z")
+        .expect("type shortcut letter in second field");
+    assert_eq!(
+        app.screen().input_text("label:Second field"),
+        Ok(Some("bz"))
+    );
+}
+
 #[test]
 fn navigation_back_leaves_usage_in_place_while_a_child_dialog_is_open() {
     let mut app = start(DESKTOP);
