@@ -4,7 +4,6 @@
 
 use nsh_core::desktop::{TitleBarOptions, TitleBarStyle};
 use nsh_core::geometry::point;
-use nsh_core::keymap::Keystroke;
 use nsh_core::platform::Os;
 use nsh_core::prelude::*;
 
@@ -67,10 +66,13 @@ fn picker_granted_by(manifest: &str) -> bool {
     })
 }
 
-/// Whether the platform keeps `stroke` for itself (quitting, hiding, minimizing, full screen),
-/// so it cannot be bound.
-pub fn reserved_stroke(stroke: &Keystroke) -> bool {
-    stroke.reserved(os()).is_some()
+/// Browser windows also use the operating system's keyboard shortcuts.
+pub(crate) fn shortcut_os(host: Os, apple: bool) -> Os {
+    match host {
+        Os::Web if apple => Os::MacOs,
+        Os::Web => Os::Linux,
+        host => host,
+    }
 }
 
 /// `isMacPlatform(navigator.platform)`: settings search lists Mac-only rows here.

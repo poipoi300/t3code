@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use futures::StreamExt;
 use nsh_core::element::desktop::{WindowRef, current_window};
-use nsh_core::keymap::Keystroke;
 use nsh_core::prelude::*;
+use nsh_core::{keymap::Keystroke, platform::Os};
 use t3_client::ClientStore;
 use t3_client::connection::Phase as ConnectionPhase;
 use t3_client::store::{EnvironmentState, Scope as StoreScope};
@@ -429,11 +429,19 @@ fn event_for_shortcut(shortcut: &KeybindingShortcut, context: &MatchContext) -> 
 }
 
 fn native_stroke(shortcut: &KeybindingShortcut) -> Option<String> {
+    native_stroke_for(shortcut, shortcut_platform(), os())
+}
+
+pub(crate) fn native_stroke_for(
+    shortcut: &KeybindingShortcut,
+    platform: &str,
+    host: Os,
+) -> Option<String> {
     // NSH's "plus" means the physical '=' key; TS's '+' is a distinct logical shortcut.
     if shortcut.key == "+" {
         return None;
     }
-    let modifiers = keybindings::shortcut_modifiers(shortcut, shortcut_platform());
+    let modifiers = keybindings::shortcut_modifiers(shortcut, platform);
     let mut parts = Vec::new();
     if modifiers.ctrl {
         parts.push("ctrl");
@@ -452,14 +460,45 @@ fn native_stroke(shortcut: &KeybindingShortcut) -> Option<String> {
         key => key,
     });
     let stroke = parts.join("+");
-    let parsed = Keystroke::parse_with(&stroke, apple_keys()).ok()?;
-    (!crate::host::reserved_stroke(&parsed)).then_some(stroke)
+    parse_native_shortcut(&stroke, platform, host).ok()?;
+    Some(stroke)
+}
+
+pub(crate) fn parse_native_shortcut(
+    stroke: &str,
+    platform: &str,
+    host: Os,
+) -> Result<Keystroke, String> {
+    let apple = keybindings::is_mac_platform(platform);
+    let parsed = Keystroke::parse_with(stroke, apple).map_err(|error| error.to_string())?;
+    if let Some(reason) = parsed.reserved(crate::host::shortcut_os(host, apple)) {
+        return Err(format!("This shortcut is reserved because {reason}."));
+    }
+    Ok(parsed)
 }
 
 pub fn client_event(event: &nsh_core::KeyEvent, down: bool, editable_focus: bool) -> KeyEvent {
+    let key = event.key.to_string();
+    let code = event.code.to_string();
+    // This NSH revision has no modifier-state field for AltGraph. It names the
+    // modifier transition, and Windows/web can report its output as Ctrl+Alt.
+    let alt_graph = key == "AltGraph"
+        || (event.modifiers.ctrl
+            && event.modifiers.alt
+            && !nsh_core::element::try_apple_keys().unwrap_or(false)
+            && key.chars().count() == 1
+            && keybindings::physical_key(&code).is_some_and(|physical| {
+                let base = physical.chars().next().unwrap_or_default();
+                let expected = if event.modifiers.shift {
+                    nsh_core::keymap::shifted(base)
+                } else {
+                    base
+                };
+                !key.eq_ignore_ascii_case(&expected.to_string())
+            }));
     KeyEvent {
-        key: event.key.to_string(),
-        code: event.code.to_string(),
+        key,
+        code,
         modifiers: Modifiers {
             meta: event.modifiers.cmd,
             ctrl: event.modifiers.ctrl,
@@ -469,7 +508,7 @@ pub fn client_event(event: &nsh_core::KeyEvent, down: bool, editable_focus: bool
         event_type: Some(if down { "keydown" } else { "keyup" }.into()),
         repeat: event.repeat,
         editable_focus,
-        alt_graph: false,
+        alt_graph,
     }
 }
 

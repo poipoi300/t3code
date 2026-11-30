@@ -61,28 +61,36 @@ pub fn normalize_event_key(key: &str) -> String {
         value => value.into(),
     }
 }
-fn physical_key(code: &str) -> Option<&str> {
-    match code {
-        "Backquote" => Some("`"),
-        "Backslash" => Some("\\"),
-        "BracketLeft" => Some("["),
-        "BracketRight" => Some("]"),
-        "Comma" => Some(","),
-        "Equal" => Some("="),
-        "Minus" => Some("-"),
-        "Period" => Some("."),
-        "Quote" => Some("'"),
-        "Semicolon" => Some(";"),
-        "Slash" => Some("/"),
+pub fn physical_key(code: &str) -> Option<String> {
+    let key = match code {
+        "Backquote" => "`",
+        "Backslash" => "\\",
+        "BracketLeft" => "[",
+        "BracketRight" => "]",
+        "Comma" => ",",
+        "Equal" => "=",
+        "Minus" => "-",
+        "Period" => ".",
+        "Quote" => "'",
+        "Semicolon" => ";",
+        "Slash" => "/",
         value
             if value.len() == 6
                 && value.starts_with("Digit")
                 && value.as_bytes()[5].is_ascii_digit() =>
         {
-            Some(&value[5..])
+            &value[5..]
         }
-        _ => None,
-    }
+        value
+            if value.len() == 4
+                && value.starts_with("Key")
+                && value.as_bytes()[3].is_ascii_uppercase() =>
+        {
+            return Some(value[3..].to_ascii_lowercase());
+        }
+        _ => return None,
+    };
+    Some(key.to_owned())
 }
 fn latin_letter(value: &str) -> bool {
     value.len() == 1 && value.as_bytes()[0].is_ascii_lowercase()
@@ -97,21 +105,13 @@ pub fn shortcut_key_from_event(event: &KeyEvent) -> String {
     {
         return layout;
     }
-    physical_key(&event.code)
-        .map(String::from)
-        .unwrap_or(layout)
+    physical_key(&event.code).unwrap_or(layout)
 }
 pub fn resolve_event_keys(event: &KeyEvent) -> BTreeSet<String> {
-    let layout = normalize_event_key(&event.key);
-    let mut keys = BTreeSet::from([layout.clone(), shortcut_key_from_event(event)]);
-    if !latin_letter(&layout)
-        && event.code.len() == 4
-        && event.code.starts_with("Key")
-        && event.code.as_bytes()[3].is_ascii_uppercase()
-    {
-        keys.insert(event.code[3..].to_ascii_lowercase());
-    }
-    keys
+    BTreeSet::from([
+        normalize_event_key(&event.key),
+        shortcut_key_from_event(event),
+    ])
 }
 pub fn shortcut_modifiers(shortcut: &KeybindingShortcut, platform: &str) -> Modifiers {
     let mac = is_mac_platform(platform);

@@ -18,7 +18,7 @@ pub fn text_field(
     label: String,
     size: InputSize,
     on_submit: impl Fn() + 'static,
-) -> impl IntoElement {
+) -> nsh_base::Input {
     field(value, placeholder, label, size, false, || false, on_submit)
 }
 
@@ -49,7 +49,7 @@ fn field(
     masked: bool,
     disabled: impl Fn() -> bool + 'static,
     on_submit: impl Fn() + 'static,
-) -> impl IntoElement {
+) -> nsh_base::Input {
     let height = move || {
         let m = metrics();
         px(match size {
@@ -80,4 +80,39 @@ fn field(
         .text_size(move || px(metrics().text))
         .text_color(move || palette().foreground)
         .focus_visible(|s| s.ring(px(2.0)).ring_inset().ring_color(palette().ring))
+}
+
+pub(crate) fn escape_input(
+    field: nsh_base::Input,
+    on_escape: impl Fn(ElementRef) + Copy + 'static,
+) -> nsh_base::Input {
+    let input = element_ref();
+    let focused = signal(false);
+    // Native text inputs own their key events. Bind Escape only while this
+    // input has focus so NSH consumes it before dismissing the dialog.
+    effect(move || {
+        if focused.get() {
+            on_key_with(
+                "escape",
+                KeyOptions {
+                    when: nsh_core::keymap::When::Always,
+                    for_focus: true,
+                    ..Default::default()
+                },
+                move |_| on_escape(input),
+            );
+        }
+    });
+    field
+        .element_ref(&input)
+        .on_focus(move || focused.set(true))
+        .on_blur(move || focused.set(false))
+}
+
+pub(crate) fn clear_or_leave(query: Signal<String>, input: ElementRef) {
+    if query.with_untracked(String::is_empty) {
+        input.blur();
+    } else {
+        query.set(String::new());
+    }
 }

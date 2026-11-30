@@ -2,21 +2,22 @@
 
 use std::collections::BTreeSet;
 
-use nsh_core::{keyboard::KeyCapture, prelude::*};
+use nsh_core::{keyboard::KeyCapture, platform::Os, prelude::*};
 use t3_client::{
     services::settings::{
+        search::SETTINGS_SEARCH_ITEMS,
         service::SettingsWriteAccess,
         sessions::{KeybindingEdit, SettingsSessions},
     },
     view_logic::shell::keybindings::{
         self, default_keybindings, format_shortcut_label, merge_with_defaults, parse_shortcut,
-        parse_when, shortcut_conflict_key, shortcut_key_from_event,
+        parse_when, shortcut_conflict_key,
     },
 };
 use t3_contracts::{
-    base_schemas::TrimmedNonEmptyString,
     keybindings::{
-        KeybindingCommand, KeybindingShortcut, KeybindingWhenNode, ResolvedKeybindingRule,
+        KeybindingCommand, KeybindingShortcut, KeybindingValue, KeybindingWhen, KeybindingWhenNode,
+        MAX_KEYBINDING_VALUE_LENGTH, MAX_KEYBINDING_WHEN_LENGTH, ResolvedKeybindingRule,
         STATIC_KEYBINDING_COMMANDS,
     },
     server::{ServerUpsertKeybindingInput, ServerUpsertKeybindingReplaceTarget},
@@ -27,10 +28,11 @@ use super::shell::{
 };
 use crate::{
     i18n::t,
-    keys::bindings::{Keybindings, client_event},
+    keys::bindings::{Keybindings, client_event, parse_native_shortcut},
     theme::tw,
     ui::{
         button::{ButtonContent, ButtonSize, ButtonVariant, button},
+        input::{clear_or_leave, escape_input},
         select::{SelectItem, SelectProps, Value, select},
     },
 };
@@ -53,6 +55,7 @@ struct Panel {
     busy: Signal<bool>,
     error: Signal<Option<String>>,
     platform: &'static str,
+    host: Os,
 }
 
 impl Panel {
@@ -137,6 +140,7 @@ pub fn screen() -> AnyElement {
         busy: signal(false),
         error: signal(None),
         platform: if apple_keys() { "MacIntel" } else { "Linux" },
+        host: os(),
     };
     let query = signal(String::new());
     effect(move || {
@@ -171,7 +175,10 @@ pub fn screen() -> AnyElement {
                 "Keybindings".into(),
                 view()
                     .app_class(tw("flex flex-col gap-2 p-3 sm:flex-row"))
-                    .child(field("Search keybindings", "", query, || false))
+                    .child(escape_input(
+                        field("Search keybindings", "", query, || false, || {}),
+                        move |input| clear_or_leave(query, input),
+                    ))
                     .child(action(
                         t("Add keybinding"),
                         ButtonVariant::Outline,
@@ -324,13 +331,13 @@ fn editor(panel: Panel, edit: Editor) -> AnyElement {
             .map_or(String::new(), |when| when.0),
     );
     let replace = stored(replace);
+    let shortcut = computed(move || editor_shortcut(&chord.get(), panel.platform, panel.host));
+    let condition = computed(move || editor_condition(&when.get()));
     let valid = computed(move || {
-        let key = chord.get();
-        let condition = when.get();
-        let command = command.get();
-        parse_shortcut(key.trim()).is_some()
-            && (condition.trim().is_empty() || parse_when(condition.trim()).is_some())
-            && !command.is_empty()
+        let (Ok(key), Ok(condition)) = (shortcut.get(), condition.get()) else {
+            return false;
+        };
+        !command.with(String::is_empty)
             && replace.with(|target| {
                 target.as_ref().is_none_or(|target| {
                     key != target.key.0
@@ -339,10 +346,11 @@ fn editor(panel: Panel, edit: Editor) -> AnyElement {
                             .as_ref()
                             .and_then(Option::as_ref)
                             .map_or("", |when| &when.0)
-                            != condition
+                            != condition.as_ref().map_or("", |when| &when.0)
                 })
             })
     });
+    let recording_error = signal(None::<String>);
     let editor_ref = element_ref();
     let revealed = signal(false);
     let command_picker = replace.with(|replace| replace.is_none()).then(|| {
@@ -392,25 +400,54 @@ fn editor(panel: Panel, edit: Editor) -> AnyElement {
             }
         }))
         .child(command_picker)
-        .child(field("Shortcut", "mod+shift+k", chord, move || {
-            panel.busy.get()
-        }))
-        .child(recorder(chord, panel.platform))
-        .child(field("When expression", "Always", when, move || {
-            panel.busy.get()
-        }))
+        .child(escape_input(
+            field(
+                "Shortcut",
+                "mod+shift+k",
+                chord,
+                move || panel.busy.get(),
+                move || recording_error.set(None),
+            ),
+            move |_| {
+                if !panel.busy.get_untracked() {
+                    panel.edit.set(None);
+                }
+            },
+        ))
+        .child(recorder(chord, panel.platform, panel.host, recording_error))
+        .child(escape_input(
+            field(
+                "When expression",
+                "Always",
+                when,
+                move || panel.busy.get(),
+                || {},
+            ),
+            move |_| {
+                if !panel.busy.get_untracked() {
+                    panel.edit.set(None);
+                }
+            },
+        ))
         .child(
             text(move || {
-                let expression = when.get();
-                if !expression.trim().is_empty() && parse_when(expression.trim()).is_none() {
-                    t("Use variables with !, &&, ||, and parentheses.")
-                } else {
-                    let expression = parse_when(expression.trim())
-                        .as_ref()
-                        .map_or(String::new(), when_input);
-                    replace.with(|replace| {
-                        panel.conflict(chord.get().trim(), &expression, replace.as_ref())
-                    })
+                if let Some(error) = recording_error.get() {
+                    return error;
+                }
+                let expression = match condition.get() {
+                    Ok(expression) => expression,
+                    Err(error) => return error,
+                };
+                match shortcut.get() {
+                    Ok(key) => replace.with(|replace| {
+                        panel.conflict(
+                            &key,
+                            expression.as_ref().map_or("", |when| &when.0),
+                            replace.as_ref(),
+                        )
+                    }),
+                    Err(error) if !chord.with(|key| key.trim().is_empty()) => error,
+                    Err(_) => String::new(),
                 }
             })
             .app_class(tw("text-xs text-warning")),
@@ -426,14 +463,16 @@ fn editor(panel: Panel, edit: Editor) -> AnyElement {
                         if !valid.get_untracked() {
                             return;
                         }
-                        let expression = parse_when(when.get_untracked().trim())
-                            .as_ref()
-                            .map(when_input);
+                        let (Ok(key), Ok(expression)) =
+                            (shortcut.get_untracked(), condition.get_untracked())
+                        else {
+                            return;
+                        };
                         panel.submit(upsert(
                             Target {
                                 command: KeybindingCommand(command.get_untracked()),
-                                key: TrimmedNonEmptyString(chord.get_untracked().trim().to_owned()),
-                                when: expression.map(|when| Some(TrimmedNonEmptyString(when))),
+                                key: KeybindingValue::from(key.as_str()),
+                                when: expression.map(Some),
                             },
                             replace.get(),
                         ));
@@ -449,7 +488,12 @@ fn editor(panel: Panel, edit: Editor) -> AnyElement {
         .into_element()
 }
 
-fn recorder(chord: Signal<String>, platform: &'static str) -> AnyElement {
+fn recorder(
+    chord: Signal<String>,
+    platform: &'static str,
+    host: Os,
+    error: Signal<Option<String>>,
+) -> AnyElement {
     let recording = signal(false);
     let keys = use_context::<Keybindings>().map(|keys| keys.context);
     let release_capture = move || {
@@ -475,6 +519,7 @@ fn recorder(chord: Signal<String>, platform: &'static str) -> AnyElement {
                     || false,
                     move || {
                         recording.set(true);
+                        error.set(None);
                         if let Some(keys) = keys {
                             keys.set("keybindingCapture", true);
                         }
@@ -483,6 +528,7 @@ fn recorder(chord: Signal<String>, platform: &'static str) -> AnyElement {
             }
             let focus = element_ref();
             let attached = signal(false);
+            let alt_graph = signal(false);
             view()
                 .focusable(true)
                 .element_ref(&focus)
@@ -496,15 +542,34 @@ fn recorder(chord: Signal<String>, platform: &'static str) -> AnyElement {
                     }
                 })
                 .on_blur(finish)
+                .on_key_up(move |event: &nsh_core::KeyEvent| {
+                    if event.key.as_ref() == "AltGraph" || event.code.as_ref() == "AltRight" {
+                        alt_graph.set(false);
+                    }
+                })
                 .on_key_down(move |event: &nsh_core::KeyEvent| {
-                    let key = client_event(event, true, false);
-                    if keybindings::normalize_event_key(&key.key) == "escape" {
-                        finish();
-                    } else if let Some(input) = record_input(&key, platform) {
-                        batch(|| {
+                    let mut key = client_event(event, true, false);
+                    match key.key.as_str() {
+                        "Escape" | "Esc" => {
+                            error.set(None);
+                            finish();
+                            return;
+                        }
+                        "AltGraph" => alt_graph.set(true),
+                        _ => {}
+                    }
+                    key.alt_graph |= alt_graph.get_untracked();
+                    match record_input(&key, platform, host) {
+                        Ok(Some(input)) => batch(|| {
+                            error.set(None);
                             chord.set(input);
                             finish();
-                        });
+                        }),
+                        Ok(None) => {}
+                        Err(message) => {
+                            chord.set(String::new());
+                            error.set(Some(message));
+                        }
                     }
                 })
                 .app_class(tw("rounded border border-primary bg-muted p-2 text-sm"))
@@ -514,53 +579,89 @@ fn recorder(chord: Signal<String>, platform: &'static str) -> AnyElement {
     )
 }
 
-fn record_input(event: &keybindings::KeyEvent, platform: &str) -> Option<String> {
-    let physical = shortcut_key_from_event(event);
-    let layout = keybindings::normalize_event_key(&event.key);
-    let shifted = "~!@#$%^&*()_+{}|:\"<>?";
-    let bare = "`1234567890-=[]\\;',./";
-    let us_shift = event.modifiers.shift
-        && shifted
-            .chars()
-            .zip(bare.chars())
-            .any(|(symbol, key)| layout == symbol.to_string() && physical == key.to_string());
-    let key = if layout.chars().count() == 1 && !event.modifiers.alt && !us_shift {
-        layout
-    } else {
-        physical
-    };
-    let function = key.strip_prefix('f').is_some_and(|number| {
-        (1..=2).contains(&number.len()) && number.bytes().all(|byte| byte.is_ascii_digit())
-    });
-    if key.chars().count() != 1
-        && !function
-        && !matches!(
-            key.as_str(),
-            "enter"
-                | "tab"
-                | "backspace"
-                | "delete"
-                | "home"
-                | "end"
-                | "pageup"
-                | "pagedown"
-                | "arrowup"
-                | "arrowdown"
-                | "arrowleft"
-                | "arrowright"
-        )
-    {
-        return None;
+fn record_input(
+    event: &keybindings::KeyEvent,
+    platform: &str,
+    host: Os,
+) -> Result<Option<String>, String> {
+    let logical = keybindings::normalize_event_key(&event.key);
+    if matches!(
+        logical.as_str(),
+        "alt" | "altgraph" | "control" | "meta" | "shift" | "capslock" | "fn"
+    ) {
+        return Ok(None);
     }
-    let mac = keybindings::is_mac_platform(platform);
+    if event.alt_graph {
+        return Err(t(
+            "AltGr produces text and cannot be recorded as a shortcut.",
+        ));
+    }
+
     let modifiers = event.modifiers;
-    Some(shortcut_input(&KeybindingShortcut {
+    let mac = keybindings::is_mac_platform(platform);
+    let mut key = logical.clone();
+    if let Some(physical) = keybindings::physical_key(&event.code) {
+        let base = physical.chars().next().unwrap_or_default();
+        let shifted = nsh_core::keymap::shifted(base);
+        let layout_symbol = logical != physical && !matches!(logical.as_bytes(), [b'a'..=b'z']);
+        let physical_shift = modifiers.shift && event.key == shifted.to_string();
+        if layout_symbol
+            || physical_shift
+            || (host == Os::Web && (modifiers.alt || modifiers.shift))
+        {
+            // GTK derives shortcuts from the active layout and Windows uses
+            // virtual keys. Neither exposes the resolved shortcut on raw events.
+            if (matches!(host, Os::Linux | Os::Windows) && !physical_shift)
+                || (matches!(host, Os::Web | Os::MacOs)
+                    && !modifiers.shift
+                    && !modifiers.alt
+                    && matches!(logical.as_bytes(), [b'!'..=b'~']))
+            {
+                return Err(t(
+                    "This key cannot be bound on the current keyboard layout.",
+                ));
+            }
+            key = physical;
+        }
+    }
+    let input = shortcut_input(&KeybindingShortcut {
         key,
         mod_key: if mac { modifiers.meta } else { modifiers.ctrl },
         ctrl_key: mac && modifiers.ctrl,
         meta_key: !mac && modifiers.meta,
         shift_key: modifiers.shift,
         alt_key: modifiers.alt,
+    });
+    editor_shortcut(&input, platform, host).map(Some)
+}
+
+fn editor_shortcut(input: &str, platform: &str, host: Os) -> Result<String, String> {
+    let input = KeybindingValue::checked(input).map_err(|_| {
+        if t3_contracts::wire::trim_js(input).is_empty() {
+            t("Enter a shortcut.")
+        } else {
+            format!("Use at most {MAX_KEYBINDING_VALUE_LENGTH} characters for a shortcut.")
+        }
+    })?;
+    let stroke = parse_native_shortcut(&input.0, platform, host)?;
+    let canonical = stroke.to_string();
+    let key = canonical.rsplit('+').next().unwrap_or_default();
+    let mac = keybindings::is_mac_platform(platform);
+    let mods = stroke.modifiers;
+    Ok(shortcut_input(&KeybindingShortcut {
+        key: match key {
+            "up" => "arrowup",
+            "down" => "arrowdown",
+            "left" => "arrowleft",
+            "right" => "arrowright",
+            key => key,
+        }
+        .into(),
+        mod_key: if mac { mods.cmd } else { mods.ctrl },
+        ctrl_key: mac && mods.ctrl,
+        meta_key: !mac && mods.cmd,
+        shift_key: mods.shift,
+        alt_key: mods.alt,
     }))
 }
 
@@ -592,33 +693,70 @@ fn condition(rule: &ResolvedKeybindingRule) -> String {
         .map_or(String::new(), when_input)
 }
 
+fn editor_condition(input: &str) -> Result<Option<KeybindingWhen>, String> {
+    let input = t3_contracts::wire::trim_js(input);
+    if input.is_empty() {
+        return Ok(None);
+    }
+    let when = KeybindingWhen::checked(input).map_err(|_| {
+        format!("Use at most {MAX_KEYBINDING_WHEN_LENGTH} characters for a condition.")
+    })?;
+    parse_when(&when.0)
+        .map(|ast| Some(KeybindingWhen::from(when_input(&ast).as_str())))
+        .ok_or_else(|| t("Use variables with !, &&, ||, and parentheses."))
+}
+
 fn when_input(node: &KeybindingWhenNode) -> String {
-    fn operand(node: &KeybindingWhenNode) -> String {
+    fn write(node: &KeybindingWhenNode, min_precedence: u8, spaced: bool, out: &mut String) {
+        let precedence = match node {
+            KeybindingWhenNode::Or { .. } => 1,
+            KeybindingWhenNode::And { .. } => 2,
+            KeybindingWhenNode::Not { .. } => 3,
+            KeybindingWhenNode::Identifier { .. } => 4,
+        };
+        let parenthesized = precedence < min_precedence;
+        if parenthesized {
+            out.push('(');
+        }
         match node {
-            KeybindingWhenNode::And { .. } | KeybindingWhenNode::Or { .. } => {
-                format!("({})", when_input(node))
+            KeybindingWhenNode::Identifier { name } => out.push_str(name),
+            KeybindingWhenNode::Not { node } => {
+                out.push('!');
+                write(node, precedence, spaced, out);
             }
-            _ => when_input(node),
+            KeybindingWhenNode::And { left, right } | KeybindingWhenNode::Or { left, right } => {
+                write(left, precedence, spaced, out);
+                if spaced {
+                    out.push(' ');
+                }
+                out.push_str(if precedence == 2 { "&&" } else { "||" });
+                if spaced {
+                    out.push(' ');
+                }
+                write(right, precedence + 1, spaced, out);
+            }
+        }
+        if parenthesized {
+            out.push(')');
         }
     }
-    match node {
-        KeybindingWhenNode::Identifier { name } => name.clone(),
-        KeybindingWhenNode::Not { node } => format!("!{}", operand(node)),
-        KeybindingWhenNode::And { left, right } => {
-            format!("{} && {}", operand(left), operand(right))
-        }
-        KeybindingWhenNode::Or { left, right } => {
-            format!("{} || {}", operand(left), operand(right))
-        }
+
+    let mut input = String::new();
+    write(node, 0, true, &mut input);
+    // A rule accepted at the wire limit must still be addressable when editing or removing it.
+    if input.encode_utf16().count() > MAX_KEYBINDING_WHEN_LENGTH {
+        input.clear();
+        write(node, 0, false, &mut input);
     }
+    input
 }
 
 fn target(rule: &ResolvedKeybindingRule) -> Target {
     let condition = condition(rule);
     Target {
         command: rule.command.clone(),
-        key: TrimmedNonEmptyString(shortcut_input(&rule.shortcut)),
-        when: (!condition.is_empty()).then_some(Some(TrimmedNonEmptyString(condition))),
+        key: KeybindingValue::from(shortcut_input(&rule.shortcut).as_str()),
+        when: (!condition.is_empty()).then(|| Some(KeybindingWhen::from(condition.as_str()))),
     }
 }
 
@@ -632,6 +770,12 @@ fn upsert(target: Target, replace: Option<Target>) -> KeybindingEdit {
 }
 
 fn command_label(command: &str) -> String {
+    if let Some(item) = SETTINGS_SEARCH_ITEMS
+        .iter()
+        .find(|item| item.id.strip_prefix("keybinding-") == Some(command))
+    {
+        return item.title.to_owned();
+    }
     fn words(segment: &str) -> String {
         let mut label = String::new();
         for (index, character) in segment.chars().enumerate() {
@@ -662,12 +806,16 @@ fn field(
     placeholder: &'static str,
     value: Signal<String>,
     disabled: impl Fn() -> bool + 'static,
-) -> impl IntoElement {
+    on_edit: impl Fn() + 'static,
+) -> nsh_base::Input {
     nsh_base::input()
         .label(t(label))
         .placeholder(t(placeholder))
         .value(move || value.get())
-        .on_change(move |text: &str| value.set(text.to_owned()))
+        .on_change(move |text: &str| {
+            value.set(text.to_owned());
+            on_edit();
+        })
         .disabled(disabled)
         .app_class(tw(
             "h-8 min-w-0 flex-1 rounded-lg border border-input bg-background px-2 text-sm",
@@ -688,4 +836,162 @@ fn action(
         on_press,
     )
     .into_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::bindings::native_stroke_for;
+    use nsh_core::keymap::{KeyBinding, Keymap, Keystroke, When};
+
+    #[test]
+    fn rows_use_the_typescript_command_titles() {
+        for (command, expected) in [
+            ("composer.dictation", "Composer: Start or Finish Dictation"),
+            (
+                "composer.sendAlternate",
+                "Composer: Opposite Queue or Steer Action",
+            ),
+            (
+                "composer.sendAndNewThread",
+                "Composer: Send and Start New Thread",
+            ),
+            ("composer.sendBackground", "Composer: Start in Background"),
+            ("preview.find", "Preview: Find on Page"),
+            ("preview.focusUrl", "Preview: Focus URL"),
+            ("thread.copyReference", "Pull Request: Copy Link or Thread"),
+            (
+                "thread.editQueuedMessage",
+                "Queue: Edit Last Queued Message",
+            ),
+            (
+                "thread.steerQueuedMessage",
+                "Queue: Send First Queued Message",
+            ),
+            ("usage.period.day", "Usage: Period: Past 24h"),
+            ("usage.period.week", "Usage: Period: 7 days"),
+            ("usage.period.month", "Usage: Period: 30 days"),
+            ("usage.period.quarter", "Usage: Period: 90 days"),
+            ("view.reopenClosed", "Reopen Closed Tab"),
+            ("workspace.focusNext", "Focus Next Workspace Area"),
+            ("workspace.focusPrevious", "Focus Previous Workspace Area"),
+        ] {
+            assert_eq!(command_label(command), expected, "{command}");
+        }
+    }
+
+    #[test]
+    fn recorded_shortcuts_round_trip_through_the_native_keymap() {
+        for (platform, host, apple) in [
+            ("Linux", Os::Linux, false),
+            ("Win32", Os::Windows, false),
+            ("MacIntel", Os::MacOs, true),
+            ("MacIntel", Os::Web, true),
+            ("Linux", Os::Web, false),
+        ] {
+            for (key, code) in [
+                ("&", "Digit1"),
+                ("é", "Digit2"),
+                ("+", "BracketRight"),
+                ("Dead", "KeyN"),
+                ("∫", "KeyB"),
+                ("a", "KeyA"),
+                ("?", "Slash"),
+                ("F24", "F24"),
+                ("ArrowUp", "ArrowUp"),
+                (" ", "Space"),
+            ] {
+                for flags in 0..16 {
+                    let event = keybindings::KeyEvent {
+                        key: key.into(),
+                        code: code.into(),
+                        modifiers: keybindings::Modifiers {
+                            meta: flags & 1 != 0,
+                            ctrl: flags & 2 != 0,
+                            alt: flags & 4 != 0,
+                            shift: flags & 8 != 0,
+                        },
+                        ..Default::default()
+                    };
+                    if let Ok(Some(input)) = record_input(&event, platform, host) {
+                        let native = Keystroke::parse_with(&input, apple).expect("native shortcut");
+                        let shortcut = parse_shortcut(&input).expect("wire shortcut");
+                        let stroke = native_stroke_for(&shortcut, platform, host)
+                            .expect("registered shortcut");
+                        let registered =
+                            Keystroke::parse_with(&stroke, apple).expect("keymap registration");
+                        let keymap =
+                            Keymap::new(vec![KeyBinding::new(1, registered, When::Always, false)]);
+                        assert_eq!(
+                            keymap.find(native, true, false).fired(),
+                            Some(1),
+                            "{event:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut event = keybindings::KeyEvent {
+            key: "∫".into(),
+            code: "KeyB".into(),
+            modifiers: keybindings::Modifiers {
+                meta: true,
+                alt: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            record_input(&event, "MacIntel", Os::MacOs).expect("Option+B"),
+            Some("mod+alt+b".into())
+        );
+        event.key = "Dead".into();
+        event.code = "KeyN".into();
+        assert_eq!(
+            record_input(&event, "MacIntel", Os::MacOs).expect("Option+N"),
+            Some("mod+alt+n".into())
+        );
+        event.alt_graph = true;
+        assert!(
+            record_input(&event, "Linux", Os::Linux)
+                .expect_err("AltGr is refused")
+                .contains("AltGr")
+        );
+    }
+
+    #[test]
+    fn editor_normalizes_input_and_refuses_os_shortcuts() {
+        for (host, platform, shortcuts) in [
+            (Os::Linux, "Linux", &["Ctrl+Q", "Alt+F4", "F11"][..]),
+            (Os::Windows, "Win32", &["Ctrl+Q", "Alt+F4", "F11"][..]),
+            (
+                Os::MacOs,
+                "MacIntel",
+                &["Cmd+Q", "Cmd+H", "Cmd+Alt+H", "Cmd+M", "Ctrl+Cmd+F"][..],
+            ),
+        ] {
+            for shortcut in shortcuts {
+                assert!(
+                    editor_shortcut(shortcut, platform, host)
+                        .expect_err(shortcut)
+                        .contains("reserved")
+                );
+            }
+        }
+        assert_eq!(
+            editor_shortcut("Ctrl+B", "Linux", Os::Linux),
+            Ok("mod+b".into())
+        );
+        assert_eq!(
+            editor_shortcut("Cmd+Option+B", "MacIntel", Os::MacOs),
+            Ok("mod+alt+b".into())
+        );
+        for shortcut in ["mod+banana", "f0", "f25", "f99"] {
+            assert!(
+                editor_shortcut(shortcut, "Linux", Os::Linux).is_err(),
+                "{shortcut}"
+            );
+        }
+    }
 }

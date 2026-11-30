@@ -1,10 +1,11 @@
-use crate::base_schemas::TrimmedNonEmptyString;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const MAX_WHEN_EXPRESSION_DEPTH: usize = 64;
 pub const MAX_SCRIPT_ID_LENGTH: usize = 24;
 pub const MAX_KEYBINDINGS_COUNT: usize = 256;
+pub const MAX_KEYBINDING_VALUE_LENGTH: usize = 64;
+pub const MAX_KEYBINDING_WHEN_LENGTH: usize = 256;
 pub const STATIC_KEYBINDING_COMMANDS: &[&str] = &[
     "thread.jump.1",
     "thread.jump.2",
@@ -149,8 +150,47 @@ impl From<ScriptRunCommandPattern> for String {
     }
 }
 
-pub type KeybindingValue = TrimmedNonEmptyString;
-pub type KeybindingWhen = TrimmedNonEmptyString;
+pub type KeybindingValue = KeybindingString<MAX_KEYBINDING_VALUE_LENGTH>;
+pub type KeybindingWhen = KeybindingString<MAX_KEYBINDING_WHEN_LENGTH>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeybindingString<const MAX_LENGTH: usize>(pub String);
+
+impl<const MAX_LENGTH: usize> KeybindingString<MAX_LENGTH> {
+    fn validate(value: &str) -> Result<&str, String> {
+        let value = crate::wire::trim_js(value);
+        if value.is_empty() {
+            return Err("expected a non-blank string".into());
+        }
+        // TypeScript's string length counts UTF-16 code units.
+        if value.encode_utf16().count() > MAX_LENGTH {
+            return Err(format!("expected at most {MAX_LENGTH} characters"));
+        }
+        Ok(value)
+    }
+
+    pub fn checked(value: &str) -> Result<Self, String> {
+        Self::validate(value).map(|value| Self(value.to_owned()))
+    }
+}
+
+impl<const MAX_LENGTH: usize> From<&str> for KeybindingString<MAX_LENGTH> {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+impl<const MAX_LENGTH: usize> Serialize for KeybindingString<MAX_LENGTH> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(Self::validate(&self.0).map_err(serde::ser::Error::custom)?)
+    }
+}
+
+impl<'de, const MAX_LENGTH: usize> Deserialize<'de> for KeybindingString<MAX_LENGTH> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::checked(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KeybindingRule {

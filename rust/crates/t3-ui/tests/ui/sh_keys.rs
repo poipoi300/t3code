@@ -221,4 +221,18 @@ fn raw_event_adapter_preserves_physical_identity_repeats_and_releases() {
     assert_eq!(event.event_type.as_deref(), Some("keyup"));
     assert!(event.repeat && event.editable_focus && event.modifiers.meta);
     assert!(!event.modifiers.ctrl);
+
+    raw.key = "AltGraph".into();
+    raw.code = "AltRight".into();
+    assert!(t3_ui::keys::bindings::client_event(&raw, true, false).alt_graph);
+
+    raw.key = "[".into();
+    raw.code = "Digit8".into();
+    raw.modifiers.cmd = false;
+    raw.modifiers.ctrl = true;
+    raw.modifiers.alt = true;
+    assert!(t3_ui::keys::bindings::client_event(&raw, true, false).alt_graph);
+
+    raw.key = "8".into();
+    assert!(!t3_ui::keys::bindings::client_event(&raw, true, false).alt_graph);
 }
