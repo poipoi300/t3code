@@ -395,3 +395,43 @@ fn a_formula_after_an_unfinished_link_stays_a_formula() {
         assert_eq!(bold(&build(source, true)), styled, "{source:?}");
     }
 }
+
+#[test]
+fn a_token_that_ends_a_line_is_a_chip() {
+    fn atoms(node: &Value, out: &mut Vec<String>) {
+        if let Some(kind) = node["type"].as_str()
+            && kind.starts_with("composer-")
+        {
+            out.push(kind.to_owned());
+        }
+        for child in node["content"].as_array().into_iter().flatten() {
+            atoms(child, out);
+        }
+    }
+    let build = |source: &str, styling: bool| {
+        let options = BuildOptions {
+            styling,
+            ..Default::default()
+        };
+        let document = build_document(
+            source,
+            options,
+            |name| Some((name.to_owned(), None)),
+            |_, _| true,
+        );
+        let mut out = Vec::new();
+        atoms(&document, &mut out);
+        out
+    };
+    // As the web builds them, which reads the whole text: a newline ends a token as a space does.
+    let lines = "$skill\n@README.md\n# model:codex/x\n- [a.ts](src/a.ts)\r\n> $skill\n";
+    let spaced = lines.replace('\r', "").replace('\n', " \n");
+    for styling in [true, false] {
+        let chips = build(lines, styling);
+        assert_eq!(chips.len(), 5, "{chips:?}");
+        assert_eq!(chips, build(&spaced, styling));
+        // With nothing after it, a token is still being typed.
+        assert!(build("$skill", styling).is_empty());
+        assert!(build("a\n@README.md", styling).is_empty());
+    }
+}

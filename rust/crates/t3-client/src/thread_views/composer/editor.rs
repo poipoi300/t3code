@@ -993,15 +993,21 @@ fn atom_node(
     })
 }
 /// The inline nodes of one line. `mask` is the marker the line may hold for something already
-/// taken out of it, which no atom here can contain.
+/// taken out of it, which no atom here can contain. `ended` says that a newline follows the line,
+/// which ends a token at its end as a space would.
 fn inline_content(
     source: &str,
     styling: bool,
     skill: &impl Fn(&str) -> Option<(String, Option<String>)>,
     model: &impl Fn(&str, &str) -> bool,
     mask: Option<char>,
+    ended: bool,
 ) -> Vec<Value> {
-    let atoms = document::line_atoms(source);
+    let atoms = if ended {
+        document::line_atoms(&format!("{source}\n"))
+    } else {
+        document::line_atoms(source)
+    };
     let offsets = Utf16Offsets::new(source);
     let mut nodes = vec![];
     let mut masked = String::new();
@@ -1116,7 +1122,14 @@ pub fn build_document(
     };
     // Restored in the order of the source: the first line before the blocks that follow it.
     let first = first.map(|head| {
-        let content = inline_content(head, options.styling, &skill, &model, marker);
+        let content = inline_content(
+            head,
+            options.styling,
+            &skill,
+            &model,
+            marker,
+            rest.is_some(),
+        );
         let mut paragraph = json!({"type":"paragraph","content":content});
         restore(&mut paragraph, masked.marker, &mut masks, false);
         if let Some(content) = paragraph["content"].as_array_mut()
@@ -1245,6 +1258,7 @@ fn build_blocks(
         let start = offsets.byte(block.start).unwrap_or_default();
         let end = offsets.byte(block.end).unwrap_or(start);
         let line = &source[start..end];
+        let ended = source[end..].starts_with(['\n', '\r']);
         let make_inline = |text: &str| {
             if options.literal {
                 if text.is_empty() {
@@ -1253,7 +1267,7 @@ fn build_blocks(
                     vec![text_node(text, &[])]
                 }
             } else {
-                inline_content(text, options.styling, skill, model, mask)
+                inline_content(text, options.styling, skill, model, mask, ended)
             }
         };
         match &block.kind {
