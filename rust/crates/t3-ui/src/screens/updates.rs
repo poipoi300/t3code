@@ -35,14 +35,14 @@ pub fn footer_for<P: Platform + Clone + 'static>(
     version: Option<&'static str>,
 ) -> AnyElement {
     let offers = signal(candidates(client));
-    let notices = signal(super::server_update::notices(client, version));
+    let environments = super::server_update::live_environments(client);
+    let updating_servers = client.clone();
     let can_check = signal(!check_targets(client).is_empty());
     let runtime = client.clone();
     let mut changes = client.changes();
     watch(async move {
         while changes.next().await.is_some() {
             offers.set(candidates(&runtime));
-            notices.set(super::server_update::notices(&runtime, version));
             can_check.set(!check_targets(&runtime).is_empty());
         }
     });
@@ -244,8 +244,12 @@ pub fn footer_for<P: Platform + Clone + 'static>(
     view()
         .app_class(tw("flex min-w-0 flex-col gap-1"))
         .child(region(
-            move || notices.get(),
-            move |rows| view().children(rows.into_iter().map(super::server_update::row)),
+            move || environments.get(),
+            move |rows| {
+                view().children(rows.into_iter().map(|(id, label)| {
+                    super::server_update::row(&updating_servers, id, label, version)
+                }))
+            },
         ))
         .child(region(
             move || (available.get(), busy.get()),

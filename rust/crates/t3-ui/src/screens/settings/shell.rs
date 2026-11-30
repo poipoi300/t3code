@@ -571,6 +571,9 @@ pub fn screen_for<P: t3_client::platform::Platform + Clone + 'static>(
 ) -> AnyElement {
     let runtime = crate::runtime::services::settings::settings(client);
     untracked(|| {
+        if page == SettingsPage::About {
+            provide_context(super::about::UpdateTrackPanel::new(client));
+        }
         if page == SettingsPage::Browser {
             provide_context(super::browser::Services::new(client));
         }
