@@ -17,11 +17,12 @@ use crate::{
     rpc::{RpcCallError, RpcEndpoint},
     services::resources::{Resource, ResourcePolicy},
     state::pull_requests::{legacy_key, normalize_key, parsed_key},
+    store::{EnvironmentState, StoreSnapshot},
     types::{EnvironmentId, Generation, ProjectId, ThreadId, ThreadKey},
     view_logic::{
         JsTrim,
         shell::{
-            palette::{self, FilterInput, Group, Item},
+            palette::{self, FilterInput, Group, Item, OlderSearchOrigin},
             search, sidebar,
         },
     },
@@ -138,7 +139,6 @@ pub struct PaletteService<P: Platform + Clone + 'static> {
     changed: Resource<()>,
     settings_platform: Rc<RefCell<crate::services::settings::search::SettingsSearchPlatform>>,
     hosted_app_url: Rc<RefCell<Option<String>>>,
-    message_targets: Rc<RefCell<BTreeSet<ThreadKey>>>,
     content_cache: Rc<RefCell<ContentCache>>,
 }
 impl<P: Platform + Clone + 'static> PaletteService<P> {
@@ -153,7 +153,6 @@ impl<P: Platform + Clone + 'static> PaletteService<P> {
             changed: Resource::new(ResourcePolicy::default(), Generation::default()),
             settings_platform: Rc::default(),
             hosted_app_url: Rc::default(),
-            message_targets: Rc::default(),
             content_cache: Rc::default(),
         }
     }
@@ -851,6 +850,7 @@ impl<P: Platform + Clone + 'static> PaletteService<P> {
                 actions,
                 threads
                     .iter()
+                    .filter(|item| !item.secondary)
                     .take(palette::RECENT_THREAD_LIMIT)
                     .cloned()
                     .collect(),
@@ -880,25 +880,58 @@ impl<P: Platform + Clone + 'static> PaletteService<P> {
             &crate::time::epoch_ms,
         )
     }
+    fn older_search_is_current(
+        origin: OlderSearchOrigin,
+        state: &EnvironmentState,
+        thread: &ThreadId,
+    ) -> bool {
+        // The live shell wins, including tombstones for rows omitted by the settled cut.
+        state.session == origin.session
+            && state.shell.generation == origin.shell_generation
+            && !state.shell.removed_at.contains_key(thread)
+            && state.shell.snapshot.as_ref().is_some_and(|shell| {
+                !shell.threads.iter().any(|row| &row.id == thread)
+                    && !shell.archived_threads.iter().any(|row| &row.id == thread)
+            })
+    }
+
+    fn older_search_target(snapshot: &StoreSnapshot, item: &Item) -> bool {
+        item.thread
+            .as_ref()
+            .zip(item.older_search)
+            .is_some_and(|(key, origin)| {
+                snapshot
+                    .environments
+                    .get(&key.environment)
+                    .is_some_and(|state| Self::older_search_is_current(origin, state, &key.thread))
+            })
+    }
+
     pub fn filter(&self, query: &str, active: Option<&[Group]>, messages: &[Item]) -> Vec<Group> {
         let catalogue = self.catalogue();
         let mut threads = catalogue.threads.as_ref().clone();
-        let mut listed = threads
+        let listed = threads
             .iter()
-            .filter_map(|item| item.thread.clone())
+            .filter_map(|item| item.thread.as_ref())
             .collect::<BTreeSet<_>>();
-        for item in messages.iter().filter(|item| item.thread_search.is_some()) {
-            if let Some(key) = &item.thread
-                && listed.insert(key.clone())
-            {
-                threads.push(item.clone());
+        let snapshot = self.runtime.store().snapshot();
+        let active_thread = self.key();
+        let mut older_titles = Vec::new();
+        let mut message_rows = Vec::new();
+        for item in messages {
+            let in_catalogue = item.thread.as_ref().is_some_and(|key| listed.contains(key));
+            if !in_catalogue && !Self::older_search_target(&snapshot, item) {
+                continue;
+            }
+            if item.thread_search.is_none() {
+                message_rows.push(item.clone());
+            } else if !in_catalogue {
+                let mut title = item.clone();
+                title.secondary = title.thread.as_ref() == active_thread.as_ref();
+                older_titles.push(title);
             }
         }
-        let messages = messages
-            .iter()
-            .filter(|item| item.thread_search.is_none())
-            .cloned()
-            .collect::<Vec<_>>();
+        threads.extend(older_titles);
         let root = catalogue.groups.as_ref();
         let nested = palette::nested_items(
             &root
@@ -916,7 +949,7 @@ impl<P: Platform + Clone + 'static> PaletteService<P> {
             projects: &catalogue.projects,
             settings: &catalogue.settings,
             threads: &threads,
-            messages: &messages,
+            messages: &message_rows,
             now: self.platform.now_epoch_ms() as f64,
         })
     }
@@ -962,10 +995,8 @@ impl<P: Platform + Clone + 'static> PaletteService<P> {
             .chain(catalogue.settings.iter())
             .find(|row| row.value == item.value && !row.disabled);
         if fresh.is_none()
-            && let Some(key) = item
-                .thread
-                .as_ref()
-                .filter(|key| self.message_targets.borrow().contains(key))
+            && let Some(key) = &item.thread
+            && Self::older_search_target(&self.runtime.store().snapshot(), item)
         {
             return Ok(Action::Navigate(Route::Thread(key.clone())));
         }

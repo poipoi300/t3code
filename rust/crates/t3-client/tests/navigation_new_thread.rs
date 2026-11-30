@@ -23,6 +23,7 @@ use t3_client::{
         target::ComposerTarget, web_models,
     },
     types::{EnvironmentId, Generation, ProjectId},
+    view_logic::shell::palette::{Group, Item},
     workspace::ProjectKey,
 };
 
@@ -1711,5 +1712,295 @@ fn palette_message_search_uses_cjk_token_policy_and_server_snippets() {
         h.run(async move { ready.await.unwrap() })
             .unwrap()
             .is_empty()
+    );
+}
+
+fn palette_shell(
+    c: &ClientRuntime<TestPlatform>,
+    rows: &[(&str, &str, bool)],
+    older: bool,
+) -> Vec<Value> {
+    let ids = rows.iter().map(|(id, ..)| *id).collect::<Vec<_>>();
+    let mut shell = shell_snapshot(&ids);
+    if older {
+        shell["olderSettled"] = json!({"before":NOW,"asOfSequence":1,"counts":[]});
+    }
+    for (row, (_, title, archived)) in shell["threads"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .zip(rows)
+    {
+        row["title"] = json!(title);
+        if *archived {
+            row["archivedAt"] = json!(NOW);
+        }
+    }
+    let threads = shell["threads"].as_array().unwrap().clone();
+    palette_shell_events(c, vec![json!({"kind":"snapshot","snapshot":shell})]);
+    threads
+}
+
+fn palette_shell_events(c: &ClientRuntime<TestPlatform>, events: Vec<Value>) {
+    let id = environment("env");
+    let session = c.store().snapshot().environments[&id].session;
+    assert_eq!(
+        c.store()
+            .apply_shell(&id, session, serde_json::from_value(json!(events)).unwrap()),
+        t3_client::types::SyncAction::Applied,
+    );
+}
+
+fn palette_search_reply(h: &Harness, ids: &[&str], threads: Vec<Value>) {
+    let matches = ids.iter().enumerate().map(|(i, id)| json!({
+        "threadId": id, "projectId":"project", "source":"assistant",
+        "snippet":"Matched message", "messageCreatedAt": NOW, "quality": 1.0, "hits": ids.len() - i,
+    })).collect::<Vec<_>>();
+    let reply = json!({"matches":matches,"threads":threads,"snapshotSequence":1});
+    let previous = h.server().state.borrow().extra_rpc.clone().unwrap();
+    h.server().state.borrow_mut().extra_rpc = Some(Rc::new(move |request| {
+        if request.tag != "orchestration.searchThreads" {
+            return previous(request);
+        }
+        Some(t3_rpc::HandlerOutput::Unary(
+            futures::future::ready(t3_rpc::Exit::success(reply.clone())).boxed_local(),
+        ))
+    }));
+}
+
+fn palette_group_ids<'a>(groups: &'a [Group], group: &str) -> Vec<&'a str> {
+    groups
+        .iter()
+        .filter(|g| g.value == group)
+        .flat_map(|g| &g.items)
+        .map(|item| item.thread.as_ref().unwrap().thread.0.as_str())
+        .collect()
+}
+
+type PaletteWatch = LocalBoxStream<'static, Result<Rc<Vec<Group>>, ClientError>>;
+
+fn palette_watch_results(
+    h: &mut Harness,
+    mut watch: PaletteWatch,
+    until: impl Fn(&[Group]) -> bool + 'static,
+) -> (Rc<Vec<Group>>, PaletteWatch) {
+    let (done, ready) = futures::channel::oneshot::channel();
+    h.spawn(async move {
+        while let Some(groups) = watch.next().await {
+            let groups = groups.unwrap();
+            if until(&groups) {
+                assert!(done.send((groups, watch)).is_ok());
+                break;
+            }
+        }
+    });
+    h.settle();
+    h.advance(250);
+    h.run(async move { ready.await.unwrap() })
+}
+
+fn palette_message_results(
+    h: &mut Harness,
+    c: &ClientRuntime<TestPlatform>,
+    query: &'static str,
+) -> Vec<Item> {
+    let palette = c.palette();
+    let (done, ready) = futures::channel::oneshot::channel();
+    h.spawn(async move { done.send(palette.message_matches(query).await).unwrap() });
+    h.settle();
+    h.advance(250);
+    h.run(async move { ready.await.unwrap().unwrap() })
+}
+
+#[test]
+fn palette_recent_threads_exclude_the_open_thread_before_taking_twelve() {
+    use t3_client::{navigation::Route, types::ThreadKey};
+    let (_, c, ..) = link_setup();
+    let ids = (0..13).map(|i| format!("t{i:02}")).collect::<Vec<_>>();
+    let rows = ids
+        .iter()
+        .map(|id| (id.as_str(), "Alpha", false))
+        .collect::<Vec<_>>();
+    palette_shell(&c, &rows, false);
+    let palette = c.palette();
+    palette.set_route(Route::Thread(ThreadKey {
+        environment: environment("env"),
+        thread: thread("t12"),
+    }));
+    assert_eq!(
+        palette_group_ids(&palette.filter("", None, &[]), "recent-threads"),
+        ids[..12]
+            .iter()
+            .rev()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+    );
+    let typed = palette.filter("alpha", None, &[]);
+    assert_eq!(
+        palette_group_ids(&typed, "threads-search").last(),
+        Some(&"t12")
+    );
+}
+
+#[test]
+fn palette_message_search_excludes_archived_and_removed_reply_threads() {
+    let (mut h, c, ..) = link_setup();
+    let rows = palette_shell(
+        &c,
+        &[
+            ("live", "Beta", false),
+            ("archived", "Alpha", true),
+            ("removed", "Alpha", false),
+        ],
+        true,
+    );
+    palette_shell_events(
+        &c,
+        vec![
+            json!({"kind":"thread.removed","sequence":2,"location":"active","threadId":"removed"}),
+        ],
+    );
+    palette_search_reply(
+        &h,
+        &["archived", "removed", "live"],
+        vec![rows[1].clone(), rows[2].clone()],
+    );
+    let matches = palette_message_results(&mut h, &c, "alpha");
+    assert_eq!(
+        matches
+            .iter()
+            .map(|item| item.thread.as_ref().unwrap().thread.0.as_str())
+            .collect::<Vec<_>>(),
+        ["live"]
+    );
+}
+
+#[test]
+fn palette_cached_message_results_recheck_archives_and_removals_before_display_and_activation() {
+    let (mut h, c, ..) = link_setup();
+    let older = palette_shell(&c, &[("old", "Alpha older", false)], true).remove(0);
+    let mut rows = palette_shell(
+        &c,
+        &[
+            ("archived", "Beta", false),
+            ("removed", "Beta", false),
+            ("live", "Beta", false),
+        ],
+        true,
+    );
+    palette_search_reply(&h, &["archived", "removed", "live"], vec![older]);
+    let palette = c.palette();
+    let (first, mut watch) =
+        palette_watch_results(&mut h, palette.watch("alpha".into()), |groups| {
+            palette_group_ids(groups, "threads-messages").contains(&"live")
+        });
+    assert_eq!(palette_group_ids(&first, "threads-search"), ["old"]);
+    assert_eq!(
+        palette_group_ids(&first, "threads-messages"),
+        ["archived", "removed", "live"]
+    );
+    rows[0]["archivedAt"] = json!(NOW);
+    palette_shell_events(
+        &c,
+        vec![
+            json!({"kind":"thread.updated","sequence":2,"location":"archive","thread":rows[0]}),
+            json!({"kind":"thread.removed","sequence":3,"location":"active","threadId":"removed"}),
+            json!({"kind":"thread.removed","sequence":4,"location":"active","threadId":"old"}),
+        ],
+    );
+    let updated = h.run(async move { watch.next().await.unwrap().unwrap() });
+    let stale = first
+        .iter()
+        .flat_map(|g| &g.items)
+        .filter(|item| {
+            item.thread
+                .as_ref()
+                .is_some_and(|key| key.thread.0 != "live")
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let activation = h.run(async move {
+        futures::future::join_all(stale.iter().map(|item| async {
+            matches!(palette.activate(item).await, Err(ClientError::Cancelled))
+        }))
+        .await
+    });
+    assert_eq!(
+        (
+            palette_group_ids(&updated, "threads-search"),
+            palette_group_ids(&updated, "threads-messages"),
+            activation
+        ),
+        (vec![], vec!["live"], vec![true; 3]),
+    );
+}
+
+#[test]
+fn palette_folded_query_routes_older_titles_and_excludes_capped_titles_from_messages() {
+    let (mut h, c, ..) = link_setup();
+    let older = palette_shell(
+        &c,
+        &[
+            ("older-title", "Alpha", false),
+            ("older-both", "Alpha", false),
+        ],
+        true,
+    );
+    let ids = (0..20).map(|i| format!("title{i:02}")).collect::<Vec<_>>();
+    let rows = ids
+        .iter()
+        .map(|id| (id.as_str(), "Alpha extension", false))
+        .chain([("message", "Beta", false)])
+        .collect::<Vec<_>>();
+    palette_shell(&c, &rows, true);
+    palette_search_reply(&h, &["older-both", "title00", "message"], older);
+    let matches = palette_message_results(&mut h, &c, "  \"ÁLPHA\"  ");
+    let groups = c.palette().filter("  \"ÁLPHA\"  ", None, &matches);
+    let titles = palette_group_ids(&groups, "threads-search");
+    assert_eq!(titles.len(), 20);
+    assert!(
+        titles.contains(&"older-title") && titles.contains(&"older-both"),
+        "{titles:?}"
+    );
+    assert!(!titles.contains(&"title00"), "{titles:?}");
+    assert_eq!(palette_group_ids(&groups, "threads-messages"), ["message"]);
+}
+
+#[test]
+fn palette_older_titles_use_the_same_typo_fallback_as_shell_titles() {
+    let (mut h, c, ..) = link_setup();
+    let older = palette_shell(&c, &[("older", "Alpha", false)], true);
+    palette_shell(&c, &[("live", "Alpha", false)], true);
+    palette_search_reply(&h, &[], older);
+    let matches = palette_message_results(&mut h, &c, "alpah");
+    let groups = c.palette().filter("alpah", None, &matches);
+    let mut titles = palette_group_ids(&groups, "threads-search");
+    titles.sort_unstable();
+    assert_eq!(titles, ["live", "older"]);
+}
+
+#[test]
+fn palette_caps_ranked_message_matches_at_ten() {
+    let (mut h, c, ..) = link_setup();
+    let ids = (0..12)
+        .map(|i| format!("message{i:02}"))
+        .collect::<Vec<_>>();
+    let rows = ids
+        .iter()
+        .map(|id| (id.as_str(), "Beta", false))
+        .collect::<Vec<_>>();
+    palette_shell(&c, &rows, false);
+    palette_search_reply(
+        &h,
+        &ids.iter().map(String::as_str).collect::<Vec<_>>(),
+        vec![],
+    );
+    let matches = palette_message_results(&mut h, &c, "alpha");
+    assert_eq!(
+        palette_group_ids(
+            &c.palette().filter("alpha", None, &matches),
+            "threads-messages"
+        ),
+        ids[..10].iter().map(String::as_str).collect::<Vec<_>>()
     );
 }

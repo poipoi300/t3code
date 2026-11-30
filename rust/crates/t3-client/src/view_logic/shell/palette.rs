@@ -5,13 +5,14 @@ use super::{
     sidebar,
 };
 use crate::{
-    types::{EnvironmentId, ThreadKey},
+    types::{EnvironmentId, Generation, ThreadKey},
     view_logic::JsTrim,
     workspace::ProjectKey,
 };
 use std::collections::{BTreeMap, BTreeSet};
 pub const RECENT_THREAD_LIMIT: usize = 12;
 pub const THREAD_LIMIT: usize = 20;
+const PALETTE_MESSAGE_LIMIT: usize = 10;
 pub const SECONDARY_LIMIT: usize = 3;
 /// Connection classification and machine resolution come from the canonical catalog adapter.
 pub struct EnvironmentLookupInput<'a> {
@@ -204,6 +205,7 @@ pub struct Item {
     pub search_terms: Vec<String>,
     pub thread_search: Option<ThreadSubject>,
     pub thread: Option<ThreadKey>,
+    pub(crate) older_search: Option<OlderSearchOrigin>,
     pub project: Option<ProjectKey>,
     pub match_hint: Option<search::MatchHint>,
     pub disabled: bool,
@@ -227,6 +229,7 @@ impl Item {
             description: None,
             thread_search: None,
             thread: None,
+            older_search: None,
             project: None,
             match_hint: None,
             disabled: false,
@@ -239,6 +242,12 @@ impl Item {
         }
     }
 }
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OlderSearchOrigin {
+    pub session: Generation,
+    pub shell_generation: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct Group {
     pub value: String,
@@ -410,7 +419,7 @@ pub fn thread_items(
 ) -> Vec<Item> {
     threads
         .iter()
-        .filter(|t| t.shell.archived_at.is_none() && !sidebar::is_hidden_thread(&t.shell.lineage))
+        .filter(|t| is_searchable_thread(t.shell))
         .map(|t| {
             let s = t.shell;
             let project = projects.get(&t.project);
@@ -437,6 +446,12 @@ pub fn thread_items(
         })
         .collect()
 }
+pub(crate) fn is_searchable_thread(
+    thread: &t3_contracts::orchestration_v2::OrchestrationV2ThreadShell,
+) -> bool {
+    thread.archived_at.is_none() && !sidebar::is_hidden_thread(&thread.lineage)
+}
+
 pub struct FilterInput<'a> {
     pub active: &'a [Group],
     pub query: &'a str,
@@ -608,6 +623,7 @@ pub fn filter_groups(input: &FilterInput<'_>) -> Vec<Group> {
         let items = input
             .messages
             .iter()
+            .take(PALETTE_MESSAGE_LIMIT)
             .filter(|i| !listed.contains(i.value.as_str()))
             .cloned()
             .collect::<Vec<_>>();

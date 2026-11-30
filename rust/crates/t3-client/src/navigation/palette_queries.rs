@@ -215,6 +215,7 @@ impl<P: Platform + Clone + 'static> PaletteService<P> {
         }
         self.platform.sleep(120).await;
         let mut jobs = futures::stream::FuturesUnordered::new();
+        let snapshot = self.runtime.store().snapshot();
         for environment in self.runtime.environments() {
             if environment.state.phase != crate::connection::Phase::Connected {
                 continue;
@@ -226,205 +227,147 @@ impl<P: Platform + Clone + 'static> PaletteService<P> {
             else {
                 continue;
             };
+            let Some(state) = snapshot.environments.get(&environment.id) else {
+                continue;
+            };
+            let older = state
+                .shell
+                .snapshot
+                .as_ref()
+                .and_then(|shell| shell.older_settled.as_ref());
             let Some(input) = crate::thread_views::threads::search::thread_search_input(
                 query,
                 &Default::default(),
                 &environment.id,
-                self.runtime
-                    .store()
-                    .shared_shell(&environment.id)
-                    .and_then(|shell| {
-                        shell
-                            .older_settled
-                            .as_ref()
-                            .map(|older| older.before.clone())
-                    }),
+                older.map(|older| older.before.clone()),
             ) else {
                 continue;
             };
+            let origin = older.map(|older| {
+                (
+                    OlderSearchOrigin {
+                        session: state.session,
+                        shell_generation: state.shell.generation,
+                    },
+                    older.as_of_sequence,
+                )
+            });
             jobs.push(async move {
                 let result = endpoint
                     .call::<WsOrchestrationV2SearchThreadsRpc>(input)
                     .await;
-                (environment.id, result)
+                (environment.id, origin, result)
             });
         }
+        drop(snapshot);
+        let mut replies = BTreeMap::new();
+        while let Some((environment, origin, result)) = jobs.next().await {
+            match result {
+                Ok(reply) => {
+                    replies.insert(environment, (origin, reply));
+                }
+                Err(ClientError::Unsupported(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let snapshot = self.runtime.store().snapshot();
         let mut items = vec![];
         let mut candidates = vec![];
         let mut older_titles = vec![];
-        while let Some((environment, result)) = jobs.next().await {
-            let reply = match result {
-                Ok(value) => value,
-                Err(ClientError::Unsupported(_)) => continue,
-                Err(error) => return Err(error),
+        for (environment, (origin, reply)) in replies {
+            let Some(state) = snapshot.environments.get(&environment) else {
+                continue;
             };
-            for thread in reply.threads.as_deref().unwrap_or_default() {
-                if sidebar::is_hidden_thread(&thread.lineage) {
-                    continue;
-                }
+            let Some(shell) = &state.shell.snapshot else {
+                continue;
+            };
+            let mut older_rows = BTreeMap::new();
+            let thread_item = |thread: &OrchestrationV2ThreadShell| {
                 let key = ThreadKey {
                     environment: environment.clone(),
                     thread: thread.id.clone(),
                 };
-                let project = ProjectKey {
-                    environment: environment.clone(),
-                    project: thread.project_id.clone(),
-                };
-                let shell = self.runtime.store().shared_shell(&environment);
                 let project_title = shell
-                    .as_ref()
-                    .and_then(|s| s.projects.iter().find(|p| p.id == thread.project_id))
+                    .projects
+                    .iter()
+                    .find(|p| p.id == thread.project_id)
                     .map(|p| p.title.0.as_str());
                 let subject = self.subject(
                     &sidebar::SidebarThread {
                         key: key.clone(),
-                        project,
+                        project: ProjectKey {
+                            environment: environment.clone(),
+                            project: thread.project_id.clone(),
+                        },
                         shell: thread,
                     },
                     project_title,
                 );
-                if search::score_thread(
-                    query,
-                    &subject,
-                    self.platform.now_epoch_ms() as f64,
-                    false,
-                    false,
-                )
-                .is_none()
-                {
-                    continue;
-                }
                 let mut item = Item::action(
-                    format!("thread:{}:{}", environment.0, key.thread.0),
+                    format!("thread:{}:{}", environment.0, thread.id.0),
                     &thread.title,
                 );
-                item.thread = Some(key.clone());
-                item.thread_search = Some(subject);
+                item.thread = Some(key);
                 item.description = project_title.map(str::to_owned);
-                self.message_targets.borrow_mut().insert(key);
-                older_titles.push(item);
+                (item, subject)
+            };
+            if let Some((origin, cut)) = origin
+                && reply.snapshot_sequence.unwrap_or(0) >= cut
+            {
+                for thread in reply.threads.as_deref().unwrap_or_default() {
+                    if !palette::is_searchable_thread(thread)
+                        || !Self::older_search_is_current(origin, state, &thread.id)
+                    {
+                        continue;
+                    }
+                    let std::collections::btree_map::Entry::Vacant(row) =
+                        older_rows.entry(&thread.id)
+                    else {
+                        continue;
+                    };
+                    let (mut item, subject) = thread_item(thread);
+                    item.older_search = Some(origin);
+                    row.insert((item.clone(), search::subject(&subject)));
+                    item.thread_search = Some(subject);
+                    older_titles.push(item);
+                }
             }
             for found in reply.matches {
-                let key = ThreadKey {
-                    environment: environment.clone(),
-                    thread: found.thread_id.clone(),
-                };
-                let shell = self.runtime.store().shared_shell(&environment);
-                let thread = shell
-                    .as_ref()
-                    .and_then(|s| {
-                        s.threads
-                            .iter()
-                            .find(|t| t.id == found.thread_id)
-                            .map(Rc::as_ref)
-                    })
-                    .or_else(|| {
-                        reply
-                            .threads
-                            .as_ref()?
-                            .iter()
-                            .find(|t| t.id == found.thread_id)
-                    });
-                let Some(thread) = thread.filter(|t| !sidebar::is_hidden_thread(&t.lineage)) else {
-                    continue;
-                };
-                self.message_targets.borrow_mut().insert(key.clone());
-                let project = ProjectKey {
-                    environment: environment.clone(),
-                    project: found.project_id.clone(),
-                };
-                let title = shell
-                    .as_ref()
-                    .and_then(|s| s.projects.iter().find(|p| p.id == found.project_id))
-                    .map(|p| p.title.0.as_str());
-                let subject = self.subject(
-                    &sidebar::SidebarThread {
-                        key: key.clone(),
-                        project,
-                        shell: thread,
-                    },
-                    title,
-                );
-                let subject_view = subject.clone();
-                let canonical = t3_shared::palette_search::ThreadSubject {
-                    id: subject.id,
-                    title: subject.title,
-                    branch: subject.branch,
-                    project_title: subject.project_title,
-                    environment_label: subject.environment_label,
-                    activity_at: subject.activity_at,
-                    opens: subject.opens,
-                    pull_requests: subject
-                        .pull_requests
-                        .into_iter()
-                        .map(|p| t3_shared::palette_search::SearchPullRequest {
-                            number: p.number,
-                            title: p.title,
-                            references: p.references,
-                        })
-                        .collect(),
-                };
-                let value = serde_json::to_value(&found)?;
-                let title_match = t3_shared::palette_search::score_thread(
-                    query,
-                    &canonical,
-                    self.platform.now_epoch_ms() as f64,
-                    false,
-                    false,
-                )
-                .is_some();
+                let (mut item, subject) =
+                    if let Some(thread) = shell.threads.iter().find(|t| t.id == found.thread_id) {
+                        if !palette::is_searchable_thread(thread) {
+                            continue;
+                        }
+                        let (item, subject) = thread_item(thread);
+                        (item, search::subject(&subject))
+                    } else if let Some(row) = older_rows.get(&found.thread_id) {
+                        row.clone()
+                    } else {
+                        continue;
+                    };
                 candidates.push(t3_shared::palette_search::MessageMatchCandidate {
-                    subject: Some(canonical),
-                    quality: value["quality"].as_f64(),
-                    hits: value["hits"].as_u64(),
-                    message_created_at: value["messageCreatedAt"].as_str().map(str::to_owned),
+                    subject: Some(subject),
+                    quality: found.quality.as_ref().and_then(|quality| quality.as_f64()),
+                    hits: found.hits.and_then(|hits| u64::try_from(hits).ok()),
+                    message_created_at: found.message_created_at.map(|date| date.0),
                 });
-                let mut item = Item::action(
-                    format!("thread:{}:{}", environment.0, key.thread.0),
-                    &thread.title,
-                );
-                item.thread_search = title_match.then_some(subject_view);
-                item.thread = Some(key);
                 item.description = Some(found.snippet);
                 items.push(item);
             }
         }
-        let title_keys = older_titles
-            .iter()
-            .filter_map(|item| item.thread.clone())
-            .collect::<BTreeSet<_>>();
-        let mut result = older_titles;
-        result.extend(
-            items
-                .iter()
-                .filter(|item| {
-                    item.thread_search.is_some()
-                        && !item
-                            .thread
-                            .as_ref()
-                            .is_some_and(|key| title_keys.contains(key))
-                })
-                .cloned(),
-        );
-        result.extend(
+        let folded = search::fold_query(raw);
+        older_titles.extend(
             t3_shared::palette_search::rank_message_matches(
                 &candidates,
-                query,
+                &folded,
                 self.platform.now_epoch_ms() as f64,
                 true,
                 true,
             )
             .into_iter()
-            .filter(|index| {
-                items[*index].thread_search.is_none()
-                    && !items[*index]
-                        .thread
-                        .as_ref()
-                        .is_some_and(|key| title_keys.contains(key))
-            })
             .map(|index| items[index].clone()),
         );
-        Ok(result)
+        Ok(older_titles)
     }
 }
 impl<P: Platform + Clone + 'static> PaletteSearchClient for PaletteService<P> {

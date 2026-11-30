@@ -92,7 +92,7 @@ fn canonical_match(value: &SearchMatch) -> shared::SearchMatch {
         }),
     }
 }
-fn subject(value: &ThreadSubject) -> shared::ThreadSubject {
+pub(crate) fn subject(value: &ThreadSubject) -> shared::ThreadSubject {
     shared::ThreadSubject {
         id: value.id.clone(),
         title: value.title.clone(),
