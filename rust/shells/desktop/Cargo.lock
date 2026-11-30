@@ -2881,7 +2881,7 @@ dependencies = [
 [[package]]
 name = "nsh-base"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=5242d2b8cbfb6d70bc72c088954af09ec31e81f6#5242d2b8cbfb6d70bc72c088954af09ec31e81f6"
+source = "git+https://github.com/poipoi300/nsh?rev=256235bbef97620e7e43b783b1bb69604c0d1e81#256235bbef97620e7e43b783b1bb69604c0d1e81"
 dependencies = [
  "chrono",
  "html5ever",
@@ -2905,7 +2905,7 @@ dependencies = [
 [[package]]
 name = "nsh-core"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=5242d2b8cbfb6d70bc72c088954af09ec31e81f6#5242d2b8cbfb6d70bc72c088954af09ec31e81f6"
+source = "git+https://github.com/poipoi300/nsh?rev=256235bbef97620e7e43b783b1bb69604c0d1e81#256235bbef97620e7e43b783b1bb69604c0d1e81"
 dependencies = [
  "cap-std",
  "crc32fast",
@@ -2938,7 +2938,7 @@ dependencies = [
 [[package]]
 name = "nsh-engine"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=5242d2b8cbfb6d70bc72c088954af09ec31e81f6#5242d2b8cbfb6d70bc72c088954af09ec31e81f6"
+source = "git+https://github.com/poipoi300/nsh?rev=256235bbef97620e7e43b783b1bb69604c0d1e81#256235bbef97620e7e43b783b1bb69604c0d1e81"
 dependencies = [
  "crossbeam-channel",
  "env_filter",
@@ -2956,7 +2956,7 @@ dependencies = [
 [[package]]
 name = "nsh-macros"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=5242d2b8cbfb6d70bc72c088954af09ec31e81f6#5242d2b8cbfb6d70bc72c088954af09ec31e81f6"
+source = "git+https://github.com/poipoi300/nsh?rev=256235bbef97620e7e43b783b1bb69604c0d1e81#256235bbef97620e7e43b783b1bb69604c0d1e81"
 dependencies = [
  "imagesize 0.15.0",
  "proc-macro2",
@@ -2969,7 +2969,7 @@ dependencies = [
 [[package]]
 name = "nsh-platform-android"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=5242d2b8cbfb6d70bc72c088954af09ec31e81f6#5242d2b8cbfb6d70bc72c088954af09ec31e81f6"
+source = "git+https://github.com/poipoi300/nsh?rev=256235bbef97620e7e43b783b1bb69604c0d1e81#256235bbef97620e7e43b783b1bb69604c0d1e81"
 dependencies = [
  "jni 0.21.1",
  "libc",
@@ -2986,7 +2986,7 @@ dependencies = [
 [[package]]
 name = "nsh-platform-apple"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=5242d2b8cbfb6d70bc72c088954af09ec31e81f6#5242d2b8cbfb6d70bc72c088954af09ec31e81f6"
+source = "git+https://github.com/poipoi300/nsh?rev=256235bbef97620e7e43b783b1bb69604c0d1e81#256235bbef97620e7e43b783b1bb69604c0d1e81"
 dependencies = [
  "block2",
  "cc",
@@ -3008,7 +3008,7 @@ dependencies = [
 [[package]]
 name = "nsh-platform-linux"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=5242d2b8cbfb6d70bc72c088954af09ec31e81f6#5242d2b8cbfb6d70bc72c088954af09ec31e81f6"
+source = "git+https://github.com/poipoi300/nsh?rev=256235bbef97620e7e43b783b1bb69604c0d1e81#256235bbef97620e7e43b783b1bb69604c0d1e81"
 dependencies = [
  "crossbeam-channel",
  "gtk4",
@@ -3028,7 +3028,7 @@ dependencies = [
 [[package]]
 name = "nsh-platform-macos"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=5242d2b8cbfb6d70bc72c088954af09ec31e81f6#5242d2b8cbfb6d70bc72c088954af09ec31e81f6"
+source = "git+https://github.com/poipoi300/nsh?rev=256235bbef97620e7e43b783b1bb69604c0d1e81#256235bbef97620e7e43b783b1bb69604c0d1e81"
 dependencies = [
  "block2",
  "crossbeam-channel",
@@ -3056,7 +3056,7 @@ dependencies = [
 [[package]]
 name = "nsh-platform-windows"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=5242d2b8cbfb6d70bc72c088954af09ec31e81f6#5242d2b8cbfb6d70bc72c088954af09ec31e81f6"
+source = "git+https://github.com/poipoi300/nsh?rev=256235bbef97620e7e43b783b1bb69604c0d1e81#256235bbef97620e7e43b783b1bb69604c0d1e81"
 dependencies = [
  "crossbeam-channel",
  "image",
@@ -3077,7 +3077,7 @@ dependencies = [
 [[package]]
 name = "nsh-updater"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=5242d2b8cbfb6d70bc72c088954af09ec31e81f6#5242d2b8cbfb6d70bc72c088954af09ec31e81f6"
+source = "git+https://github.com/poipoi300/nsh?rev=256235bbef97620e7e43b783b1bb69604c0d1e81#256235bbef97620e7e43b783b1bb69604c0d1e81"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -4769,6 +4769,7 @@ dependencies = [
  "regex",
  "rusqlite",
  "sysinfo",
+ "t3-contracts",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
