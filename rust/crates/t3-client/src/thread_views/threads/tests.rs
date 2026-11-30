@@ -96,6 +96,14 @@ fn workspace_preparation_visibility_and_retry_eligibility() {
         .is_empty()
     );
     r.status = OrchestrationV2RunStatus::Failed;
+    r.workspace_preparation = Some(None);
+    assert!(
+        workspace_preparation_retry_run_ids(
+            &[r.clone()],
+            &[failure("failed", "workspace_preparation_failed")]
+        )
+        .is_empty()
+    );
     r.workspace_preparation = None;
     assert!(
         workspace_preparation_retry_run_ids(

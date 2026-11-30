@@ -91,7 +91,6 @@ pub struct WorkGroupsContext {
     pub workspace_root: Memo<Option<String>>,
     pub pending_approval_ids: Memo<BTreeSet<String>>,
     pub is_preparing_worktree: Memo<bool>,
-    pub is_compacting: Memo<bool>,
     pub provider_starting_label: Memo<Option<String>>,
     pub live_answer_preview: Memo<Option<String>>,
     pub timestamp_format: Memo<TimestampFormat>,
@@ -101,7 +100,16 @@ pub struct WorkGroupsContext {
 
 impl WorkGroupsContext {
     pub fn new(state: WorkGroupsState) -> Self {
-        let mut work = WorkRowContext::new(state.entries);
+        let work = WorkRowContext::new(state.entries);
+        Self::with_work(state, work)
+    }
+
+    pub(crate) fn for_thread(state: WorkGroupsState, key: t3_client::types::ThreadKey) -> Self {
+        let work = WorkRowContext::for_thread(state.entries, key);
+        Self::with_work(state, work)
+    }
+
+    fn with_work(state: WorkGroupsState, mut work: WorkRowContext) -> Self {
         let timestamp_format = computed(|| TimestampFormat::Locale);
         work.timestamp_format = timestamp_format;
         Self {
@@ -110,7 +118,6 @@ impl WorkGroupsContext {
             workspace_root: computed(|| None),
             pending_approval_ids: computed(BTreeSet::new),
             is_preparing_worktree: computed(|| false),
-            is_compacting: computed(|| false),
             provider_starting_label: computed(|| None),
             live_answer_preview: computed(|| None),
             timestamp_format,
@@ -261,7 +268,7 @@ fn preview_source(source: &str) -> &str {
 
 pub fn thinking_timeline_row(row: TimelineRow, context: WorkGroupsContext) -> impl IntoElement {
     dynamic(move || {
-        if context.is_preparing_worktree.get() || context.is_compacting.get() {
+        if context.is_preparing_worktree.get() {
             return Some(view().app_class(tw("min-h-6")).into_element());
         }
         let current = row.get()?;

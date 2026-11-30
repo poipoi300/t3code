@@ -228,7 +228,7 @@ fn SetupAndCompaction() -> impl IntoElement {
         "id":"run","threadId":"thread","ordinal":1,"providerInstanceId":"codex",
         "modelSelection": projection["thread"]["modelSelection"],"providerThreadId":null,
         "userMessageId":"first","rootNodeId":null,"activeAttemptId":null,"status":"running",
-        "requestedAt":AT,"startedAt":AT,"completedAt":null,"checkpointId":null,"contextHandoffId":null
+        "requestedAt":AT,"startedAt":null,"completedAt":null,"checkpointId":null,"contextHandoffId":null
     });
     let mut queued = run.clone();
     queued["id"] = json!("queued");
@@ -245,6 +245,7 @@ fn SetupAndCompaction() -> impl IntoElement {
     server.register(SETUP_STREAM, CallKind::Stream);
     server.register(SETUP_CANCEL, CallKind::Unary);
     let progress = server.stream_updates(SETUP_STREAM);
+    server.stream_snapshot(SETUP_STREAM, vec![Json::Null]);
     let store = ClientStore::default();
     let client = ClientRuntime::new(
         server.platform(),
@@ -266,14 +267,17 @@ fn SetupAndCompaction() -> impl IntoElement {
     let pairing = client.pair(server.pairing());
     let open = key.clone();
     let initial = progress.clone();
+    let follow_client = client.clone();
     owner.spawn(async move {
         pairing.await.expect("paired");
-        client.open_thread(&open);
+        follow_client.open_thread(&open);
         initial
             .unbounded_send(worktree_snapshot("running", 1))
             .expect("setup stream");
     });
     server.reply(SETUP_CANCEL, Ok(json!({"cancelled":true})));
+    let reconnect_server = server.clone();
+    let reconnect_environment = key.environment.clone();
     let failure = progress.clone();
     let handed_off = progress.clone();
     let scope = key.clone();
@@ -295,6 +299,7 @@ fn SetupAndCompaction() -> impl IntoElement {
                 thread.activity_run_status = Some(Some(
                     t3_contracts::orchestration_v2::ThreadShellActivityRunStatus::Running,
                 ));
+                thread.activity_run_started_at = Some(Some(t3_contracts::WireDateTime(AT.into())));
                 thread.latest_run_started_at = Some(None);
                 true
             });
@@ -304,6 +309,17 @@ fn SetupAndCompaction() -> impl IntoElement {
             }));
             handed_off.unbounded_send(setup).expect("setup stream");
         }).child(text(t("Hand off setup"))))
+        .child(nsh_base::button().test_id("reconnect-setup").on_press(move || {
+            let mut shell = environment::shell(&[("thread", "Setup")]);
+            let thread = &mut shell["threads"][0];
+            thread["worktreePath"] = json!("/repo/feature");
+            thread["status"] = json!("completed");
+            thread["latestRunId"] = json!("run");
+            thread["latestRunStartedAt"] = json!(AT);
+            reconnect_server.set_shell(shell);
+            let reconnect = client.reconnect(&reconnect_environment);
+            owner.spawn(async move { reconnect.await.expect("reconnected"); });
+        }).child(text(t("Reconnect setup"))))
         .child(timeline(key))
 }
 
@@ -350,6 +366,22 @@ fn production_timeline_shows_setup_progress_and_cancels_without_confirmation() {
 }
 
 #[test]
+fn production_timeline_retires_running_setup_after_reconnect_to_an_empty_tracker() {
+    let mut app = start_setup_and_compaction();
+    app.wait_for("42%").expect("setup is running");
+    app.wait_for("role:button[Cancel]")
+        .expect("running setup can be cancelled");
+    app.press("id:reconnect-setup").expect("reconnect");
+    app.wait_for_gone(
+        "role:region[Worktree setup]",
+        std::time::Duration::from_secs(5),
+    )
+    .expect("stale setup is gone after reconnect");
+    assert_eq!(app.screen().count("role:button[Cancel]"), Ok(0));
+    assert!(!app.screen().shows("Setting up worktree…"));
+}
+
+#[test]
 fn production_timeline_shows_setup_failure_and_removes_cancel() {
     let mut app = start_setup_and_compaction();
     app.wait_for("42%").expect("setup is running");
@@ -383,6 +415,127 @@ fn production_timeline_keeps_setup_in_the_background_with_a_queued_followup() {
         .expect("setup popover");
     app.wait_for("42%").expect("progress continues");
     assert_eq!(app.screen().count("role:button[Cancel]"), Ok(0));
+}
+
+const DISPATCH: &str = "orchestration.dispatchCommand";
+
+#[component]
+fn PreparationRetry() -> impl IntoElement {
+    preparation_retry_fixture(false)
+}
+
+#[component]
+fn ReadOnlyPreparationRetry() -> impl IntoElement {
+    preparation_retry_fixture(true)
+}
+
+fn preparation_retry_fixture(read_only: bool) -> impl IntoElement {
+    use crate::ui::toast::{Position, toast_manager, toasts};
+
+    crate::theme::install(&Default::default());
+    let owner = crate::runtime::tasks::TaskOwner::here();
+    let spawner: Spawner = Rc::new(move |future| owner.spawn(future));
+    let server = environment::FakeEnvironment::new("env", spawner.clone());
+    if read_only {
+        server.set_permissions(&["orchestration:read"]);
+    }
+    server.set_shell(environment::shell(&[("thread", "Setup")]));
+    let mut projection = projection();
+    projection["runs"][0]["status"] = json!("failed");
+    projection["runs"][0]["workspacePreparation"] = json!({"type":"worktree","baseRef":"main"});
+    let failure = json!({
+        "id":"setup-error","type":"error","threadId":"thread","runId":"first","nodeId":null,
+        "providerThreadId":"pt","providerTurnId":null,"nativeItemRef":null,"parentItemId":null,
+        "ordinal":3,"status":"failed","title":null,"startedAt":AT,"completedAt":AT,"updatedAt":AT,
+        "failure":{"class":"validation_error","message":"Checkout failed",
+            "code":"workspace_preparation_failed","retryable":false}
+    });
+    projection["turnItems"]
+        .as_array_mut()
+        .expect("items")
+        .push(failure.clone());
+    projection["visibleTurnItems"].as_array_mut().expect("visible items").push(json!({
+        "position":2,"visibility":"local","sourceThreadId":"thread","sourceItemId":"setup-error",
+        "item":failure
+    }));
+    server.set_thread("thread", projection);
+    server.reply(DISPATCH, Ok(json!({"sequence":2})));
+    server.reply(DISPATCH, Err(json!({
+        "_tag":"OrchestrationV2DispatchCommandError","commandId":"c",
+        "commandType":"prepared-run.retry","message":"Retry refused","detail":"Worktree is locked"
+    })));
+    let store = ClientStore::default();
+    let client = ClientRuntime::new(
+        server.platform(),
+        store.clone(),
+        OrchestrationV2CreationSource::Web,
+        spawner.clone(),
+    );
+    let key = ThreadKey {
+        environment: EnvironmentId("env".into()),
+        thread: ThreadId("thread".into()),
+    };
+    provide_context(Rt::new(store, Rc::new(client.clone()), Choice::Demo));
+    provide_context(Navigator::new(Route::Thread(ThreadKey {
+        environment: key.environment.clone(),
+        thread: ThreadId("different-thread".into()),
+    })));
+    let pairing = client.pair(server.pairing());
+    let open = key.clone();
+    spawner(
+        async move {
+            pairing.await.expect("paired");
+            client.open_thread(&open);
+        }
+        .boxed_local(),
+    );
+
+    view()
+        .w_full()
+        .h_full()
+        .child(
+            nsh_base::button()
+                .test_id("check-retry")
+                .on_press(move || {
+                    let calls = server.calls(DISPATCH);
+                    if read_only {
+                        assert!(calls.is_empty(), "read-only sessions must not send Retry");
+                    } else {
+                        assert_eq!(calls.len(), 1, "the first click sent Retry");
+                        assert_eq!(calls[0]["type"], "prepared-run.retry");
+                        assert_eq!(calls[0]["threadId"], "thread");
+                        assert_eq!(calls[0]["runId"], "first");
+                    }
+                })
+                .child(text(t("Check retry calls"))),
+        )
+        .child(timeline(key))
+        .child(toasts(toast_manager(), Position::TopRight, || None))
+}
+
+#[test]
+fn production_timeline_retry_uses_its_thread_and_reports_server_failure() {
+    let mut app = start(Root::of::<PreparationRetry>());
+    let retry = "role:button[Retry]";
+    app.wait_for(retry).expect("failed preparation has Retry");
+    app.press(retry).expect("retry the displayed thread");
+    app.press("id:check-retry")
+        .expect("verify dispatched retry");
+    app.press(retry).expect("retry again after completion");
+    app.wait_for("text:/Worktree is locked/")
+        .expect("retry refusal is visible in a toast");
+}
+
+#[test]
+fn production_timeline_retry_reports_read_only_permission() {
+    let mut app = start(Root::of::<ReadOnlyPreparationRetry>());
+    let retry = "role:button[Retry]";
+    app.wait_for(retry).expect("failed preparation has Retry");
+    app.press(retry).expect("attempt retry");
+    app.wait_for("text:/authorization denied/")
+        .expect("permission failure is visible in a toast");
+    app.press("id:check-retry")
+        .expect("verify no retry was sent");
 }
 
 #[component]

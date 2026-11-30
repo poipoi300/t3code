@@ -198,12 +198,11 @@ fn setup_follows_only_threads_that_need_it_and_holds_the_newest_snapshot() {
     assert_eq!(row["phase"], "running");
     assert_eq!(row["stages"][0]["percent"], 42);
 
-    // An older snapshot and a dropped one keep the newest on screen.
+    // Older and foreign snapshots keep the newest on screen.
     stream.unbounded_send(snapshot("running", 1)).unwrap();
     let mut wrong_thread = snapshot("failed", 99);
     wrong_thread["threadId"] = json!("t2");
     stream.unbounded_send(wrong_thread).unwrap();
-    stream.unbounded_send(Value::Null).unwrap();
     h.settle();
     assert!(watch.next().now_or_never().is_none(), "nothing changed");
 
@@ -220,7 +219,7 @@ fn setup_follows_only_threads_that_need_it_and_holds_the_newest_snapshot() {
 }
 
 #[test]
-fn reconnect_keeps_progress_until_the_replacement_subscription_updates() {
+fn reconnect_clears_progress_and_refuses_cancel_from_the_old_session() {
     let mut h = Harness::new("env");
     let (runtime, server) = setup(&mut h);
     let service = runtime.worktree_setup();
@@ -230,15 +229,9 @@ fn reconnect_keeps_progress_until_the_replacement_subscription_updates() {
     let old = server.setup_streams.borrow()[0].clone();
     old.unbounded_send(snapshot("running", 5)).unwrap();
     h.settle();
-    let live = watch
-        .next()
-        .now_or_never()
-        .unwrap()
-        .unwrap()
-        .snapshot
-        .unwrap();
-    assert_eq!(live.sequence, 5);
-    let stale_cancel = service.cancel(&key("t1"), &live);
+    let live = watch.next().now_or_never().unwrap().unwrap();
+    assert_eq!(live.snapshot.as_ref().unwrap().sequence, 5);
+    let scheduled_cancel = service.cancel(&key("t1"), &live);
 
     h.run(runtime.reconnect(&environment("env"))).unwrap();
     h.settle();
@@ -247,25 +240,29 @@ fn reconnect_keeps_progress_until_the_replacement_subscription_updates() {
         "the replaced session stopped following setup"
     );
     assert!(old.unbounded_send(snapshot("failed", 99)).is_err());
-    assert!(matches!(
-        h.run(stale_cancel),
-        Err(ClientError::Disconnected)
-    ));
-    assert_eq!(subscribes(&server, "worktreeSetup.cancel"), 0);
-    assert!(
-        watch.next().now_or_never().is_none(),
-        "keep showing progress"
-    );
-    assert_eq!(subscribes(&server, "subscribeWorktreeSetup"), 2);
-
     let current = server.setup_streams.borrow()[1].clone();
     current.unbounded_send(Value::Null).unwrap();
-    current.unbounded_send(snapshot("running", 4)).unwrap();
     h.settle();
-    assert!(
-        watch.next().now_or_never().is_none(),
-        "keep the newest snapshot"
-    );
+    assert!(!h.run(service.cancel(&key("t1"), &live)).unwrap());
+    assert!(!h.run(scheduled_cancel).unwrap());
+    assert_eq!(subscribes(&server, "worktreeSetup.cancel"), 0);
+    let cleared = watch
+        .next()
+        .now_or_never()
+        .expect("clear old setup")
+        .unwrap();
+    assert!(cleared.snapshot.is_none());
+    assert_eq!(subscribes(&server, "subscribeWorktreeSetup"), 2);
+
+    current.unbounded_send(snapshot("running", 0)).unwrap();
+    h.settle();
+    let new = watch
+        .next()
+        .now_or_never()
+        .expect("show replacement attempt")
+        .unwrap();
+    assert_eq!(new.snapshot.as_ref().unwrap().sequence, 0);
+    assert!(h.run(service.cancel(&key("t1"), &new)).unwrap());
     let mut failed = snapshot("failed", 6);
     failed["error"] = json!("checkout failed");
     current.unbounded_send(failed).unwrap();
@@ -273,6 +270,89 @@ fn reconnect_keeps_progress_until_the_replacement_subscription_updates() {
     let view = watch.next().now_or_never().unwrap().unwrap();
     assert_eq!(view.snapshot.unwrap().sequence, 6);
     assert_eq!(view.row_input.unwrap()["error"], "checkout failed");
+}
+
+#[test]
+fn cancel_refuses_a_superseded_attempt_in_the_same_session() {
+    let mut h = Harness::new("env");
+    let (runtime, server) = setup(&mut h);
+    let service = runtime.worktree_setup();
+    let mut watch = service.watch(key("t1"));
+    h.settle();
+    watch.next().now_or_never().unwrap().unwrap();
+    let stream = server.setup_streams.borrow()[0].clone();
+    stream.unbounded_send(snapshot("running", 5)).unwrap();
+    h.settle();
+    let original = watch.next().now_or_never().unwrap().unwrap();
+    stream.unbounded_send(snapshot("failed", 6)).unwrap();
+    let mut retry = snapshot("running", 0);
+    retry["startedAt"] = json!("2026-10-26T12:05:00.000Z");
+    stream.unbounded_send(retry).unwrap();
+    h.settle();
+
+    assert!(!h.run(service.cancel(&key("t1"), &original)).unwrap());
+    assert_eq!(subscribes(&server, "worktreeSetup.cancel"), 0);
+    let mut latest = watch.next().now_or_never().unwrap().unwrap();
+    while let Some(Some(view)) = watch.next().now_or_never() {
+        latest = view;
+    }
+    assert!(h.run(service.cancel(&key("t1"), &latest)).unwrap());
+}
+
+#[test]
+fn setup_clears_when_the_tracker_is_empty_or_the_worktree_is_removed() {
+    let mut h = Harness::new("env");
+    let (runtime, server) = setup(&mut h);
+    let mut watch = runtime.worktree_setup().watch(key("t1"));
+    h.settle();
+    watch.next().now_or_never().unwrap().unwrap();
+    let stream = server.setup_streams.borrow()[0].clone();
+    stream.unbounded_send(snapshot("running", 5)).unwrap();
+    h.settle();
+    watch.next().now_or_never().unwrap().unwrap();
+    stream.unbounded_send(Value::Null).unwrap();
+    h.settle();
+    assert!(
+        watch
+            .next()
+            .now_or_never()
+            .expect("clear on null")
+            .unwrap()
+            .snapshot
+            .is_none()
+    );
+
+    stream.unbounded_send(snapshot("running", 0)).unwrap();
+    h.settle();
+    assert!(
+        watch
+            .next()
+            .now_or_never()
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .is_some()
+    );
+    let key = key("t1");
+    let generation = runtime.store().snapshot().environments[&key.environment].session;
+    runtime
+        .store()
+        .update_shell(&key.environment, generation, |shell| {
+            let thread = &mut Rc::make_mut(shell.snapshot.as_mut().unwrap()).threads[0];
+            thread.worktree_path = None;
+            thread.status =
+                t3_contracts::orchestration_v2::OrchestrationV2ShellThreadStatus::Completed;
+            true
+        });
+    h.settle();
+    let view = watch
+        .next()
+        .now_or_never()
+        .expect("clear on disable")
+        .unwrap();
+    assert!(view.snapshot.is_none());
+    assert!(!view.preparing);
+    assert!(stream.is_closed());
 }
 
 #[test]
@@ -297,8 +377,13 @@ fn retry_after_tracker_retention_accepts_the_new_attempts_reset_sequence() {
     stream.unbounded_send(Value::Null).unwrap();
     h.settle();
     assert!(
-        watch.next().now_or_never().is_none(),
-        "keep the failure on screen"
+        watch
+            .next()
+            .now_or_never()
+            .expect("clear on null")
+            .unwrap()
+            .snapshot
+            .is_none()
     );
 
     let mut retry = snapshot("running", 0);
@@ -315,12 +400,122 @@ fn retry_after_tracker_retention_accepts_the_new_attempts_reset_sequence() {
 }
 
 #[test]
+fn a_queued_followup_does_not_need_a_projection_to_show_background_setup() {
+    use t3_contracts::{
+        WireDateTime,
+        base_schemas::RunId,
+        orchestration_v2::{OrchestrationV2ShellThreadStatus, ThreadShellActivityRunStatus},
+    };
+
+    let mut h = Harness::new("env");
+    let (runtime, server) = setup(&mut h);
+    let key = key("t1");
+    assert!(runtime.store().shared_thread(&key).is_none());
+    let generation = runtime.store().snapshot().environments[&key.environment].session;
+    runtime
+        .store()
+        .update_shell(&key.environment, generation, |shell| {
+            let thread = &mut Rc::make_mut(shell.snapshot.as_mut().unwrap()).threads[0];
+            thread.status = OrchestrationV2ShellThreadStatus::Queued;
+            thread.latest_run_id = Some(RunId("followup".into()));
+            thread.latest_run_started_at = Some(None);
+            thread.active_run_id = Some(RunId("run-1".into()));
+            thread.activity_run_status = Some(Some(ThreadShellActivityRunStatus::Running));
+            thread.activity_run_started_at = Some(Some(WireDateTime(NOW.into())));
+            true
+        });
+    let mut watch = runtime.worktree_setup().watch(key);
+    h.settle();
+    watch.next().now_or_never().unwrap().unwrap();
+    let mut progress = snapshot("running", 1);
+    progress["stages"][0]["id"] = json!("agent");
+    progress["stages"][0]["status"] = json!("done");
+    server.setup_streams.borrow()[0]
+        .unbounded_send(progress)
+        .unwrap();
+    h.settle();
+
+    let view = watch.next().now_or_never().unwrap().unwrap();
+    assert!(view.handed_off);
+    assert!(!view.preparing);
+}
+
+#[test]
+fn an_optimistic_followup_hides_settled_setup_before_its_projection_echo() {
+    let mut h = Harness::new("env");
+    h.server().state.borrow_mut().hold_dispatches = true;
+    let mut thread = thread_snapshot("t1");
+    thread["projection"]["messages"] = json!([{
+        "id":"first-message","threadId":"t1","runId":"run-1","nodeId":null,
+        "role":"user","text":"First prompt","attachments":[],"streaming":false,
+        "createdBy":"user","creationSource":"web","createdAt":NOW,"updatedAt":NOW
+    }]);
+    h.server()
+        .state
+        .borrow_mut()
+        .thread_snapshots
+        .insert("t1".into(), thread);
+    let (runtime, server) = setup(&mut h);
+    runtime.open_thread(&key("t1"));
+    h.settle();
+    assert_eq!(
+        runtime
+            .store()
+            .shared_thread(&key("t1"))
+            .unwrap()
+            .messages
+            .len(),
+        1
+    );
+    let mut watch = runtime.worktree_setup().watch(key("t1"));
+    h.settle();
+    watch.next().now_or_never().unwrap().unwrap();
+    let stream = server.setup_streams.borrow()[0].clone();
+    stream.unbounded_send(snapshot("failed", 5)).unwrap();
+    h.settle();
+    assert!(
+        watch
+            .next()
+            .now_or_never()
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .is_some()
+    );
+
+    h.run(runtime.send_message(&key("t1"), "Second prompt".into()))
+        .unwrap();
+    h.settle();
+    assert_eq!(runtime.pending_messages(&key("t1")).len(), 1);
+    assert_eq!(
+        runtime
+            .store()
+            .shared_thread(&key("t1"))
+            .unwrap()
+            .messages
+            .len(),
+        1
+    );
+    let view = watch
+        .next()
+        .now_or_never()
+        .expect("retire settled setup on send")
+        .unwrap();
+    assert!(view.snapshot.is_none());
+}
+
+#[test]
 fn cancel_answers_the_server_result_keeps_failures_typed_and_skips_finished_setups() {
     let mut h = Harness::new("env");
     let (runtime, server) = setup(&mut h);
     let service = runtime.worktree_setup();
-    let running: WorktreeSetupSnapshot = serde_json::from_value(snapshot("running", 1)).unwrap();
-    let done: WorktreeSetupSnapshot = serde_json::from_value(snapshot("done", 2)).unwrap();
+    let mut watch = service.watch(key("t1"));
+    h.settle();
+    watch.next().now_or_never().unwrap().unwrap();
+    let stream = server.setup_streams.borrow()[0].clone();
+    stream.unbounded_send(snapshot("running", 1)).unwrap();
+    h.settle();
+    let running = watch.next().now_or_never().unwrap().unwrap();
 
     assert!(h.run(service.cancel(&key("t1"), &running)).unwrap());
     assert_eq!(
@@ -333,7 +528,6 @@ fn cancel_answers_the_server_result_keeps_failures_typed_and_skips_finished_setu
             .1,
         json!({"threadId":"t1"})
     );
-    assert!(!h.run(service.cancel(&key("t1"), &done)).unwrap());
     assert!(!h.run(service.cancel(&key("t2"), &running)).unwrap());
     assert_eq!(subscribes(&server, "worktreeSetup.cancel"), 1);
 
@@ -349,10 +543,14 @@ fn cancel_answers_the_server_result_keeps_failures_typed_and_skips_finished_setu
         error.to_string().contains("cannot change source control"),
         "{error}"
     );
-    assert!(matches!(
-        h.run(service.cancel(&key_in("other"), &running)),
-        Err(ClientError::Disconnected)
-    ));
+    assert!(!h.run(service.cancel(&key_in("other"), &running)).unwrap());
+
+    stream.unbounded_send(snapshot("done", 2)).unwrap();
+    h.settle();
+    let done = watch.next().now_or_never().unwrap().unwrap();
+    assert!(!h.run(service.cancel(&key("t1"), &done)).unwrap());
+    assert!(!h.run(service.cancel(&key("t1"), &running)).unwrap());
+    assert_eq!(subscribes(&server, "worktreeSetup.cancel"), 3);
 }
 
 fn key_in(environment_id: &str) -> ThreadKey {

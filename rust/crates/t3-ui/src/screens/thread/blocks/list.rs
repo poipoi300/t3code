@@ -617,7 +617,6 @@ pub struct BlockListOptions {
     pub user: UserRowContext,
     pub work: WorkGroupsContext,
     pub worktree_setup: WorktreeSetupContext,
-    pub preparing_worktree: Memo<bool>,
     pub background_setup: Memo<Option<Rc<t3_contracts::worktree_setup::WorktreeSetupSnapshot>>>,
     pub wrapped: Memo<bool>,
     pub themed: Memo<bool>,
@@ -642,13 +641,16 @@ pub struct BlockListThreadContext {
 impl BlockListOptions {
     /// Rows outside a thread's timeline (no events, plans, approvals or pending messages).
     pub fn new(services: &TimelineServices) -> Self {
+        Self::with_work(services, WorkGroupsContext::new(services.groups))
+    }
+
+    fn with_work(services: &TimelineServices, work: WorkGroupsContext) -> Self {
         Self {
             state: BlockListState::default(),
             assistant: AssistantRowContext::new(AssistantRowsState::default(), services),
             user: UserRowContext::new(UserRowState::new(), services),
-            work: WorkGroupsContext::new(services.groups),
+            work,
             worktree_setup: services.worktree_setup.clone(),
-            preparing_worktree: computed(|| false),
             background_setup: computed(|| None),
             wrapped: computed(|| true),
             themed: computed(crate::theme::has_theme_id),
@@ -661,8 +663,9 @@ impl BlockListOptions {
         approvals: ApprovalContext,
         plans: PlanContext,
     ) -> Self {
-        let mut options = Self::new(services);
         let key = services.key.clone();
+        let work = WorkGroupsContext::for_thread(services.groups, key.clone());
+        let mut options = Self::with_work(services, work);
         let pending = rt().backend().client().map(|client| {
             let client: Rc<dyn ComposerSendClient> = Rc::new(client);
             (PendingMessages::attach(client.clone(), key.clone()), client)
@@ -1185,18 +1188,7 @@ fn standalone_row(
             |context| proposed_plan_timeline_row(row, context.plans).into_element(),
         ),
         RowKind::Work => view()
-            .child(when(
-                move || {
-                    !options.preparing_worktree.get()
-                        || row.with(|row| {
-                            !matches!(
-                                row.as_ref().map(|row| &row.content),
-                                Some(MessagesTimelineRowContent::Thinking { .. })
-                            )
-                        })
-                },
-                move || work_group_timeline_row(row, options.work.clone()),
-            ))
+            .child(work_group_timeline_row(row, options.work))
             .child(
                 options
                     .thread
@@ -1207,8 +1199,13 @@ fn standalone_row(
             let environment = options.worktree_setup.environment();
             let background =
                 background_setup_chip(options.background_setup, options.worktree_setup);
-            live_working_row(row, options.preparing_worktree, environment, background)
-                .into_element()
+            live_working_row(
+                row,
+                options.work.is_preparing_worktree,
+                environment,
+                background,
+            )
+            .into_element()
         }
         RowKind::WorktreeSetup => {
             worktree_setup_timeline_row(row, options.worktree_setup).into_element()

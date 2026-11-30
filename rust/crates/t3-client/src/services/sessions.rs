@@ -1,10 +1,10 @@
 use super::resources::Resource;
 use crate::{
-    ClientError,
+    ClientError, ClientStore,
     environment::SessionIdentity,
     platform::Platform,
     rpc::{RpcEndpoint, RpcMethod},
-    types::EnvironmentId,
+    types::{EnvironmentId, Generation},
 };
 use futures::{
     FutureExt, Stream, StreamExt,
@@ -17,6 +17,28 @@ use std::{
     rc::Rc,
     task::{Context, Poll},
 };
+
+/// An action built from a view of a particular target in an environment session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SessionBoundAction<T> {
+    session: Generation,
+    target: T,
+}
+
+impl<T: PartialEq> SessionBoundAction<T> {
+    pub(crate) fn new(session: Generation, target: T) -> Self {
+        Self { session, target }
+    }
+
+    pub(crate) fn is_current(
+        &self,
+        store: &ClientStore,
+        environment: &EnvironmentId,
+        target: &T,
+    ) -> bool {
+        store.session_is_current(environment, self.session) && &self.target == target
+    }
+}
 
 pub struct ServiceSession<R> {
     pub identity: SessionIdentity,

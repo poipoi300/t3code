@@ -285,7 +285,7 @@ fn rewind_inputs(key: ThreadKey, services: &TimelineServices) -> Memo<MessagesTi
 
 pub fn timeline(key: ThreadKey) -> impl IntoElement {
     let runtime = rt();
-    let services = TimelineServices::new(key.clone());
+    let mut services = TimelineServices::new(key.clone());
     let entries = runtime.store.timeline(key.clone());
     // The previous projection: the client reuses unchanged rows and patches a streaming one.
     let previous: Rc<RefCell<Option<MessagesTimelineRowsProjection>>> = Rc::default();
@@ -331,7 +331,7 @@ pub fn timeline(key: ThreadKey) -> impl IntoElement {
         math_enabled: services.math_rendering_enabled,
     });
     let mut options = BlockListOptions::for_thread(&services, approvals, plan_context(&key));
-    options.preparing_worktree = computed(move || setup.with(|setup| setup.preparing));
+    options.work.is_preparing_worktree = computed(move || setup.with(|setup| setup.preparing));
     options.background_setup = computed(move || {
         setup.with(|view| {
             view.snapshot

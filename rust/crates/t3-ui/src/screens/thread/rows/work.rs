@@ -34,7 +34,8 @@ use t3_contracts::settings::TimestampFormat;
 use t3_i18n::{DateFormat, Formats, TimeZone};
 
 use crate::i18n::{Text as I18nText, Value, t, tr};
-use crate::runtime::backend::HostClient;
+use crate::runtime::services::thread_ops::WorkspacePreparationRetry;
+use crate::runtime::tasks::TaskOwner;
 use crate::runtime::{Rt, Shared, rt};
 use crate::screens::thread::blocks::flatten::{BlockId, BlockKind, MessageFlattener};
 use crate::screens::thread::markdown::base::{
@@ -44,6 +45,7 @@ use crate::state::nav::{Navigator, Route};
 use crate::theme::{cn, tw};
 use crate::ui::button::{ButtonContent, ButtonSize, ButtonVariant, button};
 use crate::ui::icon::{Icon, icon, icon_with_class};
+use crate::ui::toast::{ToastOptions, Variant as ToastVariant, toast_manager};
 use crate::ui::tooltip::{TooltipOptions, tooltip, tooltip_create_handle};
 use t3_client::thread_views::messages_timeline::{
     thread_read_label_prefix, thread_read_target_title,
@@ -282,6 +284,14 @@ impl WorkRowContext {
     pub fn new(state: WorkRowState) -> Self {
         let nav = use_context::<Navigator>();
         let key = nav.and_then(|nav| nav.top().thread().cloned());
+        Self::with_key(state, nav, key)
+    }
+
+    pub(crate) fn for_thread(state: WorkRowState, key: ThreadKey) -> Self {
+        Self::with_key(state, use_context::<Navigator>(), Some(key))
+    }
+
+    fn with_key(state: WorkRowState, nav: Option<Navigator>, key: Option<ThreadKey>) -> Self {
         let thread = key.map(|key| {
             state.owner.run(|| {
                 state.threads.with(|threads| {
@@ -310,7 +320,8 @@ impl WorkRowContext {
 #[derive(Clone)]
 struct WorkThread {
     key: ThreadKey,
-    client: Option<HostClient>,
+    retry: Option<WorkspacePreparationRetry>,
+    tasks: TaskOwner,
     shell: Memo<Option<Shared<t3_client::state::sharing::SharedShellSnapshot>>>,
     retrying: Signal<BTreeSet<String>>,
     retry_runs: Memo<
@@ -344,7 +355,8 @@ impl WorkThread {
             shell,
             retry_runs,
             retrying: signal(BTreeSet::new()),
-            client: runtime.and_then(|rt| rt.backend().client()),
+            retry: runtime.and_then(|rt| rt.backend().workspace_preparation_retry()),
+            tasks: TaskOwner::here(),
         }
     }
 
@@ -1118,7 +1130,7 @@ fn workspace_preparation_retry(
     context: &WorkRowContext,
 ) -> Option<AnyElement> {
     let thread = context.thread.as_ref()?;
-    let client = thread.client.clone()?;
+    let retry = thread.retry.clone()?;
     let run = error.run_id.as_ref()?;
     if error.failure.code.as_ref().map(|code| code.0.as_str())
         != Some("workspace_preparation_failed")
@@ -1126,10 +1138,10 @@ fn workspace_preparation_retry(
     {
         return None;
     }
-    let run = resolved_id(run)?.to_owned();
+    let run = t3_contracts::base_schemas::RunId(resolved_id(run)?.to_owned());
     let key = thread.key.clone();
     let retrying = thread.retrying;
-    let owner = context.state.owner;
+    let tasks = thread.tasks;
     Some(untracked(|| {
         view()
             .app_class(tw("ms-7 pb-1"))
@@ -1140,32 +1152,32 @@ fn workspace_preparation_retry(
                 },
                 ButtonVariant::Outline,
                 ButtonSize::Xs,
-                || false,
+                {
+                    let run = run.clone();
+                    move || retrying.with(|runs| runs.contains(&run.0))
+                },
                 move || {
-                    if retrying.with(|runs| runs.contains(&run)) {
+                    if retrying.with(|runs| runs.contains(&run.0)) {
                         return;
                     }
                     retrying.update(|runs| {
-                        runs.insert(run.clone());
+                        runs.insert(run.0.clone());
                     });
-                    let client = client.clone();
-                    let key = key.clone();
+                    let request = (retry.0)(key.clone(), run.clone());
                     let run = run.clone();
-                    owner.run(|| {
-                        crate::runtime::tasks::watch(async move {
-                            if let Err(error) =
-                                crate::runtime::services::thread_ops::retry_workspace_preparation_run(
-                                    &client, key, t3_contracts::base_schemas::RunId(run.clone()),
-                                )
-                                .await
-                            {
-                                log::warn!("workspace preparation retry failed: {error}");
-                            }
-                            if let Some(mut runs) = retrying.try_get() {
-                                runs.remove(&run);
-                                retrying.try_set(runs);
-                            }
-                        })
+                    tasks.spawn(async move {
+                        if let Err(error) = request.await {
+                            toast_manager().add(ToastOptions {
+                                variant: ToastVariant::Error,
+                                title: I18nText::from("Could not retry workspace preparation"),
+                                description: Some(I18nText::content(error.to_string())),
+                                ..Default::default()
+                            });
+                        }
+                        if let Some(mut runs) = retrying.try_get() {
+                            runs.remove(&run.0);
+                            retrying.try_set(runs);
+                        }
                     });
                 },
             ))

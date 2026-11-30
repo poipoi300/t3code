@@ -23,7 +23,10 @@ use t3_contracts::rpc::WsOrchestrationV2GetTurnItemRpc;
 
 pub use t3_client::composition::{EnvironmentEntry, SendError};
 
-use super::services::navigation::PaletteClient;
+use super::services::{
+    navigation::PaletteClient,
+    thread_ops::{WorkspacePreparationRetry, workspace_preparation_retry},
+};
 
 /// The client the UI runs: the composition root over this target's host platform (the one type
 /// that differs by target). Service bindings in `runtime/services/` build their handles from it.
@@ -60,6 +63,10 @@ pub trait Backend {
         text: String,
     ) -> LocalBoxFuture<'static, Result<(), SendError>>;
 
+    fn workspace_preparation_retry(&self) -> Option<WorkspacePreparationRetry> {
+        None
+    }
+
     fn command_output_streaming(&self, _environment: &EnvironmentId) -> bool {
         false
     }
@@ -95,6 +102,10 @@ pub trait Backend {
 
 /// The composition root is the backend: each method is the client's own.
 impl<P: Platform + Clone + 'static> Backend for ClientRuntime<P> {
+    fn workspace_preparation_retry(&self) -> Option<WorkspacePreparationRetry> {
+        Some(workspace_preparation_retry(self))
+    }
+
     fn command_output_streaming(&self, environment: &EnvironmentId) -> bool {
         ClientRuntime::command_output_streaming(self, environment)
     }

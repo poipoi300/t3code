@@ -67,6 +67,7 @@ pub struct WorktreeSetupContext {
     /// WorktreeSetupCard's `detailsOpen`, by row id, so it survives recycling.
     details: Signal<BTreeSet<String>>,
     tasks: TaskOwner,
+    progress: Option<Signal<WorktreeSetupView>>,
     terminal_focus: Option<TerminalFocusRequest>,
     /// ChatView passes `onWorktreeSetupWorkLocally` only while the thread is a local draft.
     pub work_locally: Option<Rc<dyn Fn()>>,
@@ -85,6 +86,7 @@ impl WorktreeSetupContext {
             client,
             details: signal(BTreeSet::new()),
             tasks: TaskOwner::here(),
+            progress: None,
             terminal_focus: use_context::<TerminalFocusRequest>(),
             work_locally: None,
         }
@@ -94,8 +96,9 @@ impl WorktreeSetupContext {
         self.key.environment.clone()
     }
 
-    pub(crate) fn follow(&self) -> Signal<WorktreeSetupView> {
+    pub(crate) fn follow(&mut self) -> Signal<WorktreeSetupView> {
         let progress = signal(WorktreeSetupView::default());
+        self.progress = Some(progress);
         if let Some(client) = &self.client {
             let mut updates = client.0.watch(self.key.clone());
             watch(async move {
@@ -123,16 +126,24 @@ pub fn worktree_setup_timeline_row(
     });
     dynamic(move || {
         let setup = setup.get()?;
+        let shown = context.progress.map_or_else(
+            || WorktreeSetupView::for_display(setup.snapshot.clone()),
+            |progress| progress.get(),
+        );
         let context = context.clone();
         Some(untracked(move || {
-            worktree_setup_card(setup, context).into_element()
+            worktree_setup_card(setup, context, shown).into_element()
         }))
     })
 }
 
 /// Port of WorktreeSetupCard.tsx WorktreeSetupCard, with the row's callbacks resolved as
 /// WorktreeSetupTimelineRow resolves them.
-fn worktree_setup_card(row: WorktreeSetupRow, context: WorktreeSetupContext) -> impl IntoElement {
+fn worktree_setup_card(
+    row: WorktreeSetupRow,
+    context: WorktreeSetupContext,
+    shown: WorktreeSetupView,
+) -> impl IntoElement {
     let snapshot = row.snapshot.clone();
     let running = snapshot.phase == WorktreeSetupPhase::Running;
     let setup_stage = snapshot
@@ -154,7 +165,9 @@ fn worktree_setup_card(row: WorktreeSetupRow, context: WorktreeSetupContext) -> 
         && setup_stage
             .as_ref()
             .is_some_and(|stage| stage.status != WorktreeSetupStageStatus::Pending);
-    let cancel = (!row.embedded).then(|| context.client.clone()).flatten();
+    let cancel = (!row.embedded && shown.snapshot.as_ref() == Some(&snapshot))
+        .then(|| context.client.clone())
+        .flatten();
     let work_locally = (!row.embedded && running)
         .then(|| context.work_locally.clone())
         .flatten();
@@ -261,7 +274,6 @@ fn worktree_setup_card(row: WorktreeSetupRow, context: WorktreeSetupContext) -> 
         ));
     }
     if running && let Some(client) = cancel {
-        let setup = snapshot.clone();
         actions = actions.child(button(
             ButtonContent::IconLabel {
                 icon: Icon::X,
@@ -272,7 +284,7 @@ fn worktree_setup_card(row: WorktreeSetupRow, context: WorktreeSetupContext) -> 
             || false,
             move || {
                 // ChatView's `void cancelWorktreeSetup()`: the web reports no failure here.
-                let cancelled = client.0.cancel(&key, &setup);
+                let cancelled = client.0.cancel(&key, &shown);
                 tasks.spawn(async move {
                     let _ = cancelled.await;
                 });
@@ -358,6 +370,7 @@ pub(crate) fn background_setup_chip(
                                         embedded: true,
                                     },
                                     context,
+                                    WorktreeSetupView::default(),
                                 )
                                 .into_element()
                             }))

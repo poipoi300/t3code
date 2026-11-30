@@ -58,8 +58,9 @@ impl WorktreeSetupClient for Recorder {
     fn cancel(
         &self,
         key: &ThreadKey,
-        setup: &WorktreeSetupSnapshot,
+        setup: &WorktreeSetupView,
     ) -> LocalBoxFuture<'static, Result<bool, ClientError>> {
+        let setup = setup.snapshot.as_ref().expect("displayed snapshot");
         let call = format!("cancel {} {}", key.thread.0, setup.thread_id.0);
         self.0.update(|calls| calls.push(call));
         async { Ok(true) }.boxed_local()

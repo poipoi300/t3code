@@ -23,7 +23,12 @@ pub fn workspace_preparation_retry_run_ids(
     let failed: Vec<_> = runs
         .iter()
         .filter(|run| {
-            run.status == OrchestrationV2RunStatus::Failed && run.workspace_preparation.is_some()
+            run.status == OrchestrationV2RunStatus::Failed
+                && run
+                    .workspace_preparation
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .is_some()
         })
         .map(|run| &run.id)
         .collect();

@@ -2,17 +2,16 @@
 //! snapshot a thread's timeline shows, its cancellation and its terminal.
 //!
 //! The snapshot follows `subscribeWorktreeSetup` while the thread's run is preparing or the
-//! thread has a worktree, exactly when the web hook enables its query. A dropped or older
-//! snapshot is held until a newer one arrives, and the visible card is chosen by the
-//! client's `resolve_worktree_setup_progress` and `resolve_visible_worktree_setup`.
+//! thread has a worktree, exactly when the web hook enables its query. The current tracker
+//! snapshot belongs to the subscription's session and is cleared when the tracker is empty.
 use crate::{
     ClientError,
     composition::ClientRuntime,
     platform::Platform,
     rpc::{RpcEndpoint, RpcMethod},
-    services::sessions::EnvironmentStream,
-    thread_views::threads::execution::latest_active_run,
-    types::ThreadKey,
+    services::sessions::{EnvironmentStream, SessionBoundAction},
+    thread_views::{composer::send::SendState, timeline_events::resolved_id},
+    types::{Generation, ThreadKey},
     view_logic::chat_view::{
         resolve_visible_worktree_setup, resolve_worktree_setup_progress,
         worktree_setup_agent_started,
@@ -24,7 +23,7 @@ use futures::{
     future::{AbortHandle, LocalBoxFuture},
     stream::LocalBoxStream,
 };
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use t3_contracts::{
     orchestration_v2::{
         ConversationMessageRole, OrchestrationV2RunStatus, OrchestrationV2ShellThreadStatus,
@@ -46,7 +45,55 @@ pub struct WorktreeSetupView {
     pub row_input: Option<serde_json::Value>,
     pub preparing: bool,
     pub handed_off: bool,
+    cancellation: Option<SetupCancellation>,
 }
+
+impl WorktreeSetupView {
+    /// A card displaying a snapshot that did not come from a live subscription.
+    pub fn for_display(snapshot: Rc<WorktreeSetupSnapshot>) -> Self {
+        Self {
+            snapshot: Some(snapshot),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SetupCancellation {
+    action: SessionBoundAction<ThreadKey>,
+    // Each accepted tracker frame has its own identity. The wire can give successive
+    // attempts the same timestamp and has no attempt ID for the cancel RPC.
+    frame: Weak<()>,
+}
+
+impl PartialEq for SetupCancellation {
+    fn eq(&self, other: &Self) -> bool {
+        self.action == other.action && self.frame.ptr_eq(&other.frame)
+    }
+}
+
+struct TrackedSetup {
+    snapshot: Rc<WorktreeSetupSnapshot>,
+    session: Generation,
+    frame: Rc<()>,
+}
+
+impl TrackedSetup {
+    fn accepts(&self, session: Generation, next: &WorktreeSetupSnapshot) -> bool {
+        if session != self.session {
+            return true;
+        }
+        let current = self.snapshot.as_ref();
+        // Tracker retention can reset the sequence.
+        next != current
+            && (next.sequence >= current.sequence
+                || crate::time::epoch_ms(&next.started_at.0)
+                    .zip(crate::time::epoch_ms(&current.started_at.0))
+                    .is_some_and(|(next, current)| next > current))
+    }
+}
+
+type SetupFrame = (Generation, Option<WorktreeSetupSnapshot>);
 
 /// The thread facts the web hook reads from its active thread and activity run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -55,6 +102,12 @@ struct ThreadFacts {
     has_worktree: bool,
     run_preparing: bool,
     turn_started: bool,
+}
+
+impl ThreadFacts {
+    fn setup_enabled(self) -> bool {
+        self.known && (self.run_preparing || self.has_worktree)
+    }
 }
 
 #[derive(Clone)]
@@ -83,15 +136,21 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
         let platform = self.platform.clone();
         let driver = async move {
             let store = runtime.store().clone();
-            let mut changes = store.subscribe_environment(&key.environment).fuse();
-            let mut frames: Option<
-                LocalBoxStream<'_, Result<Option<WorktreeSetupSnapshot>, ClientError>>,
-            > = None;
-            let mut held: Option<Rc<WorktreeSetupSnapshot>> = None;
+            let changes = store.subscribe_environment(&key.environment).map(|_| ());
+            let mut changes = futures::stream::select(changes, runtime.message_changes()).fuse();
+            let mut frames: Option<LocalBoxStream<'_, Result<SetupFrame, ClientError>>> = None;
+            let mut held: Option<TrackedSetup> = None;
             let mut sent: Option<WorktreeSetupView> = None;
             loop {
-                let facts = thread_facts(&runtime, &key, held.is_some());
-                let enabled = facts.known && (facts.run_preparing || facts.has_worktree);
+                let facts = thread_facts(&runtime, &key);
+                let enabled = facts.setup_enabled();
+                if !enabled
+                    || held.as_ref().is_some_and(|held| {
+                        !store.session_is_current(&key.environment, held.session)
+                    })
+                {
+                    held = None;
+                }
                 if enabled && frames.is_none() {
                     let input = WorktreeSetupSubscribeInput {
                         thread_id: key.thread.clone(),
@@ -107,9 +166,12 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
                             &platform,
                             <WsSubscribeWorktreeSetupRpc as RpcMethod>::NAME,
                             move |session| {
+                                let generation = session.identity.generation;
                                 session
                                     .endpoint
                                     .subscribe::<WsSubscribeWorktreeSetupRpc>(input.clone())
+                                    .map(move |frame| frame.map(|snapshot| (generation, snapshot)))
+                                    .boxed_local()
                             },
                         )
                         .boxed_local(),
@@ -117,7 +179,21 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
                 } else if !enabled && frames.is_some() {
                     frames = None;
                 }
-                let (snapshot, preparing) = resolve_view(&runtime, &key, facts, held.as_ref());
+                let (snapshot, preparing) = resolve_view(
+                    &runtime,
+                    &key,
+                    facts,
+                    held.as_ref().map(|held| &held.snapshot),
+                );
+                let cancellation = held
+                    .as_ref()
+                    .filter(|held| {
+                        snapshot.is_some() && held.snapshot.phase == WorktreeSetupPhase::Running
+                    })
+                    .map(|held| SetupCancellation {
+                        action: SessionBoundAction::new(held.session, key.clone()),
+                        frame: Rc::downgrade(&held.frame),
+                    });
                 let handed_off = facts.turn_started
                     && snapshot
                         .as_deref()
@@ -126,6 +202,7 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
                     view.preparing != preparing
                         || view.snapshot != snapshot
                         || view.handed_off != handed_off
+                        || view.cancellation != cancellation
                 }) {
                     let view = WorktreeSetupView {
                         row_input: snapshot
@@ -134,6 +211,7 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
                         snapshot,
                         preparing,
                         handed_off,
+                        cancellation,
                     };
                     if sender.unbounded_send(view.clone()).is_err() {
                         return;
@@ -154,20 +232,25 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
                     },
                 };
                 match frame {
-                    Some(Some(Ok(Some(next))))
-                        if next.thread_id == key.thread
-                            && held.as_ref().is_none_or(|current| {
-                                next.sequence >= current.sequence
-                                // Tracker retention or a server restart can reset the sequence.
-                                || crate::time::epoch_ms(&next.started_at.0)
-                                    .zip(crate::time::epoch_ms(&current.started_at.0))
-                                    .is_some_and(|(next, current)| next > current)
-                            }) =>
+                    Some(Some(Ok((session, Some(next)))))
+                        if store.session_is_current(&key.environment, session)
+                            && next.thread_id == key.thread
+                            && held
+                                .as_ref()
+                                .is_none_or(|current| current.accepts(session, &next)) =>
                     {
-                        held = Some(Rc::new(next));
+                        held = Some(TrackedSetup {
+                            snapshot: Rc::new(next),
+                            session,
+                            frame: Rc::new(()),
+                        });
+                    }
+                    Some(Some(Ok((session, None))))
+                        if store.session_is_current(&key.environment, session) =>
+                    {
+                        held = None;
                     }
                     Some(None) => frames = None,
-                    // Null and errors preserve the last snapshot until the projection settles.
                     _ => {}
                 }
             }
@@ -186,20 +269,30 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
     pub fn cancel(
         &self,
         key: &ThreadKey,
-        setup: &WorktreeSetupSnapshot,
+        view: &WorktreeSetupView,
     ) -> LocalBoxFuture<'static, Result<bool, ClientError>> {
-        if setup.thread_id != key.thread || setup.phase != WorktreeSetupPhase::Running {
-            return async { Ok(false) }.boxed_local();
-        }
-        let endpoint = self
-            .runtime
-            .client(&key.environment)
-            .and_then(|client| client.session());
-        let input = WorktreeSetupCancelInput {
-            thread_id: setup.thread_id.clone(),
-        };
+        let cancellation = view.cancellation.clone();
+        let runtime = self.runtime.clone();
+        let key = key.clone();
         async move {
-            let endpoint = endpoint.ok_or(ClientError::Disconnected)?;
+            let Some(cancellation) = cancellation else {
+                return Ok(false);
+            };
+            if cancellation.frame.upgrade().is_none()
+                || !cancellation
+                    .action
+                    .is_current(runtime.store(), &key.environment, &key)
+                || !thread_facts(&runtime, &key).setup_enabled()
+            {
+                return Ok(false);
+            }
+            let endpoint = runtime
+                .client(&key.environment)
+                .and_then(|client| client.session())
+                .ok_or(ClientError::Disconnected)?;
+            let input = WorktreeSetupCancelInput {
+                thread_id: key.thread,
+            };
             endpoint
                 .command::<WsWorktreeSetupCancelRpc>(input)
                 .await
@@ -228,7 +321,6 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
 fn thread_facts<P: Platform + Clone + 'static>(
     runtime: &ClientRuntime<P>,
     key: &ThreadKey,
-    has_setup: bool,
 ) -> ThreadFacts {
     let Some(shell) = runtime.store().shared_shell(&key.environment) else {
         return ThreadFacts::default();
@@ -237,49 +329,21 @@ fn thread_facts<P: Platform + Clone + 'static>(
         return ThreadFacts::default();
     };
     let activity = thread.activity_run_status.as_ref().and_then(Option::as_ref);
-    let latest_started = thread
-        .latest_run_started_at
-        .as_ref()
-        .is_some_and(Option::is_some);
-    // A queued follow-up can be latest while the earlier run has the agent.
-    let queued_activity =
-        activity.is_none() && thread.status == OrchestrationV2ShellThreadStatus::Queued;
-    let separate_active_run =
-        has_setup && activity.is_some() && thread.latest_run_id != thread.active_run_id;
-    let active = (queued_activity || separate_active_run)
-        .then(|| active_run_facts(runtime, key))
-        .flatten();
     ThreadFacts {
         known: true,
         has_worktree: thread.worktree_path.is_some(),
-        run_preparing: active
-            .map(|(preparing, _)| preparing)
-            .or_else(|| activity.map(|status| *status == ThreadShellActivityRunStatus::Preparing))
+        run_preparing: activity
+            .map(|status| *status == ThreadShellActivityRunStatus::Preparing)
             .unwrap_or(
                 thread.latest_run_id.is_some()
                     && thread.status == OrchestrationV2ShellThreadStatus::Preparing,
             ),
-        turn_started: active.map_or(latest_started, |(_, started)| started),
+        turn_started: thread
+            .activity_run_started_at
+            .as_ref()
+            .or(thread.latest_run_started_at.as_ref())
+            .is_some_and(Option::is_some),
     }
-}
-
-fn active_run_facts<P: Platform + Clone + 'static>(
-    runtime: &ClientRuntime<P>,
-    key: &ThreadKey,
-) -> Option<(bool, bool)> {
-    let store = runtime.store().snapshot();
-    let projection = store
-        .environments
-        .get(&key.environment)?
-        .threads
-        .get(&key.thread)?
-        .projection
-        .as_deref()?;
-    let run = latest_active_run(projection)?;
-    Some((
-        run.status == OrchestrationV2RunStatus::Preparing,
-        run.started_at.is_some(),
-    ))
 }
 
 fn resolve_view<P: Platform + Clone + 'static>(
@@ -295,11 +359,11 @@ fn resolve_view<P: Platform + Clone + 'static>(
         &key.thread,
         false,
         run_status.as_ref(),
-        None,
         held.map(Rc::as_ref),
+        None,
     );
-    // Read only while a card could show; the second user message is near the start.
-    let follow_up_sent = live.is_some() && user_messages_exceed_one(runtime, key);
+    let follow_up_sent = live.is_some_and(|setup| setup.phase != WorktreeSetupPhase::Running)
+        && user_messages_exceed_one(runtime, key);
     let snapshot = resolve_visible_worktree_setup(live, None, facts.turn_started, follow_up_sent)
         .and(held)
         .cloned();
@@ -310,14 +374,24 @@ fn user_messages_exceed_one<P: Platform + Clone + 'static>(
     runtime: &ClientRuntime<P>,
     key: &ThreadKey,
 ) -> bool {
-    runtime.store().shared_thread(key).is_some_and(|thread| {
-        thread
-            .messages
-            .iter()
-            .filter(|message| message.role == ConversationMessageRole::User)
-            .nth(1)
-            .is_some()
-    })
+    let thread = runtime.store().shared_thread(key);
+    let mut users = thread
+        .iter()
+        .flat_map(|thread| thread.messages.iter())
+        .filter(|message| message.role == ConversationMessageRole::User);
+    let first = users.next();
+    if users.next().is_some() {
+        return true;
+    }
+    let missing = if first.is_some() { 1 } else { 2 };
+    let first_id = first.and_then(|message| resolved_id(&message.id));
+    runtime
+        .pending_messages(key)
+        .iter()
+        .filter(|pending| !matches!(pending.state, SendState::Restored { .. }))
+        .filter(|pending| first_id != Some(pending.message.message_id.0.as_str()))
+        .nth(missing - 1)
+        .is_some()
 }
 
 #[cfg(test)]

@@ -423,14 +423,21 @@ pub fn subagent_clock<P: Platform + Clone + 'static>(
         .to_server_clock(environment, client_ms)
 }
 
-pub fn retry_workspace_preparation_run<P: Platform + Clone + 'static>(
+type RetryPreparation = dyn Fn(
+    ThreadKey,
+    t3_contracts::base_schemas::RunId,
+) -> LocalBoxFuture<'static, Result<(), ClientError>>;
+
+#[derive(Clone)]
+pub struct WorkspacePreparationRetry(pub Rc<RetryPreparation>);
+
+pub fn workspace_preparation_retry<P: Platform + Clone + 'static>(
     client: &ClientRuntime<P>,
-    key: ThreadKey,
-    run: t3_contracts::base_schemas::RunId,
-) -> LocalBoxFuture<'static, Result<(), ClientError>> {
-    client
-        .thread_metadata()
-        .retry_workspace_preparation_run(key, run)
+) -> WorkspacePreparationRetry {
+    let metadata = client.thread_metadata();
+    WorkspacePreparationRetry(Rc::new(move |key, run| {
+        metadata.retry_workspace_preparation_run(key, run)
+    }))
 }
 
 struct SecretRequestBinding<P: Platform + Clone + 'static>(
@@ -503,7 +510,7 @@ pub trait WorktreeSetupClient {
     fn cancel(
         &self,
         key: &ThreadKey,
-        setup: &WorktreeSetupSnapshot,
+        setup: &WorktreeSetupView,
     ) -> LocalBoxFuture<'static, Result<bool, ClientError>>;
     fn open_terminal(&self, key: &ThreadKey, setup: &WorktreeSetupSnapshot, terminal: &str)
     -> bool;
@@ -516,7 +523,7 @@ impl<P: Platform + Clone + 'static> WorktreeSetupClient for WorktreeSetup<P> {
     fn cancel(
         &self,
         key: &ThreadKey,
-        setup: &WorktreeSetupSnapshot,
+        setup: &WorktreeSetupView,
     ) -> LocalBoxFuture<'static, Result<bool, ClientError>> {
         WorktreeSetup::cancel(self, key, setup)
     }
