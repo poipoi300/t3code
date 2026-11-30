@@ -246,11 +246,15 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         use crate::rpc::RpcEndpoint;
         use crate::services::settings::PeerLinkFailure;
         use t3_contracts::{peer_link::PeerLinkRemoveInput, rpc::WsPeerLinksUnlinkRpc};
+        let binding = self.bind_action(&source, target.clone());
         let this = self.clone();
         async move {
-            let session = this
-                .settings_peer_session(&source)
-                .ok_or(PeerLinkFailure::Disconnected)?;
+            let session = binding
+                .and_then(|binding| binding.endpoint(&this, Some(&target)))
+                .map_err(|_| PeerLinkFailure::SessionChanged)?;
+            if this.settings_peer_session(&source).is_none() {
+                return Err(PeerLinkFailure::NotAllowed);
+            }
             let input = PeerLinkRemoveInput {
                 environment_id: target,
             };
@@ -282,11 +286,16 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
             auth::AuthEnvironmentScope, base_schemas::TrimmedNonEmptyString as NonEmpty,
             peer_link::PeerLinkCreateInput, rpc::WsPeerLinksLinkRpc,
         };
+        let source_binding = self.bind_action(&source, source.clone());
         let this = self.clone();
         async move {
-            let source_session = this
-                .settings_peer_session(&source)
-                .ok_or(Failure::Disconnected)?;
+            let source_binding = source_binding.map_err(|_| Failure::SessionChanged)?;
+            let source_session = source_binding
+                .endpoint(&this, Some(&source))
+                .map_err(|_| Failure::SessionChanged)?;
+            if this.settings_peer_session(&source).is_none() {
+                return Err(Failure::NotAllowed);
+            }
             if source_session.grants_scope(AuthEnvironmentScope::AccessWrite) != Some(true) {
                 return Err(Failure::NotAllowed);
             }
@@ -307,9 +316,18 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                                 .client(&id)
                                 .and_then(|c| c.access_http())
                                 .ok_or(Failure::Mint(PeerPairingCodeError::NotAllowed))?;
-                            mint_peer_pairing_code(&http, access)
-                                .await
-                                .map_err(Failure::Mint)?
+                            let target = this
+                                .bind_action(&id, machine.clone())
+                                .map_err(|_| Failure::Disconnected)?;
+                            let code = mint_peer_pairing_code(&http, access).await;
+                            let current = this
+                                .settings_linkable_machines(&source, &[])
+                                .into_iter()
+                                .find(|candidate| candidate.environment_id == id);
+                            target
+                                .check(&this, current.as_ref())
+                                .map_err(|_| Failure::SessionChanged)?;
+                            code.map_err(Failure::Mint)?
                         }
                     };
                     (Some(id), Some(NonEmpty(machine.label)), machine.urls, code)
@@ -326,6 +344,9 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                 pairing_code: NonEmpty(code.into_inner()),
                 access,
             };
+            let source_session = source_binding
+                .endpoint(&this, Some(&source))
+                .map_err(|_| Failure::SessionChanged)?;
             if !source_session.available::<WsPeerLinksLinkRpc>(&input) {
                 return Err(Failure::NotAllowed);
             }

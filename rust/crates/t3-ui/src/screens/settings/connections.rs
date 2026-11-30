@@ -996,7 +996,7 @@ fn peer_list(
             };
             let access=Text::client_key(t3_client::thread_views::link_request::access_label(&link.access)).resolve();
             let urls=link.urls.iter().filter_map(|u|t3_client::connection::agent_consent::page_origin(&u.0)).collect::<Vec<_>>().join(", ");
-            let target=stored(link.environment_id);
+            let target=stored((link.environment_id, link.linked_at));
             let confirmation=stored(tr("Forget {name}? Agents here stop working there. Revoke \"T3 Code · …\" in {name}'s Sharing & access to end the session there too.", &[("name",Value::Text(link.label.clone()))]));
             list=list.child(view().app_class(tw("px-3 py-2.5 sm:px-4"))
                 .child(text(link.label).app_class(tw("text-sm font-medium text-foreground")))
@@ -1005,15 +1005,25 @@ fn peer_list(
                 .child(writer.then(||button(ButtonContent::Label(t("Forget")),ButtonVariant::DestructiveOutline,ButtonSize::Xs,move ||busy.get(),move ||{
                     if busy.get_untracked(){return;}
                     let Some(answer)=request_confirm_dialog(confirmation.get(),Some(ConfirmDialogOptions{variant:ConfirmDialogVariant::Destructive,..Default::default()})) else{return};
+                    let (target_id, linked_at) = target.get();
+                    let forget = services.get().forget_peer(id.get(), target_id.clone());
                     busy.set(true);
                     tasks.spawn(async move{
                         if answer.await {
-                            match services.get().forget_peer(id.get(),target.get()).await {
-                                Ok(())=>refresh.update(|n|*n+=1),
-                                Err(reason)=>message.set(Some(peer_error(reason,true))),
+                            let current = result.try_get().flatten().and_then(Result::ok).is_some_and(|links| {
+                                links.iter().any(|link| link.environment_id == target_id && link.linked_at == linked_at)
+                            });
+                            if current {
+                                match forget.await {
+                                    Ok(())=>refresh.update(|n|*n+=1),
+                                    Err(PeerLinkFailure::SessionChanged)=>crate::ui::toast::show_session_refusal(),
+                                    Err(reason)=>message.set(Some(peer_error(reason,true))),
+                                }
+                            } else {
+                                crate::ui::toast::show_session_refusal();
                             }
                         }
-                        busy.set(false);
+                        let _ = busy.try_set(false);
                     });
                 }))));
         }
@@ -1377,6 +1387,7 @@ fn peer_form(
                     opened.set(false);
                     refresh.update(|v| *v += 1);
                 }
+                Err(PeerLinkFailure::SessionChanged) => crate::ui::toast::show_session_refusal(),
                 Err(failure) => {
                     let message = match failure {
                         PeerLinkFailure::Mint(reason) => {

@@ -500,6 +500,10 @@ fn show_outcome(outcome: &SettingsUpdateOutcome) {
     let Some(toast) = &outcome.toast else {
         return;
     };
+    if !toast.error && toast.title.key == crate::ui::toast::SESSION_REFUSAL_NOTICE {
+        crate::ui::toast::show_session_refusal();
+        return;
+    }
     let description = toast
         .description
         .iter()
@@ -982,6 +986,9 @@ fn restore_defaults(context: SettingsContext, labels: Vec<&'static str>) {
             &[("labels", t3_i18n::Value::Text(list))]
         )
     );
+    let (Some(runtime), Some(view)) = (context.runtime.get(), context.view_untracked()) else {
+        return;
+    };
     let Some(confirm) = crate::ui::confirm::request_confirm_dialog(
         message,
         Some(crate::ui::confirm::ConfirmDialogOptions {
@@ -991,13 +998,21 @@ fn restore_defaults(context: SettingsContext, labels: Vec<&'static str>) {
     ) else {
         return;
     };
+    let patch = t3_client::services::settings::panels::restore_defaults_patch();
+    let update = runtime.0.update(&view, patch);
     context.spawn(async move {
         if !confirm.await {
             return;
         }
-        let patch = Value::Object(t3_client::services::settings::panels::restore_defaults_patch());
-        context.update(patch);
+        if !context
+            .view_untracked()
+            .is_some_and(|current| current.search == view.search)
+        {
+            crate::ui::toast::show_session_refusal();
+            return;
+        }
         context.restore_signal.update(|value| *value += 1);
+        show_outcome(&update.await);
     });
 }
 

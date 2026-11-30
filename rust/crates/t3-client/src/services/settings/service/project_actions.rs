@@ -87,8 +87,24 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
         edit: ProjectActionEdit,
     ) -> LocalBoxFuture<'static, Result<SettingsUpdateOutcome, ClientError>> {
         let view = self.scope_view(crate::navigation::SettingsPage::Projects, &search);
+        let targets = view
+            .targets
+            .iter()
+            .map(|target| &target.environment_id)
+            .map(|id| (id.clone(), self.runtime.bind_action(id, ())))
+            .collect::<std::collections::BTreeMap<_, _>>();
         let this = self.clone();
         async move {
+            for binding in targets.values() {
+                binding
+                    .as_ref()
+                    .map_err(|_| ClientError::SessionChanged)?
+                    .check(&this.runtime, Some(&()))?;
+            }
+            let current = this.scope_view(crate::navigation::SettingsPage::Projects, &search);
+            if current.scope.members != view.scope.members {
+                return Err(ClientError::SessionChanged);
+            }
             if !view.scope.is_project_scope()
                 || view.targets.len() != view.scope.members.len()
                 || view.targets.is_empty()
@@ -150,7 +166,15 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
                 return Ok(outcome);
             }
             for (environment, shortcut) in shortcuts {
-                match this.save_action_shortcut(&environment, shortcut).await {
+                let binding = targets
+                    .get(&environment)
+                    .and_then(|binding| binding.as_ref().ok())
+                    .ok_or(ClientError::SessionChanged)?;
+                let endpoint = binding.endpoint(&this.runtime, Some(&()))?;
+                match this
+                    .save_action_shortcut(&environment, endpoint, shortcut)
+                    .await
+                {
                     Ok(()) => {}
                     Err(error) => {
                         return Err(ClientError::Rejected {
@@ -169,6 +193,7 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
     async fn save_action_shortcut(
         &self,
         environment: &EnvironmentId,
+        session: crate::rpc::SessionEndpoint,
         shortcut: ShortcutWrite,
     ) -> Result<(), ClientError> {
         if !self.can_write_settings(environment) {
@@ -176,7 +201,6 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
                 method: "action shortcut".into(),
             });
         }
-        let session = self.session(environment).ok_or(ClientError::Disconnected)?;
         match shortcut {
             ShortcutWrite::Upsert(input) => {
                 session.command::<WsServerUpsertKeybindingRpc>(input).await

@@ -219,8 +219,12 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
                 "offeredSourceControlProviders".to_owned(),
                 json!({provider.0: offered}),
             )]);
+            let binding = settings
+                .runtime
+                .bind_action(&environment, ())
+                .map_err(|_| ())?;
             settings
-                .save(&environment, patch)
+                .save(&environment, binding, patch)
                 .await
                 .map(|_| ())
                 .map_err(|_| ())
@@ -351,8 +355,12 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
             };
             let patch =
                 Map::from_iter([("sourceControlHosts".to_owned(), json!({provider.0:patch}))]);
+            let binding = settings
+                .runtime
+                .bind_action(&environment, ())
+                .map_err(|_| ())?;
             settings
-                .save(&environment, patch)
+                .save(&environment, binding, patch)
                 .await
                 .map(|_| ())
                 .map_err(|_| ())

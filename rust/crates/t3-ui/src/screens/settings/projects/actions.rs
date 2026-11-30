@@ -280,19 +280,18 @@ fn project_script_editor(
             .is_some_and(|script| script.auto_open_preview == Some(Some(true))),
     );
     let error = signal(None::<Text>);
-    let persist = Rc::new(move |edit: ProjectActionEdit| {
+    let prepare_edit = move |edit: ProjectActionEdit| {
+        let scope = settings.context.view()?;
+        let services = settings.services.get()?;
+        Some((services.edit_action)(scope.search.clone(), edit))
+    };
+    let persist = Rc::new(move |operation: Option<super::EditActionCall>| {
         if saving.get_untracked() {
             return;
         }
-        let Some(scope) = settings.context.view() else {
-            return;
-        };
-        let Some(services) = settings.services.get() else {
-            return;
-        };
+        let Some(operation) = operation else { return };
         saving.set(true);
         error.set(None);
-        let operation = (services.edit_action)(scope.search.clone(), edit);
         settings.tasks.spawn(async move {
             let result = operation.await;
             let _ = saving.try_set(false);
@@ -313,6 +312,7 @@ fn project_script_editor(
                     })
                     .map(Text::content)
                     .unwrap_or_else(|| Text::from("Failed to save project actions")),
+                Err(error) if crate::ui::toast::report_session_refusal(&error) => return,
                 Err(error) => Text::content(error.to_string()),
             };
             let _ = error.try_set(Some(message));
@@ -336,7 +336,7 @@ fn project_script_editor(
             let key = trim_js(&current_shortcut);
             let keybinding = (id.is_none() || key != initial_shortcut)
                 .then(|| (!key.is_empty()).then(|| key.to_owned()));
-            persist(ProjectActionEdit::Upsert {
+            persist(prepare_edit(ProjectActionEdit::Upsert {
                 id: id.clone(),
                 keybinding,
                 input: ProjectScriptInput {
@@ -350,7 +350,7 @@ fn project_script_editor(
                     preview_url: nonempty(&url),
                     auto_open_preview: auto_open.get_untracked(),
                 },
-            });
+            }));
         }
     };
     view()
@@ -457,12 +457,18 @@ fn project_script_editor(
                             ) else {
                                 return;
                             };
-                            let action = ProjectActionEdit::Remove(id.clone());
+                            let operation = prepare_edit(ProjectActionEdit::Remove(id.clone()));
+                            let scope = settings.context.view().map(|view| view.search.clone());
                             let persist = persist.clone();
-                            settings.tasks.spawn(async move {
-                                if confirmed.await {
-                                    persist(action);
+                            settings.context.spawn(async move {
+                                if !confirmed.await {
+                                    return;
                                 }
+                                if settings.context.view().map(|view| view.search.clone()) != scope {
+                                    crate::ui::toast::show_session_refusal();
+                                    return;
+                                }
+                                persist(operation);
                             });
                         },
                     )

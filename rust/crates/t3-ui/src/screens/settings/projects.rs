@@ -58,12 +58,8 @@ type Favicon = Rc<dyn Fn(ProjectFaviconKey) -> LocalBoxStream<'static, AssetUrlS
 type ImageSearch = Rc<
     dyn Fn(ScopeMember, String) -> LocalBoxFuture<'static, Result<Vec<ProjectEntry>, ClientError>>,
 >;
-type EditAction = Rc<
-    dyn Fn(
-        SettingsScopeSearch,
-        ProjectActionEdit,
-    ) -> LocalBoxFuture<'static, Result<SettingsUpdateOutcome, ClientError>>,
->;
+type EditActionCall = LocalBoxFuture<'static, Result<SettingsUpdateOutcome, ClientError>>;
+type EditAction = Rc<dyn Fn(SettingsScopeSearch, ProjectActionEdit) -> EditActionCall>;
 type PlanRemoval = Rc<dyn Fn(&ProjectSettingsDetail, &[ScopeMember]) -> Option<ProjectRemovalPlan>>;
 type Remove = Rc<dyn Fn(Vec<ScopeMember>, Option<ScopeMember>) -> Write>;
 type ActionImports = Rc<dyn Fn(ScopeMember) -> LocalBoxStream<'static, ProjectActionImports>>;

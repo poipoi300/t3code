@@ -193,6 +193,7 @@ use crate::types::EnvironmentId;
 pub enum PeerLinkFailure {
     NotAllowed,
     Disconnected,
+    SessionChanged,
     Refused(t3_contracts::peer_link::PeerLinkErrorReason),
     Mint(crate::services::http::PeerPairingCodeError),
     Unavailable,

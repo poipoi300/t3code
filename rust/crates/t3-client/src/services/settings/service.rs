@@ -30,7 +30,7 @@ use crate::{
     navigation::SettingsPage,
     platform::{Platform, PlatformError, StorageArea, StorageKey, StorageWrite},
     rpc::RpcEndpoint,
-    services::resources::LocalLimiter,
+    services::{resources::LocalLimiter, sessions::SessionBoundAction},
     types::EnvironmentId,
     workspace::{
         projects::{EnvironmentProject, GroupingMode, GroupingSettings, PhysicalProjectKey},
@@ -129,6 +129,11 @@ pub struct SettingsUpdateOutcome {
     pub failed: bool,
     pub toast: Option<SettingsToast>,
     pub saved_environments: Vec<String>,
+}
+
+enum SettingsSaveError {
+    SessionChanged,
+    Failed(String),
 }
 
 #[derive(Default)]
@@ -702,6 +707,11 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
 
     /// `useRunScopedPlan`.
     fn run(&self, plan: ScopedSettingsPlan) -> LocalBoxFuture<'static, SettingsUpdateOutcome> {
+        let bindings = plan
+            .server_writes
+            .iter()
+            .map(|write| self.runtime.bind_action(&write.environment_id, ()))
+            .collect::<Vec<_>>();
         let this = self.clone();
         async move {
             if let Some(reason) = plan.unavailable_reason {
@@ -723,30 +733,48 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
                     let _ = persist_client_patch(&preferences, client).await;
                 }
             };
-            let server_writes = futures::future::join_all(plan.server_writes.iter().map(|write| {
-                let this = this.clone();
-                let write = write.clone();
-                async move {
-                    let result = this.save(&write.environment_id, write.patch.clone()).await;
-                    (write, result)
-                }
-            }));
+            let server_writes =
+                futures::future::join_all(plan.server_writes.into_iter().zip(bindings).map(
+                    |(write, binding)| {
+                        let this = this.clone();
+                        async move {
+                            let result = match binding {
+                                Ok(binding) => {
+                                    this.save(&write.environment_id, binding, write.patch.clone())
+                                        .await
+                                }
+                                Err(_) => Err(SettingsSaveError::Failed(
+                                    ClientError::Disconnected.to_string(),
+                                )),
+                            };
+                            (write, result)
+                        }
+                    },
+                ));
             let ((), results) = futures::join!(client_write, server_writes);
             let mut failed = Vec::new();
             let mut saved = Vec::new();
+            let mut session_changed = false;
             for (write, result) in results {
                 match result {
                     Ok(value) if dropped_setting_keys(&write, &value).is_empty() => {
                         saved.push(write.label)
                     }
                     Ok(_) => failed.push((write.label, DROPPED.to_owned())),
-                    Err(message) => failed.push((write.label, message)),
+                    Err(SettingsSaveError::Failed(message)) => failed.push((write.label, message)),
+                    Err(SettingsSaveError::SessionChanged) => session_changed = true,
                 }
             }
             if failed.is_empty() {
                 return SettingsUpdateOutcome {
-                    failed: false,
-                    toast: None,
+                    failed: session_changed,
+                    toast: session_changed.then(|| SettingsToast {
+                        error: false,
+                        title: SettingsText::key(
+                            "Connection or selection changed. Review and try again.",
+                        ),
+                        description: Vec::new(),
+                    }),
                     saved_environments: saved,
                 };
             }
@@ -782,12 +810,13 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
     }
 
     /// One `server.updateSettings` on `environment`, serialised with that environment's other
-    /// config writes. The error string is the message the toast shows.
+    /// config writes.
     fn save(
         &self,
         environment: &EnvironmentId,
+        binding: SessionBoundAction<()>,
         patch: SettingsPatch,
-    ) -> LocalBoxFuture<'static, Result<Value, String>> {
+    ) -> LocalBoxFuture<'static, Result<Value, SettingsSaveError>> {
         let lane = self
             .state
             .lanes
@@ -796,25 +825,25 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
             .or_insert_with(|| LocalLimiter::new(1))
             .acquire();
         let this = self.clone();
-        let environment = environment.clone();
         async move {
             let input = serde_json::from_value(json!({ "patch": &patch }))
-                .map_err(|error| ClientError::from(error).to_string())?;
+                .map_err(|error| SettingsSaveError::Failed(ClientError::from(error).to_string()))?;
             let _permit = lane.await;
-            let session = this
-                .session(&environment)
-                .ok_or_else(|| ClientError::Disconnected.to_string())?;
+            let session = binding
+                .endpoint(&this.runtime, Some(&()))
+                .map_err(|_| SettingsSaveError::SessionChanged)?;
             // The contract leaves `server.updateSettings` unguarded; the web checks the scopes
             // the patch needs (`requiredScopesForServerSettingsPatch`) before sending.
             let granted = required_scopes_for_server_settings_patch(&patch)
                 .into_iter()
                 .all(|scope| session.grants_scope(scope) == Some(true));
             if !granted || !session.available::<WsServerUpdateSettingsRpc>(&input) {
-                return Err(MISSING_PERMISSION.to_owned());
+                return Err(SettingsSaveError::Failed(MISSING_PERMISSION.to_owned()));
             }
             match session.command::<WsServerUpdateSettingsRpc>(input).await {
-                Ok(saved) => serde_json::to_value(saved).map_err(|_| SAVE_FAILED.to_owned()),
-                Err(error) => Err(match error.into_client_error() {
+                Ok(saved) => serde_json::to_value(saved)
+                    .map_err(|_| SettingsSaveError::Failed(SAVE_FAILED.to_owned())),
+                Err(error) => Err(SettingsSaveError::Failed(match error.into_client_error() {
                     ClientError::Rejected { message, detail } => {
                         crate::error::rejection_text(&message, detail.as_deref())
                     }
@@ -822,7 +851,7 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
                         MISSING_PERMISSION.to_owned()
                     }
                     _ => SAVE_FAILED.to_owned(),
-                }),
+                })),
             }
         }
         .boxed_local()

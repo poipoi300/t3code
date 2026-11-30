@@ -279,6 +279,81 @@ fn device_settings_save_to_the_client_record_without_a_server_call() {
 }
 
 #[test]
+fn confirmed_peer_unlink_cannot_use_a_replacement_source_session() {
+    let (mut h, runtime) = settings_runtime(
+        &["orchestration:read", "access:read", "access:write"],
+        json!({"linkedEnvironmentsEnabled": true}),
+    );
+    let source = fake_server::environment("env");
+    let target = fake_server::environment("peer");
+    h.server()
+        .state
+        .borrow_mut()
+        .extra_methods
+        .push(("peerLinks.unlink", t3_rpc::CallKind::Unary));
+    let configured = || {
+        let snapshot = runtime.store().snapshot();
+        let environment = &snapshot.environments[&source];
+        let mut config = environment.config.as_deref().unwrap().clone();
+        config.environment.capabilities.peer_links = Some(true);
+        runtime
+            .store()
+            .set_config(&source, environment.session, config);
+    };
+    configured();
+    let unlink = runtime.forget_settings_peer(source.clone(), target);
+    let original = runtime.store().snapshot().environments[&source].session;
+    h.run(runtime.reconnect(&source)).unwrap();
+    h.settle();
+    assert_ne!(
+        runtime.store().snapshot().environments[&source].session,
+        original
+    );
+    configured();
+
+    let result = h.run(unlink);
+    assert!(
+        h.server()
+            .state
+            .borrow()
+            .rpc_calls
+            .iter()
+            .all(|(method, _)| method != "peerLinks.unlink"),
+        "the replacement session received a stale unlink",
+    );
+    assert_eq!(
+        result,
+        Err(t3_client::services::settings::PeerLinkFailure::SessionChanged)
+    );
+}
+
+#[test]
+fn a_prepared_settings_write_cannot_use_a_replacement_session() {
+    let (mut h, runtime) = settings_runtime(&["orchestration:read", "settings:write"], json!({}));
+    let settings = runtime.settings();
+    let view = settings.scope_view(SettingsPage::Threads, &SettingsScopeSearch::default());
+    let write = settings.update(&view, patch(json!({"autoResumeLimitedThreads": true})));
+    let id = fake_server::environment("env");
+    let original = runtime.store().snapshot().environments[&id].session;
+    h.run(runtime.reconnect(&id)).unwrap();
+    h.settle();
+    assert_ne!(
+        runtime.store().snapshot().environments[&id].session,
+        original
+    );
+
+    let outcome = h.run(write);
+    assert!(update_calls(&h).is_empty());
+    assert!(outcome.failed);
+    let notice = outcome.toast.expect("settings refusal");
+    assert!(!notice.error);
+    assert_eq!(
+        notice.title.key,
+        "Connection or selection changed. Review and try again."
+    );
+}
+
+#[test]
 fn server_settings_save_through_update_settings_and_report_refusals() {
     let (mut h, runtime) = settings_runtime(&["orchestration:read", "settings:write"], json!({}));
     let settings = runtime.settings();
