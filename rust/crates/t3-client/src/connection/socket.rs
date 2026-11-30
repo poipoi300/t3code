@@ -10,7 +10,7 @@ use crate::{
     authorization::{AuthorizedEnvironment, RemoteAuthorization},
     permissions::{EnvironmentHttpClient, SessionGrants},
     platform::{Platform, PlatformError, SocketRequest, WebSocket},
-    rpc::{RpcEndpoint, RpcMethod, SessionEndpoint},
+    rpc::{RpcEndpoint, RpcMethod, SessionEndpoint, activity::RpcActivity},
 };
 use futures::{
     FutureExt, Sink, SinkExt, StreamExt,
@@ -132,6 +132,7 @@ pub struct PlatformSessionFactory {
     platform: Rc<dyn Platform>,
     authorization: RemoteAuthorization,
     frames: Option<mpsc::Sender<super::ConnectionEvent>>,
+    activity: Option<(RpcActivity, String)>,
 }
 impl PlatformSessionFactory {
     pub fn new(platform: Rc<dyn Platform>, authorization: RemoteAuthorization) -> Self {
@@ -139,10 +140,15 @@ impl PlatformSessionFactory {
             platform,
             authorization,
             frames: None,
+            activity: None,
         }
     }
     pub(crate) fn with_frames(mut self, frames: mpsc::Sender<super::ConnectionEvent>) -> Self {
         self.frames = Some(frames);
+        self
+    }
+    pub(crate) fn with_activity(mut self, activity: Option<(RpcActivity, String)>) -> Self {
+        self.activity = activity;
         self
     }
 }
@@ -197,6 +203,15 @@ impl SessionFactory for PlatformSessionFactory {
                 grants,
                 self.platform.monotonic_ms(),
             );
+            let rpc = match &self.activity {
+                Some((activity, label)) => rpc.observe(
+                    activity.clone(),
+                    self.platform.clone(),
+                    prepared.session.environment.clone(),
+                    label.clone(),
+                ),
+                None => rpc,
+            };
             let ticks = futures::stream::unfold(self.platform.clone(), |platform| async move {
                 platform.sleep(1_000).await;
                 Some((platform.monotonic_ms(), platform))

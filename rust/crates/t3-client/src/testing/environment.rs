@@ -80,6 +80,7 @@ struct State {
     shell: Option<Value>,
     threads: BTreeMap<String, Value>,
     config: Option<Value>,
+    label: Option<String>,
     permissions: Option<Vec<String>>,
     methods: Vec<(&'static str, CallKind)>,
     script: BTreeMap<String, VecDeque<ScriptedReply>>,
@@ -144,6 +145,11 @@ impl FakeEnvironment {
             pairing_url: Some(format!("{}/pair#token=pairing-token", self.server.origin)),
             ..Default::default()
         }
+    }
+
+    /// Sets the name that pairing discovers for this environment.
+    pub fn set_label(&self, label: &str) {
+        self.server.state.borrow_mut().label = Some(label.into());
     }
 
     /// The shell snapshot `subscribeShell` sends (default: `shell(&[("thread", "Thread")])`).
@@ -509,7 +515,11 @@ impl Platform for EnvironmentPlatform {
             });
             Ok(match (request.method.as_str(), path.as_str()) {
                 ("GET", "/.well-known/t3/environment") => {
-                    response(200, descriptor(&server.environment))
+                    let mut descriptor = descriptor(&server.environment);
+                    if let Some(label) = &server.state.borrow().label {
+                        descriptor["label"] = json!(label);
+                    }
+                    response(200, descriptor)
                 }
                 ("GET", "/api/auth/session") => response(
                     200,

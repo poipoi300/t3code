@@ -11,6 +11,7 @@ mod composer_attachments;
 mod composer_updates;
 pub mod first_run;
 mod settings;
+pub mod star_prompt;
 pub mod usage;
 use crate::{
     ClientError, ClientStore,
@@ -20,7 +21,7 @@ use crate::{
         ConnectionState, ConnectionStores, ConnectionTask, ConnectionVia, DiagnosisInput,
         PairingInput, Phase, Route, ThreadLease, Time, prepare_pairing_registration,
         prepare_ssh_registration, present_connection_diagnosis,
-        runtime::{LearnRoutes, session_failure, supervise_saved},
+        runtime::{LearnRoutes, session_failure, supervise_saved_observed},
     },
     environment::{EnvironmentRegistration, EnvironmentRegistry},
     platform::{NetworkStatus, Platform},
@@ -28,7 +29,7 @@ use crate::{
         CloudAccountHandlers, CloudAccountService, DpopSigner, HostDpopSigner, ManagedRelayClient,
         RelayDiscovery, RelayDiscoveryState, RelayError, RelayRouteReview,
     },
-    rpc::{RpcEndpoint, RpcMethod, SessionEndpoint},
+    rpc::{RpcEndpoint, RpcMethod, SessionEndpoint, activity::RpcActivity},
     services::{
         command_output::{
             CommandOutputCell, CommandOutputShared, SettledCache, drive_command_output,
@@ -197,6 +198,7 @@ struct Inner<P: Platform + Clone + 'static> {
     /// `message_changes` subscribers.
     message_listeners: Rc<RefCell<Vec<mpsc::UnboundedSender<()>>>>,
     commands: Services,
+    rpc_activity: RpcActivity,
     /// Mounted queries by identity, so every reader of one query shares one driver.
     queries: RefCell<BTreeMap<String, std::rc::Weak<dyn std::any::Any>>>,
     /// Serializes changes to the saved environments (pair, restore, reconnect, remove) so they
@@ -451,6 +453,7 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                 listeners: RefCell::new(Vec::new()),
                 message_listeners: Rc::default(),
                 commands: Services::default(),
+                rpc_activity: RpcActivity::default(),
                 queries: RefCell::new(BTreeMap::new()),
                 registry: Mutex::new(()),
                 thread_operations: Rc::default(),
@@ -1419,6 +1422,20 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         Some(QueryLease { shared })
     }
 
+    /// Outstanding slow acknowledgements across the client's active environments.
+    pub fn slow_rpc_requests(
+        &self,
+    ) -> LocalBoxStream<'static, Vec<crate::view_logic::shell::request_latency::SlowRequest>> {
+        self.inner
+            .rpc_activity
+            .slow_requests(self.inner.platform.clone())
+    }
+
+    /// Successful interactive prompt RPCs issued by this client, with the environment that accepted them.
+    pub fn prompt_sends(&self) -> LocalBoxStream<'static, EnvironmentId> {
+        self.inner.rpc_activity.prompt_sends()
+    }
+
     /// The diff of a thread's turns, `orchestration.getTurnDiff`.
     pub fn turn_diff(
         &self,
@@ -1748,12 +1765,13 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         } else {
             self.inner.damaged.borrow_mut().remove(id);
         }
-        let (client, driver) = supervise_saved(
+        let (client, driver) = supervise_saved_observed(
             self.inner.platform.clone(),
             self.inner.store.clone(),
             self.inner.authorization.clone(),
             id,
             Some(self.route_learner()),
+            Some(self.inner.rpc_activity.clone()),
         )
         .await?;
         self.attach(client, driver, registration.label, registration.routes);

@@ -1,3 +1,4 @@
+pub(crate) mod activity;
 pub mod clock;
 pub mod subscription;
 #[cfg(test)]
@@ -557,6 +558,8 @@ pub struct SessionDriver<S, R> {
     client: AsyncClient<S, R>,
     inner: Rc<RefCell<Session>>,
     commands: mpsc::UnboundedReceiver<DriverCommand>,
+    activity: Option<activity::ActivitySession>,
+    observations: HashMap<RequestId, activity::Observation>,
 }
 pub fn session<S, R>(
     sink: S,
@@ -591,6 +594,8 @@ where
             client: AsyncClient::new(sink, incoming, now_ms),
             inner,
             commands: receiver,
+            activity: None,
+            observations: HashMap::new(),
         },
     )
 }
@@ -649,6 +654,22 @@ where
     S::Error: Display,
     R: Stream<Item = Result<Frame, S::Error>> + Unpin,
 {
+    pub(crate) fn observe(
+        mut self,
+        activity: activity::RpcActivity,
+        platform: Rc<dyn crate::platform::Platform>,
+        environment: EnvironmentId,
+        label: String,
+    ) -> Self {
+        self.activity = Some(activity::ActivitySession {
+            activity,
+            platform,
+            environment,
+            label,
+        });
+        self
+    }
+
     pub async fn run<T: Stream<Item = u64> + Unpin>(
         mut self,
         mut ticks: T,
@@ -689,7 +710,12 @@ where
                         if let Some(mailbox) = mailbox {
                             finish(&mailbox, Err(RpcCallError::NotSent(error)));
                         }
-                    } else if self.client.state.start_request(request, kind).is_err() {
+                        continue;
+                    }
+                    let observation = (kind == CallKind::Unary)
+                        .then(|| self.activity.as_ref()?.observe(&request))
+                        .flatten();
+                    if self.client.state.start_request(request, kind).is_err() {
                         let mailbox = self.inner.borrow_mut().calls.remove(&id);
                         if let Some(mailbox) = mailbox {
                             finish(
@@ -697,10 +723,13 @@ where
                                 Err(RpcCallError::NotSent(ClientError::Disconnected)),
                             );
                         }
+                    } else if let Some(observation) = observation {
+                        self.observations.insert(id, observation);
                     }
                 }
                 Step::Command(Some(DriverCommand::Interrupt(id))) => {
-                    self.client.state.interrupt(&id)
+                    self.observations.remove(&id);
+                    self.client.state.interrupt(&id);
                 }
                 Step::Command(Some(DriverCommand::Close) | None) => {
                     let _ = self.client.close().await;
@@ -737,6 +766,11 @@ where
                 }
             }
             CallEvent::Exit { id, exit } => {
+                if let Some(observation) = self.observations.remove(&id)
+                    && matches!(exit, Exit::Success { .. })
+                {
+                    observation.accepted();
+                }
                 let mailbox = self.inner.borrow_mut().calls.remove(&id);
                 if let Some(mailbox) = mailbox {
                     let result = match exit {
@@ -783,6 +817,7 @@ where
                 }
             }
             CallEvent::Failed { id, error } => {
+                self.observations.remove(&id);
                 let mailbox = self.inner.borrow_mut().calls.remove(&id);
                 if let Some(mailbox) = mailbox {
                     let error = match error {

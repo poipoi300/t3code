@@ -36,9 +36,16 @@ pub struct SlowRequest {
 pub struct RequestLatency {
     threshold_ms: u64,
     /// Pending requests in send order (`order` is the insertion counter, as a JS `Map` keeps).
-    pending: BTreeMap<String, (u64, SlowRequest)>,
+    pending: BTreeMap<String, Pending>,
     order: u64,
     slow: Vec<SlowRequest>,
+}
+
+#[derive(Debug, Clone)]
+struct Pending {
+    order: u64,
+    deadline: u64,
+    request: SlowRequest,
 }
 
 impl Default for RequestLatency {
@@ -72,6 +79,17 @@ impl RequestLatency {
     }
 
     pub fn sent(&mut self, request_id: &str, method: &str, tag: &str, now_epoch_ms: u64) {
+        self.sent_at(request_id, method, tag, now_epoch_ms, now_epoch_ms);
+    }
+
+    pub(crate) fn sent_at(
+        &mut self,
+        request_id: &str,
+        method: &str,
+        tag: &str,
+        now_epoch_ms: u64,
+        now_ms: u64,
+    ) {
         if !Self::tracks(method) {
             return;
         }
@@ -80,7 +98,7 @@ impl RequestLatency {
             let Some(oldest) = self
                 .pending
                 .iter()
-                .min_by_key(|(_, (order, _))| *order)
+                .min_by_key(|(_, pending)| pending.order)
                 .map(|(id, _)| id.clone())
             else {
                 break;
@@ -88,18 +106,20 @@ impl RequestLatency {
             self.pending.remove(&oldest);
         }
         self.order += 1;
+        let threshold_ms = self.threshold(method);
         self.pending.insert(
             request_id.to_owned(),
-            (
-                self.order,
-                SlowRequest {
+            Pending {
+                order: self.order,
+                deadline: now_ms.saturating_add(threshold_ms),
+                request: SlowRequest {
                     request_id: request_id.to_owned(),
                     started_at: crate::time::iso_from_epoch_ms(now_epoch_ms),
                     started_at_ms: now_epoch_ms,
                     tag: tag.to_owned(),
-                    threshold_ms: self.threshold(method),
+                    threshold_ms,
                 },
-            ),
+            },
         );
     }
 
@@ -113,25 +133,17 @@ impl RequestLatency {
 
     /// Moves every request past its threshold to the slow list, in the order their thresholds
     /// passed; returns whether the slow list changed.
-    pub fn tick(&mut self, now_epoch_ms: u64) -> bool {
+    pub fn tick(&mut self, now_ms: u64) -> bool {
         let mut due: Vec<_> = self
             .pending
             .iter()
-            .filter(|(_, (_, request))| {
-                request.started_at_ms.saturating_add(request.threshold_ms) <= now_epoch_ms
-            })
-            .map(|(id, (order, request))| {
-                (
-                    request.started_at_ms + request.threshold_ms,
-                    *order,
-                    id.clone(),
-                )
-            })
+            .filter(|(_, pending)| pending.deadline <= now_ms)
+            .map(|(id, pending)| (pending.deadline, pending.order, id.clone()))
             .collect();
         due.sort();
         for (_, _, id) in &due {
-            if let Some((_, request)) = self.pending.remove(id) {
-                self.slow.push(request);
+            if let Some(pending) = self.pending.remove(id) {
+                self.slow.push(pending.request);
             }
         }
         if self.slow.len() > MAX_TRACKED_RPC_ACK_REQUESTS {
@@ -142,10 +154,7 @@ impl RequestLatency {
     }
 
     pub fn next_deadline(&self) -> Option<u64> {
-        self.pending
-            .values()
-            .map(|(_, request)| request.started_at_ms + request.threshold_ms)
-            .min()
+        self.pending.values().map(|pending| pending.deadline).min()
     }
 
     pub fn slow(&self) -> &[SlowRequest] {

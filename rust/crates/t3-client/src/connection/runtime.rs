@@ -12,7 +12,7 @@ use crate::{
     },
     persistence::EnvironmentCacheStore,
     platform::PlatformError,
-    rpc::SessionEndpoint,
+    rpc::{SessionEndpoint, activity::RpcActivity},
     state::{
         http::HttpSnapshotSource,
         sync::{ShellSync, ThreadSync},
@@ -326,7 +326,7 @@ pub async fn connect_into<P: Platform + Clone + 'static>(
         environment,
         authorization,
         actions,
-        None,
+        ConnectionOptions::default(),
     );
     let initialized = {
         match futures::future::select(client.wait_ready(false).boxed_local(), task.as_mut()).await {
@@ -355,6 +355,17 @@ pub async fn supervise_saved<P: Platform + Clone + 'static>(
     environment: &EnvironmentId,
     learn: Option<LearnRoutes>,
 ) -> Result<(ConnectedClient, ConnectionTask), ClientError> {
+    supervise_saved_observed(platform, store, authorization, environment, learn, None).await
+}
+
+pub(crate) async fn supervise_saved_observed<P: Platform + Clone + 'static>(
+    platform: P,
+    store: ClientStore,
+    authorization: RemoteAuthorization,
+    environment: &EnvironmentId,
+    learn: Option<LearnRoutes>,
+    activity: Option<RpcActivity>,
+) -> Result<(ConnectedClient, ConnectionTask), ClientError> {
     let mut registry = EnvironmentRegistry::load(
         &platform,
         NetworkStatus::Unknown,
@@ -365,6 +376,7 @@ pub async fn supervise_saved<P: Platform + Clone + 'static>(
     let handle = registry
         .get_mut(environment)
         .ok_or(ClientError::EnvironmentMismatch)?;
+    let label = handle.registration().label.clone();
     let actions: VecDeque<_> = if handle.registration().enabled {
         handle
             .handle(
@@ -390,8 +402,17 @@ pub async fn supervise_saved<P: Platform + Clone + 'static>(
         environment.clone(),
         authorization,
         actions,
-        learn,
+        ConnectionOptions {
+            learn,
+            activity: activity.map(|activity| (activity, label)),
+        },
     ))
+}
+
+#[derive(Default)]
+struct ConnectionOptions {
+    learn: Option<LearnRoutes>,
+    activity: Option<(RpcActivity, String)>,
 }
 
 fn start<P: Platform + Clone + 'static>(
@@ -401,7 +422,7 @@ fn start<P: Platform + Clone + 'static>(
     environment: EnvironmentId,
     authorization: RemoteAuthorization,
     actions: VecDeque<ConnectionAction>,
-    learn: Option<LearnRoutes>,
+    options: ConnectionOptions,
 ) -> (ConnectedClient, ConnectionTask) {
     let shared: Rc<dyn Platform> = Rc::new(platform.clone());
     let (events, receiver) = mpsc::unbounded();
@@ -433,7 +454,9 @@ fn start<P: Platform + Clone + 'static>(
         owner: Rc::downgrade(&owner),
         serial,
         resolver: ConnectionResolver::new(shared.clone(), authorization.clone()),
-        factory: PlatformSessionFactory::new(shared, authorization).with_frames(frames),
+        factory: PlatformSessionFactory::new(shared, authorization)
+            .with_frames(frames)
+            .with_activity(options.activity),
         events,
         receiver,
         frames: frame_receiver,
@@ -445,7 +468,7 @@ fn start<P: Platform + Clone + 'static>(
         threads,
         thread_changes,
         follows: Default::default(),
-        learn,
+        learn: options.learn,
         learned,
         learned_routes,
     };

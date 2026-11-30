@@ -53,6 +53,7 @@ struct FakeInner {
     http_requests: RefCell<Vec<HttpRequest>>,
     sockets: RefCell<VecDeque<ScriptedSocket>>,
     host: RefCell<VecDeque<Result<HostReply, PlatformError>>>,
+    opened_urls: RefCell<Vec<String>>,
     events: RefCell<Vec<mpsc::UnboundedSender<PlatformEvent>>>,
     route_policies: RefCell<Vec<crate::navigation::RoutePolicy>>,
 }
@@ -93,6 +94,10 @@ impl FakePlatform {
     pub fn push_socket(&self, socket: ScriptedSocket) {
         self.inner.sockets.borrow_mut().push_back(socket);
     }
+    pub fn opened_urls(&self) -> Vec<String> {
+        self.inner.opened_urls.borrow().clone()
+    }
+
     pub fn push_host(&self, response: Result<HostReply, PlatformError>) {
         self.inner.host.borrow_mut().push_back(response);
     }
@@ -261,8 +266,11 @@ impl Platform for FakePlatform {
         }
         .boxed_local()
     }
-    fn host(&self, _action: HostAction) -> HostFuture<'_, HostReply> {
+    fn host(&self, action: HostAction) -> HostFuture<'_, HostReply> {
         async move {
+            if let HostAction::OpenUrl(url) = action {
+                self.inner.opened_urls.borrow_mut().push(url);
+            }
             self.inner
                 .host
                 .borrow_mut()
