@@ -7,6 +7,7 @@ use crate::{
     platform::{
         Credentials, HostAction, HostReply, Platform, StorageArea, StorageKey, StorageWrite,
     },
+    services::sessions::SessionBoundAction,
     types::EnvironmentId,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -1130,6 +1131,7 @@ pub struct RelayRouteReview {
     /// The name an environment that is already saved keeps: the relay's listed name is not what
     /// ends up saved when the relay joins a direct pairing.
     saved_name: Option<String>,
+    pub(crate) binding: Option<SessionBoundAction<EnvironmentId>>,
 }
 
 impl RelayRouteReview {
@@ -1137,6 +1139,7 @@ impl RelayRouteReview {
     pub(crate) fn as_listed(&self) -> Self {
         Self {
             saved_name: None,
+            binding: None,
             ..self.clone()
         }
     }
@@ -1412,6 +1415,7 @@ impl RelayDiscovery {
                 None => RelayOrigins::new(&endpoint.http_base_url.0, &endpoint.ws_base_url.0)?,
             },
             saved_name: None,
+            binding: None,
         })
     }
     /// The current state, then the state after each change. A slow reader skips intermediate

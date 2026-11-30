@@ -185,7 +185,7 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
             return Ok(None);
         }
         if !is_current() {
-            return Err(ClientError::Cancelled);
+            return Err(ClientError::SessionChanged);
         }
         let approved = confirm(
             format!("This thread is the only one linked to this worktree:\n{}\n\nDelete the worktree too?",
@@ -193,7 +193,7 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
             true,
         ).await;
         if !is_current() {
-            return Err(ClientError::Cancelled);
+            return Err(ClientError::SessionChanged);
         }
         Ok(approved?.then_some(OrphanedWorktree {
             input,

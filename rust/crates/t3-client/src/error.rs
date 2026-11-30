@@ -17,6 +17,8 @@ pub enum ClientError {
     ScriptMismatch(String),
     #[error("cancelled")]
     Cancelled,
+    #[error("Connection or selection changed. Review and try again.")]
+    SessionChanged,
     #[error("unsupported client operation: {0}")]
     Unsupported(&'static str),
     /// The server refused the request with a typed error: its `message`, and `detail` when the

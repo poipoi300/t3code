@@ -283,6 +283,9 @@ impl SessionEndpoint {
     pub fn environment(&self) -> EnvironmentId {
         self.inner.borrow().environment.clone()
     }
+    pub(crate) fn is_active(&self) -> bool {
+        self.inner.borrow().active
+    }
     pub fn update_grants(&self, grants: SessionGrants) {
         self.inner.borrow_mut().grants = grants;
     }

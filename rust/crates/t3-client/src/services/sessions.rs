@@ -1,9 +1,10 @@
 use super::resources::Resource;
 use crate::{
-    ClientError, ClientStore,
+    ClientError,
+    composition::ClientRuntime,
     environment::SessionIdentity,
     platform::Platform,
-    rpc::{RpcEndpoint, RpcMethod},
+    rpc::{RpcEndpoint, RpcMethod, SessionEndpoint},
     types::{EnvironmentId, Generation},
 };
 use futures::{
@@ -18,25 +19,78 @@ use std::{
     task::{Context, Poll},
 };
 
-/// An action built from a view of a particular target in an environment session.
+/// A generation read from the owner of an authenticated client-store session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClientStoreSession(Generation);
+
+fn live_session<P: Platform + Clone + 'static>(
+    runtime: &ClientRuntime<P>,
+    environment: &EnvironmentId,
+) -> Option<(ClientStoreSession, SessionEndpoint)> {
+    let client = runtime.client(environment)?;
+    let (generation, endpoint) = client.live_store_endpoint()?;
+    Some((ClientStoreSession(generation), endpoint))
+}
+
+/// An action built from a live environment session and a particular target.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SessionBoundAction<T> {
-    session: Generation,
+pub struct SessionBoundAction<T> {
+    environment: EnvironmentId,
+    session: ClientStoreSession,
     target: T,
 }
 
+impl<P: Platform + Clone + 'static> ClientRuntime<P> {
+    pub fn bind_action<T>(
+        &self,
+        environment: &EnvironmentId,
+        target: T,
+    ) -> Result<SessionBoundAction<T>, ClientError> {
+        let (session, _) = live_session(self, environment).ok_or(ClientError::SessionChanged)?;
+        Ok(SessionBoundAction {
+            environment: environment.clone(),
+            session,
+            target,
+        })
+    }
+}
+
 impl<T: PartialEq> SessionBoundAction<T> {
-    pub(crate) fn new(session: Generation, target: T) -> Self {
-        Self { session, target }
+    /// Used when binding a target taken from a session-scoped stream frame.
+    pub(crate) fn generation(&self) -> Generation {
+        self.session.0
     }
 
-    pub(crate) fn is_current(
+    pub(crate) fn is_current<P: Platform + Clone + 'static>(
         &self,
-        store: &ClientStore,
-        environment: &EnvironmentId,
+        runtime: &ClientRuntime<P>,
         target: &T,
     ) -> bool {
-        store.session_is_current(environment, self.session) && &self.target == target
+        self.endpoint(runtime, Some(target)).is_ok()
+    }
+
+    pub(crate) fn check<P: Platform + Clone + 'static>(
+        &self,
+        runtime: &ClientRuntime<P>,
+        current: Option<&T>,
+    ) -> Result<(), ClientError> {
+        self.endpoint(runtime, current).map(drop)
+    }
+
+    /// Resolves the exact session and current target, including when the runtime has already
+    /// replaced its client but the old driver has yet to clear the store.
+    pub(crate) fn endpoint<P: Platform + Clone + 'static>(
+        &self,
+        runtime: &ClientRuntime<P>,
+        current: Option<&T>,
+    ) -> Result<SessionEndpoint, ClientError> {
+        if current != Some(&self.target) {
+            return Err(ClientError::SessionChanged);
+        }
+        live_session(runtime, &self.environment)
+            .filter(|(session, _)| *session == self.session)
+            .map(|(_, endpoint)| endpoint)
+            .ok_or(ClientError::SessionChanged)
     }
 }
 

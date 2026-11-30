@@ -98,6 +98,17 @@ impl ConnectedClient {
     pub fn session(&self) -> Option<SessionEndpoint> {
         self.owner.endpoint.borrow().clone()
     }
+    pub(crate) fn live_store_endpoint(&self) -> Option<(Generation, SessionEndpoint)> {
+        let endpoint = self.session()?;
+        let generation = self.owner.store_session.get()?;
+        (generation != Generation(0)
+            && endpoint.is_active()
+            && self
+                .store()
+                .session_is_current(self.environment(), generation))
+        .then_some((generation, endpoint))
+    }
+
     /// Where the current session's HTTP requests (signed uploads, assets) go, as TypeScript's
     /// prepared connection `httpBaseUrl`; `None` while there is no session.
     pub fn http_base_url(&self) -> Option<String> {

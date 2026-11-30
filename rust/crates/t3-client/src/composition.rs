@@ -899,7 +899,9 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
             .iter()
             .find(|entry| &entry.id == environment)
             .and_then(|entry| keeps_saved_name(&entry.routes).then(|| entry.label.clone()));
-        Some(review.with_saved_name(saved_name))
+        let mut review = review.with_saved_name(saved_name);
+        review.binding = self.bind_action(environment, environment.clone()).ok();
+        Some(review)
     }
 
     /// Saves the reviewed origins and connects through them. A directly paired environment
@@ -918,12 +920,15 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                 let platform = this.inner.platform.clone();
                 let mut registry = this.load_registry().await?;
                 let environment = review.environment_id().clone();
-                let identity = platform.cloud_identity().await?;
-                if identity.as_ref().map(|identity| &identity.account_id) != Some(&review.account)
-                    || relay.discovery.route_review(&environment).as_ref()
-                        != Some(&review.as_listed())
+                let identity = platform.cloud_identity().await;
+                if let Some(binding) = &review.binding {
+                    binding.check(&this, Some(&environment))?;
+                }
+                if this.relay_route_review(&environment).as_ref() != Some(&review)
+                    || identity?.as_ref().map(|identity| &identity.account_id)
+                        != Some(&review.account)
                 {
-                    return Err(ClientError::EnvironmentMismatch);
+                    return Err(ClientError::SessionChanged);
                 }
                 registry.approve_relay_origins(environment.clone(), review.origins.clone());
                 relay.discovery.forget_observed_origins(&environment);
@@ -2069,5 +2074,79 @@ impl<T: 'static> Clone for QueryLease<T> {
 impl<T: 'static> QueryLease<T> {
     pub fn resource(&self) -> &Rc<Resource<T>> {
         &self.shared.resource
+    }
+}
+
+#[cfg(test)]
+mod action_binding_tests {
+    use super::*;
+    use crate::testing::environment::FakeEnvironment;
+    use futures::{executor::LocalPool, task::LocalSpawnExt};
+
+    #[test]
+    fn action_binding_requires_a_live_session_and_target() {
+        let mut pool = LocalPool::new();
+        let spawner = pool.spawner();
+        let spawn: Spawner = Rc::new(move |future| {
+            spawner.spawn_local(future).expect("fixture task");
+        });
+        let peer = FakeEnvironment::new("peer", spawn.clone());
+        let id = EnvironmentId("peer".into());
+        let runtime = ClientRuntime::new(
+            peer.platform(),
+            ClientStore::default(),
+            OrchestrationV2CreationSource::Web,
+            spawn,
+        );
+        runtime
+            .store()
+            .set_connection(id.clone(), ConnectionState::default());
+        assert!(matches!(
+            runtime.bind_action(&id, "task"),
+            Err(ClientError::SessionChanged)
+        ));
+
+        pool.run_until(runtime.pair(peer.pairing())).expect("pair");
+        pool.run_until_stalled();
+        let binding = runtime.bind_action(&id, "task").expect("live session");
+        assert!(binding.check(&runtime, Some(&"task")).is_ok());
+        assert!(matches!(
+            binding.check(&runtime, Some(&"different task")),
+            Err(ClientError::SessionChanged)
+        ));
+        assert!(matches!(
+            binding.check(&runtime, None),
+            Err(ClientError::SessionChanged)
+        ));
+
+        // During replacement the registry no longer has the previous live endpoint, while
+        // its driver still owns the previous store generation.
+        let client = runtime.inner.environments.borrow_mut()[0].client.take();
+        assert!(
+            runtime
+                .store()
+                .session_is_current(&id, binding.generation())
+        );
+        assert!(matches!(
+            binding.endpoint(&runtime, Some(&"task")),
+            Err(ClientError::SessionChanged)
+        ));
+        runtime.inner.environments.borrow_mut()[0].client = client;
+
+        runtime.store().disconnect(&id, binding.generation());
+        assert!(
+            runtime
+                .client(&id)
+                .and_then(|client| client.session())
+                .is_some()
+        );
+        assert!(matches!(
+            runtime.bind_action(&id, "task"),
+            Err(ClientError::SessionChanged)
+        ));
+        assert!(matches!(
+            binding.endpoint(&runtime, Some(&"task")),
+            Err(ClientError::SessionChanged)
+        ));
     }
 }

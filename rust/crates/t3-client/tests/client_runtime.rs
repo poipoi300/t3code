@@ -638,6 +638,33 @@ fn a_linked_environment_is_discovered_through_the_relay_and_connects_with_a_mint
 }
 
 #[test]
+fn a_pending_relay_review_expires_if_the_saved_environment_reconnects() {
+    let mut harness = Harness::new(ENV);
+    harness.server().state.borrow_mut().signed_in = true;
+    let client = relay_runtime(&harness);
+    let id = environment(ENV);
+    harness.run(client.pair(pairing())).unwrap();
+    harness.run(client.refresh_relay());
+    let review = client.relay_route_review(&id).unwrap();
+    let original = client.store().snapshot().environments[&id].session;
+    harness.run(client.reconnect(&id)).unwrap();
+    harness.settle();
+    assert_ne!(
+        client.store().snapshot().environments[&id].session,
+        original
+    );
+    assert!(matches!(
+        harness.run(client.add_reviewed_relay_environment(review)),
+        Err(t3_client::ClientError::SessionChanged)
+    ));
+    assert!(
+        route_modes(&client)
+            .iter()
+            .all(|route| *route != ConnectionMode::Relay)
+    );
+}
+
+#[test]
 fn a_pending_relay_review_expires_if_the_account_signs_out() {
     let mut harness = Harness::new(ENV);
     harness.server().state.borrow_mut().signed_in = true;
@@ -648,7 +675,7 @@ fn a_pending_relay_review_expires_if_the_account_signs_out() {
     harness.server().state.borrow_mut().signed_in = false;
     assert!(matches!(
         harness.run(client.add_reviewed_relay_environment(review)),
-        Err(t3_client::ClientError::EnvironmentMismatch)
+        Err(t3_client::ClientError::SessionChanged)
     ));
     assert!(client.environments().is_empty());
     assert!(
@@ -2217,7 +2244,7 @@ fn relay_review_rejects_stale_discovery_for_the_same_account() {
     );
     assert!(matches!(
         harness.run(client.add_reviewed_relay_environment(review)),
-        Err(t3_client::ClientError::EnvironmentMismatch)
+        Err(t3_client::ClientError::SessionChanged)
     ));
     assert!(client.environments().is_empty());
 }
