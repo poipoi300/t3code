@@ -474,25 +474,66 @@ pub fn context_compaction_label(item: &Value) -> String {
         Some("failed") => "Context compaction failed".into(),
         Some("cancelled" | "interrupted") => "Context compaction stopped".into(),
         Some("pending" | "running" | "waiting") => "Compacting context".into(),
-        _ => match (
-            item["beforeTokenCount"].as_f64(),
-            item["afterTokenCount"].as_f64(),
-        ) {
-            (Some(a), Some(b)) => format!(
-                "Context compacted {} → {} tokens",
-                format_tokens(a),
-                format_tokens(b)
-            ),
-            _ => "Context compacted".into(),
-        },
+        _ => context_compaction_token_counts(item).map_or_else(
+            || "Context compacted".into(),
+            |(before, after)| format!("Context compacted {before} → {after} tokens"),
+        ),
     }
 }
+
+pub(crate) fn context_compaction_token_counts(item: &Value) -> Option<(String, String)> {
+    if item["status"] == "running" {
+        return None;
+    }
+    let before = item["beforeTokenCount"].as_f64()?;
+    let after = item["afterTokenCount"].as_f64()?;
+    Some((format_tokens(before), format_tokens(after)))
+}
+
 fn format_tokens(n: f64) -> String {
-    if n >= 1_000_000. {
-        format!("{:.1}m", n / 1_000_000.)
-    } else if n >= 1_000. {
-        format!("{:.1}k", n / 1_000.)
-    } else {
-        format!("{n}")
+    let rounded = (n + 0.5).floor();
+    if rounded.abs() < 1000. {
+        return format!("{rounded:.0}");
+    }
+    let trim = |n: f64| {
+        let p = if n.abs() < 10. {
+            2
+        } else if n.abs() < 100. {
+            1
+        } else {
+            0
+        };
+        let text = format!("{n:.p$}");
+        if text
+            .split_once('.')
+            .is_some_and(|(_, f)| f.bytes().all(|b| b == b'0'))
+        {
+            text.split('.').next().unwrap_or_default().to_owned()
+        } else {
+            text
+        }
+    };
+    let mut scaled = n / 1000.;
+    let mut unit = 0;
+    while trim(scaled).parse::<f64>().unwrap_or_default().abs() >= 1000. && unit < 3 {
+        scaled /= 1000.;
+        unit += 1;
+    }
+    format!("{}{}", trim(scaled), ["K", "M", "B", "T"][unit])
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compaction_label_uses_the_same_token_counts_as_the_divider() {
+        assert_eq!(
+            context_compaction_label(&serde_json::json!({
+                "status": "completed",
+                "beforeTokenCount": 899_000,
+                "afterTokenCount": 19_000,
+            })),
+            "Context compacted 899K → 19K tokens"
+        );
     }
 }

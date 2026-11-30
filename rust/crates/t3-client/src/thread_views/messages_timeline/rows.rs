@@ -102,49 +102,16 @@ fn resume_age(answer: &Value) -> Option<String> {
     }
     None
 }
-fn format_tokens(n: f64) -> String {
-    let rounded = (n + 0.5).floor();
-    if rounded.abs() < 1000. {
-        return format!("{rounded:.0}");
-    }
-    let trim = |n: f64| {
-        let p = if n.abs() < 10. {
-            2
-        } else if n.abs() < 100. {
-            1
-        } else {
-            0
-        };
-        let text = format!("{n:.p$}");
-        if text
-            .split_once('.')
-            .is_some_and(|(_, f)| f.bytes().all(|b| b == b'0'))
-        {
-            text.split('.').next().unwrap_or_default().to_owned()
-        } else {
-            text
-        }
-    };
-    let mut scaled = n / 1000.;
-    let mut unit = 0;
-    while trim(scaled).parse::<f64>().unwrap_or_default().abs() >= 1000. && unit < 3 {
-        scaled /= 1000.;
-        unit += 1;
-    }
-    format!("{}{}", trim(scaled), ["K", "M", "B", "T"][unit])
-}
 fn token_counts(item: &Value) -> Value {
-    if item["type"] != "compaction" || item["status"] == "running" {
+    if item["type"] != "compaction" {
         return Value::Null;
     }
-    item["beforeTokenCount"]
-        .as_f64()
-        .zip(item["afterTokenCount"].as_f64())
-        .map_or(
-            Value::Null,
-            |(a, b)| json!({"before":format_tokens(a),"after":format_tokens(b)}),
-        )
+    crate::view_logic::session::work::context_compaction_token_counts(item).map_or(
+        Value::Null,
+        |(before, after)| json!({"before":before,"after":after}),
+    )
 }
+
 fn deferred(e: &Entry) -> Option<String> {
     (e.kind() == "work" && !e.item()["deferredWork"].is_null())
         .then(|| optional_id(&e.projected()["sourceItemId"]))
