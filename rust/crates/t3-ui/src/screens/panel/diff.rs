@@ -297,7 +297,6 @@ fn diff_panel_header(
     let read = move |f: &dyn Fn(&DiffPanelSnapshot) -> bool| {
         snapshot.with(|s| s.as_ref().is_some_and(|s| f(s)))
     };
-    // The toolbar's toggles are rebuilt by the snapshots their own changes publish.
     let tasks = TaskOwner::here();
     let test_files =
         computed(move || snapshot.with(|s| s.as_ref().map_or(0, |s| s.test_file_count)));
@@ -474,9 +473,13 @@ fn diff_panel_header(
                         }
                     },
                     toggle::toggle(
-                        toggle::Content::Icon {
+                        toggle::Content::ReactiveIcon {
                             icon: Icon::TextWrap,
-                            label: t("Enable diff line wrapping"),
+                            label: Prop::bind(move || SharedString::from(if word_wrap.get() {
+                                t("Disable diff line wrapping")
+                            } else {
+                                t("Enable diff line wrapping")
+                            })),
                         },
                         toggle::Variant::Ghost,
                         toggle::Size::Sm,
@@ -494,9 +497,13 @@ fn diff_panel_header(
                         }
                     },
                     toggle::toggle(
-                        toggle::Content::Icon {
+                        toggle::Content::ReactiveIcon {
                             icon: Icon::Pilcrow,
-                            label: t("Hide whitespace changes"),
+                            label: Prop::bind(move || SharedString::from(if read(&|s| s.ignore_whitespace) {
+                                t("Show whitespace changes")
+                            } else {
+                                t("Hide whitespace changes")
+                            })),
                         },
                         toggle::Variant::Ghost,
                         toggle::Size::Sm,
@@ -546,9 +553,13 @@ fn diff_panel_header(
                                 }
                             },
                             toggle::toggle(
-                                toggle::Content::Icon {
+                                toggle::Content::ReactiveIcon {
                                     icon: Icon::FolderTree,
-                                    label: t("Show file tree"),
+                                    label: Prop::bind(move || SharedString::from(if read(&|s| s.file_tree_open) {
+                                        t("Hide file tree")
+                                    } else {
+                                        t("Show file tree")
+                                    })),
                                 },
                                 toggle::Variant::Ghost,
                                 toggle::Size::Sm,
@@ -888,7 +899,7 @@ fn relative_label(parts: &t3_client::view_logic::session::timestamps::RelativeTi
     }
 }
 
-fn centered_message(message: String) -> impl IntoElement {
+fn centered_message(message: impl Fn() -> String + 'static) -> impl IntoElement {
     view()
         .app_class(tw("flex flex-1 items-center justify-center px-5"))
         .child(text(message).app_class(tw("text-center text-xs text-muted-foreground/70")))
@@ -1006,8 +1017,8 @@ fn diff_panel_body(
             BodyKind::CheckingAccess => {
                 diff_panel_loading_state(t("Checking file access...")).into_element()
             }
-            BodyKind::Message => {
-                let message = snapshot.with_untracked(|s| match s.as_ref().map(|s| &s.view.body) {
+            BodyKind::Message => centered_message(move || {
+                snapshot.with(|s| match s.as_ref().map(|s| &s.view.body) {
                     Some(DiffBody::NoThread) => t("Select a thread to inspect turn diffs."),
                     Some(DiffBody::NotGitRepo) => t(
                         "Turn diffs are unavailable because this project is not a git repository.",
@@ -1017,9 +1028,9 @@ fn diff_panel_body(
                         .clone()
                         .unwrap_or_else(|| t("This connection cannot read local diffs.")),
                     _ => String::new(),
-                });
-                centered_message(message).into_element()
-            }
+                })
+            })
+            .into_element(),
             BodyKind::Main => untracked(|| {
                 diff_panel_main(runtime.clone(), key.clone(), snapshot, word_wrap).into_element()
             }),
@@ -1226,6 +1237,7 @@ fn diff_files(
     classes.line_number_added = Some(tw("bg-diff-addition/40"));
     classes.line_number_deleted = Some(tw("bg-diff-deletion/40"));
     view()
+        .test_id("diff-code-view")
         .app_class(tw("flex flex-row min-h-0 flex-1 overflow-hidden"))
         .child(
             view().app_class(tw("min-h-0 min-w-0 flex-1")).child(
@@ -1364,6 +1376,10 @@ fn diff_file_header(
                 )),
         )
 }
+
+#[cfg(test)]
+#[path = "diff_production_tests.rs"]
+mod production_tests;
 
 #[cfg(test)]
 mod tests {

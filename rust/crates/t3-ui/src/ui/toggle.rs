@@ -43,6 +43,10 @@ pub enum Content {
         icon: Icon,
         label: String,
     },
+    ReactiveIcon {
+        icon: Icon,
+        label: Prop<SharedString>,
+    },
     IconLabel {
         icon: Icon,
         label: String,
@@ -173,11 +177,13 @@ fn toggle_inner(
     on_change: impl Fn(bool) + 'static,
     position: Option<Position>,
 ) -> impl IntoElement {
+    let static_label = |label: String| Prop::new(SharedString::from(label));
     let (label, glyph, show_label, children) = match content {
-        Content::Label(label) => (label, None, true, None),
-        Content::Icon { icon, label } => (label, Some(icon), false, None),
-        Content::IconLabel { icon, label } => (label, Some(icon), true, None),
-        Content::Slot { label, children } => (label, None, false, Some(*children)),
+        Content::Label(label) => (static_label(label), None, true, None),
+        Content::Icon { icon, label } => (static_label(label), Some(icon), false, None),
+        Content::ReactiveIcon { icon, label } => (label, Some(icon), false, None),
+        Content::IconLabel { icon, label } => (static_label(label), Some(icon), true, None),
+        Content::Slot { label, children } => (static_label(label), None, false, Some(*children)),
     };
     let pressed_prop = pressed.clone();
     let disabled_prop = disabled.clone();
@@ -191,7 +197,7 @@ fn toggle_inner(
     let hover_disabled = disabled.clone();
     let measured = signal(nsh_core::Size::new(px(0.0), px(0.0)));
     nsh_base::toggle()
-        .accessibility_label(Some(SharedString::from(label.clone())))
+        .accessibility_label(move || Some(label.get()))
         .pressed(move || pressed_prop())
         .disabled(move || disabled_prop())
         .on_change(move |next: &bool| {
@@ -271,7 +277,7 @@ fn toggle_inner(
                 .tint_color(move || icon_color(variant, pressed(), disabled()))
                 .accessible(false)
         }))
-        .child(show_label.then(|| text(SharedString::from(label))))
+        .child(show_label.then(|| text(move || label.get())))
         .child(children)
 }
 
