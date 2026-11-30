@@ -86,10 +86,10 @@ pub(super) fn dialog_host() -> impl IntoElement {
                 let duration = signal(false);
                 let invalid = signal(false);
                 let mode = |is_duration, label| {
-                    nsh_base::button()
+                    nsh_base::toggle()
                         .accessibility_label(t(label))
-                        .selected(move || duration.get() == is_duration)
-                        .on_press(move || {
+                        .pressed(move || duration.get() == is_duration)
+                        .on_change(move |_: &bool| {
                             duration.set(is_duration);
                             invalid.set(false);
                         })
@@ -112,6 +112,8 @@ pub(super) fn dialog_host() -> impl IntoElement {
                             .app_class(tw("flex flex-col gap-4"))
                             .child(
                                 view()
+                                    .role(AccessibilityRole::Group)
+                                    .label(t("Schedule type"))
                                     .app_class(tw("flex w-full flex-row gap-2"))
                                     .child(mode(false, "Date and time"))
                                     .child(mode(true, "Duration")),
@@ -131,14 +133,16 @@ pub(super) fn dialog_host() -> impl IntoElement {
                             .child(when(
                                 move || invalid.get(),
                                 move || {
-                                    text(move || {
+                                    let message = move || {
                                         if duration.get() {
                                             t("Enter a positive duration.")
                                         } else {
                                             t("Choose a valid date and time in the future.")
                                         }
-                                    })
-                                    .app_class(tw("text-sm text-destructive"))
+                                    };
+                                    view().role(AccessibilityRole::Alert).label(message).child(
+                                        text(message).app_class(tw("text-sm text-destructive")),
+                                    )
                                 },
                             )),
                     ))

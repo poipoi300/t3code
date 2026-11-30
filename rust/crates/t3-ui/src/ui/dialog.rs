@@ -641,6 +641,25 @@ pub fn alert_dialog_popup<M: 'static, E: IntoChild<M> + 'static>(
 pub use alert_dialog_popup as alert_dialog_content;
 pub use dialog_popup as dialog_content;
 
+#[derive(Clone, Default)]
+struct MountedModalLayers(usize);
+
+pub(crate) fn has_mounted_modal() -> bool {
+    global::<MountedModalLayers>().with(|count| count.0 != 0)
+}
+
+/// Keep window-level fallback keys out of a modal for its entire mounted lifetime.
+pub(crate) fn modal_layer() -> nsh_core::element::Modal {
+    let count = global::<MountedModalLayers>();
+    count.update(|count| count.0 += 1);
+    cleanup(move || {
+        if count.try_get().is_some() {
+            count.update(|count| count.0 -= 1);
+        }
+    });
+    nsh_base::dialog()
+}
+
 pub fn dialog_portal(
     state: DialogState,
     options: PopupOptions,
@@ -649,7 +668,7 @@ pub fn dialog_portal(
     viewport: impl IntoElement,
 ) -> impl IntoElement {
     // Native modal cancellation is mediated so its layer remains mounted for the 200 ms exit.
-    nsh_base::dialog()
+    modal_layer()
         .role(if state.alert {
             AccessibilityRole::AlertDialog
         } else {

@@ -285,26 +285,34 @@ impl Interactions {
 }
 
 pub(super) fn install_escape(store: ThreadSelectionStore) {
-    use std::rc::Rc;
+    use nsh_core::keymap::When;
 
-    use crate::keys::bindings::{Keybindings, Scope};
-    use t3_client::view_logic::shell::keybindings::parse_shortcut;
-
-    if let Some(keys) = use_context::<Keybindings>() {
-        keys.register(Scope {
-            raw_keys: parse_shortcut("escape").into_iter().collect(),
-            on_keydown: Some(Rc::new(move |event| {
-                if event.inside_confirmation || event.key.key != "Escape" || !store.has_selection()
-                {
-                    return false;
-                }
-                store.clear_selection();
-                event.claim();
-                true
-            })),
-            ..Default::default()
-        });
-    }
+    let keys = use_context::<crate::keys::bindings::Keybindings>();
+    let available = computed(move || {
+        store.has_selection()
+            && !crate::ui::dialog::has_mounted_modal()
+            && !keys.is_some_and(|keys| {
+                let context = keys.context.read();
+                context.get("editableFocus") || context.get("terminalFocus")
+            })
+    });
+    // Closing a context menu can leave the window without a focused view to receive a raw key.
+    effect(move || {
+        if available.get() {
+            on_key_with(
+                "escape",
+                KeyOptions {
+                    when: When::NotEditing,
+                    ..Default::default()
+                },
+                move |_| {
+                    if available.get_untracked() {
+                        store.clear_selection();
+                    }
+                },
+            );
+        }
+    });
 }
 
 /// The last archive registered to return to the thread that was open when it started.

@@ -653,7 +653,7 @@ pub fn app_route_modal(
     let close = location.into();
     // NSH's modal layer replaces Base UI's portal, viewport and focus handling; Esc and the
     // backdrop close it. Its native layer owns the window-controls inset (title_bar()).
-    nsh_base::dialog()
+    crate::ui::dialog::modal_layer()
         .role(AccessibilityRole::Dialog)
         .label(label)
         .animation(if reduce_motion() {

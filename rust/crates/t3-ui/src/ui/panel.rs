@@ -108,7 +108,7 @@ pub fn right_panel_sheet(
         let backdrop_press = on_close.clone();
         let escape = on_close.clone();
         // NSH's styled modal supplies focus containment/restoration; its Sheet has no title slot.
-        nsh_base::dialog()
+        crate::ui::dialog::modal_layer()
             .label(move || SharedString::from(t("Workspace panel")))
             .animation(ModalAnimation::None)
             .close_on_escape(false)

@@ -408,3 +408,119 @@ fn live_sidebar_keyboard_can_toggle_a_focused_thread() {
     app.wait_for("Selection 0")
         .expect("keyboard cleared selection");
 }
+
+#[test]
+fn live_sidebar_escape_clears_search_and_preserves_selection() {
+    let mut app = super::sb_actions_1::start_live_sidebar(DESKTOP);
+    select_two(&mut app);
+    app.type_text("label:Search threads", "Alpha")
+        .expect("filter to Alpha");
+    app.press_key("escape").expect("clear search");
+    app.wait_for("role:button[Beta thread, Project]")
+        .expect("search no longer hides Beta");
+    assert!(app.shows("Selection 2"));
+}
+
+#[test]
+fn live_sidebar_escape_cancels_rename_and_preserves_selection() {
+    use super::sb_actions_1::{assert_commands, open_row_menu, start_live_sidebar};
+
+    let mut app = start_live_sidebar(DESKTOP);
+    app.hold_keys("ctrl", true)
+        .expect("hold selection modifier");
+    app.press("role:button[Alpha thread, Project]")
+        .expect("select Alpha");
+    app.hold_keys("ctrl", false)
+        .expect("release selection modifier");
+    open_row_menu(&mut app, DESKTOP, "Beta thread");
+    app.press("role:menuitem[Rename thread]")
+        .expect("rename unselected Beta");
+    app.type_text("label:Thread title", " edited")
+        .expect("edit draft");
+    app.press_key("escape").expect("cancel rename");
+    app.wait_for_gone("label:Thread title", std::time::Duration::from_secs(5))
+        .expect("Escape closed the rename input");
+    assert!(app.shows("Selection 1"));
+    assert_commands(&mut app, "");
+}
+
+#[test]
+fn live_sidebar_delete_of_an_unselected_row_cancels_on_reconnect() {
+    use super::sb_actions_1::{assert_commands, open_row_menu, start_live_sidebar};
+
+    let mut app = start_live_sidebar(DESKTOP);
+    app.hold_keys("ctrl", true)
+        .expect("hold selection modifier");
+    app.press("role:button[Alpha thread, Project]")
+        .expect("select Alpha");
+    app.hold_keys("ctrl", false)
+        .expect("release selection modifier");
+    open_row_menu(&mut app, DESKTOP, "Beta thread");
+    app.press("role:menuitem[Delete]")
+        .expect("delete only unselected Beta");
+    app.wait_for("Delete thread \"Beta thread\"?")
+        .expect("single-row confirmation");
+    app.press_key("ctrl+f8")
+        .expect("replace the environment session");
+    app.wait_for("Replacement session ready")
+        .expect("replacement shell and grants");
+    app.press("role:button[Confirm]")
+        .expect("approve the old dialog");
+    app.wait_for_gone(
+        "Delete thread \"Beta thread\"?",
+        std::time::Duration::from_secs(5),
+    )
+    .expect("confirmation closed");
+    assert_commands(&mut app, "");
+    assert!(!app.shows("Failed to delete thread"));
+}
+
+#[test]
+fn live_sidebar_exposes_current_route_and_selection_separately() {
+    let mut app = super::sb_actions_1::start_live_sidebar(DESKTOP);
+    let row = "role:button[Alpha thread, Project]";
+    app.press(row).expect("open Alpha");
+    let state = app.screen().accessibility_state(row).unwrap();
+    assert!(!state.selected);
+    assert_eq!(state.current, Some(nsh_core::AccessibilityCurrent::Page));
+    app.press_key("ctrl+space").expect("select current row");
+    let state = app.screen().accessibility_state(row).unwrap();
+    assert!(state.selected);
+    assert_eq!(state.current, Some(nsh_core::AccessibilityCurrent::Page));
+}
+
+#[test]
+fn live_sidebar_escape_dismisses_the_batch_menu_before_clearing_selection() {
+    let mut app = super::sb_actions_1::start_live_sidebar(DESKTOP);
+    select_two(&mut app);
+    app.press("role:button[Selected thread actions]")
+        .expect("open batch menu");
+    app.wait_for("role:menuitem[Delete (2)]")
+        .expect("menu open");
+    app.press_key("escape").expect("dismiss menu");
+    app.wait_for_gone(
+        "role:menuitem[Delete (2)]",
+        std::time::Duration::from_secs(5),
+    )
+    .expect("menu closed");
+    assert!(app.shows("Selection 2"));
+    app.press_key("escape").expect("clear selection");
+    app.wait_for("Selection 0")
+        .expect("selection clears after menu closes");
+}
+
+#[test]
+fn live_sidebar_escape_closes_usage_and_preserves_selection() {
+    let mut app = super::sb_actions_1::start_live_sidebar(DESKTOP);
+    select_two(&mut app);
+    app.press("role:button[Usage]").expect("open usage");
+    app.wait_for("role:dialog[Usage]").expect("usage dialog");
+    app.press_key("escape").expect("dismiss usage");
+    app.wait_for_gone("role:dialog[Usage]", std::time::Duration::from_secs(5))
+        .expect("usage dialog closed");
+    assert!(app.shows("Selection 2"));
+    app.press_key("escape")
+        .expect("clear selection outside the modal");
+    app.wait_for("Selection 0")
+        .expect("selection fallback is active again");
+}

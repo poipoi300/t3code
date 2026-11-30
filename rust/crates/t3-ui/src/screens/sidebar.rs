@@ -1245,13 +1245,14 @@ pub fn sidebar() -> impl IntoElement {
         groups.with(|groups| groups.is_empty())
             || model.with(|model| !model.scope.is_empty() && model.scoped_projects.is_empty())
     });
-    props.on_clear_search = Rc::new(move || {
+    let clear_search = move || {
         batch(|| {
             query.set(String::new());
             active_result.set(0);
         });
         list_ref.scroll_to_offset(px(0.0), false);
-    });
+    };
+    props.on_clear_search = Rc::new(clear_search);
     props.search_result_count = Prop::bind(move || results.with(|rows| rows.len()));
     props.active_search_result_index = Prop::bind(move || active_result.get());
     props.search_results_ref = Prop::bind(move || searching.get().then_some(list_ref));
@@ -1268,7 +1269,7 @@ pub fn sidebar() -> impl IntoElement {
         }
         let count = count.get_untracked();
         match event.key.as_ref() {
-            "Escape" => query.set(String::new()),
+            "Escape" => clear_search(),
             "ArrowDown" if count > 0 => active_result.update(|index| *index = (*index + 1) % count),
             "ArrowUp" if count > 0 => {
                 active_result.update(|index| *index = (*index + count - 1) % count)

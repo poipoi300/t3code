@@ -77,19 +77,19 @@ impl SidebarActionDispatch {
             interactions,
             archive_return,
         } = self;
-        let choice = match id.strip_prefix("snooze:") {
+        let mut custom_snooze = None;
+        let until = match id.strip_prefix("snooze:") {
             Some("custom") => {
                 let Some(choice) = super::snooze::request() else {
                     return;
                 };
-                Some(choice)
+                custom_snooze = Some(client.snooze_after_choice(keys.clone(), bulk, choice));
+                None
             }
             Some(preset) => {
                 let until = client.preset(first, preset, shown);
                 match until {
-                    Ok(until) => {
-                        Some(Box::pin(futures::future::ready(Some(until))) as super::snooze::Choice)
-                    }
+                    Ok(until) => Some(until),
                     Err(t3_client::ClientError::InvalidPayload(message)) => {
                         use crate::ui::toast::{ToastOptions, Variant, toast_manager};
                         toast_manager().add(ToastOptions {
@@ -108,17 +108,14 @@ impl SidebarActionDispatch {
             }
             None => None,
         };
+        let id = if id.starts_with("snooze:") {
+            String::from("snooze")
+        } else {
+            id
+        };
         let first = first.clone();
         let selection_revision = interactions.map(|interactions| interactions.store.revision());
         tasks.spawn(async move {
-            let (id, until) = if let Some(choice) = choice {
-                let Some(until) = choice.await else {
-                    return;
-                };
-                (String::from("snooze"), Some(until))
-            } else {
-                (id, None)
-            };
             let mut navigation =
                 interactions.and_then(|interactions| interactions.plan_navigation(nav, &id, &keys));
             if let Some(plan) = &mut navigation {
@@ -131,7 +128,9 @@ impl SidebarActionDispatch {
                     let key = plan.requested.thread()?.clone();
                     Some((plan.requested.clone(), plan.project.clone()?, key))
                 });
-            let result = if bulk {
+            let result = if let Some(custom_snooze) = custom_snooze {
+                custom_snooze.await
+            } else if bulk {
                 client.sidebar_batch(keys.clone(), id.clone(), until).await
             } else {
                 let operation = match until {

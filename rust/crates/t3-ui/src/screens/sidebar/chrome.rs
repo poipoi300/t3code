@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use nsh_core::{element::ImageSrc, prelude::*};
+use nsh_core::{element::ImageSrc, keymap::When, prelude::*};
 use t3_client::services::assets::ProjectFaviconKey;
 use t3_client::view_logic::shell::{
     navigation::{Direction, HistoryAvailability},
@@ -367,6 +367,24 @@ pub fn sidebar_thread_header<E: IntoElement>(
             ))
     };
     let clear = props.on_clear_search;
+    let focused = signal(false);
+    let composing = signal(false);
+    let escape = clear.clone();
+    let searching = props.is_searching;
+    effect(move || {
+        if focused.get() && searching.get() && !composing.get() {
+            let escape = escape.clone();
+            on_key_with(
+                "escape",
+                KeyOptions {
+                    when: When::Always,
+                    for_focus: true,
+                    ..Default::default()
+                },
+                move |_| escape(),
+            );
+        }
+    });
     let input = props.search_input_ref;
     let new_thread_hint = tooltip_create_handle();
     let results_visible = move || props.is_searching.get() && props.search_result_count.get() > 0;
@@ -382,6 +400,9 @@ pub fn sidebar_thread_header<E: IntoElement>(
                 .accessibility_active_descendant(move || (results_visible() && props.active_search_result_index.get() < props.search_result_count.get())
                     .then(|| props.active_search_result_ref.get()).flatten())
                 .on_change(move |value: &str| (props.on_search_query_change)(value.to_owned()))
+                .on_focus(move || focused.set(true))
+                .on_blur(move || { focused.set(false); composing.set(false); })
+                .on_composition_change(move |event: &Composition| composing.set(event.composing))
                 .on_key_down(move |event: &KeyEvent| (props.on_search_key_down)(event))
                 .placeholder(t("Search")).label(t("Search threads")).test_id("sidebar-thread-search")
                 .app_class(tw_with(Scope::Sidebar, "h-auto min-w-0 flex-1 bg-transparent p-0 text-sm font-medium leading-normal text-sidebar-foreground placeholder:text-sidebar-muted-foreground", &[])))

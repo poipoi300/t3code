@@ -416,7 +416,7 @@ pub fn command_dialog<E: IntoElement>(
                 backdrop_motion,
             });
             let label = label.clone();
-            nsh_base::dialog()
+            crate::ui::dialog::modal_layer()
                 .label(move || label.resolve())
                 // Keep the native layer alive until both explicit CSS-equivalent tracks end.
                 .animation(ModalAnimation::None)

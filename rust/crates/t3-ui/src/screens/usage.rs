@@ -93,7 +93,7 @@ fn modal(body: AnyElement) -> AnyElement {
     let backdrop = view()
         .app_class(tw("absolute inset-0 bg-background/60"))
         .on_press(close);
-    nsh_base::dialog()
+    crate::ui::dialog::modal_layer()
         .role(AccessibilityRole::Dialog)
         .label(t("Usage"))
         .close_on_escape(true)

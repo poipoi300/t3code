@@ -58,7 +58,7 @@ fn custom_snooze(window: (f32, f32)) {
     app.type_text("label:Snooze for", "0")
         .expect("enter invalid duration");
     app.press("role:button[Snooze]").expect("try to snooze");
-    app.wait_for("Enter a positive duration.")
+    app.wait_for("role:alert[Enter a positive duration.]")
         .expect("invalid duration is rejected");
     app.clear("label:Snooze for")
         .expect("replace invalid duration");
@@ -149,4 +149,95 @@ fn live_sidebar_snoozed_row_displays_a_wake_countdown_and_can_wake_now() {
     app.press("role:button[Wake thread now]")
         .expect("wake from the row");
     assert_commands(&mut app, "thread.snooze:alpha thread.unsnooze:alpha");
+}
+
+fn open_custom_snooze(bulk: bool) -> nsh_testing::Headless {
+    use super::sb_actions_1::{open_row_menu, start_live_sidebar};
+    let mut app = start_live_sidebar(DESKTOP);
+    if bulk {
+        super::sb_select::select_two(&mut app);
+        app.press("role:button[Selected thread actions]")
+            .expect("open batch actions");
+    } else {
+        open_row_menu(&mut app, DESKTOP, "Alpha thread");
+    }
+    app.press(if bulk {
+        "role:menuitem[Snooze (2)]"
+    } else {
+        "role:menuitem[Snooze]"
+    })
+    .expect("open snooze submenu");
+    app.press("role:menuitem[Custom…]")
+        .expect("choose custom snooze");
+    app.wait_for("Custom snooze").expect("dialog open");
+    app
+}
+
+#[test]
+fn live_sidebar_custom_snooze_refuses_a_reconnected_session() {
+    for bulk in [false, true] {
+        let mut app = open_custom_snooze(bulk);
+        app.press_key("ctrl+f8")
+            .expect("replace the environment session");
+        app.wait_for("Replacement session ready")
+            .expect("replacement shell and grants");
+        submit_custom_snooze(&mut app);
+    }
+}
+
+#[test]
+fn live_sidebar_custom_snooze_refuses_a_removed_batch_target() {
+    let mut app = open_custom_snooze(true);
+    app.press_key("f8")
+        .expect("remove Beta while the dialog is open");
+    app.wait_for("Selection 1").expect("Beta is gone");
+    submit_custom_snooze(&mut app);
+}
+
+fn submit_custom_snooze(app: &mut nsh_testing::Headless) {
+    app.press("role:button[Duration]")
+        .expect("choose a valid duration");
+    app.press("role:button[Snooze]")
+        .expect("submit custom snooze");
+    app.wait_for_gone("Custom snooze", std::time::Duration::from_secs(5))
+        .expect("dialog closed");
+    super::sb_actions_1::assert_commands(app, "");
+    assert!(!app.shows("Failed to snooze thread"));
+}
+
+#[test]
+fn live_sidebar_escape_closes_custom_snooze_and_preserves_selection() {
+    let mut app = open_custom_snooze(true);
+    app.press_key("escape").expect("dismiss custom snooze");
+    app.wait_for_gone("Custom snooze", std::time::Duration::from_secs(5))
+        .expect("Escape closed the dialog");
+    assert!(app.shows("Selection 2"));
+    super::sb_actions_1::assert_commands(&mut app, "");
+}
+
+#[test]
+fn live_sidebar_custom_snooze_exposes_schedule_type_and_pressed_state() {
+    use nsh_core::Checked;
+
+    let mut app = open_custom_snooze(false);
+    let date = "role:group[Schedule type] >> role:button[Date and time]";
+    let duration = "role:group[Schedule type] >> role:button[Duration]";
+    app.wait_for(date).expect("named schedule group");
+    assert_eq!(
+        app.screen().accessibility_state(date).unwrap().pressed,
+        Some(Checked::True)
+    );
+    assert_eq!(
+        app.screen().accessibility_state(duration).unwrap().pressed,
+        Some(Checked::False)
+    );
+    app.press(duration).expect("change schedule type");
+    assert_eq!(
+        app.screen().accessibility_state(date).unwrap().pressed,
+        Some(Checked::False)
+    );
+    assert_eq!(
+        app.screen().accessibility_state(duration).unwrap().pressed,
+        Some(Checked::True)
+    );
 }

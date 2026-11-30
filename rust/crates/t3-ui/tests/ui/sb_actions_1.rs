@@ -544,6 +544,41 @@ fn LiveSidebarFixture(props: LiveSidebarFixtureProps) -> impl IntoElement {
         OrchestrationV2CreationSource::Web,
         spawner.clone(),
     );
+    let reconnecting = client.clone();
+    let reconnected = signal(false);
+    on_key_with(
+        "ctrl+f8",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| {
+            let client = reconnecting.clone();
+            spawn(async move {
+                use futures::StreamExt;
+                let key = t3_client::types::ThreadKey {
+                    environment: t3_client::types::EnvironmentId("sidebar-remote".into()),
+                    thread: t3_contracts::base_schemas::ThreadId("alpha".into()),
+                };
+                let before = client.store().snapshot().environments[&key.environment].session;
+                let mut changes = client.store().subscribe_environment(&key.environment);
+                client
+                    .reconnect(&key.environment)
+                    .await
+                    .expect("reconnect fixture");
+                let actions = client.thread_actions();
+                while changes.next().await.is_some() {
+                    if client.store().snapshot().environments[&key.environment].session != before
+                        && actions.can_operate(&key)
+                        && actions.thread_shell(&key).is_some()
+                    {
+                        reconnected.set(true);
+                        break;
+                    }
+                }
+            });
+        },
+    );
     if props.scenario == SidebarScenario::ConfirmUnpin as usize {
         let client = client.clone();
         on_key_with(
@@ -690,6 +725,13 @@ fn LiveSidebarFixture(props: LiveSidebarFixtureProps) -> impl IntoElement {
                     ));
                 })),
         )
+        .child(text(move || {
+            if reconnected.get() {
+                "Replacement session ready"
+            } else {
+                ""
+            }
+        }))
         .child(text(move || format!("RPC {}", commands.get())))
         .child(text(move || stored_expansion.get()))
         .child(text(move || {

@@ -281,11 +281,12 @@ fn the_integrated_app_mounts_chrome_and_retains_sidebar_navigation() {
             app.press("role:button[Back]").expect("back");
             app.wait_for("id:sidebar-threads").expect("list restored");
         } else {
-            assert!(
-                app.screen()
-                    .selected("role:button[Build the shared Rust UI slice, t3code]")
-                    .expect("active row")
-            );
+            let state = app
+                .screen()
+                .accessibility_state("role:button[Build the shared Rust UI slice, t3code]")
+                .expect("active row");
+            assert_eq!(state.current, Some(nsh_core::AccessibilityCurrent::Page));
+            assert!(!state.selected);
         }
     }
 }

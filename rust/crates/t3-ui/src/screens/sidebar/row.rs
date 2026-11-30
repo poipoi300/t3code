@@ -94,6 +94,15 @@ pub trait RowThreadActions {
         Err(ClientError::Unsupported("snooze presets"))
     }
 
+    fn snooze_after_choice(
+        &self,
+        _: Vec<ThreadKey>,
+        _: bool,
+        _: LocalBoxFuture<'static, Option<WireDateTime>>,
+    ) -> LocalBoxFuture<'static, Result<BatchReport, ClientError>> {
+        Box::pin(async { Err(ClientError::Unsupported("snooze")) })
+    }
+
     fn snooze(
         &self,
         _: ThreadKey,
@@ -275,6 +284,16 @@ impl<P: t3_client::platform::Platform + Clone + 'static> RowThreadActions
             service.pick_snooze_preset(&key.environment, shown, id, calendar)
         })
         .map(|preset| WireDateTime(preset.snoozed_until))
+    }
+
+    fn snooze_after_choice(
+        &self,
+        keys: Vec<ThreadKey>,
+        bulk: bool,
+        choice: LocalBoxFuture<'static, Option<WireDateTime>>,
+    ) -> LocalBoxFuture<'static, Result<BatchReport, ClientError>> {
+        self.thread_actions()
+            .snooze_after_choice(keys, bulk, choice)
     }
 
     fn snooze(
@@ -1105,7 +1124,8 @@ pub fn sidebar_thread_row(
                     )
                 })
                 .accessibility_state(move || nsh_core::AccessibilityState {
-                    selected: active() || is_selected.get(),
+                    selected: is_selected.get(),
+                    current: active().then_some(nsh_core::AccessibilityCurrent::Page),
                     ..Default::default()
                 })
                 .on_press(move |event: &PressEvent| {

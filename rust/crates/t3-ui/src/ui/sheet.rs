@@ -268,7 +268,7 @@ pub fn sheet_portal<M>(
     });
     // Base Sheet exposes no accessible title, focus trap, keepMounted, duration or 32px tween.
     // Its Dialog/modal supplies focus behavior; explicit overlays transcribe the web sheet.
-    nsh_base::dialog().label(move || state.title.get().resolve())
+    crate::ui::dialog::modal_layer().label(move || state.title.get().resolve())
         .accessibility_description(move || state.description.get().map(|d| d.resolve()).unwrap_or_default())
         .animation(ModalAnimation::None).close_on_escape(false)
         .close_on_backdrop_press(false).close_on_swipe(false)
