@@ -258,6 +258,35 @@ impl Location {
         format!("{}{}{}", self.pathname, self.search, self.hash)
     }
 
+    pub fn thread_diff_open(&self) -> bool {
+        matches!(self.route, Route::Thread(_))
+            && url::form_urlencoded::parse(self.search.trim_start_matches('?').as_bytes())
+                .any(|(key, value)| key == "diff" && value == "true")
+    }
+
+    pub fn thread_diff_href(&self, open: bool) -> String {
+        let mut search = self
+            .search
+            .strip_prefix('?')
+            .unwrap_or_default()
+            .split('&')
+            .filter(|part| {
+                !part.is_empty()
+                    && !url::form_urlencoded::parse(part.as_bytes()).any(|(key, _)| key == "diff")
+            })
+            .collect::<Vec<_>>();
+        if open {
+            search.push("diff=true");
+        }
+        let separator = if search.is_empty() { "" } else { "?" };
+        format!(
+            "{}{separator}{}{}",
+            self.pathname,
+            search.join("&"),
+            self.hash
+        )
+    }
+
     pub fn target(&self) -> Option<RouteTarget> {
         match &self.route {
             Route::Thread(key) => route_target(Some(&key.environment.0), Some(&key.thread.0), None),

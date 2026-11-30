@@ -8,16 +8,22 @@ use super::{
     project_link, pull_requests, search, settings, thread, usage,
 };
 use crate::state::nav::{Route, ThreadPanel};
+use crate::state::url::UrlState;
 use crate::ui::placeholder::not_built;
 
 pub fn screen(route: &Route) -> AnyElement {
-    let has_history = use_context::<crate::state::url::UrlState>().is_some();
+    let urls = use_context::<UrlState>();
     match route {
         Route::Home => home::screen(),
-        Route::NewThread | Route::NotFound(_) if has_history => crate::state::url::screen(route),
+        Route::NewThread | Route::NotFound(_) if urls.is_some() => crate::state::url::screen(route),
         Route::NewThread => new_thread::screen(None),
         Route::Draft(id) => new_thread::screen(Some(id)),
-        Route::Thread(key) => thread::screen(key.clone()),
+        Route::Thread(key) => {
+            if let Some(urls) = urls {
+                urls.bind_diff_panel(super::panel::workspace_panel_host());
+            }
+            thread::screen(key.clone())
+        }
         Route::ThreadPanel(_, panel) => not_built(match panel {
             ThreadPanel::Files => "Files",
             ThreadPanel::Diff => "Diff",
@@ -27,7 +33,7 @@ pub fn screen(route: &Route) -> AnyElement {
             ThreadPanel::PullRequest => "Pull request",
         }),
         // The history service resolves this link (including its query) and replaces the entry.
-        Route::ProjectLink(_) if has_history => view().into_element(),
+        Route::ProjectLink(_) if urls.is_some() => view().into_element(),
         Route::ProjectLink(key) => project_link::screen(key),
         Route::AddProject => add_project::screen(),
         Route::PullRequests => pull_requests::list::screen(),

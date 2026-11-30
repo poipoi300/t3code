@@ -333,6 +333,7 @@ pub struct PanelHost {
     state: Signal<PanelStore>,
     changed: Stored<Rc<dyn Fn(PanelChange)>>,
     new_surface: Signal<Option<ThreadKey>>,
+    diff_url: Stored<Option<crate::state::url::UrlState>>,
 }
 
 impl PartialEq for PanelHost {
@@ -354,10 +355,51 @@ impl PanelHost {
             state: signal_with(state, SignalEquals::Never),
             changed: stored(Rc::new(changed)),
             new_surface: signal(None),
+            diff_url: stored(None),
         }
     }
 
     pub fn apply(self, thread: &ThreadKey, action: Action) {
+        let url = self.diff_url.get();
+        let before = url.map(|_| self.diff_open(thread));
+        self.apply_panel(thread, action);
+        if let Some(url) = url {
+            let after = self.diff_open(thread);
+            if before != Some(after) {
+                let scope = self
+                    .state
+                    .with_untracked(|store| store.host_ref(thread).clone());
+                url.diff_panel_changed(&scope, after);
+            }
+        }
+    }
+
+    pub(crate) fn bind_diff_url(self, url: crate::state::url::UrlState) {
+        self.diff_url.replace(Some(url));
+    }
+
+    pub(crate) fn restore_diff(self, thread: &ThreadKey, open: bool) {
+        if self.diff_open(thread) != open {
+            let action = if open {
+                Action::Open("diff".into())
+            } else {
+                Action::Close
+            };
+            self.apply_panel(thread, action);
+        }
+    }
+
+    fn diff_open(self, thread: &ThreadKey) -> bool {
+        self.state.with_untracked(|store| {
+            store
+                .by_thread
+                .get(store.host_ref(thread))
+                .and_then(Panel::active)
+                .is_some_and(|surface| matches!(surface.content, SurfaceContent::Diff))
+        })
+    }
+
+    fn apply_panel(self, thread: &ThreadKey, action: Action) {
         let mut closed = Vec::new();
         self.state
             .update(|store| closed = store.apply(thread, action));

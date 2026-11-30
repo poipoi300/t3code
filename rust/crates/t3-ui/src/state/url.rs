@@ -7,6 +7,7 @@ use nsh_core::prelude::*;
 
 use super::nav::{Navigator, Route};
 use crate::i18n::{Text, t, tr};
+use crate::screens::panel::PanelHost;
 use crate::screens::{add_project, connect, new_thread, thread};
 use crate::theme::tw;
 use crate::ui::button::{ButtonContent, ButtonSize, ButtonVariant, button};
@@ -70,6 +71,8 @@ pub struct UrlState {
     history_entry: Signal<Option<String>>,
     tracker: Stored<MainAppLocation>,
     requests: Stored<mpsc::UnboundedSender<UrlRequest>>,
+    navigator: Navigator,
+    panel_host: Stored<Option<PanelHost>>,
 }
 
 impl UrlState {
@@ -95,6 +98,8 @@ impl UrlState {
             history_entry: signal(None),
             tracker: stored(MainAppLocation::default()),
             requests: stored(requests),
+            navigator,
+            panel_host: stored(None),
         };
         let observer = client.clone();
         crate::runtime::tasks::watch(async move {
@@ -218,8 +223,40 @@ impl UrlState {
         self.request(UrlRequest::Push(href));
     }
 
+    pub(crate) fn bind_diff_panel(self, host: PanelHost) {
+        if self.panel_host.get().is_none() {
+            self.panel_host.replace(Some(host));
+            host.bind_diff_url(self);
+            self.restore_diff(&self.location.get_untracked());
+        }
+    }
+
+    pub(crate) fn diff_panel_changed(self, key: &t3_client::types::ThreadKey, open: bool) {
+        let route = self.navigator.top();
+        if !matches!(&route, Route::Thread(thread) if thread == key) {
+            return;
+        }
+        let location = self.location.get_untracked();
+        // The user can open Diff while the host is still acknowledging thread navigation.
+        let location = if location.route == route {
+            location
+        } else if let Some(path) = path_for(&route) {
+            Location::parse(&path)
+        } else {
+            return;
+        };
+        self.request(UrlRequest::Push(location.thread_diff_href(open)));
+    }
+
+    fn restore_diff(self, location: &Location) {
+        if let (Some(host), Route::Thread(key)) = (self.panel_host.get(), &location.route) {
+            host.restore_diff(key, location.thread_diff_open());
+        }
+    }
+
     pub fn accept(self, location: Location, navigator: Navigator) {
         batch(|| {
+            self.restore_diff(&location);
             if navigator.top() != location.route {
                 navigator.open(location.route.clone());
             }
