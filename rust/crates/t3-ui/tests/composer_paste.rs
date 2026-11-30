@@ -616,7 +616,7 @@ fn a_pasted_chip_deleted_before_sending_takes_its_record_out_of_the_message() {
 
 /// `PASTED_TEXT_ATTACHMENT_THRESHOLD_BYTES`: the web never puts this much into the editor.
 #[test]
-fn a_paste_too_large_to_edit_becomes_a_text_file_unless_pasted_as_text() {
+fn a_paste_too_large_to_edit_becomes_a_text_file() {
     let large = "a".repeat(32 * 1024);
     let small = "b".repeat(1024);
 
@@ -641,13 +641,13 @@ fn a_paste_too_large_to_edit_becomes_a_text_file_unless_pasted_as_text() {
     let mut app = start_staging(true, false, 1_000_000);
     // Typing gives the editor the keyboard, as the shortcut needs.
     app.type_text("id:composer-editor", "x").expect("type");
+    // The editor takes this shortcut and pastes nothing for it, so a paste that follows is a
+    // plain one.
     app.press_key("ctrl+shift+v").expect("paste as text");
     paste(&mut app, &large, "");
-    assert!(
-        draft(&mut app).contains(&large),
-        "pasted as text on request"
-    );
-    assert!(!app.screen().shows("pasted-text.txt"));
+    app.wait_for("pasted-text.txt")
+        .expect("the plain paste is still a file");
+    assert!(!draft(&mut app).contains(&large));
 }
 
 const TOO_LARGE: &str = "Pasted text is too large for this message";

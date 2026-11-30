@@ -460,8 +460,6 @@ struct EditorData {
     paste_context: Option<PasteContextHandler>,
     paste_dropped: Option<PasteDroppedHandler>,
     paste_fold: Option<PasteFoldHandler>,
-    /// The last key was the paste-as-text shortcut, so its paste stays in the editor.
-    paste_as_text: bool,
 }
 
 /// A key plugin keeps this weak handle rather than owning the session that owns the plugin.
@@ -586,7 +584,6 @@ impl ComposerEditor {
             paste_context: None,
             paste_dropped: None,
             paste_fold: None,
-            paste_as_text: false,
         }));
         let initial = lock(&data).source.view().clone();
         let doc = if mode == EditorMode::Rich {
@@ -1422,14 +1419,7 @@ impl PluginSpec for ComposerDocumentPlugin {
         event: &KeyEvent,
         dispatch: &mut dyn FnMut(Transaction),
     ) -> bool {
-        let command = {
-            let mut data = lock(&self.0);
-            // `isPasteAsTextShortcut`, by the typed letter: the editor's events carry no
-            // physical key for a layout without a Latin V.
-            data.paste_as_text =
-                event.mod_key && event.shift && !event.alt && event.key.eq_ignore_ascii_case("v");
-            data.command_key.clone()
-        };
+        let command = lock(&self.0).command_key.clone();
         let in_list = if event.key == "Enter" {
             let attrs = Default::default();
             is_active(state, Some("taskItem"), &attrs) || is_active(state, Some("listItem"), &attrs)
@@ -1465,13 +1455,12 @@ impl PluginSpec for ComposerDocumentPlugin {
         dispatch: &mut dyn FnMut(Transaction),
     ) -> bool {
         let (mode, context, dropped, fold) = {
-            let mut data = lock(&self.0);
-            let as_text = std::mem::take(&mut data.paste_as_text);
+            let data = lock(&self.0);
             (
                 data.mode,
                 data.paste_context.clone(),
                 data.paste_dropped.clone(),
-                data.paste_fold.clone().filter(|_| !as_text),
+                data.paste_fold.clone(),
             )
         };
         // Text past the platform's limit arrives empty: the web's error toast, nothing inserted.
@@ -1482,7 +1471,9 @@ impl PluginSpec for ComposerDocumentPlugin {
             return true;
         }
         // The web's capture-phase `onComposerPaste`: text too large to edit becomes a file before
-        // the editor reads it. A literal answer to a question is never folded.
+        // the editor reads it. A literal answer to a question is never folded. Paste-as-text is
+        // not told apart: the editor takes Ctrl/Cmd+Shift+V itself and pastes nothing, so every
+        // paste that arrives here is a plain one.
         if let Some(fold) = fold.filter(|_| mode != EditorMode::Literal) {
             let map = map_for(&self.0, state);
             let offset = |pos| map.flat_to_markdown(map.pm_to_flat(pos));
