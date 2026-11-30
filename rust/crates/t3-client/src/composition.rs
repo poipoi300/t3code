@@ -472,6 +472,30 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         runtime.timeline_rewind().bind_rewind_attachments(Rc::new(
             composer_attachments::RewindIntake(Rc::downgrade(&runtime.inner)),
         ));
+        let inner = Rc::downgrade(&runtime.inner);
+        runtime
+            .inner
+            .rpc_activity
+            .bind_fanout_groups(move |environment, thread, command| {
+                let runtime = ClientRuntime {
+                    inner: inner.upgrade()?,
+                };
+                let key = ThreadKey {
+                    environment: environment.clone(),
+                    thread: thread.into(),
+                };
+                // Fanout group IDs stay on the outbox entries and are absent from the wire.
+                runtime
+                    .messages(environment)?
+                    .pending_messages(&key)
+                    .into_iter()
+                    .find(|pending| pending.message.command_id.0 == command)?
+                    .message
+                    .extra
+                    .get("fanoutGroup")?
+                    .as_str()
+                    .map(str::to_owned)
+            });
         runtime
     }
 
