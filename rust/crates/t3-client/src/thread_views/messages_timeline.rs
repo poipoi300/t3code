@@ -55,6 +55,8 @@ pub struct MessagesTimelineRowsInput {
     pub thread_start_checkpoint_available: bool,
     pub available_revert_turn_counts: Option<BTreeSet<u64>>,
     pub worktree_setup: Option<Value>,
+    /// The live setup follows the activity run even when a different run is latest.
+    pub worktree_setup_handed_off: Option<bool>,
     pub tool_call_visibility: String,
     pub revealed_message_id: Option<String>,
 }

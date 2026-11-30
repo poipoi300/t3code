@@ -631,15 +631,17 @@ pub(super) fn derive(input: &MessagesTimelineRowsInput, raw: &[Entry]) -> Vec<Va
         rows.push(row);
     }
     let setup = input.worktree_setup.as_ref().filter(|s| !s.is_null());
-    let handed_off = setup.is_some_and(|s| {
-        s["stages"].as_array().is_some_and(|a| {
-            a.iter()
-                .any(|s| s["id"] == "agent" && s["status"] == "done")
-        })
-    }) && input
-        .latest_run
-        .as_ref()
-        .is_some_and(|r| r.started_at.is_some());
+    let handed_off = input.worktree_setup_handed_off.unwrap_or_else(|| {
+        setup.is_some_and(|s| {
+            s["stages"].as_array().is_some_and(|a| {
+                a.iter()
+                    .any(|s| s["id"] == "agent" && s["status"] == "done")
+            })
+        }) && input
+            .latest_run
+            .as_ref()
+            .is_some_and(|r| r.started_at.is_some())
+    });
     let owns_setup = !handed_off
         && setup.is_some_and(|s| matches!(s["phase"].as_str(), Some("running" | "done")));
     if let Some(setup) = setup.filter(|s| !handed_off || s["phase"] != "running") {

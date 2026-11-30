@@ -11,8 +11,12 @@ use crate::{
     platform::Platform,
     rpc::{RpcEndpoint, RpcMethod},
     services::sessions::EnvironmentStream,
+    thread_views::threads::execution::latest_active_run,
     types::ThreadKey,
-    view_logic::chat_view::{resolve_visible_worktree_setup, resolve_worktree_setup_progress},
+    view_logic::chat_view::{
+        resolve_visible_worktree_setup, resolve_worktree_setup_progress,
+        worktree_setup_agent_started,
+    },
 };
 use futures::{
     FutureExt, StreamExt,
@@ -24,6 +28,7 @@ use std::rc::Rc;
 use t3_contracts::{
     orchestration_v2::{
         ConversationMessageRole, OrchestrationV2RunStatus, OrchestrationV2ShellThreadStatus,
+        ThreadShellActivityRunStatus,
     },
     rpc::{WsSubscribeWorktreeSetupRpc, WsWorktreeSetupCancelRpc},
     worktree_setup::{
@@ -40,6 +45,7 @@ pub struct WorktreeSetupView {
     /// The snapshot as `MessagesTimelineRowsInput::worktree_setup` takes it, encoded once.
     pub row_input: Option<serde_json::Value>,
     pub preparing: bool,
+    pub handed_off: bool,
 }
 
 /// The thread facts the web hook reads from its active thread and activity run.
@@ -84,7 +90,7 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
             let mut held: Option<Rc<WorktreeSetupSnapshot>> = None;
             let mut sent: Option<WorktreeSetupView> = None;
             loop {
-                let facts = thread_facts(&runtime, &key);
+                let facts = thread_facts(&runtime, &key, held.is_some());
                 let enabled = facts.known && (facts.run_preparing || facts.has_worktree);
                 if enabled && frames.is_none() {
                     let input = WorktreeSetupSubscribeInput {
@@ -112,16 +118,22 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
                     frames = None;
                 }
                 let (snapshot, preparing) = resolve_view(&runtime, &key, facts, held.as_ref());
-                if sent
-                    .as_ref()
-                    .is_none_or(|view| view.preparing != preparing || view.snapshot != snapshot)
-                {
+                let handed_off = facts.turn_started
+                    && snapshot
+                        .as_deref()
+                        .is_some_and(worktree_setup_agent_started);
+                if sent.as_ref().is_none_or(|view| {
+                    view.preparing != preparing
+                        || view.snapshot != snapshot
+                        || view.handed_off != handed_off
+                }) {
                     let view = WorktreeSetupView {
                         row_input: snapshot
                             .as_ref()
                             .and_then(|value| serde_json::to_value(value.as_ref()).ok()),
                         snapshot,
                         preparing,
+                        handed_off,
                     };
                     if sender.unbounded_send(view.clone()).is_err() {
                         return;
@@ -216,6 +228,7 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
 fn thread_facts<P: Platform + Clone + 'static>(
     runtime: &ClientRuntime<P>,
     key: &ThreadKey,
+    has_setup: bool,
 ) -> ThreadFacts {
     let Some(shell) = runtime.store().shared_shell(&key.environment) else {
         return ThreadFacts::default();
@@ -223,17 +236,50 @@ fn thread_facts<P: Platform + Clone + 'static>(
     let Some(thread) = shell.threads.iter().find(|thread| thread.id == key.thread) else {
         return ThreadFacts::default();
     };
+    let activity = thread.activity_run_status.as_ref().and_then(Option::as_ref);
+    let latest_started = thread
+        .latest_run_started_at
+        .as_ref()
+        .is_some_and(Option::is_some);
+    // A queued follow-up can be latest while the earlier run has the agent.
+    let queued_activity =
+        activity.is_none() && thread.status == OrchestrationV2ShellThreadStatus::Queued;
+    let separate_active_run =
+        has_setup && activity.is_some() && thread.latest_run_id != thread.active_run_id;
+    let active = (queued_activity || separate_active_run)
+        .then(|| active_run_facts(runtime, key))
+        .flatten();
     ThreadFacts {
         known: true,
         has_worktree: thread.worktree_path.is_some(),
-        run_preparing: thread.latest_run_id.is_some()
-            && thread.status == OrchestrationV2ShellThreadStatus::Preparing,
-        turn_started: thread.latest_run_id.is_some()
-            && thread
-                .latest_run_started_at
-                .as_ref()
-                .is_some_and(Option::is_some),
+        run_preparing: active
+            .map(|(preparing, _)| preparing)
+            .or_else(|| activity.map(|status| *status == ThreadShellActivityRunStatus::Preparing))
+            .unwrap_or(
+                thread.latest_run_id.is_some()
+                    && thread.status == OrchestrationV2ShellThreadStatus::Preparing,
+            ),
+        turn_started: active.map_or(latest_started, |(_, started)| started),
     }
+}
+
+fn active_run_facts<P: Platform + Clone + 'static>(
+    runtime: &ClientRuntime<P>,
+    key: &ThreadKey,
+) -> Option<(bool, bool)> {
+    let store = runtime.store().snapshot();
+    let projection = store
+        .environments
+        .get(&key.environment)?
+        .threads
+        .get(&key.thread)?
+        .projection
+        .as_deref()?;
+    let run = latest_active_run(projection)?;
+    Some((
+        run.status == OrchestrationV2RunStatus::Preparing,
+        run.started_at.is_some(),
+    ))
 }
 
 fn resolve_view<P: Platform + Clone + 'static>(

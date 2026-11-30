@@ -272,11 +272,17 @@ pub fn derive_latest_thread_run(
 ) -> Option<RunSummary> {
     presented_latest(p, millis).map(|run| summarize(p, run))
 }
+pub(crate) fn latest_active_run(
+    p: &OrchestrationV2ThreadProjection,
+) -> Option<&OrchestrationV2Run> {
+    latest_matching(p, |r| activity_status(&r.status))
+}
+
 pub fn derive_thread_activity_run(
     p: &OrchestrationV2ThreadProjection,
     millis: &impl Fn(&WireDateTime) -> i64,
 ) -> Option<RunSummary> {
-    latest_matching(p, |r| activity_status(&r.status))
+    latest_active_run(p)
         .or_else(|| presented_latest(p, millis))
         .map(|r| summarize(p, r))
 }

@@ -152,6 +152,7 @@ fn input(v: &Value) -> MessagesTimelineRowsInput {
             .as_array()
             .map(|v| v.iter().filter_map(Value::as_u64).collect()),
         worktree_setup: v.get("worktreeSetup").filter(|v| !v.is_null()).cloned(),
+        worktree_setup_handed_off: None,
         tool_call_visibility: v["toolCallVisibility"].as_str().unwrap_or("showAll").into(),
         revealed_message_id: optional_id(&v["revealedMessageId"]),
     }
