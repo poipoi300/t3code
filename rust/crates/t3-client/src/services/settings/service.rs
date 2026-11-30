@@ -8,6 +8,9 @@
 pub mod project_actions;
 pub mod source_control;
 
+#[cfg(test)]
+mod reconnect_tests;
+
 use super::{
     panels::{LAST_ENABLED_PROJECT_GROUPING_MODE_KEY, last_enabled_project_grouping_mode},
     scope::{
@@ -15,9 +18,9 @@ use super::{
         resolve_settings_scope, scope_groups, select_single_environment_scope,
     },
     scoped::{
-        ProjectOverrideEntry, ScopedEnvironments, ScopedSettingsPlan, ScopedSettingsTarget,
-        SettingsPatch, SettingsText, dropped_setting_keys, plan_project_overrides_clear,
-        plan_scoped_settings_clear, plan_scoped_settings_patch,
+        ProjectOverrideEntry, ScopedEnvironments, ScopedServerWrite, ScopedSettingsPlan,
+        ScopedSettingsTarget, SettingsPatch, SettingsText, dropped_setting_keys,
+        plan_project_overrides_clear, plan_scoped_settings_clear, plan_scoped_settings_patch,
         required_scopes_for_server_settings_patch, resolve_scoped_settings_targets,
         select_scoped_settings_environments,
     },
@@ -29,8 +32,11 @@ use crate::{
     connection::ConnectionMode,
     navigation::SettingsPage,
     platform::{Platform, PlatformError, StorageArea, StorageKey, StorageWrite},
-    rpc::RpcEndpoint,
-    services::{resources::LocalLimiter, sessions::SessionBoundAction},
+    rpc::{RpcEndpoint, SessionEndpoint},
+    services::{
+        resources::{AcquirePermit, LocalLimiter},
+        sessions::SessionBoundAction,
+    },
     types::EnvironmentId,
     workspace::{
         projects::{EnvironmentProject, GroupingMode, GroupingSettings, PhysicalProjectKey},
@@ -666,7 +672,19 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
             &patch,
             view.device_only,
         );
-        self.run(plan)
+        let toggle = if !view.scope.is_project_scope()
+            && patch.len() == 1
+            && required_scopes_for_server_settings_patch(&patch)
+                == [AuthEnvironmentScope::SettingsWrite]
+        {
+            patch
+                .into_iter()
+                .next()
+                .and_then(|(key, value)| Some((key, value.as_bool()?)))
+        } else {
+            None
+        };
+        self.run_with_toggle(plan, toggle)
     }
 
     /// `useClearScopedSettings()(keys)`.
@@ -707,6 +725,14 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
 
     /// `useRunScopedPlan`.
     fn run(&self, plan: ScopedSettingsPlan) -> LocalBoxFuture<'static, SettingsUpdateOutcome> {
+        self.run_with_toggle(plan, None)
+    }
+
+    fn run_with_toggle(
+        &self,
+        plan: ScopedSettingsPlan,
+        toggle: Option<(String, bool)>,
+    ) -> LocalBoxFuture<'static, SettingsUpdateOutcome> {
         let bindings = plan
             .server_writes
             .iter()
@@ -736,114 +762,133 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
             let server_writes =
                 futures::future::join_all(plan.server_writes.into_iter().zip(bindings).map(
                     |(write, binding)| {
-                        let this = this.clone();
+                        let this = &this;
+                        let toggle = toggle.as_ref();
                         async move {
+                            let label = write.label.clone();
                             let result = match binding {
-                                Ok(binding) => {
-                                    this.save(&write.environment_id, binding, write.patch.clone())
-                                        .await
-                                }
-                                Err(_) => Err(SettingsSaveError::Failed(
-                                    ClientError::Disconnected.to_string(),
-                                )),
+                                Ok(binding) => this.save_scoped(write, binding, toggle).await,
+                                Err(error) => Err(SettingsSaveError::Failed(error.to_string())),
                             };
-                            (write, result)
+                            (label, result)
                         }
                     },
                 ));
             let ((), results) = futures::join!(client_write, server_writes);
-            let mut failed = Vec::new();
-            let mut saved = Vec::new();
-            let mut session_changed = false;
-            for (write, result) in results {
-                match result {
-                    Ok(value) if dropped_setting_keys(&write, &value).is_empty() => {
-                        saved.push(write.label)
-                    }
-                    Ok(_) => failed.push((write.label, DROPPED.to_owned())),
-                    Err(SettingsSaveError::Failed(message)) => failed.push((write.label, message)),
-                    Err(SettingsSaveError::SessionChanged) => session_changed = true,
-                }
-            }
-            if failed.is_empty() {
-                return SettingsUpdateOutcome {
-                    failed: session_changed,
-                    toast: session_changed.then(|| SettingsToast {
-                        error: false,
-                        title: SettingsText::key(
-                            "Connection or selection changed. Review and try again.",
-                        ),
-                        description: Vec::new(),
-                    }),
-                    saved_environments: saved,
-                };
-            }
-            let mut description: Vec<SettingsText> = failed
-                .into_iter()
-                .map(|(label, message)| SettingsText {
-                    key: "Could not save on {label}: {message}",
-                    args: vec![("label", label), ("message", message)],
-                })
-                .collect();
-            if !saved.is_empty() {
-                description.push(SettingsText::with(
-                    "Saved on {labels}.",
-                    "labels",
-                    saved.join(", "),
-                ));
-            }
-            SettingsUpdateOutcome {
-                failed: true,
-                toast: Some(SettingsToast {
-                    error: true,
-                    title: SettingsText::key(if saved.is_empty() {
-                        "Setting not saved"
-                    } else {
-                        "Setting saved on some environments"
-                    }),
-                    description,
-                }),
-                saved_environments: saved,
-            }
+            summarize_writes(results)
         }
         .boxed_local()
     }
 
-    /// One `server.updateSettings` on `environment`, serialised with that environment's other
-    /// config writes.
-    fn save(
-        &self,
-        environment: &EnvironmentId,
-        binding: SessionBoundAction<()>,
-        patch: SettingsPatch,
-    ) -> LocalBoxFuture<'static, Result<Value, SettingsSaveError>> {
-        let lane = self
-            .state
+    fn write_lane(&self, environment: &EnvironmentId) -> AcquirePermit {
+        self.state
             .lanes
             .borrow_mut()
             .entry(environment.clone())
             .or_insert_with(|| LocalLimiter::new(1))
-            .acquire();
-        let this = self.clone();
-        async move {
-            let input = serde_json::from_value(json!({ "patch": &patch }))
-                .map_err(|error| SettingsSaveError::Failed(ClientError::from(error).to_string()))?;
-            let _permit = lane.await;
-            let session = binding
-                .endpoint(&this.runtime, Some(&()))
-                .map_err(|_| SettingsSaveError::SessionChanged)?;
-            // The contract leaves `server.updateSettings` unguarded; the web checks the scopes
-            // the patch needs (`requiredScopesForServerSettingsPatch`) before sending.
-            let granted = required_scopes_for_server_settings_patch(&patch)
-                .into_iter()
-                .all(|scope| session.grants_scope(scope) == Some(true));
-            if !granted || !session.available::<WsServerUpdateSettingsRpc>(&input) {
-                return Err(SettingsSaveError::Failed(MISSING_PERMISSION.to_owned()));
+            .acquire()
+    }
+
+    async fn save(
+        &self,
+        environment: &EnvironmentId,
+        binding: SessionBoundAction<()>,
+        patch: SettingsPatch,
+    ) -> Result<Value, SettingsSaveError> {
+        let _permit = self.write_lane(environment).await;
+        let session = binding
+            .endpoint(&self.runtime, Some(&()))
+            .map_err(|_| SettingsSaveError::SessionChanged)?;
+        Self::send_settings_patch(&session, &patch, false).await
+    }
+
+    async fn save_scoped(
+        &self,
+        mut write: ScopedServerWrite,
+        binding: SessionBoundAction<()>,
+        toggle: Option<&(String, bool)>,
+    ) -> Result<(), SettingsSaveError> {
+        let mut lane = self.write_lane(&write.environment_id);
+        let original = binding
+            .endpoint(&self.runtime, Some(&()))
+            .map_err(|_| SettingsSaveError::SessionChanged)?;
+        let retry = toggle.and_then(|(key, value)| {
+            if write.patch.len() != 1
+                || write.patch.get(key).and_then(Value::as_bool) != Some(*value)
+                || original.grants_scope(AuthEnvironmentScope::SettingsWrite) != Some(true)
+            {
+                return None;
             }
-            match session.command::<WsServerUpdateSettingsRpc>(input).await {
-                Ok(saved) => serde_json::to_value(saved)
-                    .map_err(|_| SettingsSaveError::Failed(SAVE_FAILED.to_owned())),
-                Err(error) => Err(SettingsSaveError::Failed(match error.into_client_error() {
+            let client = self.runtime.client(&write.environment_id)?;
+            Some((client.serial(), key, *value))
+        });
+
+        let (permit, queued) = match futures::poll!(&mut lane) {
+            std::task::Poll::Ready(permit) => (permit, false),
+            std::task::Poll::Pending => (lane.await, true),
+        };
+        let _permit = permit;
+        let (session, reconnected) = match binding.endpoint(&self.runtime, Some(&())) {
+            Ok(session) => (session, false),
+            Err(_) => {
+                let Some((serial, key, value)) = retry.filter(|_| queued) else {
+                    return Err(SettingsSaveError::SessionChanged);
+                };
+                let (session, config) = self
+                    .runtime
+                    .wait_for_settings_reconnect(&write.environment_id, serial)
+                    .await
+                    .ok_or(SettingsSaveError::SessionChanged)?;
+                let previous = serde_json::to_value(&config.settings)
+                    .map_err(|_| SettingsSaveError::SessionChanged)?;
+                if !previous.get(key).is_some_and(Value::is_boolean)
+                    || config.managed_policy.as_ref().is_some_and(|policy| {
+                        super::inheritance::is_managed_setting_path(policy, key)
+                    })
+                {
+                    return Err(SettingsSaveError::SessionChanged);
+                }
+                write.patch = SettingsPatch::from_iter([(key.clone(), Value::Bool(value))]);
+                write.previous = Rc::new(previous);
+                (session, true)
+            }
+        };
+        let saved = Self::send_settings_patch(&session, &write.patch, reconnected).await?;
+        if !dropped_setting_keys(&write, &saved).is_empty() {
+            return Err(SettingsSaveError::Failed(DROPPED.into()));
+        }
+        Ok(())
+    }
+
+    async fn send_settings_patch(
+        session: &SessionEndpoint,
+        patch: &SettingsPatch,
+        reconnected: bool,
+    ) -> Result<Value, SettingsSaveError> {
+        let input = serde_json::from_value(json!({ "patch": patch })).map_err(|error| {
+            if reconnected {
+                SettingsSaveError::SessionChanged
+            } else {
+                SettingsSaveError::Failed(ClientError::from(error).to_string())
+            }
+        })?;
+        // The contract leaves `server.updateSettings` unguarded; the web checks the scopes
+        // the patch needs (`requiredScopesForServerSettingsPatch`) before sending.
+        let granted = required_scopes_for_server_settings_patch(patch)
+            .into_iter()
+            .all(|scope| session.grants_scope(scope) == Some(true));
+        if !granted || !session.available::<WsServerUpdateSettingsRpc>(&input) {
+            return Err(if reconnected {
+                SettingsSaveError::SessionChanged
+            } else {
+                SettingsSaveError::Failed(MISSING_PERMISSION.to_owned())
+            });
+        }
+        let saved = session
+            .command::<WsServerUpdateSettingsRpc>(input)
+            .await
+            .map_err(|error| {
+                SettingsSaveError::Failed(match error.into_client_error() {
                     ClientError::Rejected { message, detail } => {
                         crate::error::rejection_text(&message, detail.as_deref())
                     }
@@ -851,10 +896,102 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
                         MISSING_PERMISSION.to_owned()
                     }
                     _ => SAVE_FAILED.to_owned(),
-                })),
-            }
+                })
+            })?;
+        serde_json::to_value(saved).map_err(|_| SettingsSaveError::Failed(SAVE_FAILED.into()))
+    }
+}
+
+fn summarize_writes(
+    results: Vec<(String, Result<(), SettingsSaveError>)>,
+) -> SettingsUpdateOutcome {
+    let mut failed = Vec::new();
+    let mut saved = Vec::new();
+    let mut refused = Vec::new();
+    for (label, result) in results {
+        match result {
+            Ok(()) => saved.push(label),
+            Err(SettingsSaveError::Failed(message)) => failed.push((label, message)),
+            Err(SettingsSaveError::SessionChanged) => refused.push(label),
         }
-        .boxed_local()
+    }
+    if failed.is_empty() {
+        return SettingsUpdateOutcome {
+            failed: !refused.is_empty(),
+            toast: (!refused.is_empty()).then(|| SettingsToast {
+                error: false,
+                title: SettingsText::key("Connection or selection changed. Review and try again."),
+                description: Vec::new(),
+            }),
+            saved_environments: saved,
+        };
+    }
+    let mut description: Vec<SettingsText> = failed
+        .into_iter()
+        .map(|(label, message)| SettingsText {
+            key: "Could not save on {label}: {message}",
+            args: vec![("label", label), ("message", message)],
+        })
+        .collect();
+    if !refused.is_empty() {
+        description.push(SettingsText::with(
+            "Connection changed on {labels}. Review and try again.",
+            "labels",
+            refused.join(", "),
+        ));
+    }
+    if !saved.is_empty() {
+        description.push(SettingsText::with(
+            "Saved on {labels}.",
+            "labels",
+            saved.join(", "),
+        ));
+    }
+    SettingsUpdateOutcome {
+        failed: true,
+        toast: Some(SettingsToast {
+            error: true,
+            title: SettingsText::key(if saved.is_empty() {
+                "Setting not saved"
+            } else {
+                "Setting saved on some environments"
+            }),
+            description,
+        }),
+        saved_environments: saved,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_summary_names_failed_and_refused_environments_in_one_toast() {
+        let outcome = summarize_writes(vec![
+            (
+                "Office".into(),
+                Err(SettingsSaveError::Failed("Disk is full.".into())),
+            ),
+            ("Studio".into(), Err(SettingsSaveError::SessionChanged)),
+            ("Laptop".into(), Ok(())),
+        ]);
+        assert!(outcome.failed);
+        assert_eq!(outcome.saved_environments, ["Laptop"]);
+        let toast = outcome.toast.expect("combined outcome");
+        assert!(toast.error);
+        assert_eq!(
+            toast
+                .description
+                .iter()
+                .map(SettingsText::english)
+                .collect::<Vec<_>>(),
+            [
+                "Could not save on Office: Disk is full.",
+                "Connection changed on Studio. Review and try again.",
+                "Saved on Laptop.",
+            ],
+        );
     }
 }
 

@@ -17,6 +17,55 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         )
     }
 
+    /// A reconnect keeps its connection owner. Pairing again installs a new one, even if
+    /// the server reports the same environment ID.
+    pub(crate) async fn wait_for_settings_reconnect(
+        &self,
+        id: &EnvironmentId,
+        serial: u64,
+    ) -> Option<(SessionEndpoint, Rc<t3_contracts::server::ServerConfig>)> {
+        let mut changes = self.changes();
+        let wait = async {
+            loop {
+                {
+                    // Wait out any catalogue mutation before trusting the current owner.
+                    let _lease = self.inner.registry.lock().await;
+                    let client = self.client(id).filter(|client| client.serial() == serial)?;
+                    let state = client.state();
+                    match state.phase {
+                        Phase::Connected if state.desired => {
+                            // The driver installs the config before publishing its live endpoint.
+                            if let Some((generation, endpoint)) = client.live_store_endpoint()
+                                && let Some(environment) =
+                                    self.store().snapshot().environments.get(id)
+                                && environment.session == generation
+                                && let Some(config) = &environment.config
+                            {
+                                return Some((endpoint, config.clone()));
+                            }
+                        }
+                        Phase::Connecting | Phase::Backoff
+                            if state.desired && state.last_failure.is_none() => {}
+                        _ => return None,
+                    }
+                }
+                changes.next().await?;
+            }
+        };
+        match futures::future::select(
+            wait.boxed_local(),
+            self.inner.platform.sleep(
+                crate::connection::ESTABLISHMENT_TIMEOUT_MS
+                    + crate::connection::SESSION_LOSS_RETRY_DELAY_MS,
+            ),
+        )
+        .await
+        {
+            futures::future::Either::Left((result, _)) => result,
+            futures::future::Either::Right(_) => None,
+        }
+    }
+
     /// Reads the persisted global last-used PR merge method from local UI preferences.
     pub fn pull_request_merge_method(
         &self,
