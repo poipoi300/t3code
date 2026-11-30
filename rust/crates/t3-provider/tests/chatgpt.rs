@@ -254,7 +254,23 @@ async fn dynamic_pkce_login_verifies_identity_saves_original_registration_and_re
     let record = h.auth.access(None).await.unwrap();
     assert_eq!(record.access_token.expose(), "secret-access");
     assert!(!format!("{record:?}").contains("secret-access"));
-    let method = h.auth.methods().await.unwrap().pop().unwrap();
+    // The picker and "Continue as {email}" name the account from these methods.
+    let methods = h.auth.methods().await.unwrap();
+    let email = record.email.clone();
+    assert!(email.is_some(), "the fixture identity has an email");
+    for method in [&methods[0], methods.last().unwrap()] {
+        assert_eq!(
+            method
+                .account_email
+                .as_ref()
+                .and_then(Option::as_ref)
+                .map(|email| email.0.as_str()),
+            email.as_deref(),
+            "{}",
+            method.id.0
+        );
+    }
+    let method = methods.last().unwrap();
     assert_eq!(method.id.0, "chatgpt-profile:oaiapp_test");
     assert_eq!(method.can_remove, Some(false));
     let next = h

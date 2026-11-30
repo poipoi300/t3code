@@ -1015,15 +1015,32 @@ impl AuthBackend for ChatGptAuth {
             .or(saved.registrations.last_client_id.as_deref());
         let mut profiles = saved.registrations.profiles.clone();
         profiles.sort_by_key(|p| Some(p.client_id.as_str()) != current);
+        // Clients name the account to continue with from `accountEmail`.
+        let email = |p: &t3_contracts::provider_setup::ChatGptReconnectProfile| {
+            p.email.clone().flatten().filter(|s| !s.is_empty())
+        };
+        let current_email = profiles
+            .first()
+            .filter(|p| Some(p.client_id.as_str()) == current)
+            .and_then(email);
+        let mut default = json!({"id":"chatgpt","name":"Sign in with ChatGPT","description":current_email.as_ref().map(|s|format!("Reconnect {s}.")),"type":"agent"});
+        if let Some(address) = current_email {
+            default["accountEmail"] = json!(address);
+        }
         let mut methods = vec![
-            json!({"id":"chatgpt","name":"Sign in with ChatGPT","description":profiles.first().and_then(|p|p.email.as_ref()).and_then(Option::as_ref).map(|s|format!("Reconnect {s}.")),"type":"agent"}),
+            default,
             json!({"id":"chatgpt-change-account","name":"Use a different ChatGPT account","description":"Register a connection for another ChatGPT account.","type":"agent"}),
         ];
         for (index, profile) in profiles.into_iter().take(30).enumerate() {
+            let address = email(&profile);
             let label = profile
                 .connection_label
                 .unwrap_or_else(|| format!("Connection {}", index + 1));
-            methods.push(json!({"id":format!("chatgpt-profile:{}",profile.client_id),"canRemove":profile.subject.is_none() && !saved.sessions.sessions.iter().any(|s|s.client_id == profile.client_id),"name":format!("{} · {label}",profile.email.as_ref().and_then(Option::as_ref).map_or("ChatGPT account",String::as_str)),"description":"Reuse this account's original sign-in registration.","type":"agent"}));
+            let mut method = json!({"id":format!("chatgpt-profile:{}",profile.client_id),"canRemove":profile.subject.is_none() && !saved.sessions.sessions.iter().any(|s|s.client_id == profile.client_id),"name":format!("{} · {label}",address.as_deref().unwrap_or("ChatGPT account")),"description":"Reuse this account's original sign-in registration.","type":"agent"});
+            if let Some(address) = address {
+                method["accountEmail"] = json!(address);
+            }
+            methods.push(method);
         }
         serde_json::from_value(json!(methods)).map_err(crate::diagnostics::mapped(
             concat!(module_path!(), "::error"),
