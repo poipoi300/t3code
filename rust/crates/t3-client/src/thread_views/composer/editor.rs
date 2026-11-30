@@ -5,8 +5,9 @@ use super::super::{
     text_scan::Utf16Offsets,
 };
 use crate::view_logic::context_references::collect_references;
+pub use document::shown_references;
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 use t3_shared::composer_context_references::sanitize_label;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -991,34 +992,39 @@ fn atom_node(
         }
     })
 }
+/// The inline nodes of one line. `mask` is the marker the line may hold for something already
+/// taken out of it, which no atom here can contain.
 fn inline_content(
     source: &str,
     styling: bool,
     skill: &impl Fn(&str) -> Option<(String, Option<String>)>,
     model: &impl Fn(&str, &str) -> bool,
+    mask: Option<char>,
 ) -> Vec<Value> {
-    let atoms = document::collect_atoms(source);
+    let atoms = document::line_atoms(source);
     let offsets = Utf16Offsets::new(source);
     let mut nodes = vec![];
     let mut masked = String::new();
     let mut from = 0;
-    let mut sentinel = '\u{fffc}';
-    if source.contains(sentinel) {
-        sentinel = unused_chars(source).next().unwrap_or('\u{fffc}');
-    }
-    for atom in atoms {
-        let Some(node) = atom_node(&atom, skill, model) else {
-            continue;
-        };
-        let (Some(start), Some(end)) =
-            (offsets.byte(atom.range.start), offsets.byte(atom.range.end))
-        else {
-            continue;
-        };
-        masked.push_str(&source[from..start]);
-        masked.push(sentinel);
-        from = end;
-        nodes.push(node);
+    let sentinel = document::unused_marker(source);
+    if let Some(sentinel) = sentinel {
+        for atom in atoms {
+            if mask.is_some_and(|mask| atom.source.contains(mask)) {
+                continue;
+            }
+            let Some(node) = atom_node(&atom, skill, model) else {
+                continue;
+            };
+            let (Some(start), Some(end)) =
+                (offsets.byte(atom.range.start), offsets.byte(atom.range.end))
+            else {
+                continue;
+            };
+            masked.push_str(&source[from..start]);
+            masked.push(sentinel);
+            from = end;
+            nodes.push(node);
+        }
     }
     masked.push_str(&source[from..]);
     let mut atoms = nodes.into_iter();
@@ -1032,7 +1038,11 @@ fn inline_content(
         }]
     };
     for span in spans {
-        for (i, piece) in span.text.split(sentinel).enumerate() {
+        let pieces: Vec<_> = match sentinel {
+            Some(sentinel) => span.text.split(sentinel).collect(),
+            None => vec![span.text.as_str()],
+        };
+        for (i, piece) in pieces.into_iter().enumerate() {
             if i > 0
                 && let Some(mut node) = atoms.next()
             {
@@ -1071,83 +1081,17 @@ pub fn build_document(
     skill: impl Fn(&str) -> Option<(String, Option<String>)>,
     model: impl Fn(&str, &str) -> bool,
 ) -> Value {
-    if !options.literal && options.literal_length > 0 {
-        let boundary = (0..=options.literal_length.min(utf16_len(source)))
-            .rev()
-            .find_map(|position| utf16_byte_offset(source, position))
-            .unwrap_or(0);
-        let (literal, remainder) = source.split_at(boundary);
-        let (head, tail) = remainder
-            .split_once('\n')
-            .map_or((remainder, None), |(head, tail)| (head, Some(tail)));
-        let mut content = vec![];
-        if !literal.is_empty() {
-            content.push(text_node(literal, &[]));
-        }
-        content.extend(inline_content(head, options.styling, &skill, &model));
-        let mut blocks = vec![json!({"type":"paragraph","content":content})];
-        if let Some(tail) = tail {
-            let rest = build_document(
-                tail,
-                BuildOptions {
-                    literal_length: 0,
-                    ..options
-                },
-                skill,
-                model,
-            );
-            blocks.extend_from_slice(children(&rest));
-        }
-        return json!({"type":"doc","content":blocks});
-    }
     if options.literal {
-        return build_blocks(source, options, &skill, &model);
+        return build_blocks(source, options, &skill, &model, None);
     }
-    // Formulas and atoms that span lines are masked from the line parser, once, as on the web.
-    let math = document::math_ranges(source);
-    let offsets = Utf16Offsets::new(source);
-    let mut masks: Vec<_> = math
-        .iter()
-        .map(|&(start, end)| (start, end, None))
-        .collect();
-    // Where the last masked atom ends.
-    let mut taken = 0;
-    for atom in document::collect_atoms(source)
-        .into_iter()
-        .filter(|atom| atom.source.contains('\n'))
-    {
-        if let (Some(start), Some(end), Some(node)) = (
-            offsets.byte(atom.range.start),
-            offsets.byte(atom.range.end),
-            atom_node(&atom, &skill, &model),
-        ) && start >= taken
-            && math
-                .get(math.partition_point(|formula| formula.1 <= start))
-                .is_none_or(|formula| formula.0 >= end)
-        {
-            masks.push((start, end, Some(node)));
-            taken = end;
-        }
-    }
-    if masks.is_empty() {
-        return build_blocks(source, options, &skill, &model);
-    }
-    masks.sort_by_key(|(start, _, _)| *start);
-    let mut available = unused_chars(source);
-    let mut replacements = HashMap::new();
-    let mut masked = String::new();
-    let mut from = 0;
-    for (start, end, node) in masks {
-        let Some(marker) = available.next() else {
-            break;
-        };
-        masked.push_str(&source[from..start]);
-        masked.push(marker);
-        replacements.insert(marker, (&source[start..end], node));
-        from = end;
-    }
-    masked.push_str(&source[from..]);
-    if replacements.is_empty() {
+    // The leading characters a paste keeps as written: nothing in them is read.
+    let boundary = (0..=options.literal_length.min(utf16_len(source)))
+        .rev()
+        .find_map(|position| utf16_byte_offset(source, position))
+        .unwrap_or(0);
+    let (literal, remainder) = source.split_at(boundary);
+    // With no character left to mask with, the text is shown as it is written.
+    let Some(masked) = document::mask(remainder) else {
         return build_blocks(
             source,
             BuildOptions {
@@ -1156,85 +1100,132 @@ pub fn build_document(
             },
             &skill,
             &model,
+            None,
         );
+    };
+    let marker = (!masked.masks.is_empty()).then_some(masked.marker);
+    let mut masks = restore_all(remainder, &masked, &skill, &model);
+    // After literal characters, the rest of their line is inline text whatever it starts with.
+    let (first, rest) = if options.literal_length > 0 {
+        match masked.text.split_once('\n') {
+            Some((head, tail)) => (Some(head), Some(tail)),
+            None => (Some(masked.text.as_str()), None),
+        }
+    } else {
+        (None, Some(masked.text.as_str()))
+    };
+    // Restored in the order of the source: the first line before the blocks that follow it.
+    let first = first.map(|head| {
+        let content = inline_content(head, options.styling, &skill, &model, marker);
+        let mut paragraph = json!({"type":"paragraph","content":content});
+        restore(&mut paragraph, masked.marker, &mut masks, false);
+        if let Some(content) = paragraph["content"].as_array_mut()
+            && !literal.is_empty()
+        {
+            content.insert(0, text_node(literal, &[]));
+        }
+        paragraph
+    });
+    let mut document = match rest {
+        Some(rest) => build_blocks(rest, options, &skill, &model, marker),
+        None => json!({"type":"doc","content":[]}),
+    };
+    if marker.is_some() {
+        restore(&mut document, masked.marker, &mut masks, false);
     }
-    let mut document = build_blocks(&masked, options, &skill, &model);
-    restore(&mut document, &replacements, false);
+    if let Some(first) = first
+        && let Some(blocks) = document["content"].as_array_mut()
+    {
+        blocks.insert(0, first);
+    }
     document
 }
-/// Characters `source` does not hold, to stand for what is masked out of it.
-fn unused_chars(source: &str) -> impl Iterator<Item = char> {
-    let used: HashSet<char> = source.chars().filter(|ch| *ch >= '\u{e000}').collect();
-    (0xe000..=0x10ffff)
-        .filter_map(char::from_u32)
-        .filter(move |candidate| !used.contains(candidate))
+/// What each marker stands for, in order: the source, and the node an atom shows as.
+fn restore_all<'a>(
+    source: &'a str,
+    masked: &'a document::Masked,
+    skill: &'a impl Fn(&str) -> Option<(String, Option<String>)>,
+    model: &'a impl Fn(&str, &str) -> bool,
+) -> impl Iterator<Item = (&'a str, Option<Value>)> {
+    masked.masks.iter().map(move |mask| {
+        let node = mask
+            .atom
+            .as_ref()
+            .and_then(|atom| atom_node(atom, skill, model));
+        (&source[mask.start..mask.end], node)
+    })
 }
-/// Puts the masked source (or the atom it was) back for each marker.
-fn restore(node: &mut Value, replacements: &HashMap<char, (&str, Option<Value>)>, code: bool) {
+/// Puts what was masked back for each marker, walking the tree in the order of the source: a code
+/// block's language comes before its content, and a node's own attributes are never read, since
+/// what they decode may hold the marker.
+fn restore<'a>(
+    node: &mut Value,
+    marker: char,
+    masks: &mut impl Iterator<Item = (&'a str, Option<Value>)>,
+    code: bool,
+) {
     let code = code || name(node) == "codeBlock";
-    let marked = |text: &str| text.chars().any(|ch| replacements.contains_key(&ch));
-    match node {
-        Value::String(text) => {
-            if marked(text) {
-                let mut restored = String::with_capacity(text.len());
-                for ch in text.chars() {
-                    match replacements.get(&ch) {
-                        Some((source, _)) => restored.push_str(source),
-                        None => restored.push(ch),
-                    }
-                }
-                *text = restored;
+    if let Some(language) = node
+        .pointer_mut("/attrs/language")
+        .filter(|language| language.as_str().is_some_and(|text| text.contains(marker)))
+    {
+        let mut restored = String::new();
+        for (index, piece) in language
+            .as_str()
+            .unwrap_or_default()
+            .split(marker)
+            .enumerate()
+        {
+            if index > 0
+                && let Some((source, _)) = masks.next()
+            {
+                restored.push_str(source);
             }
+            restored.push_str(piece);
         }
-        Value::Array(values) => {
-            let mut expanded = Vec::with_capacity(values.len());
-            for mut value in std::mem::take(values) {
-                if name(&value) == "text" && value["text"].as_str().is_some_and(marked) {
-                    // The node without its text, which each piece copies instead of the whole.
-                    let text = value["text"].take();
-                    let text = text.as_str().unwrap_or_default();
-                    let piece = |part: &str| {
-                        let mut node = value.clone();
-                        node["text"] = json!(part);
-                        node
-                    };
-                    let mut from = 0;
-                    for (at, ch) in text.char_indices() {
-                        let Some((formula, replacement)) = replacements.get(&ch) else {
-                            continue;
-                        };
-                        if from < at {
-                            expanded.push(piece(&text[from..at]));
-                        }
-                        expanded.push(match replacement.as_ref().filter(|_| !code) {
-                            Some(atom) => {
-                                let mut node = atom.clone();
-                                if let Some(marks) = value.get("marks") {
-                                    node["marks"] = marks.clone();
-                                }
-                                node
-                            }
-                            None => piece(formula),
-                        });
-                        from = at + ch.len_utf8();
-                    }
-                    if from < text.len() {
-                        expanded.push(piece(&text[from..]));
-                    }
-                    continue;
-                }
-                restore(&mut value, replacements, code);
-                expanded.push(value);
-            }
-            *values = expanded;
-        }
-        Value::Object(values) => {
-            for value in values.values_mut() {
-                restore(value, replacements, code);
-            }
-        }
-        _ => {}
+        *language = restored.into();
     }
+    let Some(content) = node.get_mut("content").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut expanded = Vec::with_capacity(content.len());
+    for mut child in std::mem::take(content) {
+        if name(&child) == "text"
+            && child["text"]
+                .as_str()
+                .is_some_and(|text| text.contains(marker))
+        {
+            // The node without its text, which each piece copies instead of the whole.
+            let text = child["text"].take();
+            let piece = |part: &str| {
+                let mut node = child.clone();
+                node["text"] = json!(part);
+                node
+            };
+            for (index, part) in text.as_str().unwrap_or_default().split(marker).enumerate() {
+                if index > 0
+                    && let Some((source, atom)) = masks.next()
+                {
+                    expanded.push(match atom.filter(|_| !code) {
+                        Some(mut node) => {
+                            if let Some(marks) = child.get("marks") {
+                                node["marks"] = marks.clone();
+                            }
+                            node
+                        }
+                        None => piece(source),
+                    });
+                }
+                if !part.is_empty() {
+                    expanded.push(piece(part));
+                }
+            }
+            continue;
+        }
+        restore(&mut child, marker, masks, code);
+        expanded.push(child);
+    }
+    *content = expanded;
 }
 /// The tree of source with nothing left to mask.
 fn build_blocks(
@@ -1242,6 +1233,7 @@ fn build_blocks(
     options: BuildOptions,
     skill: &impl Fn(&str) -> Option<(String, Option<String>)>,
     model: &impl Fn(&str, &str) -> bool,
+    mask: Option<char>,
 ) -> Value {
     let parsed = Document::parse(
         source,
@@ -1261,7 +1253,7 @@ fn build_blocks(
                     vec![text_node(text, &[])]
                 }
             } else {
-                inline_content(text, options.styling, skill, model)
+                inline_content(text, options.styling, skill, model, mask)
             }
         };
         match &block.kind {

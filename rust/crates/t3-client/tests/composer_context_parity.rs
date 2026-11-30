@@ -13,9 +13,9 @@ use t3_client::{
     thread_views::{
         composer::{
             context_records::{outgoing_message_context, rewrite_references},
-            editor::{BuildOptions, build_document, serialize_document},
+            editor::{BuildOptions, build_document, serialize_document, shown_references},
         },
-        document::{collapse_cursor, expand_cursor},
+        document::{AtomKind, collapse_cursor, collect_atoms, expand_cursor},
     },
     types::{EnvironmentId, ThreadId, ThreadKey},
     view_logic::{
@@ -165,4 +165,155 @@ fn an_answer_is_projected_for_the_same_references() {
         project("[a[b](t3-context://v1/thread/thread_a)"),
         "[a b](t3-thread://v2/env/a)"
     );
+}
+
+fn round_trips(text: &str) {
+    assert_eq!(serialize_document(&build(text, true)).value, text);
+}
+
+/// Thousands of formulas run past the private use area: no marker may be a character that text,
+/// chips or spacing can hold.
+#[test]
+fn every_formula_of_thousands_is_kept() {
+    let built = |text: &str| {
+        build_document(
+            text,
+            BuildOptions::default(),
+            |name| Some((name.into(), None)),
+            |_, _| true,
+        )
+    };
+    let last = |count: usize, document: &Value| {
+        let content = document["content"][0]["content"].as_array().unwrap();
+        content[content.len() - count..].to_vec()
+    };
+    for tail in ["$secret_formula$coding ", "$x$@README.md ", "$y$ $coding "] {
+        let alone = built(&format!("$a$ {tail}"));
+        let nodes = alone["content"][0]["content"].as_array().unwrap().len() - 2;
+        // The old markers reached the rial sign at formula 7,677 and U+FEFF at 7,936.
+        for count in [7_676, 7_935, 8_500] {
+            let text = format!("{}{tail}", "$a$ ".repeat(count));
+            let document = built(&text);
+            assert_eq!(serialize_document(&document).value, text, "{count} {tail}");
+            assert_eq!(
+                last(nodes, &document),
+                last(nodes, &alone),
+                "{count} {tail}"
+            );
+        }
+    }
+}
+
+#[test]
+fn private_use_characters_in_the_text_stay_as_written() {
+    let area: String = ('\u{e000}'..='\u{f8ff}').collect();
+    for extra in ['\u{fffc}', '\u{e000}'] {
+        let text = format!("{extra}{area}\u{fffc} $a$ [x](t3-context://v1/terminal/a) $b$");
+        round_trips(&text);
+        assert_eq!(chips_of(&text), ["[x](t3-context://v1/terminal/a)"]);
+    }
+    // Percent-encoded markers in a path stay in the chip, and count for nothing.
+    round_trips("$a$ [\u{fffc}.md](dir/%EF%BF%BC.md) $b$ \n```x$c$\n$d$\n```");
+}
+
+const CHIP: &str = "[Chip](t3-context://v1/terminal/terminal_1)";
+
+/// A reference in a formula or a code block is text: the caret keeps its place in it.
+#[test]
+fn a_reference_that_is_text_does_not_move_the_caret() {
+    let citation = "[Assistant quote](t3-citation://v1/e/t/m?text=q&start=0&end=1&prefix=&suffix=)";
+    for link in [CHIP, citation] {
+        for text in [
+            format!(r"\({link}\) tail"),
+            format!(r"\[{link}\] tail"),
+            format!("```math\n{link}\n``` tail"),
+            format!("```\n{link}\n```\ntail"),
+            format!("~~~ts\n @src/a.ts {link}\n"),
+        ] {
+            assert!(chips_of(&text).is_empty(), "{text}");
+            for cursor in 0..=text.encode_utf16().count() {
+                let there = expand_cursor(&text, collapse_cursor(&text, cursor, false), false);
+                assert_eq!(there, cursor, "{text}");
+            }
+        }
+    }
+    // Half in a formula is no chip either.
+    assert!(chips_of(&format!(r"[\(a](t3-context://v1/terminal/a)\) {CHIP}")) == [CHIP]);
+}
+
+/// What the editor shows as chips, what a question's answer projects and what the cursor mapping
+/// collapses are the same references.
+#[test]
+fn every_reader_agrees_on_which_references_are_chips() {
+    let parts = [
+        CHIP,
+        "![p](t3-context://v1/image/image_1)",
+        "$",
+        "$$",
+        "\\(",
+        "\\)",
+        "\\[",
+        "\\]",
+        "`",
+        "```",
+        "~~~",
+        "math",
+        "\n",
+        " ",
+        "- ",
+        "> ",
+        "# ",
+        "**",
+        "_",
+        "[",
+        "]",
+        "(",
+        ")",
+        "a",
+        "](t3-context://v1/",
+        "@\"",
+        "\"",
+        "\\",
+        "[a](dir/a) ",
+        "http://",
+    ];
+    let mut seed = 11_u64;
+    let mut random = move |n: usize| {
+        seed = seed * 48_271 % 2_147_483_647;
+        seed as usize % n
+    };
+    let mut chips_seen = 0;
+    for _ in 0..20_000 {
+        let text: String = (0..1 + random(14))
+            .map(|_| parts[random(parts.len())])
+            .collect();
+        let all: Vec<_> = collect_references(&text)
+            .into_iter()
+            .map(|found| &text[found.start..found.end])
+            .collect();
+        for styled in [true, false] {
+            let mut shown = Vec::new();
+            chips(&build(&text, styled), &mut shown);
+            let listed: Vec<_> = shown_references(&text, styled)
+                .into_iter()
+                .map(|found| text[found.start..found.end].to_owned())
+                .collect();
+            assert_eq!(shown, listed, "{text:?} styled {styled}");
+            chips_seen += shown.len();
+            assert!(
+                listed.iter().all(|found| all.contains(&found.as_str())),
+                "{text:?}"
+            );
+        }
+        let mut shown = Vec::new();
+        chips(&build(&text, true), &mut shown);
+        let collapsed: Vec<_> = collect_atoms(&text)
+            .into_iter()
+            .filter(|atom| atom.kind == AtomKind::ContextReference)
+            .map(|atom| atom.source)
+            .collect();
+        assert_eq!(shown, collapsed, "{text:?}");
+    }
+    // Enough of the inputs hold a chip for the comparison to mean something.
+    assert!(chips_seen > 5_000, "{chips_seen}");
 }

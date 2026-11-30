@@ -7,7 +7,10 @@ use super::{
 };
 use std::borrow::Cow;
 
+mod mask;
 mod math;
+pub use mask::shown_references;
+pub(crate) use mask::{Masked, mask, unused_marker};
 
 pub fn utf16_len(value: &str) -> usize {
     value.encode_utf16().count()
@@ -461,8 +464,10 @@ fn overlaps(ranges: &[Atom], atom: AtomRange) -> bool {
         .get(index)
         .is_some_and(|range| range.range.start < atom.end)
 }
-pub fn collect_atoms(text: &str) -> Vec<Atom> {
-    let citations: Vec<Atom> = super::composer::citations::collect(text)
+/// The citations and context references of `text`, in order and apart from each other: a
+/// reference written inside a citation's href is part of the citation, as in the web's segments.
+fn link_atoms(text: &str) -> Vec<Atom> {
+    let mut atoms: Vec<Atom> = super::composer::citations::collect(text)
         .into_iter()
         .map(|citation| Atom {
             range: citation.range,
@@ -471,13 +476,12 @@ pub fn collect_atoms(text: &str) -> Vec<Atom> {
             source: citation.source,
         })
         .collect();
-    let mut references = Vec::new();
     let mut previous = 0;
     let mut units = 0;
     for reference in crate::view_logic::context_references::collect_references(text) {
         units += utf16_len(&text[previous..reference.start]);
         let end = units + utf16_len(&text[reference.start..reference.end]);
-        references.push(Atom {
+        atoms.push(Atom {
             range: AtomRange { start: units, end },
             kind: AtomKind::ContextReference,
             value: reference.context_id.into(),
@@ -486,13 +490,7 @@ pub fn collect_atoms(text: &str) -> Vec<Atom> {
         previous = reference.end;
         units = end;
     }
-    let mut atoms = collect_inline_atoms(text, &references);
-    atoms.retain(|atom| !overlaps(&citations, atom.range) && !overlaps(&references, atom.range));
-    atoms.extend(citations);
-    atoms.extend(references);
     atoms.sort_by_key(|atom| atom.range.start);
-    // A reference written inside a citation's href is part of the citation: as the web's
-    // segments, an atom that starts inside the one before it is not one.
     let mut end = 0;
     atoms.retain(|atom| {
         let apart = atom.range.start >= end;
@@ -502,6 +500,45 @@ pub fn collect_atoms(text: &str) -> Vec<Atom> {
         apart
     });
     atoms
+}
+/// The tokens of a whole composer source, as `splitPromptIntoComposerSegments` finds them,
+/// except that a citation or reference written in a formula or a code block is text, as the
+/// editor shows it.
+pub fn collect_atoms(text: &str) -> Vec<Atom> {
+    let links = link_atoms(text);
+    let mut atoms = collect_inline_atoms(text, &links);
+    atoms.retain(|atom| !overlaps(&links, atom.range));
+    atoms.extend(links);
+    atoms.sort_by_key(|atom| atom.range.start);
+    hide(text, &mut atoms, |atom| {
+        matches!(atom.kind, AtomKind::Citation | AtomKind::ContextReference)
+    });
+    atoms
+}
+/// Drops the atoms `hidden` names that a formula or a code block holds.
+fn hide(text: &str, atoms: &mut Vec<Atom>, hidden: impl Fn(&Atom) -> bool) {
+    if !atoms.iter().any(&hidden) {
+        return;
+    }
+    let ranges = mask::hidden_ranges(text);
+    atoms.retain(|atom| {
+        let index = ranges.partition_point(|range| range.end <= atom.range.start);
+        !hidden(atom)
+            || ranges
+                .get(index)
+                .is_none_or(|range| range.start >= atom.range.end)
+    });
+}
+/// What the cursor steps over as one: the chips the editor shows, none of them in a code block.
+fn chip_ranges(text: &str) -> Vec<AtomRange> {
+    let mut atoms = collect_atoms(text);
+    hide(text, &mut atoms, |_| true);
+    atoms.into_iter().map(|atom| atom.range).collect()
+}
+/// The mentions, skills and models of one stretch the line parser reads. Citations and context
+/// references are not looked for: the whole source says where those are, and masks them first.
+pub(crate) fn line_atoms(text: &str) -> Vec<Atom> {
+    collect_inline_atoms(text, &[])
 }
 pub fn selection_touches_mention_boundary(text: &str, selection: Selection) -> bool {
     if selection.collapsed() {
@@ -534,7 +571,7 @@ pub fn expand_cursor(text: &str, cursor: usize, literal: bool) -> usize {
     }
     let mut source = 0;
     let mut flat = 0;
-    for atom in atom_ranges(text) {
+    for atom in chip_ranges(text) {
         let plain = atom.start - source;
         if cursor <= flat + plain {
             return source + cursor - flat;
@@ -555,7 +592,7 @@ pub fn collapse_cursor(text: &str, cursor: usize, literal: bool) -> usize {
         return cursor;
     }
     let mut removed = 0;
-    for atom in atom_ranges(text) {
+    for atom in chip_ranges(text) {
         if cursor <= atom.start {
             break;
         }
