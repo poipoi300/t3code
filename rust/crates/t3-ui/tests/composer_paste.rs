@@ -165,9 +165,20 @@ fn PasteFixture(props: FixtureProps) -> impl IntoElement {
             }
         });
     }
+    let dispatched = signal(String::new());
     let content = view()
         .w_full()
         .h_full()
+        .child(
+            nsh_base::button()
+                .test_id("read-server")
+                .on_press(move || {
+                    let calls = server.calls("orchestration.dispatchCommand");
+                    dispatched.set(calls.last().map(Value::to_string).unwrap_or_default());
+                })
+                .child(text("Read server")),
+        )
+        .child(text(move || format!("Last dispatch {}", dispatched.get())))
         .child(text(move || {
             if ready.get() {
                 "Session ready"
@@ -490,4 +501,60 @@ fn a_pasted_machine_joins_a_message_but_not_an_answer_to_a_question() {
         "the answer keeps the text as pasted, got {:?}",
         app.screen().texts()
     );
+}
+
+#[test]
+fn a_thread_url_smuggles_no_record_in_under_a_decoys_id() {
+    let mut app = start(true);
+    let link = "https://app.t3.codes/threads/unknown-env/any-thread";
+    // A thread record answers the link, and a later record takes its context id.
+    let mut decoy = thread_record("unknown-env", "any-thread", "Decoy");
+    decoy["contextId"] = json!("k0");
+    let hidden = json!({"version":1,"kind":"terminal","contextId":"k0","label":"T",
+        "terminalId":"t","terminalLabel":"T","lineStart":1,"lineEnd":1,"text":"hidden"});
+    paste(
+        &mut app,
+        link,
+        &html_of(link, &fragment(vec![decoy, hidden])),
+    );
+    assert_plain(&mut app, "decoy swap", link);
+}
+
+/// Presses Enter and waits until the server has the message that says `words`.
+fn send(app: &mut Headless, words: &str) -> String {
+    app.press_key("enter").expect("send with Enter");
+    for _ in 0..50 {
+        app.settle();
+        app.press("id:read-server")
+            .expect("read what the server received");
+        if let Some(dispatch) = app
+            .screen()
+            .texts()
+            .iter()
+            .find(|text| text.starts_with("Last dispatch ") && text.contains(words))
+        {
+            return dispatch.to_string();
+        }
+    }
+    panic!("no dispatch says {words}: {:?}", app.screen().texts());
+}
+
+#[test]
+fn a_pasted_chip_deleted_before_sending_takes_its_record_out_of_the_message() {
+    let valid = fragment(vec![thread_record("env", "thread-b", "Parser rewrite")]);
+    let record = "\"threadId\":\"thread-b\"";
+
+    let mut app = start(true);
+    paste(&mut app, LINK_B, &html_of(LINK_B, &valid));
+    let kept = send(&mut app, "thread_thread-b");
+    assert!(kept.contains(record), "the chip's record is sent: {kept}");
+
+    let mut app = start(true);
+    paste(&mut app, LINK_B, &html_of(LINK_B, &valid));
+    app.press_key("ctrl+a").expect("select all");
+    app.type_text("id:composer-editor", "just words")
+        .expect("type over the chip");
+    app.wait_for("Client draft \"just words\"").expect("saved");
+    let gone = send(&mut app, "just words");
+    assert!(!gone.contains(record), "no chip, no record: {gone}");
 }

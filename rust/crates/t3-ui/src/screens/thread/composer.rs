@@ -607,7 +607,12 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
                     let document = document.borrow();
                     document["draftsByThreadKey"][&id].clone()
                 };
-                match context_records::outgoing_message_context(&draft, &options.attachments) {
+                match context_records::outgoing_message_context(
+                    &draft,
+                    &snapshot.value,
+                    mode.get_untracked() == EditorMode::Rich,
+                    &options.attachments,
+                ) {
                     Ok(context) => options.context = context,
                     Err(error) => {
                         validation.set(Some(Text::content(error.to_string())));

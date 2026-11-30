@@ -11,7 +11,8 @@ use t3_client::{
     composition::ClientRuntime,
     navigation::palette_service::clipboard_html,
     thread_views::composer::{
-        context_records::outgoing_message_context, draft_service::ComposerDraftService,
+        context_records::{draft_chip_records, outgoing_message_context},
+        draft_service::ComposerDraftService,
     },
     types::{EnvironmentId, ThreadId, ThreadKey},
     view_logic::context_references::collect_references,
@@ -68,7 +69,16 @@ impl Fixture {
 
     /// The draft can still be sent: no two of its records share an id.
     fn assert_sendable(&self) {
-        outgoing_message_context(&self.draft(), &[]).unwrap();
+        // A prompt naming everything the draft holds, so all of it is checked.
+        let draft = self.draft();
+        let prompt = draft_chip_records(&draft)
+            .unwrap()
+            .values()
+            .map(|record| reference(record.kind(), &record.context_id().0))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let sent = outgoing_message_context(&draft, &prompt, true, &[]).unwrap();
+        assert!(sent.is_some(), "{draft}");
     }
 }
 

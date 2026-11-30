@@ -239,12 +239,26 @@ fn outgoing_context_preserves_source_order_binds_attachments_and_uses_contract_l
         DraftAttachment::decode(json!({"type":"image","id":"shot","name":"shot.png","mimeType":"image/png","sizeBytes":3,"previewUri":"data:image/png;base64,AQID","dataUrl":"data:image/png;base64,AQID"})).unwrap(),
         DraftAttachment::decode(json!({"type":"file","id":"file","name":"answer.txt","mimeType":"text/plain","sizeBytes":4,"fileUri":"opaque","uploadedAttachmentId":"uploaded-file","uploadEnvironmentId":"env"})).unwrap(),
     ];
-    let context = serde_json::to_value(
-        outgoing_message_context(&captured, &attachments)
-            .unwrap()
-            .unwrap(),
-    )
-    .unwrap();
+    // Only what a chip of the prompt shows goes with it.
+    let environments = (0..=t3_contracts::composer_context::COMPOSER_CONTEXT_MAX_RECORDS)
+        .map(|index| format!("[E](t3-context://v1/environment/environment_e{index})"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let prompt = [
+        ("terminal", "terminal_z"),
+        ("terminal", "terminal_a"),
+        ("terminal", "terminal_empty"),
+        ("review-comment", "review-comment_review"),
+        ("thread", "thread_other"),
+        ("environment", "environment_peer"),
+        ("preview-annotation", "preview-annotation_shot"),
+    ]
+    .map(|(kind, id)| format!("[Chip](t3-context://v1/{kind}/{id})"))
+    .join(" ");
+    let send = |captured: &serde_json::Value, attachments: &[DraftAttachment]| {
+        outgoing_message_context(captured, &prompt, true, attachments)
+    };
+    let context = serde_json::to_value(send(&captured, &attachments).unwrap().unwrap()).unwrap();
     let records = context["records"].as_array().unwrap();
     assert_eq!(
         records
@@ -267,18 +281,18 @@ fn outgoing_context_preserves_source_order_binds_attachments_and_uses_contract_l
     assert_eq!(records[6]["screenshotContextId"], "image_shot");
     assert_eq!(records[7]["attachmentId"], "shot");
     assert_eq!(records[8]["attachmentId"], "file");
-    let unbound =
-        serde_json::to_value(outgoing_message_context(&captured, &[]).unwrap().unwrap()).unwrap();
+    let unbound = serde_json::to_value(send(&captured, &[]).unwrap().unwrap()).unwrap();
     assert!(unbound["records"][6].get("screenshotContextId").is_none());
-    assert!(outgoing_message_context(&json!({}), &[]).unwrap().is_none());
+    assert!(send(&json!({}), &[]).unwrap().is_none());
     let duplicate = captured["threadContexts"][0].clone();
     captured["threadContexts"]
         .as_array_mut()
         .unwrap()
         .push(duplicate);
-    assert!(outgoing_message_context(&captured, &[]).is_err());
+    assert!(send(&captured, &[]).is_err());
     let records = (0..=t3_contracts::composer_context::COMPOSER_CONTEXT_MAX_RECORDS).map(|index| json!({"version":1,"kind":"environment","contextId":format!("environment_e{index}"),"label":"Environment","environmentId":format!("e{index}")})).collect::<Vec<_>>();
-    assert!(outgoing_message_context(&json!({"environmentContexts":records}), &[]).is_err());
+    let over = json!({"environmentContexts":records});
+    assert!(outgoing_message_context(&over, &environments, true, &[]).is_err());
 }
 
 #[test]

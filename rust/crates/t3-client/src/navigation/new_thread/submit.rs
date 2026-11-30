@@ -103,8 +103,11 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
                 environment_id: Some(key.environment.clone()),
             })?
             .draft_attachments()?;
+        // The new thread's editor is never in rich mode.
         let context = crate::thread_views::composer::context_records::outgoing_message_context(
             &saved["draftsByThreadKey"][id],
+            &authority.prompt,
+            false,
             &attachments,
         )?;
         let send = self

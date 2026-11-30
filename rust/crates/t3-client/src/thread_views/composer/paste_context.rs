@@ -7,7 +7,8 @@
 //!
 //! The HTML is untrusted: any page can set that attribute. The scan below is linear and makes no
 //! tree, the decoded fragment is bounded before it is parsed, and only the records the pasted
-//! text itself refers to are kept.
+//! text itself refers to, each by its own kind, are kept: a record no chip shows must never
+//! travel with the message.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -43,19 +44,22 @@ pub const PASTED_ANNOTATION_MARKS_MAX: u64 = 1_000;
 pub const PASTED_MARKS_MAX: u64 = 4_000;
 /// An environment, thread or item id, in UTF-16 code units.
 const PASTED_ID_MAX_CHARS: usize = 4_096;
-/// Objects, arrays and their members in the fragment's JSON. Two hundred full records stay under
-/// it; it bounds what parsing the fields a record does not have can build.
-const FRAGMENT_MAX_VALUES: usize = 500_000;
+/// How deep the fragment's JSON may nest. The deepest record the contract describes takes six
+/// levels, counting the fragment and its records array.
+const FRAGMENT_MAX_DEPTH: usize = 16;
+/// What the fragment's JSON may cost: an object 4, an array 2, a further member 1, about what
+/// each takes to build. Two hundred full records stay under it.
+const FRAGMENT_MAX_COST: usize = 1_000_000;
 
 /// Why a fragment was not used. The text it came with is still pasted, as text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FragmentRefusal {
-    /// The HTML, the attribute, the decoded JSON, or a count or length in a record is past its
-    /// limit.
+    /// The HTML, the attribute, the decoded JSON, its depth or cost, or a count or length in a
+    /// record is past its limit.
     TooLarge,
     /// A bad percent escape, bytes that are not UTF-8, JSON that does not parse, a record count
-    /// past `COMPOSER_CONTEXT_MAX_RECORDS`, a shape the contract does not accept, or a pull
-    /// request whose URL is not HTTPS.
+    /// past `COMPOSER_CONTEXT_MAX_RECORDS`, a shape the contract does not accept, two records
+    /// under one context id, or a pull request whose URL is not HTTPS.
     Malformed,
 }
 
@@ -236,11 +240,11 @@ fn percent_decode(encoded: &str, max_units: usize) -> Result<String, FragmentRef
     String::from_utf8(decoded).map_err(|_| FragmentRefusal::Malformed)
 }
 
-/// Whether `json` holds more than `limit` openers and separators outside its strings. Every value
-/// inside a container follows one, so this bounds what parsing builds, in one pass over the bytes.
-fn too_many_values(json: &str, limit: usize) -> bool {
+/// Whether `json` nests past `FRAGMENT_MAX_DEPTH` or costs more than `FRAGMENT_MAX_COST`, in
+/// one pass over the bytes outside its strings.
+fn too_complex(json: &str) -> bool {
     let mut bytes = json.bytes();
-    let mut values = 0;
+    let (mut depth, mut cost) = (0_usize, 0_usize);
     while let Some(byte) = bytes.next() {
         match byte {
             b'"' => {
@@ -253,17 +257,37 @@ fn too_many_values(json: &str, limit: usize) -> bool {
                         _ => {}
                     }
                 }
+                continue;
             }
-            b'[' | b'{' | b',' => {
-                values += 1;
-                if values > limit {
-                    return true;
-                }
+            b'{' => {
+                depth += 1;
+                cost += 4;
             }
-            _ => {}
+            b'[' => {
+                depth += 1;
+                cost += 2;
+            }
+            b',' => cost += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => continue,
+        }
+        if depth > FRAGMENT_MAX_DEPTH || cost > FRAGMENT_MAX_COST {
+            return true;
         }
     }
     false
+}
+
+/// An `https://host` URL written as one: the parser alone also takes `https:host`, backslashes
+/// and surrounding whitespace.
+fn https_url(url: &str) -> bool {
+    url.get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+        && !url[8..].starts_with('/')
+        && !url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+        && url::Url::parse(url).is_ok_and(|url| url.has_host())
 }
 
 /// The limits a pasted record must be within before anything is built from it.
@@ -307,9 +331,7 @@ fn check_records(records: &[ComposerContextRecord]) -> Result<(), FragmentRefusa
             }
             ComposerContextRecord::ReviewComment(comment) => {
                 if let Some(pull_request) = &comment.pull_request
-                    && url::Url::parse(&pull_request.url)
-                        .ok()
-                        .is_none_or(|url| url.scheme() != "https")
+                    && !https_url(&pull_request.url)
                 {
                     return Err(FragmentRefusal::Malformed);
                 }
@@ -343,15 +365,41 @@ pub fn fragment_from_html(
     }
     // The decoded JSON is bounded again, after decoding and before any parsing.
     let json = percent_decode(encoded, MAX_FRAGMENT_CHARS)?;
-    if exceeds_utf16(&json, MAX_FRAGMENT_CHARS) || too_many_values(&json, FRAGMENT_MAX_VALUES) {
+    if exceeds_utf16(&json, MAX_FRAGMENT_CHARS) || too_complex(&json) {
         return Err(FragmentRefusal::TooLarge);
     }
     let fragment: ComposerContextClipboardFragment =
         serde_json::from_str(&json).map_err(|_| FragmentRefusal::Malformed)?;
-    if exceeds_utf16(&fragment.source.environment_id.0, PASTED_ID_MAX_CHARS) {
+    let source = &fragment.source;
+    if [
+        Some(source.environment_id.0.as_str()),
+        source
+            .thread_id
+            .as_ref()
+            .and_then(Option::as_ref)
+            .map(|id| id.0.as_str()),
+        source
+            .message_id
+            .as_ref()
+            .and_then(Option::as_ref)
+            .map(|id| id.0.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|id| exceeds_utf16(id, PASTED_ID_MAX_CHARS))
+    {
         return Err(FragmentRefusal::TooLarge);
     }
     check_records(&fragment.records)?;
+    // A second record under one id could stand in for the one a reference was resolved against.
+    let mut ids = BTreeSet::new();
+    if !fragment
+        .records
+        .iter()
+        .all(|record| ids.insert(record.context_id()))
+    {
+        return Err(FragmentRefusal::Malformed);
+    }
     Ok(Some(fragment))
 }
 
@@ -372,24 +420,35 @@ fn reference(record: &t3_contracts::composer_context::ThreadContextRecord, id: &
     )
 }
 
+/// The copied thread records, by the environment and thread each one names.
+type CopiedThreads<'a> =
+    BTreeMap<(&'a str, &'a str), &'a t3_contracts::composer_context::ThreadContextRecord>;
+
+fn copied_threads(records: &[ComposerContextRecord]) -> CopiedThreads<'_> {
+    let mut threads = CopiedThreads::new();
+    for record in records {
+        if let ComposerContextRecord::Thread(thread) = record {
+            threads
+                .entry((&thread.environment_id.0, &thread.thread_id.0))
+                .or_insert(thread);
+        }
+    }
+    threads
+}
+
 /// The copied record a pasted thread link names, from this environment or the one it names.
 fn linked_record<'a>(
-    records: &'a [ComposerContextRecord],
+    threads: &CopiedThreads<'a>,
     link: &crate::view_logic::session::markdown_link_presentation::ThreadLink,
     message_environment: &EnvironmentId,
 ) -> Option<&'a t3_contracts::composer_context::ThreadContextRecord> {
     // A v1 link names no machine, so it stays a link.
     link.environment.as_ref()?;
     let candidates: Vec<ThreadKey> = thread_link_candidates(link, message_environment);
-    records.iter().find_map(|record| match record {
-        ComposerContextRecord::Thread(thread)
-            if candidates.iter().any(|key| {
-                key.environment.0 == thread.environment_id.0 && key.thread.0 == thread.thread_id.0
-            }) =>
-        {
-            Some(thread)
-        }
-        _ => None,
+    candidates.iter().find_map(|key| {
+        threads
+            .get(&(key.environment.0.as_str(), key.thread.0.as_str()))
+            .copied()
     })
 }
 
@@ -403,40 +462,50 @@ pub fn plan_paste(
 ) -> Option<PastedContext> {
     let fragment = fragment_from_html(html).ok().flatten()?;
     // Pasted thread links count as references too: a copied thread is its link.
-    let mut linked = Vec::new();
+    let threads = copied_threads(&fragment.records);
     let with_chips = replace_thread_links(text, |link, _| {
-        let record = linked_record(&fragment.records, link, message_environment)?;
-        linked.push(record.context_id.0.clone());
+        let record = linked_record(&threads, link, message_environment)?;
         Some(reference(record, &record.context_id.0))
     });
-    let mut wanted: BTreeSet<String> = collect_references(&with_chips)
-        .into_iter()
-        .map(|reference| reference.context_id.to_owned())
+    // `fragment_from_html` refused repeated ids, so each id names one record.
+    let by_id: BTreeMap<&str, usize> = fragment
+        .records
+        .iter()
+        .enumerate()
+        .map(|(index, record)| (record.context_id().0.as_str(), index))
         .collect();
-    wanted.extend(linked);
-    // An annotation brings its screenshot, which the text does not name.
-    for record in &fragment.records {
-        if let ComposerContextRecord::PreviewAnnotation(annotation) = record
-            && wanted.contains(&annotation.context_id.0)
-            && let Some(screenshot) = &annotation.screenshot_context_id
-        {
-            wanted.insert(screenshot.0.clone());
-        }
-    }
-    // One record per id; a later copy of an id replaces an earlier one where the earlier stood.
-    let mut records: Vec<ComposerContextRecord> = Vec::new();
-    for record in fragment.records {
-        if !wanted.contains(&record.context_id().0) {
-            continue;
-        }
-        match records
-            .iter_mut()
-            .find(|kept| kept.context_id() == record.context_id())
-        {
-            Some(kept) => *kept = record,
-            None => records.push(record),
-        }
-    }
+    // A reference brings a record of its own kind; an element chip also names an annotation.
+    let referenced: BTreeSet<usize> = collect_references(&with_chips)
+        .into_iter()
+        .filter_map(|reference| {
+            let index = *by_id.get(reference.context_id)?;
+            let kind = fragment.records[index].kind();
+            (kind == reference.kind
+                || (reference.kind == "element" && kind == "preview-annotation"))
+                .then_some(index)
+        })
+        .collect();
+    // An annotation brings its screenshot, which the text does not name: an image, and nothing
+    // that image or any other record names in turn.
+    let screenshots: Vec<usize> = referenced
+        .iter()
+        .filter_map(|index| match &fragment.records[*index] {
+            ComposerContextRecord::PreviewAnnotation(annotation) => {
+                let screenshot = annotation.screenshot_context_id.as_ref()?;
+                by_id.get(screenshot.0.as_str()).copied()
+            }
+            _ => None,
+        })
+        .filter(|index| matches!(fragment.records[*index], ComposerContextRecord::Image(_)))
+        .collect();
+    let mut wanted = referenced;
+    wanted.extend(screenshots);
+    let records: Vec<ComposerContextRecord> = fragment
+        .records
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, record)| wanted.contains(&index).then_some(record))
+        .collect();
     let attachments = records
         .iter()
         .filter(|record| {
@@ -461,8 +530,9 @@ impl PastedContext {
     /// a copied thread's link becomes its chip only when the import took the record.
     pub fn rewrite(&self, text: &str, rewritten: &BTreeMap<String, String>) -> String {
         let text = rewrite_references(text, rewritten);
+        let threads = copied_threads(&self.records);
         replace_thread_links(&text, |link, _| {
-            let record = linked_record(&self.records, link, &self.message_environment)?;
+            let record = linked_record(&threads, link, &self.message_environment)?;
             let id = rewritten.get(&record.context_id.0)?;
             Some(reference(record, id))
         })
@@ -687,15 +757,18 @@ mod tests {
         );
         // A text that refers to none of them imports nothing.
         assert!(plan_paste("plain words", &html, &environment()).is_none());
-        // A repeated id counts once, as the later record.
+    }
+
+    #[test]
+    fn two_records_under_one_id_refuse_the_fragment() {
         let mut renamed = thread("thread-b");
         renamed["title"] = json!("Renamed");
-        let twice = html_of(vec![thread("thread-b"), renamed]);
-        let pasted = plan_paste(LINK, &twice, &environment()).expect("records");
-        assert_eq!(pasted.records.len(), 1);
-        assert!(
-            matches!(&pasted.records[0], ComposerContextRecord::Thread(record) if record.title == "Renamed")
-        );
+        for second in [thread("thread-b"), renamed, image("thread_thread-b")] {
+            assert_eq!(
+                refusal(vec![thread("thread-b"), second]),
+                Some(FragmentRefusal::Malformed)
+            );
+        }
     }
 
     #[test]
@@ -887,11 +960,52 @@ mod tests {
                 Value::Array(vec![json!(0); count]),
             )]
         };
-        assert_eq!(refusal(nested(400_000)), None);
-        assert_eq!(refusal(nested(600_000)), Some(FragmentRefusal::TooLarge));
+        assert_eq!(refusal(nested(900_000)), None);
+        assert_eq!(refusal(nested(1_100_000)), Some(FragmentRefusal::TooLarge));
+        // An object costs more than a member of a list.
+        let objects = |count: usize| {
+            let junk = Value::Array(vec![json!({}); count]);
+            vec![with(thread("thread-b"), "junk", junk)]
+        };
+        assert_eq!(refusal(objects(190_000)), None);
+        assert_eq!(refusal(objects(210_000)), Some(FragmentRefusal::TooLarge));
         // Punctuation inside strings is not structure.
         let words = with(thread("thread-b"), "junk", json!("[{,\\\"".repeat(200_000)));
         assert_eq!(refusal(vec![words]), None);
+    }
+
+    #[test]
+    fn nesting_past_the_depth_limit_refuses_the_fragment() {
+        // The fragment, its records array and the record are three of the levels.
+        let nested = |levels: usize| {
+            let junk = (0..levels).fold(json!(0), |inner, _| json!({"a":inner}));
+            vec![with(thread("thread-b"), "junk", junk)]
+        };
+        assert_eq!(refusal(nested(13)), None);
+        assert_eq!(refusal(nested(14)), Some(FragmentRefusal::TooLarge));
+        // Brackets inside strings do not nest.
+        let words = with(thread("thread-b"), "junk", json!("[{".repeat(100)));
+        assert_eq!(refusal(vec![words]), None);
+    }
+
+    #[test]
+    fn the_source_ids_and_pull_request_number_are_bounded() {
+        let html = |field: &str, units: usize| {
+            let mut json: Value = serde_json::from_str(&fragment(vec![])).expect("fragment");
+            json["source"][field] = json!("x".repeat(units));
+            format!("<div {}>", attribute(&json.to_string()))
+        };
+        for field in ["environmentId", "threadId", "messageId"] {
+            assert!(found(&html(field, 4_096)), "{field}");
+            assert_eq!(
+                fragment_from_html(&html(field, 4_097)),
+                Err(FragmentRefusal::TooLarge),
+                "{field}"
+            );
+        }
+        let mut numbered = review(Some("https://host.test/pr/1"));
+        numbered["pullRequest"]["number"] = json!(0);
+        assert_eq!(refusal(vec![numbered]), Some(FragmentRefusal::TooLarge));
     }
 
     #[test]
@@ -903,6 +1017,15 @@ mod tests {
             "javascript:alert(1)",
             "host.test/pr/1",
             "",
+            "https://",
+            "https:foo",
+            "https:/host.test/pr/1",
+            "https:///host.test/pr/1",
+            "https:\\\\host.test\\pr",
+            " https://host.test/pr/1",
+            "https://host.test/pr/1 ",
+            "https://host.test/pr 1",
+            "https://host.test/\npr",
         ] {
             assert_eq!(
                 refusal(vec![review(Some(url))]),

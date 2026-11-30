@@ -1,6 +1,7 @@
 //! ComposerContextRecords and the lossless, synchronous part of useComposerContextImport.
 use super::{
     answer_context,
+    editor::{BuildOptions, build_document},
     paste_context::PASTED_ANNOTATION_MARKS_MAX,
     web_context::{self, Kind, Placement},
 };
@@ -11,7 +12,7 @@ use crate::{
     view_logic::context_references::{collect_references, kind_scoped_id},
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use t3_contracts::composer_context::ComposerContextRecord;
 
 fn array<'a>(raw: &'a Value, field: &str) -> &'a [Value] {
@@ -66,24 +67,67 @@ pub fn draft_chip_records(
         })
         .collect()
 }
+/// The kind and context id of every context chip the editor shows for `prompt`. `styled` is the
+/// editor's rich mode, which shows code as code: a reference in it is no chip.
+fn shown_chips(prompt: &str, styled: bool) -> BTreeSet<(String, String)> {
+    fn walk(node: &Value, chips: &mut BTreeSet<(String, String)>) {
+        if node["type"] == "composer-context-reference" {
+            let kind = string(&node["attrs"], "kind");
+            let kind = if kind == "element" {
+                "preview-annotation"
+            } else {
+                kind
+            };
+            chips.insert((kind.into(), string(&node["attrs"], "contextId").into()));
+        }
+        for child in array(node, "content") {
+            walk(child, chips);
+        }
+    }
+    let mut chips = BTreeSet::new();
+    if !prompt.contains("](t3-context://v1/") {
+        return chips;
+    }
+    let options = BuildOptions {
+        styling: styled,
+        ..Default::default()
+    };
+    walk(
+        &build_document(prompt, options, |_| None, |_, _| false),
+        &mut chips,
+    );
+    chips
+}
+
+/// The context a message of `prompt` carries: the draft's records that a chip of the prompt shows
+/// (see [`shown_chips`]), what it replies to, and its attachments. The draft can hold more, such
+/// as a record whose chip was deleted and may come back with an undo; none of that is sent.
 pub fn outgoing_message_context(
     captured_draft: &Value,
+    prompt: &str,
+    styled: bool,
     attachments: &[crate::thread_views::outbox::DraftAttachment],
 ) -> Result<Option<t3_contracts::composer_context::OrchestrationMessageContext>, ClientError> {
     let lookup = draft_chip_records(captured_draft)?;
+    let chips = shown_chips(prompt, styled);
+    let shown = |kind: &str, id: &str| chips.contains(&(kind.to_owned(), id.to_owned()));
     let mut records = Vec::new();
-    for (field, kind) in [
-        ("terminalContexts", Some("terminal")),
-        ("reviewComments", Some("review-comment")),
-        ("threadContexts", None),
-        ("environmentContexts", None),
+    // Records are stored under their own id, or under a producer id the context id derives from.
+    for (field, kind, named) in [
+        ("terminalContexts", "terminal", false),
+        ("reviewComments", "review-comment", false),
+        ("threadContexts", "thread", true),
+        ("environmentContexts", "environment", true),
     ] {
         for raw in array(captured_draft, field) {
-            let id = kind.map_or_else(
-                || string(raw, "contextId").to_owned(),
-                |kind| kind_scoped_id(kind, string(raw, "id")),
-            );
-            if let Some(record) = lookup.get(&id) {
+            let id = if named {
+                string(raw, "contextId").to_owned()
+            } else {
+                kind_scoped_id(kind, string(raw, "id"))
+            };
+            if shown(kind, &id)
+                && let Some(record) = lookup.get(&id)
+            {
                 if matches!(record, ComposerContextRecord::Terminal(record) if record.text.is_empty())
                 {
                     continue;
@@ -97,7 +141,9 @@ pub fn outgoing_message_context(
     }
     for annotation in array(captured_draft, "previewAnnotations") {
         let id = kind_scoped_id("preview-annotation", string(annotation, "id"));
-        if let Some(record) = lookup.get(&id) {
+        if shown("preview-annotation", &id)
+            && let Some(record) = lookup.get(&id)
+        {
             let mut record = serde_json::to_value(record)?;
             if attachments.iter().any(|attachment| {
                 !attachment.is_file() && attachment.id() == string(annotation, "id")
@@ -137,7 +183,8 @@ pub fn outgoing_message_context(
 }
 
 /// What makes two records the same one: everything but the names a paste may replace. A pasted
-/// annotation's screenshot is not imported, so it does not count either.
+/// annotation's screenshot is not imported, so it does not count either. Keys are sorted, so
+/// equal payloads are written alike.
 fn payload(mut raw: Value) -> Value {
     let preview = raw["kind"] == "preview-annotation";
     if let Some(raw) = raw.as_object_mut() {
@@ -147,6 +194,7 @@ fn payload(mut raw: Value) -> Value {
             raw.remove("screenshotContextId");
         }
     }
+    raw.sort_all_objects();
     raw
 }
 fn producer(kind: &str, id: &str) -> String {
@@ -166,6 +214,25 @@ fn attachment_ids(draft: &Value) -> impl Iterator<Item = String> + '_ {
             .map(move |attachment| kind_scoped_id(kind, string(attachment, "id")))
     })
 }
+/// The records a draft holds, found by what they say rather than by a scan of all of them.
+#[derive(Default)]
+struct Held {
+    /// The context ids each payload is held under.
+    ids: HashMap<String, BTreeSet<String>>,
+}
+impl Held {
+    fn insert(&mut self, id: String, payload: &Value) {
+        self.ids.entry(payload.to_string()).or_default().insert(id);
+    }
+    /// The id `payload` is held under: `wanted` or `old` where it is one of them.
+    fn find(&self, payload: &Value, wanted: &str, old: &str) -> Option<&String> {
+        let ids = self.ids.get(&payload.to_string())?;
+        ids.get(wanted)
+            .or_else(|| ids.get(old))
+            .or_else(|| ids.first())
+    }
+}
+
 /// Imports `records` into the draft and returns the context id each one the draft now holds goes
 /// by, keyed by the id it came with. A record the draft already holds is not added again, and one
 /// whose id is taken by something else gets a new id: nothing in the draft is replaced.
@@ -178,24 +245,32 @@ pub fn import_records(
     linked: &[crate::types::EnvironmentId],
 ) -> Result<BTreeMap<String, String>, ClientError> {
     let draft = &document["draftsByThreadKey"][key];
-    let mut held = draft_chip_records(draft)?
-        .into_iter()
-        .map(|(id, record)| Ok((id, payload(serde_json::to_value(record)?))))
-        .collect::<Result<Vec<_>, ClientError>>()?;
-    let mut taken: BTreeSet<String> = held
-        .iter()
-        .map(|(id, _)| id.clone())
-        .chain(attachment_ids(draft))
-        .collect();
+    let mut held = Held::default();
+    let mut taken: BTreeSet<String> = attachment_ids(draft).collect();
+    for (id, record) in draft_chip_records(draft)? {
+        held.insert(id.clone(), &payload(serde_json::to_value(record)?));
+        taken.insert(id);
+    }
     let mut rewritten = BTreeMap::new();
     let now = crate::time::iso_from_epoch_ms(platform.now_epoch_ms());
+    let destination_thread = thread
+        .map(|thread| thread.thread.0.as_str())
+        .unwrap_or_default();
+    // Added a kind at a time: each addition copies the draft.
+    let mut additions: [(Kind, Vec<Value>); 5] = [
+        Kind::Preview,
+        Kind::Terminal,
+        Kind::Review,
+        Kind::Thread,
+        Kind::Environment,
+    ]
+    .map(|kind| (kind, Vec::new()));
     let mut ordered = records.iter().collect::<Vec<_>>();
     ordered.sort_by_key(|record| !matches!(record, ComposerContextRecord::PreviewAnnotation(_)));
     for record in ordered {
         let mut raw = serde_json::to_value(record)?;
-        let kind = string(&raw, "kind").to_owned();
-        let kind = kind.as_str();
-        let old = string(&raw, "contextId").to_owned();
+        let kind = record.kind();
+        let old = record.context_id().0.clone();
         // Records that carry their context id. The others are stored under a producer id, which
         // the context id is derived from.
         let named = matches!(kind, "thread" | "environment" | "response");
@@ -214,18 +289,14 @@ pub fn import_records(
             kind_scoped_id(kind, &id)
         };
         let incoming = payload(raw.clone());
-        let same = |entry: &&(String, Value)| entry.1 == incoming;
-        if let Some((existing, _)) = held
-            .iter()
-            .filter(|(held, _)| *held == context_id || *held == old)
-            .find(same)
-            .or_else(|| held.iter().find(same))
-        {
+        if let Some(existing) = held.find(&incoming, &context_id, &old) {
             rewritten.insert(old, existing.clone());
             continue;
         }
-        // An id outside its kind's namespace could later name an attachment or another record.
-        let conflicts = taken.contains(&old)
+        // An id outside its kind's namespace could later name an attachment or another record,
+        // and an empty producer id would be replaced by one no chip names.
+        let conflicts = id.is_empty()
+            || taken.contains(&old)
             || taken.contains(&context_id)
             || (named && !old.starts_with(&format!("{kind}_")))
             || (kind == "preview-annotation" && taken.contains(&kind_scoped_id("image", &id)));
@@ -236,26 +307,19 @@ pub fn import_records(
                 raw["contextId"] = json!(context_id);
             }
         }
-        let placement = Placement {
-            append_reference: false,
-            ..Default::default()
-        };
-        let destination_thread = thread
-            .map(|thread| thread.thread.0.as_str())
-            .unwrap_or_default();
         let (target, value) = match kind {
             "terminal" => {
                 if thread.is_none() {
                     continue;
                 }
-                let mut value = raw.clone();
+                let mut value = raw;
                 value["id"] = json!(id);
                 value["threadId"] = json!(destination_thread);
                 value["createdAt"] = json!(now);
                 (Kind::Terminal, value)
             }
             "review-comment" => {
-                let mut value = raw.clone();
+                let mut value = raw;
                 value["id"] = json!(id);
                 (Kind::Review, value)
             }
@@ -267,38 +331,36 @@ pub fn import_records(
                 {
                     continue;
                 }
-                (Kind::Thread, raw.clone())
+                (Kind::Thread, raw)
             }
-            "environment" => (Kind::Environment, raw.clone()),
+            "environment" => (Kind::Environment, raw),
             _ => {
                 if let Some(thread) = thread
                     && document["draftsByThreadKey"][key]["replyTo"].is_null()
                     && raw["citation"]["threadId"] == thread.thread.0
                     && raw["citation"]["environmentId"] == thread.environment.0
                 {
-                    web_context::set_reply(
-                        document,
-                        key,
-                        Some(&serde_json::from_value(raw.clone())?),
-                    );
+                    web_context::set_reply(document, key, Some(&serde_json::from_value(raw)?));
                     taken.insert(context_id.clone());
-                    held.push((context_id.clone(), incoming));
+                    held.insert(context_id.clone(), &incoming);
                     rewritten.insert(old, context_id);
                 }
                 continue;
             }
         };
-        web_context::add(
-            document,
-            key,
-            target,
-            &[value],
-            destination_thread,
-            placement,
-        );
+        if let Some((_, values)) = additions.iter_mut().find(|(kind, _)| *kind == target) {
+            values.push(value);
+        }
         taken.insert(context_id.clone());
-        held.push((context_id.clone(), incoming));
+        held.insert(context_id.clone(), &incoming);
         rewritten.insert(old, context_id);
+    }
+    for (kind, values) in additions {
+        let placement = Placement {
+            append_reference: false,
+            ..Default::default()
+        };
+        web_context::add(document, key, kind, &values, destination_thread, placement);
     }
     Ok(rewritten)
 }
