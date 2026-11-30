@@ -240,7 +240,7 @@ fn answer_annotation_chips_reach_the_provider_with_their_full_comment() {
         "comment: FIRST NOTE: this features section looks too bare; add three feature cards"
     ));
     let draft = json!({"reviewComments":[{"id":"file-comment-1","sectionId":"branch","sectionTitle":"Changes","filePath":"notes.md","startIndex":1,"endIndex":1,"rangeLabel":"L2","text":"Rename this to line two updated","diff":"@@ -0,0 +2,1 @@\n+line two changed","fenceLanguage":"diff"}],"previewAnnotations":[{"id":"annotation-1","pageUrl":"http://localhost:3000/","pageTitle":"Home","comment":"FIRST NOTE: this features section looks too bare; add three feature cards","elements":[],"regions":[],"strokes":[],"styleChanges":[],"screenshot":null,"createdAt":"2026-01-01T00:00:00.000Z"}]});
-    let projected = t3_client::thread_views::composer::answer_context::project_answer(&json!("See my notes: [Comment](t3-context://v1/review-comment/review-comment_file-comment-1) [Note](t3-context://v1/preview-annotation/preview-annotation_annotation-1)"),None,Some(&draft)).expect("project");
+    let projected = t3_client::thread_views::composer::answer_context::project_answer(&json!("See my notes: [Comment](t3-context://v1/review-comment/review-comment_file-comment-1) [Note](t3-context://v1/preview-annotation/preview-annotation_annotation-1)"),None,Some(&draft),Some(true)).expect("project");
     let text = projected.as_str().expect("text");
     assert!(text.contains("Rename this to line two updated"));
     assert!(text.contains("+line two changed"));

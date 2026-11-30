@@ -576,6 +576,11 @@ impl<P: Platform + Clone + 'static> PendingUserInputSession<P> {
         let mut projected = serde_json::Map::new();
         let mut attachments_by_question = serde_json::Map::new();
         if !dismiss {
+            let rich = self
+                .runtime
+                .composer_preferences()
+                .snapshot()
+                .composer_rich_text_enabled;
             for (id, answer) in answers.ok_or(ClientError::Cancelled)? {
                 let answer = match answer {
                     Answer::Text(text) => json!(text),
@@ -601,12 +606,17 @@ impl<P: Platform + Clone + 'static> PendingUserInputSession<P> {
                 if !attachments.is_empty() {
                     attachments_by_question.insert(id.clone(), json!(attachments));
                 }
+                // A question with an initial answer is edited as literal text.
+                let literal = questions
+                    .iter()
+                    .any(|question| question.id == id && question.initial_answer.is_some());
                 projected.insert(
                     id,
                     answer_context::project_answer(
                         &answer,
                         Some(question_draft),
                         Some(thread_draft),
+                        (!literal).then_some(rich),
                     )?,
                 );
             }

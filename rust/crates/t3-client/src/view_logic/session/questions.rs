@@ -5,6 +5,7 @@ use crate::{
     },
     types::ThreadKey,
     view_logic::JsTrim,
+    view_logic::context_references::ContextReference,
 };
 use serde_json::Value;
 use std::{collections::BTreeMap, rc::Rc};
@@ -44,12 +45,36 @@ pub fn project_pending_user_input_answer(
     answer: &Value,
     records: &[AnswerContextRecord<'_>],
 ) -> Value {
+    project(answer, records, |text| {
+        crate::view_logic::context_references::collect_references(text)
+    })
+}
+/// [`project_pending_user_input_answer`] for the references the answer's editor shows as chips:
+/// `styled` is its rich mode, and none is a literal editor, which has no chips. A reference the
+/// user reads as text is sent as that text.
+pub fn project_shown_answer(
+    answer: &Value,
+    records: &[AnswerContextRecord<'_>],
+    styled: Option<bool>,
+) -> Value {
+    let Some(styled) = styled else {
+        return answer.clone();
+    };
+    project(answer, records, |text| {
+        crate::thread_views::document::shown_references(text, styled)
+    })
+}
+fn project(
+    answer: &Value,
+    records: &[AnswerContextRecord<'_>],
+    references: impl FnOnce(&str) -> Vec<ContextReference<'_>>,
+) -> Value {
     let Some(text) = answer.as_str().filter(|_| !records.is_empty()) else {
         return answer.clone();
     };
     let mut output = String::new();
     let mut cursor = 0;
-    for reference in crate::view_logic::context_references::collect_references(text) {
+    for reference in references(text) {
         output.push_str(&text[cursor..reference.start]);
         let source = &text[reference.start..reference.end];
         let record = records.iter().rev().find(|record| match record {

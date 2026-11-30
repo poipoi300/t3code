@@ -12,6 +12,7 @@ use t3_client::{
     navigation::palette_service::clipboard_html,
     thread_views::{
         composer::{
+            answer_context::project_answer,
             context_records::{outgoing_message_context, rewrite_references},
             editor::{BuildOptions, build_document, serialize_document, shown_references},
         },
@@ -316,4 +317,32 @@ fn every_reader_agrees_on_which_references_are_chips() {
     }
     // Enough of the inputs hold a chip for the comparison to mean something.
     assert!(chips_seen > 5_000, "{chips_seen}");
+}
+
+/// A question answer projects what its editor shows as chips: nothing in a code block of the
+/// rich editor, and nothing at all in a literal one.
+#[test]
+fn an_answer_projects_only_the_chips_its_editor_shows() {
+    let draft = json!({"threadContexts":[{"version":1,"kind":"thread","contextId":"thread_a",
+        "label":"A","environmentId":"env","threadId":"a","title":"A"}]});
+    let link = "[A](t3-context://v1/thread/thread_a)";
+    let text = format!("see {link}\n```\n{link}\n```");
+    let project = |styled| {
+        project_answer(&json!(text), Some(&draft), None, styled)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let projected = "[A](t3-thread://v2/env/a)";
+    assert_eq!(
+        project(Some(true)),
+        format!("see {projected}\n```\n{link}\n```")
+    );
+    // The plain editor shows no code blocks, so both are chips.
+    assert_eq!(
+        project(Some(false)),
+        format!("see {projected}\n```\n{projected}\n```")
+    );
+    assert_eq!(project(None), text);
 }

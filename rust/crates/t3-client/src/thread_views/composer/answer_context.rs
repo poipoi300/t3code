@@ -157,14 +157,15 @@ pub fn records(
     Ok(result)
 }
 
+/// What the provider is sent for `answer`. `styled` is the mode of the editor that wrote it,
+/// as in [`project_shown_answer`](crate::view_logic::session::questions::project_shown_answer).
 pub fn project_answer(
     answer: &Value,
     question_draft: Option<&Value>,
     thread_draft: Option<&Value>,
+    styled: Option<bool>,
 ) -> Result<Value, ClientError> {
-    use crate::view_logic::session::questions::{
-        AnswerContextRecord, project_pending_user_input_answer,
-    };
+    use crate::view_logic::session::questions::{AnswerContextRecord, project_shown_answer};
     let records = records(question_draft, thread_draft)?;
     let borrowed = records
         .iter()
@@ -179,7 +180,7 @@ pub fn project_answer(
             _ => None,
         })
         .collect::<Vec<_>>();
-    Ok(project_pending_user_input_answer(answer, &borrowed))
+    Ok(project_shown_answer(answer, &borrowed, styled))
 }
 
 pub fn preview_payload(record: &PreviewAnnotationContextRecord) -> String {
