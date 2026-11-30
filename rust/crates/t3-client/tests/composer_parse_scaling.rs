@@ -35,6 +35,7 @@ const BUDGETS: [Duration; 3] = [
 ];
 /// Below this a ratio between two sizes is noise.
 const FLOOR: Duration = Duration::from_millis(60);
+const TRIES: usize = 3;
 
 fn repeat(unit: &str, length: usize) -> String {
     unit.repeat(length / unit.len() + 1)
@@ -282,16 +283,27 @@ fn every_parser_stays_near_linear_on_hostile_text() {
                 if size > 0 && times[at][size - 1].is_none() {
                     continue;
                 }
-                let started = Instant::now();
-                run(&text);
-                let spent = started.elapsed();
-                println!("{family:28} {operation:12} {length:>9} {spent:>12.1?}");
                 let previous = size.checked_sub(1).and_then(|at_size| times[at][at_size]);
                 // Four or five times the text may cost twice that, never its square.
                 let ratio = (SIZES[size] / SIZES[size.saturating_sub(1)] * 2) as u32;
+                let steep = |spent: Duration| {
+                    previous.is_some_and(|previous| spent > previous.max(FLOOR) * ratio)
+                };
+                // The best of up to three runs: other work on the machine slows one of them,
+                // a super-linear parser all of them.
+                let mut spent = Duration::MAX;
+                for _ in 0..TRIES {
+                    let started = Instant::now();
+                    run(&text);
+                    spent = spent.min(started.elapsed());
+                    if spent <= BUDGETS[size] && !steep(spent) {
+                        break;
+                    }
+                }
+                println!("{family:28} {operation:12} {length:>9} {spent:>12.1?}");
                 if spent > BUDGETS[size] {
                     failures.push(format!("{family}/{operation}: {spent:.1?} at {length}"));
-                } else if previous.is_some_and(|previous| spent > previous.max(FLOOR) * ratio) {
+                } else if steep(spent) {
                     failures.push(format!(
                         "{family}/{operation}: {:.1?} to {spent:.1?} at {length}",
                         previous.unwrap_or_default()
