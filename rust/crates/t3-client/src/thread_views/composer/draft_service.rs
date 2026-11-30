@@ -326,6 +326,13 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
         else {
             return Ok(text.to_owned());
         };
+        // As on the web, a paste never sets what the message replies to.
+        pasted.records.retain(|record| {
+            !matches!(
+                record,
+                t3_contracts::composer_context::ComposerContextRecord::Response(_)
+            )
+        });
         // The editor writes elsewhere only while it answers an agent's question, and an answer
         // carries no machines.
         if self.editor_targets.borrow().contains_key(key) {

@@ -169,17 +169,23 @@ fn canonical_draft_chips_and_stash_import_preserve_payloads_and_rewrite_collidin
         "first\nsecond"
     );
     let mut document = json!({"draftsByThreadKey":{"env:thread":original},"draftThreadsByThreadKey":{},"logicalProjectDraftThreadKeyByLogicalProjectKey":{}});
-    assert!(
-        import_records(
-            &h.platform,
-            &mut document,
-            "env:thread",
-            Some(&key()),
-            std::slice::from_ref(terminal),
-            &[]
-        )
-        .unwrap()
-        .is_empty()
+    // The draft already holds this one: it is named, not added again.
+    let kept = import_records(
+        &h.platform,
+        &mut document,
+        "env:thread",
+        Some(&key()),
+        std::slice::from_ref(terminal),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(kept["terminal_term"], "terminal_term");
+    assert_eq!(
+        document["draftsByThreadKey"]["env:thread"]["terminalContexts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
     );
     let mut changed = serde_json::to_value(terminal).unwrap();
     changed["text"] = json!("different excerpt");
