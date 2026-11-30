@@ -624,6 +624,79 @@ fn assert_setup_survives_without_a_worktree(phase: &str) {
     assert!(view.snapshot.is_none());
 }
 
+// The server can commit the run's end to the shell before the tracker's terminal frame, or
+// deliver both in one batch; either way the Failed/Cancelled card must survive.
+#[test]
+fn setup_failure_reported_by_the_shell_first_still_shows_the_tracker_failure() {
+    assert_terminal_frame_survives_shell_end("failed", true);
+}
+
+#[test]
+fn setup_cancel_reported_by_the_shell_first_still_shows_the_tracker_cancel() {
+    assert_terminal_frame_survives_shell_end("cancelled", true);
+}
+
+#[test]
+fn setup_failure_and_shell_end_in_one_batch_keep_the_failure() {
+    assert_terminal_frame_survives_shell_end("failed", false);
+}
+
+#[test]
+fn setup_cancel_and_shell_end_in_one_batch_keep_the_cancel() {
+    assert_terminal_frame_survives_shell_end("cancelled", false);
+}
+
+fn assert_terminal_frame_survives_shell_end(phase: &str, shell_first: bool) {
+    let mut h = Harness::new("env");
+    let (runtime, server) = setup(&mut h);
+    let mut preparing = json!({"status":"preparing","latestRunStartedAt":null,
+        "activityRunStatus":"preparing","activityRunStartedAt":NOW});
+    preparing["worktreePath"] = Value::Null;
+    update_setup_shell(&runtime, preparing);
+    let mut watch = runtime.worktree_setup().watch(key("t1"));
+    h.settle();
+    watch.next().now_or_never().unwrap().unwrap();
+    let stream = server.setup_streams.borrow()[0].clone();
+    stream.unbounded_send(snapshot("running", 4)).unwrap();
+    h.settle();
+    let running = watch.next().now_or_never().unwrap().unwrap();
+    assert_eq!(running.row_input.unwrap()["phase"], "running");
+
+    let mut settled = snapshot(phase, 5);
+    settled["worktreePath"] = Value::Null;
+    if phase == "failed" {
+        settled["error"] = json!("Fetch failed");
+    }
+    let ended = json!({"worktreePath":null,"status":phase,"latestRunStartedAt":null,
+        "activityRunStatus":null,"activityRunStartedAt":null});
+    if shell_first {
+        update_setup_shell(&runtime, ended);
+        h.settle();
+        stream.unbounded_send(settled).unwrap();
+    } else {
+        stream.unbounded_send(settled).unwrap();
+        update_setup_shell(&runtime, ended);
+    }
+    h.settle();
+    let mut last = None;
+    while let Some(Some(view)) = watch.next().now_or_never() {
+        last = Some(view);
+    }
+    let view = last.expect("the setup view changes");
+    assert!(!view.preparing);
+    assert_eq!(
+        view.row_input
+            .as_ref()
+            .and_then(|input| input["phase"].as_str()),
+        Some(phase),
+        "the terminal card must outlive the shell's end of preparation"
+    );
+    assert!(
+        stream.is_closed(),
+        "the subscription closes once the tracker has answered"
+    );
+}
+
 #[test]
 fn cancel_answers_the_server_result_keeps_failures_typed_and_skips_finished_setups() {
     let mut h = Harness::new("env");

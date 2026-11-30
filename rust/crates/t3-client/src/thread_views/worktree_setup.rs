@@ -156,16 +156,37 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
             let mut frames: Option<LocalBoxStream<'_, Result<SetupFrame, ClientError>>> = None;
             let mut held: Option<TrackedSetup> = None;
             let mut sent: Option<WorktreeSetupView> = None;
+            let mut was_preparing = false;
+            let mut preparation_ended = false;
             loop {
                 let facts = thread_facts(&runtime, &key);
                 let enabled = facts.setup_enabled();
+                if enabled {
+                    preparation_ended = false;
+                } else if was_preparing {
+                    preparation_ended = true;
+                }
+                // Only a preparation that never reached a worktree waits for the tracker's
+                // terminal frame; a removed worktree still clears at once.
+                was_preparing = facts.run_preparing && !facts.has_worktree;
+                // The shell can report that preparation ended before the tracker's terminal
+                // frame arrives (the server commits the run update before it finishes the
+                // tracker). Keep a live pre-handoff Running setup subscribed until the tracker
+                // answers, or the Failed/Cancelled card would be lost with the subscription.
+                let awaiting_terminal = preparation_ended
+                    && frames.is_some()
+                    && held.as_ref().is_some_and(|held| {
+                        held.frame.is_some()
+                            && held.snapshot.phase == WorktreeSetupPhase::Running
+                            && !worktree_setup_agent_started(&held.snapshot)
+                    });
                 if held.as_ref().is_some_and(|held| {
                     !facts.known
                         || !store.session_is_current(&key.environment, held.session)
                         || (!facts.has_worktree && held.snapshot.phase == WorktreeSetupPhase::Done)
                 }) {
                     held = None;
-                } else if !enabled {
+                } else if !enabled && !awaiting_terminal {
                     TrackedSetup::retain_settled(&mut held);
                 }
                 if enabled && frames.is_none() {
@@ -193,7 +214,7 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
                         )
                         .boxed_local(),
                     );
-                } else if !enabled && frames.is_some() {
+                } else if !enabled && frames.is_some() && !awaiting_terminal {
                     frames = None;
                 }
                 let (snapshot, preparing) = resolve_view(
@@ -239,13 +260,15 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
                     }
                     sent = Some(view);
                 }
+                // Frames first: when a tracker frame and a shell change are ready together,
+                // the frame must land before the shell change can retire the subscription.
                 let frame = match frames.as_mut() {
-                    Some(frames) => futures::select! {
+                    Some(frames) => futures::select_biased! {
+                        frame = frames.next().fuse() => Some(frame),
                         change = changes.next() => match change {
                             Some(_) => None,
                             None => return,
                         },
-                        frame = frames.next().fuse() => Some(frame),
                     },
                     None => match changes.next().await {
                         Some(_) => None,
