@@ -1207,12 +1207,18 @@ impl RelayOrigins {
 /// character. Allowed in context, because ordinary labels need them: a zero-width joiner or
 /// non-joiner between two non-ASCII characters (emoji sequences, Persian and Indic words), a
 /// variation selector after the non-ASCII symbol, punctuation, letter or ideograph it modifies
-/// (emoji presentation such as `‼️` and `ℹ️`, keycaps, CJK variants), and the tag characters of
-/// a flag sequence (the England flag) after the black flag, up to the cancel tag.
+/// (emoji presentation such as `‼️` and `ℹ️`, keycaps, CJK variants), a Mongolian free variation
+/// selector after a Mongolian letter, and the tag characters of the three flag sequences emoji
+/// define (England, Scotland, Wales). Any other tag run is invisible text.
 fn valid_relay_identity_text(value: &str) -> bool {
     use unicode_general_category::{GeneralCategory as C, get_general_category};
     const MAX_MARK_RUN: usize = 4;
-    const MAX_TAG_RUN: usize = 8;
+    /// `gbeng`, `gbsct` and `gbwls` as tag characters, closed by the cancel tag.
+    const FLAG_TAGS: [&str; 3] = [
+        "\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+        "\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}",
+        "\u{e0067}\u{e0062}\u{e0077}\u{e006c}\u{e0073}\u{e007f}",
+    ];
     let chars: Vec<char> = value.chars().collect();
     if chars.len() > 256 {
         return false;
@@ -1246,6 +1252,7 @@ fn valid_relay_identity_text(value: &str) -> bool {
     };
     let is_variation_selector =
         |ch: char| matches!(ch, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}');
+    let is_mongolian_selector = |ch: char| matches!(ch, '\u{180b}'..='\u{180d}' | '\u{180f}');
     let blank_glyph = |ch: char| matches!(ch, '\u{2800}' | '\u{fffc}' | '\u{fffd}' | '\u{1d159}');
     // Punctuation, dashes and letters that take an emoji presentation (`‼`, `ℹ`, `〰`).
     let is_text_like = |ch: char| {
@@ -1255,14 +1262,25 @@ fn valid_relay_identity_text(value: &str) -> bool {
                 C::OtherPunctuation | C::DashPunctuation | C::ConnectorPunctuation
             )
     };
-    let mut tag_run = 0usize;
+    // Tag characters still expected by a flag sequence that was recognised whole.
+    let mut flag_tags = 0usize;
     let mut visible = 0usize;
     let mut mark_run = 0usize;
     for (index, &ch) in chars.iter().enumerate() {
         let previous = index.checked_sub(1).map(|i| chars[i]);
         let next = chars.get(index + 1).copied();
-        if tag_run > 0 && !matches!(ch, '\u{e0020}'..='\u{e007f}') {
-            return false;
+        if flag_tags > 0 {
+            flag_tags -= 1;
+            continue;
+        }
+        if ch == '\u{1f3f4}' {
+            let after: String = chars[index + 1..].iter().take(6).collect();
+            if FLAG_TAGS.contains(&after.as_str()) {
+                flag_tags = 6;
+                mark_run = 0;
+                visible += 1;
+                continue;
+            }
         }
         match ch {
             '\u{200c}' | '\u{200d}' => {
@@ -1278,17 +1296,12 @@ fn valid_relay_identity_text(value: &str) -> bool {
                 mark_run = 0;
                 continue;
             }
-            '\u{e0020}'..='\u{e007f}' => {
-                let in_sequence = tag_run > 0 || previous == Some('\u{1f3f4}');
-                let valid_tag = matches!(ch, '\u{e0030}'..='\u{e0039}' | '\u{e0061}'..='\u{e007a}');
-                if ch == '\u{e007f}' {
-                    if tag_run == 0 {
-                        return false;
-                    }
-                    tag_run = 0;
-                } else if in_sequence && valid_tag && tag_run < MAX_TAG_RUN {
-                    tag_run += 1;
-                } else {
+            // A tag character outside a recognised flag sequence.
+            '\u{e0020}'..='\u{e007f}' => return false,
+            c if is_mongolian_selector(c) => {
+                let ok =
+                    previous.is_some_and(|p| matches!(p, '\u{1820}'..='\u{18aa}') && is_letter(p));
+                if !ok {
                     return false;
                 }
                 mark_run = 0;
@@ -1326,7 +1339,7 @@ fn valid_relay_identity_text(value: &str) -> bool {
             _ => {}
         }
         if matches!(ch, '\u{034f}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
-            | '\u{180b}'..='\u{180d}' | '\u{180f}' | '\u{3164}' | '\u{ffa0}')
+            | '\u{3164}' | '\u{ffa0}')
             || blank_glyph(ch)
         {
             return false;
@@ -1341,7 +1354,7 @@ fn valid_relay_identity_text(value: &str) -> bool {
             visible += 1;
         }
     }
-    visible > 0 && tag_run == 0
+    visible > 0
 }
 
 fn review_origin(value: &str, scheme: &str) -> Option<String> {

@@ -2507,6 +2507,10 @@ fn relay_review_lists_ordinary_labels_that_use_joiners_and_variation_selectors()
         "\u{3030}\u{FE0F}",
         "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F} London",
         "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}",
+        "\u{1F3F4}\u{E0067}\u{E0062}\u{E0077}\u{E006C}\u{E0073}\u{E007F}",
+        // Mongolian letters with their free variation selectors.
+        "\u{1820}\u{180B}\u{1828}",
+        "\u{182D}\u{180F}",
     ] {
         assert_eq!(listed_name(label), label, "{}", label.escape_unicode());
     }
@@ -2547,6 +2551,15 @@ fn relay_review_names_an_environment_by_its_id_when_its_label_renders_blank_or_h
         "\u{1F3F4}\u{E0067}x\u{E0062}\u{E007F}",
         "\u{1F3F4}\u{E0067}\u{E007F}\u{E0062}\u{E007F}",
         "\u{1F3F4}\u{E0061}\u{E0061}\u{E0061}\u{E0061}\u{E0061}\u{E0061}\u{E0061}\u{E0061}\u{E0061}\u{E007F}",
+        // Only the three flags emoji define: "ignore", another region, a longer England.
+        "\u{1F3F4}\u{E0069}\u{E0067}\u{E006E}\u{E006F}\u{E0072}\u{E0065}\u{E007F}",
+        "Work \u{1F3F4}\u{E0075}\u{E0073}\u{E0063}\u{E0061}\u{E007F}",
+        "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E0061}\u{E007F}",
+        // A Mongolian variation selector hides text anywhere but after a Mongolian letter.
+        "\u{180B}",
+        "Machine\u{180B}hidden",
+        "\u{1820}\u{180B}\u{180C}",
+        "\u{1820}\u{180E}",
     ] {
         assert_eq!(listed_name(label), ENV, "{}", label.escape_unicode());
     }
