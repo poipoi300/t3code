@@ -16,6 +16,7 @@ use super::{
 };
 
 const HANG_GUARD: Duration = Duration::from_secs(120);
+const PAGES: &[u8] = include_bytes!("../../../../tests/fixtures/preview/pages.pdf");
 
 fn nowhere() -> Helper {
     Helper::provided(
@@ -136,11 +137,65 @@ fn without_a_helper_a_pdf_is_refused_before_it_is_parsed() {
 }
 
 #[test]
+fn a_pdf_is_refused_where_the_helpers_memory_limit_is_not_enforced() {
+    let bytes = Arc::new(PAGES.to_vec());
+    for os in ["macos", "windows"] {
+        let helper = Helper::provided(launcher()).on(os);
+        assert_eq!(
+            helper.pdf_refusal(),
+            Some("PDFs can't be previewed here."),
+            "{os}"
+        );
+        let refused = block_on(open_pdf(helper, bytes.clone())).err();
+        assert_eq!(
+            refused.as_deref(),
+            Some("PDFs can't be previewed here."),
+            "{os}"
+        );
+    }
+    // Other previews still use the helper there.
+    let session = block_on(open_office(
+        Helper::provided(launcher()).on("macos"),
+        OfficeKind::Word,
+        Arc::new(docx("")),
+    ))
+    .expect("opens");
+    assert!(session.helper().is_some());
+    let helper = Helper::provided(launcher()).on("linux");
+    assert_eq!(helper.pdf_refusal(), None);
+    assert!(block_on(open_pdf(helper, bytes)).is_ok());
+}
+
+#[test]
+fn pdf_previews_open_together_do_not_hold_a_helper_each() {
+    // As two viewers build theirs.
+    let open = || {
+        block_on(open_pdf(
+            Helper::with(Some(launcher())),
+            Arc::new(PAGES.to_vec()),
+        ))
+        .expect("opens")
+    };
+    let first = open();
+    let first_pid = first.helper().pid().expect("a helper");
+    let second = open();
+    assert!(!exists(first_pid), "the first helper made room");
+    assert_eq!(first.helper().pid(), None);
+    let second_pid = second.helper().pid().expect("a helper");
+    // The first preview still pages: its helper is started again and given the file.
+    assert!(
+        block_on(first.page(1))
+            .expect("page")
+            .starts_with(b"\x89PNG")
+    );
+    assert!(!exists(second_pid), "and the second made room in turn");
+}
+
+#[test]
 fn a_pdf_draws_in_the_helper() {
-    let bytes = include_bytes!("../../../../tests/fixtures/preview/pages.pdf");
     let session = block_on(open_pdf(
         Helper::provided(launcher()),
-        Arc::new(bytes.to_vec()),
+        Arc::new(PAGES.to_vec()),
     ))
     .expect("opens");
     assert_eq!(session.pages, 2);

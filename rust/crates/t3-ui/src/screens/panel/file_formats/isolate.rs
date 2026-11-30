@@ -15,10 +15,14 @@
 //!
 //! Documents follow the same split. The office readers are this crate's own and bounded in
 //! themselves (`office`), so in process they run under smaller limits: files up to 2 MB that
-//! inflate to at most 8 MB. A PDF is drawn only in a helper: its rasterizer neither polls a
-//! stop nor bounds what it allocates (`pdf`), so without a helper it is refused.
+//! inflate to at most 8 MB. A PDF is drawn only in a helper held to its memory limit: its
+//! rasterizer neither polls a stop nor bounds what it allocates (`pdf`), so without such a
+//! helper it is refused. That is so on WebAssembly and mobile, and on macOS and Windows, where
+//! the helper's limit is not enforced (`isolated::memory_limit_enforced`).
 
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::LazyLock;
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::sqlite::DatabaseError;
@@ -35,7 +39,7 @@ use super::{
     wire,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use t3_platform::isolated::{CallError, Launcher, Payload, Worker};
+use t3_platform::isolated::{self, CallError, Launcher, Payload, Slots, Worker};
 
 pub(super) const TOO_LONG: &str = "This file took too long to preview. Close it and try again.";
 #[cfg(not(target_arch = "wasm32"))]
@@ -64,12 +68,23 @@ const DOCUMENT_TOO_LONG: &str = "This document took too long to preview. Open it
 const PDF_TOO_LONG: &str = "This PDF took too long to load. Try again.";
 /// Databases the preview parses in its own process are at most this large.
 const INLINE_DATABASE_BYTES: usize = 8 * 1024 * 1024;
+/// PDF helpers alive at once. A few hundred bytes can make one map all that its memory limit
+/// allows (2 GiB), so PDF previews open together take turns instead of each holding that much:
+/// an idle helper is ended to make room and reopens its file for its next page.
+#[cfg(not(target_arch = "wasm32"))]
+const PDF_HELPERS: usize = 1;
 
 /// What starts a helper, read where the preview is built (context is not readable later).
 #[derive(Clone)]
 pub(super) struct Helper {
     #[cfg(not(target_arch = "wasm32"))]
     launcher: Option<Launcher>,
+    /// Whether the OS holds a helper to its memory limit.
+    #[cfg(not(target_arch = "wasm32"))]
+    memory_limited: bool,
+    /// What PDF helpers are counted against, apart from the other previews'.
+    #[cfg(not(target_arch = "wasm32"))]
+    pdf_slots: Arc<Slots>,
 }
 
 impl Helper {
@@ -78,22 +93,60 @@ impl Helper {
         {
             use nsh_core::prelude::use_context;
 
-            Self {
-                launcher: use_context::<PreviewHelper>()
+            Self::with(
+                use_context::<PreviewHelper>()
                     .map(|PreviewHelper(launcher)| launcher)
                     .or_else(default_launcher),
-            }
+            )
         }
         #[cfg(target_arch = "wasm32")]
         Self {}
     }
 
-    /// A helper started by `launcher`, as a shell or test provides one.
+    /// What every preview of this process is built with: they share one set of PDF slots.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn with(launcher: Option<Launcher>) -> Self {
+        static PDF_SLOTS: LazyLock<Arc<Slots>> = LazyLock::new(|| Slots::new(PDF_HELPERS));
+        Self {
+            launcher,
+            memory_limited: isolated::memory_limit_enforced(),
+            pdf_slots: PDF_SLOTS.clone(),
+        }
+    }
+
+    /// A helper started by `launcher`, as a shell or test provides one, with PDF slots of its
+    /// own so that tests running together do not wait for each other.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn provided(launcher: Launcher) -> Self {
         Self {
-            launcher: Some(launcher),
+            pdf_slots: Slots::new(PDF_HELPERS),
+            ..Self::with(Some(launcher))
         }
+    }
+
+    /// As on an OS that does not hold a helper to its memory limit.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn on(mut self, os: &str) -> Self {
+        self.memory_limited = isolated::memory_limit_enforced_on(os);
+        self
+    }
+
+    /// What may draw a PDF: a helper held to its memory limit. The rasterizer bounds nothing
+    /// itself (`pdf`), so without that limit a few hundred bytes can take all of the machine's
+    /// memory before the deadline.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pdf_launcher(&self) -> Option<Launcher> {
+        let launcher = self.launcher.as_ref().filter(|_| self.memory_limited)?;
+        Some(launcher.clone().slots(self.pdf_slots.clone()))
+    }
+
+    /// Why no PDF can be previewed here, where that is known before the file is fetched.
+    pub(super) fn pdf_refusal(&self) -> Option<&'static str> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let drawable = self.pdf_launcher().is_some();
+        #[cfg(target_arch = "wasm32")]
+        let drawable = false;
+        (!drawable).then_some(PDF_NEEDS_HELPER)
     }
 }
 
@@ -386,7 +439,7 @@ pub(super) struct PdfSession {
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) async fn open_pdf(helper: Helper, bytes: Arc<Vec<u8>>) -> Result<PdfSession, String> {
     let refused = || PDF_NEEDS_HELPER.to_owned();
-    let worker = Worker::new(helper.launcher.ok_or_else(refused)?);
+    let worker = Worker::new(helper.pdf_launcher().ok_or_else(refused)?);
     let payload = Payload::new(wire::pdf_head(), bytes);
     match worker
         .call(payload.clone(), limit(OPEN_LIMIT), wire::MAX_REPLY)

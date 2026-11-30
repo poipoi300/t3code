@@ -25,6 +25,10 @@ const MAX_BYTES: usize = 50 * 1024 * 1024;
 
 pub(crate) fn pdf_preview(asset: PreviewAsset, name: String) -> impl IntoElement {
     let helper = Helper::current();
+    // Known before the file is fetched: do not download up to 50 MB only to refuse it.
+    if let Some(refusal) = helper.pdf_refusal() {
+        return no_preview(t(refusal)).into_element();
+    }
     asset_preview(asset, MAX_BYTES, move |result| match result {
         Ok(bytes) => document(helper.clone(), name.clone(), bytes).into_element(),
         Err(AssetReadError::TooLarge) => {
@@ -34,6 +38,7 @@ pub(crate) fn pdf_preview(asset: PreviewAsset, name: String) -> impl IntoElement
             no_preview(t("The file could not be loaded. Close it and try again.")).into_element()
         }
     })
+    .into_element()
 }
 
 fn document(helper: Helper, name: String, bytes: Arc<Vec<u8>>) -> impl IntoElement {

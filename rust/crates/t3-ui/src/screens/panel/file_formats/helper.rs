@@ -34,7 +34,8 @@ use super::{
 pub const HELPER_FLAG: &str = "--t3-preview-helper";
 /// The address space the helper may map beyond the executable and libraries it starts with.
 /// The largest request is a 50 MB database held twice, and SQLite is held to [`SQLITE_HEAP`] by
-/// its own limit, so this is room and not a target.
+/// its own limit, so this is room and not a target. The PDF rasterizer has no limit of its own
+/// and can reach this one, so hosts keep few of its helpers and ask only where it is enforced.
 const MEMORY: u64 = 2 * 1024 * 1024 * 1024;
 /// What SQLite may allocate for one database in the helper.
 const SQLITE_HEAP: i64 = 768 * 1024 * 1024;

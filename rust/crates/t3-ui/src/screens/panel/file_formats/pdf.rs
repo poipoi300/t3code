@@ -2,9 +2,10 @@
 //! with pdf.js in a worker (apps/web/src/components/files/PdfViewer.tsx).
 //!
 //! This runs only in the preview's helper process. A PDF's decoders and content streams cannot
-//! be bounded from outside: a 2.6 MB file reached 3.5 GB while one page was drawn, and a 3 KB
-//! file of nested forms ran for 12 s. The helper's address-space limit and the host's kill are
-//! what bound them; the limits here bound only what crosses back.
+//! be bounded from outside: a 2.6 MB file reached 3.5 GB while one page was drawn, a 3 KB file
+//! of nested forms ran for 12 s and a 480 byte dash pattern allocates without end. The helper's
+//! address-space limit and the host's kill are what bound them, so a host asks for a PDF only
+//! where that limit is enforced (`isolate`); the limits here bound only what crosses back.
 
 use std::sync::Arc;
 

@@ -8,8 +8,10 @@ use crate::files_2::{
 };
 use crate::files_3::asset_case;
 use crate::support::{DESKTOP, PHONE};
+use futures::FutureExt as _;
 use nsh_core::prelude::*;
 use nsh_engine::Root;
+use t3_client::workspace::project_files::assets::AssetReadError;
 use t3_platform::isolated::{Launcher, Slots};
 use t3_ui::screens::panel::{file_formats::PreviewHelper, files_tree::FilesRuntime};
 
@@ -187,6 +189,24 @@ fn a_pdf_without_a_helper_is_refused() {
             .expect("images"),
         0
     );
+}
+
+/// No helper at all, as in a browser or on a phone, over a file that would fail to download.
+#[component]
+fn NoPdfRasterizerCase() -> impl IntoElement {
+    let mut setup = asset_case("pages.pdf", PDF.to_vec());
+    setup.viewer.asset_loader = Some(Rc::new(|_| {
+        async { Err(AssetReadError::Unavailable) }.boxed_local()
+    }));
+    surface_fixture(setup)
+}
+
+#[test]
+fn a_pdf_that_cannot_be_drawn_here_is_refused_without_downloading_it() {
+    let mut app = start_root(DESKTOP, Root::of::<NoPdfRasterizerCase>());
+    // Not the load failure the download would have ended in.
+    app.wait_for("text:/PDFs can't be previewed here/")
+        .expect("reason");
 }
 
 #[test]
