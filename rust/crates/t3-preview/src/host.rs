@@ -159,6 +159,7 @@ impl PreviewHost {
             preview,
             html,
             discovery,
+            ..
         } = PreviewServices::build(input, Ok(driver), discovery_enabled).await?;
         Ok(Self {
             runtime,
@@ -171,6 +172,8 @@ impl PreviewHost {
 
 /// Native session management, HTML publication and port discovery outlive browser availability.
 pub struct PreviewServices {
+    /// The Node/Playwright worker passed startup checks. Chromium is prepared lazily.
+    pub browser_available: bool,
     pub preview: PreviewService,
     pub html: HtmlService,
     pub discovery: PortDiscovery,
@@ -230,6 +233,7 @@ impl PreviewServices {
         worker: Result<Arc<dyn BrowserDriver>>,
         discovery_enabled: bool,
     ) -> Result<Self> {
+        let browser_available = worker.is_ok();
         let driver = worker.clone().unwrap_or_else(|error| {
             Arc::new(UnavailableBrowserDriver {
                 missing_node: matches!(error, Error::NodeRequired),
@@ -254,6 +258,7 @@ impl PreviewServices {
             worker.ok(),
         );
         Ok(Self {
+            browser_available,
             preview,
             html,
             discovery: PortDiscovery::with_options(discovery_enabled, "/proc".into())?,

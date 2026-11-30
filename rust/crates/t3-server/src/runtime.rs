@@ -233,7 +233,7 @@ async fn start_configured(
         // the desktop waits on would be lost: print them as the subscriber does.
         t3_persistence::migrations::set_log_sink(print_migration_log);
     }
-    let local = LocalServices::open(config, address.port(), policy).await?;
+    let mut local = LocalServices::open(config, address.port(), policy).await?;
     // Dev mode is `--dev-url` / `VITE_DEV_SERVER_URL`, as in TypeScript; it keeps the free
     // Replay (dev) provider (`seedDevReplayInstance` in ProviderInstanceRegistryHydration.ts).
     #[cfg(feature = "orchestration")]
@@ -250,7 +250,7 @@ async fn start_configured(
     let prepared = async {
         let pairing_credential = local.auth.startup_pairing_credential().await?;
         start_domains(
-            &local,
+            &mut local,
             &shutdown,
             &mut domains,
             account_home,
@@ -484,7 +484,7 @@ fn startup_requires_terminal_writer_admission_when_terminals_are_enabled() {
 }
 
 async fn start_domains(
-    local: &LocalServices,
+    local: &mut LocalServices,
     shutdown: &CancellationToken,
     domains: &mut Domains,
     account_home: std::path::PathBuf,
@@ -531,8 +531,6 @@ async fn start_domains(
         let git = crate::adapters::git::GitAdapter::start(&context, domains).await;
         domains.insert_runtime(git)?;
     }
-    #[cfg(feature = "cloud")]
-    domains.insert_runtime(crate::adapters::cloud::CloudAdapter::start(&context).await?)?;
     // Device hosts resolve a thread's workspace through the same authority.
     #[cfg(feature = "device")]
     let device_workspaces = workspaces.clone();
@@ -563,14 +561,34 @@ async fn start_domains(
         domains.insert(crate::workspaces::terminal_transport())?;
     }
     #[cfg(feature = "preview")]
-    {
+    let context = {
         let preview = crate::adapters::preview::PreviewAdapter::start(&context).await?;
         #[cfg(feature = "terminal")]
         if let Some(terminal) = domains.get::<crate::adapters::terminal::TerminalAdapter>() {
             preview.observe_terminals(terminal);
         }
+        let available = preview.browser_available;
         domains.insert_runtime(preview)?;
-    }
+
+        // Publish before cloud and peer services copy the environment descriptor.
+        let DomainContext {
+            database,
+            shutdown,
+            account_home,
+            environment,
+            ..
+        } = context;
+        local.environment.capabilities.server_browser = Some(available);
+        DomainContext {
+            local,
+            database,
+            shutdown,
+            account_home,
+            environment,
+        }
+    };
+    #[cfg(feature = "cloud")]
+    domains.insert_runtime(crate::adapters::cloud::CloudAdapter::start(&context).await?)?;
     // Before orchestration: provider sessions receive their MCP credential from it.
     #[cfg(feature = "mcp")]
     let mcp_sessions = {

@@ -190,11 +190,11 @@ async fn domains(home: &Path) -> (LocalServices, Domains, CancellationToken) {
         static_dir: None,
     })
     .unwrap();
-    let local = LocalServices::open(config, 1, None).await.unwrap();
+    let mut local = LocalServices::open(config, 1, None).await.unwrap();
     let mut domains = Domains::default();
     let shutdown = CancellationToken::new();
     start_domains(
-        &local,
+        &mut local,
         &shutdown,
         &mut domains,
         home.into(),

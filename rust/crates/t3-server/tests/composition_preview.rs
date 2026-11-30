@@ -281,6 +281,20 @@ fn failure(exit: Exit, tag: &str) -> Value {
 }
 
 #[tokio::test]
+async fn config_advertises_the_validated_browser_worker() {
+    for available in [false, true] {
+        let mut server = Server::start(available).await;
+        let config = success(server.call("server.getConfig", json!({})).await);
+        server.socket.close(None).await.unwrap();
+        server.runtime.shutdown().await.unwrap();
+        assert_eq!(
+            config["environment"]["capabilities"]["serverBrowser"],
+            available
+        );
+    }
+}
+
+#[tokio::test]
 async fn preview_sessions_and_profile_cleanup_work_without_a_browser_worker() {
     for missing_module in [false, true] {
         let mut server = Server::start_with(missing_module, |root, env| {

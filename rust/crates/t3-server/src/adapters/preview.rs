@@ -17,6 +17,7 @@ use t3_preview::{
 };
 
 pub struct PreviewAdapter {
+    pub browser_available: bool,
     pub browser: PreviewService,
     pub html: t3_preview::HtmlService,
     pub discovery: PortDiscovery,
@@ -86,6 +87,7 @@ impl PreviewAdapter {
             crate::Error::Service("Preview discovery initialization failed.".into())
         })?;
         Ok(Arc::new(Self {
+            browser_available: host.browser_available,
             browser: host.preview,
             html: host.html,
             discovery: host.discovery,
