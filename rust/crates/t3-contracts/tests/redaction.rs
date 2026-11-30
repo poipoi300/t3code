@@ -383,3 +383,44 @@ fn secret_named_string_fields_have_redacting_debug() {
         "secret fields with a plain Debug: {leaks:#?}"
     );
 }
+
+/// A sign-in's progress carries the account hint and one-time codes of its page, and a reply
+/// carries what the user typed.
+#[test]
+fn provider_sign_in_types_hide_what_signs_in() -> Result<(), serde_json::Error> {
+    use t3_contracts::provider_setup::{
+        ProviderAuthCompleteInput, ProviderAuthResponse, ProviderAuthState,
+    };
+    let url = format!("https://auth.example.test/authorize?id_token_hint={MARKER}");
+    let state = |interaction: Value| {
+        serde_json::from_value::<ProviderAuthState>(json!({
+            "instanceId":"codex","phase":"waiting","flowId":"flow","authorizationUrl":url,
+            "expiresAt":null,"message":null,"interaction":interaction
+        }))
+    };
+    let mut printed = Vec::new();
+    for interaction in [
+        json!({"type":"browser","id":"browser","url":url,"requiresConsent":false}),
+        json!({"type":"deviceCode","id":"device","url":url,"userCode":MARKER}),
+        json!({"type":"terminal","id":"terminal","output":MARKER}),
+    ] {
+        let state = state(interaction)?;
+        assert!(state.interaction.is_some(), "the interaction decoded");
+        printed.push(format!("{state:?}"));
+    }
+    let complete: ProviderAuthCompleteInput =
+        serde_json::from_value(json!({"instanceId":"codex","flowId":"flow","callbackUrl":url}))?;
+    printed.push(format!("{complete:?}"));
+    for response in [
+        json!({"type":"terminal","data":MARKER}),
+        json!({"type":"credentials","values":{"apiKey":MARKER}}),
+    ] {
+        let response: ProviderAuthResponse = serde_json::from_value(response)?;
+        printed.push(format!("{response:?}"));
+    }
+    for printed in printed {
+        assert!(!printed.contains(MARKER), "leaks a secret: {printed}");
+        assert!(printed.contains("[REDACTED]"), "{printed}");
+    }
+    Ok(())
+}

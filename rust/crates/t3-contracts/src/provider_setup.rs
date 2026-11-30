@@ -47,7 +47,7 @@ pub struct ProviderCredentialField {
     pub label: TrimmedNonEmptyString,
     pub secret: bool,
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
     rename_all = "camelCase",
@@ -101,7 +101,7 @@ pub struct ProviderAuthTerminalSize {
     pub cols: u64,
     pub rows: u64,
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ProviderAuthResponse {
     Browser {
@@ -189,7 +189,7 @@ pub enum ProviderCredentialOwner {
     #[serde(rename = "t3")]
     T3,
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderAuthState {
     pub instance_id: ProviderInstanceId,
@@ -227,7 +227,7 @@ fn deserialize_auth_methods<'de, D: serde::Deserializer<'de>>(
     crate::wire::deserialize_lenient_array(d).map(Some)
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderAuthCompleteInput {
     pub instance_id: ProviderInstanceId,
@@ -416,6 +416,70 @@ pub struct ChatGptHandoffInput {
 pub enum ChatGptHandoffState {
     Auth { state: ProviderAuthState },
     Finished { profile: ChatGptTransferredProfile },
+}
+
+// Sign-in pages and callbacks carry account hints and one-time codes, and replies carry what
+// the user typed.
+crate::redacted_debug!(ProviderAuthState { instance_id, phase, flow_id, expires_at, message, methods, interaction, credential_owner } redact { authorization_url });
+crate::redacted_debug!(ProviderAuthCompleteInput { instance_id, flow_id } redact { callback_url });
+
+impl std::fmt::Debug for ProviderAuthInteraction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::wire::Redacted;
+        match self {
+            Self::Browser {
+                id,
+                url,
+                requires_consent,
+                accepts_callback,
+            } => f
+                .debug_struct("Browser")
+                .field("id", id)
+                .field("url", &Redacted::of(url))
+                .field("requires_consent", requires_consent)
+                .field("accepts_callback", accepts_callback)
+                .finish(),
+            Self::DeviceCode { id, url, user_code } => f
+                .debug_struct("DeviceCode")
+                .field("id", id)
+                .field("url", &Redacted::of(url))
+                .field("user_code", &Redacted::of(user_code))
+                .finish(),
+            Self::Terminal {
+                id,
+                output,
+                output_offset,
+            } => f
+                .debug_struct("Terminal")
+                .field("id", id)
+                .field("output", &Redacted::of(output))
+                .field("output_offset", output_offset)
+                .finish(),
+            Self::Credentials { id, fields } => f
+                .debug_struct("Credentials")
+                .field("id", id)
+                .field("fields", fields)
+                .finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for ProviderAuthResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::wire::Redacted;
+        match self {
+            Self::Browser { action } => f.debug_struct("Browser").field("action", action).finish(),
+            Self::Terminal { data, size } => f
+                .debug_struct("Terminal")
+                .field("data", &Redacted::of(data))
+                .field("size", size)
+                .finish(),
+            Self::Credentials { values } => f
+                .debug_struct("Credentials")
+                .field("values", &Redacted::of(values))
+                .finish(),
+        }
+    }
 }
 
 crate::redacted_debug!(ChatGptReconnectProfile { client_id, subject, email, redirect_uri, connection_label, sharing_enabled } redact { id_token_hint });
