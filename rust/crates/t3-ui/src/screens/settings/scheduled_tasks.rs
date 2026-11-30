@@ -4,7 +4,7 @@ mod editor;
 
 use std::{collections::BTreeSet, rc::Rc};
 
-use futures::{StreamExt, future::LocalBoxFuture};
+use futures::{FutureExt, StreamExt, future::LocalBoxFuture};
 use nsh_core::prelude::*;
 use t3_client::{
     ClientError, ClientStore,
@@ -57,10 +57,16 @@ pub(super) trait Client {
     fn store(&self) -> ClientStore;
     fn source(&self) -> OrchestrationV2CreationSource;
     fn tasks(&self, id: &EnvironmentId) -> QueryLease<ScheduledTaskListResult>;
-    fn live_tasks(&self, id: &EnvironmentId) -> Option<Rc<ScheduledTaskListResult>>;
     fn automation_session(&self, id: &EnvironmentId) -> Option<Generation>;
     fn can_manage_tasks(&self, id: &EnvironmentId) -> bool;
     fn task_action(&self, id: EnvironmentId, action: ScheduledTaskAction) -> Call;
+    fn task_action_after(
+        &self,
+        id: EnvironmentId,
+        task: &ScheduledTask,
+        action: ScheduledTaskAction,
+        confirmation: Call,
+    ) -> Call;
     fn archived(&self, id: &EnvironmentId) -> QueryLease<OrchestrationV2ArchivedShellSnapshot>;
     fn can_manage_archive(&self, key: &ThreadKey) -> bool;
     fn archive_action(&self, key: ThreadKey, delete: bool) -> Call;
@@ -76,9 +82,6 @@ impl<P: Platform + Clone + 'static> Client for ClientRuntime<P> {
     fn tasks(&self, id: &EnvironmentId) -> QueryLease<ScheduledTaskListResult> {
         self.scheduled_tasks(id)
     }
-    fn live_tasks(&self, id: &EnvironmentId) -> Option<Rc<ScheduledTaskListResult>> {
-        self.live_scheduled_tasks(id)
-    }
     fn automation_session(&self, id: &EnvironmentId) -> Option<Generation> {
         self.automation_session(id)
     }
@@ -87,6 +90,15 @@ impl<P: Platform + Clone + 'static> Client for ClientRuntime<P> {
     }
     fn task_action(&self, id: EnvironmentId, action: ScheduledTaskAction) -> Call {
         self.scheduled_task_action(id, action)
+    }
+    fn task_action_after(
+        &self,
+        id: EnvironmentId,
+        task: &ScheduledTask,
+        action: ScheduledTaskAction,
+        confirmation: Call,
+    ) -> Call {
+        self.scheduled_task_action_after(id, task, action, confirmation)
     }
     fn archived(&self, id: &EnvironmentId) -> QueryLease<OrchestrationV2ArchivedShellSnapshot> {
         self.archived_snapshot(id)
@@ -136,7 +148,7 @@ pub(super) fn observe<T: PartialEq + 'static>(
 
 pub(super) fn action_error(title: &'static str, outcome: Result<(), ClientError>) {
     if let Err(error) = outcome
-        && !matches!(error, ClientError::Cancelled)
+        && !crate::ui::toast::report_session_refusal(&error)
     {
         toast_manager().add(ToastOptions {
             variant: ToastVariant::Error,
@@ -504,7 +516,6 @@ fn task_row(
                 || !service.with(|service| service.0.can_manage_tasks(&target.environment))
         })
     };
-    let schedule_kind = std::mem::discriminant(&task.schedule);
     let act = move |action, prompt: Option<(String, ConfirmDialogVariant)>| {
         if disabled() {
             return;
@@ -512,10 +523,7 @@ fn task_row(
         let environment = target.with(|target| target.environment.clone());
         let key = (environment.clone(), id.get());
         let service = service.get();
-        let confirmation = if let Some((message, variant)) = prompt {
-            let Some(session) = service.0.automation_session(&environment) else {
-                return;
-            };
+        let work = if let Some((message, variant)) = prompt {
             let Some(view) = context.view() else {
                 return;
             };
@@ -528,39 +536,35 @@ fn task_row(
             ) else {
                 return;
             };
-            Some((answer, session, view.search.clone()))
+            let scope = view.search.clone();
+            let selected = target.with(|target| target.task.clone());
+            let Some(task) = selected else { return };
+            let scoped_environment = environment.clone();
+            let project = task.project_id.clone();
+            let confirmation = async move {
+                if !answer.await {
+                    return Err(ClientError::Cancelled);
+                }
+                if !context.view().is_some_and(|view| {
+                    view.search == scope
+                        && view.scope.contains_project(&scoped_environment, &project)
+                }) {
+                    return Err(ClientError::SessionChanged);
+                }
+                Ok(())
+            }
+            .boxed_local();
+            service
+                .0
+                .task_action_after(environment, &task, action, confirmation)
         } else {
-            None
+            service.0.task_action(environment, action)
         };
         pending.update(|pending| {
             pending.insert(key.clone());
         });
         context.spawn(async move {
-            let result = async {
-                if let Some((answer, session, scope)) = confirmation {
-                    if !answer.await {
-                        return Err(ClientError::Cancelled);
-                    }
-                    let is_current = service.0.automation_session(&environment) == Some(session)
-                        && context.view().is_some_and(|view| {
-                            view.search == scope
-                                && service.0.live_tasks(&environment).is_some_and(|data| {
-                                    data.tasks.iter().any(|task| {
-                                        task.id == key.1
-                                            && std::mem::discriminant(&task.schedule) == schedule_kind
-                                            && view.scope.contains_project(&environment, &task.project_id)
-                                    })
-                                })
-                        });
-                    if !is_current {
-                        return Err(ClientError::Rejected {
-                            message: t("The task, connection, or Settings scope changed. Open the action again.").to_owned(),
-                            detail: None,
-                        });
-                    }
-                }
-                service.0.task_action(environment, action).await
-            }.await;
+            let result = work.await;
             if let Some(mut keys) = pending.try_get() {
                 keys.remove(&key);
                 pending.try_set(keys);

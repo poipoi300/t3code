@@ -131,4 +131,7 @@ fn archived_delete_cancels_when_live_shell_restores_the_thread() {
         actions.is_empty(),
         "archive delete reached the live thread: {actions:?}"
     );
+    app.wait_for("Connection or selection changed. Review and try again.")
+        .expect("an informational refusal");
+    assert!(!app.screen().shows("Failed to delete thread"));
 }

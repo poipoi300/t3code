@@ -573,8 +573,9 @@ fn reconnect_and_task_removal_cancel_a_pending_run() {
         .expect("confirm stale run");
     let [_, _, runs, _, _] = read_calls(&mut app);
     assert!(runs.is_empty(), "stale confirmation sent a run: {runs:?}");
-    app.wait_for("Could not update scheduled task")
-        .expect("explain cancellation");
+    assert!(!app.screen().shows("Could not update scheduled task"));
+    app.wait_for("Connection or selection changed. Review and try again.")
+        .expect("an informational refusal");
 }
 
 #[test]
@@ -599,8 +600,9 @@ fn repairing_cancels_confirmations_even_when_the_task_still_exists() {
             runs.is_empty() && deletes.is_empty(),
             "stale {action} crossed the re-pair: runs={runs:?}, deletes={deletes:?}"
         );
-        app.wait_for("Could not update scheduled task")
-            .expect("explain cancellation");
+        assert!(!app.screen().shows("Could not update scheduled task"));
+        app.wait_for("Connection or selection changed. Review and try again.")
+            .expect("an informational refusal");
 
         app.press(&format!("role:button[{action} Re-paired summary]"))
             .expect("request action in the current session");
@@ -628,8 +630,9 @@ fn live_schedule_type_change_cancels_a_pending_delete() {
         .expect("live schedule changed");
     app.press("role:button[Confirm]")
         .expect("confirm stale deletion");
-    app.wait_for("Could not update scheduled task")
-        .expect("explain cancellation");
+    assert!(!app.screen().shows("Could not update scheduled task"));
+    app.wait_for("Connection or selection changed. Review and try again.")
+        .expect("an informational refusal");
     let [_, _, _, deletes, _] = read_calls(&mut app);
     assert!(
         deletes.is_empty(),
@@ -675,8 +678,9 @@ fn narrowing_multi_environment_scope_cancels_a_pending_delete() {
         .expect("the task itself still matches");
     app.press("role:button[Confirm]")
         .expect("confirm with a different scope");
-    app.wait_for("Could not update scheduled task")
-        .expect("explain cancellation");
+    assert!(!app.screen().shows("Could not update scheduled task"));
+    app.wait_for("Connection or selection changed. Review and try again.")
+        .expect("an informational refusal");
     let [_, _, _, deletes, _] = read_calls(&mut app);
     assert!(
         deletes.is_empty(),

@@ -9,7 +9,7 @@ use t3_contracts::{
         WsScheduledTasksUpsertRpc,
     },
     scheduled_task::{
-        ScheduledTaskDeleteInput, ScheduledTaskListInput, ScheduledTaskListResult,
+        ScheduledTask, ScheduledTaskDeleteInput, ScheduledTaskListInput, ScheduledTaskListResult,
         ScheduledTaskSetEnabledInput, ScheduledTaskUpsertInput,
     },
 };
@@ -83,6 +83,48 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
             .and_then(|client| client.session())
             .and_then(|session| session.grants_scope(AuthEnvironmentScope::OrchestrationOperate))
             == Some(true)
+    }
+
+    pub fn scheduled_task_action_after(
+        &self,
+        environment: EnvironmentId,
+        task: &ScheduledTask,
+        action: ScheduledTaskAction,
+        confirmation: LocalBoxFuture<'static, Result<(), ClientError>>,
+    ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
+        let identity = |task: &ScheduledTask| {
+            (
+                task.id.clone(),
+                task.created_at.clone(),
+                task.project_id.clone(),
+                task.schedule.clone(),
+                task.title.clone(),
+                task.prompt.clone(),
+            )
+        };
+        let id = task.id.clone();
+        let binding = match &action {
+            ScheduledTaskAction::RunNow(target) | ScheduledTaskAction::Delete(target)
+                if target == &id =>
+            {
+                self.bind_action(&environment, identity(task))
+            }
+            _ => Err(ClientError::InvalidPayload(
+                "scheduled task confirmation target".into(),
+            )),
+        };
+        let runtime = self.clone();
+        async move {
+            confirmation.await?;
+            let live = runtime.live_scheduled_tasks(&environment);
+            let current = live
+                .as_ref()
+                .and_then(|data| data.tasks.iter().find(|task| task.id == id))
+                .map(identity);
+            binding?.check(&runtime, current.as_ref())?;
+            runtime.scheduled_task_action(environment, action).await
+        }
+        .boxed_local()
     }
 
     pub fn scheduled_task_action(
