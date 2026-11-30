@@ -1409,13 +1409,14 @@ impl PluginSpec for ComposerDocumentPlugin {
         // Code and literal text are pasted verbatim; their HTML is never read. So is one plain line
         // pasted into shown Markdown source, which the web inserts before it looks for context.
         let from = state.selection().resolved_from();
+        // The mark is looked for first: it is rarely there, and the atom scan costs more.
         let verbatim = from.parent().ty().spec().code
             || (!text.contains('\n')
-                && source::collect_atoms(&format!("{text}\n")).is_empty()
                 && from
                     .marks()
                     .iter()
-                    .any(|mark| mark.ty().name() == markdown_source::SOURCE_MARK));
+                    .any(|mark| mark.ty().name() == markdown_source::SOURCE_MARK)
+                && source::collect_atoms(&format!("{text}\n")).is_empty());
         let text = match context {
             Some(import) if !verbatim && mode != EditorMode::Literal => import(&text, &event.html),
             _ => text,
