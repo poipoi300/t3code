@@ -165,8 +165,10 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
             let mut sent: Option<WorktreeSetupView> = None;
             let mut was_preparing = false;
             let mut preparation_ended = false;
-            // The current tracker subscription ended cleanly; it can never answer again.
-            let mut tracker_ended = false;
+            // The session whose tracker subscription ended cleanly; that tracker can never
+            // answer again. A reconnect installs a new tracker inside the same stream, so the
+            // mark only applies to frames from the session that ended.
+            let mut tracker_ended: Option<Generation> = None;
             loop {
                 let facts = thread_facts(&runtime, &key);
                 let enabled = facts.setup_enabled();
@@ -191,9 +193,9 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
                 // answers, or the Failed/Cancelled card would be lost with the subscription.
                 let awaiting_terminal = preparation_ended
                     && frames.is_some()
-                    && !tracker_ended
                     && held.as_ref().is_some_and(|held| {
-                        held.frame.is_some()
+                        tracker_ended != Some(held.session)
+                            && held.frame.is_some()
                             && held.snapshot.phase == WorktreeSetupPhase::Running
                             && !worktree_setup_agent_started(&held.snapshot)
                     });
@@ -201,7 +203,7 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
                     TrackedSetup::retain_settled(&mut held);
                 }
                 if enabled && frames.is_none() {
-                    tracker_ended = false;
+                    tracker_ended = None;
                     let input = WorktreeSetupSubscribeInput {
                         thread_id: key.thread.clone(),
                     };
@@ -323,7 +325,7 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
                     Some(Some(Ok((session, TrackerFrame::Ended))))
                         if store.session_is_current(&key.environment, session) =>
                     {
-                        tracker_ended = true;
+                        tracker_ended = Some(session);
                     }
                     Some(None) => frames = None,
                     _ => {}

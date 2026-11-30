@@ -838,6 +838,57 @@ fn a_tracker_that_ended_before_preparation_ends_does_not_start_a_wait() {
 }
 
 #[test]
+fn an_old_sessions_tracker_end_does_not_stop_the_replacement_from_answering() {
+    let mut h = Harness::new("env");
+    let (runtime, server) = setup(&mut h);
+    let mut preparing = json!({"status":"preparing","latestRunStartedAt":null,
+        "activityRunStatus":"preparing","activityRunStartedAt":NOW});
+    preparing["worktreePath"] = Value::Null;
+    update_setup_shell(&runtime, preparing.clone());
+    let mut watch = runtime.worktree_setup().watch(key("t1"));
+    h.settle();
+    watch.next().now_or_never().unwrap().unwrap();
+    let old = server.setup_streams.borrow()[0].clone();
+    old.unbounded_send(snapshot("running", 4)).unwrap();
+    h.settle();
+    old.close_channel();
+    h.settle();
+
+    h.run(runtime.reconnect(&environment("env"))).unwrap();
+    h.settle();
+    update_setup_shell(&runtime, preparing);
+    h.settle();
+    let current = server.setup_streams.borrow().last().unwrap().clone();
+    current.unbounded_send(snapshot("running", 0)).unwrap();
+    h.settle();
+    while let Some(Some(_)) = watch.next().now_or_never() {}
+
+    update_setup_shell(
+        &runtime,
+        json!({"worktreePath":null,"status":"interrupted","latestRunStartedAt":null,
+            "activityRunStatus":null,"activityRunStartedAt":null}),
+    );
+    h.settle();
+    assert!(
+        !current.is_closed(),
+        "the replacement tracker may still answer"
+    );
+    let mut cancelled = snapshot("cancelled", 1);
+    cancelled["worktreePath"] = Value::Null;
+    current.unbounded_send(cancelled).unwrap();
+    h.settle();
+    let mut last = None;
+    while let Some(Some(view)) = watch.next().now_or_never() {
+        last = Some(view);
+    }
+    assert_eq!(
+        last.and_then(|view| view.row_input)
+            .and_then(|input| input["phase"].as_str().map(str::to_owned)),
+        Some("cancelled".to_owned())
+    );
+}
+
+#[test]
 fn cancel_answers_the_server_result_keeps_failures_typed_and_skips_finished_setups() {
     let mut h = Harness::new("env");
     let (runtime, server) = setup(&mut h);
