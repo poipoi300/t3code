@@ -4,7 +4,6 @@ use super::messages_timeline::{MessagesTimelineRow, MessagesTimelineRowContent};
 use crate::view_logic::{
     JsTrim,
     context_references::collect_references,
-    is_js_whitespace,
     session::{
         ChatMessage, MessageAttachment,
         timestamps::{TimestampHost, TimestampPresenter},
@@ -14,7 +13,7 @@ use serde_json::Value;
 use std::{collections::BTreeSet, rc::Rc};
 use t3_contracts::{
     chat_attachment::{ChatAttachment, ChatFileAttachment},
-    composer_context::{COMPOSER_CONTEXT_LABEL_MAX_CHARS, ComposerContextRecord},
+    composer_context::ComposerContextRecord,
     settings::TimestampFormat,
 };
 
@@ -203,52 +202,18 @@ pub struct Reference {
     pub end: usize,
 }
 
-pub fn sanitize_label(label: &str, kind: &str) -> String {
-    let mut cleaned = String::new();
-    let mut separator = false;
-    for ch in label.chars() {
-        if is_js_whitespace(ch) || matches!(ch, '[' | ']' | '\\') {
-            separator = !cleaned.is_empty();
-            continue;
-        }
-        if separator {
-            cleaned.push(' ');
-        }
-        cleaned.push(ch);
-        separator = false;
-    }
-    let mut units = 0;
-    let end = cleaned.char_indices().find_map(|(index, ch)| {
-        units += ch.len_utf16();
-        (units > COMPOSER_CONTEXT_LABEL_MAX_CHARS).then_some(index)
-    });
-    if let Some(end) = end {
-        cleaned.truncate(end);
-    }
-    if cleaned.is_empty() {
-        kind.into()
-    } else {
-        cleaned
-    }
-}
+pub use t3_shared::composer_context_references::sanitize_label;
 
 pub fn context_references(text: &str) -> Vec<Reference> {
     collect_references(text)
         .into_iter()
-        .map(|reference| {
-            let source = &text[reference.start..reference.end];
-            let label = source
-                .split_once('[')
-                .and_then(|(_, tail)| tail.split_once("](t3-context:"))
-                .map_or(reference.kind, |(label, _)| label);
-            Reference {
-                kind: reference.kind.into(),
-                context_id: reference.context_id.into(),
-                label: sanitize_label(label, reference.kind),
-                source: source.into(),
-                start: reference.start,
-                end: reference.end,
-            }
+        .map(|reference| Reference {
+            kind: reference.kind.into(),
+            context_id: reference.context_id.into(),
+            label: sanitize_label(reference.label, reference.kind),
+            source: text[reference.start..reference.end].into(),
+            start: reference.start,
+            end: reference.end,
         })
         .collect()
 }

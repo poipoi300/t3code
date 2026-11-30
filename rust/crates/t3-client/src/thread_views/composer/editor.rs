@@ -4,8 +4,10 @@ use super::super::{
     rich_text::{Mark, parse_inline_markdown},
     text_scan::Utf16Offsets,
 };
+use crate::view_logic::context_references::collect_references;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use t3_shared::composer_context_references::sanitize_label;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunKind {
@@ -951,7 +953,7 @@ pub fn serialize_document(doc: &Value) -> RichDocMap {
         block_pos += node_size(block);
     }
     let mut seen = BTreeSet::new();
-    for reference in crate::view_logic::context_references::collect_references(&map.value) {
+    for reference in collect_references(&map.value) {
         if seen.insert(reference.context_id.to_owned()) {
             map.context_ids.push(reference.context_id.to_owned());
         }
@@ -983,10 +985,9 @@ fn atom_node(
             json!({"type":"composer-citation","attrs":{"citation":citation,"source":atom.source}})
         }
         AtomKind::ContextReference => {
-            let label = atom.source.split_once('[')?.1.split_once("](")?.0;
-            let href = atom.source.split_once("](")?.1.strip_suffix(')')?;
-            let (kind, id) = document::parse_context_href(href)?;
-            json!({"type":"composer-context-reference","attrs":{"kind":kind,"contextId":id,"label":label,"source":atom.source}})
+            let reference = collect_references(&atom.source).pop()?;
+            let label = sanitize_label(reference.label, reference.kind);
+            json!({"type":"composer-context-reference","attrs":{"kind":reference.kind,"contextId":reference.context_id,"label":label,"source":atom.source}})
         }
     })
 }

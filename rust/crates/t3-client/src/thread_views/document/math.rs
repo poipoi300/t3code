@@ -1,7 +1,7 @@
 //! Where formulas sit in composer source, which no chip or style reads. Every search for a
 //! closing delimiter goes through an index or a remembered position: an unmatched opener must not
 //! make the scan quadratic.
-use super::{AtomKind, Links, is_closing_fence, parse_opening_fence};
+use super::{Links, is_closing_fence, parse_opening_fence};
 use crate::thread_views::text_scan::Runs;
 use std::collections::BTreeMap;
 
@@ -40,7 +40,7 @@ pub(super) fn math_ranges(text: &str) -> Vec<(usize, usize)> {
             line_start = checked + relative + 1;
         }
         checked = at;
-        if let Some((end, _, AtomKind::Mention)) = links.at(text, at) {
+        if let Some((end, Some(_))) = links.at(text, at) {
             at = end;
             continue;
         }

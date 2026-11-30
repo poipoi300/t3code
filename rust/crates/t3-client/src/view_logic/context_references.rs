@@ -1,81 +1,11 @@
 //! The inline-reference operations used when snapshotting a composer send.
 use crate::view_logic::JsTrim;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContextReference<'a> {
-    pub kind: &'a str,
-    pub context_id: &'a str,
-    pub start: usize,
-    pub end: usize,
-}
+pub use t3_shared::composer_context_references::{ContextReference, is_context_id};
 
+/// The references of `text`: the same ones the server expands, from the shared reader.
 pub fn collect_references(text: &str) -> Vec<ContextReference<'_>> {
-    let mut references = Vec::new();
-    let mut cursor = 0;
-    while let Some(relative) = text[cursor..].find("](t3-context://v1/") {
-        let close = cursor + relative;
-        let label_start = text[..close]
-            .rfind(['\n', ']'])
-            .map_or(0, |i| i + 1)
-            .max(cursor);
-        let mut label_units = 0;
-        let mut open = None;
-        for (offset, ch) in text[label_start..close].char_indices().rev() {
-            if ch == '[' {
-                open = Some(label_start + offset);
-            }
-            label_units += ch.len_utf16();
-            if label_units > 512 {
-                break;
-            }
-        }
-        let Some(open) = open else {
-            cursor = close + 2;
-            continue;
-        };
-        let href_start = close + 2;
-        let Some(end) = text[href_start..].find(')').map(|i| i + href_start) else {
-            break;
-        };
-        let href = &text[href_start..end];
-        let rest = &href["t3-context://v1/".len()..];
-        if let Some((kind, id)) = rest.split_once('/')
-            && valid_kind(kind)
-            && valid_id(id)
-            && text[open + 1..close].encode_utf16().count() <= 512
-            && href["t3-context://v1/".len()..].encode_utf16().count() <= 200
-        {
-            references.push(ContextReference {
-                kind,
-                context_id: id,
-                start: if open > 0 && text.as_bytes()[open - 1] == b'!' {
-                    open - 1
-                } else {
-                    open
-                },
-                end: end + 1,
-            });
-        }
-        cursor = end + 1;
-    }
-    references
-}
-
-fn valid_kind(kind: &str) -> bool {
-    !kind.is_empty()
-        && kind.len() <= 40
-        && kind.as_bytes()[0].is_ascii_lowercase()
-        && kind
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
-
-fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    t3_shared::composer_context_references::references(text).collect()
 }
 
 pub fn strip_references(text: &str) -> String {
@@ -206,7 +136,7 @@ pub fn remove_reference(text: &str, context_id: &str) -> String {
 
 pub fn kind_scoped_id(kind: &str, producer_id: &str) -> String {
     let id = format!("{kind}_{producer_id}");
-    if valid_id(&id) {
+    if is_context_id(&id) {
         return id;
     }
     let units: Vec<_> = id.encode_utf16().collect();

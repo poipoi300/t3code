@@ -153,30 +153,15 @@ fn decode_percent(value: &str) -> Option<String> {
     }
     String::from_utf8(bytes).ok()
 }
-pub fn parse_context_href(href: &str) -> Option<(&str, &str)> {
-    let (kind, id) = href.strip_prefix("t3-context://v1/")?.split_once('/')?;
-    (kind.len() <= 40
-        && kind.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-        && kind
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !id.is_empty()
-        && id.len() <= 128
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
-    .then_some((kind, id))
-}
+pub use t3_shared::composer_context_references::parse_href as parse_context_href;
 /// What `[label](href)` can still be once it is longer than any label the web takes.
 const MAX_LINK_LABEL_UNITS: usize = 512;
-/// `t3-context://v1/`, a 40-byte kind, a slash and a 128-byte id.
-const MAX_CONTEXT_HREF: usize = 185;
 /// How much percent-encoded href a text may have decoded, on top of a few times its length: links
 /// that share one enormous href past this stay plain text.
 const HREF_DECODE_ALLOWANCE: usize = 64 * 1024;
 
-/// The `[label](href)` links of one text, remembering where each delimiter was last found: many
-/// openers may share one far closer, or have none.
+/// The `[label](path)` file links of one text, remembering where each delimiter was last found:
+/// many openers may share one far closer, or have none. Context references have their own reader.
 #[derive(Default)]
 struct Links {
     label: Next,
@@ -186,7 +171,9 @@ struct Links {
     decoded: usize,
 }
 impl Links {
-    fn at<'a>(&mut self, text: &'a str, at: usize) -> Option<(usize, Cow<'a, str>, AtomKind)> {
+    /// Where the `[label](href)` at `at` ends, and its path if it names a file by its basename.
+    /// The web's pattern takes a link of that shape whole, file or not.
+    fn at<'a>(&mut self, text: &'a str, at: usize) -> Option<(usize, Option<Cow<'a, str>>)> {
         if !text[at..].starts_with('[') {
             return None;
         }
@@ -213,15 +200,11 @@ impl Links {
         let href_start = label_end + 2;
         let end = self.close.char(text, href_start, |ch| ch == ')')?;
         let href = &text[href_start..end];
-        if href.len() <= MAX_CONTEXT_HREF
-            && let Some((_, id)) = parse_context_href(href)
-        {
-            return Some((end + 1, Cow::Borrowed(id), AtomKind::ContextReference));
-        }
-        if self
-            .space
-            .char(text, href_start, whitespace)
-            .is_some_and(|space| space < end)
+        if href.is_empty()
+            || self
+                .space
+                .char(text, href_start, whitespace)
+                .is_some_and(|space| space < end)
         {
             return None;
         }
@@ -251,10 +234,8 @@ impl Links {
         let scheme = scheme_end > 0 && path.as_bytes().get(scheme_end) == Some(&b':');
         let drive = path.as_bytes().get(1) == Some(&b':')
             && matches!(path.as_bytes().get(2), Some(b'/' | b'\\'));
-        if path.is_empty() || !basename || (scheme && !drive) {
-            return None;
-        }
-        Some((end + 1, path, AtomKind::Mention))
+        let file = !path.is_empty() && basename && (!scheme || drive);
+        Some((end + 1, file.then_some(path)))
     }
 }
 pub(crate) fn math_ranges(text: &str) -> Vec<(usize, usize)> {
@@ -283,8 +264,12 @@ impl Brackets {
         count(open + 1) > count(open)
     }
 }
-fn collect_inline_atoms(text: &str) -> Vec<Atom> {
+/// Mentions, skills and models. Nothing starts inside `references`, which are chips already.
+fn collect_inline_atoms(text: &str, references: &[Atom]) -> Vec<Atom> {
     let math = math_ranges(text);
+    let mut reference_index = 0;
+    // The web's file-link pattern does not look inside a link it has taken.
+    let mut link_end = 0;
     let mut math_index = 0;
     let mut source_units = 0;
     let mut atoms: Vec<Atom> = vec![];
@@ -297,10 +282,19 @@ fn collect_inline_atoms(text: &str) -> Vec<Atom> {
         while math.get(math_index).is_some_and(|(_, end)| *end <= at) {
             math_index += 1;
         }
-        // Nothing starts inside a formula or inside the atom before it.
+        while references
+            .get(reference_index)
+            .is_some_and(|reference| reference.range.end <= start_units)
+        {
+            reference_index += 1;
+        }
+        // Nothing starts inside a formula, a reference or the atom before it.
         if math
             .get(math_index)
             .is_some_and(|(s, e)| *s <= at && at < *e)
+            || references
+                .get(reference_index)
+                .is_some_and(|reference| reference.range.start <= start_units)
             || atoms
                 .last()
                 .is_some_and(|atom| atom.range.end > start_units)
@@ -310,18 +304,13 @@ fn collect_inline_atoms(text: &str) -> Vec<Atom> {
         let before = text[..at].chars().next_back();
         let boundary = before.is_none_or(whitespace);
         let mut candidate = None;
-        if ch == '!'
-            && let Some(link) = links
-                .at(text, at + 1)
-                .filter(|link| link.2 == AtomKind::ContextReference)
+        if boundary
+            && at >= link_end
+            && let Some((end, path)) = links.at(text, at)
+            && text[end..].chars().next().is_some_and(whitespace)
         {
-            candidate = Some((link.0, link.1.into_owned(), link.2));
-        } else if let Some(link) = links.at(text, at) {
-            if link.2 == AtomKind::ContextReference
-                || (boundary && text[link.0..].chars().next().is_some_and(whitespace))
-            {
-                candidate = Some((link.0, link.1.into_owned(), link.2));
-            }
+            link_end = end;
+            candidate = path.map(|path| (end, path.into_owned(), AtomKind::Mention));
         } else if boundary && ch == '@' {
             let rest = &text[at + 1..];
             if let Some(quoted) = rest.strip_prefix('"') {
@@ -497,7 +486,7 @@ pub fn collect_atoms(text: &str) -> Vec<Atom> {
         previous = reference.end;
         units = end;
     }
-    let mut atoms = collect_inline_atoms(text);
+    let mut atoms = collect_inline_atoms(text, &references);
     atoms.retain(|atom| !overlaps(&citations, atom.range) && !overlaps(&references, atom.range));
     atoms.extend(citations);
     atoms.extend(references);

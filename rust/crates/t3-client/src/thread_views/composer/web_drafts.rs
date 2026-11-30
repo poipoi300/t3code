@@ -3,6 +3,7 @@ use super::super::{
     drafts::web_has_user_content,
     outbox::{strip_inline_attachment_bytes, uploaded_reference},
 };
+use crate::view_logic::context_references::collect_references;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use t3_contracts::{
@@ -261,7 +262,12 @@ pub(super) fn context_label(label: &str, kind: &str) -> String {
     if clean.is_empty() { kind.into() } else { clean }
 }
 pub(super) fn ensure_reference(prompt: &mut String, kind: &str, id: &str, label: &str) {
-    if prompt.contains(&format!("](t3-context://v1/{kind}/{id})")) {
+    // `ensureInlineContextReferences`: one the prompt already refers to, by the shared reader.
+    if prompt.contains(id)
+        && collect_references(prompt)
+            .iter()
+            .any(|reference| reference.context_id == id)
+    {
         return;
     }
     if prompt

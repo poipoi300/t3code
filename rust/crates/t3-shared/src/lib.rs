@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 pub mod background_activity;
+pub mod composer_context_references;
 pub mod find_text;
 pub mod palette_search;
 pub mod project_settings;

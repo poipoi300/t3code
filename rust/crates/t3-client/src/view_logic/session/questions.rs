@@ -11,6 +11,7 @@ use std::{collections::BTreeMap, rc::Rc};
 use t3_contracts::composer_context::{
     PreviewAnnotationContextRecord, ReviewCommentContextRecord, ThreadContextRecord,
 };
+use t3_shared::composer_context_references::sanitize_label;
 
 pub enum AnswerContextRecord<'a> {
     Thread(&'a ThreadContextRecord),
@@ -31,6 +32,14 @@ pub fn thread_contexts_referenced_by_answer<'a>(
         })
         .collect()
 }
+/// A reference's label as `formatComposerContextProviderMarker` writes it.
+fn marker_label(label: &str, kind: &str) -> String {
+    sanitize_label(label, kind)
+        .split(|ch| ch == ';' || crate::view_logic::is_js_whitespace(ch))
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 pub fn project_pending_user_input_answer(
     answer: &Value,
     records: &[AnswerContextRecord<'_>],
@@ -50,17 +59,7 @@ pub fn project_pending_user_input_answer(
         });
         match record {
             Some(AnswerContextRecord::Thread(record)) if reference.kind == "thread" => {
-                let label = source
-                    .trim_start_matches('!')
-                    .strip_prefix('[')
-                    .and_then(|s| s.split_once("]("))
-                    .map_or("", |(label, _)| label);
-                let label = label
-                    .replace(['[', ']', '\\', '\r', '\n'], " ")
-                    .split(crate::view_logic::is_js_whitespace)
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let label = sanitize_label(reference.label, reference.kind);
                 let href = format!(
                     "t3-thread://v2/{}/{}",
                     record.environment_id.0, record.thread_id.0
@@ -70,11 +69,7 @@ pub fn project_pending_user_input_answer(
                 } else {
                     href.clone()
                 };
-                output.push_str(&if label.is_empty() {
-                    format!("<{href}>")
-                } else {
-                    format!("[{label}]({destination})")
-                });
+                output.push_str(&format!("[{label}]({destination})"));
             }
             Some(AnswerContextRecord::Review(record)) if reference.kind == "review-comment" => {
                 let value = super::work::wire_value(record);
@@ -104,34 +99,14 @@ pub fn project_pending_user_input_answer(
                         indent(record.diff.trim_end_matches('\n')),
                     ]);
                 }
-                let label = source
-                    .trim_start_matches('!')
-                    .strip_prefix('[')
-                    .and_then(|s| s.split_once("]("))
-                    .map_or("", |(label, _)| label);
-                let label = label
-                    .replace(['\r', '\n', ';', ']'], " ")
-                    .split(crate::view_logic::is_js_whitespace)
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let label = marker_label(reference.label, reference.kind);
                 let escape = crate::view_logic::context_references::escape_provider_context_payload;
                 output.push_str(&format!("[Review comment: {}; ref={}]\n\n<t3_context version=\"1\">\n<context kind=\"review-comment\" id=\"{}\">\n{}\n</context>\n</t3_context>",escape(&label),record.context_id.0,record.context_id.0,escape(&lines.join("\n"))));
             }
             Some(AnswerContextRecord::Preview(record))
                 if reference.kind == "preview-annotation" =>
             {
-                let label = source
-                    .trim_start_matches('!')
-                    .strip_prefix('[')
-                    .and_then(|text| text.split_once("]("))
-                    .map_or("", |(label, _)| label);
-                let label = label
-                    .replace(['\r', '\n', ';', ']'], " ")
-                    .split(crate::view_logic::is_js_whitespace)
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let label = marker_label(reference.label, reference.kind);
                 let escape = crate::view_logic::context_references::escape_provider_context_payload;
                 let payload =
                     crate::thread_views::composer::answer_context::preview_payload(record);
