@@ -1,5 +1,8 @@
 use super::*;
-use crate::services::updates::{UpdateConnectionState, UpdateHost, UpdateSession};
+use crate::services::{
+    sessions::SessionBoundAction,
+    updates::{UpdateConnectionState, UpdateHost, UpdateSession},
+};
 use t3_contracts::{
     environment::{ServerSelfUpdateCapability, ServerSelfUpdateMethod},
     rpc::*,
@@ -9,19 +12,14 @@ use t3_contracts::{
 pub(super) struct ComposerUpdateHost<P: Platform + Clone + 'static> {
     pub runtime: ClientRuntime<P>,
     pub environment: EnvironmentId,
+    pub binding: SessionBoundAction<()>,
 }
 impl<P: Platform + Clone + 'static> ComposerUpdateHost<P> {
     fn endpoint(&self, generation: Option<Generation>) -> Result<SessionEndpoint, ClientError> {
-        let client = self
-            .runtime
-            .client(&self.environment)
-            .ok_or(ClientError::Disconnected)?;
-        if generation.is_some_and(|generation| {
-            client.store().session_generation(&self.environment) != Some(generation)
-        }) {
-            return Err(ClientError::Cancelled);
+        if generation.is_some_and(|generation| generation != self.binding.generation()) {
+            return Err(ClientError::SessionChanged);
         }
-        client.session().ok_or(ClientError::Disconnected)
+        self.binding.endpoint(&self.runtime, Some(&()))
     }
 }
 struct StreamOwner(AbortHandle);
@@ -75,6 +73,9 @@ impl<P: Platform + Clone + 'static> UpdateHost for ComposerUpdateHost<P> {
             method,
             progress: config.environment.capabilities.server_self_update_progress == Some(true),
         })
+    }
+    fn check_session(&self, generation: Generation) -> Result<(), ClientError> {
+        self.endpoint(Some(generation)).map(drop)
     }
     fn lifecycle(
         &self,
@@ -183,7 +184,10 @@ impl<P: Platform + Clone + 'static> UpdateHost for ComposerUpdateHost<P> {
     }
     fn commit(&self, token: String) -> LocalBoxFuture<'_, Result<(), ClientError>> {
         async move {
-            self.endpoint(None)?
+            self.runtime
+                .client(&self.environment)
+                .and_then(|client| client.session())
+                .ok_or(ClientError::Disconnected)?
                 .command::<WsServerCommitDesktopUpdateRpc>(DesktopUpdateCommitInput {
                     request_id: t3_contracts::base_schemas::TrimmedNonEmptyString(token),
                 })

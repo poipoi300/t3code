@@ -437,6 +437,7 @@ type Lifecycle =
 type Connections = LocalBoxStream<'static, Result<UpdateConnectionState, ClientError>>;
 struct UpdateScript {
     session: UpdateSession,
+    generation: Cell<Generation>,
     lifecycle: RefCell<VecDeque<Lifecycle>>,
     connections: RefCell<VecDeque<Connections>>,
     update: RefCell<Option<Result<ServerSelfUpdateResult, ClientError>>>,
@@ -456,6 +457,7 @@ impl UpdateScript {
                 method,
                 progress,
             },
+            generation: Cell::new(Generation(1)),
             lifecycle: Default::default(),
             connections: Default::default(),
             update: Default::default(),
@@ -480,7 +482,16 @@ impl UpdateScript {
 }
 impl UpdateHost for UpdateScript {
     fn session(&self) -> Result<UpdateSession, ClientError> {
-        Ok(self.session.clone())
+        Ok(UpdateSession {
+            generation: self.generation.get(),
+            ..self.session.clone()
+        })
+    }
+    fn check_session(&self, generation: Generation) -> Result<(), ClientError> {
+        if self.generation.get() != generation {
+            return Err(ClientError::SessionChanged);
+        }
+        Ok(())
     }
     fn lifecycle(&self) -> Lifecycle {
         self.lifecycle
@@ -543,6 +554,42 @@ fn connected(phase: QueryConnectionPhase) -> Result<UpdateConnectionState, Clien
         phase,
         authentication_failure: false,
     })
+}
+
+#[test]
+fn update_cancels_if_the_session_changes_while_awaiting_the_boot_baseline() {
+    block_on(async {
+        let host = UpdateScript::new(ServerSelfUpdateMethod::BootService, false);
+        let (send, receive) = futures::channel::oneshot::channel();
+        host.lifecycle
+            .borrow_mut()
+            .push_back(futures::stream::once(async move { receive.await.unwrap() }).boxed_local());
+        *host.update.borrow_mut() = Some(Err(ClientError::Unsupported("unexpected update")));
+        let platform = FakePlatform::default();
+        let service = ServerUpdateService::default();
+        let mut update = Box::pin(service.run(env(), &host, &platform, input()));
+        assert!(futures::poll!(update.as_mut()).is_pending());
+        host.generation.set(Generation(2));
+        send.send(Ok((
+            Generation(2),
+            ready("1", "2026-11-13T00:00:00Z", Value::Null),
+        )))
+        .unwrap();
+
+        let result = update.await;
+        assert!(
+            host.calls.borrow().is_empty(),
+            "update sent to replacement session"
+        );
+        assert!(
+            matches!(result, Err(ClientError::SessionChanged)),
+            "{result:?}"
+        );
+        assert_eq!(
+            service.state(env()).snapshot().value.as_deref(),
+            Some(&ServerUpdateState::Idle),
+        );
+    });
 }
 
 #[test]

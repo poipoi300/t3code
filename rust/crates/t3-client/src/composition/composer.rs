@@ -119,10 +119,12 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
     {
         let this = self.clone();
         let environment = environment.clone();
+        let binding = self.bind_action(&environment, ());
         async move {
             let host = super::composer_updates::ComposerUpdateHost {
                 runtime: this.clone(),
                 environment: environment.clone(),
+                binding: binding?,
             };
             this.inner
                 .composer_updates

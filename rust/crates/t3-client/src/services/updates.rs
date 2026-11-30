@@ -189,6 +189,7 @@ pub struct UpdateSession {
 /// The adapter resolves current endpoints and follows registry replacements without replaying commands.
 pub trait UpdateHost {
     fn session(&self) -> Result<UpdateSession, ClientError>;
+    fn check_session(&self, generation: Generation) -> Result<(), ClientError>;
     fn lifecycle(
         &self,
     ) -> LocalBoxStream<'static, Result<(Generation, ServerLifecycleStreamReadyEvent), ClientError>>;
@@ -381,16 +382,17 @@ impl ServerUpdateService {
             .or_default()
             .clone();
         let state = self.state(environment);
+        let session = host.session()?;
         let _lock = lock.lock().await;
         if state.is_closed() {
             return Err(ClientError::Cancelled);
         }
+        host.check_session(session.generation)?;
         let mut guard = UpdateGuard {
             state: state.clone(),
             settled: false,
         };
-        let initial = host.session()?;
-        let from = initial.version.clone();
+        let from = session.version.clone();
         let mut target = input.target_version.0.clone();
         let mut stage = ServerUpdateStage::Downloading;
         set_update_state(
@@ -403,7 +405,7 @@ impl ServerUpdateService {
         );
         let operation = until_removed(&state, async {
             let mut accepting = None;
-            if initial.method == ServerSelfUpdateMethod::BootService {
+            if session.method == ServerSelfUpdateMethod::BootService {
                 let mut lifecycle = host.lifecycle();
                 let baseline = async { lifecycle.next().await }.boxed_local();
                 if let Either::Left((Some(Ok((generation, event))), _)) =
@@ -412,7 +414,7 @@ impl ServerUpdateService {
                     accepting = Some((generation, event.payload.at.0));
                 }
             }
-            let session = host.session()?;
+            host.check_session(session.generation)?;
             let accepted_at = accepting
                 .as_ref()
                 .filter(|(generation, _)| *generation == session.generation)
@@ -491,6 +493,7 @@ impl ServerUpdateService {
             if result.method == ServerSelfUpdateMethod::DesktopApp
                 && let Some(token) = &result.desktop_update_token
             {
+                host.check_session(session.generation)?;
                 let commit =
                     run_desktop_commit_with_reconnect_observer(host, platform, token.0.clone())
                         .boxed_local();
@@ -549,7 +552,9 @@ impl ServerUpdateService {
         })
         .await;
         let next = match &operation {
-            Ok(_) | Err(ClientError::Cancelled) => ServerUpdateState::Idle,
+            Ok(_) | Err(ClientError::Cancelled | ClientError::SessionChanged) => {
+                ServerUpdateState::Idle
+            }
             Err(error) => ServerUpdateState::Failed {
                 stage,
                 from_version: from,
