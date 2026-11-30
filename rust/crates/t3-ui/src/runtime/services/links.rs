@@ -16,11 +16,26 @@ use nsh_core::prelude::*;
 use t3_client::composition::ClientRuntime;
 use t3_client::persistence::external_links::{ExternalUrlSurface, safe_external_url};
 use t3_client::platform::{Platform, PlatformError};
+use t3_client::preview::browser::BrowserCommandError;
+use t3_client::types::ThreadKey;
+use t3_contracts::preview::PreviewSessionSnapshot;
 
-use crate::runtime::tasks::TaskOwner;
+use crate::{
+    i18n::Text,
+    keys::bindings::Keybindings,
+    runtime::tasks::TaskOwner,
+    screens::panel::{Action, PanelHost},
+    ui::toast::{ToastOptions, Variant, toast_manager},
+};
 
 type Check = dyn Fn(&str) -> Option<String>;
 type Open = dyn Fn(String) -> LocalBoxFuture<'static, Result<(), PlatformError>>;
+type OpenPreview = dyn Fn(
+    ThreadKey,
+    String,
+) -> Option<
+    LocalBoxFuture<'static, Result<PreviewSessionSnapshot, BrowserCommandError>>,
+>;
 
 /// The client's link policy and opener, provided at the app root
 /// (`app::provide_client_services`).
@@ -28,6 +43,7 @@ type Open = dyn Fn(String) -> LocalBoxFuture<'static, Result<(), PlatformError>>
 pub struct LinkOpener {
     check: Rc<Check>,
     open: Rc<Open>,
+    preview: Rc<OpenPreview>,
     /// Where opens run: the opener's maker, so an open outlives the toast or menu that asked.
     tasks: TaskOwner,
 }
@@ -35,9 +51,11 @@ pub struct LinkOpener {
 pub fn link_opener<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> LinkOpener {
     let checking = client.clone();
     let opening = client.clone();
+    let preview = client.clone();
     LinkOpener {
         check: Rc::new(move |raw| checking.external_link(raw)),
         open: Rc::new(move |url| opening.open_external_url(url)),
+        preview: Rc::new(move |thread, url| preview.browser_preview(thread).open_link_in_app(url)),
         tasks: TaskOwner::here(),
     }
 }
@@ -59,6 +77,7 @@ fn web_only() -> LinkOpener {
                 }
             })
         }),
+        preview: Rc::new(|_, _| None),
         tasks: TaskOwner::here(),
     }
 }
@@ -117,6 +136,49 @@ pub fn external_link(
         .on_open(move |href: &SharedString| {
             on_open(href);
             opener.open(href.to_string());
+        })
+}
+
+/// Web links in a thread honor the browser destination. Other links use the host policy.
+pub(crate) fn thread_external_link(
+    raw: impl Fn() -> Option<String> + 'static,
+    thread: Option<ThreadKey>,
+) -> nsh_base::LinkElement {
+    let opener = link_opener_here();
+    let checking = opener.clone();
+    let panel = use_context::<PanelHost>();
+    let keys = use_context::<Keybindings>();
+    nsh_base::link()
+        .href(move || raw().and_then(|raw| checking.href(&raw)))
+        .open_with(nsh_base::LinkOpenWith::App)
+        .on_open(move |href: &SharedString| {
+            let modified = keys.is_some_and(|keys| {
+                keys.context
+                    .modifiers
+                    .with_untracked(|state| state.modifiers.ctrl || state.modifiers.meta)
+            });
+            if !modified
+                && let Some((thread, panel)) = thread.clone().zip(panel)
+                && let Some(url) = (opener.check)(href)
+                && let Some(open) = (opener.preview)(thread.clone(), url)
+            {
+                opener.tasks.spawn(async move {
+                    match open.await {
+                        Ok(snapshot) => {
+                            panel.apply(&thread, Action::OpenBrowser(Some(snapshot.tab_id.0)))
+                        }
+                        Err(_) => {
+                            toast_manager().add(ToastOptions {
+                                variant: Variant::Error,
+                                title: Text::from("Unable to open browser"),
+                                ..Default::default()
+                            });
+                        }
+                    };
+                });
+            } else {
+                opener.open(href.to_string());
+            }
         })
 }
 

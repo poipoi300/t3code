@@ -261,9 +261,9 @@ impl MarkdownLinkPlugin {
                 // rebuild the link and dispose its props.
                 // TextView names a custom inline U+FFFC; the native link supplies the authored name.
                 Some(untracked(move || {
-                    crate::runtime::services::links::external_link(
+                    crate::runtime::services::links::thread_external_link(
                         move || Some(href.clone()),
-                        |_| {},
+                        plugin.context.thread.clone(),
                     )
                     .title(
                         node.attributes
