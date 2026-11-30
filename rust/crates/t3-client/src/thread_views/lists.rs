@@ -1,5 +1,6 @@
 //! Source-preserving list transactions; all offsets count UTF-16 units.
 use super::document::{AtomRange, Edit, atom_ranges, utf16_len};
+use super::text_scan::Utf16Offsets;
 #[derive(Debug, Clone)]
 enum Kind {
     Ordered { number: String, delimiter: char },
@@ -109,9 +110,38 @@ fn next_marker(marker: &Marker) -> String {
     };
     format!("{}{value} ", marker.indent)
 }
-fn inside(tokens: &[AtomRange], byte: usize, value: &str) -> bool {
-    let cursor = utf16_len(&value[..byte]);
-    tokens.iter().any(|t| t.start < cursor && cursor < t.end)
+/// The atoms of a prompt, looked up by position without walking the lines before it each time.
+struct Tokens<'a> {
+    offsets: Utf16Offsets<'a>,
+    ranges: &'a [AtomRange],
+    /// The furthest any range up to each one reaches.
+    reach: Vec<usize>,
+}
+impl<'a> Tokens<'a> {
+    fn new(value: &'a str, ranges: &'a [AtomRange]) -> Self {
+        let reach = ranges
+            .iter()
+            .scan(0, |furthest, range| {
+                *furthest = range.end.max(*furthest);
+                Some(*furthest)
+            })
+            .collect();
+        Self {
+            offsets: Utf16Offsets::new(value),
+            ranges,
+            reach,
+        }
+    }
+
+    /// The first range with `units` strictly inside it.
+    fn around(&self, units: usize) -> Option<&AtomRange> {
+        let first = self.reach.partition_point(|end| *end <= units);
+        self.ranges.get(first).filter(|range| range.start < units)
+    }
+
+    fn inside(&self, byte: usize) -> bool {
+        self.around(self.offsets.units(byte)).is_some()
+    }
 }
 fn line_range(value: &str, cursor: usize) -> (usize, usize) {
     let start = value[..cursor].rfind('\n').map_or(0, |i| i + 1);
@@ -120,18 +150,13 @@ fn line_range(value: &str, cursor: usize) -> (usize, usize) {
         .map_or(value.len(), |i| cursor + i);
     (start, end)
 }
-fn markers_above(value: &str, mut line_start: usize, tokens: &[AtomRange]) -> Vec<Marker> {
+fn markers_above(value: &str, mut line_start: usize, tokens: &Tokens) -> Vec<Marker> {
     let mut result = vec![];
     while line_start > 0 {
         let line_end = line_start - 1;
         line_start = value[..line_end].rfind('\n').map_or(0, |i| i + 1);
-        loop {
-            let at = utf16_len(&value[..line_start]);
-            let token = tokens.iter().find(|t| t.start < at && t.end > at);
-            let Some(token) = token else {
-                break;
-            };
-            let Some(byte) = super::document::utf16_byte_offset(value, token.start) else {
+        while let Some(token) = tokens.around(tokens.offsets.units(line_start)) {
+            let Some(byte) = tokens.offsets.byte(token.start) else {
                 break;
             };
             line_start = value[..byte].rfind('\n').map_or(0, |i| i + 1);
@@ -143,7 +168,7 @@ fn markers_above(value: &str, mut line_start: usize, tokens: &[AtomRange]) -> Ve
     }
     result
 }
-fn parent(value: &str, line_start: usize, marker: &Marker, tokens: &[AtomRange]) -> Option<Marker> {
+fn parent(value: &str, line_start: usize, marker: &Marker, tokens: &Tokens) -> Option<Marker> {
     let width = indent_width(&marker.indent, 0);
     markers_above(value, line_start, tokens)
         .into_iter()
@@ -153,7 +178,7 @@ fn renumber(
     value: &str,
     after: usize,
     marker: &Marker,
-    tokens: &[AtomRange],
+    tokens: &Tokens,
 ) -> Option<(usize, String)> {
     let Kind::Ordered { number, delimiter } = &marker.kind else {
         return None;
@@ -167,7 +192,7 @@ fn renumber(
         let start = position + 1;
         let end = value[start..].find('\n').map_or(value.len(), |i| start + i);
         position = end;
-        if inside(tokens, start, value) {
+        if tokens.inside(start) {
             continue;
         }
         let line = &value[start..end];
@@ -222,7 +247,11 @@ pub fn continuation_with_atoms(value: &str, cursor: usize, tokens: &[AtomRange])
     let at = super::document::utf16_byte_offset(value, cursor)?;
     let (start, end) = line_range(value, at);
     let marker = parse_marker(&value[start..end])?;
-    if marker.space.is_empty() || at < start + marker.end || inside(tokens, at, value) {
+    if marker.space.is_empty() || at < start + marker.end {
+        return None;
+    }
+    let tokens = &Tokens::new(value, tokens);
+    if tokens.inside(at) {
         return None;
     }
     if value[start + marker.end..end].trim().is_empty() {
@@ -284,8 +313,9 @@ pub fn indent_for_tab(value: &str, start: usize, end: usize) -> Option<Edit> {
     let at = super::document::utf16_byte_offset(value, start)?;
     let (line_start, line_end) = line_range(value, at);
     let marker = parse_marker(&value[line_start..line_end])?;
-    let tokens = atom_ranges(value);
-    if inside(&tokens, at, value) {
+    let ranges = atom_ranges(value);
+    let tokens = Tokens::new(value, &ranges);
+    if tokens.inside(at) {
         return None;
     }
     let width = indent_width(&marker.indent, 0);
@@ -336,8 +366,9 @@ pub fn outdent_for_tab(value: &str, start: usize, end: usize) -> Option<Edit> {
     if marker.indent.is_empty() {
         return None;
     }
-    let tokens = atom_ranges(value);
-    if inside(&tokens, at, value) {
+    let ranges = atom_ranges(value);
+    let tokens = Tokens::new(value, &ranges);
+    if tokens.inside(at) {
         return None;
     }
     let p = parent(value, line_start, &marker, &tokens);

@@ -1,5 +1,13 @@
 //! Lossless composer source and pure edits. Selection offsets are UTF-16 source offsets.
-use super::rich_text::{Mark, Span, parse_inline_markdown};
+//!
+//! Source can be hostile (a paste, a restored draft), so every scan here is linear in it.
+use super::{
+    rich_text::{Mark, Span, parse_inline_markdown},
+    text_scan::Next,
+};
+use std::borrow::Cow;
+
+mod math;
 
 pub fn utf16_len(value: &str) -> usize {
     value.encode_utf16().count()
@@ -159,311 +167,143 @@ pub fn parse_context_href(href: &str) -> Option<(&str, &str)> {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
     .then_some((kind, id))
 }
-fn link_at(text: &str, at: usize) -> Option<(usize, String, AtomKind)> {
-    let rest = &text[at..];
-    if !rest.starts_with('[') {
-        return None;
-    }
-    let mut escape = false;
-    let mut label_end = None;
-    for (i, ch) in rest[1..].char_indices() {
-        if i > 2048 || ch == '\n' {
+/// What `[label](href)` can still be once it is longer than any label the web takes.
+const MAX_LINK_LABEL_UNITS: usize = 512;
+/// `t3-context://v1/`, a 40-byte kind, a slash and a 128-byte id.
+const MAX_CONTEXT_HREF: usize = 185;
+/// How much percent-encoded href a text may have decoded, on top of a few times its length: links
+/// that share one enormous href past this stay plain text.
+const HREF_DECODE_ALLOWANCE: usize = 64 * 1024;
+
+/// The `[label](href)` links of one text, remembering where each delimiter was last found: many
+/// openers may share one far closer, or have none.
+#[derive(Default)]
+struct Links {
+    label: Next,
+    close: Next,
+    space: Next,
+    percent: Next,
+    decoded: usize,
+}
+impl Links {
+    fn at<'a>(&mut self, text: &'a str, at: usize) -> Option<(usize, Cow<'a, str>, AtomKind)> {
+        if !text[at..].starts_with('[') {
             return None;
         }
-        if escape {
-            escape = false;
-            continue;
+        let start = at + 1;
+        // The first newline, or `]` that no backslash escapes.
+        let label_end = self.label.at(start, || {
+            let mut escape = false;
+            for (i, ch) in text[start..].char_indices() {
+                if ch == '\n' || (!escape && ch == ']') {
+                    return Some(start + i);
+                }
+                escape = !escape && ch == '\\';
+            }
+            None
+        })?;
+        // A UTF-16 unit takes at most three bytes.
+        if text.as_bytes()[label_end] != b']'
+            || text.as_bytes().get(label_end + 1) != Some(&b'(')
+            || label_end - start > 3 * MAX_LINK_LABEL_UNITS
+            || utf16_len(&text[start..label_end]) > MAX_LINK_LABEL_UNITS
+        {
+            return None;
         }
-        if ch == '\\' {
-            escape = true;
-            continue;
+        let href_start = label_end + 2;
+        let end = self.close.char(text, href_start, |ch| ch == ')')?;
+        let href = &text[href_start..end];
+        if href.len() <= MAX_CONTEXT_HREF
+            && let Some((_, id)) = parse_context_href(href)
+        {
+            return Some((end + 1, Cow::Borrowed(id), AtomKind::ContextReference));
         }
-        if ch == ']' {
-            label_end = Some(i + 1);
-            break;
+        if self
+            .space
+            .char(text, href_start, whitespace)
+            .is_some_and(|space| space < end)
+        {
+            return None;
         }
+        let label = unescape(&text[start..label_end]);
+        let encoded = self
+            .percent
+            .char(text, href_start, |ch| ch == '%')
+            .is_some_and(|percent| percent < end);
+        let path = if encoded {
+            self.decoded += href.len();
+            if self.decoded > 4 * text.len() + HREF_DECODE_ALLOWANCE {
+                return None;
+            }
+            decode_percent(href).map_or(Cow::Borrowed(href), Cow::Owned)
+        } else {
+            Cow::Borrowed(href)
+        };
+        // The label is the path's basename, checked from the end of the path.
+        let basename = !label.contains(['/', '\\'])
+            && path
+                .strip_suffix(label.as_str())
+                .is_some_and(|head| head.is_empty() || head.ends_with(['/', '\\']));
+        let scheme_end = path
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+            .count();
+        let scheme = scheme_end > 0 && path.as_bytes().get(scheme_end) == Some(&b':');
+        let drive = path.as_bytes().get(1) == Some(&b':')
+            && matches!(path.as_bytes().get(2), Some(b'/' | b'\\'));
+        if path.is_empty() || !basename || (scheme && !drive) {
+            return None;
+        }
+        Some((end + 1, path, AtomKind::Mention))
     }
-    let end_label = label_end?;
-    if utf16_len(&rest[1..end_label]) > 512 {
-        return None;
-    }
-    let href_start = end_label + 2;
-    if rest.as_bytes().get(end_label + 1) != Some(&b'(') {
-        return None;
-    }
-    let end = href_start + rest[href_start..].find(')')?;
-    let href = &rest[href_start..end];
-    let label = unescape(&rest[1..end_label]);
-    if let Some((_, id)) = parse_context_href(href) {
-        return Some((at + end + 1, id.into(), AtomKind::ContextReference));
-    }
-    if href.chars().any(whitespace) {
-        return None;
-    }
-    let path = decode_percent(href).unwrap_or_else(|| href.into());
-    let basename = path.rsplit(['/', '\\']).next()?;
-    let scheme = path.find(':').is_some_and(|i| {
-        i > 0
-            && path[..i]
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-    });
-    let drive = path.as_bytes().get(1) == Some(&b':')
-        && matches!(path.as_bytes().get(2), Some(b'/' | b'\\'));
-    if path.is_empty() || label != basename || (scheme && !drive) {
-        return None;
-    }
-    Some((at + end + 1, path, AtomKind::Mention))
 }
 pub(crate) fn math_ranges(text: &str) -> Vec<(usize, usize)> {
-    let mut ranges = vec![];
-    let mut opened = false;
-    let mut dollars = false;
-    for (index, byte) in text.bytes().enumerate() {
-        if matches!(byte, b'\n' | b'\r') {
-            opened = false;
-        } else if byte == b'$' {
-            if opened && text.as_bytes().get(index.wrapping_sub(1)) != Some(&b' ') {
-                dollars = true;
-                break;
-            }
-            opened = true;
-        }
-    }
-    let has_table = text
-        .lines()
-        .any(|line| line.contains('|') && line.contains("---"));
-    let mut at = 0;
-    let mut checked = 0;
-    let mut line_start = 0;
-    let mut indented_code = false;
-    while at < text.len() {
-        if let Some(relative) = text[checked..at].rfind('\n') {
-            line_start = checked + relative + 1;
-        }
-        checked = at;
-        if let Some((end, _, AtomKind::Mention)) = link_at(text, at) {
-            at = end;
-            continue;
-        }
-        let tail = &text[at..];
-        if at == line_start {
-            let line = tail.split('\n').next().unwrap_or_default();
-            let previous = text[..line_start]
-                .strip_suffix('\n')
-                .unwrap_or_default()
-                .rsplit('\n')
-                .next()
-                .unwrap_or_default();
-            let indented = tail.starts_with("    ") || tail.starts_with('\t');
-            if (indented && (indented_code || line_start == 0 || previous.trim().is_empty()))
-                || (indented_code && line.trim().is_empty())
-            {
-                indented_code = true;
-                at += line.len() + usize::from(tail.as_bytes().get(line.len()) == Some(&b'\n'));
-                continue;
-            }
-            indented_code = false;
-        }
-        let prefix = &text[line_start..at];
-        if (tail.starts_with("```") || tail.starts_with("~~~"))
-            && prefix.chars().all(|ch| matches!(ch, ' ' | '\t' | '>'))
-            && let Some(line_end) = tail.find('\n')
-            && let Some(fence) = parse_opening_fence(tail[..line_end].trim_end_matches('\r'))
-            && fence.language.split_whitespace().next() == Some("math")
-        {
-            let mut end = at + line_end + 1;
-            for line in text[end..].split_inclusive('\n') {
-                let close = line.trim_end_matches(['\r', '\n']);
-                if is_closing_fence(close.trim_start_matches([' ', '\t', '>']), &fence.fence) {
-                    end += close.len();
-                    ranges.push((at, end));
-                    at = end;
-                    break;
-                }
-                end += line.len();
-            }
-            if ranges.last().is_some_and(|(_, end)| *end == at) {
-                continue;
-            }
-        }
-        if (tail.starts_with("http://") || tail.starts_with("https://") || tail.starts_with("www."))
-            && text[..at]
-                .chars()
-                .next_back()
-                .is_none_or(|ch| !ch.is_alphanumeric())
-        {
-            at += tail
-                .find(|ch: char| ch.is_whitespace() || matches!(ch, '<' | '>'))
-                .unwrap_or(tail.len());
-            continue;
-        }
-        if tail.starts_with("](") {
-            let mut cursor = 2;
-            let mut depth = 1;
-            while cursor < tail.len() && depth > 0 {
-                let ch = tail[cursor..].chars().next().unwrap_or_default();
-                if ch == '\\' {
-                    cursor += 1;
-                    if cursor < tail.len() {
-                        cursor += tail[cursor..].chars().next().map_or(0, char::len_utf8);
-                    }
-                    continue;
-                }
-                if ch == '(' {
-                    depth += 1
-                } else if ch == ')' {
-                    depth -= 1
-                }
-                cursor += ch.len_utf8();
-            }
-            if depth == 0 {
-                at += cursor;
-                continue;
-            }
-        }
-        if tail.starts_with('`') {
-            let length = tail.bytes().take_while(|byte| *byte == b'`').count();
-            if let Some(end) = tail[length..].find(&tail[..length]) {
-                at += length + end + length;
-                continue;
-            }
-        }
-        let table_line = has_table && text[line_start..].starts_with('|');
-        if tail.starts_with("\\(") || tail.starts_with("\\[") {
-            let square = tail.starts_with("\\[");
-            let close = if square { "\\]" } else { "\\)" };
-            let mut cursor = 2;
-            let mut substantive = false;
-            let mut found = None;
-            while cursor < tail.len() {
-                let rest = &tail[cursor..];
-                let ch = rest.chars().next().unwrap_or_default();
-                if ch == '`' || (table_line && matches!(ch, '\r' | '\n')) {
-                    break;
-                }
-                if rest.starts_with(close) {
-                    if !square || substantive {
-                        found = Some(cursor + 2);
-                    }
-                    break;
-                }
-                if rest.starts_with("\\\\") {
-                    cursor += 2;
-                    continue;
-                }
-                if ch != '\\'
-                    && ch != ' '
-                    && ch != ','
-                    && !matches!(ch, '\r' | '\n')
-                    && !ch.is_ascii_digit()
-                {
-                    substantive = true;
-                }
-                cursor += ch.len_utf8();
-            }
-            if let Some(end) = found {
-                ranges.push((at, at + end));
-                at += end;
-                continue;
-            }
-        } else if tail.starts_with('\\') {
-            at += 1;
-            if let Some(ch) = text[at..].chars().next()
-                && ch.is_ascii_punctuation()
-            {
-                at += ch.len_utf8();
-            }
-            continue;
-        } else if dollars && tail.starts_with('$') {
-            let count = tail.bytes().take_while(|byte| *byte == b'$').count();
-            if let Some(end) = dollar_math_end(tail, count, table_line) {
-                ranges.push((at, at + end));
-                at += end;
-                continue;
-            }
-            at += count;
-            continue;
-        }
-        at += tail.chars().next().map_or(1, char::len_utf8);
-    }
-    ranges
+    math::math_ranges(text)
 }
-fn dollar_math_end(text: &str, open: usize, single_line: bool) -> Option<usize> {
-    let first = *text.as_bytes().get(open)?;
-    let whitespace = matches!(first, b' ' | b'\t' | b',');
-    let flow = open >= 2 && matches!(first, b'\n' | b'\r');
-    if open == 1 && (whitespace || matches!(first, b'\n' | b'\r')) {
-        return None;
+/// Where the brackets of a text are, to compare how many a span opens and closes.
+struct Brackets([Vec<usize>; 4]);
+impl Brackets {
+    fn new(text: &str) -> Self {
+        Self((*b"()[]").map(|bracket| {
+            text.bytes()
+                .enumerate()
+                .filter_map(|(at, byte)| (byte == bracket).then_some(at))
+                .collect()
+        }))
     }
-    let mut cursor = open;
-    let mut slashes = 0;
-    while cursor < text.len() {
-        let ch = text[cursor..].chars().next()?;
-        if ch == '`' || ((!flow && (open == 1 || single_line)) && matches!(ch, '\n' | '\r')) {
-            return None;
-        }
-        if text[cursor..].starts_with("://") {
-            return None;
-        }
-        if ch == '$' && slashes % 2 == 0 {
-            let count = text[cursor..]
-                .bytes()
-                .take_while(|byte| *byte == b'$')
-                .count();
-            if count == open || (flow && count >= open) {
-                let before = text[..cursor].chars().next_back()?;
-                let after = text[cursor + count..].chars().next();
-                if flow {
-                    if text[cursor + count..]
-                        .split(['\r', '\n'])
-                        .next()?
-                        .trim()
-                        .is_empty()
-                    {
-                        return Some(cursor + count);
-                    }
-                    return None;
-                }
-                if matches!(before, '\r' | '\n') || after.is_some_and(|ch| ch.is_ascii_digit()) {
-                    return None;
-                }
-                if before == ','
-                    && !whitespace
-                    && after.is_some_and(|ch| {
-                        !ch.is_whitespace()
-                            && !matches!(ch, '.' | ',' | ';' | ':' | ')' | ']' | '}')
-                    })
-                {
-                    return None;
-                }
-                let close_whitespace =
-                    matches!(before, ' ' | '\t') || (before == ',' && whitespace);
-                return (whitespace == close_whitespace).then_some(cursor + count);
-            }
-            cursor += count;
-            slashes = 0;
-            continue;
-        }
-        slashes = if ch == '\\' { slashes + 1 } else { 0 };
-        cursor += ch.len_utf8();
+
+    /// Whether `span` closes more of `close`'s kind of bracket than it opens.
+    fn unbalanced(&self, close: char, span: std::ops::Range<usize>) -> bool {
+        let count = |index: usize| {
+            let positions = &self.0[index];
+            positions.partition_point(|at| *at < span.end)
+                - positions.partition_point(|at| *at < span.start)
+        };
+        let open = if close == ')' { 0 } else { 2 };
+        count(open + 1) > count(open)
     }
-    None
 }
 fn collect_inline_atoms(text: &str) -> Vec<Atom> {
     let math = math_ranges(text);
     let mut math_index = 0;
     let mut source_units = 0;
-    let mut atoms = vec![];
+    let mut atoms: Vec<Atom> = vec![];
+    let mut links = Links::default();
+    let mut model_stop = Next::default();
+    let mut brackets = None::<Brackets>;
     for (at, ch) in text.char_indices() {
         let start_units = source_units;
         source_units += ch.len_utf16();
         while math.get(math_index).is_some_and(|(_, end)| *end <= at) {
             math_index += 1;
         }
+        // Nothing starts inside a formula or inside the atom before it.
         if math
             .get(math_index)
             .is_some_and(|(s, e)| *s <= at && at < *e)
+            || atoms
+                .last()
+                .is_some_and(|atom| atom.range.end > start_units)
         {
             continue;
         }
@@ -471,15 +311,16 @@ fn collect_inline_atoms(text: &str) -> Vec<Atom> {
         let boundary = before.is_none_or(whitespace);
         let mut candidate = None;
         if ch == '!'
-            && let Some(link) =
-                link_at(text, at + 1).filter(|link| link.2 == AtomKind::ContextReference)
+            && let Some(link) = links
+                .at(text, at + 1)
+                .filter(|link| link.2 == AtomKind::ContextReference)
         {
-            candidate = Some(link);
-        } else if let Some(link) = link_at(text, at) {
+            candidate = Some((link.0, link.1.into_owned(), link.2));
+        } else if let Some(link) = links.at(text, at) {
             if link.2 == AtomKind::ContextReference
                 || (boundary && text[link.0..].chars().next().is_some_and(whitespace))
             {
-                candidate = Some(link);
+                candidate = Some((link.0, link.1.into_owned(), link.2));
             }
         } else if boundary && ch == '@' {
             let rest = &text[at + 1..];
@@ -581,49 +422,36 @@ fn collect_inline_atoms(text: &str) -> Vec<Atom> {
             && before.is_none_or(|c| whitespace(c) || matches!(c, ',' | '(' | '[' | '"' | '\''))
         {
             let raw = &text[at + 6..];
-            if let Some((instance, rest)) = raw.split_once('/')
-                && instance
-                    .as_bytes()
-                    .first()
-                    .is_some_and(u8::is_ascii_alphabetic)
-                && instance
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            let instance = raw
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                .count();
+            if raw.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                && raw.as_bytes().get(instance) == Some(&b'/')
             {
-                let count = rest
-                    .char_indices()
-                    .take_while(|(_, c)| !whitespace(*c) && !matches!(c, ',' | '"' | '\''))
-                    .map(|(i, c)| i + c.len_utf8())
-                    .last()
-                    .unwrap_or(0);
-                let mut slug = &rest[..count];
-                while let Some(last) = slug.chars().next_back() {
-                    let bracket = match last {
-                        ')' => Some('('),
-                        ']' => Some('['),
-                        _ => None,
-                    };
-                    if ".;:!?".contains(last)
-                        || bracket.is_some_and(|open| {
-                            slug.matches(last).count() > slug.matches(open).count()
-                        })
-                    {
-                        slug = &slug[..slug.len() - last.len_utf8()];
-                    } else {
-                        break;
-                    }
-                }
-                let end = at + 6 + instance.len() + 1 + slug.len();
-                if !slug.is_empty() && text[end..].chars().next().is_some_and(whitespace) {
-                    candidate = Some((end, format!("{instance}/{slug}"), AtomKind::Model));
+                let slug_start = at + 6 + instance + 1;
+                // The slug runs to whitespace, which must also follow it: one ending in
+                // punctuation the web would trim is not a reference.
+                let end = model_stop
+                    .char(text, slug_start, |c| {
+                        whitespace(c) || matches!(c, ',' | '"' | '\'')
+                    })
+                    .filter(|end| {
+                        *end > slug_start && text[*end..].chars().next().is_some_and(whitespace)
+                    });
+                if let Some(end) = end
+                    && let Some(last) = text[..end].chars().next_back()
+                    && !".;:!?".contains(last)
+                    && !(matches!(last, ')' | ']')
+                        && brackets
+                            .get_or_insert_with(|| Brackets::new(text))
+                            .unbalanced(last, slug_start..end))
+                {
+                    candidate = Some((end, text[at + 6..end].into(), AtomKind::Model));
                 }
             }
         }
-        if let Some((end, value, kind)) = candidate
-            && atoms
-                .last()
-                .is_none_or(|a: &Atom| a.range.end <= start_units)
-        {
+        if let Some((end, value, kind)) = candidate {
             atoms.push(Atom {
                 range: AtomRange {
                     start: start_units,
@@ -637,8 +465,23 @@ fn collect_inline_atoms(text: &str) -> Vec<Atom> {
     }
     atoms
 }
+/// Whether `atom` shares any text with `ranges`, which are in order and apart from each other.
+fn overlaps(ranges: &[Atom], atom: AtomRange) -> bool {
+    let index = ranges.partition_point(|range| range.range.end <= atom.start);
+    ranges
+        .get(index)
+        .is_some_and(|range| range.range.start < atom.end)
+}
 pub fn collect_atoms(text: &str) -> Vec<Atom> {
-    let citations = super::composer::citations::collect(text);
+    let citations: Vec<Atom> = super::composer::citations::collect(text)
+        .into_iter()
+        .map(|citation| Atom {
+            range: citation.range,
+            kind: AtomKind::Citation,
+            value: citation.citation.text,
+            source: citation.source,
+        })
+        .collect();
     let mut references = Vec::new();
     let mut previous = 0;
     let mut units = 0;
@@ -655,21 +498,20 @@ pub fn collect_atoms(text: &str) -> Vec<Atom> {
         units = end;
     }
     let mut atoms = collect_inline_atoms(text);
-    atoms.retain(|atom| {
-        !citations.iter().any(|citation| {
-            atom.range.start < citation.range.end && atom.range.end > citation.range.start
-        }) && !references.iter().any(|reference| {
-            atom.range.start < reference.range.end && atom.range.end > reference.range.start
-        })
-    });
-    atoms.extend(citations.into_iter().map(|citation| Atom {
-        range: citation.range,
-        kind: AtomKind::Citation,
-        value: citation.citation.text,
-        source: citation.source,
-    }));
+    atoms.retain(|atom| !overlaps(&citations, atom.range) && !overlaps(&references, atom.range));
+    atoms.extend(citations);
     atoms.extend(references);
     atoms.sort_by_key(|atom| atom.range.start);
+    // A reference written inside a citation's href is part of the citation: as the web's
+    // segments, an atom that starts inside the one before it is not one.
+    let mut end = 0;
+    atoms.retain(|atom| {
+        let apart = atom.range.start >= end;
+        if apart {
+            end = atom.range.end;
+        }
+        apart
+    });
     atoms
 }
 pub fn selection_touches_mention_boundary(text: &str, selection: Selection) -> bool {

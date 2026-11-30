@@ -1,11 +1,12 @@
 //! Selection-driven Markdown source rewrites over editor-independent document trees.
 use super::editor::{
-    children, marks, name, node_size, serialize_document, splice_inline, textblocks,
-    transform_marks,
+    children, marks, name, node_size, serialize_document, splice_inline_all, textblocks,
+    transform_marks_all,
 };
 use crate::thread_views::{
     document::{Selection, utf16_byte_offset, utf16_len},
     rich_text::inline_markdown_unit_marks,
+    text_scan::Utf16Offsets,
 };
 use serde_json::{Value, json};
 
@@ -161,48 +162,116 @@ pub fn source_regions(document: &Value) -> Vec<Range> {
     result
 }
 
-fn adjacent_delimiters(document: &Value, range: Range) -> Range {
-    let delimiter = |unit: &u16| matches!(*unit, 42 | 95 | 126 | 96);
-    let mut result = range;
-    for (start, block) in textblocks(document) {
-        let mut pos = start;
-        for child in children(&block) {
-            let end = pos + node_size(child);
-            if name(child) == "text"
+/// A document's textblocks with where each child ends, so that looking at one range does not walk
+/// every range before it.
+struct Blocks(Vec<Block>);
+struct Block {
+    start: usize,
+    node: Value,
+    ends: Vec<usize>,
+}
+impl Block {
+    fn end(&self) -> usize {
+        self.ends.last().copied().unwrap_or(self.start)
+    }
+}
+impl Blocks {
+    fn new(document: &Value) -> Self {
+        Self(
+            textblocks(document)
+                .into_iter()
+                .map(|(start, node)| {
+                    let ends = children(&node)
+                        .iter()
+                        .scan(start, |pos, child| {
+                            *pos += node_size(child);
+                            Some(*pos)
+                        })
+                        .collect();
+                    Block { start, node, ends }
+                })
+                .collect(),
+        )
+    }
+
+    /// The inline children that hold or border `from..to`, each with where it starts and ends.
+    fn around(&self, from: usize, to: usize) -> impl Iterator<Item = (usize, usize, &Value)> {
+        let first = self.0.partition_point(|block| block.end() < from);
+        self.0[first..]
+            .iter()
+            .take_while(move |block| block.start <= to)
+            .flat_map(move |block| {
+                let first = block.ends.partition_point(|end| *end < from);
+                children(&block.node)
+                    .iter()
+                    .enumerate()
+                    .skip(first)
+                    .map(|(index, child)| {
+                        let pos = index.checked_sub(1).map_or(block.start, |i| block.ends[i]);
+                        (pos, block.ends[index], child)
+                    })
+                    .take_while(move |(pos, _, _)| *pos <= to)
+            })
+    }
+
+    /// The content of `range`, which one textblock holds whole.
+    fn content(&self, range: Range) -> Option<Vec<Value>> {
+        let block =
+            self.0
+                .get(self.0.partition_point(|block| {
+                    block.start + node_size(&block.node) - 2 < range.to
+                }))?;
+        if range.from < block.start {
+            return None;
+        }
+        let mut result = vec![];
+        for (pos, end, child) in self.around(range.from, range.to) {
+            let from = range.from.max(pos);
+            let to = range.to.min(end);
+            if from < to {
+                let mut clipped = child.clone();
+                if name(child) == "text" {
+                    clipped["text"] = json!(slice(child["text"].as_str()?, from - pos, to - pos)?);
+                }
+                result.push(clipped);
+            }
+        }
+        Some(result)
+    }
+
+    fn adjacent_delimiters(&self, range: Range) -> Range {
+        let delimiter = |ch: &char| matches!(ch, '*' | '_' | '~' | '`');
+        let plain = |child: &&Value| {
+            name(child) == "text"
                 && child
                     .get("marks")
                     .and_then(Value::as_array)
                     .is_none_or(Vec::is_empty)
-            {
-                let units: Vec<_> = child["text"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .encode_utf16()
-                    .collect();
-                if end == range.from {
-                    let mut count = units
-                        .iter()
-                        .rev()
-                        .take_while(|unit| delimiter(unit))
-                        .count();
-                    let escapes = units[..units.len() - count]
-                        .iter()
-                        .rev()
-                        .take_while(|unit| **unit == 92)
-                        .count();
-                    if count > 0 && escapes % 2 == 1 {
-                        count -= 1;
-                    }
-                    result.from -= count;
+        };
+        let text = |child: &Value| child["text"].as_str().unwrap_or_default().to_owned();
+        let mut result = range;
+        for (_, end, child) in self.around(range.from, range.from) {
+            if end == range.from && plain(&child) {
+                let text = text(child);
+                let mut reversed = text.chars().rev().peekable();
+                let mut count = 0;
+                while reversed.next_if(delimiter).is_some() {
+                    count += 1;
                 }
-                if pos == range.to {
-                    result.to += units.iter().take_while(|unit| delimiter(unit)).count();
+                let escapes = reversed.take_while(|ch| *ch == '\\').count();
+                if count > 0 && escapes % 2 == 1 {
+                    count -= 1;
                 }
+                result.from -= count;
             }
-            pos = end;
         }
+        for (pos, _, child) in self.around(range.to, range.to) {
+            if pos == range.to && plain(&child) {
+                result.to += text(child).chars().take_while(delimiter).count();
+            }
+        }
+        result
     }
-    result
 }
 
 #[derive(Clone)]
@@ -218,6 +287,7 @@ struct StyledRange {
 }
 fn styled_ranges(document: &Value) -> Vec<StyledRange> {
     let map = serialize_document(document);
+    let offsets = Utf16Offsets::new(&map.value);
     let mut result = vec![];
     let mut current: Option<StyledRange> = None;
     let mut opened = 0usize;
@@ -226,7 +296,7 @@ fn styled_ranges(document: &Value) -> Vec<StyledRange> {
             continue;
         }
         if run.open_len > 0 {
-            let before = slice(&map.value, 0, run.md_start).unwrap_or_default();
+            let before = &map.value[..offsets.byte(run.md_start).unwrap_or_default()];
             let escaped = before.chars().rev().take_while(|c| *c == '\\').count() % 2 == 1;
             let range = current.get_or_insert_with(|| StyledRange {
                 range: Range {
@@ -239,7 +309,8 @@ fn styled_ranges(document: &Value) -> Vec<StyledRange> {
             range.markers.push(Marker {
                 at: run.pm_pos,
                 closing: false,
-                text: slice(&map.value, run.md_start, run.md_start + run.open_len)
+                text: offsets
+                    .slice(run.md_start, run.md_start + run.open_len)
                     .unwrap_or_default()
                     .into(),
             });
@@ -253,7 +324,8 @@ fn styled_ranges(document: &Value) -> Vec<StyledRange> {
             range.markers.push(Marker {
                 at: range.range.to,
                 closing: true,
-                text: slice(&map.value, end - run.close_len, end)
+                text: offsets
+                    .slice(end - run.close_len, end)
                     .unwrap_or_default()
                     .into(),
             });
@@ -268,8 +340,8 @@ fn styled_ranges(document: &Value) -> Vec<StyledRange> {
     result
 }
 
-fn faithful(document: &Value, styled: &StyledRange) -> bool {
-    if styled.escaped || adjacent_delimiters(document, styled.range) != styled.range {
+fn faithful(blocks: &Blocks, styled: &StyledRange) -> bool {
+    if styled.escaped || blocks.adjacent_delimiters(styled.range) != styled.range {
         return false;
     }
     let mut markers = styled.markers.clone();
@@ -287,25 +359,21 @@ fn faithful(document: &Value, styled: &StyledRange) -> bool {
         source.push_str(text);
         expected.extend(std::iter::repeat_n(styles, utf16_len(text)));
     };
-    for (start, block) in textblocks(document) {
-        let mut pos = start;
-        for child in children(&block) {
-            let from = pos.max(styled.range.from);
-            let to = (pos + node_size(child)).min(styled.range.to);
-            if from < to {
-                let value = if name(child) == "text" {
-                    slice(
-                        child["text"].as_str().unwrap_or_default(),
-                        from - pos,
-                        to - pos,
-                    )
-                    .unwrap_or_default()
-                } else {
-                    "\u{fffc}"
-                };
-                append(from, value, Some(marks(child)));
-            }
-            pos += node_size(child);
+    for (pos, end, child) in blocks.around(styled.range.from, styled.range.to) {
+        let from = pos.max(styled.range.from);
+        let to = end.min(styled.range.to);
+        if from < to {
+            let value = if name(child) == "text" {
+                slice(
+                    child["text"].as_str().unwrap_or_default(),
+                    from - pos,
+                    to - pos,
+                )
+                .unwrap_or_default()
+            } else {
+                "\u{fffc}"
+            };
+            append(from, value, Some(marks(child)));
         }
     }
     append(styled.range.to, "", None);
@@ -334,66 +402,77 @@ fn reveal_kind(
     takes_before: bool,
     node_selection: bool,
 ) -> Rewrite {
-    let ranges: Vec<_> = styled_ranges(document)
+    let mut ranges: Vec<_> = styled_ranges(document)
         .into_iter()
-        .filter(|range| range.range.touches(selection) && faithful(document, range))
+        .filter(|range| range.range.touches(selection))
         .collect();
+    // Copying the textblocks is only worth it with something to look at.
+    if !ranges.is_empty() {
+        let blocks = Blocks::new(document);
+        ranges.retain(|range| faithful(&blocks, range));
+    }
     let mut next = document.clone();
+    // Where the markers go, as if each range were written from the last back and each marker
+    // from its end: of two at one position, the one written later comes first.
     let mut insertions = vec![];
+    let mut markers_in_order = vec![];
     for styled in ranges.iter().rev() {
-        transform_marks(&mut next, styled.range.from, styled.range.to, set_source);
         let mut markers = styled.markers.clone();
         markers.sort_by_key(|marker| (std::cmp::Reverse(marker.at), marker.closing));
-        let mut length = 0;
         for marker in markers {
-            let size = utf16_len(&marker.text);
-            splice_inline(
-                &mut next,
-                marker.at,
-                marker.at,
-                &[source_text(&marker.text)],
-            );
-            insertions.push((marker.at, size, marker.closing));
-            length += size;
+            insertions.push((marker.at, utf16_len(&marker.text), marker.closing));
+            markers_in_order.push(marker);
         }
-        transform_marks(
-            &mut next,
-            styled.range.from,
-            styled.range.to + length,
-            set_source,
-        );
     }
-    let map = |pos| {
-        pos + insertions
-            .iter()
-            .filter(|(at, _, closing)| {
-                let inside = typed
-                    && selection.collapsed()
-                    && if *closing {
-                        takes_before
-                    } else {
-                        !takes_before
-                    };
-                *at < pos || (*at == pos && (node_selection || *closing != inside))
-            })
-            .map(|(_, length, _)| length)
-            .sum::<usize>()
+    markers_in_order.reverse();
+    markers_in_order.sort_by_key(|marker| marker.at);
+    let mut edits: Vec<(usize, usize, Vec<Value>)> = vec![];
+    for marker in markers_in_order {
+        match edits.last_mut().filter(|edit| edit.0 == marker.at) {
+            Some(edit) => edit.2.push(source_text(&marker.text)),
+            None => edits.push((marker.at, marker.at, vec![source_text(&marker.text)])),
+        }
+    }
+    let spans: Vec<_> = ranges
+        .iter()
+        .map(|styled| (styled.range.from, styled.range.to))
+        .collect();
+    transform_marks_all(&mut next, &spans, set_source);
+    splice_inline_all(&mut next, &edits);
+    // The length of all markers before each position, to place selections and ranges.
+    insertions.sort_by_key(|(at, _, _)| *at);
+    let before: Vec<usize> = std::iter::once(0)
+        .chain(insertions.iter().scan(0, |sum, (_, length, _)| {
+            *sum += length;
+            Some(*sum)
+        }))
+        .collect();
+    let map = |pos: usize| {
+        let first = insertions.partition_point(|(at, _, _)| *at < pos);
+        pos + before[first]
+            + insertions[first..]
+                .iter()
+                .take_while(|(at, _, _)| *at == pos)
+                .filter(|(_, _, closing)| {
+                    let inside = typed
+                        && selection.collapsed()
+                        && if *closing {
+                            takes_before
+                        } else {
+                            !takes_before
+                        };
+                    node_selection || *closing != inside
+                })
+                .map(|(_, length, _)| length)
+                .sum::<usize>()
     };
     let revealed = ranges
         .iter()
         .map(|range| Range {
             from: range.range.from
-                + insertions
-                    .iter()
-                    .filter(|(at, _, _)| *at < range.range.from)
-                    .map(|(_, length, _)| length)
-                    .sum::<usize>(),
+                + before[insertions.partition_point(|(at, _, _)| *at < range.range.from)],
             to: range.range.to
-                + insertions
-                    .iter()
-                    .filter(|(at, _, _)| *at <= range.range.to)
-                    .map(|(_, length, _)| length)
-                    .sum::<usize>(),
+                + before[insertions.partition_point(|(at, _, _)| *at <= range.range.to)],
         })
         .collect();
     Rewrite {
@@ -406,32 +485,10 @@ fn reveal_kind(
     }
 }
 
-fn region_content(document: &Value, range: Range) -> Option<Vec<Value>> {
-    let (start, block) = textblocks(document)
-        .into_iter()
-        .find(|(start, block)| range.from >= *start && range.to <= *start + node_size(block) - 2)?;
-    let mut result = vec![];
-    let mut pos = start;
-    for child in children(&block) {
-        let end = pos + node_size(child);
-        let from = range.from.max(pos);
-        let to = range.to.min(end);
-        if from < to {
-            let mut clipped = child.clone();
-            if name(child) == "text" {
-                clipped["text"] = json!(slice(child["text"].as_str()?, from - pos, to - pos)?);
-            }
-            result.push(clipped);
-        }
-        pos = end;
-    }
-    Some(result)
-}
-
-fn collapse_region(document: &mut Value, range: Range) -> Vec<Range> {
-    let Some(content) = region_content(document, range) else {
-        return vec![];
-    };
+/// What takes the place of shown source in `range` once it is read as Markdown again, and the
+/// ranges of the delimiters that go.
+fn collapse_region(blocks: &Blocks, range: Range) -> Option<(Vec<Value>, Vec<Range>)> {
+    let content = blocks.content(range)?;
     let source: String = content
         .iter()
         .map(|node| {
@@ -446,8 +503,11 @@ fn collapse_region(document: &mut Value, range: Range) -> Vec<Range> {
     let mut offset = 0;
     let mut replacement = vec![];
     let mut deleted = vec![];
-    for node in content {
+    for mut node in content {
         let len = node_size(&node);
+        // The node without its text, which each piece copies instead of the whole.
+        let value = node.get_mut("text").map(Value::take).unwrap_or_default();
+        let text = Utf16Offsets::new(value.as_str().unwrap_or_default());
         let mut start = 0;
         while start < len {
             let mut end = start + 1;
@@ -457,10 +517,7 @@ fn collapse_region(document: &mut Value, range: Range) -> Vec<Range> {
             if let Some(styles) = &units[offset + start] {
                 let mut part = node.clone();
                 if name(&node) == "text" {
-                    part["text"] = json!(
-                        slice(node["text"].as_str().unwrap_or_default(), start, end)
-                            .unwrap_or_default()
-                    );
+                    part["text"] = json!(text.slice(start, end).unwrap_or_default());
                 }
                 let mut node_marks = part
                     .get("marks")
@@ -497,14 +554,22 @@ fn collapse_region(document: &mut Value, range: Range) -> Vec<Range> {
         }
         offset += len;
     }
-    splice_inline(document, range.from, range.to, &replacement);
-    deleted
+    Some((replacement, deleted))
 }
 
 pub fn collapse(document: &Value, selection: Selection, keep_touched: bool) -> Rewrite {
+    let sources = source_regions(document);
+    if sources.is_empty() {
+        return Rewrite {
+            document: document.clone(),
+            selection,
+            revealed: vec![],
+        };
+    }
+    let blocks = Blocks::new(document);
     let mut regions = Vec::<Range>::new();
-    for range in source_regions(document) {
-        let range = adjacent_delimiters(document, range);
+    for range in sources {
+        let range = blocks.adjacent_delimiters(range);
         if let Some(last) = regions.last_mut().filter(|last| range.from <= last.to) {
             last.to = last.to.max(range.to);
         } else {
@@ -512,23 +577,36 @@ pub fn collapse(document: &Value, selection: Selection, keep_touched: bool) -> R
         }
     }
     let mut next = document.clone();
-    let mut deleted = vec![];
+    let mut edits = vec![];
+    let mut deleted: Vec<Range> = vec![];
     let mut kept = vec![];
-    for range in regions.into_iter().rev() {
+    for range in regions {
         if keep_touched && range.touches(selection) {
-            transform_marks(&mut next, range.from, range.to, set_source);
+            if let Some(mut content) = blocks.content(range) {
+                content.iter_mut().for_each(set_source);
+                edits.push((range.from, range.to, content));
+            }
             kept.push(range);
-        } else {
-            deleted.extend(collapse_region(&mut next, range));
+        } else if let Some((replacement, removed)) = collapse_region(&blocks, range) {
+            edits.push((range.from, range.to, replacement));
+            deleted.extend(removed);
         }
     }
+    splice_inline_all(&mut next, &edits);
+    // The length deleted before each range of `deleted`.
+    let before: Vec<usize> = std::iter::once(0)
+        .chain(deleted.iter().scan(0, |sum, range| {
+            *sum += range.to - range.from;
+            Some(*sum)
+        }))
+        .collect();
     let map = |pos: usize| {
-        pos - deleted
-            .iter()
-            .map(|range| pos.saturating_sub(range.from).min(range.to - range.from))
-            .sum::<usize>()
+        let first = deleted.partition_point(|range| range.to <= pos);
+        pos - before[first]
+            - deleted
+                .get(first)
+                .map_or(0, |range| pos.saturating_sub(range.from))
     };
-    kept.reverse();
     Rewrite {
         document: next,
         selection: Selection {
@@ -555,10 +633,15 @@ pub fn collapse_shown(
     selection: Selection,
     stored_marks: Option<&[Value]>,
 ) -> CollapsedSource {
-    let at_end = selection.collapsed()
-        && source_regions(document)
-            .iter()
-            .any(|region| adjacent_delimiters(document, *region).to == selection.head);
+    let at_end = selection.collapsed() && {
+        let sources = source_regions(document);
+        !sources.is_empty() && {
+            let blocks = Blocks::new(document);
+            sources
+                .iter()
+                .any(|region| blocks.adjacent_delimiters(*region).to == selection.head)
+        }
+    };
     let mut effective = stored_marks.map(<[Value]>::to_vec);
     if at_end {
         let inferred = textblocks(document)
@@ -781,7 +864,12 @@ mod tests {
         let document = build("**one @file** tail");
         let mut editor = SourceEditor::new(document, Selection::caret(2));
         let mut changed = editor.view().document.clone();
-        assert!(splice_inline(&mut changed, 4, 4, &[source_text("new ")]));
+        assert!(super::super::editor::splice_inline(
+            &mut changed,
+            4,
+            4,
+            &[source_text("new ")]
+        ));
         editor.apply(
             changed,
             Selection::caret(8),

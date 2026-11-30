@@ -89,16 +89,14 @@ pub fn parse_inline_pieces(text: &str) -> Vec<SourcePiece> {
         }
         if ch == 96 {
             let length = units[index..].iter().take_while(|u| **u == 96).count();
-            let close = units[index + length..]
-                .windows(length)
-                .position(|s| s == &units[index..index + length])
-                .map(|p| p + index + length);
-            if length == 1
-                && close.is_some_and(|c| {
-                    c > index + 1 && !units[index..c].contains(&10) && units.get(c + 1) != Some(&96)
-                })
-            {
-                let c = close.unwrap_or(index);
+            // Only a single backtick opens code, so only one is looked for.
+            let close = (length == 1)
+                .then(|| units[index + 1..].iter().position(|u| *u == 96))
+                .flatten()
+                .map(|p| p + index + 1);
+            if let Some(c) = close.filter(|&c| {
+                c > index + 1 && !units[index..c].contains(&10) && units.get(c + 1) != Some(&96)
+            }) {
                 append(&mut root, &mut stack, index + 1, c, vec![Mark::Code]);
                 index = c + 1;
             } else {

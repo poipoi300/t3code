@@ -137,6 +137,8 @@ pub struct CitationMatch {
 pub fn collect(text: &str) -> Vec<CitationMatch> {
     let mut result = vec![];
     let mut offset = 0;
+    // How many UTF-16 units precede `counted`, so no match counts the text before it again.
+    let (mut units, mut counted) = (0, 0);
     while let Some(at) = text[offset..].find("[Assistant quote](") {
         let start = offset + at;
         let href_start = start + 18;
@@ -149,10 +151,13 @@ pub fn collect(text: &str) -> Vec<CitationMatch> {
             continue;
         }
         if let Some(citation) = parse_href(&tail[..end]) {
+            let start_units = units + utf16_len(&text[counted..start]);
+            units = start_units + utf16_len(&text[start..offset]);
+            counted = offset;
             result.push(CitationMatch {
                 range: AtomRange {
-                    start: utf16_len(&text[..start]),
-                    end: utf16_len(&text[..offset]),
+                    start: start_units,
+                    end: units,
                 },
                 citation,
                 source: text[start..offset].into(),

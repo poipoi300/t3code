@@ -1,71 +1,111 @@
 use super::markdown_link_presentation::{
     ThreadLink, parse_thread_link_href, thread_link_candidates,
 };
+use crate::thread_views::text_scan::Next;
 use crate::types::{EnvironmentId, ThreadKey};
 
 const HOSTED: &str = "https://app.t3.codes/threads/";
 
-fn labeled_destination(source: &str) -> Option<(usize, &str)> {
-    let tail = source.strip_prefix("(<")?;
-    let end = tail.find('>')?;
-    tail[end + 1..]
-        .starts_with(')')
-        .then_some((end + 4, &tail[..end]))
-}
+/// The longest destination read as a thread link: two ids, each far under this.
+const MAX_THREAD_LINK: usize = 8 * 1024;
 
-fn unrelated_destination_end(source: &str) -> Option<usize> {
-    let tail = source.strip_prefix('(')?;
-    let mut at = 0;
-    if tail.starts_with('<') {
-        at = tail.find('>')? + 1;
-        if tail[..at].contains('\n') || tail[1..at - 1].contains('<') {
-            return None;
-        }
-    } else {
-        let mut nested = false;
-        for (i, ch) in tail.char_indices() {
-            match ch {
-                '(' if nested => return None,
-                '(' => nested = true,
-                ')' if nested => nested = false,
-                ')' => return Some(i + 2),
-                c if c.is_whitespace() => {
-                    if nested {
-                        return None;
-                    }
-                    at = i;
-                    break;
-                }
-                _ => {}
+/// Where each delimiter of a link destination was last found: many openers may share one far
+/// delimiter, or have none.
+#[derive(Default)]
+struct Destinations {
+    labeled: Next,
+    angle: Next,
+    close: Next,
+    space: Next,
+    quotes: [Next; 2],
+}
+impl Destinations {
+    /// `(<href>)` at `at`: its length and the href.
+    fn labeled<'a>(&mut self, markdown: &'a str, at: usize) -> Option<(usize, &'a str)> {
+        markdown[at..].strip_prefix("(<")?;
+        let start = at + 2;
+        // An href with whitespace is no thread link, so the search stops there.
+        let end = self
+            .labeled
+            .char(markdown, start, |c| c == '>' || c.is_whitespace())?;
+        markdown[end..]
+            .starts_with(">)")
+            .then(|| (end + 2 - at, &markdown[start..end]))
+    }
+
+    /// `(href)` at `at`, the href holding no whitespace: its length and the href.
+    fn plain<'a>(&mut self, markdown: &'a str, at: usize) -> Option<(usize, &'a str)> {
+        markdown[at..].strip_prefix('(')?;
+        let start = at + 1;
+        let close = self.close.char(markdown, start, |c| c == ')')?;
+        let spaced = self
+            .space
+            .char(markdown, start, char::is_whitespace)
+            .is_some_and(|space| space < close);
+        (!spaced).then(|| (close + 1 - at, &markdown[start..close]))
+    }
+
+    /// The length of any other destination at `at`, which no thread link is read inside.
+    fn unrelated(&mut self, markdown: &str, at: usize) -> Option<usize> {
+        let tail = markdown[at..].strip_prefix('(')?;
+        let base = at + 1;
+        let mut end = 0;
+        if tail.starts_with('<') {
+            let close = self
+                .angle
+                .char(markdown, base + 1, |c| matches!(c, '>' | '\n' | '<'))?;
+            if markdown.as_bytes()[close] != b'>' {
+                return None;
             }
-            at = i + ch.len_utf8();
+            end = close + 1 - base;
+        } else {
+            let mut nested = false;
+            for (i, ch) in tail.char_indices() {
+                match ch {
+                    '(' if nested => return None,
+                    '(' => nested = true,
+                    ')' if nested => nested = false,
+                    ')' => return Some(i + 2),
+                    c if c.is_whitespace() => {
+                        if nested {
+                            return None;
+                        }
+                        end = i;
+                        break;
+                    }
+                    _ => {}
+                }
+                end = i + ch.len_utf8();
+            }
+            if nested {
+                return None;
+            }
         }
-        if nested {
-            return None;
-        }
-    }
-    let mut end = at;
-    while tail
-        .as_bytes()
-        .get(end)
-        .is_some_and(|c| matches!(c, b' ' | b'\t'))
-    {
-        end += 1;
-    }
-    if end > at
-        && let Some(&quote) = tail
+        let href_end = end;
+        while tail
             .as_bytes()
             .get(end)
-            .filter(|c| matches!(c, b'\'' | b'"'))
-    {
-        let rest = &tail[end + 1..];
-        let close = rest.find(char::from(quote))?;
-        if rest[..close].contains('\n') {
-            return None;
+            .is_some_and(|c| matches!(c, b' ' | b'\t'))
+        {
+            end += 1;
         }
-        end += close + 2;
+        if end > href_end
+            && let Some(&quote) = tail
+                .as_bytes()
+                .get(end)
+                .filter(|c| matches!(c, b'\'' | b'"'))
+        {
+            let quote = char::from(quote);
+            let close =
+                self.quotes[usize::from(quote == '"')]
+                    .char(markdown, base + end + 1, |c| c == quote || c == '\n')?;
+            if markdown.as_bytes()[close] == b'\n' {
+                return None;
+            }
+            end = close + 1 - base;
+        }
+        tail[end..].starts_with(')').then_some(end + 2)
     }
-    tail[end..].starts_with(')').then_some(end + 2)
 }
 
 fn hosted_end(source: &str) -> Option<usize> {
@@ -82,6 +122,12 @@ pub fn replace_thread_links(
     mut replace: impl FnMut(&ThreadLink, Option<&str>) -> Option<String>,
 ) -> String {
     let mut result = String::new();
+    let mut destinations = Destinations::default();
+    let parse = |href: &str| {
+        (href.len() <= MAX_THREAD_LINK)
+            .then(|| parse_thread_link_href(href))
+            .flatten()
+    };
     let mut at = 0;
     let mut copied = 0;
     while at < markdown.len() {
@@ -119,28 +165,28 @@ pub fn replace_thread_links(
         if ch == '[' {
             let label_end = source[1..].find(['[', ']', '\n']).map(|i| i + 1);
             if let Some(end) = label_end.filter(|end| source.as_bytes()[*end] == b']') {
-                let destination = &source[end + 1..];
-                let thread = labeled_destination(destination).or_else(|| {
-                    let tail = destination.strip_prefix('(')?;
-                    let close = tail.find(')')?;
-                    Some((close + 2, &tail[..close]))
-                });
-                if let Some((length, href)) =
-                    thread.filter(|(_, href)| !href.chars().any(char::is_whitespace))
-                    && let Some(link) = parse_thread_link_href(href)
+                let destination = at + end + 1;
+                let thread = destinations
+                    .labeled(markdown, destination)
+                    .or_else(|| destinations.plain(markdown, destination));
+                if let Some((length, href)) = thread
+                    && let Some(link) = parse(href)
                 {
                     matched = Some((end + 1 + length, link, Some(&source[1..end])));
                 } else {
-                    skip = unrelated_destination_end(destination).map(|length| end + 1 + length);
+                    skip = destinations
+                        .unrelated(markdown, destination)
+                        .map(|length| end + 1 + length);
                 }
             }
-        } else if ch == '<'
-            && let Some(end) = source.find('>')
-        {
-            let href = &source[1..end];
-            if !href.contains(['<', '>'])
-                && !href.chars().any(char::is_whitespace)
-                && let Some(link) = parse_thread_link_href(href)
+        } else if ch == '<' {
+            // The next `<`, `>` or whitespace: only `>` closes an autolink.
+            let end = source[1..]
+                .find(|c: char| matches!(c, '<' | '>') || c.is_whitespace())
+                .map(|i| i + 1)
+                .filter(|end| source.as_bytes()[*end] == b'>');
+            if let Some(end) = end
+                && let Some(link) = parse(&source[1..end])
             {
                 matched = Some((end + 1, link, None));
             }
@@ -153,7 +199,7 @@ pub fn replace_thread_links(
                     .chars()
                     .next()
                     .is_some_and(|c| c.is_ascii_alphanumeric() || "_%/?#-".contains(c))
-                && let Some(link) = parse_thread_link_href(&source[..end])
+                && let Some(link) = parse(&source[..end])
             {
                 matched = Some((end, link, None));
             }

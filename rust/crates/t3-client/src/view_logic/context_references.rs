@@ -164,7 +164,9 @@ pub(crate) fn escape_provider_context_payload(text: &str) -> String {
 }
 
 pub fn remove_reference(text: &str, context_id: &str) -> String {
-    let mut result = text.to_owned();
+    // From the last reference back, as the web does, collecting what stays behind each one: a
+    // removal in place would move the rest of the text once per reference.
+    let mut kept: Vec<&str> = Vec::new();
     let mut cursor = text.len();
     for reference in collect_references(text)
         .into_iter()
@@ -172,15 +174,29 @@ pub fn remove_reference(text: &str, context_id: &str) -> String {
         .filter(|r| r.context_id == context_id)
     {
         let mut start = reference.start;
-        let mut end = reference.end;
-        if result.as_bytes().get(end) == Some(&b' ') {
-            end += 1;
-        } else if start > 0 && result.as_bytes()[start - 1] == b' ' {
+        let mut between = &text[reference.end..cursor];
+        let after = between
+            .bytes()
+            .next()
+            .or_else(|| kept.last().and_then(|piece| piece.bytes().next()));
+        if after == Some(b' ') {
+            if !between.is_empty() {
+                between = &between[1..];
+            } else if let Some(piece) = kept.pop()
+                && piece.len() > 1
+            {
+                kept.push(&piece[1..]);
+            }
+        } else if start > 0 && text.as_bytes()[start - 1] == b' ' {
             start -= 1;
         }
-        result.replace_range(start..end, "");
+        if !between.is_empty() {
+            kept.push(between);
+        }
         cursor = start;
     }
+    let mut result = text[..cursor].to_owned();
+    result.extend(kept.into_iter().rev());
     if cursor >= result.len() {
         result.js_trim_end().to_owned()
     } else {
@@ -263,6 +279,18 @@ mod tests {
             "hello world"
         );
         assert_eq!(remove_reference("hello", "a"), "hello");
+        // Each removal sees the text the later ones left, so a space can go for each.
+        let a = "[x](t3-context://v1/terminal/a)";
+        let b = "[y](t3-context://v1/terminal/b)";
+        assert_eq!(remove_reference(&format!("l {a} {a} r"), "a"), "l r");
+        assert_eq!(
+            remove_reference(&format!("l{a}{a}  r {b}"), "a"),
+            format!("lr {b}")
+        );
+        assert_eq!(
+            remove_reference(&format!("{a} {a}{b} {a} "), "a"),
+            format!("{b} ")
+        );
         assert_eq!(kind_scoped_id("terminal", "ctx-1"), "terminal_ctx-1");
     }
 }

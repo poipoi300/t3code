@@ -1,6 +1,7 @@
 //! Port of apps/web/src/components/ComposerPromptEditorTiptap.tsx handleKeyDown and chat/composerCommandKey.ts.
 
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 
 use super::{
     block_shortcuts, direction, editor, markdown_source,
@@ -293,10 +294,26 @@ fn list_edit(
         _ => None,
     }?;
     let value = edit.apply(&map.value)?;
-    let atoms: Vec<_> = editor::textblocks(doc)
-        .into_iter()
-        .flat_map(|(_, block)| editor::children(&block).to_vec())
-        .collect();
+    // The chips the document already has, by what the rebuilt source names them.
+    let mut skills = HashMap::new();
+    let mut models = HashSet::new();
+    for (_, block) in editor::textblocks(doc) {
+        for node in editor::children(&block) {
+            let attr = |key: &str| node["attrs"][key].as_str().map(str::to_owned);
+            if node["type"] == "composer-skill"
+                && let Some(name) = attr("skillName")
+            {
+                let label = attr("skillLabel").unwrap_or_else(|| name.clone());
+                skills
+                    .entry(name)
+                    .or_insert_with(|| (label, attr("skillDescription")));
+            } else if node["type"] == "composer-model"
+                && let (Some(instance), Some(model)) = (attr("instanceId"), attr("model"))
+            {
+                models.insert((instance, model));
+            }
+        }
+    }
     let document = editor::build_document(
         &value,
         editor::BuildOptions {
@@ -304,26 +321,8 @@ fn list_edit(
             literal: options.literal,
             ..Default::default()
         },
-        |name| {
-            atoms
-                .iter()
-                .find(|node| node["type"] == "composer-skill" && node["attrs"]["skillName"] == name)
-                .map(|node| {
-                    (
-                        node["attrs"]["skillLabel"].as_str().unwrap_or(name).into(),
-                        node["attrs"]["skillDescription"]
-                            .as_str()
-                            .map(str::to_owned),
-                    )
-                })
-        },
-        |instance, model| {
-            atoms.iter().any(|node| {
-                node["type"] == "composer-model"
-                    && node["attrs"]["instanceId"] == instance
-                    && node["attrs"]["model"] == model
-            })
-        },
+        |name| skills.get(name).cloned(),
+        |instance, model| models.contains(&(instance.to_owned(), model.to_owned())),
     );
     let after = editor::serialize_document(&document);
     let caret = after.flat_to_pm(after.markdown_to_flat(edit.cursor_after));

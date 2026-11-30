@@ -2,9 +2,10 @@
 use super::super::{
     document::{self, AtomKind, BlockKind, Document, utf16_byte_offset, utf16_len},
     rich_text::{Mark, parse_inline_markdown},
+    text_scan::Utf16Offsets,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunKind {
@@ -108,7 +109,7 @@ impl RichDocMap {
             open_len: markers.0,
             close_len: markers.1,
             pm_pos: pos,
-            md_start: utf16_len(&self.value),
+            md_start: self.runs.last().map_or(0, |run| run.md_start + run.md_len),
             node_name: name.map(str::to_string),
         });
         self.doc_length += len;
@@ -330,37 +331,131 @@ pub(crate) fn splice_inline(
     }
     walk(doc, 0, from, to, replacement)
 }
+/// Visits each textblock with the position its content starts at, before any change to it.
+fn for_each_textblock_mut(doc: &mut Value, mut visit: impl FnMut(usize, &mut Value)) {
+    fn walk(node: &mut Value, pos: usize, visit: &mut impl FnMut(usize, &mut Value)) {
+        if matches!(name(node), "paragraph" | "heading" | "codeBlock") {
+            visit(pos + 1, node);
+            return;
+        }
+        let mut child_pos = pos + usize::from(name(node) != "doc");
+        if let Some(content) = node.get_mut("content").and_then(Value::as_array_mut) {
+            for child in content {
+                let size = node_size(child);
+                walk(child, child_pos, visit);
+                child_pos += size;
+            }
+        }
+    }
+    walk(doc, 0, &mut visit);
+}
+/// [`splice_inline`] for many ranges in one pass over the tree. `edits` are in order and apart
+/// from each other; one that no single textblock holds is left out.
+pub(crate) fn splice_inline_all(doc: &mut Value, edits: &[(usize, usize, Vec<Value>)]) {
+    for_each_textblock_mut(doc, |start, block| {
+        let end_of_block = start + node_size(block) - 2;
+        let first = edits.partition_point(|edit| edit.0 < start);
+        let inside: Vec<_> = edits[first..]
+            .iter()
+            .take_while(|edit| edit.0 <= end_of_block)
+            .filter(|edit| edit.1 <= end_of_block)
+            .collect();
+        if inside.is_empty() {
+            return;
+        }
+        let mut result = vec![];
+        // The edit the content has reached, and how many have been written.
+        let (mut next, mut written) = (0, 0);
+        let mut offset = start;
+        for child in children(block) {
+            let end = offset + node_size(child);
+            let mut from = offset;
+            while let Some(&&(a, b, ref replacement)) = inside.get(next) {
+                if a >= end {
+                    break;
+                }
+                if a > from {
+                    result.extend(cut(child, from - offset, a - offset));
+                }
+                if next >= written {
+                    result.extend_from_slice(replacement);
+                    written = next + 1;
+                }
+                if b > end {
+                    from = end;
+                    break;
+                }
+                from = b.max(from);
+                next += 1;
+            }
+            if end > from {
+                result.extend(cut(child, from - offset, end - offset));
+            }
+            offset = end;
+        }
+        for edit in inside.iter().skip(written) {
+            result.extend_from_slice(&edit.2);
+        }
+        block["content"] = result.into();
+    });
+}
 pub(crate) fn transform_marks(
     doc: &mut Value,
     from: usize,
     to: usize,
+    transform: impl FnMut(&mut Value),
+) {
+    transform_marks_all(doc, &[(from, to)], transform);
+}
+/// Transforms the inline content inside each of `ranges`, which are in order and apart from each
+/// other, in one pass. Code blocks are left alone.
+pub(crate) fn transform_marks_all(
+    doc: &mut Value,
+    ranges: &[(usize, usize)],
     mut transform: impl FnMut(&mut Value),
 ) {
-    for (start, block) in textblocks(doc).into_iter().rev() {
-        if name(&block) == "codeBlock" {
-            continue;
+    for_each_textblock_mut(doc, |start, block| {
+        let end_of_block = start + node_size(block) - 2;
+        let first = ranges.partition_point(|range| range.1 <= start);
+        if name(block) == "codeBlock"
+            || ranges
+                .get(first)
+                .is_none_or(|range| range.0 >= end_of_block)
+        {
+            return;
         }
-        let mut at = start;
-        let positions: Vec<_> = children(&block)
-            .iter()
-            .map(|child| {
-                let pos = at;
-                at += node_size(child);
-                (pos, child)
-            })
-            .collect();
-        for (pos, child) in positions.into_iter().rev() {
-            let a = from.max(pos);
-            let b = to.min(pos + node_size(child));
-            if a >= b {
-                continue;
+        let mut result = vec![];
+        let mut changed = false;
+        let mut offset = start;
+        let mut next = first;
+        for child in children(block) {
+            let end = offset + node_size(child);
+            let mut from = offset;
+            while let Some(&(a, b)) = ranges.get(next) {
+                let (a, b) = (a.max(offset), b.min(end));
+                if a < b
+                    && let Some(mut clipped) = cut(child, a - offset, b - offset)
+                {
+                    result.extend(cut(child, from - offset, a - offset));
+                    transform(&mut clipped);
+                    result.push(clipped);
+                    changed = true;
+                    from = b;
+                }
+                if ranges[next].1 > end {
+                    break;
+                }
+                next += 1;
             }
-            if let Some(mut clipped) = cut(child, a - pos, b - pos) {
-                transform(&mut clipped);
-                splice_inline(doc, a, b, &[clipped]);
+            if end > from {
+                result.extend(cut(child, from - offset, end - offset));
             }
+            offset = end;
         }
-    }
+        if changed {
+            block["content"] = result.into();
+        }
+    });
 }
 pub fn step_caret_across_styled_edge(
     before: &[Mark],
@@ -502,8 +597,9 @@ pub fn skill_chip_replacements(
                     node,
                 });
             }
-            inline.push((pos, child.clone()));
-            pos += node_size(child);
+            let end = pos + node_size(child);
+            inline.push((pos, end, child.get("marks").cloned()));
+            pos = end;
         }
     }
     let map = serialize_document(doc);
@@ -514,19 +610,26 @@ pub fn skill_chip_replacements(
         let Some(mut node) = atom_node(&atom, &skill, &model) else {
             continue;
         };
-        let Some(run) = map.runs.iter().find(|run| {
-            run.kind == RunKind::Text
-                && run.node_name.as_deref() != Some("codeBlock")
-                && atom.range.start >= run.md_start + run.open_len
-                && atom.range.end <= run.md_start + run.open_len + run.doc_len
-        }) else {
+        // Runs follow one another through the source: skip to the first that can hold the atom.
+        let first = map
+            .runs
+            .partition_point(|run| run.md_start + run.md_len < atom.range.end);
+        let Some(run) = map.runs[first..]
+            .iter()
+            .take_while(|run| run.md_start <= atom.range.start)
+            .find(|run| {
+                run.kind == RunKind::Text
+                    && run.node_name.as_deref() != Some("codeBlock")
+                    && atom.range.start >= run.md_start + run.open_len
+                    && atom.range.end <= run.md_start + run.open_len + run.doc_len
+            })
+        else {
             continue;
         };
         let from = run.pm_pos + atom.range.start - run.md_start - run.open_len;
-        if let Some((_, child)) = inline
-            .iter()
-            .find(|(pos, child)| *pos <= from && from < *pos + node_size(child))
-            && let Some(marks) = child.get("marks")
+        let child = inline.partition_point(|(_, end, _)| *end <= from);
+        if let Some((pos, _, Some(marks))) = inline.get(child)
+            && *pos <= from
         {
             node["marks"] = marks.clone();
         }
@@ -546,14 +649,12 @@ pub fn reconcile_chips(
     model: impl Fn(&str, &str) -> bool,
 ) -> Value {
     let mut next = doc.clone();
-    for replacement in skill_chip_replacements(doc, skill, model) {
-        splice_inline(
-            &mut next,
-            replacement.from,
-            replacement.to,
-            &[replacement.node],
-        );
-    }
+    let edits: Vec<_> = skill_chip_replacements(doc, skill, model)
+        .into_iter()
+        .rev()
+        .map(|replacement| (replacement.from, replacement.to, vec![replacement.node]))
+        .collect();
+    splice_inline_all(&mut next, &edits);
     next
 }
 fn inline_runs(container: &Value, start: usize, map: &mut RichDocMap) {
@@ -896,24 +997,21 @@ fn inline_content(
     model: &impl Fn(&str, &str) -> bool,
 ) -> Vec<Value> {
     let atoms = document::collect_atoms(source);
+    let offsets = Utf16Offsets::new(source);
     let mut nodes = vec![];
     let mut masked = String::new();
     let mut from = 0;
     let mut sentinel = '\u{fffc}';
     if source.contains(sentinel) {
-        sentinel = (0xe000..=0x10ffff)
-            .filter_map(char::from_u32)
-            .find(|c| !source.contains(*c))
-            .unwrap_or('\u{fffc}');
+        sentinel = unused_chars(source).next().unwrap_or('\u{fffc}');
     }
     for atom in atoms {
         let Some(node) = atom_node(&atom, skill, model) else {
             continue;
         };
-        let (Some(start), Some(end)) = (
-            utf16_byte_offset(source, atom.range.start),
-            utf16_byte_offset(source, atom.range.end),
-        ) else {
+        let (Some(start), Some(end)) =
+            (offsets.byte(atom.range.start), offsets.byte(atom.range.end))
+        else {
             continue;
         };
         masked.push_str(&source[from..start]);
@@ -1001,136 +1099,158 @@ pub fn build_document(
         }
         return json!({"type":"doc","content":blocks});
     }
-    let mut formulas = if options.literal {
-        vec![]
-    } else {
-        document::math_ranges(source)
-            .into_iter()
-            .map(|(start, end)| (start, end, None))
-            .collect::<Vec<_>>()
-    };
-    if !options.literal {
-        for atom in document::collect_atoms(source)
-            .into_iter()
-            .filter(|atom| atom.source.contains('\n'))
-        {
-            if let (Some(start), Some(end), Some(node)) = (
-                utf16_byte_offset(source, atom.range.start),
-                utf16_byte_offset(source, atom.range.end),
-                atom_node(&atom, &skill, &model),
-            ) && !formulas
-                .iter()
-                .any(|(from, to, _)| start < *to && end > *from)
-            {
-                formulas.push((start, end, Some(node)));
-            }
-        }
-        formulas.sort_by_key(|(start, _, _)| *start);
+    if options.literal {
+        return build_blocks(source, options, &skill, &model);
     }
-    if !formulas.is_empty() {
-        let mut available = (0xe000..=0x10ffff)
-            .filter_map(char::from_u32)
-            .filter(|candidate| !source.contains(*candidate));
-        let mut replacements = vec![];
-        let mut masked = String::new();
-        let mut from = 0;
-        for (start, end, node) in formulas {
-            let Some(marker) = available.next() else {
-                break;
-            };
-            masked.push_str(&source[from..start]);
-            masked.push(marker);
-            replacements.push((marker, &source[start..end], node));
-            from = end;
+    // Formulas and atoms that span lines are masked from the line parser, once, as on the web.
+    let math = document::math_ranges(source);
+    let offsets = Utf16Offsets::new(source);
+    let mut masks: Vec<_> = math
+        .iter()
+        .map(|&(start, end)| (start, end, None))
+        .collect();
+    // Where the last masked atom ends.
+    let mut taken = 0;
+    for atom in document::collect_atoms(source)
+        .into_iter()
+        .filter(|atom| atom.source.contains('\n'))
+    {
+        if let (Some(start), Some(end), Some(node)) = (
+            offsets.byte(atom.range.start),
+            offsets.byte(atom.range.end),
+            atom_node(&atom, &skill, &model),
+        ) && start >= taken
+            && math
+                .get(math.partition_point(|formula| formula.1 <= start))
+                .is_none_or(|formula| formula.0 >= end)
+        {
+            masks.push((start, end, Some(node)));
+            taken = end;
         }
-        masked.push_str(&source[from..]);
-        if replacements.is_empty() {
-            return build_document(
-                source,
-                BuildOptions {
-                    literal: true,
-                    ..options
-                },
-                skill,
-                model,
-            );
-        }
-        let mut document = build_document(&masked, options, skill, model);
-        fn restore(node: &mut Value, replacements: &[(char, &str, Option<Value>)], code: bool) {
-            let code = code || name(node) == "codeBlock";
-            match node {
-                Value::String(text) => {
-                    for (marker, source, _) in replacements {
-                        if text.contains(*marker) {
-                            *text = text.replace(*marker, source);
-                        }
+    }
+    if masks.is_empty() {
+        return build_blocks(source, options, &skill, &model);
+    }
+    masks.sort_by_key(|(start, _, _)| *start);
+    let mut available = unused_chars(source);
+    let mut replacements = HashMap::new();
+    let mut masked = String::new();
+    let mut from = 0;
+    for (start, end, node) in masks {
+        let Some(marker) = available.next() else {
+            break;
+        };
+        masked.push_str(&source[from..start]);
+        masked.push(marker);
+        replacements.insert(marker, (&source[start..end], node));
+        from = end;
+    }
+    masked.push_str(&source[from..]);
+    if replacements.is_empty() {
+        return build_blocks(
+            source,
+            BuildOptions {
+                literal: true,
+                ..options
+            },
+            &skill,
+            &model,
+        );
+    }
+    let mut document = build_blocks(&masked, options, &skill, &model);
+    restore(&mut document, &replacements, false);
+    document
+}
+/// Characters `source` does not hold, to stand for what is masked out of it.
+fn unused_chars(source: &str) -> impl Iterator<Item = char> {
+    let used: HashSet<char> = source.chars().filter(|ch| *ch >= '\u{e000}').collect();
+    (0xe000..=0x10ffff)
+        .filter_map(char::from_u32)
+        .filter(move |candidate| !used.contains(candidate))
+}
+/// Puts the masked source (or the atom it was) back for each marker.
+fn restore(node: &mut Value, replacements: &HashMap<char, (&str, Option<Value>)>, code: bool) {
+    let code = code || name(node) == "codeBlock";
+    let marked = |text: &str| text.chars().any(|ch| replacements.contains_key(&ch));
+    match node {
+        Value::String(text) => {
+            if marked(text) {
+                let mut restored = String::with_capacity(text.len());
+                for ch in text.chars() {
+                    match replacements.get(&ch) {
+                        Some((source, _)) => restored.push_str(source),
+                        None => restored.push(ch),
                     }
                 }
-                Value::Array(values) => {
-                    let mut expanded = Vec::with_capacity(values.len());
-                    for mut value in std::mem::take(values) {
-                        if name(&value) == "text"
-                            && let Some(text) = value["text"].as_str()
-                        {
-                            let mut from = 0;
-                            for (at, ch) in text.char_indices() {
-                                let Some((_, formula, replacement)) =
-                                    replacements.iter().find(|(marker, _, _)| *marker == ch)
-                                else {
-                                    continue;
-                                };
-                                if from < at {
-                                    let mut before = value.clone();
-                                    before["text"] = json!(&text[from..at]);
-                                    expanded.push(before);
-                                }
-                                let mut node = if !code {
-                                    replacement.as_ref().unwrap_or(&value).clone()
-                                } else {
-                                    value.clone()
-                                };
-                                if name(&node) == "text" {
-                                    node["text"] = json!(formula);
-                                }
+                *text = restored;
+            }
+        }
+        Value::Array(values) => {
+            let mut expanded = Vec::with_capacity(values.len());
+            for mut value in std::mem::take(values) {
+                if name(&value) == "text" && value["text"].as_str().is_some_and(marked) {
+                    // The node without its text, which each piece copies instead of the whole.
+                    let text = value["text"].take();
+                    let text = text.as_str().unwrap_or_default();
+                    let piece = |part: &str| {
+                        let mut node = value.clone();
+                        node["text"] = json!(part);
+                        node
+                    };
+                    let mut from = 0;
+                    for (at, ch) in text.char_indices() {
+                        let Some((formula, replacement)) = replacements.get(&ch) else {
+                            continue;
+                        };
+                        if from < at {
+                            expanded.push(piece(&text[from..at]));
+                        }
+                        expanded.push(match replacement.as_ref().filter(|_| !code) {
+                            Some(atom) => {
+                                let mut node = atom.clone();
                                 if let Some(marks) = value.get("marks") {
                                     node["marks"] = marks.clone();
                                 }
-                                expanded.push(node);
-                                from = at + ch.len_utf8();
+                                node
                             }
-                            if from > 0 {
-                                if from < text.len() {
-                                    let mut after = value.clone();
-                                    after["text"] = json!(&text[from..]);
-                                    expanded.push(after);
-                                }
-                                continue;
-                            }
-                        }
-                        restore(&mut value, replacements, code);
-                        expanded.push(value);
+                            None => piece(formula),
+                        });
+                        from = at + ch.len_utf8();
                     }
-                    *values = expanded;
-                }
-                Value::Object(values) => {
-                    for value in values.values_mut() {
-                        restore(value, replacements, code);
+                    if from < text.len() {
+                        expanded.push(piece(&text[from..]));
                     }
+                    continue;
                 }
-                _ => {}
+                restore(&mut value, replacements, code);
+                expanded.push(value);
+            }
+            *values = expanded;
+        }
+        Value::Object(values) => {
+            for value in values.values_mut() {
+                restore(value, replacements, code);
             }
         }
-        restore(&mut document, &replacements, false);
-        return document;
+        _ => {}
     }
+}
+/// The tree of source with nothing left to mask.
+fn build_blocks(
+    source: &str,
+    options: BuildOptions,
+    skill: &impl Fn(&str) -> Option<(String, Option<String>)>,
+    model: &impl Fn(&str, &str) -> bool,
+) -> Value {
     let parsed = Document::parse(
         source,
         options.literal || !options.styling || !options.blocks,
     );
+    let offsets = Utf16Offsets::new(source);
     let mut blocks: Vec<Value> = vec![];
     for block in &parsed.blocks {
-        let start = utf16_byte_offset(source, block.start).unwrap_or_default();
-        let end = utf16_byte_offset(source, block.end).unwrap_or(start);
+        let start = offsets.byte(block.start).unwrap_or_default();
+        let end = offsets.byte(block.end).unwrap_or(start);
         let line = &source[start..end];
         let make_inline = |text: &str| {
             if options.literal {
@@ -1140,12 +1260,12 @@ pub fn build_document(
                     vec![text_node(text, &[])]
                 }
             } else {
-                inline_content(text, options.styling, &skill, &model)
+                inline_content(text, options.styling, skill, model)
             }
         };
         match &block.kind {
             BlockKind::Code{opening,content_start,content_end,close}=>{
-                let from=utf16_byte_offset(source,*content_start).unwrap_or(start);let to=utf16_byte_offset(source,*content_end).unwrap_or(from);
+                let from=offsets.byte(*content_start).unwrap_or(start);let to=offsets.byte(*content_end).unwrap_or(from);
                 blocks.push(json!({"type":"codeBlock","attrs":{"fence":opening.fence,"language":opening.language,"close":close},"content":if from<to{vec![text_node(&source[from..to],&[])]}else{vec![]}}));
             },
             BlockKind::Rule=>blocks.push(json!({"type":"horizontalRule","attrs":{"source":line}})),
@@ -1161,7 +1281,7 @@ pub fn build_document(
                 let marker_len=if digits>0{digits+1}else{1};
                 let attrs=if task{let bracket=rest.find('[').unwrap_or(1);json!({"indent":indent,"checked":rest.as_bytes().get(bracket+1).is_some_and(|b|matches!(b,b'x'|b'X')),"markerSpace":&rest[1..bracket],"contentSpace":&rest[bracket+3..]})}else{json!({"indent":indent,"marker":&rest[..marker_len],"space":&rest[marker_len..]})};
                 let item=json!({"type":if task{"taskItem"}else{"listItem"},"attrs":attrs,"content":[{"type":"paragraph","content":make_inline(&line[prefix.len()..])}]});
-                append_list_item(&mut blocks,item,list_type,indent,digits);
+                append_list_item(&mut blocks,item,list_type,indent,digits,1);
             },
             BlockKind::Paragraph=>blocks.push(json!({"type":"paragraph","content":make_inline(line)}))
         }
@@ -1171,12 +1291,16 @@ pub fn build_document(
     }
     json!({"type":"doc","content":blocks})
 }
+/// Deeper than any list a person writes, and shallow enough for the code that walks the tree: past
+/// it an item stays at this depth, keeping its indentation in the source.
+const MAX_LIST_DEPTH: usize = 32;
 fn append_list_item(
     blocks: &mut Vec<Value>,
     item: Value,
     list_type: &str,
     indent: &str,
     digits: usize,
+    depth: usize,
 ) {
     let new_list = |item: &Value| {
         let mut list = json!({"type":list_type,"content":[]});
@@ -1188,11 +1312,11 @@ fn append_list_item(
     if let Some(last) = blocks.last_mut().filter(|b| is_list(b)) {
         let first = children(last).first();
         let prior_indent = children(last).last().map_or("", |i| attr(i, "indent", ""));
-        if indent != prior_indent && indent.starts_with(prior_indent) {
+        if depth < MAX_LIST_DEPTH && indent != prior_indent && indent.starts_with(prior_indent) {
             if let Some(parent) = last["content"].as_array_mut().and_then(|c| c.last_mut())
                 && let Some(content) = parent["content"].as_array_mut()
             {
-                append_list_item(content, item, list_type, indent, digits);
+                append_list_item(content, item, list_type, indent, digits, depth + 1);
                 return;
             }
         } else if name(last) == list_type

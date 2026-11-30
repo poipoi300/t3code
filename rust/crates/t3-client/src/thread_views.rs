@@ -19,6 +19,7 @@ pub mod secret_request;
 pub mod shelves;
 pub mod subagent_inspector;
 pub mod tag_filter;
+pub(crate) mod text_scan;
 pub mod thread_ops;
 pub mod threads;
 pub mod timeline_events;
