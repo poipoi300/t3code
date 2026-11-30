@@ -3,7 +3,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use futures::executor::block_on;
+use futures::{FutureExt, executor::block_on};
 use t3_platform::isolated::{CallError, Launcher, Payload, Slots, Worker};
 
 use super::{
@@ -179,6 +179,52 @@ fn a_helper_without_its_memory_limit_draws_no_pdf() {
     let session =
         block_on(open_office(uncapped, OfficeKind::Word, Arc::new(docx("")))).expect("opens");
     assert!(session.helper().is_some());
+}
+
+const BUSY: &str = "Another PDF preview is still working. Close this file and try again.";
+
+#[test]
+fn a_preview_that_gets_no_pdf_helper_in_time_says_busy_and_not_that_it_failed() {
+    // One set of PDF slots, as the viewers of one process have.
+    let helper = Helper::provided(launcher());
+    let waiting = block_on(open_pdf(
+        helper.clone().drawing_within(Duration::from_secs(3)),
+        Arc::new(PAGES.to_vec()),
+    ))
+    .expect("opens");
+    let busy = block_on(open_pdf(
+        helper.clone(),
+        Arc::new(hostile::pdf_form_fan_out()),
+    ))
+    .expect("opens");
+    // One poll sends the request; its helper then draws until it is killed.
+    let mut drawing = Box::pin(busy.page(0));
+    assert!((&mut drawing).now_or_never().is_none());
+    assert_eq!(block_on(waiting.page(1)).err().as_deref(), Some(BUSY));
+    let opening = helper.clone().opening_within(Duration::from_millis(500));
+    let refused = block_on(open_pdf(opening, Arc::new(PAGES.to_vec()))).err();
+    assert_eq!(refused.as_deref(), Some(BUSY));
+    // Once the other preview is closed, the same page draws.
+    drop(drawing);
+    drop(busy);
+    assert!(
+        block_on(waiting.page(1))
+            .expect("page")
+            .starts_with(b"\x89PNG")
+    );
+}
+
+#[test]
+fn a_pdf_page_that_runs_out_of_its_own_time_says_it_could_not_render() {
+    let session = block_on(open_pdf(
+        Helper::provided(launcher()).drawing_within(Duration::from_secs(1)),
+        Arc::new(hostile::pdf_form_fan_out()),
+    ))
+    .expect("opens");
+    assert_eq!(
+        block_on(session.page(0)).err().as_deref(),
+        Some("This PDF page could not render.")
+    );
 }
 
 #[test]

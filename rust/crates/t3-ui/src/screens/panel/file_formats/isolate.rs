@@ -23,7 +23,7 @@
 
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::LazyLock;
+use std::{sync::LazyLock, time::Duration};
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::sqlite::DatabaseError;
@@ -67,6 +67,9 @@ const PDF_NEEDS_HELPER: &str = "PDFs can't be previewed here.";
 const DOCUMENT_TOO_LONG: &str = "This document took too long to preview. Open it in another app.";
 #[cfg(not(target_arch = "wasm32"))]
 const PDF_TOO_LONG: &str = "This PDF took too long to load. Try again.";
+/// No PDF helper came free in time: nothing is known about this file.
+#[cfg(not(target_arch = "wasm32"))]
+const PDF_BUSY: &str = "Another PDF preview is still working. Close this file and try again.";
 /// Databases the preview parses in its own process are at most this large.
 const INLINE_DATABASE_BYTES: usize = 8 * 1024 * 1024;
 /// PDF helpers alive at once. A few hundred bytes can make one map all that its memory limit
@@ -86,6 +89,12 @@ pub(super) struct Helper {
     /// What PDF helpers are counted against, apart from the other previews'.
     #[cfg(not(target_arch = "wasm32"))]
     pdf_slots: Arc<Slots>,
+    /// How long a PDF may take to open, and one of its pages to draw. Waiting for a helper is
+    /// bounded by the same again.
+    #[cfg(not(target_arch = "wasm32"))]
+    pdf_open_limit: Duration,
+    #[cfg(not(target_arch = "wasm32"))]
+    pdf_page_limit: Duration,
 }
 
 impl Helper {
@@ -112,6 +121,8 @@ impl Helper {
             launcher,
             memory_limited: isolated::memory_limit_enforced(),
             pdf_slots: PDF_SLOTS.clone(),
+            pdf_open_limit: limit(OPEN_LIMIT),
+            pdf_page_limit: limit(PAGE_LIMIT),
         }
     }
 
@@ -129,6 +140,20 @@ impl Helper {
     #[cfg(all(test, target_os = "linux"))]
     pub(super) fn on(mut self, os: &str) -> Self {
         self.memory_limited = isolated::memory_limit_enforced_on(os);
+        self
+    }
+
+    /// With less than the usual time for a PDF to open, so that a test need not wait it out.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn opening_within(mut self, limit: Duration) -> Self {
+        self.pdf_open_limit = limit;
+        self
+    }
+
+    /// The same for drawing a page.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn drawing_within(mut self, limit: Duration) -> Self {
+        self.pdf_page_limit = limit;
         self
     }
 
@@ -197,7 +222,7 @@ async fn helper_font(launcher: Launcher, bytes: Arc<Vec<u8>>) -> Option<FontOutc
             }
         }),
         Err(CallError::Unavailable) => None,
-        Err(CallError::Deadline) => Some(FontOutcome::TooLong),
+        Err(CallError::Deadline | CallError::Busy) => Some(FontOutcome::TooLong),
         Err(CallError::TooLarge | CallError::Failed) => Some(FontOutcome::Damaged),
     }
 }
@@ -267,7 +292,7 @@ async fn helper_database(
             None => Err(UNREADABLE.to_owned()),
         }),
         Err(CallError::Unavailable) => None,
-        Err(CallError::Deadline) => Some(Err(TOO_LONG.to_owned())),
+        Err(CallError::Deadline | CallError::Busy) => Some(Err(TOO_LONG.to_owned())),
         Err(CallError::TooLarge | CallError::Failed) => Some(Err(UNREADABLE.to_owned())),
     }
 }
@@ -298,7 +323,7 @@ impl Opened {
                         Some(page) => page.map_err(|error| error.to_string()),
                         None => Err(UNREADABLE.to_owned()),
                     },
-                    Err(CallError::Deadline) => Err(TOO_LONG.to_owned()),
+                    Err(CallError::Deadline | CallError::Busy) => Err(TOO_LONG.to_owned()),
                     Err(_) => Err(DatabaseError::TableUnavailable.to_string()),
                 }
             }
@@ -387,7 +412,7 @@ async fn helper_office(
             None => unreadable(),
         },
         Err(CallError::Unavailable) => None,
-        Err(CallError::Deadline) => Some(Err(DOCUMENT_TOO_LONG.to_owned())),
+        Err(CallError::Deadline | CallError::Busy) => Some(Err(DOCUMENT_TOO_LONG.to_owned())),
         Err(CallError::TooLarge | CallError::Failed) => unreadable(),
     }
 }
@@ -418,7 +443,7 @@ impl OfficeSession {
                     .await
                 {
                     Ok(reply) => wire::read_part_reply(&reply).ok_or_else(unreadable),
-                    Err(CallError::Deadline) => Err(DOCUMENT_TOO_LONG.to_owned()),
+                    Err(CallError::Deadline | CallError::Busy) => Err(DOCUMENT_TOO_LONG.to_owned()),
                     Err(_) => Err(unreadable()),
                 }
             }
@@ -435,6 +460,8 @@ pub(super) struct PdfSession {
     pub pages: usize,
     #[cfg(not(target_arch = "wasm32"))]
     worker: Worker,
+    #[cfg(not(target_arch = "wasm32"))]
+    page_limit: Duration,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -443,19 +470,25 @@ pub(super) async fn open_pdf(helper: Helper, bytes: Arc<Vec<u8>>) -> Result<PdfS
     let worker = Worker::new(helper.pdf_launcher().ok_or_else(refused)?);
     let payload = Payload::new(wire::pdf_head(), bytes);
     match worker
-        .call(payload.clone(), limit(OPEN_LIMIT), wire::MAX_REPLY)
+        .call(payload.clone(), helper.pdf_open_limit, wire::MAX_REPLY)
         .await
     {
         Ok(reply) => match wire::read_pdf_reply(&reply) {
             Some(Ok(pages)) => {
+                // A replacement helper opens the file again in the usual time.
                 worker.set_prelude(Some((payload, limit(OPEN_LIMIT))));
-                Ok(PdfSession { pages, worker })
+                Ok(PdfSession {
+                    pages,
+                    worker,
+                    page_limit: helper.pdf_page_limit,
+                })
             }
             Some(Err(error)) => Err(error.to_string()),
             None => Err(PdfError::Damaged.to_string()),
         },
         Err(CallError::Unavailable) => Err(refused()),
         Err(CallError::Deadline) => Err(PDF_TOO_LONG.to_owned()),
+        Err(CallError::Busy) => Err(PDF_BUSY.to_owned()),
         Err(CallError::TooLarge | CallError::Failed) => Err(PdfError::Damaged.to_string()),
     }
 }
@@ -479,13 +512,14 @@ impl PdfSession {
             let payload = Payload::from(wire::pdf_page_head(page));
             match self
                 .worker
-                .call(payload, limit(PAGE_LIMIT), wire::MAX_REPLY)
+                .call(payload, self.page_limit, wire::MAX_REPLY)
                 .await
             {
                 Ok(reply) => match wire::read_pdf_page_reply(&reply) {
                     Some(image) => image.map_err(|error| error.to_string()),
                     None => Err(failed()),
                 },
+                Err(CallError::Busy) => Err(PDF_BUSY.to_owned()),
                 // A page that runs out of time or memory costs the helper; the next request
                 // starts another and the rest of the document still reads.
                 Err(_) => Err(failed()),

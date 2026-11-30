@@ -54,10 +54,14 @@ pub enum CallError {
     /// No helper could be started or none answered: run without isolation or refuse.
     #[error("the helper process is unavailable")]
     Unavailable,
-    /// The deadline passed, or no [`Slots`] came free within it. A helper that was working on
-    /// the request was killed and reaped before this was returned.
+    /// The deadline passed. A helper that was working on the request was killed and reaped
+    /// before this was returned.
     #[error("the helper did not answer before the deadline")]
     Deadline,
+    /// No [`Slots`] came free within the deadline: other helpers were busy all that time. The
+    /// request was not sent and says nothing about its input; it can be made again.
+    #[error("every helper was busy")]
+    Busy,
     /// The reply was larger than the caller allows. The helper was killed.
     #[error("the helper's reply was too large")]
     TooLarge,
@@ -332,7 +336,7 @@ async fn run(
                 taken = tokio::time::timeout(request.deadline, slots.take()) => taken,
             };
             let Ok(Some(taken)) = taken else {
-                let _ = reply.send(Err(CallError::Deadline));
+                let _ = reply.send(Err(CallError::Busy));
                 continue;
             };
             slot = Some(taken);

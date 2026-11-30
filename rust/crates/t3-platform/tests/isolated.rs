@@ -449,7 +449,7 @@ fn an_idle_helper_makes_room_when_every_slot_is_taken() {
 }
 
 #[test]
-fn a_call_waits_for_a_busy_slot_and_gives_up_at_its_deadline() {
+fn a_call_waits_for_a_busy_slot_and_says_so_when_none_comes_free() {
     let launcher = launcher().slots(Slots::new(1));
     let busy = Worker::new(launcher.clone());
     let pid = pid_of(&busy);
@@ -462,7 +462,7 @@ fn a_call_waits_for_a_busy_slot_and_gives_up_at_its_deadline() {
     let other = Worker::new(launcher);
     assert_eq!(
         block_on(other.call(request(b"\0x"), Duration::from_millis(500), REPLY)),
-        Err(CallError::Deadline)
+        Err(CallError::Busy)
     );
     assert_eq!(other.pid(), None, "no second helper was started");
     assert!(exists(pid), "a busy helper is not evicted");
