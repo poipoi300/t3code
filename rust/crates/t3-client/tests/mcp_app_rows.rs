@@ -447,12 +447,45 @@ fn a_resource_response_after_navigation_is_discarded() {
 }
 
 #[test]
+fn call_tool_approval_refuses_a_replacement_session() {
+    approval_refuses_a_replacement_session(
+        AppOperation::CallTool {
+            name: "set".into(),
+            arguments: json!({}),
+        },
+        "mcpApps.callTool",
+    );
+}
+
+#[test]
+fn message_approval_refuses_a_replacement_session() {
+    approval_refuses_a_replacement_session(
+        AppOperation::Message("From the app".into()),
+        "orchestration.dispatchCommand",
+    );
+}
+
+#[test]
 fn model_context_approval_refuses_a_replacement_session() {
+    approval_refuses_a_replacement_session(
+        AppOperation::UpdateModelContext(json!({})),
+        "mcpApps.updateModelContext",
+    );
+}
+
+fn approval_refuses_a_replacement_session(operation: AppOperation, method: &str) {
     let mut harness = Harness::new("env");
     let runtime = setup(
         &mut harness,
         &["orchestration:read", "orchestration:operate"],
     );
+    if matches!(operation, AppOperation::CallTool { .. }) {
+        respond(
+            &harness,
+            "mcpApps.toolInfo",
+            json!({"callable":true,"readOnly":false,"title":"Set value"}),
+        );
+    }
     let client = app(&runtime, &GuestGeneration::default());
     let (approve, answer) = futures::channel::oneshot::channel();
     let prompted = Rc::new(std::cell::Cell::new(false));
@@ -462,14 +495,10 @@ fn model_context_approval_refuses_a_replacement_session() {
     harness.spawn(async move {
         *output.borrow_mut() = Some(
             client
-                .run(
-                    AppOperation::UpdateModelContext(json!({})),
-                    "vendor",
-                    |_| {
-                        opened.set(true);
-                        async move { answer.await.unwrap() }
-                    },
-                )
+                .run(operation, "vendor", |_| {
+                    opened.set(true);
+                    async move { answer.await.unwrap() }
+                })
                 .await,
         );
     });
@@ -492,5 +521,5 @@ fn model_context_approval_refuses_a_replacement_session() {
             t3_client::ClientError::SessionChanged.to_string()
         )))
     );
-    assert!(calls(&harness, "mcpApps.updateModelContext").is_empty());
+    assert!(calls(&harness, method).is_empty());
 }
