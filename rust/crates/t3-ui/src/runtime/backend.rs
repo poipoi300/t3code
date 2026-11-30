@@ -174,6 +174,15 @@ impl<P: Platform + Clone + 'static> Backend for ClientRuntime<P> {
             ]
             .into(),
         );
+        palette.set_hidden_root_actions(
+            [
+                "action:usage",
+                "action:pull-requests",
+                "action:new-project",
+                "action:project-settings",
+            ]
+            .into(),
+        );
         Some(Rc::new(palette))
     }
 

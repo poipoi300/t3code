@@ -41,11 +41,18 @@ pub(super) fn groups(state: ThemeState) -> (Group, Group) {
                     item
                 }),
         )
+        .map(|mut item| {
+            item.search_terms
+                .extend(["theme".into(), "appearance".into()]);
+            item
+        })
         .collect();
     let appearance = [("system", "System"), ("light", "Light"), ("dark", "Dark")]
         .into_iter()
         .map(|(key, title)| {
             let mut item = Item::action(format!("appearance:{key}"), title);
+            item.search_terms
+                .extend(["appearance".into(), "mode".into()]);
             item.description = (mode_key(choice.mode) == key).then(|| "Current".into());
             item
         })

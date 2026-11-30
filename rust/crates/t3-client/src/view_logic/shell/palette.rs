@@ -502,7 +502,7 @@ pub fn filter_groups(input: &FilterInput<'_>) -> Vec<Group> {
         return input
             .active
             .iter()
-            .filter(|g| !actions || g.value == "actions")
+            .filter(|g| !g.items.is_empty() && (!actions || g.value == "actions"))
             .cloned()
             .collect();
     }

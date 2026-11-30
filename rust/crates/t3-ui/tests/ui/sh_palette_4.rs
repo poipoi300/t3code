@@ -691,6 +691,15 @@ fn HomeView() -> impl IntoElement {
 }
 
 #[component]
+fn HomeWithOpenThread() -> impl IntoElement {
+    build_workspace(Scenario {
+        home: true,
+        thread_title: "Open alpha",
+        ..Default::default()
+    })
+}
+
+#[component]
 fn DraftWithPrompt() -> impl IntoElement {
     build_workspace(Scenario {
         draft_only: true,
@@ -713,6 +722,7 @@ fn start_waiting(root: Root, row: &str) -> Headless {
     fixtures.register::<ThreadAtStaging>();
     fixtures.register::<ThreadWithAwkwardTitle>();
     fixtures.register::<HomeView>();
+    fixtures.register::<HomeWithOpenThread>();
     fixtures.register::<DraftWithPrompt>();
     let mut sets = t3_ui::registries();
     sets.push(fixtures);
@@ -1137,6 +1147,60 @@ fn thread_commands_are_hidden_on_a_draft() {
         assert!(!draft.screen().shows(option), "{option} hidden on a draft");
         draft.press_key("escape").expect("close palette");
     }
+}
+
+#[test]
+fn theme_submenu_keeps_matching_choices_for_appearance() {
+    let mut app = start(Root::of::<HomeView>());
+    open_palette_and_filter(&mut app, "change theme");
+    app.press("role:option[Change theme]")
+        .expect("theme choices");
+    app.wait_for("role:option[T3 Code]").expect("stock theme");
+    app.type_text("role:combobox[Command palette]", "appearance")
+        .expect("filter within theme choices");
+    app.wait_for("role:option[T3 Code]")
+        .expect("appearance matches the stock theme inside Change theme");
+    let next = &t3_theme::palette::built_in_themes()[0].label;
+    app.wait_for(&format!("role:option[{next}]"))
+        .expect("appearance also matches catalogue themes");
+}
+
+#[test]
+fn appearance_submenu_keeps_matching_choices_for_mode() {
+    let mut app = start(Root::of::<HomeView>());
+    open_palette_and_filter(&mut app, "change appearance");
+    app.press("role:option[Change appearance]")
+        .expect("appearance choices");
+    app.wait_for("role:option[Dark]").expect("dark mode");
+    app.type_text("role:combobox[Command palette]", "mode")
+        .expect("filter within appearance choices");
+    for choice in ["System", "Light", "Dark"] {
+        app.wait_for(&format!("role:option[{choice}]"))
+            .expect("mode matches each appearance choice");
+    }
+}
+
+#[test]
+fn hidden_palette_actions_do_not_use_ranked_slots() {
+    let mut app = start_waiting(
+        Root::of::<HomeWithOpenThread>(),
+        "role:button[Open alpha, Project]",
+    );
+    open_palette_and_filter(&mut app, ">open");
+    app.wait_for("role:option[Go to file]")
+        .expect("uncapped action match");
+    app.clear("role:combobox[Command palette]")
+        .expect("clear action search");
+    app.type_text("role:combobox[Command palette]", "open")
+        .expect("search all groups");
+    app.wait_for("role:option[Open alpha]")
+        .expect("matching thread caps actions");
+    app.wait_for("role:option[Open settings]")
+        .expect("first open action");
+    app.wait_for("role:option[Go to file]")
+        .expect("hidden routes leave room for Go to file");
+    assert!(!app.screen().shows("role:option[Open usage]"));
+    assert!(!app.screen().shows("role:option[Open pull requests]"));
 }
 
 #[test]

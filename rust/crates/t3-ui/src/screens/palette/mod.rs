@@ -754,9 +754,7 @@ fn open_command_palette_dialog(palette: Palette) -> impl IntoElement {
             let task = watch(async move {
                 while let Some(updated) = events.next().await {
                     if let Ok(updated) = updated {
-                        groups.set(Shared(Rc::new(visible_groups(Rc::unwrap_or_clone(
-                            updated,
-                        )))));
+                        groups.set(Shared(updated));
                     }
                 }
             });
@@ -835,23 +833,6 @@ fn open_command_palette_dialog(palette: Palette) -> impl IntoElement {
             )
         }))
     })
-}
-
-fn visible_groups(mut groups: Vec<Group>) -> Vec<Group> {
-    // These client entries currently lead to unbuilt screens or a host command.
-    for group in &mut groups {
-        group.items.retain(|item| {
-            !matches!(
-                item.value.as_str(),
-                "action:usage"
-                    | "action:pull-requests"
-                    | "action:new-project"
-                    | "action:project-settings"
-            )
-        });
-    }
-    groups.retain(|group| !group.items.is_empty());
-    groups
 }
 
 #[derive(Clone, Copy, Default)]

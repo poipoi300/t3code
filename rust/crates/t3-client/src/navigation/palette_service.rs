@@ -133,6 +133,7 @@ pub struct PaletteService<P: Platform + Clone + 'static> {
     platform: P,
     route: Rc<RefCell<Route>>,
     host: Rc<RefCell<BTreeSet<HostCommand>>>,
+    hidden_root_actions: Rc<RefCell<BTreeSet<&'static str>>>,
     theme_groups: Rc<RefCell<Option<(Group, Group)>>>,
     changed: Resource<()>,
     settings_platform: Rc<RefCell<crate::services::settings::search::SettingsSearchPlatform>>,
@@ -147,6 +148,7 @@ impl<P: Platform + Clone + 'static> PaletteService<P> {
             platform,
             route: Rc::new(RefCell::new(Route::Home)),
             host: Rc::default(),
+            hidden_root_actions: Rc::default(),
             theme_groups: Rc::default(),
             changed: Resource::new(ResourcePolicy::default(), Generation::default()),
             settings_platform: Rc::default(),
@@ -174,6 +176,13 @@ impl<P: Platform + Clone + 'static> PaletteService<P> {
     pub fn set_host_commands(&self, commands: BTreeSet<HostCommand>) {
         *self.host.borrow_mut() = commands;
         self.changed.invalidate();
+    }
+    /// Root action IDs for routes the renderer cannot open.
+    pub fn set_hidden_root_actions(&self, actions: BTreeSet<&'static str>) {
+        if *self.hidden_root_actions.borrow() != actions {
+            *self.hidden_root_actions.borrow_mut() = actions;
+            self.changed.invalidate();
+        }
     }
     pub fn set_host_command_available(&self, command: HostCommand, available: bool) {
         let changed = if available {
@@ -815,6 +824,10 @@ impl<P: Platform + Clone + 'static> PaletteService<P> {
             let mut item = Item::action("action:project-settings", "Project settings");
             item.project = Some(project);
             actions.push(item);
+        }
+        {
+            let hidden = self.hidden_root_actions.borrow();
+            actions.retain(|item| !hidden.contains(item.value.as_str()));
         }
         use crate::services::settings::search as setting;
         let settings_service = self.runtime.settings();
