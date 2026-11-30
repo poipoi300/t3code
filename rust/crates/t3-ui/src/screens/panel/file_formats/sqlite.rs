@@ -1,6 +1,9 @@
 use std::{
     borrow::Cow,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, Ordering},
+    },
 };
 
 use rusqlite::{Connection, ErrorCode, MAIN_DB, limits::Limit};
@@ -19,7 +22,7 @@ const WORK_CALLS: u32 = 10_000;
 #[derive(Debug, thiserror::Error)]
 pub(super) enum DatabaseError {
     #[error("The database is damaged or unsupported.")]
-    Read(rusqlite::Error),
+    Read,
     #[error("Database previews are limited to 100 tables.")]
     TableLimit,
     #[error("This database has no readable tables.")]
@@ -28,6 +31,32 @@ pub(super) enum DatabaseError {
     TableUnavailable,
     #[error("This file took too long to preview. Close it and try again.")]
     Interrupted,
+    #[error("This database is too large or complex to preview.")]
+    TooComplex,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DatabaseError {
+    const ALL: [Self; 6] = [
+        Self::Read,
+        Self::TableLimit,
+        Self::Empty,
+        Self::TableUnavailable,
+        Self::Interrupted,
+        Self::TooComplex,
+    ];
+
+    /// What crosses from the helper process.
+    pub(super) fn code(&self) -> u8 {
+        Self::ALL
+            .iter()
+            .position(|error| std::mem::discriminant(error) == std::mem::discriminant(self))
+            .map_or(0, |at| at as u8)
+    }
+
+    pub(super) fn from_code(code: u8) -> Option<Self> {
+        Self::ALL.into_iter().nth(usize::from(code))
+    }
 }
 
 impl From<rusqlite::Error> for DatabaseError {
@@ -38,16 +67,23 @@ impl From<rusqlite::Error> for DatabaseError {
             {
                 Self::Interrupted
             }
-            error => Self::Read(error),
+            // The helper limits SQLite's heap: a file that needs more is not previewed.
+            rusqlite::Error::SqliteFailure(failure, _)
+                if failure.code == ErrorCode::OutOfMemory =>
+            {
+                Self::TooComplex
+            }
+            _ => Self::Read,
         }
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Table {
     pub name: String,
     /// At most [`MAX_COUNT`].
     pub count: usize,
-    without_rowid: bool,
+    pub without_rowid: bool,
 }
 
 impl Table {
@@ -75,14 +111,23 @@ impl Database {
         let connection = connect(bytes, stop)?;
         limit_query_work(&connection, stop, calls)?;
         let tables = {
+            // The schema table, as the TypeScript worker lists it, and not `pragma_table_list`:
+            // that prepares every view in the file to learn its columns, and a few KB of views
+            // that select from each other expand to gigabytes when prepared (review round 2,
+            // R2-2). Nothing here compiles a view. Virtual tables would load their module, so
+            // they are left out; their shadow tables are ordinary tables and are listed.
             let mut schema = connection.prepare(
-                "SELECT name, wr FROM pragma_table_list
-                WHERE schema='main' AND type='table' AND substr(name, 1, 7) != 'sqlite_'
+                "SELECT name, sql FROM sqlite_schema
+                WHERE type='table' AND substr(name, 1, 7) != 'sqlite_'
+                  AND sql NOT LIKE 'CREATE VIRTUAL TABLE%'
                 ORDER BY name LIMIT 101",
             )?;
             let names = schema
                 .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        without_rowid(&row.get::<_, String>(1)?),
+                    ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             if names.len() > MAX_TABLES {
@@ -168,12 +213,12 @@ impl Database {
                  ELSE substr(CAST({field} AS TEXT), 1, {MAX_CHARS}) END",
             )
         }).collect::<Vec<_>>().join(",");
-        let order = if table.without_rowid {
-            let mut primary = fields
-                .iter()
-                .filter(|(_, key, _)| *key != 0)
-                .collect::<Vec<_>>();
-            primary.sort_by_key(|(_, key, _)| *key);
+        let mut primary = fields
+            .iter()
+            .filter(|(_, key, _)| *key != 0)
+            .collect::<Vec<_>>();
+        primary.sort_by_key(|(_, key, _)| *key);
+        let order = if table.without_rowid && !primary.is_empty() {
             primary
                 .into_iter()
                 .map(|(name, _, _)| quote(name))
@@ -220,9 +265,76 @@ impl Database {
     }
 }
 
+/// Whether a table's `CREATE TABLE` text ends in `WITHOUT ROWID`. The options follow the last `)`.
+/// A wrong answer only changes the row order, which `page` falls back from when there is no key.
+fn without_rowid(sql: &str) -> bool {
+    let tail = sql.rfind(')').map_or(sql, |close| &sql[close + 1..]);
+    let mut words = Vec::new();
+    let mut rest = tail;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = after.split_once('\n').map_or("", |(_, next)| next);
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            rest = after.split_once("*/").map_or("", |(_, next)| next);
+        } else {
+            let end = rest
+                .find(|c: char| c.is_whitespace() || c == ',' || c == '-' || c == '/')
+                .map_or(rest.len(), |at| at.max(1));
+            let word = rest[..end].trim_matches(|c: char| c.is_whitespace() || c == ',');
+            if !word.is_empty() {
+                words.push(word);
+            }
+            rest = &rest[end..];
+        }
+    }
+    words.windows(2).any(|pair| {
+        pair[0].eq_ignore_ascii_case("without") && pair[1].eq_ignore_ascii_case("rowid")
+    })
+}
+
+#[cfg(test)]
+impl Database {
+    /// Runs `statement` and counts what it returns: how the tests make the helper do work that
+    /// the code itself no longer asks of SQLite (the old table listing), to show the helper's
+    /// limits and kill bound it.
+    pub(super) fn count_rows(
+        &self,
+        statement: &str,
+        stop: &Arc<Stop>,
+    ) -> Result<usize, DatabaseError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| DatabaseError::TableUnavailable)?;
+        limit_query_work(&connection, stop, WORK_CALLS)?;
+        let mut statement = connection.prepare(statement)?;
+        let mut rows = statement.query([])?;
+        let mut count = 0;
+        while rows.next()?.is_some() {
+            count += 1;
+        }
+        Ok(count)
+    }
+}
+
+/// SQLite's heap limit in bytes, or 0 for none. Set once by the helper process: the limit is
+/// SQLite's own, for the whole process, and the app's client database must not inherit it.
+static HEAP_LIMIT: AtomicI64 = AtomicI64::new(0);
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Caps the memory SQLite may allocate in this process; an allocation past it fails with
+/// `SQLITE_NOMEM`, which `open` and `page` report as [`DatabaseError::TooComplex`].
+pub(super) fn limit_heap(bytes: i64) {
+    HEAP_LIMIT.store(bytes, Ordering::Relaxed);
+}
+
 /// Opens a private read-only copy of `bytes` whose work `stop` can interrupt.
 fn connect(bytes: &[u8], stop: &Arc<Stop>) -> Result<Connection, DatabaseError> {
     let mut connection = Connection::open_in_memory()?;
+    let heap = HEAP_LIMIT.load(Ordering::Relaxed);
+    if heap > 0 {
+        connection.pragma_update(None, "hard_heap_limit", heap)?;
+    }
     let handle = connection.get_interrupt_handle();
     stop.on_cancel(move || handle.interrupt());
     connection.deserialize_read_exact(MAIN_DB, &*without_wal_mode(bytes), bytes.len(), true)?;
@@ -385,6 +497,61 @@ mod tests {
             .expect("the work never finished")
     }
 
+    /// Tables as `open` lists them, with their count and whether they are WITHOUT ROWID.
+    fn listed(bytes: &[u8]) -> Vec<(String, usize, bool)> {
+        let bytes = bytes.to_vec();
+        finishes(move || {
+            open(&bytes)
+                .expect("opens")
+                .tables
+                .iter()
+                .map(|table| (table.name.clone(), table.count, table.without_rowid))
+                .collect()
+        })
+    }
+
+    #[test]
+    fn views_are_never_compiled_to_list_the_tables() {
+        // R2-2: 49 KB of views that make SQLite copy gigabytes if it prepares the last one.
+        // Listing tables with `pragma_table_list` prepares every view; the schema table does not.
+        assert_eq!(
+            listed(&super::super::hostile::nested_views(8, 14, 1)),
+            [("t".to_owned(), 1, false)]
+        );
+    }
+
+    #[test]
+    fn wide_nested_views_do_not_make_the_open_allocate() {
+        // R2-2: 1.6 MB, which the old open took more than 6 GB to list.
+        assert_eq!(
+            listed(&super::super::hostile::nested_views(1, 15, 2000)),
+            [("t".to_owned(), 1, false)]
+        );
+    }
+
+    #[test]
+    fn tables_are_listed_by_the_schema_with_their_row_order() {
+        let bytes = serialized(
+            "CREATE TABLE plain(a); INSERT INTO plain VALUES (1), (2);
+             CREATE TABLE keyed(k PRIMARY KEY, v) WITHOUT ROWID;
+             CREATE TABLE \"odd \"\"name\"\"\"(a);
+             CREATE TABLE shadowed(rowid, _rowid_, oid);
+             CREATE TABLE shadowed_keyed(rowid, _rowid_, oid, PRIMARY KEY(rowid)) WITHOUT ROWID;
+             CREATE VIEW seen_through AS SELECT * FROM plain;
+             CREATE INDEX plain_a ON plain(a);",
+        );
+        assert_eq!(
+            listed(&bytes),
+            [
+                ("keyed".to_owned(), 0, true),
+                ("odd \"name\"".to_owned(), 0, false),
+                ("plain".to_owned(), 2, false),
+                ("shadowed".to_owned(), 0, false),
+                ("shadowed_keyed".to_owned(), 0, true),
+            ]
+        );
+    }
+
     #[test]
     fn preview_uses_quoted_regular_tables_and_bounded_pages() {
         let input = Connection::open_in_memory().expect("fixture");
@@ -398,7 +565,16 @@ mod tests {
             .expect("fixture schema");
         let bytes = input.serialize(MAIN_DB).expect("encode fixture");
         let database = open(&bytes).expect("database");
-        assert_eq!(database.tables.len(), 1);
+        // The virtual table is not listed (its module would load); its shadow tables are, as the
+        // TypeScript worker lists them.
+        let names = database
+            .tables
+            .iter()
+            .map(|table| table.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names[0], "a\"b");
+        assert!(!names.contains(&"search"));
+        assert!(names.contains(&"search_data"));
         assert_eq!(database.tables[0].name, "a\"b");
         assert_eq!(database.tables[0].count, 51);
         assert!(!database.tables[0].count_is_capped());

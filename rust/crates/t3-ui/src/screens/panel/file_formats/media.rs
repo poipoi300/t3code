@@ -7,8 +7,8 @@ use t3_platform::media::MediaSource;
 use super::{
     asset_failure, asset_preview,
     font::FontSpecimen,
+    isolate::{FONT_NEEDS_HELPER, FontOutcome, Helper, load_font},
     no_preview,
-    stop::{OPEN_LIMIT, guarded, limit},
 };
 use crate::{
     i18n::{Value, t, tr},
@@ -130,30 +130,29 @@ fn media_platform() -> Rc<dyn FileMediaPlatform> {
 
 pub(crate) fn font_preview(asset: PreviewAsset) -> impl IntoElement {
     let platform = media_platform();
+    let helper = Helper::current();
     asset_preview(asset, MAX_FONT_BYTES, move |result| match result {
         Ok(bytes) => {
-            let specimen = signal_with(None::<Option<Arc<FontSpecimen>>>, SignalEquals::Never);
-            let timed_out = signal(false);
+            let outcome = signal_with(None::<Rc<FontOutcome>>, SignalEquals::Never);
+            let helper = helper.clone();
             watch(async move {
-                let decoded = guarded(limit(OPEN_LIMIT), move |stop| {
-                    FontSpecimen::decode(&bytes, &stop)
-                })
-                .await;
-                timed_out.set(decoded.is_none());
-                specimen.try_set(Some(decoded.flatten().map(Arc::new)));
+                outcome.try_set(Some(Rc::new(load_font(helper, bytes).await)));
             });
             let platform = platform.clone();
             view()
                 .app_class(tw("flex min-h-0 flex-1 flex-col"))
                 .child(dynamic(move || {
-                    let decoded = specimen.get();
-                    untracked(|| match decoded {
+                    let outcome = outcome.get();
+                    untracked(|| match outcome.as_deref() {
                         None => file_surface_loading().into_element(),
-                        Some(Some(specimen)) => platform.font(specimen),
-                        Some(None) if timed_out.get() => {
+                        Some(FontOutcome::Specimen(specimen)) => platform.font(specimen.clone()),
+                        Some(FontOutcome::TooLong) => {
                             no_preview(t("The font took too long to load.")).into_element()
                         }
-                        Some(None) => {
+                        Some(FontOutcome::NeedsHelper) => {
+                            no_preview(t(FONT_NEEDS_HELPER)).into_element()
+                        }
+                        Some(FontOutcome::Damaged) => {
                             no_preview(t("The font is damaged or unsupported.")).into_element()
                         }
                     })

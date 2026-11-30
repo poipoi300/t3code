@@ -1,5 +1,11 @@
 //! How much work ttf-parser does to outline a glyph, counted before it runs.
 //!
+//! This is a fast path, not the safety boundary: it predicts the work from the tables, and a
+//! prediction can always be made to disagree with the real parser. The font is decoded in a helper
+//! process that is killed at a deadline (`super::remote`); this only refuses the common bombs in
+//! milliseconds instead of letting them run to that deadline. Its mistakes in the refusing
+//! direction hide a font that would draw; in the other direction they cost one deadline.
+//!
 //! ttf-parser bounds nesting (composite glyphs 32 deep, subroutines 10 deep) but not fan-out, and
 //! its outline callbacks cannot stop it, so a glyph made of K references to a glyph made of K
 //! references expands to K^depth outlines from a few KB. This walks the same references on the
@@ -127,7 +133,9 @@ impl<'a> Glyf<'a> {
         loop {
             let flags = u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?);
             let component = u16::from_be_bytes(data.get(at + 2..at + 4)?.try_into().ok()?);
-            weight = weight.saturating_add(self.weigh(GlyphId(component), depth + 1));
+            // ttf-parser loops over a component whatever it points at, so one that names no glyph
+            // still costs a step: K references to nothing are K steps, not 0.
+            weight = weight.saturating_add(self.weigh(GlyphId(component), depth + 1).max(1));
             at += 4 + if flags & 0x0001 != 0 { 4 } else { 2 };
             at += match flags {
                 f if f & 0x0008 != 0 => 2,
@@ -277,20 +285,102 @@ fn dict(data: &[u8]) -> Option<Vec<(u16, Vec<i64>)>> {
     Some(entries)
 }
 
-fn operand(entries: &[(u16, Vec<i64>)], operator: u16, at: usize) -> Option<usize> {
-    let (_, operands) = entries.iter().find(|(found, _)| *found == operator)?;
-    usize::try_from(*operands.get(at)?).ok()
+/// A DICT operator's operands. Both parsers keep the last entry for a repeated operator, as
+/// ttf-parser's `parse_top_dict` and `parse_private_dict` overwrite on each one.
+fn last(entries: &[(u16, Vec<i64>)], operator: u16) -> Option<&[i64]> {
+    entries
+        .iter()
+        .rev()
+        .find(|(found, _)| *found == operator)
+        .map(|(_, operands)| operands.as_slice())
+}
+
+/// The first entry for an operator: what ttf-parser's Font DICT and CFF2 Private DICT readers
+/// stop at.
+fn first(entries: &[(u16, Vec<i64>)], operator: u16) -> Option<&[i64]> {
+    entries
+        .iter()
+        .find(|(found, _)| *found == operator)
+        .map(|(_, operands)| operands.as_slice())
+}
+
+/// ttf-parser's `parse_offset`: exactly one non-negative operand.
+fn offset_of(operands: Option<&[i64]>) -> Option<usize> {
+    match operands? {
+        [value] => usize::try_from(*value as i32).ok(),
+        _ => None,
+    }
+}
+
+/// ttf-parser's `parse_range`: a size and an offset.
+fn range_of(operands: Option<&[i64]>) -> Option<(usize, usize)> {
+    match operands? {
+        [size, at] => {
+            let size = usize::try_from(*size as i32).ok()?;
+            let at = usize::try_from(*at as i32).ok()?;
+            at.checked_add(size)?;
+            Some((at, size))
+        }
+        _ => None,
+    }
 }
 
 pub(super) struct Cff<'a> {
     table: &'a [u8],
-    wide: bool,
     charstrings: Index,
     global: Index,
-    /// One entry per font DICT: its local subroutines.
+    /// One entry per font DICT for a CID-keyed font; otherwise the font's only local subroutines
+    /// (ttf-parser reads CFF2's from the first font DICT that has any and ignores FDSelect).
     local: Vec<Option<Index>>,
-    /// Glyph to font DICT, from FDSelect, at its table offset.
+    /// Glyph to font DICT, from FDSelect, at its table offset. CID-keyed CFF only.
     select: Option<usize>,
+    glyphs: usize,
+}
+
+/// A SID-keyed font's local subroutines, from the Top DICT's Private DICT. The outer `None` is a
+/// table ttf-parser does not accept.
+fn sid_local(table: &[u8], top: &[(u16, Vec<i64>)]) -> Option<Option<Index>> {
+    let Some((at, size)) = range_of(last(top, 18)) else {
+        return Some(None);
+    };
+    let private = dict(table.get(at..at + size)?)?;
+    Some(match offset_of(last(&private, 19)) {
+        Some(subrs) => Some(Index::parse(table, at.checked_add(subrs)?, false)?),
+        None => None,
+    })
+}
+
+/// A CID-keyed font's local subroutines for one font DICT: the first Private it names.
+fn cid_local(table: &[u8], font: &[u8]) -> Option<Index> {
+    let font = dict(font)?;
+    let (at, size) = range_of(first(&font, 18))?;
+    let private = dict(table.get(at..at + size)?)?;
+    Index::parse(
+        table,
+        at.checked_add(offset_of(last(&private, 19))?)?,
+        false,
+    )
+}
+
+/// CFF2's local subroutines: those of the first font DICT whose Private DICT has any.
+fn cff2_local(table: &[u8], top: &[(u16, Vec<i64>)]) -> Option<Option<Index>> {
+    let Some(array) = offset_of(last(top, 1236)) else {
+        return Some(None);
+    };
+    let fonts = Index::parse(table, array, true)?;
+    for font in 0..fonts.count {
+        let Some(font) = fonts.get(table, font).and_then(dict) else {
+            continue;
+        };
+        let Some((at, size)) = range_of(first(&font, 18)) else {
+            continue;
+        };
+        let private = dict(table.get(at..at + size)?)?;
+        if let Some(subrs) = offset_of(first(&private, 19)) {
+            return Some(Some(Index::parse(table, at.checked_add(subrs)?, true)?));
+        }
+    }
+    Some(None)
 }
 
 impl<'a> Cff<'a> {
@@ -298,76 +388,82 @@ impl<'a> Cff<'a> {
         let header = usize::from(*table.get(2)?);
         let (top, global_at) = if wide {
             let length = number(table, 3, 2)?;
-            (table.get(header..header + length)?, header + length)
+            // ttf-parser starts at byte 5 however small the header size says it is.
+            let start = header.max(5);
+            (
+                table.get(start..start.checked_add(length)?)?,
+                start + length,
+            )
         } else {
-            let names = Index::parse(table, header, false)?;
+            let start = header.max(4);
+            let names = Index::parse(table, start, false)?;
             let tops = Index::parse(table, names.end, false)?;
             let strings = Index::parse(table, tops.end, false)?;
             (tops.get(table, 0)?, strings.end)
         };
         let global = Index::parse(table, global_at, wide)?;
         let top = dict(top)?;
-        let charstrings = Index::parse(table, operand(&top, 17, 0)?, wide)?;
-        let private = |entries: &[(u16, Vec<i64>)]| -> Option<Option<Index>> {
-            let (Some(size), Some(at)) = (operand(entries, 18, 0), operand(entries, 18, 1)) else {
-                return Some(None);
-            };
-            let entries = dict(table.get(at..at.checked_add(size)?)?)?;
-            Some(match operand(&entries, 19, 0) {
-                Some(subrs) => Some(Index::parse(table, at.checked_add(subrs)?, wide)?),
-                None => None,
-            })
-        };
-        let (local, select) = match operand(&top, 1236, 0) {
-            Some(array) => {
-                let fonts = Index::parse(table, array, wide)?;
-                let local = (0..fonts.count)
-                    .map(|font| private(&dict(fonts.get(table, font)?)?))
-                    .collect::<Option<Vec<_>>>()?;
-                (local, operand(&top, 1237, 0))
-            }
-            None => (vec![private(&top)?], None),
+        let charstrings = Index::parse(table, offset_of(last(&top, 17))?, wide)?;
+        let (local, select) = if wide {
+            (vec![cff2_local(table, &top)?], None)
+        } else if top.iter().any(|(operator, _)| *operator == 1230) {
+            // A CID-keyed font (it has a ROS): FDArray and FDSelect are required.
+            let fonts = Index::parse(table, offset_of(last(&top, 1236))?, false)?;
+            let select = offset_of(last(&top, 1237))?;
+            let local = (0..fonts.count.min(256))
+                .map(|font| {
+                    fonts
+                        .get(table, font)
+                        .and_then(|data| cid_local(table, data))
+                })
+                .collect();
+            (local, Some(select))
+        } else {
+            (vec![sid_local(table, &top)?], None)
         };
         Some(Self {
             table,
-            wide,
             charstrings,
             global,
             local,
             select,
+            glyphs: charstrings.count,
         })
     }
 
-    /// The font DICT a glyph draws with.
+    /// The font DICT a glyph draws with, as ttf-parser's `FDSelect::font_dict_index` finds it.
     fn font_of(&self, id: GlyphId) -> Option<usize> {
         let gid = usize::from(id.0);
         let Some(at) = self.select else {
             return Some(0);
         };
         let table = self.table;
-        match (*table.get(at)?, self.wide) {
-            (0, false) => Some(usize::from(*table.get(at + 1 + gid)?)),
-            (3, false) => {
-                let ranges = number(table, at + 1, 2)?;
-                (0..ranges).find_map(|range| {
-                    let first = number(table, at + 3 + 3 * range, 2)?;
-                    let next = number(table, at + 6 + 3 * range, 2)?;
-                    (first..next)
-                        .contains(&gid)
-                        .then(|| number(table, at + 5 + 3 * range, 1))
-                        .flatten()
-                })
+        match *table.get(at)? {
+            0 => {
+                // An array with one entry per glyph.
+                (gid < self.glyphs)
+                    .then(|| table.get(at + 1 + gid).copied().map(usize::from))
+                    .flatten()
             }
-            (4, true) => {
-                let ranges = number(table, at + 1, 4)?;
-                (0..ranges).find_map(|range| {
-                    let first = number(table, at + 5 + 6 * range, 4)?;
-                    let next = number(table, at + 11 + 6 * range, 4)?;
-                    (first..next)
-                        .contains(&gid)
-                        .then(|| number(table, at + 9 + 6 * range, 2))
-                        .flatten()
-                })
+            3 => {
+                let ranges = number(table, at + 1, 2)?;
+                if ranges == 0 {
+                    return None;
+                }
+                let mut place = at + 3;
+                let mut previous = number(table, place, 2)?;
+                let mut font = number(table, place + 2, 1)?;
+                place += 3;
+                for _ in 0..ranges {
+                    let next = number(table, place, 2)?;
+                    if (previous..next).contains(&gid) {
+                        return Some(font);
+                    }
+                    font = number(table, place + 2, 1)?;
+                    previous = next;
+                    place += 3;
+                }
+                None
             }
             _ => None,
         }

@@ -1,6 +1,8 @@
 use nsh_platform_gpui as platform;
 
 fn main() {
+    // A start as the preview's helper process serves its requests and exits here.
+    t3_ui::screens::panel::file_formats::run_preview_helper_if_requested();
     platform::set_ui_sets(t3_ui::registries());
     let asset_base = std::env::current_exe()
         .ok()

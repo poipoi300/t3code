@@ -15,6 +15,9 @@ fn asset_base() -> Option<platform::AssetBase> {
 }
 
 fn main() -> impl std::process::Termination {
+    // A start as the preview's helper process serves its requests and exits here, before the
+    // window, the server or the single-instance check run.
+    t3_ui::screens::panel::file_formats::run_preview_helper_if_requested();
     platform::set_ui_sets(t3_ui::registries());
     // Dropped after the window closes: the server and its process group stop with the app.
     let _backend = backend::start();

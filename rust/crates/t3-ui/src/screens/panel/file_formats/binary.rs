@@ -11,9 +11,11 @@ use t3_contracts::project::ProjectReadFileResult;
 
 use super::{
     archive::{Archive, Entry, Item, MAX_ENTRY_BYTES},
-    asset_failure, asset_preview, file_surface_notice, preview_table,
-    sqlite::{Database, PAGE_SIZE, Page},
-    stop::{OPEN_LIMIT, PAGE_LIMIT, Stop, guarded, limit},
+    asset_failure, asset_preview, file_surface_notice,
+    isolate::{Helper, Opened, TOO_LONG, open_database},
+    preview_table,
+    sqlite::{PAGE_SIZE, Page},
+    stop::{OPEN_LIMIT, guarded, limit},
 };
 use crate::{
     i18n::{Value, t, tr},
@@ -33,35 +35,43 @@ pub(super) const MAX_BYTES: usize = 50 * 1024 * 1024;
 const PAGE_BYTES: usize = 256;
 const ROW_BYTES: usize = 8;
 const MAX_ENTRY_TEXT_BYTES: usize = 1024 * 1024;
-const TOO_LONG: &str = "This file took too long to preview. Close it and try again.";
 
 enum Inspection {
     Archive(Arc<Archive>),
-    Database(Arc<Database>),
+    Database(Arc<Opened>),
 }
 
 impl Inspection {
-    fn load(
-        kind: BinaryKind,
-        name: &str,
-        bytes: Arc<Vec<u8>>,
-        stop: &Arc<Stop>,
-    ) -> Result<Self, String> {
-        match kind {
-            BinaryKind::Archive => Archive::open(name, bytes)
-                .map(|archive| Self::Archive(Arc::new(archive)))
-                .map_err(|error| error.to_string()),
-            BinaryKind::Sqlite => Database::open(&bytes, stop)
-                .map(|database| Self::Database(Arc::new(database)))
-                .map_err(|error| error.to_string()),
-        }
-    }
-
     fn view(&self, len: usize) -> AnyElement {
         match self {
             Self::Archive(archive) => archive_view(archive.clone(), len).into_element(),
             Self::Database(db) => database_view(db.clone(), len).into_element(),
         }
+    }
+}
+
+/// Opens an archive on the blocking pool under the open deadline, or a database where
+/// `isolate` runs it.
+async fn load(
+    kind: BinaryKind,
+    name: String,
+    bytes: Arc<Vec<u8>>,
+    helper: Helper,
+) -> Result<Inspection, String> {
+    match kind {
+        BinaryKind::Archive => guarded(limit(OPEN_LIMIT), move |_| Archive::open(&name, bytes))
+            .await
+            .map_or_else(
+                || Err(TOO_LONG.to_owned()),
+                |archive| {
+                    archive
+                        .map(|archive| Inspection::Archive(Arc::new(archive)))
+                        .map_err(|error| error.to_string())
+                },
+            ),
+        BinaryKind::Sqlite => open_database(helper, bytes)
+            .await
+            .map(|database| Inspection::Database(Arc::new(database))),
     }
 }
 
@@ -93,12 +103,9 @@ fn inspect(bytes: Arc<Vec<u8>>, name: String, kind: BinaryKind) -> impl IntoElem
     let raw = signal(false);
     let len = bytes.len();
     let source = bytes.clone();
+    let helper = Helper::current();
     watch(async move {
-        let result = guarded(limit(OPEN_LIMIT), move |stop| {
-            Inspection::load(kind, &name, source, &stop)
-        })
-        .await
-        .unwrap_or_else(|| Err(TOO_LONG.to_owned()));
+        let result = load(kind, name, source, helper).await;
         state.try_set(Some(result.map(Rc::new)));
     });
     view()
@@ -326,7 +333,7 @@ fn archive_entry(archive: &Archive, index: usize) -> AnyElement {
     hex_view(data.clone(), range.clone()).into_element()
 }
 
-fn database_view(db: Arc<Database>, len: usize) -> impl IntoElement {
+fn database_view(db: Arc<Opened>, len: usize) -> impl IntoElement {
     let table = signal(0_usize);
     let page = signal(0_usize);
     let labels = db.clone();
@@ -379,16 +386,10 @@ fn database_view(db: Arc<Database>, len: usize) -> impl IntoElement {
         }))
 }
 
-fn database_page(db: Arc<Database>, table: usize, page: usize) -> impl IntoElement {
+fn database_page(db: Arc<Opened>, table: usize, page: usize) -> impl IntoElement {
     let data = signal_with(None::<Result<Rc<Page>, String>>, SignalEquals::Never);
     watch(async move {
-        let page = guarded(limit(PAGE_LIMIT), move |stop| db.page(table, page, &stop))
-            .await
-            .map_or_else(
-                || Err(TOO_LONG.to_owned()),
-                |page| page.map_err(|error| error.to_string()),
-            );
-        data.try_set(Some(page.map(Rc::new)));
+        data.try_set(Some(db.page(table, page).await.map(Rc::new)));
     });
     view()
         .app_class(tw("flex min-h-0 flex-1 flex-col"))

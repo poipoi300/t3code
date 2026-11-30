@@ -8,15 +8,32 @@
 mod archive;
 mod binary;
 mod font;
+#[cfg(test)]
+mod font_fixtures;
 mod font_work;
+#[cfg(test)]
+mod font_work_tests;
+#[cfg(not(target_arch = "wasm32"))]
+mod helper;
+#[cfg(all(test, target_os = "linux"))]
+mod helper_tests;
+#[cfg(test)]
+mod hostile;
 mod image;
+mod isolate;
 mod media;
 mod notebook;
 mod sqlite;
 mod stop;
+#[cfg(not(target_arch = "wasm32"))]
+mod wire;
 
 pub(super) use binary::binary_preview;
 pub use font::FontSpecimen;
+#[cfg(not(target_arch = "wasm32"))]
+pub use helper::{
+    HELPER_FLAG, PreviewHelper, run_preview_helper_if_requested, serve_preview_helper,
+};
 pub(super) use image::image_preview;
 pub use media::{FileMediaPlatform, FileMediaRuntime, PlaybackKind};
 pub(super) use media::{font_preview, playback_preview};

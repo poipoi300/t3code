@@ -860,3 +860,96 @@ fn an_archive_shows_traversal_names_as_stored_and_keeps_colliding_entries() {
     app.wait_for("role:button[⚠ ..]")
         .expect("../ holds ../etc and ..: the next .. level");
 }
+
+/// The helper process the previews start in these tests: this test binary, run as the one test
+/// below. A shell's `main` does the same through `run_preview_helper_if_requested`.
+const HELPER_ENTRY: &str = "T3_UI_FILES_TEST_HELPER";
+
+#[test]
+fn serve_as_the_preview_helper() {
+    if std::env::var_os(HELPER_ENTRY).is_some() {
+        std::process::exit(t3_ui::screens::panel::file_formats::serve_preview_helper());
+    }
+}
+
+fn helper() -> t3_ui::screens::panel::file_formats::PreviewHelper {
+    t3_ui::screens::panel::file_formats::PreviewHelper(
+        t3_platform::isolated::Launcher::current_exe([
+            "--exact",
+            "files_3::serve_as_the_preview_helper",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .expect("this test binary")
+        .env(HELPER_ENTRY, "1"),
+    )
+}
+
+#[component]
+fn HelperFontCase() -> impl IntoElement {
+    provide_context(helper());
+    surface_fixture(asset_case(
+        "Inter.woff2",
+        include_bytes!("../../assets/fonts/inter-latin-wght-normal.woff2").to_vec(),
+    ))
+}
+
+#[component]
+fn HelperSubroutineFontBombCase() -> impl IntoElement {
+    provide_context(helper());
+    hostile(
+        "subroutines.otf",
+        include_bytes!("../fixtures/preview/subroutine-bomb.otf"),
+    )
+}
+
+#[component]
+fn NestedViewsCase() -> impl IntoElement {
+    hostile(
+        "nested.sqlite",
+        include_bytes!("../fixtures/preview/nested-views.sqlite"),
+    )
+}
+
+#[component]
+fn HelperNestedViewsCase() -> impl IntoElement {
+    provide_context(helper());
+    hostile(
+        "nested.sqlite",
+        include_bytes!("../fixtures/preview/nested-views.sqlite"),
+    )
+}
+
+#[test]
+fn a_font_previews_through_the_helper_process() {
+    let mut app = start_root(PHONE, Root::of::<HelperFontCase>());
+    app.wait_for("text:Font preview").expect("specimen");
+    assert!(app.screen().shows("64 px"));
+}
+
+#[test]
+fn a_font_bomb_that_needs_the_helper_is_refused_by_it() {
+    // Without a helper a CFF font only says it needs the desktop app; with one it was decoded
+    // there, and the work estimate refused it.
+    let mut app = start_root(DESKTOP, Root::of::<HelperSubroutineFontBombCase>());
+    app.wait_for("text:The font is damaged or unsupported.")
+        .expect("refused by the helper");
+    let mut inline = start_root(DESKTOP, Root::of::<SubroutineFontBombCase>());
+    inline
+        .wait_for("text:This font can't be previewed here.")
+        .expect("no helper to decode a CFF font");
+}
+
+#[test]
+fn a_database_of_nested_views_previews_at_once() {
+    // 28 KB of views that made SQLite compile gigabytes just to list the tables, in a helper
+    // process and without one.
+    for (viewport, root) in [
+        (DESKTOP, Root::of::<HelperNestedViewsCase>()),
+        (PHONE, Root::of::<NestedViewsCase>()),
+    ] {
+        let mut app = start_root(viewport, root);
+        app.wait_for("text:1–1 of 1").expect("the table's row");
+        assert!(!app.screen().shows("damaged"));
+    }
+}
