@@ -929,10 +929,11 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
                 if !answer? {
                     return Err(ClientError::Cancelled);
                 }
-                if !service.batch_targets_are_current(&bound)
-                    || menu::batch_targets(&service.sidebar_batch_menus(&targets, None), &id)
-                        .ok().as_ref() != Some(&targets)
-                {
+                if !service.batch_targets_are_current(&bound) {
+                    return Err(ClientError::SessionChanged);
+                }
+                let current = menu::batch_targets(&service.sidebar_batch_menus(&targets, None), &id)?;
+                if current != targets {
                     return Err(ClientError::SessionChanged);
                 }
             }
