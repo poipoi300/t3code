@@ -397,8 +397,8 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
                 for (key, draft) in drafts {
                     // A draft storage has not changed since is still the one held here, with the
                     // records it keeps for undo.
-                    let unchanged = self.baseline.borrow().state()["draftsByThreadKey"].get(key)
-                        == Some(draft);
+                    let unchanged =
+                        self.baseline.borrow().state()["draftsByThreadKey"].get(key) == Some(draft);
                     *draft = match self.baseline_live.borrow()["draftsByThreadKey"].get(key) {
                         Some(held) if unchanged => held.clone(),
                         _ => web_drafts::hydrate_draft(draft),
