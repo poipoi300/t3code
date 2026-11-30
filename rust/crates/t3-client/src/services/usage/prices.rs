@@ -1,7 +1,9 @@
 //! A price or mapping edit applies to each destination's own settings.
 use super::super::settings::scoped::SettingsPatch;
 use serde_json::{Value, json};
-use t3_contracts::{base_schemas::TrimmedNonEmptyString, server::ServerConfig};
+use t3_contracts::{
+    base_schemas::TrimmedNonEmptyString, server::ServerConfig, settings::UsageModelTokenPrice,
+};
 pub const FIELDS: [&str; 4] = [
     "inputCostPerMillionTokens",
     "outputCostPerMillionTokens",
@@ -156,7 +158,8 @@ pub fn patch(config: &ServerConfig, edit: &PriceEdit) -> Result<SettingsPatch, S
         let value = raw
             .parse::<f64>()
             .ok()
-            .filter(|n| n.is_finite() && *n >= 0.0 && !raw.starts_with(['+', '-']))
+            .and_then(UsageModelTokenPrice::from_f64)
+            .filter(|n| n.value() >= 0.0 && !raw.starts_with(['+', '-']))
             .ok_or_else(|| "Use non-negative numbers for prices.".to_owned())?;
         price.insert((*key).into(), json!(value));
     }
@@ -234,6 +237,28 @@ mod tests {
             PriceCell::Unavailable
         );
     }
+    #[test]
+    fn clearing_cache_prices_keeps_required_rates_in_wire_number_form() {
+        let mut config = config("Home", true, 1);
+        let price = config
+            .settings
+            .usage_price_overrides
+            .get_mut(&TrimmedNonEmptyString("one".into()))
+            .expect("configured model");
+        price.cache_read_cost_per_million_tokens = Some(3.into());
+        price.cache_write_cost_per_million_tokens = Some(5.into());
+        let edit = PriceEdit {
+            model: "one".into(),
+            rates: [None, None, Some(String::new()), Some(String::new())],
+            ..Default::default()
+        };
+        let patch = patch(&config, &edit).expect("clear optional prices");
+        assert_eq!(
+            patch["usagePriceOverrides"]["one"],
+            json!({"inputCostPerMillionTokens": 1, "outputCostPerMillionTokens": 2})
+        );
+    }
+
     #[test]
     fn mixed_untouched_fields_keep_each_destinations_rate() {
         let edit = PriceEdit {
