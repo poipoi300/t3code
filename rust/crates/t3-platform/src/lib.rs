@@ -6,6 +6,8 @@
 
 mod common;
 pub mod guest;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod isolated;
 pub mod media;
 mod socket_ingress;
 

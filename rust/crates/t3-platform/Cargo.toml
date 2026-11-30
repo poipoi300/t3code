@@ -28,10 +28,15 @@ ring = "0.17"
 rusqlite = { version = "0.40", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tempfile = "3"
-tokio = { version = "1", features = ["rt", "net", "time", "sync"] }
+t3-process = { path = "../t3-process" }
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "io-util", "macros", "process"] }
 tokio-tungstenite = { version = "0.28", features = ["connect", "rustls-tls-webpki-roots"] }
 webpki-roots = "1"
 zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+# `isolated::serve` limits the helper's address space and ties it to its host: safe wrappers.
+nix = { version = "0.29", features = ["resource", "signal", "process"] }
 
 [target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies]
 arboard = { version = "3", default-features = false }
@@ -125,6 +130,12 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sy
 name = "t3-client-test-server"
 path = "tests/support/client_server.rs"
 required-features = ["integration-server"]
+test = false
+
+# The helper process the isolated-worker tests start; it answers requests as a preview helper does.
+[[bin]]
+name = "isolated-worker-fixture"
+path = "tests/support/isolated_worker.rs"
 test = false
 
 [[example]]
