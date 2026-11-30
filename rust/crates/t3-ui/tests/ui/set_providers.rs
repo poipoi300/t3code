@@ -1,5 +1,8 @@
 //! Providers settings through the settings route, with a paired client and a wire fixture.
 
+#[path = "chatgpt_handoff.rs"]
+mod chatgpt_handoff;
+
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},

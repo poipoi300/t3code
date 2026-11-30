@@ -3,6 +3,7 @@
 pub mod add_project;
 pub mod agent;
 pub mod archived;
+pub(crate) mod chatgpt_sign_in;
 pub mod cloud;
 pub mod composer;
 pub mod connect;

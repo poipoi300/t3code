@@ -6,6 +6,7 @@ use crate::{
         services::terminal::TerminalServices,
         tasks::{TaskOwner, watch},
     },
+    screens::chatgpt_sign_in::{CHANGE_ACCOUNT, Handoff, SignIn, Stage, account_picker},
     state::{
         nav::{Route, SettingsPage, navigator},
         url::{UrlRequest, UrlState},
@@ -23,7 +24,14 @@ use std::rc::Rc;
 use t3_client::{
     composition::{ClientRuntime, first_run::CodexSetupMode},
     platform::Platform,
-    services::{providers::provider_instance_display_name, terminal_sessions::TerminalLaunch},
+    services::{
+        providers::{
+            ProviderSettings,
+            chatgpt::{ChatGptSignInRoute, chatgpt_saved_accounts},
+            provider_instance_display_name,
+        },
+        terminal_sessions::TerminalLaunch,
+    },
     types::{EnvironmentId, ThreadId, ThreadKey},
     view_logic::provider_readiness::{
         self as logic, OnboardingProviderState as State, WelcomeAgents,
@@ -31,6 +39,7 @@ use t3_client::{
 };
 use t3_contracts::{
     provider_instance::ProviderInstanceId,
+    provider_setup::ProviderSetupInput,
     server::{ServerConfig, ServerProvider},
 };
 
@@ -80,6 +89,10 @@ struct Agents<P: Platform + Clone + 'static> {
     cancel_sign_in: std::cell::RefCell<Option<futures::future::AbortHandle>>,
     pending_cli: Signal<Option<ProviderInstanceId>>,
     more: Signal<Option<bool>>,
+    chatgpt: Rc<SignIn>,
+    chatgpt_route: Memo<ChatGptSignInRoute>,
+    /// The open card's saved ChatGPT accounts, for a sign-in through this computer.
+    chatgpt_accounts: Signal<Vec<(String, String)>>,
 }
 
 pub(super) fn section<P: Platform + Clone + 'static>(
@@ -88,6 +101,17 @@ pub(super) fn section<P: Platform + Clone + 'static>(
     config: Memo<Option<Shared<ServerConfig>>>,
     label: Memo<String>,
 ) -> AnyElement {
+    let chatgpt = SignIn::here();
+    let chatgpt_route = computed({
+        let (providers, id) = (ProviderSettings::new(&client), id.clone());
+        move || {
+            // This computer's connection decides the route as much as the target's.
+            let runtime = crate::runtime::rt();
+            runtime.environments();
+            runtime.store.track_environments();
+            providers.chatgpt_sign_in_route(&id)
+        }
+    });
     let state = stored(Rc::new(Agents {
         client: client.clone(),
         id: id.clone(),
@@ -98,7 +122,11 @@ pub(super) fn section<P: Platform + Clone + 'static>(
         cancel_sign_in: Default::default(),
         pending_cli: signal(None),
         more: signal(None),
+        chatgpt: chatgpt.clone(),
+        chatgpt_route,
+        chatgpt_accounts: signal(Vec::new()),
     }));
+    follow_accounts(state);
     let refresh = client.first_run();
     watch(async move {
         let _ = refresh.refresh_providers(&id, None).await;
@@ -113,7 +141,9 @@ pub(super) fn section<P: Platform + Clone + 'static>(
     });
     effect(move || {
         let s = state.get();
-        let _ = s.card.get();
+        let card = s.card.get();
+        s.chatgpt
+            .keep_only(card.map(|card| (s.id.clone(), card)).as_ref());
         if let Some(handle) = s.cancel_sign_in.take() {
             handle.abort();
         }
@@ -159,14 +189,21 @@ pub(super) fn section<P: Platform + Clone + 'static>(
                 }))
                 .child(dynamic(move || {
                     let cfg = config.get();
-                    let card = state.get().card.get();
+                    let s = state.get();
+                    let card = s.card.get();
+                    let _ = s.chatgpt_route.get();
+                    let _ = s.chatgpt_accounts.get();
+                    if let Some(card) = &card {
+                        let _ = s.chatgpt.status(&(s.id.clone(), card.clone()));
+                    }
                     untracked(|| codex_card(state, cfg.as_deref(), card))
                 }))
                 .child(dynamic(move || {
                     terminal
                         .get()
                         .map(|session| untracked(|| agent_install_terminal(state, session)))
-                })),
+                }))
+                .child(account_picker(chatgpt)),
         )
         .into_element()
 }
@@ -280,6 +317,134 @@ fn agents_list<P: Platform + Clone + 'static>(
     body.child(extra).into_element()
 }
 
+/// Follows the saved accounts of the open card while it signs in through this computer, again
+/// on each new session of its machine.
+fn follow_accounts<P: Platform + Clone + 'static>(state: Stored<Rc<Agents<P>>>) {
+    let session = computed(move || {
+        let s = state.get();
+        crate::runtime::rt().store.track_environments();
+        s.client
+            .store()
+            .snapshot()
+            .environments
+            .get(&s.id)
+            .map(|environment| environment.session)
+    });
+    let following = stored(std::cell::RefCell::new(
+        None::<futures::future::AbortHandle>,
+    ));
+    effect(move || {
+        let s = state.get();
+        let card = s.card.get();
+        let handoff = matches!(s.chatgpt_route.get(), ChatGptSignInRoute::Handoff(_));
+        session.get();
+        if let Some(previous) = following.with(|following| following.take()) {
+            previous.abort();
+        }
+        s.chatgpt_accounts.set(Vec::new());
+        let Some(instance_id) = card.filter(|_| handoff) else {
+            return;
+        };
+        let mut states =
+            ProviderSettings::new(&s.client).auth_state(&s.id, ProviderSetupInput { instance_id });
+        let accounts = s.chatgpt_accounts;
+        let (abort, registration) = futures::future::AbortHandle::new_pair();
+        following.with(|following| following.replace(Some(abort)));
+        s.tasks.spawn(async move {
+            let follow = async move {
+                while let Some(Ok(state)) = states.next().await {
+                    accounts.set(
+                        chatgpt_saved_accounts(Some(&state))
+                            .into_iter()
+                            .map(|method| (method.id.0.clone(), method.name.0.clone()))
+                            .collect(),
+                    );
+                }
+            };
+            let _ = futures::future::Abortable::new(follow, registration).await;
+        });
+    });
+}
+
+/// The controls of a card whose sign-in goes through this computer.
+fn handoff_controls<P: Platform + Clone + 'static>(
+    state: Stored<Rc<Agents<P>>>,
+    id: ProviderInstanceId,
+    stage: &Stage,
+    managed: bool,
+    disabled: bool,
+    existing_cli_disabled: bool,
+) -> AnyElement {
+    let s = state.get();
+    if *stage != Stage::Idle {
+        return s.chatgpt.controls(stage, true);
+    }
+    let accounts = s.chatgpt_accounts.get_untracked();
+    let saved = !accounts.is_empty();
+    let key = (s.id.clone(), id.clone());
+    let bind = {
+        let (providers, env, id) = (ProviderSettings::new(&s.client), s.id.clone(), id.clone());
+        move || {
+            providers
+                .chatgpt_handoff(&env, &id)
+                .map(|handoff| Rc::new(handoff) as Rc<dyn Handoff>)
+        }
+    };
+    let start = {
+        let (chatgpt, key, bind) = (s.chatgpt.clone(), key.clone(), bind.clone());
+        move |method: &str| chatgpt.start(key.clone(), bind(), method.to_owned(), !managed)
+    };
+    let connect = {
+        let (start, chatgpt) = (start.clone(), s.chatgpt.clone());
+        move || {
+            if !saved {
+                return start("chatgpt");
+            }
+            // Bound as the dialog opens: its choice is refused after a reconnect.
+            let bound = std::cell::RefCell::new(Some(bind()));
+            let (picked, key) = (chatgpt.clone(), key.clone());
+            chatgpt.pick_account(accounts.clone(), move |method| {
+                if let Some(bound) = bound.take() {
+                    let bound = bound.and_then(|handoff| handoff.check().map(|()| handoff));
+                    picked.start(key.clone(), bound, method, !managed);
+                }
+            });
+        }
+    };
+    let row = view()
+        .app_class(tw("flex min-w-0 flex-row flex-wrap items-center gap-1.5"))
+        .child(button(
+            ButtonContent::Label(t(if saved {
+                "Reconnect account"
+            } else {
+                "Continue with ChatGPT"
+            })),
+            ButtonVariant::Outline,
+            ButtonSize::Sm,
+            move || disabled,
+            connect,
+        ));
+    if saved {
+        row.child(button(
+            ButtonContent::Label(t("Use a different account")),
+            ButtonVariant::GhostMuted,
+            ButtonSize::Sm,
+            move || disabled,
+            move || start(CHANGE_ACCOUNT),
+        ))
+        .into_element()
+    } else {
+        row.child(button(
+            ButtonContent::Label(t("Use existing CLI")),
+            ButtonVariant::GhostMuted,
+            ButtonSize::Sm,
+            move || existing_cli_disabled,
+            move || enable(state, id.clone(), true),
+        ))
+        .into_element()
+    }
+}
+
 fn codex_card<P: Platform + Clone + 'static>(
     state: Stored<Rc<Agents<P>>>,
     cfg: Option<&ServerConfig>,
@@ -323,6 +488,34 @@ fn codex_card<P: Platform + Clone + 'static>(
             .and_then(|locks| locks.get(&p.driver))
             .is_some_and(|paths| paths.iter().any(|p| p == "config.setupMode"));
         let opener = crate::runtime::services::links::link_opener_here();
+        if matches!(
+            s.chatgpt_route.get_untracked(),
+            ChatGptSignInRoute::Handoff(_)
+        ) {
+            let (stage, error) = s.chatgpt.status(&(s.id.clone(), id.clone()));
+            let description = s
+                .chatgpt
+                .card_description(&stage)
+                .unwrap_or_else(|| t("Code with your ChatGPT subscription."));
+            return view()
+                .app_class(tw("mt-2 flex flex-col gap-2"))
+                .child(text(provider_instance_display_name(p)))
+                .child(text(description))
+                .child(handoff_controls(
+                    state,
+                    id,
+                    &stage,
+                    managed,
+                    !can_manage || (managed && !capable) || (!managed && mode_locked),
+                    !can_operate || !can_manage || (managed && mode_locked),
+                ))
+                .child(error.map(|error| {
+                    text(error)
+                        .role(AccessibilityRole::Alert)
+                        .app_class(tw("text-xs text-destructive"))
+                }))
+                .into_element();
+        }
         let description = if local {
             "Code with your ChatGPT subscription."
         } else {

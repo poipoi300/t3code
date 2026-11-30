@@ -12,8 +12,10 @@ use t3_client::{
     services::{
         providers::{
             ProviderConfirmation, ProviderConfirmationTarget, ProviderSettings,
-            ProviderSettingsRow, ProviderStatusTone, provider_driver_allowed,
-            provider_override_patch, provider_settings_rows, provider_settings_status,
+            ProviderSettingsRow, ProviderStatusTone,
+            chatgpt::{ChatGptSignInRoute, chatgpt_account_email, chatgpt_saved_accounts},
+            provider_driver_allowed, provider_override_patch, provider_settings_rows,
+            provider_settings_status,
         },
         settings::{scope::ScopeKind, scoped::SettingsPatch, service::SettingsScopeView},
         terminal_sessions::TerminalLaunch,
@@ -49,6 +51,7 @@ use crate::{
         services::{links::link_opener_here, terminal::TerminalServices},
         tasks::{TaskOwner, watch},
     },
+    screens::chatgpt_sign_in::{CHANGE_ACCOUNT, Handoff, SignIn, Stage, account_picker},
     state::url::UrlState,
     theme::{cn, tw},
     ui::{
@@ -93,6 +96,8 @@ type States<T> = LocalBoxStream<'static, Result<T, ClientError>>;
 type Request<I, T = ()> = Rc<dyn Fn(EnvironmentId, I) -> Call<T>>;
 type Follow<T> = Rc<dyn Fn(&EnvironmentId, ProviderSetupInput) -> States<T>>;
 type Grants = Rc<dyn Fn(&EnvironmentId, Scope) -> bool>;
+type BindHandoff =
+    Rc<dyn Fn(&EnvironmentId, &ProviderInstanceId) -> Result<Rc<dyn Handoff>, ClientError>>;
 type BindConfirmation =
     Rc<dyn Fn(&EnvironmentId, ProviderConfirmationTarget) -> ProviderConfirmation>;
 type OpenSetupTerminal = Rc<
@@ -112,7 +117,10 @@ pub(super) struct Services {
     install_state: Follow<ProviderInstallState>,
     setup_terminal: OpenSetupTerminal,
     terminals: TerminalServices,
-    local_sign_in: Rc<dyn Fn(&EnvironmentId) -> bool>,
+    chatgpt_route: Rc<dyn Fn(&EnvironmentId) -> ChatGptSignInRoute>,
+    chatgpt_handoff: BindHandoff,
+    /// Owned by the settings route: a reconnect rebuilds the page under a sign-in.
+    chatgpt: Rc<SignIn>,
     managed_sign_in: Request<ProviderInstanceId, String>,
     list_sessions: Request<AcpRegistryListSessionsInput, AcpRegistryListSessionsResult>,
     import_session: Request<AcpRegistryImportSessionInput, ThreadId>,
@@ -127,7 +135,8 @@ impl Services {
         let client_settings = client.settings();
         let first_run = client.first_run();
         let terminal_setup = first_run.clone();
-        let local_auth = first_run.clone();
+        let chatgpt_route = settings.clone();
+        let chatgpt_handoff = settings.clone();
         let managed_auth = first_run.clone();
         let auth = settings.clone();
         let install = settings.clone();
@@ -135,6 +144,7 @@ impl Services {
         let list_sessions = settings.clone();
         let import_session = settings.clone();
         Self {
+            chatgpt: SignIn::here(),
             grants: Rc::new(move |environment, scope| grants.grants(environment, scope)),
             confirmation: Rc::new(move |environment, target| {
                 confirmation.bind_confirmation(environment, target)
@@ -226,7 +236,10 @@ impl Services {
                 Ok((id, stream))
             }),
             terminals: TerminalServices::new(client.terminals()),
-            local_sign_in: Rc::new(move |env| local_auth.local_sign_in(env)),
+            chatgpt_route: Rc::new(move |env| chatgpt_route.chatgpt_sign_in_route(env)),
+            chatgpt_handoff: Rc::new(move |env, instance| {
+                Ok(Rc::new(chatgpt_handoff.chatgpt_handoff(env, instance)?) as Rc<dyn Handoff>)
+            }),
             managed_sign_in: Rc::new(move |env, instance| {
                 let managed = managed_auth.clone();
                 async move { managed.sign_in_page(&env, instance).await }.boxed_local()
@@ -337,6 +350,18 @@ pub fn screen() -> AnyElement {
             move |setup| setup.map(|setup| setup_terminal_dialog(page.clone(), setup)),
         )
     });
+    let picker = page.as_ref().map(|page| {
+        let chatgpt = page.services.chatgpt.clone();
+        let selected = page.selected;
+        effect(move || {
+            // Choosing another provider leaves the card of a sign-in under way. A machine
+            // that is briefly gone is not a choice: the sign-in reports that itself.
+            if let (Some(env), Some(id)) = (environment.get(), selected.get()) {
+                chatgpt.keep_only(Some(&(env, id)));
+            }
+        });
+        account_picker(page.services.chatgpt.clone())
+    });
     settings_page_container(
         view()
             .child(region(
@@ -348,7 +373,8 @@ pub fn screen() -> AnyElement {
                     environment_panel(page, context, env, target)
                 },
             ))
-            .child(terminal),
+            .child(terminal)
+            .child(picker),
     )
     .into_element()
 }
@@ -1264,8 +1290,14 @@ fn setup_section(
                 let account = Account::new(page.clone(), env.clone(), target.clone());
                 let state = account.state;
                 let query_error = account.query_error;
-                let auth_active =
-                    computed(move || auth.get() && auth_running(state.get().as_ref()));
+                let auth_active = computed({
+                    let chatgpt = page.services.chatgpt.clone();
+                    let key = (env.clone(), id.clone());
+                    move || {
+                        let handoff = !matches!(chatgpt.status(&key).0, Stage::Idle);
+                        auth.get() && (handoff || auth_running(state.get().as_ref()))
+                    }
+                });
                 let auth_error = computed(move || auth.get().then(|| query_error.get()).flatten());
                 let enabled = computed(move || row.get().is_some_and(|row| row.enabled));
                 let name = computed(move || row.get().map_or_else(String::new, |row| row.name));
@@ -1575,7 +1607,16 @@ fn auth_row(
     name: Memo<String>,
     managed: Memo<bool>,
 ) -> AnyElement {
-    let local_sign_in = (account.page.services.local_sign_in)(&account.env);
+    let route = computed({
+        let account = account.clone();
+        move || {
+            // The route follows this computer's connection as well as the target's.
+            account.page.context.revision();
+            (account.page.services.chatgpt_route)(&account.env)
+        }
+    });
+    let chatgpt = account.page.services.chatgpt.clone();
+    let key = (account.env.clone(), account.target.instance_id.clone());
     let state = account.state;
     let pending = account.pending;
     let error = account.error;
@@ -1592,6 +1633,19 @@ fn auth_row(
         })
     });
     let interaction = auth_interaction_view(account.clone());
+    effect({
+        let (chatgpt, key) = (chatgpt.clone(), key.clone());
+        move || {
+            let linked = matches!(chatgpt.status(&key).0, Stage::Linked);
+            if linked
+                && status
+                    .get()
+                    .is_some_and(|(status, ..)| status == ServerProviderAuthStatus::Authenticated)
+            {
+                chatgpt.settled(&key);
+            }
+        }
+    });
     let account_row = region(
         move || {
             (
@@ -1602,9 +1656,11 @@ fn auth_row(
                 enabled.get(),
                 name.get(),
                 managed.get(),
+                route.get(),
+                chatgpt.status(&key),
             )
         },
-        move |(state, pending, error, status, enabled, name, managed)| {
+        move |(state, pending, error, status, enabled, name, managed, route, handoff)| {
             let Some((status, installed, can_sign_out)) = status else {
                 return view().into_element();
             };
@@ -1618,8 +1674,17 @@ fn auth_row(
                 .as_ref()
                 .and_then(|s| s.interaction.as_ref())
                 .and_then(Option::as_ref);
-            let desc = if active {
-                match interaction {
+            let (stage, handoff_error) = handoff;
+            let handed_off = managed && matches!(route, ChatGptSignInRoute::Handoff(_));
+            let progress = account.page.services.chatgpt.description(&stage);
+            let reconnect_email = state
+                .as_ref()
+                .and_then(|state| chatgpt_account_email(state, "chatgpt"))
+                .map(str::to_owned);
+            let desc: String = if let Some(progress) = progress {
+                progress
+            } else if active {
+                t(match interaction {
                     Some(ProviderAuthInteraction::Terminal { .. }) => {
                         "Terminal sign-in is unavailable here."
                     }
@@ -1627,27 +1692,32 @@ fn auth_row(
                         "Enter your credentials below."
                     }
                     _ => "Finish signing in in your browser.",
-                }
-            } else if managed && !local_sign_in {
-                "ChatGPT sign-in is unavailable on this remote connection."
+                })
+            } else if managed && route == ChatGptSignInRoute::Unavailable {
+                t("ChatGPT sign-in is unavailable on this remote connection.")
             } else if signed_in {
-                "Signed in."
+                t("Signed in.")
+            } else if managed {
+                reconnect_email.unwrap_or_else(|| t("Use your ChatGPT subscription."))
             } else {
-                "Sign in"
+                t("Sign in")
             };
             let flow = state.as_ref().and_then(|s| s.flow_id.clone());
-            let message = error.or_else(|| {
+            let message = handoff_error.or(error).or_else(|| {
                 state
                     .as_ref()
                     .filter(|s| s.phase == ProviderAuthPhase::Failed)
                     .and_then(|s| s.message.clone())
             });
-            let row = SettingsRowProps::titled("provider-account", "Account".into()).description(move || desc.into())
+            let row = SettingsRowProps::titled("provider-account", "Account".into()).description(move || Text::content(desc.clone()))
             .status(move || message.clone().map(Text::content))
             .control({
                 let (account, flow, name, state) = (account.clone(), flow.clone(), name.clone(), state.clone());
                 move || {
                     let mut buttons = view().app_class(tw("flex min-w-0 flex-row flex-wrap items-center gap-1.5"));
+                    if stage != Stage::Idle {
+                        return buttons.child(account.page.services.chatgpt.controls(&stage, false));
+                    }
                     if active {
                         if let Some(flow) = &flow {
                             let (account, flow) = (account.clone(), flow.clone());
@@ -1671,10 +1741,12 @@ fn auth_row(
                         buttons = buttons.child(select(props, move |value| method.set(value.filter(|v| !v.is_empty()).map(|v| t3_contracts::base_schemas::TrimmedNonEmptyString(v.to_string())))));
                     }
                     let start = account.clone();
-                    if managed {
+                    if handed_off {
+                        buttons = buttons.child(handoff_actions(&account, state.as_ref(), signed_in, !enabled));
+                    } else if managed {
                         let opener = link_opener_here();
                         buttons = buttons.child(action(if signed_in { "Change account" } else { "Continue with ChatGPT" },
-                            ButtonVariant::Outline, pending || !enabled || !local_sign_in, move || {
+                            ButtonVariant::Outline, pending || !enabled || route != ChatGptSignInRoute::Direct, move || {
                                 if start.pending.get_untracked() { return; }
                                 start.pending.set(true);
                                 start.error.set(None);
@@ -1717,6 +1789,66 @@ fn auth_row(
         },
     );
     view().child(account_row).child(interaction).into_element()
+}
+
+/// The idle controls of a ChatGPT account signed in through this computer.
+fn handoff_actions(
+    account: &Rc<Account>,
+    state: Option<&ProviderAuthState>,
+    signed_in: bool,
+    disabled: bool,
+) -> AnyElement {
+    let accounts: Vec<(String, String)> = chatgpt_saved_accounts(state)
+        .into_iter()
+        .map(|method| (method.id.0.clone(), method.name.0.clone()))
+        .collect();
+    let chatgpt = account.page.services.chatgpt.clone();
+    let key = (account.env.clone(), account.target.instance_id.clone());
+    let bind = {
+        let account = account.clone();
+        move || (account.page.services.chatgpt_handoff)(&account.env, &account.target.instance_id)
+    };
+    let start = {
+        let (chatgpt, key, bind) = (chatgpt.clone(), key.clone(), bind.clone());
+        move |method: &str| chatgpt.start(key.clone(), bind(), method.to_owned(), false)
+    };
+    let saved = !accounts.is_empty();
+    let label = if signed_in {
+        "Change account"
+    } else if saved {
+        "Reconnect account"
+    } else {
+        "Continue with ChatGPT"
+    };
+    let connect = {
+        let start = start.clone();
+        move || {
+            if !saved {
+                return start("chatgpt");
+            }
+            // Bound as the dialog opens: its choice is refused after a reconnect.
+            let bound = std::cell::RefCell::new(Some(bind()));
+            let (picked, key) = (chatgpt.clone(), key.clone());
+            chatgpt.pick_account(accounts.clone(), move |method| {
+                if let Some(bound) = bound.take() {
+                    let bound = bound.and_then(|handoff| handoff.check().map(|()| handoff));
+                    picked.start(key.clone(), bound, method, false);
+                }
+            });
+        }
+    };
+    let mut buttons = view()
+        .app_class(tw("flex min-w-0 flex-row flex-wrap items-center gap-1.5"))
+        .child(action(label, ButtonVariant::Outline, disabled, connect));
+    if saved && !signed_in {
+        buttons = buttons.child(action(
+            "Use a different account",
+            ButtonVariant::Ghost,
+            disabled,
+            move || start(CHANGE_ACCOUNT),
+        ));
+    }
+    buttons.into_element()
 }
 
 fn auth_interaction_view(account: Rc<Account>) -> AnyElement {

@@ -1,0 +1,588 @@
+//! The managed ChatGPT handoff and account picker as Providers settings and onboarding show them
+//! (`CodexSetupSection.tsx`, `ChatGptAccountPicker.tsx`). A screen owns one [`SignIn`], so a
+//! sign-in outlives the rows that redraw around it and ends with the screen.
+
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+use futures::{
+    FutureExt,
+    future::{AbortHandle, Abortable, LocalBoxFuture},
+};
+use nsh_core::prelude::*;
+use t3_client::{
+    ClientError,
+    platform::Platform,
+    services::providers::chatgpt::{
+        ChatGptHandoff, ChatGptHandoffStep, ChatGptTransfer, chatgpt_account_email,
+    },
+    types::EnvironmentId,
+};
+use t3_contracts::{
+    base_schemas::TrimmedNonEmptyString,
+    provider_instance::ProviderInstanceId,
+    provider_setup::{
+        ProviderAuthInteraction, ProviderAuthPhase, ProviderAuthState, ProviderInstallPhase,
+        ProviderInstallState,
+    },
+};
+
+use crate::{
+    i18n::{Value, t, tr},
+    runtime::{
+        services::links::{LinkOpener, link_opener_here},
+        tasks::TaskOwner,
+    },
+    theme::tw,
+    ui::{
+        button::{ButtonContent, ButtonSize, ButtonVariant, button},
+        switch::{ControlState, radio, radio_group},
+    },
+};
+
+type Outcome<T = ()> = LocalBoxFuture<'static, Result<T, ClientError>>;
+
+/// [`ChatGptHandoff`] without its platform type.
+pub(crate) trait Handoff {
+    fn check(&self) -> Result<(), ClientError>;
+    fn authorize(
+        self: Rc<Self>,
+        method: String,
+        enable: bool,
+        progress: Box<dyn FnMut(ChatGptHandoffStep)>,
+    ) -> Outcome<ChatGptTransfer>;
+    fn link(self: Rc<Self>, transfer: Rc<ChatGptTransfer>) -> Outcome;
+    fn cancel_install(self: Rc<Self>, operation: TrimmedNonEmptyString) -> Outcome;
+}
+
+impl<P: Platform + Clone + 'static> Handoff for ChatGptHandoff<P> {
+    fn check(&self) -> Result<(), ClientError> {
+        ChatGptHandoff::check(self)
+    }
+    fn authorize(
+        self: Rc<Self>,
+        method: String,
+        enable: bool,
+        progress: Box<dyn FnMut(ChatGptHandoffStep)>,
+    ) -> Outcome<ChatGptTransfer> {
+        async move { ChatGptHandoff::authorize(&self, &method, enable, progress).await }
+            .boxed_local()
+    }
+    fn link(self: Rc<Self>, transfer: Rc<ChatGptTransfer>) -> Outcome {
+        async move { ChatGptHandoff::link(&self, &transfer).await }.boxed_local()
+    }
+    fn cancel_install(self: Rc<Self>, operation: TrimmedNonEmptyString) -> Outcome {
+        async move { ChatGptHandoff::cancel_install(&self, operation).await }.boxed_local()
+    }
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub(crate) enum Stage {
+    #[default]
+    Idle,
+    Starting,
+    Installing(Rc<ProviderInstallState>),
+    Authorizing(Rc<ProviderAuthState>),
+    Linking,
+    /// Imported; the provider has yet to report the account.
+    Linked,
+    /// The import failed and can be retried.
+    NotLinked,
+}
+
+type Key = (EnvironmentId, ProviderInstanceId);
+
+#[derive(Clone)]
+struct Attempt {
+    handoff: Rc<dyn Handoff>,
+    abort: AbortHandle,
+    transfer: Option<Rc<ChatGptTransfer>>,
+}
+
+#[derive(Clone)]
+struct Picker {
+    accounts: Vec<(String, String)>,
+    select: Rc<dyn Fn(String)>,
+}
+
+pub(crate) struct SignIn {
+    tasks: TaskOwner,
+    opener: LinkOpener,
+    key: Signal<Option<Key>>,
+    stage: Signal<Stage>,
+    error: Signal<Option<String>>,
+    attempt: RefCell<Option<Attempt>>,
+    /// The auth method this attempt asked for, naming the account to continue with.
+    method: RefCell<String>,
+    opened: Cell<bool>,
+    picker: Signal<Option<Shared>>,
+    picker_open: Signal<bool>,
+}
+
+/// Signal values must compare; two pickers are the same only if they are one opening.
+#[derive(Clone)]
+struct Shared(Rc<Picker>);
+impl PartialEq for Shared {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl SignIn {
+    /// Call in a screen's component body.
+    pub(crate) fn here() -> Rc<Self> {
+        Rc::new(Self {
+            tasks: TaskOwner::here(),
+            opener: link_opener_here(),
+            key: signal(None),
+            stage: signal(Stage::Idle),
+            error: signal(None),
+            attempt: RefCell::new(None),
+            method: RefCell::default(),
+            opened: Cell::new(false),
+            picker: signal(None),
+            picker_open: signal(false),
+        })
+    }
+
+    /// The stage and failure of the sign-in of this instance, tracked.
+    pub(crate) fn status(&self, key: &Key) -> (Stage, Option<String>) {
+        if self.key.with(|current| current.as_ref() == Some(key)) {
+            (self.stage.get(), self.error.get())
+        } else {
+            (Stage::Idle, None)
+        }
+    }
+
+    /// Ends a sign-in that belongs to anything but `key`, as leaving its card does.
+    pub(crate) fn keep_only(&self, key: Option<&Key>) {
+        if self.key.get_untracked().as_ref() != key {
+            self.reset();
+        }
+    }
+
+    pub(crate) fn reset(&self) {
+        if let Some(attempt) = self.attempt.take() {
+            attempt.abort.abort();
+        }
+        self.key.set(None);
+        self.stage.set(Stage::Idle);
+        self.error.set(None);
+    }
+
+    /// The provider reports the linked account, so nothing is left to finish.
+    pub(crate) fn settled(&self, key: &Key) {
+        if self.key.get_untracked().as_ref() == Some(key)
+            && self.stage.get_untracked() == Stage::Linked
+        {
+            self.reset();
+        }
+    }
+
+    pub(crate) fn start(
+        self: &Rc<Self>,
+        key: Key,
+        handoff: Result<Rc<dyn Handoff>, ClientError>,
+        method: String,
+        enable: bool,
+    ) {
+        self.reset();
+        self.key.set(Some(key));
+        let handoff = match handoff {
+            Ok(handoff) => handoff,
+            Err(error) => return self.fail(error),
+        };
+        self.stage.set(Stage::Starting);
+        self.method.replace(method.clone());
+        self.opened.set(false);
+        let (abort, registration) = AbortHandle::new_pair();
+        self.attempt.replace(Some(Attempt {
+            handoff: handoff.clone(),
+            abort,
+            transfer: None,
+        }));
+        let this = self.clone();
+        let progress = this.clone();
+        self.tasks.spawn(async move {
+            let flow = async move {
+                let progress = Box::new(move |step| progress.advance(step));
+                match handoff.authorize(method, enable, progress).await {
+                    Ok(transfer) => {
+                        if let Some(attempt) = this.attempt.borrow_mut().as_mut() {
+                            attempt.transfer = Some(Rc::new(transfer));
+                        }
+                        this.link().await;
+                    }
+                    Err(error) => this.fail(error),
+                }
+            };
+            let _ = Abortable::new(flow, registration).await;
+        });
+    }
+
+    fn advance(&self, step: ChatGptHandoffStep) {
+        match step {
+            ChatGptHandoffStep::Installing(state) => {
+                self.stage.set(Stage::Installing(Rc::new(state)));
+            }
+            ChatGptHandoffStep::Auth(state) => {
+                if let Some(url) = sign_in_url(&state)
+                    && !self.opened.replace(true)
+                {
+                    self.opener.open(url);
+                }
+                self.stage.set(Stage::Authorizing(Rc::new(*state)));
+            }
+        }
+    }
+
+    async fn link(&self) {
+        let Some((handoff, transfer)) = self
+            .attempt
+            .borrow()
+            .as_ref()
+            .and_then(|attempt| Some((attempt.handoff.clone(), attempt.transfer.clone()?)))
+        else {
+            return;
+        };
+        self.error.set(None);
+        self.stage.set(Stage::Linking);
+        match handoff.link(transfer).await {
+            Ok(()) => {
+                self.attempt.take();
+                self.stage.set(Stage::Linked);
+            }
+            Err(ClientError::SessionChanged) => self.fail(ClientError::SessionChanged),
+            Err(error) => {
+                self.report(error);
+                self.stage.set(Stage::NotLinked);
+            }
+        }
+    }
+
+    pub(crate) fn retry(self: &Rc<Self>) {
+        if self.stage.get_untracked() != Stage::NotLinked {
+            return;
+        }
+        let Some(registration) = self.attempt.borrow_mut().as_mut().map(|attempt| {
+            let (abort, registration) = AbortHandle::new_pair();
+            attempt.abort = abort;
+            registration
+        }) else {
+            return;
+        };
+        // Leave `NotLinked` before the task runs, so a second press starts nothing.
+        self.stage.set(Stage::Linking);
+        let this = self.clone();
+        self.tasks.spawn(async move {
+            let _ = Abortable::new(this.link(), registration).await;
+        });
+    }
+
+    pub(crate) fn cancel(&self) {
+        let install = match self.stage.get_untracked() {
+            Stage::Installing(state) if installing(&state) => state.operation_id.clone(),
+            _ => None,
+        };
+        let key = self.key.get_untracked();
+        let Some(attempt) = self.attempt.take() else {
+            return self.reset();
+        };
+        attempt.abort.abort();
+        self.reset();
+        if let Err(error) = attempt.handoff.check() {
+            crate::ui::toast::report_session_refusal(&error);
+            return;
+        }
+        if let Some(operation) = install {
+            let stopped = attempt.handoff.cancel_install(operation);
+            let (shown, error_signal) = (self.key, self.error);
+            self.tasks.spawn(async move {
+                if let Err(error) = stopped.await
+                    && !crate::ui::toast::report_session_refusal(&error)
+                {
+                    if matches!(error, ClientError::DeliveryUnknown) {
+                        crate::ui::toast::show_unknown_delivery();
+                    }
+                    shown.set(key);
+                    error_signal.set(Some(error.to_string()));
+                }
+            });
+        }
+    }
+
+    /// Ends the attempt with the failure on screen, or as the stale-session notice.
+    fn fail(&self, error: ClientError) {
+        self.attempt.take();
+        self.stage.set(Stage::Idle);
+        self.report(error);
+    }
+
+    fn report(&self, error: ClientError) {
+        if crate::ui::toast::report_session_refusal(&error) {
+            self.error.set(None);
+            return;
+        }
+        if matches!(error, ClientError::DeliveryUnknown) {
+            crate::ui::toast::show_unknown_delivery();
+        }
+        self.error.set(Some(error.to_string()));
+    }
+
+    /// What the account row says while a sign-in is under way.
+    pub(crate) fn description(&self, stage: &Stage) -> Option<String> {
+        let browser = || t("Finish signing in in your browser.");
+        Some(match stage {
+            Stage::Idle => return None,
+            Stage::Installing(state) if installing(state) => install_description(state),
+            Stage::Starting | Stage::Installing(_) | Stage::NotLinked => browser(),
+            Stage::Authorizing(state) => {
+                match chatgpt_account_email(state, &self.method.borrow())
+                    .filter(|_| state.phase == ProviderAuthPhase::Waiting)
+                {
+                    Some(email) => tr(
+                        "Continue as {email} on OpenAI.",
+                        &[("email", Value::Text(email.into()))],
+                    ),
+                    None => state.message.as_deref().map_or_else(browser, t),
+                }
+            }
+            Stage::Linking | Stage::Linked => t("Finishing sign-in..."),
+        })
+    }
+
+    /// What the welcome card says while a sign-in is under way.
+    pub(crate) fn card_description(&self, stage: &Stage) -> Option<String> {
+        match stage {
+            Stage::Starting => Some(t("Complete sign-in in your browser.")),
+            Stage::Authorizing(state)
+                if matches!(
+                    state.phase,
+                    ProviderAuthPhase::Starting | ProviderAuthPhase::Waiting
+                ) =>
+            {
+                Some(t("Complete sign-in in your browser."))
+            }
+            stage => self.description(stage),
+        }
+    }
+
+    /// The buttons of a sign-in under way. `onboarding` keeps TypeScript's card wording.
+    pub(crate) fn controls(self: &Rc<Self>, stage: &Stage, onboarding: bool) -> AnyElement {
+        let mut row = view().app_class(tw("flex min-w-0 flex-row flex-wrap items-center gap-1.5"));
+        let cancel = {
+            let this = self.clone();
+            move || {
+                let this = this.clone();
+                press("Cancel", ButtonVariant::Ghost, false, move || this.cancel())
+            }
+        };
+        match stage {
+            Stage::Idle => {}
+            Stage::Installing(state) if installing(state) => {
+                if onboarding {
+                    row = row.child(press("Setting up...", ButtonVariant::Outline, true, || {}));
+                }
+                row = row.child(cancel());
+            }
+            Stage::Starting | Stage::Installing(_) => {
+                let label = if onboarding {
+                    "Open sign-in page"
+                } else {
+                    "Signing in..."
+                };
+                row = row
+                    .child(press(label, ButtonVariant::Outline, true, || {}))
+                    .child(cancel());
+            }
+            Stage::Authorizing(state) => {
+                let waiting = state.phase == ProviderAuthPhase::Waiting;
+                let label = if waiting || onboarding {
+                    "Open sign-in page"
+                } else {
+                    "Signing in..."
+                };
+                let url = sign_in_url(state);
+                let opener = self.opener.clone();
+                row = row
+                    .child(press(
+                        label,
+                        ButtonVariant::Outline,
+                        url.is_none(),
+                        move || {
+                            if let Some(url) = &url {
+                                opener.open(url.clone());
+                            }
+                        },
+                    ))
+                    .child(cancel());
+            }
+            Stage::Linking | Stage::Linked => {
+                row = row.child(press(
+                    "Finishing sign-in...",
+                    ButtonVariant::Outline,
+                    true,
+                    || {},
+                ));
+            }
+            Stage::NotLinked => {
+                let this = self.clone();
+                row = row
+                    .child(press(
+                        "Retry connection",
+                        ButtonVariant::Outline,
+                        false,
+                        move || this.retry(),
+                    ))
+                    .child(cancel());
+            }
+        }
+        row.into_element()
+    }
+
+    /// Asks which saved account to reconnect. `select` is called with the chosen auth method
+    /// and has to refuse a session that was replaced while the dialog was open.
+    pub(crate) fn pick_account(
+        &self,
+        accounts: Vec<(String, String)>,
+        select: impl Fn(String) + 'static,
+    ) {
+        self.picker.set(Some(Shared(Rc::new(Picker {
+            accounts,
+            select: Rc::new(select),
+        }))));
+        self.picker_open.set(true);
+    }
+}
+
+pub(crate) const CHANGE_ACCOUNT: &str = "chatgpt-change-account";
+
+/// The "Reconnect ChatGPT" dialog; mount once where the screen keeps its dialogs.
+pub(crate) fn account_picker(sign_in: Rc<SignIn>) -> AnyElement {
+    use crate::ui::dialog::{
+        MaxWidth, PopupOptions, dialog, dialog_description, dialog_popup, dialog_title,
+    };
+    let (open, picker) = (sign_in.picker_open, sign_in.picker);
+    dialog(open, move |state| {
+        dialog_popup(
+            state,
+            PopupOptions {
+                max_width: MaxWidth::Md,
+                ..Default::default()
+            },
+            move || {
+                let Some(Shared(picker)) = picker.get_untracked() else {
+                    return view().into_element();
+                };
+                let chosen = signal(
+                    picker
+                        .accounts
+                        .first()
+                        .map_or_else(|| CHANGE_ACCOUNT.to_owned(), |(id, _)| id.clone()),
+                );
+                let options = picker
+                    .accounts
+                    .iter()
+                    .cloned()
+                    .chain([(CHANGE_ACCOUNT.to_owned(), t("Use a different account"))]);
+                let mut rows = view().app_class(tw("flex flex-col gap-3"));
+                for (id, name) in options {
+                    let (checked, select) = (id.clone(), id);
+                    rows = rows.child(
+                        view()
+                            .app_class(tw(
+                                "flex flex-row items-center gap-3 rounded-lg border px-3 py-3",
+                            ))
+                            .child(radio(
+                                SharedString::from(name.clone()),
+                                ControlState {
+                                    checked: Prop::bind(move || chosen.with(|id| *id == checked)),
+                                    ..Default::default()
+                                },
+                                move |_| chosen.set(select.clone()),
+                            ))
+                            .child(text(name).app_class(tw("min-w-0 text-sm font-medium"))),
+                    );
+                }
+                let select = picker.select.clone();
+                view()
+                    .app_class(tw("flex flex-col gap-3 px-6 py-4"))
+                    .child(dialog_title(state, || "Reconnect ChatGPT".into()))
+                    .child(dialog_description(state, || {
+                        "On OpenAI, sign in with the account you choose here.".into()
+                    }))
+                    .child(radio_group("ChatGPT account to connect", rows))
+                    .child(press(
+                        "Continue with ChatGPT",
+                        ButtonVariant::Default,
+                        false,
+                        move || {
+                            open.set(false);
+                            select(chosen.get_untracked());
+                        },
+                    ))
+                    .into_element()
+            },
+        )
+    })
+    .into_element()
+}
+
+fn press(
+    label: &'static str,
+    variant: ButtonVariant,
+    disabled: bool,
+    run: impl Fn() + 'static,
+) -> AnyElement {
+    button(
+        ButtonContent::Label(t(label)),
+        variant,
+        ButtonSize::Xs,
+        move || disabled,
+        run,
+    )
+    .into_element()
+}
+
+/// The page to open while the sign-in waits for the browser.
+fn sign_in_url(state: &ProviderAuthState) -> Option<String> {
+    if state.phase != ProviderAuthPhase::Waiting {
+        return None;
+    }
+    match state.interaction.as_ref().and_then(Option::as_ref) {
+        Some(ProviderAuthInteraction::Browser { url, .. }) => Some(url.0.clone()),
+        _ => state.authorization_url.clone(),
+    }
+}
+
+fn installing(state: &ProviderInstallState) -> bool {
+    matches!(
+        state.phase,
+        ProviderInstallPhase::Downloading
+            | ProviderInstallPhase::Extracting
+            | ProviderInstallPhase::Verifying
+    )
+}
+
+fn install_description(state: &ProviderInstallState) -> String {
+    let megabytes = |bytes: u64| Value::Text(format!("{:.1}", bytes as f64 / 1_000_000.0));
+    match state.phase {
+        ProviderInstallPhase::Downloading => match state.total_bytes {
+            Some(total) => tr(
+                "Downloading {downloaded} of {total} MB.",
+                &[
+                    ("downloaded", megabytes(state.downloaded_bytes)),
+                    ("total", megabytes(total)),
+                ],
+            ),
+            None => tr(
+                "Downloading {downloaded} MB.",
+                &[("downloaded", megabytes(state.downloaded_bytes))],
+            ),
+        },
+        ProviderInstallPhase::Extracting => t("Installing Codex."),
+        _ => t("Checking Codex."),
+    }
+}
