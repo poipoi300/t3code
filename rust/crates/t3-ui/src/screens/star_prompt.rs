@@ -39,15 +39,35 @@ struct Activity(Rc<ActivityState>);
 
 struct ActivityState {
     clock: Box<dyn Fn() -> u64>,
+    armed: Cell<bool>,
     last: Cell<u64>,
     focused: Cell<bool>,
+    foreground: Cell<bool>,
     wake: RefCell<mpsc::Sender<()>>,
 }
 
 impl Activity {
     fn note(&self) {
-        self.0.last.set((self.0.clock)());
-        let _ = self.0.wake.borrow_mut().try_send(());
+        if self.0.armed.get() {
+            self.0.last.set((self.0.clock)());
+        }
+    }
+
+    fn focus_changed(&self) {
+        if self.0.armed.get() {
+            self.note();
+            let _ = self.0.wake.borrow_mut().try_send(());
+        }
+    }
+}
+
+// NSH sends wheel input to the nearest listener. Capture this once when mounting each handler.
+pub(crate) fn user_activity() -> impl Fn() {
+    let activity = use_context::<Activity>();
+    move || {
+        if let Some(activity) = &activity {
+            activity.note();
+        }
     }
 }
 
@@ -58,14 +78,16 @@ pub(crate) fn mount<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) {
     let window = current_window();
     let activity = Activity(Rc::new(ActivityState {
         clock: Box::new(move || clock.monotonic_ms()),
+        armed: Cell::new(false),
         last: Cell::new(0),
         focused: Cell::new(window.state().is_none_or(|state| state.focused)),
+        foreground: Cell::new(true),
         wake: RefCell::new(wake),
     }));
     let focus = activity.clone();
     window.on_focus_change(move |focused| {
         focus.0.focused.set(focused);
-        focus.note();
+        focus.focus_changed();
     });
     provide_context(activity.clone());
 
@@ -79,7 +101,19 @@ pub(crate) fn mount<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) {
         }
     });
 
-    watch(async move {
+    let foreground = activity.clone();
+    let lifecycle = prompt.platform().events().for_each(move |event| {
+        match event {
+            PlatformEvent::Suspended => foreground.0.foreground.set(false),
+            PlatformEvent::Foreground => {
+                foreground.0.foreground.set(true);
+                foreground.focus_changed();
+            }
+            _ => {}
+        }
+        future::ready(())
+    });
+    let attempt = async move {
         while let Some(environment) = sends.next().await {
             if !matches!(prompt.record_send().await, Ok(true)) {
                 continue;
@@ -99,6 +133,13 @@ pub(crate) fn mount<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) {
             }
             return;
         }
+    };
+    watch(async move {
+        // Poll lifecycle events before the attempt so transitions during the forge check count.
+        futures::pin_mut!(lifecycle, attempt);
+        if let future::Either::Left(((), attempt)) = future::select(lifecycle, attempt).await {
+            attempt.await;
+        }
     });
 }
 
@@ -106,14 +147,12 @@ pub(crate) fn monitor_input(content: impl IntoElement) -> AnyElement {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(activity) = use_context::<Activity>() {
         let mouse = activity.clone();
-        let wheel = activity.clone();
         let keys = activity.clone();
         return view()
             .flex_1()
             .w_full()
             .h_full()
             .on_mouse_up(move |_: &MouseEvent| mouse.note())
-            .on_wheel(move |_: &WheelEvent| wheel.note())
             .on_key_down(move |_: &KeyEvent| keys.note())
             .on_touch(move |event: &TouchEvent| {
                 if event.phase == TouchPhase::Start {
@@ -133,8 +172,7 @@ async fn wait_for_idle(
 ) {
     #[cfg(target_arch = "wasm32")]
     let _browser_activity = browser::listen(activity.clone());
-    let mut lifecycle = platform.events().fuse();
-    let mut foreground = true;
+    activity.0.armed.set(true);
     activity.note();
     loop {
         let remaining = IDLE_MS.saturating_sub(
@@ -145,7 +183,8 @@ async fn wait_for_idle(
         let focused = activity.0.focused.get();
         #[cfg(target_arch = "wasm32")]
         let focused = focused && browser::focused();
-        if remaining == 0 && foreground && focused {
+        if remaining == 0 && activity.0.foreground.get() && focused {
+            activity.0.armed.set(false);
             return;
         }
         let timer = if remaining > 0 {
@@ -153,21 +192,7 @@ async fn wait_for_idle(
         } else {
             future::pending().boxed_local()
         };
-        let timer = timer.fuse();
-        let change = changes.next().fuse();
-        futures::pin_mut!(timer, change);
-        futures::select_biased! {
-            event = lifecycle.next() => match event {
-                Some(PlatformEvent::Suspended) => foreground = false,
-                Some(PlatformEvent::Foreground) => {
-                    foreground = true;
-                    activity.note();
-                }
-                _ => {}
-            },
-            _ = change => {},
-            _ = timer => {},
-        }
+        let _ = future::select(changes.next(), timer).await;
     }
 }
 
@@ -183,41 +208,36 @@ fn show<P: Platform + Clone + 'static>(
         title: "Enjoying T3 Code?".into(),
         description: Some("Give us a star on GitHub to let us know!".into()),
         timeout: None,
-        data: prompt_actions(
-            owner,
-            prompt,
-            shown.clone(),
-            Action {
-                label: "Star on GitHub".into(),
-                disabled: false,
-                on_press: Rc::new(move || {
-                    if let Some(id) = star_id.get() {
-                        star(
-                            owner,
-                            id,
-                            star_prompt.clone(),
-                            target.clone(),
-                            star_id.clone(),
-                        );
-                    }
-                }),
-            },
-        ),
+        action: Some(Action {
+            label: "Star on GitHub".into(),
+            disabled: false,
+            on_press: Rc::new(move || {
+                if let Some(id) = star_id.get() {
+                    star(
+                        owner,
+                        id,
+                        star_prompt.clone(),
+                        target.clone(),
+                        star_id.clone(),
+                    );
+                }
+            }),
+        }),
+        data: prompt_data(owner, prompt, shown.clone()),
         ..Default::default()
     });
     shown.set(Some(id));
 }
 
-// Actions in this group stay open until the callback closes or updates the toast.
-fn prompt_actions<P: Platform + Clone + 'static>(
+fn prompt_data<P: Platform + Clone + 'static>(
     owner: TaskOwner,
     prompt: StarPrompt<P>,
     shown: Rc<Cell<Option<ToastId>>>,
-    star: Action,
 ) -> ThreadToastData {
     let dismiss_id = shown.clone();
     ThreadToastData {
         action_layout: ActionLayout::StackedEnd,
+        keep_open_on_action: true,
         leading_icon: Some(Rc::new(|| {
             icon_with_class(Icon::Star, "size-4 text-warning-foreground").into_element()
         })),
@@ -226,19 +246,15 @@ fn prompt_actions<P: Platform + Clone + 'static>(
             let prompt = prompt.clone();
             owner.spawn(async move { prompt.dismiss().await });
         })),
-        additional_actions: vec![(
-            "dismiss".into(),
-            Action {
-                label: "Dismiss".into(),
-                disabled: false,
-                on_press: Rc::new(move || {
-                    if let Some(id) = dismiss_id.get() {
-                        toast_manager().dismiss(id);
-                    }
-                }),
-            },
-        )],
-        secondary_action: Some(star),
+        secondary_action: Some(Action {
+            label: "Dismiss".into(),
+            disabled: false,
+            on_press: Rc::new(move || {
+                if let Some(id) = dismiss_id.get() {
+                    toast_manager().dismiss(id);
+                }
+            }),
+        }),
         secondary_action_variant: Some(ButtonVariant::Ghost),
         ..Default::default()
     }
@@ -255,16 +271,11 @@ fn star<P: Platform + Clone + 'static>(
     if !manager.update(
         id,
         ToastUpdate {
-            data: Some(prompt_actions(
-                owner,
-                prompt.clone(),
-                shown.clone(),
-                Action {
-                    label: "Starring…".into(),
-                    disabled: true,
-                    on_press: Rc::new(|| {}),
-                },
-            )),
+            action: Some(Some(Action {
+                label: "Starring…".into(),
+                disabled: true,
+                on_press: Rc::new(|| {}),
+            })),
             ..Default::default()
         },
     ) {
@@ -288,24 +299,18 @@ fn star<P: Platform + Clone + 'static>(
 
         #[cfg(target_arch = "wasm32")]
         if !browser::can_open_tab() {
-            let opening = prompt.clone();
             manager.update(
                 id,
                 ToastUpdate {
-                    data: Some(prompt_actions(
-                        owner,
-                        prompt,
-                        shown,
-                        Action {
-                            label: "Open GitHub".into(),
-                            disabled: false,
-                            on_press: Rc::new(move || {
-                                let prompt = opening.clone();
-                                toast_manager().dismiss(id);
-                                owner.spawn(async move { prompt.open_repository().await });
-                            }),
-                        },
-                    )),
+                    action: Some(Some(Action {
+                        label: "Open GitHub".into(),
+                        disabled: false,
+                        on_press: Rc::new(move || {
+                            let prompt = prompt.clone();
+                            toast_manager().dismiss(id);
+                            owner.spawn(async move { prompt.open_repository().await });
+                        }),
+                    })),
                     ..Default::default()
                 },
             );

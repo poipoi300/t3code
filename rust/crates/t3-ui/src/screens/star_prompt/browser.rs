@@ -9,22 +9,39 @@ const EVENTS: [&str; 4] = ["pointerdown", "keydown", "wheel", "focus"];
 
 pub(super) struct Listeners {
     window: Window,
-    callback: Closure<dyn FnMut(Event)>,
+    input: Closure<dyn FnMut(Event)>,
+    focus: Closure<dyn FnMut(Event)>,
+}
+
+impl Listeners {
+    fn callback(&self, event: &str) -> &Closure<dyn FnMut(Event)> {
+        if event == "focus" {
+            &self.focus
+        } else {
+            &self.input
+        }
+    }
 }
 
 pub(super) fn listen(activity: Activity) -> Option<Listeners> {
     let window = window()?;
-    let callback = Closure::new(move |_: Event| activity.note());
+    let focus_activity = activity.clone();
+    let input = Closure::new(move |_: Event| activity.note());
+    let focus = Closure::new(move |_: Event| focus_activity.focus_changed());
     let options = AddEventListenerOptions::new();
     options.set_capture(true);
     options.set_passive(true);
-    let listeners = Listeners { window, callback };
+    let listeners = Listeners {
+        window,
+        input,
+        focus,
+    };
     for event in EVENTS {
         listeners
             .window
             .add_event_listener_with_callback_and_add_event_listener_options(
                 event,
-                listeners.callback.as_ref().unchecked_ref(),
+                listeners.callback(event).as_ref().unchecked_ref(),
                 &options,
             )
             .ok()?;
@@ -37,7 +54,7 @@ impl Drop for Listeners {
         for event in EVENTS {
             let _ = self.window.remove_event_listener_with_callback_and_bool(
                 event,
-                self.callback.as_ref().unchecked_ref(),
+                self.callback(event).as_ref().unchecked_ref(),
                 true,
             );
         }

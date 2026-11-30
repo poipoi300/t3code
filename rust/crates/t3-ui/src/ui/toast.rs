@@ -2,8 +2,8 @@
 //!
 //! Mount `toast_provider(children, Position::TopRight)` and `anchored_toast_provider(children)`
 //! once inside the navigator context. `toast_manager()` and `anchored_toast_manager()` buffer
-//! additions before mounting. `ToastManager::add`, `update` and `close` use stable `ToastId`s;
-//! `dismiss` additionally invokes `ThreadToastData::on_close`, as the web close button does.
+//! additions before mounting. `ToastManager::add`, `update` and `close` use stable `ToastId`s.
+//! Swipe, Escape and explicit dismissal invoke `ThreadToastData::on_close`.
 //! `Variant` names the web toast types; the web defines no toast size variant.
 //! `ToastOptions` supplies title/description, action and priority; `ThreadToastData` supplies
 //! thread scope, leading-icon/expandable slots, secondary actions and inline/stacked-end layout.
@@ -151,6 +151,8 @@ pub struct ThreadToastData {
     pub expandable_description_trigger: bool,
     pub action_layout: ActionLayout,
     pub action_variant: Option<ButtonVariant>,
+    /// The primary action manages the toast while its work is pending.
+    pub keep_open_on_action: bool,
 }
 
 #[derive(Clone)]
@@ -834,7 +836,7 @@ pub fn toasts(
                                     .iter()
                                     .find(|entry| !entry.ending && !entry.limited)
                                 {
-                                    cancel.close(entry.id);
+                                    cancel.dismiss(entry.id);
                                 }
                             })
                     },
@@ -1014,7 +1016,7 @@ fn toast_root(
         .on_layout(move |frame: &Bounds<Points>| measured.set(frame.size))
         .swipe_direction(position.map(Position::swipe))
         .accessibility_label(move || Some(SharedString::from(announcement(&item.get().options))))
-        .on_dismiss_request(move || { swiped.set(true); dismiss.close(item.get_untracked().id); })
+        .on_dismiss_request(move || { swiped.set(true); dismiss.dismiss(item.get_untracked().id); })
         // index.css @utility dropdown-glass: color-mix with transparent reduces to alpha.
         // NSH exposes transition groups, not per-property easing or height transitions.
         .app_class(move || tw(&cn([
@@ -1227,7 +1229,7 @@ fn toast_body_content(
                         toast_action(
                             action,
                             controls.data.action_variant.unwrap_or_default(),
-                            Some((manager, id)),
+                            (!controls.data.keep_open_on_action).then_some((manager, id)),
                         )
                     }),
             )

@@ -205,6 +205,7 @@ pub fn timeline_minimap(map: TimelineMinimap) -> impl IntoElement {
     when(
         move || map.count.get() >= TIMELINE_MINIMAP_MIN_ITEMS,
         move || {
+            let note_activity = crate::screens::star_prompt::user_activity();
             view()
                 .test_id("timeline-minimap")
                 .pointer_events(PointerEvents::BoxNone)
@@ -229,6 +230,7 @@ pub fn timeline_minimap(map: TimelineMinimap) -> impl IntoElement {
                     map.active.set(None);
                 })
                 .on_wheel(move |event: &WheelEvent| {
+                    note_activity();
                     let delta = event.delta.points(px(16.0)).y.0;
                     if event.modifiers.ctrl || delta == 0.0 {
                         return;

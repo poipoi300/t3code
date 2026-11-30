@@ -387,6 +387,7 @@ pub(super) fn server_browser_surface<P: Platform + Clone + 'static>(
             },
         )
         .otherwise(move || {
+            let note_activity = crate::screens::star_prompt::user_activity();
             view()
                 .element_ref(&focus)
                 .focusable(move || controls.controls_page())
@@ -476,6 +477,7 @@ pub(super) fn server_browser_surface<P: Platform + Clone + 'static>(
                     }
                 })
                 .on_wheel(move |event: &WheelEvent| {
+                    note_activity();
                     if controlled(&controls.control.get_untracked())
                         && let Some(at) = position(event.position)
                     {

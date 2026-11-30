@@ -77,6 +77,7 @@ pub fn history_swipe_area<M: 'static>(
     });
 
     let wheel_state = state;
+    let note_activity = crate::screens::star_prompt::user_activity();
     area.on_layout(move |layout: &Bounds<Points>| {
         bounds.set(SwipeBounds {
             left: 0.0,
@@ -86,6 +87,7 @@ pub fn history_swipe_area<M: 'static>(
         })
     })
     .on_wheel(move |event: &WheelEvent| {
+        note_activity();
         let (delta_x, delta_y, pixels) = match event.delta {
             WheelDelta::Points(delta) => (f64::from(delta.x.0), f64::from(delta.y.0), true),
             WheelDelta::Lines(delta) => (f64::from(delta.x), f64::from(delta.y), false),

@@ -290,6 +290,7 @@ impl TimelineViewport {
 
     /// Attach to the real list, without a second scroll container or any per-row measurement.
     pub fn attach(self, list: VirtualList) -> VirtualList {
+        let note_activity = crate::screens::star_prompt::user_activity();
         let keys = use_context::<crate::keys::bindings::Keybindings>();
         let key_focus = move || {
             let context = keys.map(|keys| keys.context.read());
@@ -328,6 +329,7 @@ impl TimelineViewport {
             // timelineViewport.ts handleWheel. NSH's wheel event names no target, so a nested
             // scroller's own wheel still counts here (isTimelineScrollTarget has no equivalent).
             .on_wheel(move |event: &WheelEvent| {
+                note_activity();
                 let delta = event.delta.points(px(16.0)).y.0;
                 if event.modifiers.ctrl || delta == 0.0 {
                     return;
