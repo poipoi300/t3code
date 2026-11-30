@@ -516,10 +516,12 @@ impl<P: Platform + Clone + 'static> FirstRun<P> {
         }
     }
 
+    /// `method` is the chosen auth method; ChatGPT's own when none was.
     pub async fn sign_in_page(
         &self,
         environment: &EnvironmentId,
         id: t3_contracts::provider_instance::ProviderInstanceId,
+        method: Option<t3_contracts::base_schemas::TrimmedNonEmptyString>,
     ) -> Result<String, ClientError> {
         use t3_contracts::{
             base_schemas::TrimmedNonEmptyString,
@@ -536,7 +538,7 @@ impl<P: Platform + Clone + 'static> FirstRun<P> {
         let started = endpoint
             .call::<WsProviderAuthStartRpc>(ProviderAuthStartInput {
                 instance_id: id.clone(),
-                method_id: Some(TrimmedNonEmptyString("chatgpt".into())),
+                method_id: Some(method.unwrap_or_else(|| TrimmedNonEmptyString("chatgpt".into()))),
                 return_url: None,
                 callback_mode: Some(ProviderAuthCallbackMode::Server),
             })

@@ -244,6 +244,14 @@ fn Providers(props: ProvidersFixture) -> impl IntoElement {
                 "type":"browser","id":"auth-interaction","url":"https://[invalid","requiresConsent":true
             }),
         ),
+        "managed" => {
+            let mut idle = auth("idle", Value::Null);
+            idle["methods"] = json!([
+                {"id":"chatgpt","name":"Sign in with ChatGPT","description":null,"type":"agent"},
+                {"id":"chatgpt-change-account","name":"Use a different ChatGPT account","description":null,"type":"agent"}
+            ]);
+            idle
+        }
         _ => auth("idle", Value::Null),
     };
     streams.insert("provider.auth.subscribe", initial);
@@ -1004,6 +1012,30 @@ fn managed_chatgpt_sign_in_uses_the_server_callback() {
     assert_eq!(
         calls(&mut app, &probe, "OpenUrl"),
         [json!("https://signin.test/consent")]
+    );
+}
+
+#[test]
+fn managed_chatgpt_sign_in_uses_the_chosen_method() {
+    let (mut app, probe) = scenario("managed");
+    app.wait_for("Installed.").unwrap();
+    app.press("role:combobox[Sign-in method]").unwrap();
+    app.press("role:option[Use a different ChatGPT account]")
+        .unwrap();
+    app.press("role:button[Continue with ChatGPT]").unwrap();
+    app.wait_until("sign-in started", nsh_testing::WAIT, |_| {
+        WIRE_LOGS
+            .lock()
+            .unwrap()
+            .get(&probe.0)
+            .is_some_and(|log| log.contains_key("OpenUrl"))
+    })
+    .unwrap();
+    assert_eq!(
+        calls(&mut app, &probe, "provider.auth.start"),
+        [json!({
+            "instanceId":"codex","methodId":"chatgpt-change-account","callbackMode":"server"
+        })]
     );
 }
 

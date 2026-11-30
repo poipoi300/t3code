@@ -121,7 +121,13 @@ pub(super) struct Services {
     chatgpt_handoff: BindHandoff,
     /// Owned by the settings route: a reconnect rebuilds the page under a sign-in.
     chatgpt: Rc<SignIn>,
-    managed_sign_in: Request<ProviderInstanceId, String>,
+    managed_sign_in: Request<
+        (
+            ProviderInstanceId,
+            Option<t3_contracts::base_schemas::TrimmedNonEmptyString>,
+        ),
+        String,
+    >,
     list_sessions: Request<AcpRegistryListSessionsInput, AcpRegistryListSessionsResult>,
     import_session: Request<AcpRegistryImportSessionInput, ThreadId>,
 }
@@ -240,9 +246,9 @@ impl Services {
             chatgpt_handoff: Rc::new(move |env, instance| {
                 Ok(Rc::new(chatgpt_handoff.chatgpt_handoff(env, instance)?) as Rc<dyn Handoff>)
             }),
-            managed_sign_in: Rc::new(move |env, instance| {
+            managed_sign_in: Rc::new(move |env, (instance, method)| {
                 let managed = managed_auth.clone();
-                async move { managed.sign_in_page(&env, instance).await }.boxed_local()
+                async move { managed.sign_in_page(&env, instance, method).await }.boxed_local()
             }),
             list_sessions: Rc::new(move |environment, input| {
                 let service = list_sessions.clone();
@@ -1750,7 +1756,7 @@ fn auth_row(
                                 if start.pending.get_untracked() { return; }
                                 start.pending.set(true);
                                 start.error.set(None);
-                                let future = (start.page.services.managed_sign_in)(start.env.clone(), start.target.instance_id.clone());
+                                let future = (start.page.services.managed_sign_in)(start.env.clone(), (start.target.instance_id.clone(), start.method.get_untracked()));
                                 let (start, opener) = (start.clone(), opener.clone());
                                 start.page.tasks.spawn(async move {
                                     match future.await {

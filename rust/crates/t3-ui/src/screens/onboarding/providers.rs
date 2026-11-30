@@ -561,7 +561,7 @@ fn codex_card<P: Platform + Clone + 'static>(
                                         .enable_provider(&env, &id, Some(CodexSetupMode::Managed))
                                         .await?;
                                 }
-                                service.sign_in_page(&env, id).await
+                                service.sign_in_page(&env, id, None).await
                             };
                             if let Ok(page) =
                                 futures::future::Abortable::new(setup, registration).await

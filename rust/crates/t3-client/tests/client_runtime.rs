@@ -1923,7 +1923,7 @@ fn local_codex_setup_installs_before_sign_in_and_ignores_other_flows() {
     let page = harness
         .run(async move {
             first_run
-                .sign_in_page(&id, ProviderInstanceId("codex".into()))
+                .sign_in_page(&id, ProviderInstanceId("codex".into()), None)
                 .await
         })
         .unwrap();
