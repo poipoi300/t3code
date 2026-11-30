@@ -4,6 +4,7 @@ use crate::{
     composition::ClientRuntime,
     platform::Platform,
     rpc::{RpcEndpoint, SessionEndpoint},
+    services::sessions::SessionBoundAction,
     types::ThreadKey,
 };
 use serde_json::{Value, json};
@@ -109,7 +110,7 @@ impl<P: Platform + Clone + 'static> McpAppRequests<P> {
         let server = server.as_str();
         match operation {
             AppOperation::CallTool { name, arguments } => {
-                let endpoint = self.endpoint()?;
+                let (binding, endpoint) = self.action_session()?;
                 let name = TrimmedNonEmptyString(name);
                 let tool = self.info(&endpoint, name.clone()).await?;
                 if !tool.callable {
@@ -121,8 +122,11 @@ impl<P: Platform + Clone + 'static> McpAppRequests<P> {
                         .filter(|title| !title.is_empty())
                         .unwrap_or_else(|| one_line(&name.0));
                     let args = serde_json::to_string_pretty(&arguments).map_err(failed)?;
-                    self.approve(confirm(format!("Allow {server} to run {title}?\n{args}")))
-                        .await?;
+                    self.approve(
+                        &binding,
+                        confirm(format!("Allow {server} to run {title}?\n{args}")),
+                    )
+                    .await?;
                 }
                 let arguments = serde_json::from_value(arguments).map_err(failed)?;
                 let result = self
@@ -143,16 +147,19 @@ impl<P: Platform + Clone + 'static> McpAppRequests<P> {
                 serde_json::to_value(self.read_resource(uri).await?).map_err(failed)
             }
             AppOperation::UpdateModelContext(context) => {
-                let endpoint = self.endpoint()?;
+                let (binding, endpoint) = self.action_session()?;
                 self.check(
                     &endpoint,
                     OrchestrationOperate,
                     "mcpApps.updateModelContext",
                 )?;
                 let payload = serde_json::to_string_pretty(&context).map_err(failed)?;
-                self.approve(confirm(format!(
-                    "Allow {server} to update this conversation's model context?\n{payload}"
-                )))
+                self.approve(
+                    &binding,
+                    confirm(format!(
+                        "Allow {server} to update this conversation's model context?\n{payload}"
+                    )),
+                )
                 .await?;
                 let content = context.get("content").and_then(Value::as_array).cloned();
                 let structured_content = context
@@ -176,14 +183,17 @@ impl<P: Platform + Clone + 'static> McpAppRequests<P> {
                 Ok(json!({}))
             }
             AppOperation::Message(text) => {
-                let endpoint = self.endpoint()?;
+                let (binding, endpoint) = self.action_session()?;
                 self.check(
                     &endpoint,
                     OrchestrationOperate,
                     "orchestration.dispatchCommand",
                 )?;
-                self.approve(confirm(format!("Send this message from {server}?\n{text}")))
-                    .await?;
+                self.approve(
+                    &binding,
+                    confirm(format!("Send this message from {server}?\n{text}")),
+                )
+                .await?;
                 self.check(
                     &endpoint,
                     OrchestrationOperate,
@@ -259,14 +269,31 @@ impl<P: Platform + Clone + 'static> McpAppRequests<P> {
         Ok(())
     }
 
+    fn action_session(
+        &self,
+    ) -> Result<(SessionBoundAction<ThreadKey>, SessionEndpoint), AppFailure> {
+        let binding = self
+            .runtime
+            .bind_action(&self.source.environment, self.source.clone())
+            .map_err(failed)?;
+        let endpoint = binding
+            .endpoint(&self.runtime, Some(&self.source))
+            .map_err(failed)?;
+        Ok((binding, endpoint))
+    }
+
     async fn approve(
         &self,
+        binding: &SessionBoundAction<ThreadKey>,
         answer: impl std::future::Future<Output = bool>,
     ) -> Result<(), AppFailure> {
         if !answer.await {
             return Err(refused("Declined by the user."));
         }
-        self.live()
+        self.live()?;
+        binding
+            .check(&self.runtime, Some(&self.source))
+            .map_err(|error| AppFailure::Refused(error.to_string()))
     }
 
     fn live(&self) -> Result<(), AppFailure> {

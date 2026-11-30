@@ -445,3 +445,52 @@ fn a_resource_response_after_navigation_is_discarded() {
         Some(Err(AppFailure::Refused(_)))
     ));
 }
+
+#[test]
+fn model_context_approval_refuses_a_replacement_session() {
+    let mut harness = Harness::new("env");
+    let runtime = setup(
+        &mut harness,
+        &["orchestration:read", "orchestration:operate"],
+    );
+    let client = app(&runtime, &GuestGeneration::default());
+    let (approve, answer) = futures::channel::oneshot::channel();
+    let prompted = Rc::new(std::cell::Cell::new(false));
+    let opened = prompted.clone();
+    let result = Rc::new(RefCell::new(None));
+    let output = result.clone();
+    harness.spawn(async move {
+        *output.borrow_mut() = Some(
+            client
+                .run(
+                    AppOperation::UpdateModelContext(json!({})),
+                    "vendor",
+                    |_| {
+                        opened.set(true);
+                        async move { answer.await.unwrap() }
+                    },
+                )
+                .await,
+        );
+    });
+    harness.settle();
+    assert!(prompted.get());
+    let id = environment("env");
+    let original = runtime.store().snapshot().environments[&id].session;
+    harness.run(runtime.reconnect(&id)).unwrap();
+    harness.settle();
+    assert_ne!(
+        runtime.store().snapshot().environments[&id].session,
+        original
+    );
+    grant(&runtime, &["orchestration:read", "orchestration:operate"]);
+    approve.send(true).unwrap();
+    harness.settle();
+    assert_eq!(
+        result.borrow_mut().take(),
+        Some(Err(AppFailure::Refused(
+            t3_client::ClientError::SessionChanged.to_string()
+        )))
+    );
+    assert!(calls(&harness, "mcpApps.updateModelContext").is_empty());
+}
