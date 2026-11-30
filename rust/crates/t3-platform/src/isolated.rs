@@ -615,7 +615,8 @@ fn end_at_once() -> ! {
 fn restrict(limits: Limits) -> bool {
     use nix::sys::resource::{Resource, getrlimit, setrlimit};
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // `nix` has `prctl` on Linux only.
+    #[cfg(target_os = "linux")]
     let _ = nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGKILL);
     limits.memory_bytes.is_some_and(|extra| {
         let bytes = address_space_now().unwrap_or(0).saturating_add(extra);
