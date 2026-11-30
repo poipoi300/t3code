@@ -5,6 +5,7 @@ use crate::{
     optimistic::{ProjectionKey, ThreadLifecycleAction, ThreadLifecycleIntent, ViewChange},
     platform::Platform,
     rpc::{RpcCallError, RpcEndpoint, RpcMethod, SessionEndpoint},
+    thread_views::threads::archived::current_live_shell,
     types::{EnvironmentId, ThreadKey},
 };
 use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::LocalBoxStream};
@@ -51,10 +52,15 @@ struct Queue {
     queue: OperationQueue<Intent>,
     progress: RefCell<StoreProgress>,
 }
+struct ArchivedCacheEntry {
+    session: u64,
+    snapshot: Rc<OrchestrationV2ArchivedShellSnapshot>,
+}
+
 #[derive(Default)]
 pub struct ActionState {
     queues: RefCell<BTreeMap<EnvironmentId, Rc<Queue>>>,
-    archived: RefCell<BTreeMap<EnvironmentId, Rc<OrchestrationV2ArchivedShellSnapshot>>>,
+    archived: RefCell<BTreeMap<EnvironmentId, ArchivedCacheEntry>>,
     listeners: RefCell<Vec<futures::channel::mpsc::UnboundedSender<()>>>,
 }
 impl ActionState {
@@ -188,6 +194,7 @@ impl Intent {
 struct RecordedEndpoint {
     endpoint: SessionEndpoint,
     failure: Rc<RefCell<Option<ClientError>>>,
+    still_valid: Option<Box<dyn Fn() -> bool>>,
 }
 impl RpcEndpoint for RecordedEndpoint {
     fn destination(&self) -> Option<EnvironmentId> {
@@ -212,6 +219,11 @@ impl RpcEndpoint for RecordedEndpoint {
     where
         M::Output: 'static,
     {
+        if self.still_valid.as_ref().is_some_and(|valid| !valid()) {
+            *self.failure.borrow_mut() = Some(ClientError::Cancelled);
+            return futures::future::ready(Err(RpcCallError::NotSent(ClientError::Cancelled)))
+                .boxed_local();
+        }
         let request = self.endpoint.command::<M>(input);
         async move {
             let result = request.await;
@@ -274,14 +286,20 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
         environment: &EnvironmentId,
     ) -> Option<Rc<OrchestrationV2ArchivedShellSnapshot>> {
         if let Some(lease) = self.runtime.mounted_archived_snapshot(environment) {
-            return lease.resource().snapshot().value;
+            return lease
+                .resource()
+                .settled_snapshot_for_session(self.runtime.automation_session(environment))
+                .value;
         }
+        let session = self.session_generation(environment)?;
+        self.runtime.automation_session(environment)?;
         self.state
             .actions
             .archived
             .borrow()
             .get(environment)
-            .cloned()
+            .filter(|entry| entry.session == session)
+            .map(|entry| entry.snapshot.clone())
     }
 
     pub(super) async fn refresh_archived_shell(&self, environment: &EnvironmentId, sequence: u64) {
@@ -297,26 +315,35 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
         let Ok(endpoint) = self.endpoint(environment) else {
             return;
         };
-        let session = self.session_generation(environment);
+        let Some(session) = self.session_generation(environment) else {
+            return;
+        };
+        self.state.actions.archived.borrow_mut().remove(environment);
         match endpoint
             .call::<WsOrchestrationV2GetArchivedShellSnapshotRpc>(Empty {})
             .await
         {
             Ok(shell)
-                if session == self.session_generation(environment)
+                if Some(session) == self.session_generation(environment)
                     && shell.snapshot_sequence >= sequence =>
             {
                 let mut entries = self.state.actions.archived.borrow_mut();
-                if entries
-                    .get(environment)
-                    .is_none_or(|prior| prior.snapshot_sequence <= shell.snapshot_sequence)
-                {
-                    entries.insert(environment.clone(), Rc::new(shell));
+                if entries.get(environment).is_none_or(|prior| {
+                    prior.session != session
+                        || prior.snapshot.snapshot_sequence <= shell.snapshot_sequence
+                }) {
+                    entries.insert(
+                        environment.clone(),
+                        ArchivedCacheEntry {
+                            session,
+                            snapshot: Rc::new(shell),
+                        },
+                    );
                     drop(entries);
                     self.state.actions.notify();
                 }
             }
-            Err(error) => self.remember_unsupported(environment, METHOD, session, &error),
+            Err(error) => self.remember_unsupported(environment, METHOD, Some(session), &error),
             _ => {}
         }
     }
@@ -333,17 +360,28 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
     }
 
     fn archived_thread_shell(&self, key: &ThreadKey) -> Option<Rc<OrchestrationV2ThreadShell>> {
-        let archived = self.archived_shell(&key.environment)?;
-        if self.shell(&key.environment).is_some_and(|shell| {
-            shell.snapshot_sequence >= archived.snapshot_sequence
-                && shell.threads.iter().any(|row| row.id == key.thread)
-        }) {
+        let lease = self.runtime.mounted_archived_snapshot(&key.environment)?;
+        let archived = lease
+            .resource()
+            .settled_snapshot_for_session(self.runtime.automation_session(&key.environment))
+            .value?;
+        let store = self.runtime.store().snapshot();
+        let state = &store.environments.get(&key.environment)?.shell;
+        let shell = current_live_shell(state)?;
+        if shell.threads.iter().any(|row| row.id == key.thread)
+            || state
+                .removed_at
+                .get(&key.thread)
+                .is_some_and(|&sequence| sequence > archived.snapshot_sequence)
+        {
             return None;
         }
         archived
             .threads
             .iter()
-            .find(|row| row.id == key.thread)
+            .find(|row| {
+                row.id == key.thread && row.archived_at.is_some() && row.deleted_at.is_none()
+            })
             .cloned()
             .map(Rc::new)
     }
@@ -993,6 +1031,16 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
             let generation = service.runtime.store().snapshot().environments.get(&key.environment).map(|e| e.shell.generation).ok_or(ClientError::Disconnected)?;
             let undo = service.begin_thread_undo(&key,&action,&row,notices);
             let runtime = deletion.as_ref().map(|_| service.runtime.clone());
+            let still_valid = from_archive.then(|| {
+                let service = service.clone();
+                let key = key.clone();
+                let archived_at = row.archived_at.clone();
+                Box::new(move || {
+                    session == service.session_generation(&key.environment)
+                        && service.archived_thread_shell(&key)
+                            .is_some_and(|current| current.archived_at == archived_at)
+                }) as Box<dyn Fn() -> bool>
+            });
             let delivery = async move {
                 let intent = Intent { key: key.clone(), action:action.clone(), now: WireDateTime(crate::time::iso_from_epoch_ms(service.platform.now_epoch_ms())), now_ms: service.platform.now_epoch_ms() };
                 let queue = service.queue(&key.environment);
@@ -1000,7 +1048,7 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
                     ViewChange { apply: intent.clone(), revert: intent }).await.map_err(operation_error)?;
                 service.state.actions.notify();
                 let failure = Rc::new(RefCell::new(None));
-                let recorded = RecordedEndpoint { endpoint: endpoint.clone(), failure: failure.clone() };
+                let recorded = RecordedEndpoint { endpoint: endpoint.clone(), failure: failure.clone(), still_valid };
                 let result = queue.queue.dispatch(&service.platform, &recorded, &id).await;
                 service.state.actions.notify();
                 if let Some(error) = failure.borrow_mut().take() { service.remember_unsupported(&key.environment,"orchestration.dispatchCommand",session,&error); return Err(error); }

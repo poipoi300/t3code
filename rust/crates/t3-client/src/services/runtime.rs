@@ -105,6 +105,12 @@ impl Services {
             .or_insert_with(|| ServerConfigService::new(environment))
             .clone()
     }
+    pub(crate) fn ensure_session(&self, environment: &EnvironmentId, generation: Generation) {
+        if self.inner.borrow().sessions.get(environment) != Some(&generation) {
+            self.begin_session(environment.clone(), generation);
+        }
+    }
+
     pub fn begin_session(&self, environment: EnvironmentId, generation: Generation) {
         {
             let mut inner = self.inner.borrow_mut();

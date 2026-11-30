@@ -138,6 +138,7 @@ struct Inner<T> {
     session: Generation,
     request: u64,
     answered_at: Option<u64>,
+    value_session: Option<Generation>,
     idle_at: Option<u64>,
     readers: usize,
     dirty: bool,
@@ -172,6 +173,7 @@ impl<T> Resource<T> {
                 session,
                 request: 0,
                 answered_at: None,
+                value_session: None,
                 idle_at: None,
                 readers: 0,
                 dirty: false,
@@ -192,6 +194,34 @@ impl<T> Resource<T> {
             revision: inner.state.revision,
         }
     }
+    /// Reads an answer only if it belongs to the active session. The normal snapshot may retain
+    /// cached data for callers that can display it after a disconnect or refresh.
+    pub fn snapshot_for_session(&self, session: Option<Generation>) -> QueryState<Rc<T>> {
+        let mut snapshot = self.snapshot();
+        let inner = self.inner.borrow();
+        if session.is_some() && session != Some(inner.session) {
+            snapshot.error = None;
+        }
+        if inner.closed
+            || session != Some(inner.session)
+            || session != inner.value_session
+            || snapshot.error.is_some()
+        {
+            snapshot.value = None;
+        }
+        snapshot
+    }
+
+    pub fn settled_snapshot_for_session(&self, session: Option<Generation>) -> QueryState<Rc<T>> {
+        let mut snapshot = self.snapshot_for_session(session);
+        if self.is_dirty() || snapshot.loading {
+            snapshot.value = None;
+            snapshot.error = None;
+            snapshot.loading = true;
+        }
+        snapshot
+    }
+
     fn change(&self, update: impl FnOnce(&mut Inner<T>)) {
         let wake = {
             let mut inner = self.inner.borrow_mut();
@@ -429,6 +459,7 @@ impl<T: PartialEq> Resource<T> {
             if inner.state.value.as_deref() != Some(&value) {
                 inner.state.value = Some(Rc::new(value));
             }
+            inner.value_session = Some(token.session);
             inner.state.loading = at.is_none();
             inner.state.error = None;
             if let Some(at) = at {

@@ -1,15 +1,16 @@
 use crate::{
     ClientStore,
     services::settings::{hidden_thread_tags, service::SettingsScopeView},
+    state::shell::ShellState,
     thread_views::tag_filter::{FilterEnvironment, FilterThread, hidden_keys},
-    types::{EnvironmentId, QueryState, ThreadKey},
+    types::{EnvironmentId, QueryState, SyncStatus, ThreadKey},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
 };
 use t3_contracts::orchestration_v2::{
-    OrchestrationV2ArchivedShellSnapshot, OrchestrationV2ThreadShell,
+    OrchestrationV2ArchivedShellSnapshot, OrchestrationV2ShellSnapshot, OrchestrationV2ThreadShell,
 };
 pub fn make_archived_threads_environment_key(ids: &[EnvironmentId]) -> String {
     let mut ids = ids.to_vec();
@@ -28,6 +29,13 @@ pub fn parse_archived_threads_environment_key(key: &str) -> Vec<EnvironmentId> {
             .collect()
     }
 }
+pub(crate) fn current_live_shell(state: &ShellState) -> Option<&OrchestrationV2ShellSnapshot> {
+    state
+        .snapshot
+        .as_deref()
+        .filter(|_| state.status == SyncStatus::Live)
+}
+
 pub struct ArchivedEnvironment<'a> {
     pub id: &'a EnvironmentId,
     pub query: &'a QueryState<Rc<OrchestrationV2ArchivedShellSnapshot>>,
@@ -35,7 +43,7 @@ pub struct ArchivedEnvironment<'a> {
 }
 pub struct ArchivedThreadSnapshots {
     pub snapshots: Vec<(EnvironmentId, Rc<OrchestrationV2ArchivedShellSnapshot>)>,
-    pub error: Option<&'static str>,
+    pub error: Option<String>,
     pub is_loading: bool,
 }
 pub fn archived_thread_snapshots(
@@ -48,7 +56,7 @@ pub fn archived_thread_snapshots(
         .iter()
         .map(|e| FilterEnvironment {
             environment: e.id,
-            threads: e.query.value.as_ref().map_or_else(Vec::new, |s| {
+            threads: archived_answer(e.query).map_or_else(Vec::new, |s| {
                 s.threads.iter().map(FilterThread::from).collect()
             }),
             hidden_tags: e.hidden_tags,
@@ -57,14 +65,11 @@ pub fn archived_thread_snapshots(
     let hidden = hidden_keys(&filters, already_hidden, live, hiding_anywhere);
     ArchivedThreadSnapshots {
         is_loading: environments.iter().any(|e| e.query.loading),
-        error: environments
-            .iter()
-            .any(|e| e.query.error.is_some())
-            .then_some("Failed to load archived threads."),
+        error: environments.iter().find_map(|e| e.query.error.clone()),
         snapshots: environments
             .iter()
             .filter_map(|e| {
-                let snapshot = e.query.value.as_ref()?;
+                let snapshot = archived_answer(e.query)?;
                 if !snapshot.threads.iter().any(|t| {
                     hidden.contains(&ThreadKey {
                         environment: e.id.clone(),
@@ -86,6 +91,13 @@ pub fn archived_thread_snapshots(
     }
 }
 
+fn archived_answer<T>(query: &QueryState<Rc<T>>) -> Option<&Rc<T>> {
+    if query.loading || query.error.is_some() {
+        return None;
+    }
+    query.value.as_ref()
+}
+
 #[derive(Clone, PartialEq)]
 pub struct ArchivedGroup {
     pub title: String,
@@ -96,7 +108,7 @@ pub struct ArchivedGroup {
 pub struct ArchivedSettings {
     pub groups: Vec<ArchivedGroup>,
     pub loading: bool,
-    pub error: Option<&'static str>,
+    pub error: Option<String>,
     pub multiple_environments: bool,
 }
 
@@ -126,13 +138,9 @@ pub fn archived_groups(
             .environments
             .iter()
             .map(|(id, state)| {
-                let threads = state
-                    .shell
-                    .snapshot
-                    .as_ref()
-                    .map_or_else(Vec::new, |shell| {
-                        shell.threads.iter().map(FilterThread::from).collect()
-                    });
+                let threads = current_live_shell(&state.shell).map_or_else(Vec::new, |shell| {
+                    shell.threads.iter().map(FilterThread::from).collect()
+                });
                 FilterEnvironment {
                     environment: id,
                     threads,
@@ -162,9 +170,29 @@ pub fn archived_groups(
         .collect();
     let archived = archived_thread_snapshots(&queries, &hidden, &live, !tags.is_empty());
     let mut rows_by_project = BTreeMap::<_, Vec<_>>::new();
+    let mut waiting_for_shell = false;
     for (environment, shell) in &archived.snapshots {
+        if shell.threads.is_empty() {
+            continue;
+        }
+        let Some(live) = snapshot
+            .environments
+            .get(environment)
+            .and_then(|state| current_live_shell(&state.shell))
+        else {
+            waiting_for_shell = true;
+            continue;
+        };
+        let active: BTreeSet<_> = if live.snapshot_sequence >= shell.snapshot_sequence {
+            live.threads.iter().map(|row| &row.id).collect()
+        } else {
+            BTreeSet::new()
+        };
         for row in &shell.threads {
-            if view.scope.contains_project(environment, &row.project_id) {
+            if row.deleted_at.is_none()
+                && !active.contains(&row.id)
+                && view.scope.contains_project(environment, &row.project_id)
+            {
                 rows_by_project
                     .entry((environment, &row.project_id))
                     .or_default()
@@ -239,7 +267,7 @@ pub fn archived_groups(
     }
     ArchivedSettings {
         groups,
-        loading: archived.is_loading,
+        loading: archived.is_loading || waiting_for_shell,
         error: archived.error,
         multiple_environments: multiple_machines,
     }

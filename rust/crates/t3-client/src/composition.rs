@@ -34,6 +34,7 @@ use crate::{
             CommandOutputCell, CommandOutputShared, SettledCache, drive_command_output,
         },
         resources::{Resource, ResourcePolicy},
+        runtime::Services,
         sessions::{
             EnvironmentStream, QueryConnection, QueryConnectionPhase, ServiceSession, drive_query,
         },
@@ -195,6 +196,7 @@ struct Inner<P: Platform + Clone + 'static> {
     listeners: RefCell<Vec<mpsc::UnboundedSender<()>>>,
     /// `message_changes` subscribers.
     message_listeners: Rc<RefCell<Vec<mpsc::UnboundedSender<()>>>>,
+    commands: Services,
     /// Mounted queries by identity, so every reader of one query shares one driver.
     queries: RefCell<BTreeMap<String, std::rc::Weak<dyn std::any::Any>>>,
     /// Serializes changes to the saved environments (pair, restore, reconnect, remove) so they
@@ -448,6 +450,7 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                 threads: RefCell::new(BTreeMap::new()),
                 listeners: RefCell::new(Vec::new()),
                 message_listeners: Rc::default(),
+                commands: Services::default(),
                 queries: RefCell::new(BTreeMap::new()),
                 registry: Mutex::new(()),
                 thread_operations: Rc::default(),
@@ -1740,6 +1743,7 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         if let Some(finished) = removed.and_then(shut_down) {
             let _ = finished.await;
         }
+        self.inner.commands.remove_environment(environment);
         self.inner.store.remove_environment(environment);
         self.inner.thread_operations.forget_environment(environment);
         self.notify();
@@ -1903,6 +1907,7 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                 self.inner.store.clone(),
                 client.clone(),
                 send.clone(),
+                self.inner.commands.clone(),
             )),
         ];
         let replaced = {
@@ -1944,13 +1949,14 @@ fn notify_all(listeners: &RefCell<Vec<mpsc::UnboundedSender<()>>>) {
         .retain(|listener| listener.unbounded_send(()).is_ok());
 }
 
-/// Binds message delivery to each new session of `client`, and unbinds it while there is none.
+/// Binds command scheduling and message delivery to each session of `client`.
 /// Uploads go to that session's own HTTP address, whatever the route (TypeScript resolves them
 /// against the prepared connection at transfer time).
 fn bind_sessions<P: Platform + 'static>(
     store: ClientStore,
     client: ConnectedClient,
     send: SendService<P, SessionEndpoint>,
+    commands: Services,
 ) -> LocalBoxFuture<'static, ()> {
     // Holds the client until the composition root aborts this task (removal, replacement, drop).
     async move {
@@ -1965,6 +1971,7 @@ fn bind_sessions<P: Platform + 'static>(
                 .and_then(|state| Some((state.session, state.config.clone()?, client.session()?)));
             match current {
                 Some((generation, config, endpoint)) if bound != Some(generation) => {
+                    commands.ensure_session(&environment, generation);
                     let connected = match client.http_base_url().filter(|base| !base.is_empty()) {
                         Some(base) => send.connect_with_upload_base(
                             generation,
@@ -1979,6 +1986,7 @@ fn bind_sessions<P: Platform + 'static>(
                     }
                 }
                 None if bound.is_some() => {
+                    commands.disconnect(&environment);
                     send.disconnect();
                     bound = None;
                 }

@@ -58,6 +58,26 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         )
     }
 
+    pub fn live_scheduled_tasks(
+        &self,
+        environment: &EnvironmentId,
+    ) -> Option<Rc<ScheduledTaskListResult>> {
+        self.mounted_query::<ScheduledTaskListResult>(&query_identity::<
+            WsScheduledTasksSubscribeRpc,
+        >(
+            environment, &ScheduledTaskListInput {}
+        ))?
+        .resource()
+        .snapshot_for_session(self.automation_session(environment))
+        .value
+    }
+
+    pub fn automation_session(&self, environment: &EnvironmentId) -> Option<Generation> {
+        let client = self.client(environment)?;
+        client.session()?;
+        Some(client.state().generation)
+    }
+
     pub fn can_manage_scheduled_tasks(&self, environment: &EnvironmentId) -> bool {
         self.client(environment)
             .and_then(|client| client.session())
@@ -72,32 +92,59 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
     ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
         let client = self.clone();
         async move {
-            let endpoint = client
-                .client(&environment)
-                .and_then(|client| client.session())
-                .ok_or(ClientError::Disconnected)?;
+            let endpoint = Rc::new(
+                client
+                    .client(&environment)
+                    .and_then(|client| client.session())
+                    .ok_or(ClientError::Disconnected)?,
+            );
+            let generation = client
+                .store()
+                .snapshot()
+                .environments
+                .get(&environment)
+                .ok_or(ClientError::Disconnected)?
+                .session;
+            let commands = &client.inner.commands;
+            commands.ensure_session(&environment, generation);
             match action {
-                ScheduledTaskAction::Save(input) => endpoint
-                    .command::<WsScheduledTasksUpsertRpc>(*input)
+                ScheduledTaskAction::Save(input) => {
+                    run_command::<WsScheduledTasksUpsertRpc>(
+                        commands,
+                        environment,
+                        endpoint,
+                        *input,
+                    )
                     .await
-                    .map(|_| ()),
-                ScheduledTaskAction::SetEnabled { id, enabled } => endpoint
-                    .command::<WsScheduledTasksSetEnabledRpc>(ScheduledTaskSetEnabledInput {
-                        id,
-                        enabled,
-                    })
+                }
+                ScheduledTaskAction::SetEnabled { id, enabled } => {
+                    run_command::<WsScheduledTasksSetEnabledRpc>(
+                        commands,
+                        environment,
+                        endpoint,
+                        ScheduledTaskSetEnabledInput { id, enabled },
+                    )
                     .await
-                    .map(|_| ()),
-                ScheduledTaskAction::RunNow(id) => endpoint
-                    .command::<WsScheduledTasksRunNowRpc>(ScheduledTaskDeleteInput { id })
+                }
+                ScheduledTaskAction::RunNow(id) => {
+                    run_command::<WsScheduledTasksRunNowRpc>(
+                        commands,
+                        environment,
+                        endpoint,
+                        ScheduledTaskDeleteInput { id },
+                    )
                     .await
-                    .map(|_| ()),
-                ScheduledTaskAction::Delete(id) => endpoint
-                    .command::<WsScheduledTasksDeleteRpc>(ScheduledTaskDeleteInput { id })
+                }
+                ScheduledTaskAction::Delete(id) => {
+                    run_command::<WsScheduledTasksDeleteRpc>(
+                        commands,
+                        environment,
+                        endpoint,
+                        ScheduledTaskDeleteInput { id },
+                    )
                     .await
-                    .map(|_| ()),
+                }
             }
-            .map_err(crate::rpc::RpcCallError::into_client_error)
         }
         .boxed_local()
     }
@@ -121,6 +168,28 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
             WsOrchestrationV2GetArchivedShellSnapshotRpc,
         >(environment, &Empty {}))
     }
+}
+
+async fn run_command<M: t3_contracts::rpc::RpcMethod + 'static>(
+    commands: &Services,
+    environment: EnvironmentId,
+    endpoint: Rc<SessionEndpoint>,
+    input: M::Payload,
+) -> Result<(), ClientError>
+where
+    M::Payload: 'static,
+    M::Success: 'static,
+{
+    commands
+        .command::<M, _>(environment, endpoint, input)?
+        .await
+        .map(|_| ())
+        .map_err(|error| {
+            Rc::try_unwrap(error).unwrap_or_else(|error| ClientError::Rejected {
+                message: error.to_string(),
+                detail: None,
+            })
+        })
 }
 
 pub fn scheduled_task_link(search: &str) -> Option<(Option<EnvironmentId>, ScheduledTaskId)> {
