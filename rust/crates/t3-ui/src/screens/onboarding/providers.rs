@@ -141,9 +141,8 @@ pub(super) fn section<P: Platform + Clone + 'static>(
     });
     effect(move || {
         let s = state.get();
-        let card = s.card.get();
-        s.chatgpt
-            .keep_only(card.map(|card| (s.id.clone(), card)).as_ref());
+        // Another card ends a CLI sign-in under way.
+        s.card.get();
         if let Some(handle) = s.cancel_sign_in.take() {
             handle.abort();
         }
@@ -403,7 +402,7 @@ fn handoff_controls<P: Platform + Clone + 'static>(
             // Bound as the dialog opens: its choice is refused after a reconnect.
             let bound = std::cell::RefCell::new(Some(bind()));
             let (picked, key) = (chatgpt.clone(), key.clone());
-            chatgpt.pick_account(accounts.clone(), move |method| {
+            chatgpt.pick_account(key.clone(), accounts.clone(), move |method| {
                 if let Some(bound) = bound.take() {
                     picked.start(key.clone(), bound, method, !managed);
                 }
@@ -453,6 +452,19 @@ fn codex_card<P: Platform + Clone + 'static>(
     let can_manage = s.client.first_run().can_manage(&s.id);
     let can_operate = s.client.terminals().can_operate(&s.id);
     let mut body = view();
+    // The open card is the view of its provider's ChatGPT sign-in. As TS, a provider being
+    // checked keeps it open.
+    if let (Some(cfg), Some(card)) = (cfg, &card)
+        && logic::codex_card_provider(
+            Some(&cfg.providers.0),
+            Some(&card.0),
+            None,
+            Some(&cfg.settings),
+        )
+        .is_some()
+    {
+        s.chatgpt.hold((s.id.clone(), card.clone()));
+    }
     if let Some(cfg) = cfg
         && let Some(p) = cfg.providers.0.iter().find(|p| {
             Some(&p.instance_id) == card.as_ref()

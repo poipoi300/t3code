@@ -356,18 +356,9 @@ pub fn screen() -> AnyElement {
             move |setup| setup.map(|setup| setup_terminal_dialog(page.clone(), setup)),
         )
     });
-    let picker = page.as_ref().map(|page| {
-        let chatgpt = page.services.chatgpt.clone();
-        let selected = page.selected;
-        effect(move || {
-            // Choosing another provider leaves the card of a sign-in under way. A machine
-            // that is briefly gone is not a choice: the sign-in reports that itself.
-            if let (Some(env), Some(id)) = (environment.get(), selected.get()) {
-                chatgpt.keep_only(Some(&(env, id)));
-            }
-        });
-        account_picker(page.services.chatgpt.clone())
-    });
+    let picker = page
+        .as_ref()
+        .map(|page| account_picker(page.services.chatgpt.clone()));
     settings_page_container(
         view()
             .child(region(
@@ -590,6 +581,10 @@ fn environment_panel(
                         "No providers configured."
                     });
                 };
+                // These details are the view a ChatGPT sign-in of this provider belongs to.
+                page.services
+                    .chatgpt
+                    .hold((environment.id.clone(), id.clone()));
                 let row_id = id.clone();
                 let row = computed(move || {
                     rows.with(|rows| rows.iter().find(|row| row.id == row_id).cloned())
@@ -1735,7 +1730,8 @@ fn auth_row(
                         }
                         return buttons;
                     }
-                    if let Some(methods) = state.as_ref().and_then(|s| s.methods.as_ref()).filter(|methods| methods.len() > 1) {
+                    // As TS, a handed-off row picks the method with its buttons and account picker.
+                    if !handed_off && let Some(methods) = state.as_ref().and_then(|s| s.methods.as_ref()).filter(|methods| methods.len() > 1) {
                         let method = account.method;
                         let mut props = SelectProps::new("Sign-in method");
                         let mut items = vec![SelectItem::new("", t("Provider default"))];
@@ -1829,13 +1825,14 @@ fn handoff_actions(
     let connect = {
         let start = start.clone();
         move || {
-            if !saved {
+            // Changing the account asks which one even with none saved.
+            if !signed_in && !saved {
                 return start("chatgpt");
             }
             // Bound as the dialog opens: its choice is refused after a reconnect.
             let bound = std::cell::RefCell::new(Some(bind()));
             let (picked, key) = (chatgpt.clone(), key.clone());
-            chatgpt.pick_account(accounts.clone(), move |method| {
+            chatgpt.pick_account(key.clone(), accounts.clone(), move |method| {
                 if let Some(bound) = bound.take() {
                     picked.start(key.clone(), bound, method, false);
                 }

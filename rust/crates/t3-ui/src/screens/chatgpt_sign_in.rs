@@ -1,6 +1,8 @@
 //! The managed ChatGPT handoff and account picker as Providers settings and onboarding show them
 //! (`CodexSetupSection.tsx`, `ChatGptAccountPicker.tsx`). A screen owns one [`SignIn`], so a
-//! sign-in outlives the rows that redraw around it and ends with the screen.
+//! sign-in outlives the rows that redraw around it. It belongs to the (machine, provider) view
+//! that started it ([`SignIn::hold`]) and ends when that view goes, as unmounting the keyed
+//! `CodexSetupSection` does in TypeScript.
 
 use std::{
     cell::{Cell, RefCell},
@@ -54,6 +56,8 @@ pub(crate) trait Handoff {
     ) -> Outcome<ChatGptTransfer>;
     fn link(self: Rc<Self>, transfer: Rc<ChatGptTransfer>) -> Outcome;
     fn cancel_install(self: Rc<Self>, operation: TrimmedNonEmptyString) -> Outcome;
+    /// Fails once a computer's session is no longer the one the sign-in started on.
+    fn check(&self) -> Result<(), ClientError>;
 }
 
 impl<P: Platform + Clone + 'static> Handoff for ChatGptHandoff<P> {
@@ -71,6 +75,9 @@ impl<P: Platform + Clone + 'static> Handoff for ChatGptHandoff<P> {
     }
     fn cancel_install(self: Rc<Self>, operation: TrimmedNonEmptyString) -> Outcome {
         async move { ChatGptHandoff::cancel_install(&self, operation).await }.boxed_local()
+    }
+    fn check(&self) -> Result<(), ClientError> {
+        ChatGptHandoff::check(self)
     }
 }
 
@@ -95,10 +102,13 @@ struct Attempt {
     handoff: Rc<dyn Handoff>,
     abort: AbortHandle,
     transfer: Option<Rc<ChatGptTransfer>>,
+    /// The import's reply was lost, which has been said.
+    lost: bool,
 }
 
 #[derive(Clone)]
 struct Picker {
+    key: Key,
     accounts: Vec<(String, String)>,
     select: Rc<dyn Fn(String)>,
 }
@@ -110,6 +120,10 @@ pub(crate) struct SignIn {
     stage: Signal<Stage>,
     error: Signal<Option<String>>,
     attempt: RefCell<Option<Attempt>>,
+    /// Counts ends. A task still running after one writes nothing here.
+    serial: Cell<u64>,
+    /// The key of every mounted view of a sign-in.
+    views: RefCell<Vec<Key>>,
     /// The auth method this attempt asked for, naming the account to continue with.
     method: RefCell<String>,
     opened: Cell<bool>,
@@ -136,6 +150,8 @@ impl SignIn {
             stage: signal(Stage::Idle),
             error: signal(None),
             attempt: RefCell::new(None),
+            serial: Cell::new(0),
+            views: RefCell::default(),
             method: RefCell::default(),
             opened: Cell::new(false),
             picker: signal(None),
@@ -152,17 +168,61 @@ impl SignIn {
         }
     }
 
-    /// Ends a sign-in that belongs to anything but `key`, as leaving its card does.
-    pub(crate) fn keep_only(&self, key: Option<&Key>) {
-        if self.key.get_untracked().as_ref() != key {
-            self.reset();
-        }
+    /// Call where a view of `key`'s sign-in is built: a provider's settings details, an open
+    /// welcome card. The sign-in and account picker of `key` end when its last view goes,
+    /// whatever took it: another machine or provider, a closed card, a dropped connection.
+    pub(crate) fn hold(self: &Rc<Self>, key: Key) {
+        self.views.borrow_mut().push(key.clone());
+        let this = self.clone();
+        cleanup(move || {
+            {
+                let mut views = this.views.borrow_mut();
+                if let Some(index) = views.iter().position(|view| *view == key) {
+                    views.swap_remove(index);
+                }
+            }
+            // A redraw disposes the old view before it builds the next, so look after both.
+            let after = this.clone();
+            this.tasks.spawn(async move { after.leave(&key) });
+        });
     }
 
-    pub(crate) fn reset(&self) {
+    /// Ends what belongs to `key` if no view shows it any more.
+    fn leave(&self, key: &Key) {
+        if self.views.borrow().contains(key) {
+            return;
+        }
+        let signing = self.key.get_untracked().as_ref() == Some(key);
+        let picking = self.picker_open.get_untracked()
+            && self
+                .picker
+                .get_untracked()
+                .is_some_and(|picker| picker.0.key == *key);
+        if !signing && !picking {
+            return;
+        }
+        if signing {
+            let attempt = self.attempt.borrow().clone();
+            if self.stage.get_untracked() == Stage::Linking {
+                // The import is on its way: it runs on, to report how it went.
+                self.attempt.take();
+            } else if let Some(attempt) = attempt
+                && !attempt.lost
+                && let Err(error) = attempt.handoff.check()
+            {
+                // A machine that drops takes its view along: say why the sign-in ended.
+                notify(&error);
+            }
+        }
+        self.reset();
+    }
+
+    fn reset(&self) {
+        self.serial.set(self.serial.get() + 1);
         if let Some(attempt) = self.attempt.take() {
             attempt.abort.abort();
         }
+        self.picker_open.set(false);
         self.key.set(None);
         self.stage.set(Stage::Idle);
         self.error.set(None);
@@ -198,6 +258,7 @@ impl SignIn {
             handoff: handoff.clone(),
             abort,
             transfer: None,
+            lost: false,
         }));
         let this = self.clone();
         let progress = this.clone();
@@ -243,15 +304,27 @@ impl SignIn {
         else {
             return;
         };
+        let serial = self.serial.get();
         self.error.set(None);
         self.stage.set(Stage::Linking);
-        match handoff.link(transfer).await {
+        let linked = handoff.link(transfer).await;
+        if self.serial.get() != serial {
+            // The view left meanwhile: only the notices that need no row are left to give.
+            if let Err(error) = linked {
+                notify(&error);
+            }
+            return;
+        }
+        match linked {
             Ok(()) => {
                 self.attempt.take();
                 self.stage.set(Stage::Linked);
             }
             Err(ClientError::SessionChanged) => self.fail(ClientError::SessionChanged),
             Err(error) => {
+                if let Some(attempt) = self.attempt.borrow_mut().as_mut() {
+                    attempt.lost = matches!(error, ClientError::DeliveryUnknown);
+                }
                 self.report(error);
                 self.stage.set(Stage::NotLinked);
             }
@@ -277,7 +350,7 @@ impl SignIn {
         });
     }
 
-    pub(crate) fn cancel(&self) {
+    pub(crate) fn cancel(self: &Rc<Self>) {
         let install = match self.stage.get_untracked() {
             Stage::Installing(state) if installing(&state) => state.operation_id.clone(),
             _ => None,
@@ -288,18 +361,21 @@ impl SignIn {
         };
         attempt.abort.abort();
         self.reset();
-        if let Some(operation) = install {
+        if let (Some(operation), Some(key)) = (install, key) {
             let stopped = attempt.handoff.cancel_install(operation);
-            let (shown, error_signal) = (self.key, self.error);
+            let (this, serial) = (self.clone(), self.serial.get());
             self.tasks.spawn(async move {
-                if let Err(error) = stopped.await
-                    && !crate::ui::toast::report_session_refusal(&error)
-                {
-                    if matches!(error, ClientError::DeliveryUnknown) {
-                        crate::ui::toast::show_unknown_delivery();
-                    }
-                    shown.set(key);
-                    error_signal.set(Some(error.to_string()));
+                let Err(error) = stopped.await else {
+                    return;
+                };
+                if notify(&error) {
+                    return;
+                }
+                // The row gets it only if nothing has started or ended since, and still shows.
+                let shown = this.views.borrow().contains(&key);
+                if shown && this.serial.get() == serial {
+                    this.key.set(Some(key));
+                    this.error.set(Some(error.to_string()));
                 }
             });
         }
@@ -313,14 +389,8 @@ impl SignIn {
     }
 
     fn report(&self, error: ClientError) {
-        if crate::ui::toast::report_session_refusal(&error) {
-            self.error.set(None);
-            return;
-        }
-        if matches!(error, ClientError::DeliveryUnknown) {
-            crate::ui::toast::show_unknown_delivery();
-        }
-        self.error.set(Some(error.to_string()));
+        let shown = (!notify(&error)).then(|| error.to_string());
+        self.error.set(shown);
     }
 
     /// What the account row says while a sign-in is under way.
@@ -438,10 +508,12 @@ impl SignIn {
     /// bind its sign-in now, so a reconnect while the dialog is open refuses it.
     pub(crate) fn pick_account(
         &self,
+        key: Key,
         accounts: Vec<(String, String)>,
         select: impl Fn(String) + 'static,
     ) {
         self.picker.set(Some(Shared(Rc::new(Picker {
+            key,
             accounts,
             select: Rc::new(select),
         }))));
@@ -450,6 +522,18 @@ impl SignIn {
 }
 
 pub(crate) const CHANGE_ACCOUNT: &str = "chatgpt-change-account";
+
+/// Raises the toast a failed command needs wherever the user is by now. True when the toast
+/// says it all.
+fn notify(error: &ClientError) -> bool {
+    if crate::ui::toast::report_session_refusal(error) {
+        return true;
+    }
+    if matches!(error, ClientError::DeliveryUnknown) {
+        crate::ui::toast::show_unknown_delivery();
+    }
+    false
+}
 
 /// The "Reconnect ChatGPT" dialog; mount once where the screen keeps its dialogs.
 pub(crate) fn account_picker(sign_in: Rc<SignIn>) -> AnyElement {

@@ -37,6 +37,10 @@ use t3_ui::{
 
 const PRIMARY: &str = "this-computer";
 const TARGET: &str = "remote-machine";
+const SECOND: &str = "second-machine";
+const CHANGE_ACCOUNT: &str = "chatgpt-change-account";
+const PICKER: &str = "On OpenAI, sign in with the account you choose here.";
+const FINISHED_INSTALL: &str = "Install already finished.";
 const HANDOFF: &str = "provider.chatgpt.handoff.subscribe";
 const RECONNECT_PROFILE: &str = "provider.chatgpt.reconnect-profile";
 const IMPORT: &str = "provider.chatgpt.import-profile";
@@ -54,6 +58,7 @@ const SIGN_IN_PAGE: &str = "https://auth.openai.test/authorize";
 struct Dump {
     primary: BTreeMap<&'static str, Vec<Value>>,
     target: BTreeMap<&'static str, Vec<Value>>,
+    second: BTreeMap<&'static str, Vec<Value>>,
     opened: Vec<String>,
     /// For each handoff subscription made, whether the client has dropped it.
     handoffs_dropped: Vec<bool>,
@@ -84,6 +89,40 @@ fn method(id: &str, name: &str, email: Option<&str>) -> Value {
         method["accountEmail"] = json!(email);
     }
     method
+}
+
+/// What a real server always advertises, before any saved profile.
+fn base_methods(email: Option<&str>) -> [Value; 2] {
+    [
+        method("chatgpt", "Sign in with ChatGPT", email),
+        method(CHANGE_ACCOUNT, "Use a different ChatGPT account", None),
+    ]
+}
+
+fn provider(id: &str, name: &str, can_install: bool, auth: &str) -> Value {
+    json!({
+        "instanceId":id,"driver":"codex","displayName":name,"enabled":true,
+        "installed":true,"version":"1.0.0","status":"warning","auth":{"status":auth},
+        "checkedAt":"2026-11-21T00:00:00.000Z",
+        "setup":{"canAuthenticate":true,"canInstall":can_install},
+        "models":[],"slashCommands":[],"skills":[]
+    })
+}
+
+fn managed_codex(server: &FakeEnvironment, providers: Vec<Value>) {
+    server.edit_config(move |config| {
+        let instances: serde_json::Map<String, Value> = providers
+            .iter()
+            .map(|provider| {
+                (
+                    provider["instanceId"].as_str().expect("id").to_owned(),
+                    json!({"driver":"codex","enabled":true,"config":{"setupMode":"managed"}}),
+                )
+            })
+            .collect();
+        config["settings"]["providerInstances"] = Value::Object(instances);
+        config["providers"] = Value::Array(providers);
+    });
 }
 
 fn finished() -> Value {
@@ -156,59 +195,85 @@ fn Handoff(props: Fixture) -> impl IntoElement {
     });
     let primary = environment(PRIMARY, "http://localhost:3499", "This computer", &spawner);
     let target = environment(TARGET, "https://server.test", "Remote machine", &spawner);
-    let installing = props.scenario.ends_with("install");
-    let saved = props.scenario == "saved";
-    target.edit_config(move |config| {
-        config["providers"] = json!([{
-            "instanceId":"codex","driver":"codex","displayName":"Fixture Codex","enabled":true,
-            "installed":true,"version":"1.0.0","status":"warning","auth":{"status":"unauthenticated"},
-            "checkedAt":"2026-11-21T00:00:00.000Z",
-            "setup":{"canAuthenticate":true,"canInstall":installing},
-            "models":[],"slashCommands":[],"skills":[]
-        }]);
-        config["settings"]["providerInstances"] = json!({
-            "codex":{"driver":"codex","enabled":true,"config":{"setupMode":"managed"}}
-        });
-    });
-    let methods = if saved {
-        json!([
-            method("chatgpt", "ChatGPT", Some("saved@example.com")),
-            method(
-                "chatgpt-profile:oaiapp_saved",
-                "saved@example.com · Work",
-                None
-            ),
-        ])
+    let second = environment(SECOND, "https://second.test", "Second remote", &spawner);
+    let installing = props.scenario.contains("install");
+    let saved = props.scenario.contains("saved");
+    let auth = if props.scenario.contains("signed-in") {
+        "authenticated"
     } else {
-        json!([method("chatgpt", "ChatGPT", None)])
+        "unauthenticated"
     };
+    let mut providers = vec![provider("codex", "Fixture Codex", installing, auth)];
+    if props.scenario.contains("two-instances") {
+        providers.push(provider(
+            "codex_work",
+            "Work Codex",
+            false,
+            "unauthenticated",
+        ));
+    }
+    managed_codex(&target, providers);
+    managed_codex(
+        &second,
+        vec![provider("codex", "Second Codex", false, "unauthenticated")],
+    );
+    let mut methods = base_methods(saved.then_some("saved@example.com")).to_vec();
+    if saved {
+        methods.push(method(
+            "chatgpt-profile:oaiapp_saved",
+            "saved@example.com · Work",
+            None,
+        ));
+    }
+    let methods = Value::Array(methods);
+    for server in [&target, &second] {
+        for _ in 0..4 {
+            server.stream_snapshot(AUTH_FOLLOW, vec![auth_state("idle", methods.clone())]);
+            server.reply(REFRESH, Ok(json!({"providers":[]})));
+            server.reply(RECONNECT_PROFILE, Ok(Value::Null));
+        }
+    }
     for _ in 0..4 {
-        target.stream_snapshot(AUTH_FOLLOW, vec![auth_state("idle", methods.clone())]);
-        target.reply(REFRESH, Ok(json!({"providers":[]})));
-        target.reply(RECONNECT_PROFILE, Ok(Value::Null));
+        second.stream_snapshot(INSTALL_FOLLOW, vec![install("idle", Some("2.0.0"))]);
     }
     let streams = Rc::new(RefCell::new(Streams {
         handoffs: (0..3).map(|_| primary.stream_updates(HANDOFF)).collect(),
         installs: Vec::new(),
         imports: (0..3).map(|_| target.defer_reply(IMPORT)).collect(),
     }));
+    // Held until the test rejects it, so a cancel can fail late.
+    let late_cancel = Rc::new(RefCell::new(VecDeque::new()));
     if installing {
-        // The runtime row follows the install first, then the sign-in.
-        streams.borrow_mut().installs = (0..2)
+        // The runtime row follows the install first, then each sign-in.
+        streams.borrow_mut().installs = (0..4)
             .map(|_| target.stream_updates(INSTALL_FOLLOW))
             .collect();
-        for sender in &streams.borrow().installs {
-            let _ = sender.unbounded_send(install("idle", None));
+        let installed = props.scenario.contains("two-instances");
+        for (index, sender) in streams.borrow().installs.iter().enumerate() {
+            // With two instances the third follow is the other one's, already installed.
+            let version = (installed && index == 2).then_some("2.0.0");
+            let _ = sender.unbounded_send(install("idle", version));
         }
-        target.reply(INSTALL_START, Ok(install("downloading", None)));
-        target.reply(INSTALL_CANCEL, Ok(install("cancelled", None)));
+        for _ in 0..2 {
+            target.reply(INSTALL_START, Ok(install("downloading", None)));
+        }
+        if props.scenario.contains("late-cancel") {
+            late_cancel
+                .borrow_mut()
+                .push_back(target.defer_reply(INSTALL_CANCEL));
+        } else {
+            target.reply(INSTALL_CANCEL, Ok(install("cancelled", None)));
+        }
     } else {
         for _ in 0..4 {
             target.stream_snapshot(INSTALL_FOLLOW, vec![install("idle", Some("2.0.0"))]);
         }
     }
 
-    let platform = primary.platform().with_environment(&target);
+    let platform = primary
+        .platform()
+        .with_environment(&target)
+        .with_environment(&second);
     let links = platform.fake.clone();
     let store = ClientStore::default();
     let client = ClientRuntime::new(
@@ -225,6 +290,10 @@ fn Handoff(props: Fixture) -> impl IntoElement {
 
     let connecting = client.clone();
     let pairings = (primary.pairing(), target.pairing());
+    let second_pairing = props
+        .scenario
+        .contains("two-machines")
+        .then(|| second.pairing());
     let paired = signal(false);
     spawner(
         async move {
@@ -237,6 +306,12 @@ fn Handoff(props: Fixture) -> impl IntoElement {
                 .pair(pairings.1)
                 .await
                 .expect("pair the remote machine");
+            if let Some(pairing) = second_pairing {
+                connecting
+                    .pair(pairing)
+                    .await
+                    .expect("pair the second remote");
+            }
             connecting.supply_test_primary_route(&first);
             paired.set(true);
         }
@@ -285,7 +360,7 @@ fn Handoff(props: Fixture) -> impl IntoElement {
                         Some("saved@example.com")
                     )])
                 } else {
-                    json!([method("chatgpt", "ChatGPT", None)])
+                    Value::Array(base_methods(None).to_vec())
                 }
             )}),
         ),
@@ -351,9 +426,18 @@ fn Handoff(props: Fixture) -> impl IntoElement {
             assert!(store.set_config(&id, environment.session, config));
         });
     }
+    on_key("ctrl+shift+m", move |_| {
+        if let Some(reply) = late_cancel.borrow_mut().pop_front() {
+            let _ = reply.send(Err(json!({
+                "_tag":"ProviderSetupError","instanceId":"codex","operation":"import",
+                "detail":FINISHED_INSTALL
+            })));
+        }
+    });
     let probe = props.probe;
     {
         let (primary, target, streams) = (primary.clone(), target.clone(), streams.clone());
+        let second = second.clone();
         on_key("ctrl+shift+u", move |_| {
             let methods = [
                 HANDOFF,
@@ -376,6 +460,7 @@ fn Handoff(props: Fixture) -> impl IntoElement {
                 Dump {
                     primary: methods.map(|m| (m, primary.calls(m))).into(),
                     target: methods.map(|m| (m, target.calls(m))).into(),
+                    second: methods.map(|m| (m, second.calls(m))).into(),
                     opened: links.opened_urls(),
                     handoffs_dropped: dropped,
                 },
@@ -383,6 +468,8 @@ fn Handoff(props: Fixture) -> impl IntoElement {
         });
     }
 
+    let left = signal(false);
+    on_key("ctrl+shift+n", move |_| left.set(true));
     let screen_client = client.clone();
     // The production app tree: the welcome route, resumed for the remote machine.
     if welcome {
@@ -408,7 +495,7 @@ fn Handoff(props: Fixture) -> impl IntoElement {
             .w_full()
             .h_full()
             .child(dynamic(move || {
-                paired.get().then(|| {
+                (paired.get() && !left.get()).then(|| {
                     untracked(|| shell::screen_for(SettingsPage::Providers, &screen_client))
                 })
             }))
@@ -448,7 +535,7 @@ impl App {
         let mut this = Self::mount(scenario);
         this.press("role:button[Environment scope: This computer]");
         this.press("role:menuitemradio[Remote machine]");
-        this.wait("role:button[/^(Continue with ChatGPT|Reconnect account)$/]");
+        this.wait("role:button[/^(Continue with ChatGPT|Reconnect account|Change account)$/]");
         this
     }
 
@@ -674,18 +761,22 @@ fn reconnecting_either_machine_during_the_sign_in_refuses_it() {
 }
 
 #[test]
-fn retry_after_a_reconnect_does_not_send_the_sign_in_to_the_new_session() {
+fn a_dropped_machine_takes_a_sign_in_waiting_to_be_retried_with_it() {
     let mut app = App::settings("");
     app.waiting();
     app.key("ctrl+shift+b");
     app.wait("role:button[Finishing sign-in...]");
     app.key("ctrl+shift+h");
     app.wait("role:button[Retry connection]");
+    assert!(!app.shows(STALE));
     app.key("ctrl+shift+d");
     app.wait("Target reconnected");
-    app.press("role:button[Retry connection]");
     app.wait(STALE);
     app.wait("role:button[Continue with ChatGPT]");
+    assert_eq!(
+        app.app.screen().count("role:button[Retry connection]"),
+        Ok(0)
+    );
     assert_eq!(app.dump().target[IMPORT].len(), 1);
 }
 
@@ -699,6 +790,8 @@ fn a_lost_import_reply_says_the_change_may_not_have_applied() {
     app.wait("Target reconnected");
     app.wait(LOST);
     app.assert_no_secret();
+    app.wait("role:button[Continue with ChatGPT]");
+    assert!(!app.shows(STALE), "one notice for one cause");
     assert_eq!(app.dump().target[IMPORT].len(), 1);
 }
 
@@ -706,9 +799,10 @@ fn a_lost_import_reply_says_the_change_may_not_have_applied() {
 fn an_account_choice_made_before_a_reconnect_is_refused() {
     let mut app = App::settings("saved");
     app.press("role:button[Reconnect account]");
-    app.wait("On OpenAI, sign in with the account you choose here.");
-    app.key("ctrl+shift+d");
-    app.wait("Target reconnected");
+    app.wait(PICKER);
+    // This computer's connection: the remote machine's view, and the dialog, stay.
+    app.key("ctrl+shift+e");
+    app.wait("Primary reconnected");
     app.press("role:button[Continue with ChatGPT]");
     app.wait(STALE);
     let dump = app.dump();
@@ -758,4 +852,217 @@ fn onboarding_refuses_a_sign_in_after_the_machine_reconnects() {
     app.wait(STALE);
     app.wait("role:button[Continue with ChatGPT]");
     assert!(app.dump().target[IMPORT].is_empty());
+}
+
+#[test]
+fn changing_the_machine_ends_the_sign_in_of_the_previous_one() {
+    // Whether the provider was clicked or only shown as the first one.
+    for click in [false, true] {
+        let mut app = App::settings("two-machines");
+        if click {
+            app.press("role:button[Select Fixture Codex]");
+        }
+        app.press("role:button[Continue with ChatGPT]");
+        app.wait("role:button[Signing in...]");
+        assert_eq!(app.dump().handoffs_dropped, [false]);
+        app.press("role:button[Environment scope: Remote machine]");
+        app.press("role:menuitemradio[Second remote]");
+        app.wait("role:button[Select Second Codex]");
+        assert_eq!(app.dump().handoffs_dropped, [true], "clicked: {click}");
+        // Whatever this computer still says goes nowhere.
+        app.key("ctrl+shift+a");
+        app.key("ctrl+shift+b");
+        let dump = app.dump();
+        assert!(dump.opened.is_empty(), "clicked: {click}");
+        assert!(dump.target[IMPORT].is_empty(), "clicked: {click}");
+        assert!(dump.second[IMPORT].is_empty(), "clicked: {click}");
+        assert!(!app.shows(STALE), "nothing was replaced");
+        app.press("role:button[Environment scope: Second remote]");
+        app.press("role:menuitemradio[Remote machine]");
+        app.wait("role:button[Continue with ChatGPT]");
+    }
+}
+
+#[test]
+fn choosing_another_provider_ends_the_sign_in() {
+    let mut app = App::settings("two-instances");
+    app.waiting();
+    app.press("role:button[Select Work Codex]");
+    app.wait("role:button[Continue with ChatGPT]");
+    assert_eq!(app.dump().handoffs_dropped, [true]);
+    app.press("role:button[Select Fixture Codex]");
+    app.wait("role:button[Continue with ChatGPT]");
+    assert_eq!(app.dump().primary[HANDOFF].len(), 1);
+}
+
+#[test]
+fn onboarding_ends_the_sign_in_when_its_card_goes() {
+    // Signed in some other way: the card, and the sign-in with it, go.
+    let mut app = App::welcome("welcome");
+    app.press("role:button[Continue with ChatGPT]");
+    app.wait("role:button[Cancel]");
+    app.key("ctrl+shift+a");
+    app.wait("role:button[Open sign-in page]");
+    assert_eq!(app.dump().handoffs_dropped, [false]);
+    app.key("ctrl+shift+l");
+    app.wait("role:button[Start]");
+    app.key("ctrl+shift+b");
+    let dump = app.dump();
+    assert_eq!(dump.handoffs_dropped, [true]);
+    assert!(dump.target[IMPORT].is_empty());
+
+    // Closing the card.
+    let mut app = App::welcome("welcome");
+    app.press("role:button[Continue with ChatGPT]");
+    app.wait("role:button[Cancel]");
+    app.press("role:button[Set up: Fixture Codex]");
+    app.press("role:button[Set up: Fixture Codex]");
+    app.wait("role:button[Continue with ChatGPT]");
+    assert_eq!(app.dump().handoffs_dropped, [true]);
+}
+
+#[test]
+fn a_handed_off_row_leaves_the_sign_in_method_to_its_buttons() {
+    // Real servers always advertise two methods; as TS, the row offers no menu for them.
+    let mut app = App::settings("");
+    assert_eq!(
+        app.app.screen().count("role:combobox[Sign-in method]"),
+        Ok(0)
+    );
+    app.press("role:button[Continue with ChatGPT]");
+    app.wait("role:button[Signing in...]");
+    assert_eq!(
+        app.dump().target[RECONNECT_PROFILE],
+        [json!({"instanceId":"codex","methodId":"chatgpt"})]
+    );
+}
+
+#[test]
+fn change_account_asks_which_account_even_without_saved_ones() {
+    let mut app = App::settings("signed-in");
+    app.press("role:button[Change account]");
+    app.wait(PICKER);
+    assert!(app.shows("Use a different account"));
+    assert!(app.dump().target[RECONNECT_PROFILE].is_empty());
+    app.press("role:button[Continue with ChatGPT]");
+    app.wait("role:button[Signing in...]");
+    assert_eq!(
+        app.dump().target[RECONNECT_PROFILE],
+        [json!({"instanceId":"codex","methodId":CHANGE_ACCOUNT})]
+    );
+}
+
+#[test]
+fn a_view_that_goes_takes_its_account_picker_with_it() {
+    let mut app = App::settings("saved");
+    app.press("role:button[Reconnect account]");
+    app.wait(PICKER);
+    app.key("ctrl+shift+d");
+    app.wait("Target reconnected");
+    app.wait("role:button[Reconnect account]");
+    assert!(!app.shows(PICKER));
+    assert!(app.dump().primary[HANDOFF].is_empty());
+}
+
+/// Cancels an install whose cancel command is still unanswered.
+fn cancel_with_a_late_reply(scenario: &str) -> App {
+    let mut app = App::settings(scenario);
+    app.press("role:button[Continue with ChatGPT]");
+    app.wait("Downloading 1.0 of 3.0 MB.");
+    app.press("role:button[Cancel]");
+    app.wait("role:button[Continue with ChatGPT]");
+    assert_eq!(app.dump().target[INSTALL_CANCEL].len(), 1);
+    app
+}
+
+#[test]
+fn a_failed_install_cancel_is_reported_on_its_card() {
+    let mut app = cancel_with_a_late_reply("install late-cancel");
+    app.key("ctrl+shift+m");
+    app.wait(FINISHED_INSTALL);
+}
+
+#[test]
+fn a_late_install_cancel_failure_leaves_a_newer_sign_in_alone() {
+    // A newer sign-in of the same provider.
+    let mut app = cancel_with_a_late_reply("install late-cancel");
+    app.press("role:button[Continue with ChatGPT]");
+    app.wait("role:button[Cancel]");
+    app.key("ctrl+shift+m");
+    app.key("ctrl+shift+u");
+    assert!(!app.shows(FINISHED_INSTALL));
+    app.wait("role:button[Cancel]");
+
+    // A newer sign-in of another provider.
+    let mut app = cancel_with_a_late_reply("two-instances install late-cancel");
+    app.press("role:button[Select Work Codex]");
+    app.waiting();
+    app.key("ctrl+shift+m");
+    app.key("ctrl+shift+u");
+    assert!(!app.shows(FINISHED_INSTALL));
+    app.wait("role:button[Open sign-in page]");
+    app.press("role:button[Select Fixture Codex]");
+    app.wait("role:button[Continue with ChatGPT]");
+    assert!(!app.shows(FINISHED_INSTALL));
+    assert_eq!(
+        app.app.screen().count("role:button[Open sign-in page]"),
+        Ok(0)
+    );
+}
+
+#[test]
+fn a_late_install_cancel_failure_does_not_wait_on_a_card_that_was_left() {
+    let mut app = cancel_with_a_late_reply("two-instances install late-cancel");
+    app.press("role:button[Select Work Codex]");
+    app.wait("role:button[Continue with ChatGPT]");
+    app.key("ctrl+shift+m");
+    app.key("ctrl+shift+u");
+    app.press("role:button[Select Fixture Codex]");
+    app.wait("role:button[Continue with ChatGPT]");
+    assert!(!app.shows(FINISHED_INSTALL));
+}
+
+#[test]
+fn leaving_the_page_ends_the_sign_in() {
+    let mut app = App::settings("");
+    app.waiting();
+    app.key("ctrl+shift+n");
+    app.key("ctrl+shift+b");
+    let dump = app.dump();
+    assert_eq!(dump.handoffs_dropped, [true]);
+    assert!(dump.target[IMPORT].is_empty());
+}
+
+#[test]
+fn an_import_already_sent_runs_on_after_its_view_goes() {
+    let mut app = App::settings("two-instances");
+    app.waiting();
+    app.key("ctrl+shift+b");
+    app.wait("role:button[Finishing sign-in...]");
+    app.press("role:button[Select Work Codex]");
+    app.wait("role:button[Continue with ChatGPT]");
+    app.key("ctrl+shift+f");
+    app.press("role:button[Select Fixture Codex]");
+    app.wait("role:button[Continue with ChatGPT]");
+    let dump = app.dump();
+    assert_eq!(dump.target[IMPORT].len(), 1);
+    assert!(dump.target[REFRESH].contains(&json!({"instanceId":"codex"})));
+}
+
+#[test]
+fn an_old_import_reply_leaves_a_newer_sign_in_alone() {
+    let mut app = App::settings("two-instances");
+    app.waiting();
+    app.key("ctrl+shift+b");
+    app.wait("role:button[Finishing sign-in...]");
+    app.press("role:button[Select Work Codex]");
+    app.waiting();
+    app.key("ctrl+shift+h");
+    app.key("ctrl+shift+u");
+    app.wait("role:button[Open sign-in page]");
+    assert!(!app.shows("The destination refused this connection."));
+    assert_eq!(
+        app.app.screen().count("role:button[Retry connection]"),
+        Ok(0)
+    );
 }
