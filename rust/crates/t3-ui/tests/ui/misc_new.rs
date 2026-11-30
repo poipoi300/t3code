@@ -115,11 +115,18 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         receiver: RefCell::new(Some(receiver)),
         calls,
     })));
+    // The sized wrapper keeps the screen's full height; the provider itself is only a fragment.
     view()
         .w_full()
         .h_full()
-        .child(new_thread::screen(Some("saved")))
-        .child(text(move || format!("Submission calls: {}", calls.get())))
+        .child(t3_ui::ui::toast::toast_provider(
+            view()
+                .w_full()
+                .h_full()
+                .child(new_thread::screen(Some("saved")))
+                .child(text(move || format!("Submission calls: {}", calls.get()))),
+            t3_ui::ui::toast::Position::TopRight,
+        ))
 }
 
 fn start(window: (f32, f32), denied: bool) -> Headless {
@@ -159,6 +166,25 @@ fn a_denied_creation_cannot_submit_and_keeps_the_saved_prompt() {
         assert!(app.screen().shows("Submission calls: 0"));
         assert!(app.screen().shows("Retain this draft"));
     }
+}
+
+#[test]
+fn a_draft_composer_says_when_a_paste_was_left_out() {
+    let mut app = start(DESKTOP, false);
+    app.wait_for("Retain this draft").expect("saved draft");
+    let mut text_left_out = nsh_core::PasteEvent::default();
+    text_left_out.dropped.text = true;
+    app.paste("id:composer-editor", &text_left_out)
+        .expect("paste");
+    app.wait_for("Pasted text is too large for this message")
+        .expect("the text toast");
+    let mut files_left_out = nsh_core::PasteEvent::default();
+    files_left_out.dropped.files = 1;
+    app.paste("id:composer-editor", &files_left_out)
+        .expect("paste");
+    app.wait_for("Pasted files are too large to attach")
+        .expect("the files toast");
+    assert!(app.screen().shows("Retain this draft"));
 }
 
 use new_thread::{Destination, LinkAction, LinkChoice};

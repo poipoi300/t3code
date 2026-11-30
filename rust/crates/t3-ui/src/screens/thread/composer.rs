@@ -24,7 +24,8 @@ use crate::runtime::services::composer as bindings;
 use crate::runtime::tasks::TaskOwner;
 use crate::runtime::{Shared, rt};
 use crate::screens::composer::attachments::{
-    ComposerAttachments, composer_attach_button, composer_attachment_strip,
+    ComposerAttachments, composer_attach_button, composer_attachment_strip, left_out_files_toast,
+    left_out_text_toast,
 };
 use crate::screens::composer::banners::{
     ComposerBannerGroup, ComposerBannerStackItem, NoticeContent, StackOptions,
@@ -168,37 +169,6 @@ fn paste_context_failed_toast(error: t3_client::ClientError) {
         variant: toast::Variant::Error,
         title: "Couldn't bring the copied context into this message".into(),
         description: Some(Text::content(error.to_string())),
-        ..Default::default()
-    }));
-}
-
-/// useComposerAttachmentIntake.foldPastedText's refusal for text the platform left out.
-fn left_out_text_toast(title: &'static str, description: &'static str) {
-    toast::toast_manager().add(toast::stacked_thread_toast(ToastOptions {
-        variant: toast::Variant::Error,
-        title: title.into(),
-        description: Some(description.into()),
-        data: toast::ThreadToastData {
-            hide_copy_button: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    }));
-}
-
-/// Files or URLs the platform left out of a paste, past its limits: the paste reaches the file
-/// handler with nothing to attach, and the user is told, as for any file too large to attach.
-fn left_out_files_toast() {
-    toast::toast_manager().add(toast::stacked_thread_toast(ToastOptions {
-        variant: toast::Variant::Error,
-        title: "Pasted files are too large to attach".into(),
-        description: Some(
-            "Reduce the clipboard contents or attach the files from the file picker.".into(),
-        ),
-        data: toast::ThreadToastData {
-            hide_copy_button: true,
-            ..Default::default()
-        },
         ..Default::default()
     }));
 }
@@ -736,14 +706,7 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
             },
         ))),
         on_paste_dropped: Prop::new(Some(ComposerPasteDroppedCallback::new(move || {
-            let (title, description) = attachments
-                .get_untracked()
-                .map(ComposerAttachments::left_out_text_notice)
-                .unwrap_or((
-                    "Pasted text is too large for this message",
-                    "Remove some text or an attachment, then paste again.",
-                ));
-            left_out_text_toast(title, description);
+            left_out_text_toast(attachments.get_untracked());
         }))),
         ..Default::default()
     };

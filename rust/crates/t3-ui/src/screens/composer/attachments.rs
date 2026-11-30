@@ -23,9 +23,49 @@ use crate::ui::button::{ButtonContent, ButtonSize, ButtonVariant, button};
 use crate::ui::confirm::{ConfirmDialogOptions, ConfirmDialogVariant, request_confirm_dialog};
 use crate::ui::dialog::{PopupOptions, dialog, dialog_popup};
 use crate::ui::icon::{Icon, icon};
+use crate::ui::toast::{self, ToastOptions};
 use crate::ui::tooltip::{TooltipOptions, tooltip, tooltip_create_handle};
 
 use crate::runtime::tasks::{TaskOwner, watch};
+
+fn left_out_toast(title: &'static str, description: &'static str) {
+    toast::toast_manager().add(toast::stacked_thread_toast(ToastOptions {
+        variant: toast::Variant::Error,
+        title: title.into(),
+        description: Some(description.into()),
+        data: toast::ThreadToastData {
+            hide_copy_button: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+}
+
+/// useComposerAttachmentIntake.foldPastedText's refusal for pasted text the platform left out as
+/// past its limit. Without an attachment session there is nowhere to stage it.
+pub fn left_out_text_toast(attachments: Option<ComposerAttachments>) {
+    let (title, description) = attachments.map_or(
+        (
+            "Pasted text is too large for this message",
+            "Remove some text or an attachment, then paste again.",
+        ),
+        |attachments| {
+            attachments
+                .client
+                .with(|client| client.left_out_text_notice())
+        },
+    );
+    left_out_toast(title, description);
+}
+
+/// Files or URLs the platform left out of a paste, past its limits. The web is handed every file
+/// and names the one that is too large; here only the fact arrives.
+pub fn left_out_files_toast() {
+    left_out_toast(
+        "Pasted files are too large to attach",
+        "Reduce the clipboard contents or attach the files from the file picker.",
+    );
+}
 
 /// The thread host shares this handle with the footer, strip and editor's file-paste callback.
 #[derive(Clone, Copy)]
@@ -199,11 +239,6 @@ impl ComposerAttachments {
                 focus();
             }
         });
-    }
-
-    /// The toast (title, description) for pasted text the platform left out as too large.
-    pub fn left_out_text_notice(self) -> (&'static str, &'static str) {
-        self.client.with(|client| client.left_out_text_notice())
     }
 
     /// CMP-EDITOR-1's native editor forwards its already-decoded files here.

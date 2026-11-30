@@ -12,11 +12,12 @@ use t3_client::workspace::ProjectKey;
 use crate::i18n::{Text, t};
 use crate::runtime::tasks::TaskOwner;
 use crate::screens::composer::attachments::{
-    ComposerAttachments, composer_attach_button, composer_attachment_strip,
+    ComposerAttachments, composer_attach_button, composer_attachment_strip, left_out_files_toast,
+    left_out_text_toast,
 };
 use crate::screens::composer::editor::{
-    ComposerEditor, ComposerPromptEditorProps, ComposerResolvers, ComposerSubmitCallback,
-    EditorMode, composer_prompt_editor_tiptap,
+    ComposerEditor, ComposerPasteDroppedCallback, ComposerPromptEditorProps, ComposerResolvers,
+    ComposerSubmitCallback, EditorMode, composer_prompt_editor_tiptap,
 };
 use crate::screens::composer::model_picker::{PickerProps, provider_model_picker};
 use crate::screens::composer::send::{
@@ -506,6 +507,9 @@ fn draft_chat_view(
                 key_submit(ComposerDispatchMode::Auto);
                 true
             }))),
+            on_paste_dropped: Prop::new(Some(ComposerPasteDroppedCallback::new(move || {
+                left_out_text_toast(attachments);
+            }))),
             ..Default::default()
         },
         move |snapshot| {
@@ -520,6 +524,9 @@ fn draft_chat_view(
             }
         },
         move |files| {
+            if files.dropped {
+                left_out_files_toast();
+            }
             if let Some(attachments) = attachments {
                 attachments.paste_files(files);
             }
