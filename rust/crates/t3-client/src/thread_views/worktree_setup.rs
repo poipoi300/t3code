@@ -81,7 +81,6 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
             let mut frames: Option<
                 LocalBoxStream<'_, Result<Option<WorktreeSetupSnapshot>, ClientError>>,
             > = None;
-            let mut latest: Option<Rc<WorktreeSetupSnapshot>> = None;
             let mut held: Option<Rc<WorktreeSetupSnapshot>> = None;
             let mut sent: Option<WorktreeSetupView> = None;
             loop {
@@ -110,12 +109,20 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
                         .boxed_local(),
                     );
                 } else if !enabled && frames.is_some() {
-                    // The web query is switched off: its data becomes undefined, the hold stays.
                     frames = None;
-                    latest = None;
                 }
-                let view = resolve_view(&runtime, &key, facts, latest.as_ref(), held.as_ref());
-                if sent.as_ref() != Some(&view) {
+                let (snapshot, preparing) = resolve_view(&runtime, &key, facts, held.as_ref());
+                if sent
+                    .as_ref()
+                    .is_none_or(|view| view.preparing != preparing || view.snapshot != snapshot)
+                {
+                    let view = WorktreeSetupView {
+                        row_input: snapshot
+                            .as_ref()
+                            .and_then(|value| serde_json::to_value(value.as_ref()).ok()),
+                        snapshot,
+                        preparing,
+                    };
                     if sender.unbounded_send(view.clone()).is_err() {
                         return;
                     }
@@ -135,24 +142,21 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
                     },
                 };
                 match frame {
-                    None => {}
-                    Some(Some(Ok(value))) => {
-                        latest = value.map(Rc::new);
-                        if let Some(next) = &latest {
-                            held = Some(match held.take() {
-                                Some(current)
-                                    if current.thread_id == next.thread_id
-                                        && current.sequence > next.sequence =>
-                                {
-                                    current
-                                }
-                                _ => next.clone(),
-                            });
-                        }
+                    Some(Some(Ok(Some(next))))
+                        if next.thread_id == key.thread
+                            && held.as_ref().is_none_or(|current| {
+                                next.sequence >= current.sequence
+                                // Tracker retention or a server restart can reset the sequence.
+                                || crate::time::epoch_ms(&next.started_at.0)
+                                    .zip(crate::time::epoch_ms(&current.started_at.0))
+                                    .is_some_and(|(next, current)| next > current)
+                            }) =>
+                    {
+                        held = Some(Rc::new(next));
                     }
-                    // A failed or ended stream leaves the last data in place, as the query does.
-                    Some(Some(Err(_))) => {}
                     Some(None) => frames = None,
+                    // Null and errors preserve the last snapshot until the projection settles.
+                    _ => {}
                 }
             }
         };
@@ -172,7 +176,7 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
         key: &ThreadKey,
         setup: &WorktreeSetupSnapshot,
     ) -> LocalBoxFuture<'static, Result<bool, ClientError>> {
-        if setup.phase != WorktreeSetupPhase::Running {
+        if setup.thread_id != key.thread || setup.phase != WorktreeSetupPhase::Running {
             return async { Ok(false) }.boxed_local();
         }
         let endpoint = self
@@ -236,9 +240,8 @@ fn resolve_view<P: Platform + Clone + 'static>(
     runtime: &ClientRuntime<P>,
     key: &ThreadKey,
     facts: ThreadFacts,
-    latest: Option<&Rc<WorktreeSetupSnapshot>>,
     held: Option<&Rc<WorktreeSetupSnapshot>>,
-) -> WorktreeSetupView {
+) -> (Option<Rc<WorktreeSetupSnapshot>>, bool) {
     let run_status = facts
         .run_preparing
         .then_some(OrchestrationV2RunStatus::Preparing);
@@ -246,26 +249,15 @@ fn resolve_view<P: Platform + Clone + 'static>(
         &key.thread,
         false,
         run_status.as_ref(),
-        latest.map(Rc::as_ref),
+        None,
         held.map(Rc::as_ref),
     );
     // Read only while a card could show; the second user message is near the start.
     let follow_up_sent = live.is_some() && user_messages_exceed_one(runtime, key);
-    let visible = resolve_visible_worktree_setup(live, None, facts.turn_started, follow_up_sent);
-    let snapshot = visible.and_then(|visible| {
-        [latest, held]
-            .into_iter()
-            .flatten()
-            .find(|candidate| std::ptr::eq(candidate.as_ref(), visible))
-            .cloned()
-    });
-    WorktreeSetupView {
-        row_input: snapshot
-            .as_ref()
-            .and_then(|snapshot| serde_json::to_value(snapshot.as_ref()).ok()),
-        snapshot,
-        preparing,
-    }
+    let snapshot = resolve_visible_worktree_setup(live, None, facts.turn_started, follow_up_sent)
+        .and(held)
+        .cloned();
+    (snapshot, preparing)
 }
 
 fn user_messages_exceed_one<P: Platform + Clone + 'static>(

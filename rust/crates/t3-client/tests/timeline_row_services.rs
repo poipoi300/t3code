@@ -186,15 +186,23 @@ fn setup_follows_only_threads_that_need_it_and_holds_the_newest_snapshot() {
     );
 
     let stream = server.setup_streams.borrow()[0].clone();
-    stream.unbounded_send(snapshot("running", 2)).unwrap();
+    let mut progress = snapshot("running", 2);
+    progress["stages"][0]["id"] = json!("checkout");
+    progress["stages"][0]["percent"] = json!(42);
+    stream.unbounded_send(progress).unwrap();
     h.settle();
     let (view, mut watch) = h.run(async move { (watch.next().await.unwrap(), watch) });
     let shown = view.snapshot.clone().unwrap();
     assert_eq!(shown.sequence, 2);
-    assert_eq!(view.row_input.as_ref().unwrap()["phase"], "running");
+    let row = view.row_input.as_ref().unwrap();
+    assert_eq!(row["phase"], "running");
+    assert_eq!(row["stages"][0]["percent"], 42);
 
     // An older snapshot and a dropped one keep the newest on screen.
     stream.unbounded_send(snapshot("running", 1)).unwrap();
+    let mut wrong_thread = snapshot("failed", 99);
+    wrong_thread["threadId"] = json!("t2");
+    stream.unbounded_send(wrong_thread).unwrap();
     stream.unbounded_send(Value::Null).unwrap();
     h.settle();
     assert!(watch.next().now_or_never().is_none(), "nothing changed");
@@ -209,6 +217,101 @@ fn setup_follows_only_threads_that_need_it_and_holds_the_newest_snapshot() {
         stream.is_closed(),
         "dropping the watch ends the server subscription"
     );
+}
+
+#[test]
+fn reconnect_keeps_progress_until_the_replacement_subscription_updates() {
+    let mut h = Harness::new("env");
+    let (runtime, server) = setup(&mut h);
+    let service = runtime.worktree_setup();
+    let mut watch = service.watch(key("t1"));
+    h.settle();
+    assert!(watch.next().now_or_never().unwrap().unwrap().preparing);
+    let old = server.setup_streams.borrow()[0].clone();
+    old.unbounded_send(snapshot("running", 5)).unwrap();
+    h.settle();
+    let live = watch
+        .next()
+        .now_or_never()
+        .unwrap()
+        .unwrap()
+        .snapshot
+        .unwrap();
+    assert_eq!(live.sequence, 5);
+    let stale_cancel = service.cancel(&key("t1"), &live);
+
+    h.run(runtime.reconnect(&environment("env"))).unwrap();
+    h.settle();
+    assert!(
+        old.is_closed(),
+        "the replaced session stopped following setup"
+    );
+    assert!(old.unbounded_send(snapshot("failed", 99)).is_err());
+    assert!(matches!(
+        h.run(stale_cancel),
+        Err(ClientError::Disconnected)
+    ));
+    assert_eq!(subscribes(&server, "worktreeSetup.cancel"), 0);
+    assert!(
+        watch.next().now_or_never().is_none(),
+        "keep showing progress"
+    );
+    assert_eq!(subscribes(&server, "subscribeWorktreeSetup"), 2);
+
+    let current = server.setup_streams.borrow()[1].clone();
+    current.unbounded_send(Value::Null).unwrap();
+    current.unbounded_send(snapshot("running", 4)).unwrap();
+    h.settle();
+    assert!(
+        watch.next().now_or_never().is_none(),
+        "keep the newest snapshot"
+    );
+    let mut failed = snapshot("failed", 6);
+    failed["error"] = json!("checkout failed");
+    current.unbounded_send(failed).unwrap();
+    h.settle();
+    let view = watch.next().now_or_never().unwrap().unwrap();
+    assert_eq!(view.snapshot.unwrap().sequence, 6);
+    assert_eq!(view.row_input.unwrap()["error"], "checkout failed");
+}
+
+#[test]
+fn retry_after_tracker_retention_accepts_the_new_attempts_reset_sequence() {
+    let mut h = Harness::new("env");
+    let (runtime, server) = setup(&mut h);
+    let mut watch = runtime.worktree_setup().watch(key("t1"));
+    h.settle();
+    assert!(watch.next().now_or_never().unwrap().unwrap().preparing);
+    let stream = server.setup_streams.borrow()[0].clone();
+    stream.unbounded_send(snapshot("failed", 9)).unwrap();
+    h.settle();
+    let failed = watch
+        .next()
+        .now_or_never()
+        .unwrap()
+        .unwrap()
+        .snapshot
+        .unwrap();
+    assert_eq!(failed.sequence, 9);
+
+    stream.unbounded_send(Value::Null).unwrap();
+    h.settle();
+    assert!(
+        watch.next().now_or_never().is_none(),
+        "keep the failure on screen"
+    );
+
+    let mut retry = snapshot("running", 0);
+    retry["startedAt"] = json!("2026-10-26T12:05:00.000Z");
+    stream.unbounded_send(retry).unwrap();
+    h.settle();
+    let view = watch
+        .next()
+        .now_or_never()
+        .expect("show the new attempt")
+        .unwrap();
+    assert_eq!(view.snapshot.unwrap().sequence, 0);
+    assert_eq!(view.row_input.unwrap()["phase"], "running");
 }
 
 #[test]
@@ -231,6 +334,7 @@ fn cancel_answers_the_server_result_keeps_failures_typed_and_skips_finished_setu
         json!({"threadId":"t1"})
     );
     assert!(!h.run(service.cancel(&key("t1"), &done)).unwrap());
+    assert!(!h.run(service.cancel(&key("t2"), &running)).unwrap());
     assert_eq!(subscribes(&server, "worktreeSetup.cancel"), 1);
 
     *server.cancel.borrow_mut() = Ok(json!({"cancelled":false}));
