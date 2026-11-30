@@ -122,7 +122,7 @@ pub(super) fn section(state: ThemeState, submit: Submission) -> AnyElement {
                 .app_class(tw("text-xs text-muted-foreground")),
         )
         .child(
-            nsh_base::input()
+            crate::ui::input::editable_input()
                 .label(t("Search Open VSX themes"))
                 .placeholder(t("Search themes..."))
                 .value(move || query.get())

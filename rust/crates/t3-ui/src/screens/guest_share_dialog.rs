@@ -122,7 +122,7 @@ fn share_dialog(key: ThreadKey, close: impl Fn() + Clone + 'static) -> AnyElemen
                                 view()
                                     .app_class(tw("flex items-center gap-2"))
                                     .child(
-                                        nsh_base::input()
+                                        crate::ui::input::editable_input()
                                             .label(t("Guest link"))
                                             .value(move || shown.get())
                                             .on_change(|_: &str| {})

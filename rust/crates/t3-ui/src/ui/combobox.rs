@@ -456,7 +456,7 @@ fn input_impl(state: ComboboxState, options: InputOptions, search: bool) -> impl
                 .rounded(move || px((tokens().number("radius-lg").unwrap_or(8.0) - 1.0).max(0.0)))
                 .app_class(move || tw(&cn([Some("pointer-events-none absolute inset-0"),
                     (!focused.get() && !state.disabled.get() && !state.invalid.get()).then_some("shadow-[0_1px_rgb(0_0_0/4%)] dark:shadow-[0_-1px_rgb(255_255_255/6%)]")])))))
-            .child(nsh_base::input().element_ref(&state.input)
+            .child(crate::ui::input::editable_input().element_ref(&state.input)
                 .role(AccessibilityRole::Combobox)
                 .accessibility_state(move || AccessibilityState { expanded: Some(state.open.get()),
                     disabled: state.disabled.get(), invalid: state.invalid.get(), has_popup: true,

@@ -489,7 +489,7 @@ fn combobox_search_input(
             view().app_class(tw("relative -translate-y-px border-b border-border/70 pb-1.5 transition-colors focus-within:border-ring"))
                 .child(view().app_class(tw("pointer-events-none absolute top-1.5 left-0"))
                     .child(icon_with_class(Icon::Search, "size-4 shrink-0 text-muted-foreground/55")))
-                .child(nsh_base::input()
+                .child(crate::ui::input::editable_input()
                     .test_id("branch-search")
                     .element_ref(&search)
                     .value(move || query.get())

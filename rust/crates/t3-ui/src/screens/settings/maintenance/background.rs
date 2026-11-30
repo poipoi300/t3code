@@ -263,7 +263,7 @@ fn interval(
             move || adjust(false),
         ))
         .child(
-            nsh_base::input()
+            crate::ui::input::editable_input()
                 .element_ref(&input)
                 .label(t(label))
                 .keyboard_type(KeyboardType::Number)

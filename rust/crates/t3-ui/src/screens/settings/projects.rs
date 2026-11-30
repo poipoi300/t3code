@@ -344,7 +344,7 @@ fn project_name(
                 settings.write("Failed to rename project", |services| (services.rename)(members, title));
             };
             input.on_focus_out(save);
-            nsh_base::input()
+            crate::ui::input::editable_input()
                 .element_ref(&input)
                 .label(t("Project name"))
                 .disabled(!enabled)

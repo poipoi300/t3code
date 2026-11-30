@@ -311,7 +311,7 @@ fn time_field(
         .app_class(tw("flex min-w-0 flex-col gap-2"))
         .child(text(t("Time")).app_class(tw("text-sm font-medium")))
         .child(
-            nsh_base::time_field()
+            crate::ui::input::time_input()
                 .value(move || time.get())
                 .accessibility_label(t("Time"))
                 .hour_cycle(if locale_settings().hour_cycle.twelve_hour() {

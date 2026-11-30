@@ -19,6 +19,13 @@ use t3_ui::screens::thread::viewport::{TimelineViewport, timeline_row_keys};
 #[component]
 fn FindFixture() -> impl IntoElement {
     t3_ui::theme::install(&Default::default());
+    let keys = t3_ui::keys::bindings::Keybindings::attach(
+        t3_client::ClientStore::default(),
+        signal(vec![]),
+        signal(None),
+    );
+    provide_context(keys);
+    super::sh_keys::register_editable_focus_probe(keys);
     let entries: Vec<Rc<TimelineEntry>> = (0..200).map(|at| Rc::new(serde_json::from_value(json!({
         "kind":"message", "id":format!("m-{at}"), "createdAt":"2026-11-14T12:00:00Z",
         "message":{"id":format!("m-{at}"),"role":"user","text":if at == 0 { "needle needle".to_owned() } else if at == 150 { "needle".to_owned() } else { format!("Message {at}") },
@@ -62,6 +69,7 @@ fn FindFixture() -> impl IntoElement {
     view()
         .w_full()
         .h_full()
+        .child(t3_ui::keys::bindings::bindings_host(keys))
         .child(
             nsh_base::button()
                 .test_id("open-find")
@@ -167,4 +175,11 @@ fn held_shift_enter_repeats_in_the_focused_find_field() {
         map.find(stroke, true, true).fired().is_some(),
         "holding Shift+Enter should step again"
     );
+}
+
+#[test]
+fn editable_focus_thread_find() {
+    let mut app = start(DESKTOP);
+    app.press("id:open-find").expect("open thread find");
+    super::sh_keys::expect_editable_focus_text(&mut app, "id:thread-find-input");
 }

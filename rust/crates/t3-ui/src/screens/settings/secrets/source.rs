@@ -108,7 +108,7 @@ pub(in crate::screens::settings) fn reference_input(
     view()
         .app_class(tw("flex min-w-0 flex-1 flex-col gap-1"))
         .child(
-            nsh_base::input()
+            crate::ui::input::editable_input()
                 .label(label)
                 .placeholder(t("op://vault/item/field"))
                 .value(move || draft.get())

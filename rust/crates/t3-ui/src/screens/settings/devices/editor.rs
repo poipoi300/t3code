@@ -324,7 +324,7 @@ fn field(
         .app_class(tw("flex flex-col gap-1.5 text-sm"))
         .child(text(t(label)))
         .child(
-            nsh_base::input()
+            crate::ui::input::editable_input()
                 .label(t(label))
                 .value(move || shown.get())
                 .disabled(move || f.page.pending.get())
@@ -394,7 +394,7 @@ fn token(f: Form, m: Live, label: &'static str) -> AnyElement {
                 if is_ref {
                     view()
                         .child(
-                            nsh_base::input()
+                            crate::ui::input::editable_input()
                                 .label(t("Secret provider"))
                                 .value(move || provider.get())
                                 .on_change(move |s: &str| {
@@ -405,7 +405,7 @@ fn token(f: Form, m: Live, label: &'static str) -> AnyElement {
                                 }),
                         )
                         .child(
-                            nsh_base::input()
+                            crate::ui::input::editable_input()
                                 .label(t("Secret reference"))
                                 .value(move || path.get())
                                 .on_change(move |s: &str| {
@@ -417,7 +417,7 @@ fn token(f: Form, m: Live, label: &'static str) -> AnyElement {
                         )
                         .into_element()
                 } else {
-                    nsh_base::input()
+                    crate::ui::input::editable_input()
                         .masked(true)
                         .label(display.get())
                         .placeholder(if configured {

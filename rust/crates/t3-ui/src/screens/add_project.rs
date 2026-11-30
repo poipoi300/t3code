@@ -66,7 +66,7 @@ pub fn ignored_files(client: Rc<dyn IgnoredFilesClient>) -> AnyElement {
                     })
             }))))
         .child(dynamic(move || current.get().filter(|value| value.can_search && value.show_search).map(|_| {
-            nsh_base::input().label(t("Search ignored files"))
+            crate::ui::input::editable_input().label(t("Search ignored files"))
                 .placeholder(t("Search ignored files"))
                 .value(move || current.get().map_or_else(String::new, |value| value.query.clone()))
                 .on_change(move |query: &str| {
@@ -423,7 +423,7 @@ pub fn command_palette_add_project(client: Rc<dyn AddProjectClient>) -> AnyEleme
                             move || busy.get(), move || { if !busy.get_untracked() && let Err(message) = client.get().back() { error.set(Some(message)); } })
                     })))
                     .child(view().app_class(tw("min-w-0 flex-1"))
-                        .child(nsh_base::input().element_ref(&input_ref)
+                        .child(crate::ui::input::editable_input().element_ref(&input_ref)
                             .label(t("Command palette"))
                             .value(move || current.get().map_or_else(String::new, |value| value.query.clone()))
                             .placeholder(move || current.get().map_or_else(String::new, |value| value.placeholder.resolve().to_string()))

@@ -269,7 +269,7 @@ fn scoped_input(
         move |(_, mixed, saved)| {
             let draft = signal(if mixed { String::new() } else { saved.clone() });
             let edited = signal(false);
-            nsh_base::input()
+            crate::ui::input::editable_input()
                 .multiline(multiline)
                 .value(move || draft.get())
                 .on_change(move |value: &str| {
@@ -620,7 +620,7 @@ fn retention_control(
                 return text(t("Off")).app_class(tw("text-xs text-muted-foreground")).into_element();
             }
             view().app_class(tw("flex flex-row items-center gap-2"))
-                .child(nsh_base::input()
+                .child(crate::ui::input::editable_input()
                     .label(crate::i18n::tr("{label} in days", &[("label", t3_i18n::Value::Text(Text::from(label).resolve().to_string()))]))
                     .value(move || draft.get())
                     .keyboard_type(KeyboardType::Number)

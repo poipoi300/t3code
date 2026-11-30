@@ -495,6 +495,8 @@ fn recorder(
     error: Signal<Option<String>>,
 ) -> AnyElement {
     let recording = signal(false);
+    // The recorder captures raw keys. Its capture claim suspends app bindings, including
+    // those allowed in ordinary text fields, until recording ends.
     let capture =
         use_context::<Keybindings>().map(|keys| keys.context.focus_claim("keybindingCapture"));
     let finish = {
@@ -815,7 +817,7 @@ fn field(
     disabled: impl Fn() -> bool + 'static,
     on_edit: impl Fn() + 'static,
 ) -> nsh_base::Input {
-    nsh_base::input()
+    crate::ui::input::editable_input()
         .label(t(label))
         .placeholder(t(placeholder))
         .value(move || value.get())

@@ -240,7 +240,7 @@ fn diff_comment_draft(
     view()
         .app_class(tw("px-3 py-2 font-sans text-foreground"))
         .child(
-            nsh_base::input()
+            crate::ui::input::editable_input()
                 .label(tr(
                     "Comment on lines {range}",
                     &[("range", Value::Text(range_label))],

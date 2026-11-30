@@ -159,7 +159,7 @@ fn control(
                     .app_class(tw("flex flex-row items-center gap-1"))
                     .child(step(false))
                     .child(
-                        nsh_base::input()
+                        crate::ui::input::editable_input()
                             .label(tr("{label} in days", &[("label", Value::Text(t(label)))]))
                             .auto_focus(saved.get_untracked().is_none())
                             .keyboard_type(KeyboardType::Number)

@@ -621,7 +621,7 @@ pub fn command_input(state: CommandState, options: InputOptions) -> impl IntoEle
                     tw(&cn([Some("absolute inset-y-0 start-px z-10 flex items-center opacity-80"), Some(&padding)]))
                 }).child(addon))
                 .child(view().app_class(tw("relative inline-flex w-full rounded-lg border border-transparent bg-transparent text-base text-foreground sm:text-sm shadow-none"))
-                    .child(nsh_base::input().element_ref(&state.input)
+                    .child(crate::ui::input::editable_input().element_ref(&state.input)
                         .role(AccessibilityRole::Combobox)
                         .accessibility_state(move || AccessibilityState {
                             expanded: Some(true), has_popup: true,

@@ -325,6 +325,7 @@ enum SidebarScenario {
     DraggableShelves,
     RejectedShelfDrop,
     ProviderUpdates,
+    EditableFocus,
 }
 
 #[component]
@@ -399,6 +400,16 @@ fn LiveSidebarFixture(props: LiveSidebarFixtureProps) -> impl IntoElement {
         });
     });
     let server = FakeEnvironment::new("sidebar-remote", spawner.clone());
+    if props.scenario == SidebarScenario::EditableFocus as usize {
+        use t3_client::view_logic::shell::keybindings::compile_rule;
+        let rule = serde_json::from_value(json!({
+            "key": "2", "command": "sidebar.toggle", "when": "!editableFocus",
+        }))
+        .expect("focus-sensitive shortcut rule");
+        server.edit_config(|config| {
+            config["keybindings"] = json!([compile_rule(&rule).expect("resolved shortcut")]);
+        });
+    }
     let mut initial = shell(&[("alpha", "Alpha thread"), ("beta", "Beta thread")]);
     if props.scenario == SidebarScenario::ConfirmUnpin as usize {
         for thread in initial["threads"].as_array_mut().expect("thread rows") {
@@ -759,6 +770,15 @@ fn LiveSidebarFixture(props: LiveSidebarFixtureProps) -> impl IntoElement {
 
 pub(super) fn start_live_sidebar(window: (f32, f32)) -> Headless {
     start_sidebar(window, Root::of::<LiveSidebar>())
+}
+
+pub(super) fn start_editable_focus_sidebar() -> Headless {
+    start_sidebar(
+        DESKTOP,
+        Root::new::<LiveSidebarFixture>(|| LiveSidebarFixtureProps {
+            scenario: SidebarScenario::EditableFocus as usize,
+        }),
+    )
 }
 
 fn start_sidebar(window: (f32, f32), root: Root) -> Headless {

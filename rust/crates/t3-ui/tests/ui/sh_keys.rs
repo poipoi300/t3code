@@ -237,3 +237,215 @@ fn raw_event_adapter_preserves_physical_identity_repeats_and_releases() {
     raw.key = "8".into();
     assert!(!t3_ui::keys::bindings::client_event(&raw, true, false).alt_graph);
 }
+
+pub(super) fn register_editable_focus_probe(keys: Keybindings) -> Signal<u32> {
+    let count = signal(0);
+    let rules = compile_config(&["2", "x", "z"].map(|key| {
+        serde_json::from_value(json!({
+            "key": key, "command": "sidebar.toggle", "when": "!editableFocus",
+        }))
+        .expect("focus-sensitive binding")
+    }));
+    keys.register(
+        Scope {
+            phase: Phase::Capture,
+            keybindings: Some(std::rc::Rc::new(move || rules.clone())),
+            ..Default::default()
+        }
+        .command("sidebar.toggle", move |event| {
+            event.claim();
+            count.update(|count| *count += 1);
+            true
+        }),
+    );
+    count
+}
+
+pub(super) fn expect_editable_focus_text(app: &mut Headless, selector: &str) {
+    app.clear(selector).expect("clear field");
+    app.type_text(selector, "").expect("focus field");
+    app.press_keys(&["a", "x", "z"]).expect("type letter keys");
+    assert_eq!(app.screen().input_text(selector), Ok(Some("axz")));
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct EditableFocusProps {
+    field: String,
+}
+
+#[component]
+fn EditableFocusFixture(props: EditableFocusProps) -> impl IntoElement {
+    use t3_ui::{
+        screens::sidebar::{
+            actions::thread_rename_input,
+            chrome::{SidebarThreadHeaderProps, sidebar_thread_header},
+        },
+        theme::{self, ThemeChoice},
+        ui::{
+            combobox,
+            command::{CommandOptions, CommandState, InputOptions, command_input},
+            menu::menu_search_input,
+            slider::{NumberFieldProps, NumberFieldSize, number_field_control},
+        },
+    };
+
+    theme::install(&ThemeChoice::default());
+    provide_context(Navigator::new(Route::Home));
+    let keys = Keybindings::attach(ClientStore::default(), signal(vec![]), signal(None));
+    provide_context(keys);
+    let count = register_editable_focus_probe(keys);
+    let field = match props.field.as_str() {
+        "search" => sidebar_thread_header(
+            SidebarThreadHeaderProps::new(signal(String::new()), true.into()),
+            view,
+        )
+        .into_element(),
+        "rename" => thread_rename_input(signal(String::new()), || {}, || {}).into_element(),
+        "command" => command_input(
+            CommandState::new(Vec::new, CommandOptions::default(), |_| {}),
+            InputOptions::new("Command query", ""),
+        )
+        .into_element(),
+        "combobox" => combobox::combobox_input(
+            combobox::ComboboxState::new(Vec::new, combobox::Options::default()),
+            combobox::InputOptions::new("Combo query"),
+        )
+        .into_element(),
+        "menu" => menu_search_input(
+            signal(String::new()),
+            String::new(),
+            "Menu query".into(),
+            || false,
+        )
+        .into_element(),
+        "number" => {
+            let value = signal(None);
+            number_field_control(
+                NumberFieldProps::new("Number query", Prop::bind(move || value.get())),
+                NumberFieldSize::Default,
+                move |next| value.set(next),
+            )
+            .into_element()
+        }
+        _ => unreachable!(),
+    };
+    view()
+        .w_full()
+        .h_full()
+        .child(bindings_host(keys))
+        .child(text(move || format!("Shortcut presses {}", count.get())))
+        .child(field)
+}
+
+fn start_editable_focus(field: &'static str) -> Headless {
+    let mut sets = t3_ui::registries();
+    let mut registry = Registry::new();
+    registry.register::<EditableFocusFixture>();
+    sets.push(registry);
+    let mut app = Headless::start(EngineConfig {
+        ui_sets: sets,
+        viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
+        ..EngineConfig::new(Root::new::<EditableFocusFixture>(move || {
+            EditableFocusProps {
+                field: field.into(),
+            }
+        }))
+    })
+    .expect("focus fixture");
+    app.first_render().expect("render the focus fixture");
+    app
+}
+
+fn assert_editable_focus(field: &'static str, selector: &str) {
+    let mut app = start_editable_focus(field);
+    app.wait_for(selector).expect("field mounted");
+    expect_editable_focus_text(&mut app, selector);
+    assert!(app.screen().shows("Shortcut presses 0"));
+}
+
+#[test]
+fn editable_focus_sidebar_search() {
+    assert_editable_focus("search", "id:sidebar-thread-search");
+}
+
+#[test]
+fn editable_focus_sidebar_rename() {
+    assert_editable_focus("rename", "label:Thread title");
+}
+
+#[test]
+fn editable_focus_command_query() {
+    assert_editable_focus("command", "label:Command query");
+}
+
+#[test]
+fn editable_focus_number_input() {
+    let mut app = start_editable_focus("number");
+    let selector = "label:Number query";
+    app.type_text(selector, "").expect("focus number input");
+    app.press_keys(&["1", "2", "3"]).expect("type digits");
+    assert_eq!(app.screen().input_text(selector), Ok(Some("123")));
+    assert!(app.screen().shows("Shortcut presses 0"));
+}
+
+#[test]
+fn editable_focus_combobox_query() {
+    assert_editable_focus("combobox", "label:Combo query");
+}
+
+#[test]
+fn editable_focus_menu_query() {
+    assert_editable_focus("menu", "label:Menu query");
+}
+
+#[test]
+fn editable_focus_raw_input_constructors_stay_at_the_focus_boundary() {
+    use std::{fs, path::Path};
+
+    let raw = regex::Regex::new(
+        r"\b(?:nsh_base|nsh_core(?:::element)?)\s*::\s*(input|number_input|time_field)\s*\(",
+    )
+    .expect("raw input constructor pattern");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut dirs = vec![root.clone()];
+    let mut violations = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).expect("source directory") {
+            let entry = entry.expect("source entry");
+            let path = entry.path();
+            if entry.file_type().expect("source entry type").is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|ext| ext != "rs") {
+                continue;
+            }
+            let file = path.strip_prefix(&root).expect("path below src");
+            let source = fs::read_to_string(&path).expect("read Rust source");
+            let mut composer_picker_exception =
+                file == Path::new("screens/composer/model_picker.rs");
+            for capture in raw.captures_iter(&source) {
+                let kind = &capture[1];
+                // The composer lane owns the existing model picker input.
+                if kind == "input" && std::mem::take(&mut composer_picker_exception) {
+                    continue;
+                }
+                if file != Path::new("ui/input.rs") {
+                    let start = capture.get(0).expect("whole match").start();
+                    let line = source[..start]
+                        .bytes()
+                        .filter(|byte| *byte == b'\n')
+                        .count()
+                        + 1;
+                    violations.push(format!("{}:{line}: {kind}", file.display()));
+                }
+            }
+        }
+    }
+    violations.sort();
+    assert!(
+        violations.is_empty(),
+        "Use an editable-focus input from ui::input:\n{}",
+        violations.join("\n")
+    );
+}

@@ -156,7 +156,7 @@ fn credential_field(
     change: impl Fn(String) + 'static,
     submit: impl Fn() + 'static,
 ) -> impl IntoElement {
-    nsh_base::input()
+    crate::ui::input::editable_input()
         .label(label)
         .placeholder(placeholder)
         .masked(masked)

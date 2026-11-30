@@ -529,7 +529,7 @@ fn snooze_time_field(
         .app_class(tw("flex min-w-0 flex-row flex-wrap items-center gap-2"))
         .child(text(t("at")).app_class(tw("text-xs text-muted-foreground")))
         .child(
-            nsh_base::input()
+            crate::ui::input::editable_input()
                 .value(move || draft.get())
                 .on_change(move |value: &str| {
                     draft.set(value.to_owned());
@@ -609,7 +609,7 @@ fn snooze_duration_fields(
     view()
         .app_class(tw("flex min-w-0 flex-row flex-wrap items-center gap-2"))
         .child(
-            nsh_base::input()
+            crate::ui::input::editable_input()
                 .value(move || draft.get())
                 .keyboard_type(KeyboardType::Number)
                 .on_change(move |text: &str| draft.set(text.to_owned()))

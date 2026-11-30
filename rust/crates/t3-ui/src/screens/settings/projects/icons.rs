@@ -299,7 +299,7 @@ fn project_icon_picker_body(
                 view().app_class(tw("flex flex-col gap-3"))
                     .child(scroll().app_class(tw("max-h-64")).child(choices))
                     .child(text(t("Or paste any emoji")).app_class(tw("mb-2 text-xs font-medium text-muted-foreground")))
-                    .child(nsh_base::input()
+                    .child(crate::ui::input::editable_input()
                         .label(t("Custom emoji")).placeholder(t("Paste an emoji"))
                         .value(move || custom_emoji.get())
                         .on_change(move |value: &str| {

@@ -231,7 +231,7 @@ fn writing_instructions(
         input.on_focus_out(move || commit());
     }
     view().app_class(tw("flex flex-col gap-2"))
-        .child(nsh_base::input()
+        .child(crate::ui::input::editable_input()
             .element_ref(&input)
             .label(Text::client_key(label).resolve())
             .multiline(true)

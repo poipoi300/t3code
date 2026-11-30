@@ -285,7 +285,7 @@ fn composer(
     view()
         .app_class(tw("flex min-w-0 flex-col gap-1"))
         .child(
-            nsh_base::input()
+            crate::ui::input::editable_input()
                 .label(label.clone())
                 .placeholder(label)
                 .multiline(true)

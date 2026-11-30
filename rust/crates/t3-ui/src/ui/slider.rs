@@ -128,7 +128,7 @@ pub fn number_field_input(state: NumberFieldState) -> impl IntoElement {
     let readonly = props.readonly;
     let label = stored(props.label);
     let placeholder = stored(props.placeholder);
-    nsh_base::number_input().value(props.value).min(props.min).max(props.max).step(props.step)
+    crate::ui::input::number_input().value(props.value).min(props.min).max(props.max).step(props.step)
         .disabled(disabled).readonly(readonly)
         .accessibility_label(move || Some(label.with(|s| ts(s))))
         .placeholder(move || placeholder.with(|s| s.as_ref().map(|s| ts(s))))

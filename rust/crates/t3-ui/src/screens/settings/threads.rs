@@ -98,7 +98,7 @@ fn auto_settle_days_input(context: SettingsContext) -> impl IntoElement {
             });
         }
     };
-    nsh_base::input()
+    crate::ui::input::editable_input()
         .value(move || field.with(|f| f.draft.clone()))
         .keyboard_type(KeyboardType::Number)
         .on_change(move |draft: &str| field.update(|current| *current = current.edit(draft)))
@@ -136,7 +136,7 @@ fn draft_input(
         }
     };
     let submit = commit.clone();
-    nsh_base::input()
+    crate::ui::input::editable_input()
         .value(move || draft.get())
         .on_change(move |text: &str| draft.set(text.to_owned()))
         .on_blur(commit)
@@ -511,7 +511,7 @@ fn thread_title_instructions_settings(context: SettingsContext) -> impl IntoElem
                         view()
                             .app_class(tw("mt-3 max-w-2xl pb-3.5"))
                             .child(
-                                nsh_base::input()
+                                crate::ui::input::editable_input()
                                     .multiline(true)
                                     .value(move || draft.get())
                                     .on_change(move |text: &str| {

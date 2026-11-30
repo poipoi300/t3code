@@ -1133,7 +1133,7 @@ fn instance_info(
                 .control(move || {
                     let (page, env, id, old) = (page.clone(), env.clone(), id.clone(), old.clone());
                     let initial = old.clone();
-                    nsh_base::input()
+                    crate::ui::input::editable_input()
                         .app_class(tw(
                             "min-w-0 flex-1 rounded-md border border-input px-2 text-sm",
                         ))

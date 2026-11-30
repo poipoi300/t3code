@@ -179,7 +179,7 @@ fn link_dialog(
                         view()
                             .app_class(tw("flex flex-col gap-2"))
                             .child(
-                                nsh_base::input()
+                                crate::ui::input::editable_input()
                                     .element_ref(&input_ref)
                                     .label(t("Pull request reference"))
                                     .placeholder(t("Pull request URL or #42"))

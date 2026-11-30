@@ -657,7 +657,7 @@ pub fn thread_find_bar(find: ThreadFind) -> impl IntoElement {
                 .bg(crate::ui::popover::dropdown_glass_background)
                 // index.css @utility dropdown-glass supplies the contrast border as well as blur.
                 .border_color(move || tokens().color("contrast-foreground").unwrap_or_default().opacity(0.1))
-                .child(nsh_base::input().element_ref(&find.input)
+                .child(crate::ui::input::editable_input().element_ref(&find.input)
                     .value(move || find.state.with(|state| state.query.clone()))
                     .on_change(move |query: &str| find.set_query(query))
                     .placeholder(t("Find in thread")).label(ts("Find in thread"))

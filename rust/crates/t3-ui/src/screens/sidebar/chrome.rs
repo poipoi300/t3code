@@ -393,7 +393,7 @@ pub fn sidebar_thread_header<E: IntoElement>(
             "flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-sm font-medium text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-within:bg-sidebar-row-hover focus-within:text-sidebar-foreground focus-within:ring-1 focus-within:ring-inset focus-within:ring-ring/70", &[]))
             .child(icon(Icon::Search, 16.0, move || palette().sidebar_icon))
             // The frozen Input has no unstyled variant; put SidebarInput's child classes on NSH's input.
-            .child(nsh_base::input().element_ref(&input).value(move || props.search_query.get())
+            .child(crate::ui::input::editable_input().element_ref(&input).value(move || props.search_query.get())
                 .role(AccessibilityRole::Combobox)
                 .accessibility_state(move || AccessibilityState { expanded: Some(results_visible()), ..Default::default() })
                 .accessibility_controls(move || results_visible().then(|| props.search_results_ref.get()).flatten())

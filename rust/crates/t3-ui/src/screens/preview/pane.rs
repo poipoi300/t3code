@@ -500,7 +500,7 @@ fn preview_chrome_row(
                 })),
         )
         .child(
-            nsh_base::input()
+            crate::ui::input::editable_input()
                 .label(t("Search or enter URL"))
                 .placeholder(t("Search or enter URL"))
                 .value(move || address.value())

@@ -129,7 +129,7 @@ pub fn settings_search_field(
         }))
         // SidebarInput's child classes on NSH's input; a native field clears on Escape itself.
         .child(
-            nsh_base::input()
+            crate::ui::input::editable_input()
                 .element_ref(&search.input)
                 .value(move || search.query.get())
                 .role(AccessibilityRole::Combobox)

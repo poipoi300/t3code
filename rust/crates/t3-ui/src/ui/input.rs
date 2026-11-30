@@ -60,7 +60,7 @@ fn field(
             InputSize::Lg => m.control_lg,
         })
     };
-    let input = nsh_base::input()
+    editable_input()
         .masked(masked)
         .disabled(disabled)
         .value(move || value.get())
@@ -82,7 +82,12 @@ fn field(
         })
         .text_size(move || px(metrics().text))
         .text_color(move || palette().foreground)
-        .focus_visible(|s| s.ring(px(2.0)).ring_inset().ring_color(palette().ring));
+        .focus_visible(|s| s.ring(px(2.0)).ring_inset().ring_color(palette().ring))
+}
+
+/// Native text entry for callers that supply their own styling and value handling.
+pub(crate) fn editable_input() -> nsh_base::Input {
+    let input = nsh_base::input();
     let Some(keys) = use_context::<Keybindings>() else {
         return input;
     };
@@ -91,6 +96,23 @@ fn field(
     input
         .on_focus(move || report(true))
         .on_blur(move || blur(false))
+}
+
+pub(crate) fn number_input() -> nsh_base::NumberInputElement {
+    nsh_base::number_input().element_ref(&editable_input_boundary())
+}
+
+pub(crate) fn time_input() -> nsh_base::TimeFieldElement {
+    nsh_base::time_field().element_ref(&editable_input_boundary())
+}
+
+// Composite fields own their native input. The component root contains its focus.
+fn editable_input_boundary() -> ElementRef {
+    let boundary = element_ref();
+    if let Some(keys) = use_context::<Keybindings>() {
+        keys.context.focus_within(boundary, "editableFocus");
+    }
+    boundary
 }
 
 pub(crate) fn escape_input(

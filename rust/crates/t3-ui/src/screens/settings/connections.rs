@@ -778,7 +778,7 @@ fn add_environment(
         if ssh {
             let field = |label: &'static str, hint: &'static str, value: Signal<String>| {
                 view().child(text(t(label))).child(
-                    nsh_base::input()
+                    crate::ui::input::editable_input()
                         .label(t(label))
                         .placeholder(t(hint))
                         .disabled(move || busy.get())
@@ -798,7 +798,7 @@ fn add_environment(
             .app_class(tw("space-y-3"))
             .child(text(t("Host")))
             .child(
-                nsh_base::input()
+                crate::ui::input::editable_input()
                     .label(t("Host"))
                     .placeholder(t("backend.example.com"))
                     .disabled(move || busy.get())
@@ -1419,7 +1419,7 @@ fn peer_form(
             picker.disabled=Prop::bind(move ||busy.get());
 select(picker,move |value|choice.set(value.map(|v|v.to_string())))})))
                 .child(region(move ||machine.get().is_some_and(|m|m.linked),|yes|yes.then(||text(t("Already linked. Linking again renews it with the access you pick.")))))
-                .child(region(move ||manual.get(),move |show|show.then(||view().child(text(t("Address"))).child(nsh_base::input().label(t("Address")).placeholder(t("https://box.example.ts.net")).value(move ||address.get()).disabled(move ||busy.get()).on_change(move |raw:&str|{address.set(raw.to_owned());if choice.get_untracked().is_none(){choice.set(Some(ANOTHER_ADDRESS.into()));}})))))
+                .child(region(move ||manual.get(),move |show|show.then(||view().child(text(t("Address"))).child(crate::ui::input::editable_input().label(t("Address")).placeholder(t("https://box.example.ts.net")).value(move ||address.get()).disabled(move ||busy.get()).on_change(move |raw:&str|{address.set(raw.to_owned());if choice.get_untracked().is_none(){choice.set(Some(ANOTHER_ADDRESS.into()));}})))))
                 .child(region(move ||manual.get()&&!address.get().trim().is_empty(), move |show|show.then(||view()
                     .child(text(t("Check this address")))
                     .child(text(t("This app cannot confirm it is one of your machines. The pairing code you paste is sent there.")))

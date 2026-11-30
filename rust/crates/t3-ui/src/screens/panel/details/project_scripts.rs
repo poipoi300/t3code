@@ -839,7 +839,7 @@ fn text_input(
     on_change: impl Fn(String) + 'static,
 ) -> impl IntoElement {
     // UI-FORM has no Textarea yet; the NSH multiline input keeps its contents.
-    nsh_base::input()
+    crate::ui::input::editable_input()
         .test_id(id)
         .label(label)
         .placeholder(placeholder)

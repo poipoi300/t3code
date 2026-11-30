@@ -515,7 +515,7 @@ fn reviewer_picker(
                 .w(px(288.0))
                 .app_class(tw("flex flex-col gap-1 p-2"))
                 .child(
-                    nsh_base::input()
+                    crate::ui::input::editable_input()
                         .value(move || query.get())
                         .on_change(move |value: &str| query.set(value.to_owned()))
                         .placeholder(move || search_placeholder.clone())
@@ -732,7 +732,7 @@ fn label_picker(
                 .w(px(288.0))
                 .app_class(tw("flex flex-col gap-1 p-2"))
                 .child(
-                    nsh_base::input()
+                    crate::ui::input::editable_input()
                         .value(move || query.get())
                         .on_change(move |value: &str| query.set(value.to_owned()))
                         .placeholder(move || search_placeholder.clone())

@@ -695,7 +695,7 @@ fn font_row(
             props.popup = Popup { align: Align::End, ..Popup::default() };
             view().app_class(tw("flex w-full flex-row flex-wrap items-center gap-2 sm:w-auto"))
                 .child(view().app_class(tw("min-w-36 flex-1 sm:w-44 sm:flex-none"))
-                    .child(nsh_base::input()
+                    .child(crate::ui::input::editable_input()
                         .label(tr("{title} family", &[("title", t3_i18n::Value::Text(Text::from(title).resolve().to_string()))]))
                         .value(move || draft.get())
                         .placeholder(if family == "fontFamilySans" || family == "fontFamilyComposer" { t("System default") } else { t("System monospace") })
@@ -794,7 +794,7 @@ fn font_previews(context: SettingsContext, row: FontRow) -> AnyElement {
                     "mt-1 mb-2 rounded-lg border border-border bg-background px-3 py-2",
                 ))
                 .child(
-                    nsh_base::input()
+                    crate::ui::input::editable_input()
                         .multiline(true)
                         .value(move || prompt.get())
                         .on_change(move |next: &str| prompt.set(next.to_owned()))

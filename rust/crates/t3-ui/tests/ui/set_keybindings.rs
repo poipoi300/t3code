@@ -142,3 +142,35 @@ fn escape_clears_a_keybinding_search_and_dismisses_an_inline_edit() {
     assert!(!app.screen().shows("Record shortcut"));
     app.wait_for(search).expect("settings remains open");
 }
+
+#[test]
+fn editable_focus_keybinding_search() {
+    let mut app = start_connected(DESKTOP, SettingsPage::Keybindings, Remote::default());
+    super::sh_keys::expect_editable_focus_text(&mut app, "label:Search keybindings");
+    assert!(app.screen().shows("Shortcut presses 0"));
+}
+
+#[test]
+fn editable_focus_keybinding_expression() {
+    let mut app = start_connected(DESKTOP, SettingsPage::Keybindings, Remote::default());
+    app.type_text("label:Search keybindings", "sidebar.toggle")
+        .expect("find shortcut");
+    app.press("role:button[Edit Sidebar: Toggle shortcut]")
+        .expect("edit shortcut");
+    super::sh_keys::expect_editable_focus_text(&mut app, "label:When expression");
+    assert!(app.screen().shows("Shortcut presses 0"));
+}
+
+#[test]
+fn editable_focus_keybinding_manual_shortcut_and_recorder() {
+    let mut app = start_connected(DESKTOP, SettingsPage::Keybindings, Remote::default());
+    app.type_text("label:Search keybindings", "sidebar.toggle")
+        .expect("find shortcut");
+    app.press("role:button[Edit Sidebar: Toggle shortcut]")
+        .expect("edit shortcut");
+    super::sh_keys::expect_editable_focus_text(&mut app, "label:Shortcut");
+    app.press("role:button[Record shortcut]").expect("record");
+    app.press_key("z").expect("record the global shortcut key");
+    assert_eq!(app.screen().input_text("label:Shortcut"), Ok(Some("z")));
+    assert!(app.screen().shows("Shortcut presses 0"));
+}

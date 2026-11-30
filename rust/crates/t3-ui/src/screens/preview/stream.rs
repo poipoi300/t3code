@@ -663,7 +663,7 @@ fn browser_entry(
             )
             .filter_map(|key| Keystroke::parse(key, os()).ok()),
     );
-    nsh_base::input()
+    crate::ui::input::editable_input()
         .element_ref(&entry)
         .test_id("preview-mobile-input")
         .label(t("Browser page input"))

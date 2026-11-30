@@ -269,7 +269,7 @@ fn import(state: ThemeState, form: Signal<Option<Form>>) -> AnyElement {
             view().app_class(tw("flex flex-col gap-4"))
                 .child(drop_area())
                 .child(text(t("Theme JSON")).app_class(tw("text-sm font-medium")))
-                .child(nsh_base::input().label(t("Theme JSON")).multiline(true).value(move ||json.get())
+                .child(crate::ui::input::editable_input().label(t("Theme JSON")).multiline(true).value(move ||json.get())
                     .on_change(move |s:&str| json.set(s.into())).app_class(tw("h-32 w-full rounded-lg border border-input bg-background p-2 font-mono text-xs")))
                 .child(view().app_class(tw("flex flex-col-reverse gap-2 sm:flex-row sm:justify-end"))
                     .child(control("Cancel",move ||form.set(None)))
@@ -566,7 +566,7 @@ fn editor(
         error: draft.error,
         session: use_context::<super::ThemeForms>().map(|host| host.draft),
     };
-    let name_field = nsh_base::input()
+    let name_field = crate::ui::input::editable_input()
         .label(t("Theme name"))
         .value(move || name.get())
         .placeholder(if editing {
@@ -687,7 +687,7 @@ fn editor(
         .child(text(t("Colors")))
         .child(region(move ||advanced.get(), move |on| {
             if on {
-                nsh_base::input().label(t("Filter colors")).placeholder(t("Filter colors"))
+                crate::ui::input::editable_input().label(t("Filter colors")).placeholder(t("Filter colors"))
                     .value(move || filter.get()).on_change(move |s:&str| filter.set(s.into())).into_element()
             } else {text(t("Two colors, rest derived")).into_element()}
         }))
@@ -737,7 +737,7 @@ fn editor(
                                 .child(nsh_base::button().accessibility_label(SharedString::from(format!("Pick {label} color")))
                                     .on_press(move || active_role.update(|open| *open = (*open != Some(role)).then_some(role)))
                                     .child(text(SharedString::from(label.clone()))))
-                                .child(nsh_base::input().label(SharedString::from(label))
+                                .child(crate::ui::input::editable_input().label(SharedString::from(label))
                                     .value(displayed).on_change(set_color)
                                     .app_class(tw("h-8 min-w-0 flex-1 rounded-lg border border-input px-2"))))
                             .child(region(move || active_role.get()==Some(role), move |open|
@@ -757,7 +757,7 @@ fn editor(
             move |open| {
                 open.then(|| {
                     view().child(text(t("Root and sidebar color variables are applied here. Other CSS is preserved on export.")))
-                      .child(nsh_base::input()
+                      .child(crate::ui::input::editable_input()
                         .label(t("Custom CSS"))
                         .multiline(true)
                         .value(move || css.get())

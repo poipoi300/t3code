@@ -324,7 +324,7 @@ fn editor_with(
                     "flex shrink-0 flex-col gap-2 border-t border-border p-2",
                 ))
                 .child(
-                    nsh_base::input()
+                    crate::ui::input::editable_input()
                         .label(t("Annotation note"))
                         .placeholder(t("Annotation note"))
                         .disabled(saving)

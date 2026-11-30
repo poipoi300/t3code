@@ -117,7 +117,7 @@ fn form(session: Stored<SessionEndpoint>, can_check: bool, endpoints: [Endpoint;
         let draft = signal(String::new());
         let status = signal("");
         let checking = signal(false);
-        let field = nsh_base::input()
+        let field = crate::ui::input::editable_input()
             .label(t(endpoint.label))
             .placeholder(if endpoint.value.is_empty() {
                 t("https://collector.example.com/v1/")

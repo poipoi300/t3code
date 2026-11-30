@@ -93,6 +93,7 @@ enum Case {
     FixedTime,
     Once,
     Webhook,
+    EditableFocus,
 }
 
 #[derive(Clone, PartialEq, Props)]
@@ -303,6 +304,14 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         spawn.clone(),
     );
     provide_context(Rt::new(store, Rc::new(client.clone()), Choice::Client));
+    let bindings = (props.case == Case::EditableFocus).then(|| {
+        use t3_ui::keys::bindings::{Keybindings, bindings_host};
+
+        let keys = Keybindings::attach(ClientStore::default(), signal(vec![]), signal(None));
+        provide_context(keys);
+        super::sh_keys::register_editable_focus_probe(keys);
+        bindings_host(keys)
+    });
     let primary_pairing = client.pair(server.pairing());
     let pairing_client = client.clone();
     spawn(
@@ -384,6 +393,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         view()
             .flex_1()
             .child(text(move || observed.get()))
+            .child(bindings)
             .child(shell::screen_for(page, &client))
             .child(t3_ui::ui::confirm::confirm_dialog_host()),
         t3_ui::ui::toast::Position::TopRight,
@@ -896,4 +906,19 @@ fn once_uses_target_zone_and_preserves_the_saved_offset_in_a_repeated_hour() {
     let [saves, _, _, _, _] = read_calls(&mut app);
     assert_eq!(saves.len(), 1);
     assert_eq!(saves[0]["schedule"]["runAt"], "2026-11-01T06:30:00.000Z");
+}
+
+#[test]
+fn editable_focus_scheduled_task_multiline_prompt() {
+    let mut app = start_with(false, false, false, Case::EditableFocus);
+    app.wait_for("Loading scheduled tasks")
+        .expect("loading tasks");
+    app.press_key("ctrl+shift+y").expect("publish tasks");
+    app.press("role:button[Edit Daily summary]")
+        .expect("edit task");
+    let prompt = "label:Prompt";
+    super::sh_keys::expect_editable_focus_text(&mut app, prompt);
+    app.press_key("enter").expect("insert a newline");
+    app.press_keys(&["z", "x"]).expect("type the second line");
+    assert_eq!(app.screen().input_text(prompt), Ok(Some("axz\nzx")));
 }

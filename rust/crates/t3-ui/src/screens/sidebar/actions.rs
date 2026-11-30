@@ -513,7 +513,7 @@ pub fn thread_rename_input_with_style(
             );
         }
     });
-    nsh_base::input()
+    crate::ui::input::editable_input()
         .element_ref(&node)
         .auto_focus(true)
         .value(move || title.get())

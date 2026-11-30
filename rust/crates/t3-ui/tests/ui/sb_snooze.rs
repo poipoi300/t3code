@@ -241,3 +241,24 @@ fn live_sidebar_custom_snooze_exposes_schedule_type_and_pressed_state() {
         Some(Checked::True)
     );
 }
+
+#[test]
+fn editable_focus_snooze_time() {
+    use super::sb_actions_1::{open_row_menu, start_editable_focus_sidebar};
+
+    let mut app = start_editable_focus_sidebar();
+    open_row_menu(&mut app, DESKTOP, "Alpha thread");
+    app.press("role:menuitem[Snooze]")
+        .expect("open snooze menu");
+    app.press("role:menuitem[Custom…]")
+        .expect("open custom snooze");
+    let selector = "label:Time";
+    app.type_text(selector, "").expect("focus time field");
+    app.press_key("1").expect("type the first hour digit");
+    app.press_key("2").expect("type the second hour digit");
+    let value = app.screen().input_text(selector).expect("time field value");
+    assert_eq!(
+        value.and_then(|s| s.split_once(':')).map(|(hour, _)| hour),
+        Some("12")
+    );
+}

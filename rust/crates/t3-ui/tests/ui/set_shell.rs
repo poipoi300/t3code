@@ -515,7 +515,8 @@ fn Connected(props: ConnectedProps) -> impl IntoElement {
                 true
             }),
         );
-        keys
+        let count = super::sh_keys::register_editable_focus_probe(keys);
+        (keys, count)
     });
     let updates = signal(Vec::<serde_json::Value>::new());
     let observed = server.clone();
@@ -549,9 +550,10 @@ fn Connected(props: ConnectedProps) -> impl IntoElement {
                     .unwrap_or_default())
             )
         }))
-        .child(shortcuts.map(|keys| {
+        .child(shortcuts.map(|(keys, count)| {
             view()
                 .child(t3_ui::keys::bindings::bindings_host(keys))
+                .child(text(move || format!("Shortcut presses {}", count.get())))
                 .child(text(move || {
                     format!("Palette presses {}", palette_presses.get())
                 }))

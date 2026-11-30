@@ -549,7 +549,7 @@ fn file_search_field(
             ])))
         })
         .child(
-            nsh_base::input()
+            crate::ui::input::editable_input()
                 .element_ref(&input)
                 .value(move || value.get())
                 .on_change(move |next: &str| {

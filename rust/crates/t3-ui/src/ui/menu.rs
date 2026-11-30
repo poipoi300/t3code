@@ -557,7 +557,7 @@ fn SearchInput(props: SearchInputProps, cx: Scope<SearchInputEvent>) -> impl Int
             .child(view().app_class(tw("rounded-none bg-transparent text-sm")).child(
                 // Input's selector rules live on the native input; its frozen wrapper has no
                 // unstyled/sm variant, so use the same NSH input that wrapper uses.
-                nsh_base::input()
+                crate::ui::input::editable_input()
                     .value(move || props.value.get().to_string())
                     .on_change(move |value: &str| cx.emit(SearchInputEvent::Change(value.to_owned().into())))
                     .placeholder(move || props.placeholder.get().to_string())

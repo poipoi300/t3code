@@ -1143,7 +1143,7 @@ fn webhook_fields(
         .child(endpoint.map(|endpoint| {
             field(
                 "Webhook URL",
-                nsh_base::input()
+                crate::ui::input::editable_input()
                     .label(t("Webhook URL"))
                     .value(endpoint)
                     .disabled(true)
@@ -1385,7 +1385,7 @@ fn text_entry(
 ) -> impl IntoElement {
     field(
         label,
-        nsh_base::input()
+        crate::ui::input::editable_input()
             .label(t(label))
             .multiline(multiline)
             .disabled(move || saving.get())

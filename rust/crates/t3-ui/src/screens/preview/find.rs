@@ -134,7 +134,7 @@ impl FindBar {
                 let cannot_step = move || self.result.get() != Some(Ok(true));
                 view()
                 .app_class(tw("flex min-h-9 shrink-0 items-center gap-0.5 border-b border-border/60 bg-background px-2"))
-                .child(nsh_base::input()
+                .child(crate::ui::input::editable_input()
                     .element_ref(&self.input).auto_focus(true)
                     .label(ts("Find in page")).placeholder(t("Find in page"))
                     .value(move || self.query.get())
