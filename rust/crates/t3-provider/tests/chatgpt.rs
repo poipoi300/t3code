@@ -233,6 +233,48 @@ async fn login(h: &Harness, method: &str) -> (PendingLogin, String) {
     (pending, callback)
 }
 #[tokio::test]
+async fn a_blank_account_email_names_no_account_instead_of_failing() {
+    let h = harness(vec![]);
+    let profile = serde_json::from_value(
+        json!({"clientId":"oaiapp_blank","email":" \u{a0} ","connectionLabel":"Work"}),
+    )
+    .unwrap();
+    {
+        let mut saved = h.store.0.lock().await;
+        saved.registrations.profiles = vec![profile];
+        saved.registrations.last_client_id = Some("oaiapp_blank".into());
+    }
+    let methods = h.auth.methods().await.unwrap();
+    assert!(
+        methods.iter().all(|method| method.account_email.is_none()
+            && method.description.as_deref() != Some("Reconnect .")),
+        "{methods:?}"
+    );
+    assert_eq!(methods[0].description, None);
+    assert_eq!(methods.last().unwrap().name.0, "ChatGPT account · Work");
+}
+
+#[tokio::test]
+async fn a_padded_account_email_is_trimmed() {
+    let h = harness(vec![]);
+    let profile = serde_json::from_value(
+        json!({"clientId":"oaiapp_padded","email":" ada@example.com ","connectionLabel":"Work"}),
+    )
+    .unwrap();
+    {
+        let mut saved = h.store.0.lock().await;
+        saved.registrations.profiles = vec![profile];
+        saved.registrations.last_client_id = Some("oaiapp_padded".into());
+    }
+    let methods = h.auth.methods().await.unwrap();
+    assert_eq!(
+        methods[0].description.as_deref(),
+        Some("Reconnect ada@example.com.")
+    );
+    assert_eq!(methods.last().unwrap().name.0, "ada@example.com · Work");
+}
+
+#[tokio::test]
 async fn dynamic_pkce_login_verifies_identity_saves_original_registration_and_reuses_profile() {
     let h = harness(vec![discovery(), tokens(REQUIRED_SCOPE)]);
     let (pending, callback) = login(&h, "chatgpt").await;

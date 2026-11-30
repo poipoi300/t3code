@@ -1017,7 +1017,13 @@ impl AuthBackend for ChatGptAuth {
         profiles.sort_by_key(|p| Some(p.client_id.as_str()) != current);
         // Clients name the account to continue with from `accountEmail`.
         let email = |p: &t3_contracts::provider_setup::ChatGptReconnectProfile| {
-            p.email.clone().flatten().filter(|s| !s.is_empty())
+            // A blank address is no address: the wire types refuse one.
+            p.email
+                .as_ref()
+                .and_then(Option::as_deref)
+                .map(t3_contracts::wire::trim_js)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
         };
         let current_email = profiles
             .first()
