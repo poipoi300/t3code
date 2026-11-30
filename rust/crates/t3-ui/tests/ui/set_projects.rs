@@ -1,7 +1,7 @@
 //! Project settings through the production settings shell and a paired client.
 
 use crate::support::{DESKTOP, PHONE};
-use futures::FutureExt;
+use futures::{FutureExt, StreamExt};
 use nsh_core::prelude::*;
 use nsh_engine::{EngineConfig, Root};
 use nsh_testing::Headless;
@@ -117,6 +117,30 @@ fn ProjectsFixture(props: ProjectsFixtureProps) -> impl IntoElement {
         .boxed_local(),
     );
 
+    let reconnected = signal(false);
+    let reconnecting = client.clone();
+    on_key("ctrl+shift+r", move |_| {
+        let client = reconnecting.clone();
+        spawner(
+            async move {
+                let environment = t3_client::types::EnvironmentId("machine".into());
+                let mut changes = client.store().subscribe_environment(&environment);
+                let original = client.store().snapshot().environments[&environment].session;
+                client.reconnect(&environment).await.expect("reconnect");
+                while changes.next().await.is_some() {
+                    let snapshot = client.store().snapshot();
+                    let current = &snapshot.environments[&environment];
+                    if current.session != original
+                        && current.shell.status == t3_client::types::SyncStatus::Live
+                    {
+                        reconnected.set(true);
+                        return;
+                    }
+                }
+            }
+            .boxed_local(),
+        );
+    });
     let recorded = signal("");
     on_key("ctrl+shift+u", move |_| {
         let _hold_reply = &held_mutation;
@@ -194,13 +218,21 @@ fn ProjectsFixture(props: ProjectsFixtureProps) -> impl IntoElement {
         }
     });
     provide_context(Rt::new(store, Rc::new(client.clone()), Choice::Client));
-    view()
+    let content = view()
         .flex_1()
         .child(text(move || recorded.get()))
+        .child(text(move || {
+            if reconnected.get() {
+                "Project environment reconnected"
+            } else {
+                ""
+            }
+        }))
         .child(untracked(|| {
             settings_shell::screen_for(SettingsPage::Projects, &client)
         }))
-        .child(t3_ui::ui::confirm::confirm_dialog_host())
+        .child(t3_ui::ui::confirm::confirm_dialog_host());
+    t3_ui::ui::toast::toast_provider(content, t3_ui::ui::toast::Position::TopRight)
 }
 
 fn start_project(window: (f32, f32)) -> Headless {
@@ -430,6 +462,30 @@ fn removing_a_project_requires_confirmation() {
     app.press_key("ctrl+shift+u").expect("observe the mutation");
     app.wait_for("Removal received")
         .expect("scoped deletion reached the environment");
+}
+
+#[test]
+fn removing_a_project_cancels_with_a_notice_after_reconnect() {
+    let mut app = start_project(DESKTOP);
+    app.scroll("id:settings-page-content", px(1100.0))
+        .expect("show the danger section");
+    app.press("role:button[Remove project]")
+        .expect("request project deletion");
+    app.wait_for("role:button[Confirm]")
+        .expect("confirmation open");
+    app.press_key("ctrl+shift+r")
+        .expect("reconnect while confirming");
+    app.wait_for("Project environment reconnected")
+        .expect("replacement session live");
+    app.press("role:button[Confirm]")
+        .expect("confirm stale removal");
+    app.settle();
+    app.press_key("ctrl+shift+u")
+        .expect("observe the mutation log");
+    assert!(app.screen().shows("No project mutation received"));
+    assert!(!app.screen().shows("Failed to remove project"));
+    app.wait_for("Connection or selection changed. Review and try again.")
+        .expect("an informational refusal");
 }
 
 #[test]

@@ -256,7 +256,9 @@ impl Commands {
         self.busy.set(true);
         let result = work();
         self.tasks.spawn(async move {
-            if let Err(cause) = result.await {
+            if let Err(cause) = result.await
+                && !crate::ui::toast::report_session_refusal(&cause)
+            {
                 self.error.set(Some(command_error(&cause, error)));
             }
             self.busy.set(false);
@@ -866,11 +868,13 @@ fn add_environment(
                                     busy.set(false);
                                     return;
                                 }
-                                if service.get().add_relay(review).await.is_ok() {
-                                    form.set(None);
-                                } else {
-                                    busy.set(false);
-                                    error.set(Some(t("Could not add the route.")));
+                                match service.get().add_relay(review).await {
+                                    Ok(()) => form.set(None),
+                                    Err(cause) if crate::ui::toast::report_session_refusal(&cause) => busy.set(false),
+                                    Err(_) => {
+                                        busy.set(false);
+                                        error.set(Some(t("Could not add the route.")));
+                                    }
                                 }
                             });
                         };

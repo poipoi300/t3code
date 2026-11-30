@@ -149,7 +149,9 @@ impl ProjectSettings {
         let toasts = self.toasts.get();
         let task = command(services);
         self.tasks.spawn(async move {
-            if let Err(error) = task.await {
+            if let Err(error) = task.await
+                && !crate::ui::toast::report_session_refusal(&error)
+            {
                 toasts.add(ToastOptions {
                     variant: Variant::Error,
                     title: Text::from(title),
@@ -701,11 +703,20 @@ fn remove_members(
         return;
     };
     let toasts = settings.toasts.get();
+    let removal = (services.remove)(members, remaining);
     settings.tasks.spawn(async move {
         if !confirmed.await {
             return;
         }
-        match (services.remove)(members, remaining).await {
+        if !settings
+            .context
+            .view()
+            .is_some_and(|view| view.search == search)
+        {
+            crate::ui::toast::show_session_refusal();
+            return;
+        }
+        match removal.await {
             Ok(())
                 if whole
                     && settings
@@ -719,6 +730,7 @@ fn remove_members(
                 });
             }
             Ok(()) => {}
+            Err(error) if crate::ui::toast::report_session_refusal(&error) => {}
             Err(error) => {
                 toasts.add(ToastOptions {
                     variant: Variant::Error,
