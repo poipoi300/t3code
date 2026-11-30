@@ -95,7 +95,7 @@ pub struct GitPanel<P: Platform + Clone + 'static> {
 }
 
 pub(crate) struct Checkout {
-    status: Resource<VcsStatusResult>,
+    pub(crate) status: Resource<VcsStatusResult>,
     tasks: RefCell<Vec<AbortHandle>>,
 }
 impl Drop for Checkout {
@@ -159,7 +159,7 @@ impl<P: Platform + Clone + 'static> GitPanel<P> {
                 .boxed_local(),
         );
     }
-    fn checkout(&self, target: &CheckoutKey) -> Rc<Checkout> {
+    pub(crate) fn checkout(&self, target: &CheckoutKey) -> Rc<Checkout> {
         if let Some(checkout) = self
             .state
             .checkouts

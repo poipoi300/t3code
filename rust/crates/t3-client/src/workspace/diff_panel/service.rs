@@ -19,11 +19,14 @@ use crate::{
     thread_views::composer::send::Changes,
     types::{SyncStatus, ThreadKey},
     view_logic::shell::diff_state::{DiffStore, STORAGE_KEY, Selection},
-    workspace::git_panel::GitPanelState,
+    workspace::{
+        git_panel::{Checkout, GitPanelState},
+        vcs::CheckoutKey,
+    },
 };
 use futures::{
     FutureExt, StreamExt,
-    future::{Either, LocalBoxFuture},
+    future::LocalBoxFuture,
     lock::Mutex,
     stream::{LocalBoxStream, SelectAll},
 };
@@ -390,10 +393,8 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
     pub fn refresh(&self, key: &ThreadKey) {
         let selection = self.selection(key);
         let resolved = resolve_selection(key, &selection, &self.turns(key), None);
-        if let Some(input) = self.git_input(key, &resolved)
-            && let Some(lease) = self.git_lease(key, input)
-        {
-            lease.resource().invalidate();
+        if let Some(input) = self.git_input(key, &resolved) {
+            self.git_lease(key, input).resource().invalidate();
         }
     }
 
@@ -614,12 +615,12 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
         &self,
         key: &ThreadKey,
         input: ReviewDiffPreviewInput,
-    ) -> Option<QueryLease<ReviewDiffPreviewResult>> {
-        Some(self.runtime.query::<WsReviewGetDiffPreviewRpc>(
+    ) -> QueryLease<ReviewDiffPreviewResult> {
+        self.runtime.query::<WsReviewGetDiffPreviewRpc>(
             &key.environment,
             input,
             ResourcePolicy::default(),
-        ))
+        )
     }
 
     /// `useFilesystemReadAccess` for the git preview: the connected session's grant for it.
@@ -679,6 +680,7 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
             service,
             key,
             triggers,
+            checkout: None,
             active: None,
             parsed: None,
             shown: None,
@@ -693,15 +695,11 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
                 watch.service.load().await;
             }
             loop {
-                let next = {
-                    let changes = match watch.active.as_mut() {
-                        Some(active) => Either::Left(active.changes.next()),
-                        None => Either::Right(futures::future::pending()),
-                    };
-                    futures::future::select(watch.triggers.next(), changes).await
-                };
-                if let Either::Left((None, _)) = next {
-                    return None;
+                let (triggers, active, checkout) = (&mut watch.triggers, &mut watch.active, &mut watch.checkout);
+                futures::select! {
+                    change = triggers.next() => { change?; },
+                    _ = observe_change(active.as_mut().map(|active| &mut active.changes)).fuse() => (),
+                    _ = observe_change(checkout.as_mut().map(|checkout| &mut checkout.changes)).fuse() => (),
                 }
                 let snapshot = Rc::new(watch.compute());
                 if watch.last.as_ref() != Some(&snapshot) {
@@ -766,11 +764,29 @@ enum ActiveQuery {
 
 struct Active {
     identity: String,
+    ignore_whitespace: bool,
     query: ActiveQuery,
     changes: LocalBoxStream<'static, u64>,
     /// The answer's diff as shared text, kept while the answer is the same allocation (held
     /// here, so a later answer cannot take its address).
     text: Option<(TextSource, Rc<str>)>,
+    last_patch: Option<PatchState>,
+    updating_whitespace: bool,
+}
+
+struct WatchedCheckout {
+    target: CheckoutKey,
+    lease: Rc<Checkout>,
+    changes: LocalBoxStream<'static, u64>,
+}
+
+async fn observe_change(changes: Option<&mut LocalBoxStream<'static, u64>>) {
+    if let Some(changes) = changes
+        && changes.next().await.is_some()
+    {
+        return;
+    }
+    futures::future::pending::<()>().await;
 }
 
 #[derive(Clone)]
@@ -803,6 +819,7 @@ struct Watch<P: Platform + Clone + 'static> {
     service: DiffPanelService<P>,
     key: ThreadKey,
     triggers: SelectAll<LocalBoxStream<'static, ()>>,
+    checkout: Option<WatchedCheckout>,
     active: Option<Active>,
     /// The parsed files of the last patch text, by its allocation.
     parsed: Option<(Rc<str>, Option<RenderablePatch>)>,
@@ -817,10 +834,24 @@ struct Watch<P: Platform + Clone + 'static> {
 }
 
 impl<P: Platform + Clone + 'static> Watch<P> {
-    fn activate(&mut self, identity: String, query: impl FnOnce() -> ActiveQuery) {
-        if self.active.as_ref().is_some_and(|a| a.identity == identity) {
+    fn activate(
+        &mut self,
+        identity: String,
+        ignore_whitespace: bool,
+        query: impl FnOnce() -> ActiveQuery,
+    ) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.identity == identity && a.ignore_whitespace == ignore_whitespace)
+        {
             return;
         }
+        let last_patch = self
+            .active
+            .take()
+            .filter(|active| active.identity == identity)
+            .and_then(|active| active.last_patch);
         let query = query();
         let now = self.service.platform.monotonic_ms();
         let changes = match &query {
@@ -829,9 +860,39 @@ impl<P: Platform + Clone + 'static> Watch<P> {
         };
         self.active = Some(Active {
             identity,
+            ignore_whitespace,
             query,
             changes,
             text: None,
+            updating_whitespace: last_patch.is_some(),
+            last_patch,
+        });
+    }
+
+    fn watch_checkout(&mut self, cwd: Option<&str>) {
+        if self
+            .checkout
+            .as_ref()
+            .map(|checkout| checkout.target.cwd.as_str())
+            == cwd
+        {
+            return;
+        }
+        self.checkout = cwd.map(|cwd| {
+            let target = CheckoutKey {
+                environment: self.key.environment.clone(),
+                cwd: cwd.to_owned(),
+            };
+            let lease = self.service.runtime.git_panel().checkout(&target);
+            let changes = lease
+                .status
+                .observe(self.service.platform.monotonic_ms())
+                .boxed_local();
+            WatchedCheckout {
+                target,
+                lease,
+                changes,
+            }
         });
     }
 
@@ -885,6 +946,17 @@ impl<P: Platform + Clone + 'static> Watch<P> {
         }
         let checkout = service.cwd(&key);
         let thread_present = checkout.is_some();
+        let cwd = checkout.as_ref().and_then(|(_, cwd)| cwd.as_deref());
+        self.watch_checkout(cwd);
+        let session = environment.map(|env| env.session);
+        let status = self
+            .checkout
+            .as_ref()
+            .map(|checkout| checkout.lease.status.snapshot_for_session(session));
+        let is_git_repo = status
+            .as_ref()
+            .and_then(|status| status.value.as_ref())
+            .is_none_or(|status| status.is_repo);
         let ignore_whitespace = service.ignore_whitespace();
         let resolved = resolve_selection(&key, &selection, &turns, None);
         let git_input = service.git_input(&key, &resolved);
@@ -892,19 +964,21 @@ impl<P: Platform + Clone + 'static> Watch<P> {
         let mut commit_subject = None;
         let mut comparison_head = None;
         let mut source_base = None;
+        let access = service.file_access(&key, git_input.as_ref());
         match (&resolved.query, &git_input) {
+            _ if !is_git_repo => self.active = None,
             (DiffQuery::Checkpoint { from, to }, _) if thread_present && let Some(live) = live => {
                 let (from, to) = (*from, *to);
                 // Ordinals can be reused after rewind. Scope the query to the live projection
                 // and selected run so the first response cannot belong to the displaced turn.
                 let scope = format!(
-                    "{}:{}:{}",
+                    "{}:{}:{cwd:?}:{}",
                     live.session.0, live.generation, resolved.section_id
                 );
-                let identity = format!("checkpoint:{from}:{to}:{ignore_whitespace}:{scope}");
+                let identity = format!("checkpoint:{from}:{to}:{scope}");
                 let runtime = service.runtime.clone();
                 let thread = key.clone();
-                self.activate(identity, move || {
+                self.activate(identity, ignore_whitespace, move || {
                     let ignore = Some(ignore_whitespace);
                     ActiveQuery::Checkpoint(if from == 0 {
                         runtime.query_scoped::<WsOrchestrationV2GetFullThreadDiffRpc>(
@@ -932,14 +1006,11 @@ impl<P: Platform + Clone + 'static> Watch<P> {
                     })
                 });
             }
-            (DiffQuery::Git { .. }, Some(input))
-                if service.file_access(&key, Some(input)).allowed =>
-            {
-                let identity = format!("git:{}", serde_json::to_string(input).unwrap_or_default());
-                let lease = service.git_lease(&key, input.clone());
-                if let Some(lease) = lease {
-                    self.activate(identity, move || ActiveQuery::Git(lease));
-                }
+            (DiffQuery::Git { .. }, Some(input)) if access.allowed => {
+                let identity = format!("git:{session:?}:{cwd:?}:{:?}", resolved.query);
+                self.activate(identity, ignore_whitespace, || {
+                    ActiveQuery::Git(service.git_lease(&key, input.clone()))
+                });
             }
             _ if resolved.turn_selected() && live.is_none() => {
                 self.active = None;
@@ -961,7 +1032,14 @@ impl<P: Platform + Clone + 'static> Watch<P> {
             }
             _ => self.active = None,
         }
-        if let Some(Active { query, text, .. }) = self.active.as_mut() {
+        if let Some(Active {
+            query,
+            text,
+            last_patch,
+            updating_whitespace,
+            ..
+        }) = self.active.as_mut()
+        {
             match query {
                 ActiveQuery::Checkpoint(lease) => {
                     let state = lease
@@ -1030,16 +1108,38 @@ impl<P: Platform + Clone + 'static> Watch<P> {
                     }
                 }
             }
+            if patch.answered || patch.error.is_some() {
+                *updating_whitespace = false;
+                *last_patch = patch
+                    .patch
+                    .as_ref()
+                    .filter(|p| !p.is_empty())
+                    .map(|_| patch.clone());
+            } else if *updating_whitespace && let Some(previous) = last_patch {
+                // Keep the code view mounted until the new whitespace setting has an answer.
+                patch = PatchState {
+                    pending: true,
+                    ..previous.clone()
+                };
+            }
         }
         let resolved = resolve_selection(&key, &selection, &turns, commit_subject.as_deref());
-        let access = service.file_access(&key, git_input.as_ref());
+        if resolved.is_git()
+            && access.allowed
+            && patch.error.is_none()
+            && patch.patch.is_none()
+            && let Some(error) = status.as_ref().and_then(|status| status.error.clone())
+        {
+            patch.error = Some(error);
+            patch.pending = false;
+        }
         let renderable = patch
             .patch
             .as_ref()
             .and_then(|p| self.renderable(p, resolved.turn_selected()));
         let view = resolve_body(
             thread_present,
-            true,
+            is_git_repo,
             &resolved,
             &turns,
             &access,
@@ -1172,11 +1272,17 @@ impl<P: Platform + Clone + 'static> Watch<P> {
             .get(&resolved.collapse_scope)
             .cloned()
             .unwrap_or(defaults);
-        let can_refresh = resolved.is_git() && git_input.is_some();
+        let can_refresh = is_git_repo && resolved.is_git() && git_input.is_some();
         let comparison = (resolved.git_scope == GitScope::Branch && can_refresh && access.allowed)
             .then(|| {
                 (
-                    comparison_head.unwrap_or_else(|| "HEAD".into()),
+                    comparison_head
+                        .or_else(|| {
+                            status.and_then(|status| status.value).and_then(|status| {
+                                status.ref_name.as_ref().map(|name| name.0.clone())
+                            })
+                        })
+                        .unwrap_or_else(|| "HEAD".into()),
                     source_base.or_else(|| resolved.base_ref.clone()),
                 )
             });
