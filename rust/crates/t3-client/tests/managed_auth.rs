@@ -1190,3 +1190,205 @@ fn concurrent_readers_renew_once() {
         ["authorization_code", "refresh_token"]
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// Writes whose caller is gone, and what supersedes what.
+// ---------------------------------------------------------------------------------------------
+
+type SignInSlot = Rc<std::cell::RefCell<Option<Result<(), SignInError>>>>;
+
+/// The subject of a JWT: whose token it is.
+fn subject(token: &str) -> String {
+    use base64::Engine;
+    let payload = token.split('.').nth(1).unwrap();
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .unwrap();
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    claims["sub"].as_str().unwrap().to_owned()
+}
+
+impl Rig {
+    fn spawn_complete(&self, callback: String) -> SignInSlot {
+        let slot = SignInSlot::default();
+        let (out, session) = (slot.clone(), self.session.clone());
+        self.harness.spawn(async move {
+            *out.borrow_mut() = Some(session.complete_sign_in(&callback).await.map(|_| ()));
+        });
+        slot
+    }
+
+    /// A callback for a sign-in as `account` that is not completed yet.
+    fn callback_for(&self, account: &str) -> String {
+        let start = self.begin();
+        self.harness
+            .server()
+            .identity_authorize(&start.authorize_url, account)
+    }
+
+    /// Spawns `future` so that the test can drop it where it is waiting.
+    fn spawn_droppable<T: 'static>(
+        &mut self,
+        future: impl std::future::Future<Output = T> + 'static,
+    ) -> futures::future::AbortHandle {
+        let (abort, registration) = futures::future::AbortHandle::new_pair();
+        self.harness.spawn(async move {
+            let _ = futures::future::Abortable::new(future, registration).await;
+        });
+        self.harness.settle();
+        abort
+    }
+
+    fn drop_where_it_waits(&mut self, abort: futures::future::AbortHandle) {
+        abort.abort();
+        self.harness.settle();
+    }
+
+    /// Holds the next secure write; if its writer is dropped meanwhile the write is left over.
+    fn hold_next_secure_write(&self) -> futures::channel::oneshot::Sender<()> {
+        let (release, hold) = futures::channel::oneshot::channel();
+        self.harness.server().state.borrow_mut().hold_secure_write = Some(hold);
+        release
+    }
+
+    /// Finishes the writes whose writers were dropped, as the blocking write that kept running
+    /// does.
+    fn land_detached_writes(&mut self) -> usize {
+        let parked = std::mem::take(
+            &mut self
+                .harness
+                .server()
+                .state
+                .borrow_mut()
+                .detached_secure_writes,
+        );
+        let landed = parked.len();
+        for write in parked {
+            let fake = self.harness.platform.fake.clone();
+            self.harness
+                .run(async move {
+                    match write {
+                        DetachedWrite::Write(writes) => {
+                            fake.write(StorageArea::Secure, writes).await
+                        }
+                        DetachedWrite::Transaction(transaction) => {
+                            fake.transaction(transaction).await.map(|_| ())
+                        }
+                    }
+                })
+                .unwrap();
+        }
+        landed
+    }
+}
+
+#[test]
+fn a_renewal_save_dropped_mid_write_does_not_land_after_a_sign_out() {
+    let mut rig = renewing_rig();
+    let _release = rig.hold_next_secure_write();
+    let session = rig.session.clone();
+    let reader = rig.spawn_droppable(async move { session.token().await });
+    assert_eq!(
+        rig.token_requests(),
+        ["authorization_code", "refresh_token"]
+    );
+    rig.drop_where_it_waits(reader);
+    rig.sign_out();
+    let changes = rig.changes.get();
+    assert_eq!(rig.land_detached_writes(), 1, "the save was not in flight");
+    assert_eq!(
+        rig.identity().unwrap(),
+        None,
+        "the late save signed back in after the sign-out"
+    );
+    assert_eq!(rig.saved_sessions(), 0);
+    assert_eq!(rig.changes.get(), changes);
+}
+
+#[test]
+fn an_ended_session_clear_dropped_mid_write_does_not_erase_a_newer_sign_in() {
+    let mut rig = renewing_rig();
+    rig.harness.server().identity.borrow_mut().revoked = true;
+    let _release = rig.hold_next_secure_write();
+    let session = rig.session.clone();
+    let reader = rig.spawn_droppable(async move { session.token().await });
+    rig.drop_where_it_waits(reader);
+    rig.harness.server().identity.borrow_mut().revoked = false;
+    rig.sign_in_as(OTHER);
+    assert_eq!(rig.land_detached_writes(), 1, "the clear was not in flight");
+    assert_eq!(
+        rig.identity().unwrap().as_deref(),
+        Some(OTHER),
+        "the old session's late clear signed the new account out"
+    );
+}
+
+#[test]
+fn a_sign_out_dropped_mid_clear_still_cancels_a_sign_in_being_exchanged() {
+    let mut rig = rig();
+    let (_, callback) = rig.authorized();
+    let release = rig.hold_next_token_request();
+    let complete = rig.spawn_complete(callback);
+    rig.harness.settle();
+    let _held = rig.hold_next_secure_write();
+    let session = rig.session.clone();
+    let sign_out = rig.spawn_droppable(async move { session.sign_out().await });
+    rig.drop_where_it_waits(sign_out);
+    release.send(()).unwrap();
+    rig.harness.settle();
+    assert_eq!(*complete.borrow(), Some(Err(SignInError::Cancelled)));
+    rig.land_detached_writes();
+    assert_eq!(rig.identity().unwrap(), None);
+}
+
+#[test]
+fn a_sign_in_as_another_account_without_a_sign_out_survives_a_held_renewal() {
+    let mut rig = renewing_rig();
+    let release = rig.hold_next_token_request();
+    let token = rig.spawn_token();
+    rig.harness.settle();
+    rig.sign_in_as(OTHER);
+    let changes = rig.changes.get();
+    release.send(()).unwrap();
+    rig.harness.settle();
+    assert_eq!(rig.identity().unwrap().as_deref(), Some(OTHER));
+    assert_eq!(rig.saved_sessions(), 1);
+    assert_eq!(rig.changes.get(), changes);
+    let got = token.borrow_mut().take().unwrap().unwrap().unwrap();
+    assert_eq!(
+        subject(&got),
+        OTHER,
+        "the reader got the old account's token"
+    );
+    assert_eq!(rig.token().unwrap(), Some(got));
+}
+
+#[test]
+fn a_sign_in_that_finishes_cancels_one_still_being_exchanged() {
+    let mut rig = rig();
+    let (first, second) = (rig.callback_for(ACCOUNT), rig.callback_for(OTHER));
+    let release = rig.hold_next_token_request();
+    let held = rig.spawn_complete(first);
+    rig.harness.settle();
+    rig.complete(&second).unwrap();
+    release.send(()).unwrap();
+    rig.harness.settle();
+    assert_eq!(*held.borrow(), Some(Err(SignInError::Cancelled)));
+    assert_eq!(rig.identity().unwrap().as_deref(), Some(OTHER));
+    assert_eq!(rig.changes.get(), 1);
+}
+
+#[test]
+fn a_revoked_background_renewal_does_not_cancel_a_sign_in_being_exchanged() {
+    let mut rig = renewing_rig();
+    let callback = rig.callback_for(OTHER);
+    let release = rig.hold_next_token_request();
+    let complete = rig.spawn_complete(callback);
+    rig.harness.settle();
+    rig.harness.server().identity.borrow_mut().revoked = true;
+    assert_eq!(rig.token().unwrap(), None, "the old session ended");
+    release.send(()).unwrap();
+    rig.harness.settle();
+    assert_eq!(*complete.borrow(), Some(Ok(())));
+    assert_eq!(rig.identity().unwrap().as_deref(), Some(OTHER));
+}

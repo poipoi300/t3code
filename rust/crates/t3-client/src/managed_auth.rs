@@ -28,7 +28,11 @@
 //!
 //! Who changes the signed-in account while a request is in flight: a renewal or a code exchange
 //! notes the session's generation before it asks the provider and writes only if it is still
-//! the same, so a sign-out or another sign-in that happened meanwhile is not undone.
+//! the same, so a sign-out or another sign-in that happened meanwhile is not undone. A renewal
+//! also writes only while storage holds the record it loaded ([`Storage::transaction`]), so a
+//! write that outlives its dropped caller cannot land over a later change.
+//!
+//! [`Storage::transaction`]: crate::platform::Storage::transaction
 mod allowlist;
 mod session;
 mod sign_in;

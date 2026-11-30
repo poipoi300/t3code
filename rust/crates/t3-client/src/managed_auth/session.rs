@@ -3,10 +3,10 @@
 use super::sign_in::{SignInController, TokenFailure, session_from_tokens, token_request};
 use super::{ManagedAuthConfig, SignInError, SignInOutcome, SignInStart};
 use crate::authorization::Sensitive;
-use crate::persistence::{Record, load_record, save_record};
+use crate::persistence::{Record, decode_record, save_record};
 use crate::platform::{
-    CloudSessionIdentity, HostAction, HostReply, Platform, PlatformError, StorageArea, StorageKey,
-    StorageWrite,
+    CloudSessionIdentity, HostAction, HostReply, Platform, PlatformError, StorageArea,
+    StorageCondition, StorageKey, StorageTransaction, StorageWrite,
 };
 use futures::future::{FutureExt, LocalBoxFuture};
 use serde::{Deserialize, Serialize};
@@ -105,24 +105,34 @@ impl HostSessionStore {
 
     /// The saved session; `None` is a confirmed absence, not a failed read.
     pub async fn load(&self) -> Result<Option<HostSession>, SessionError> {
-        match load_record::<Stored>(&*self.platform, StorageArea::Secure, &Self::key(), 1).await {
-            Ok(None) => Ok(None),
-            Ok(Some(record)) => {
-                let stored = record.payload;
-                Ok(Some(HostSession::new(
-                    stored.account_id,
-                    stored.access_token,
-                    stored.refresh_token,
-                    stored.expires_at_epoch_ms,
-                )))
-            }
-            Err(crate::persistence::PersistenceError::Platform(_)) => Err(SessionError::Storage),
-            Err(_) => Err(SessionError::Corrupt),
-        }
+        Ok(self.load_saved().await?.map(|(session, _)| session))
     }
 
-    pub async fn save(&self, session: &HostSession) -> Result<(), SessionError> {
-        let record = Record::new(
+    /// The saved session with the bytes it was read from, which a later
+    /// [`Self::replace_saved`] is conditional on.
+    async fn load_saved(&self) -> Result<Option<(HostSession, Vec<u8>)>, SessionError> {
+        let Some(bytes) = self
+            .platform
+            .get(StorageArea::Secure, Self::key())
+            .await
+            .map_err(|_| SessionError::Storage)?
+        else {
+            return Ok(None);
+        };
+        let stored = decode_record::<Stored>(&bytes, &Self::key(), 1)
+            .map_err(|_| SessionError::Corrupt)?
+            .payload;
+        let session = HostSession::new(
+            stored.account_id,
+            stored.access_token,
+            stored.refresh_token,
+            stored.expires_at_epoch_ms,
+        );
+        Ok(Some((session, bytes)))
+    }
+
+    fn record(session: &HostSession) -> Record<Stored> {
+        Record::new(
             KIND,
             None,
             RECORD,
@@ -136,8 +146,41 @@ impl HostSessionStore {
                     .map(|token| token.expose().clone()),
                 expires_at_epoch_ms: session.expires_at_epoch_ms,
             },
-        );
-        save_record(&*self.platform, StorageArea::Secure, &record)
+        )
+    }
+
+    pub async fn save(&self, session: &HostSession) -> Result<(), SessionError> {
+        save_record(&*self.platform, StorageArea::Secure, &Self::record(session))
+            .await
+            .map_err(|_| SessionError::Storage)
+    }
+
+    /// Writes `session` (`None` removes it) only while storage still holds `expected`. The
+    /// condition is checked by the store as the write is made, so it holds even for a write
+    /// that outlives its caller (a native write keeps running when its future is dropped).
+    /// `false` means the saved session changed and nothing was written.
+    async fn replace_saved(
+        &self,
+        expected: Vec<u8>,
+        session: Option<&HostSession>,
+    ) -> Result<bool, SessionError> {
+        let value = session
+            .map(|session| Self::record(session).encode())
+            .transpose()
+            .map_err(|_| SessionError::Storage)?;
+        self.platform
+            .transaction(StorageTransaction {
+                conditions: vec![StorageCondition {
+                    area: StorageArea::Secure,
+                    key: Self::key(),
+                    expected: Some(expected),
+                }],
+                ordinary: Vec::new(),
+                secure: vec![StorageWrite {
+                    key: Self::key(),
+                    value,
+                }],
+            })
             .await
             .map_err(|_| SessionError::Storage)
     }
@@ -175,13 +218,18 @@ struct Inner {
     /// Orders every write of the saved session. Held only while one is made, never across a
     /// request to the provider, so a sign-out never waits on a renewal that hangs.
     writes: futures::lock::Mutex<()>,
-    /// Counts the changes of who is signed in: a sign-in, a sign-out, an ended session. A
-    /// request that renews or exchanges tokens notes it first and writes only if it is
-    /// unchanged, so an answer that arrives late cannot undo what happened meanwhile.
+    /// Counts the sign-ins and sign-outs, each before its storage write. A request that renews
+    /// or exchanges tokens notes it first and writes only if it is unchanged, so an answer
+    /// that arrives late cannot undo what happened meanwhile. A session the provider ended is
+    /// not counted: it must not cancel a sign-in being exchanged, and renewals, the only other
+    /// readers, run one at a time and write on the condition of what they loaded.
     generation: Cell<u64>,
 }
 
 /// The managed sign-in and the host session it keeps.
+///
+/// Make one per secure store: what orders a sign-out against a renewal in flight lives in
+/// memory, so two of these over the same storage would not order against each other.
 ///
 /// `changed` is called after every change to who is signed in (a finished sign-in, a sign-out,
 /// a session the provider revoked). The shell makes it emit `PlatformEvent::CredentialsChanged`,
@@ -247,7 +295,8 @@ impl ManagedSession {
 
     /// Finishes the sign-in `callback` returns to, saves the session and announces it. A
     /// sign-out, or another sign-in, that happens while the code is being exchanged cancels
-    /// this one.
+    /// this one. Drive it to completion: dropped while the session is being saved, the write
+    /// can still land after a later sign-out.
     pub async fn complete_sign_in(&self, callback: &str) -> Result<SignInOutcome, SignInError> {
         let generation = self.inner.generation.get();
         let outcome = self.controller()?.complete(callback).await?;
@@ -256,9 +305,12 @@ impl ManagedSession {
             if self.inner.generation.get() != generation {
                 return Err(SignInError::Cancelled);
             }
-            let saved = self.inner.store.save(&outcome.session).await;
             self.bump();
-            saved.map_err(|_| SignInError::Storage)?;
+            self.inner
+                .store
+                .save(&outcome.session)
+                .await
+                .map_err(|_| SignInError::Storage)?;
         }
         (self.inner.changed)();
         Ok(outcome)
@@ -273,9 +325,8 @@ impl ManagedSession {
         }
         {
             let _writes = self.inner.writes.lock().await;
-            let cleared = self.inner.store.clear().await;
             self.bump();
-            cleared?;
+            self.inner.store.clear().await?;
         }
         (self.inner.changed)();
         Ok(())
@@ -341,7 +392,7 @@ impl ManagedSession {
         let _renewal = self.inner.renewal.lock().await;
         let generation = self.inner.generation.get();
         // Another reader may have renewed it while this one waited.
-        let Some(session) = self.inner.store.load().await? else {
+        let Some((session, saved)) = self.inner.store.load_saved().await? else {
             return Ok(Read::Answer(None));
         };
         let now = self.inner.platform.now_epoch_ms();
@@ -349,7 +400,7 @@ impl ManagedSession {
             return Ok(Read::Answer(Some(session.access_token().to_owned())));
         }
         let Some(refresh_token) = session.refresh_token.as_ref() else {
-            return self.end_session(generation).await;
+            return self.end_session(generation, saved).await;
         };
         let form = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("grant_type", "refresh_token")
@@ -370,13 +421,18 @@ impl ManagedSession {
                     renewed.refresh_token.clone_from(&session.refresh_token);
                 }
                 let _writes = self.inner.writes.lock().await;
-                if self.inner.generation.get() != generation {
+                if self.inner.generation.get() != generation
+                    || !self
+                        .inner
+                        .store
+                        .replace_saved(saved, Some(&renewed))
+                        .await?
+                {
                     return Ok(Read::Superseded);
                 }
-                self.inner.store.save(&renewed).await?;
                 Ok(Read::Answer(Some(renewed.access_token().to_owned())))
             }
-            Err(TokenFailure::Grant) => self.end_session(generation).await,
+            Err(TokenFailure::Grant) => self.end_session(generation, saved).await,
             Err(TokenFailure::Rejected(status)) => Err(PlatformError::Network(format!(
                 "the identity provider refused to renew the session (HTTP {status})"
             ))),
@@ -392,15 +448,14 @@ impl ManagedSession {
     /// The provider ended the session the read began with: drop it and say so, as an explicit
     /// sign-out does. Nothing is dropped when the account changed since, which leaves the new
     /// session alone.
-    async fn end_session(&self, generation: u64) -> Result<Read, PlatformError> {
+    async fn end_session(&self, generation: u64, saved: Vec<u8>) -> Result<Read, PlatformError> {
         {
             let _writes = self.inner.writes.lock().await;
-            if self.inner.generation.get() != generation {
+            if self.inner.generation.get() != generation
+                || !self.inner.store.replace_saved(saved, None).await?
+            {
                 return Ok(Read::Superseded);
             }
-            let cleared = self.inner.store.clear().await;
-            self.bump();
-            cleared?;
         }
         (self.inner.changed)();
         Ok(Read::Answer(None))

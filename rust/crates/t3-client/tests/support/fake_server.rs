@@ -144,8 +144,30 @@ pub const NOW: &str = "2026-06-20T00:00:00.000Z";
 
 type RpcOverride = Rc<dyn Fn(&Request) -> Option<HandlerOutput>>;
 
+/// A secure write whose writer was dropped while it was held.
+pub enum DetachedWrite {
+    Write(Vec<StorageWrite>),
+    Transaction(StorageTransaction),
+}
+
+/// Leaves a held write behind when its future is dropped, as the native platform's blocking
+/// write keeps running after its caller is gone.
+struct HeldWrite(Rc<FakeServer>, Option<DetachedWrite>);
+
+impl Drop for HeldWrite {
+    fn drop(&mut self) {
+        if let Some(write) = self.1.take() {
+            self.0.state.borrow_mut().detached_secure_writes.push(write);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ServerState {
+    /// The next secure write or secure transaction waits for this.
+    pub hold_secure_write: Option<futures::channel::oneshot::Receiver<()>>,
+    /// Held writes whose futures were dropped, for a test to land later.
+    pub detached_secure_writes: Vec<DetachedWrite>,
     pub extra_methods: Vec<(&'static str, t3_rpc::CallKind)>,
     pub extra_rpc: Option<RpcOverride>,
     pub sockets_opened: usize,
@@ -595,6 +617,20 @@ impl Storage for TestPlatform {
         self.fake.get(area, key)
     }
     fn write(&self, area: StorageArea, writes: Vec<StorageWrite>) -> HostFuture<'_, ()> {
+        if area == StorageArea::Secure
+            && let Some(hold) = self.server.state.borrow_mut().hold_secure_write.take()
+        {
+            let mut held = HeldWrite(self.server.clone(), Some(DetachedWrite::Write(writes)));
+            let fake = self.fake.clone();
+            return async move {
+                let _ = hold.await;
+                let Some(DetachedWrite::Write(writes)) = held.1.take() else {
+                    unreachable!("a held write is landed once");
+                };
+                fake.write(area, writes).await
+            }
+            .boxed_local();
+        }
         if self.server.state.borrow().fail_device_preference_write
             && writes
                 .iter()
@@ -616,6 +652,23 @@ impl Storage for TestPlatform {
         {
             return async { Err(PlatformError::Storage("catalog save refused".into())) }
                 .boxed_local();
+        }
+        if !transaction.secure.is_empty()
+            && let Some(hold) = self.server.state.borrow_mut().hold_secure_write.take()
+        {
+            let mut held = HeldWrite(
+                self.server.clone(),
+                Some(DetachedWrite::Transaction(transaction)),
+            );
+            let fake = self.fake.clone();
+            return async move {
+                let _ = hold.await;
+                let Some(DetachedWrite::Transaction(transaction)) = held.1.take() else {
+                    unreachable!("a held write is landed once");
+                };
+                fake.transaction(transaction).await
+            }
+            .boxed_local();
         }
         self.fake.transaction(transaction)
     }
