@@ -101,8 +101,7 @@ impl ConnectedClient {
     pub(crate) fn live_store_endpoint(&self) -> Option<(Generation, SessionEndpoint)> {
         let endpoint = self.session()?;
         let generation = self.owner.store_session.get()?;
-        (generation != Generation(0)
-            && endpoint.is_active()
+        (endpoint.is_active()
             && self
                 .store()
                 .session_is_current(self.environment(), generation))

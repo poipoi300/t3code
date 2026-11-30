@@ -534,3 +534,75 @@ fn text_generator_models_load_into_the_picker_targets() {
         "the list is fetched once and then read from the cache"
     );
 }
+
+#[test]
+fn offline_peer_link_submit_reports_disconnected() {
+    use t3_client::services::settings::{PeerDestination, PeerLinkFailure};
+
+    let (mut h, runtime) = settings_runtime(
+        &["orchestration:read", "access:read", "access:write"],
+        json!({"linkedEnvironmentsEnabled": true}),
+    );
+    let source = fake_server::environment("env");
+    h.run(runtime.set_saved_environment_enabled(&source, false))
+        .unwrap();
+    let result = h.run(runtime.link_settings_peer(
+        source,
+        PeerDestination::Address("https://peer.example".into()),
+        Some(t3_client::authorization::Sensitive("pairing-code".into())),
+        t3_contracts::auth::AuthMcpClientAccess::ReadOnly,
+    ));
+    assert_eq!(result, Err(PeerLinkFailure::Disconnected));
+}
+
+#[test]
+fn a_project_action_started_without_a_live_session_reports_disconnected() {
+    use t3_client::{ClientError, services::settings::service::project_actions::ProjectActionEdit};
+
+    let (mut h, runtime) = settings_runtime(&["orchestration:read", "settings:write"], json!({}));
+    let settings = runtime.settings();
+    let page = SettingsPage::Projects;
+    let all = settings.scope_view(page, &SettingsScopeSearch::default());
+    let search = SettingsScopeSearch {
+        project: Some(all.groups[0].project_key.clone()),
+        ..Default::default()
+    };
+    let id = fake_server::environment("env");
+    let generation = runtime.store().snapshot().environments[&id].session;
+    // The project scope is still rendered while the driver and the store disagree about its session.
+    runtime.store().disconnect(&id, generation);
+    assert_eq!(settings.scope_view(page, &search).targets.len(), 1);
+    let result =
+        h.run(settings.edit_project_actions(search, ProjectActionEdit::Remove("build".into())));
+
+    assert!(
+        matches!(result, Err(ClientError::Disconnected)),
+        "{result:?}"
+    );
+    assert!(update_calls(&h).is_empty());
+}
+
+#[test]
+fn offline_provider_confirmation_reports_disconnected() {
+    use t3_client::{
+        ClientError,
+        services::providers::{ProviderConfirmationTarget, ProviderSettings},
+    };
+
+    let (mut h, runtime) = settings_runtime(&["orchestration:read", "providers:manage"], json!({}));
+    let id = fake_server::environment("env");
+    h.run(runtime.set_saved_environment_enabled(&id, false))
+        .unwrap();
+    let confirmation = ProviderSettings::new(&runtime).bind_confirmation(
+        &id,
+        ProviderConfirmationTarget::Instance(t3_contracts::provider_instance::ProviderInstanceId(
+            "codex".into(),
+        )),
+    );
+    let result = confirmation.check();
+
+    assert!(
+        matches!(result, Err(ClientError::Disconnected)),
+        "{result:?}"
+    );
+}

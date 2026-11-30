@@ -249,9 +249,7 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         let binding = self.bind_action(&source, target.clone());
         let this = self.clone();
         async move {
-            let session = binding
-                .and_then(|binding| binding.endpoint(&this, Some(&target)))
-                .map_err(|_| PeerLinkFailure::SessionChanged)?;
+            let session = binding?.endpoint(&this, Some(&target))?;
             if this.settings_peer_session(&source).is_none() {
                 return Err(PeerLinkFailure::NotAllowed);
             }
@@ -289,10 +287,8 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         let source_binding = self.bind_action(&source, source.clone());
         let this = self.clone();
         async move {
-            let source_binding = source_binding.map_err(|_| Failure::SessionChanged)?;
-            let source_session = source_binding
-                .endpoint(&this, Some(&source))
-                .map_err(|_| Failure::SessionChanged)?;
+            let source_binding = source_binding?;
+            let source_session = source_binding.endpoint(&this, Some(&source))?;
             if this.settings_peer_session(&source).is_none() {
                 return Err(Failure::NotAllowed);
             }
@@ -316,17 +312,13 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                                 .client(&id)
                                 .and_then(|c| c.access_http())
                                 .ok_or(Failure::Mint(PeerPairingCodeError::NotAllowed))?;
-                            let target = this
-                                .bind_action(&id, machine.clone())
-                                .map_err(|_| Failure::Disconnected)?;
+                            let target = this.bind_action(&id, machine.clone())?;
                             let code = mint_peer_pairing_code(&http, access).await;
                             let current = this
                                 .settings_linkable_machines(&source, &[])
                                 .into_iter()
                                 .find(|candidate| candidate.environment_id == id);
-                            target
-                                .check(&this, current.as_ref())
-                                .map_err(|_| Failure::SessionChanged)?;
+                            target.check(&this, current.as_ref())?;
                             code.map_err(Failure::Mint)?
                         }
                     };
@@ -344,9 +336,7 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                 pairing_code: NonEmpty(code.into_inner()),
                 access,
             };
-            let source_session = source_binding
-                .endpoint(&this, Some(&source))
-                .map_err(|_| Failure::SessionChanged)?;
+            let source_session = source_binding.endpoint(&this, Some(&source))?;
             if !source_session.available::<WsPeerLinksLinkRpc>(&input) {
                 return Err(Failure::NotAllowed);
             }

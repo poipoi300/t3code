@@ -1919,3 +1919,128 @@ fn header_project_new_thread_reuses_the_shared_local_draft_without_dispatch() {
             .any(|(method, _)| method == "orchestration.dispatchCommand")
     );
 }
+
+#[test]
+fn offline_thread_actions_report_disconnected() {
+    let mut h = Harness::new("env");
+    let runtime = paired(&mut h);
+    h.run(runtime.set_saved_environment_enabled(&key().environment, false))
+        .unwrap();
+    let actions = runtime.thread_actions();
+    assert!(actions.thread_shell(&key()).is_some(), "cached thread");
+    let unread = h.run(actions.mark_unread(key()));
+    let rename = h.run(actions.rename_thread(key(), "New title".into()));
+    assert!(
+        matches!(unread, Err(ClientError::Disconnected))
+            && matches!(rename, Err(ClientError::Disconnected)),
+        "Mark unread: {unread:?}; Rename: {rename:?}"
+    );
+}
+
+#[test]
+fn a_lost_thread_command_reply_is_disconnected() {
+    use std::cell::RefCell;
+
+    let mut h = Harness::new("env");
+    let runtime = paired(&mut h);
+    h.server().state.borrow_mut().hold_dispatches = true;
+    let action = runtime
+        .thread_actions()
+        .rename_thread(key(), "New title".into());
+    let result = Rc::new(RefCell::new(None));
+    let output = result.clone();
+    h.spawn(async move {
+        *output.borrow_mut() = Some(action.await);
+    });
+    h.settle();
+
+    let dispatches = |h: &Harness| {
+        h.server()
+            .state
+            .borrow()
+            .rpc_calls
+            .iter()
+            .filter(|(tag, _)| tag == "orchestration.dispatchCommand")
+            .count()
+    };
+    assert_eq!(dispatches(&h), 1);
+    assert!(result.borrow().is_none());
+    h.server().hang_up();
+    h.settle();
+    assert!(
+        matches!(*result.borrow(), Some(Err(ClientError::Disconnected))),
+        "{:?}",
+        result.borrow()
+    );
+    h.run(runtime.reconnect(&key().environment)).unwrap();
+    h.settle();
+    assert_eq!(
+        dispatches(&h),
+        1,
+        "an unacknowledged command must not be sent again"
+    );
+}
+
+#[test]
+fn queue_storage_error_survives_session_loss_before_dispatch() {
+    use t3_client::platform::{Storage, StorageArea, StorageWrite};
+
+    let mut h = Harness::new("env");
+    let runtime = paired(&mut h);
+    h.server().state.borrow_mut().hold_dispatches = true;
+    let actions = runtime.thread_actions();
+    h.spawn(async move {
+        let _ = actions.rename_thread(key(), "First title".into()).await;
+    });
+    h.settle();
+
+    let platform = h.platform.clone();
+    let list = move || {
+        let platform = platform.clone();
+        async move {
+            platform
+                .list(StorageArea::Ordinary, "operation-outbox".into())
+                .await
+                .unwrap()
+        }
+    };
+    let first = h.run(list());
+    let actions = runtime.thread_actions();
+    let result = Rc::new(std::cell::RefCell::new(None));
+    let output = result.clone();
+    h.spawn(async move {
+        *output.borrow_mut() = Some(actions.rename_thread(key(), "Second title".into()).await);
+    });
+    h.settle();
+    assert!(result.borrow().is_none());
+    let [queued] = h
+        .run(list())
+        .into_iter()
+        .filter(|record| !first.contains(record))
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    // Simulate another writer changing the persisted operation while delivery waits in the lane.
+    let platform = h.platform.clone();
+    h.run(async move {
+        platform
+            .write(
+                StorageArea::Ordinary,
+                vec![StorageWrite {
+                    key: queued,
+                    value: None,
+                }],
+            )
+            .await
+            .unwrap();
+    });
+    h.server().hang_up();
+    h.settle();
+
+    assert!(
+        matches!(&*result.borrow(), Some(Err(ClientError::InvalidPayload(message)))
+            if message == "operation changed in storage; reload before delivery"),
+        "{:?}",
+        result.borrow()
+    );
+}

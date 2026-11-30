@@ -409,3 +409,79 @@ impl<P: Platform + Clone + 'static> ComposerBannersSession<P> {
         .boxed_local()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ClientStore,
+        composition::Spawner,
+        services::updates::{ServerUpdateStage, ServerUpdateState},
+        testing::environment::FakeEnvironment,
+        types::{EnvironmentId, ThreadId, ThreadKey},
+    };
+    use futures::{executor::LocalPool, task::LocalSpawnExt};
+    use serde_json::json;
+    use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
+
+    #[test]
+    fn offline_composer_update_banner_reports_disconnected() {
+        let mut pool = LocalPool::new();
+        let spawner = pool.spawner();
+        let spawn: Spawner = Rc::new(move |task| spawner.spawn_local(task).expect("test task"));
+        let server = FakeEnvironment::new("env", spawn.clone());
+        server.register("server.updateServer", t3_rpc::CallKind::Unary);
+        server.edit_config(|config| {
+            config["environment"]["serverVersion"] = json!("1.0.0");
+            config["environment"]["capabilities"]["serverSelfUpdate"] = json!("respawn");
+        });
+        let platform = server.platform();
+        let runtime = ClientRuntime::new(
+            platform.clone(),
+            ClientStore::default(),
+            OrchestrationV2CreationSource::Web,
+            spawn,
+        );
+        pool.run_until(runtime.pair(server.pairing())).unwrap();
+        pool.run_until_stalled();
+        let environment = EnvironmentId("env".into());
+        let banners = ComposerBannersSession::new(
+            runtime.clone(),
+            platform,
+            ComposerTarget::Thread(ThreadKey {
+                environment: environment.clone(),
+                thread: ThreadId("thread".into()),
+            }),
+        );
+        banners.state.borrow_mut().client_version = Some("2.0.0".into());
+        let update = runtime.composer_server_updates().state(environment.clone());
+        assert!(update.finish(
+            update.begin(),
+            ServerUpdateState::Failed {
+                stage: ServerUpdateStage::Downloading,
+                from_version: "1.0.0".into(),
+                target_version: "2.0.0".into(),
+                message: "Download failed".into(),
+            },
+            0,
+            true
+        ));
+
+        // The banner still offers Retry while its endpoint and store generation disagree.
+        let generation = runtime.store().session_generation(&environment).unwrap();
+        runtime.store().disconnect(&environment, generation);
+        assert!(
+            banners
+                .snapshot()
+                .iter()
+                .any(|notice| notice.actions.iter().any(|action| action.id == "update"))
+        );
+        let result = pool.run_until(banners.invoke("server-version:env", "update"));
+
+        assert!(
+            matches!(result, Err(ClientError::Disconnected)),
+            "{result:?}"
+        );
+        assert!(server.calls("server.updateServer").is_empty());
+    }
+}

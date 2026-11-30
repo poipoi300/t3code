@@ -1218,11 +1218,10 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
                 let recorded = RecordedEndpoint { endpoint: endpoint.clone(), failure: failure.clone(), still_valid };
                 let result = queue.queue.dispatch(&service.platform, &recorded, &id).await;
                 service.state.actions.notify();
-                if result.is_err() && !(recorded.still_valid)() {
-                    return Err(ClientError::SessionChanged);
-                }
-                if let Some(error) = failure.borrow_mut().take() { service.remember_unsupported(&key.environment,"orchestration.dispatchCommand",session,&error); return Err(error); }
+                // Only the recorded pre-send guard can refuse a stale session. A failed
+                // queue operation or an unknown delivery keeps its own error.
                 let report = result.map_err(operation_error)?;
+                if let Some(error) = failure.borrow_mut().take() { service.remember_unsupported(&key.environment,"orchestration.dispatchCommand",session,&error); return Err(error); }
                 match report.outcome {
                     CommandOutcome::Accepted { value, .. } => {
                         if let Some(deletion) = deletion {

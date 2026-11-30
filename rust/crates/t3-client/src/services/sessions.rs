@@ -41,12 +41,14 @@ pub struct SessionBoundAction<T> {
 }
 
 impl<P: Platform + Clone + 'static> ClientRuntime<P> {
+    /// Starts an action on the live session. An existing binding can later refuse
+    /// with `SessionChanged` if its session or target becomes stale.
     pub fn bind_action<T>(
         &self,
         environment: &EnvironmentId,
         target: T,
     ) -> Result<SessionBoundAction<T>, ClientError> {
-        let (session, _) = live_session(self, environment).ok_or(ClientError::SessionChanged)?;
+        let (session, _) = live_session(self, environment).ok_or(ClientError::Disconnected)?;
         Ok(SessionBoundAction {
             environment: environment.clone(),
             session,

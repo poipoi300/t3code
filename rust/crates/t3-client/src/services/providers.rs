@@ -268,11 +268,11 @@ impl<P: Platform + Clone + 'static> ProviderSettings<P> {
         target: ProviderConfirmationTarget,
     ) -> ProviderConfirmation {
         let state = self.confirmation_state(environment, &target);
-        let binding = self.0.bind_action(environment, target.clone());
+        let binding = self.0.bind_action(environment, target.clone()).ok();
         let settings = self.clone();
         let environment = environment.clone();
         ProviderConfirmation(Box::new(move |validate_target| {
-            let binding = binding.as_ref().map_err(|_| ClientError::SessionChanged)?;
+            let binding = binding.as_ref().ok_or(ClientError::Disconnected)?;
             let matches = !validate_target
                 || (state.is_some() && settings.confirmation_state(&environment, &target) == state);
             binding.check(&settings.0, matches.then_some(&target))

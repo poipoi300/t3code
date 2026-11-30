@@ -2103,7 +2103,7 @@ mod action_binding_tests {
             .set_connection(id.clone(), ConnectionState::default());
         assert!(matches!(
             runtime.bind_action(&id, "task"),
-            Err(ClientError::SessionChanged)
+            Err(ClientError::Disconnected)
         ));
 
         pool.run_until(runtime.pair(peer.pairing())).expect("pair");
@@ -2142,7 +2142,7 @@ mod action_binding_tests {
         );
         assert!(matches!(
             runtime.bind_action(&id, "task"),
-            Err(ClientError::SessionChanged)
+            Err(ClientError::Disconnected)
         ));
         assert!(matches!(
             binding.endpoint(&runtime, Some(&"task")),

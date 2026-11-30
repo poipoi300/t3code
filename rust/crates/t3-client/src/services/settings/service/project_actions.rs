@@ -91,15 +91,17 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
             .targets
             .iter()
             .map(|target| &target.environment_id)
-            .map(|id| (id.clone(), self.runtime.bind_action(id, ())))
-            .collect::<std::collections::BTreeMap<_, _>>();
+            .map(|id| {
+                self.runtime
+                    .bind_action(id, ())
+                    .map(|binding| (id.clone(), binding))
+            })
+            .collect::<Result<std::collections::BTreeMap<_, _>, _>>();
         let this = self.clone();
         async move {
+            let targets = targets?;
             for binding in targets.values() {
-                binding
-                    .as_ref()
-                    .map_err(|_| ClientError::SessionChanged)?
-                    .check(&this.runtime, Some(&()))?;
+                binding.check(&this.runtime, Some(&()))?;
             }
             let current = this.scope_view(crate::navigation::SettingsPage::Projects, &search);
             if current.scope.members != view.scope.members {
@@ -168,7 +170,6 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
             for (environment, shortcut) in shortcuts {
                 let binding = targets
                     .get(&environment)
-                    .and_then(|binding| binding.as_ref().ok())
                     .ok_or(ClientError::SessionChanged)?;
                 let endpoint = binding.endpoint(&this.runtime, Some(&()))?;
                 match this

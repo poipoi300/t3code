@@ -199,6 +199,16 @@ pub enum PeerLinkFailure {
     Unavailable,
 }
 
+impl From<crate::ClientError> for PeerLinkFailure {
+    fn from(error: crate::ClientError) -> Self {
+        match error {
+            crate::ClientError::Disconnected => Self::Disconnected,
+            crate::ClientError::SessionChanged => Self::SessionChanged,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
 impl From<crate::rpc::RpcCallError> for PeerLinkFailure {
     fn from(error: crate::rpc::RpcCallError) -> Self {
         use crate::rpc::RpcCallError;
