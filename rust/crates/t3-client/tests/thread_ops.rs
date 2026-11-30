@@ -448,7 +448,7 @@ fn sidebar_batch_confirmation_cannot_delete_in_a_reconnected_session() {
         !calls.rpc_calls.iter().any(|(method, _)| method == dispatch),
         "confirmation from the old session dispatched a delete",
     );
-    assert!(matches!(result, Err(ClientError::Cancelled)));
+    assert!(matches!(result, Err(ClientError::SessionChanged)));
 }
 
 #[test]
@@ -533,7 +533,10 @@ fn delete_confirmation_reconnects(worktree: bool) {
         client.store().snapshot().environments[&target.environment].session,
         original
     );
-    assert!(matches!(result, Err(ClientError::Cancelled)), "{result:?}");
+    assert!(
+        matches!(result, Err(ClientError::SessionChanged)),
+        "{result:?}"
+    );
     assert!(
         !h.server()
             .state
@@ -624,12 +627,12 @@ fn worktree_confirmation_target_changes(bulk: bool) {
         assert!(report.completed.is_empty(), "{:?}", report.completed);
         assert!(matches!(
             report.failed.as_slice(),
-            [(_, ClientError::Cancelled), ..]
+            [(_, ClientError::SessionChanged), ..]
         ));
     } else {
         assert!(matches!(
             h.run(service.delete_thread(first)),
-            Err(ClientError::Cancelled)
+            Err(ClientError::SessionChanged)
         ));
     }
     assert!(prompted.get(), "the worktree prompt was reached");
@@ -723,7 +726,7 @@ fn sidebar_batch_confirmation_is_invalidated_when_any_target_disappears() {
             .iter()
             .any(|(method, _)| method == dispatch)
     );
-    assert!(matches!(result, Err(ClientError::Cancelled)));
+    assert!(matches!(result, Err(ClientError::SessionChanged)));
 }
 
 #[test]
@@ -1541,6 +1544,127 @@ fn fork_preflight_uses_the_completed_responses_session() {
             response_supports_fork
         );
     }
+}
+
+struct RewindPreflight {
+    client: ClientRuntime<TestPlatform>,
+    reconnect: bool,
+}
+
+impl t3_client::thread_views::thread_ops::rewind::RewindAttachments for RewindPreflight {
+    fn ready(&self, _: &ThreadKey) -> bool {
+        true
+    }
+
+    fn prepare(
+        &self,
+        key: ThreadKey,
+        _: Vec<t3_contracts::chat_attachment::ChatAttachment>,
+    ) -> futures::future::LocalBoxFuture<
+        'static,
+        Result<
+            Box<dyn t3_client::thread_views::thread_ops::rewind::PreparedRewindAttachments>,
+            ClientError,
+        >,
+    > {
+        use futures::{FutureExt, StreamExt};
+
+        let client = self.client.clone();
+        let reconnect = self.reconnect;
+        async move {
+            if !reconnect {
+                return Ok(Box::new(UnusedRewindAttachments) as _);
+            }
+            let original = client.store().snapshot().environments[&key.environment].session;
+            let mut changes = client.store().subscribe_environment(&key.environment);
+            client.reconnect(&key.environment).await?;
+            while changes.next().await.is_some() {
+                let snapshot = client.store().snapshot();
+                let state = &snapshot.environments[&key.environment];
+                if state.session != original
+                    && state
+                        .threads
+                        .get(&key.thread)
+                        .is_some_and(|thread| thread.status == t3_client::types::SyncStatus::Live)
+                {
+                    return Ok(Box::new(UnusedRewindAttachments) as _);
+                }
+            }
+            Err(ClientError::Disconnected)
+        }
+        .boxed_local()
+    }
+}
+
+struct UnusedRewindAttachments;
+
+impl t3_client::thread_views::thread_ops::rewind::PreparedRewindAttachments
+    for UnusedRewindAttachments
+{
+    fn commit(&self, _: &mut serde_json::Value, _: &str) -> Result<(), ClientError> {
+        panic!("the stale rewind must not restore attachments")
+    }
+}
+
+#[test]
+fn rewind_confirmation_cannot_dispatch_after_reconnect() {
+    rewind_reconnects(false);
+}
+
+#[test]
+fn rewind_attachment_preflight_cannot_dispatch_after_reconnect() {
+    rewind_reconnects(true);
+}
+
+fn rewind_reconnects(during_preflight: bool) {
+    use t3_client::thread_views::thread_ops::rewind::RewindTarget;
+
+    let mut h = Harness::new("env");
+    h.server()
+        .state
+        .borrow_mut()
+        .thread_snapshots
+        .insert("t1".into(), rewind_snapshot());
+    let client = paired(&mut h);
+    let service = client.timeline_rewind();
+    let target = RewindTarget {
+        message_id: t3_contracts::base_schemas::MessageId("message".into()),
+        turn_count: 0,
+    };
+    let original = client.store().snapshot().environments[&key().environment].session;
+    service.bind_rewind_attachments(Rc::new(RewindPreflight {
+        client: client.clone(),
+        reconnect: during_preflight,
+    }));
+    let availability = service.rewind_availability(&key(), &target);
+    assert!(availability.can_rewind, "{availability:?}");
+    if !during_preflight {
+        h.run(client.reconnect(&key().environment)).unwrap();
+        h.settle();
+    }
+    script(
+        &h,
+        "orchestration.dispatchCommand",
+        Err(json!({"_tag":"OrchestrationV2DispatchCommandError","message":"unexpected rollback"})),
+    );
+    let result = h.run(service.rewind(key(), target, false));
+    assert_ne!(
+        client.store().snapshot().environments[&key().environment].session,
+        original
+    );
+    assert!(
+        h.server()
+            .state
+            .borrow()
+            .rpc_calls
+            .iter()
+            .all(|(tag, _)| tag != "orchestration.dispatchCommand"),
+        "stale rewind dispatched to the replacement session"
+    );
+    assert!(
+        matches!(result, Err(ClientError::SessionChanged)),
+        "{result:?}"
+    );
 }
 
 #[test]

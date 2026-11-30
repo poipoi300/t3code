@@ -91,10 +91,22 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
                 ));
             }
             let organizing = update.get("pinned").is_some() || update.get("archived").is_some();
-            for member in &members {
-                service.check_project(member, organizing)?;
-            }
-            for member in members {
+            let bindings = members
+                .iter()
+                .map(|member| {
+                    service.check_project(member, organizing)?;
+                    let known = service.project(member).is_some();
+                    let binding = service
+                        .runtime
+                        .bind_action(&member.environment, member.clone())?;
+                    Ok::<_, ClientError>((binding, known))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            for (member, (binding, known)) in members.into_iter().zip(bindings) {
+                binding.check(
+                    &service.runtime,
+                    (!known || service.project(&member).is_some()).then_some(&member),
+                )?;
                 service.check_project(&member, organizing)?;
                 let endpoint = service.endpoint(&member.environment)?;
                 let generation = service.session_generation(&member.environment);

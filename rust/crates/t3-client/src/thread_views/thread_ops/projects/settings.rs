@@ -376,13 +376,32 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
         use futures::StreamExt;
         use t3_contracts::environment::ScopedProjectRef;
 
+        use crate::services::sessions::SessionBoundAction;
+
+        let bindings = members
+            .iter()
+            .map(|member| {
+                let key = member_key(member);
+                self.check_project(&key, false)?;
+                self.runtime.bind_action(&key.environment, key.clone())
+            })
+            .collect::<Result<Vec<_>, ClientError>>();
         let service = self.clone();
         async move {
-            for member in &members {
-                service.check_project(&member_key(member), false)?;
+            let bindings = bindings?;
+            let store = service.runtime.store();
+            let check_member = |binding: &SessionBoundAction<_>, member: &ScopeMember| {
+                let key = member_key(member);
+                let current = service.project(&key)
+                    .filter(|project| project.project.workspace_root.0 == member.workspace_root)
+                    .map(|_| key);
+                binding.check(&service.runtime, current.as_ref())
+            };
+            for (member, binding) in members.iter().zip(&bindings) {
+                check_member(binding, member)?;
             }
-            for member in members {
-                let store = service.runtime.store();
+            for (member, binding) in members.into_iter().zip(bindings) {
+                check_member(&binding, &member)?;
                 let mut updates = store.subscribe_environment(&member.environment_id);
                 service.remove_project(member_key(&member), true).await?;
                 let disappeared = async {
@@ -397,6 +416,7 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
                 let timeout = service.platform.sleep(5_000);
                 futures::pin_mut!(disappeared, timeout);
                 let _ = futures::future::select(disappeared, timeout).await;
+                binding.check(&service.runtime, Some(&member_key(&member)))?;
 
                 let project = ScopedProjectRef {
                     environment_id: member.environment_id.clone(), project_id: member.id.clone(),

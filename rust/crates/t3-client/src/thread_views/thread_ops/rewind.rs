@@ -3,6 +3,7 @@ use crate::{
     ClientError,
     platform::Platform,
     rpc::RpcEndpoint,
+    services::sessions::SessionBoundAction,
     types::{SyncStatus, ThreadKey},
 };
 use futures::{FutureExt, StreamExt, future::LocalBoxFuture};
@@ -32,6 +33,7 @@ pub struct RewindAvailability {
     pub can_rewind: bool,
     pub can_restore_files: bool,
     pub reason: Option<String>,
+    pub session_changed: bool,
 }
 
 /// Prepared bytes and a reservation from the canonical composer attachment session.
@@ -84,6 +86,7 @@ impl RewindHead {
 }
 #[derive(Clone)]
 struct Confirmation {
+    binding: SessionBoundAction<RewindTarget>,
     head: RewindHead,
     checkpoint: CheckpointId,
     scope: CheckpointScopeId,
@@ -92,7 +95,9 @@ struct Confirmation {
 }
 impl Confirmation {
     fn check(&self, p: &OrchestrationV2ThreadProjection, files: bool) -> Result<(), ClientError> {
-        self.head.ensure_current(p)?;
+        self.head
+            .ensure_current(p)
+            .map_err(|_| ClientError::SessionChanged)?;
         if files && (p.thread.worktree_path.is_none() || !self.ready) {
             return Err(ClientError::Unsupported(
                 "file restoration requires a ready checkpoint in a worktree",
@@ -101,14 +106,12 @@ impl Confirmation {
         if p.checkpoints
             .iter()
             .find(|c| c.id == IdOrIndex::Id(self.checkpoint.clone()))
-            .is_some_and(|c| {
+            .is_none_or(|c| {
                 c.scope_id != IdOrIndex::Id(self.scope.clone())
                     || (files && c.status != CheckpointStatus::Ready)
             })
         {
-            return Err(ClientError::Unsupported(
-                "the confirmed checkpoint is no longer available",
-            ));
+            return Err(ClientError::SessionChanged);
         }
         Ok(())
     }
@@ -266,14 +269,22 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
     ) -> RewindAvailability {
         let identity = (key.clone(), target.message_id.0.clone(), target.turn_count);
         if let Some(confirmation) = self.state.rewind.confirmations.borrow().get(&identity) {
-            return match self.check_rewind_context(key).and_then(|p| {
-                confirmation.check(&p, false)?;
-                Ok(confirmation.check(&p, true).is_ok())
-            }) {
+            return match confirmation
+                .binding
+                .check(&self.runtime, Some(target))
+                .and_then(|()| {
+                    let p = self.check_rewind_context(key)?;
+                    confirmation.check(&p, false)?;
+                    Ok(confirmation.check(&p, true).is_ok())
+                }) {
                 Ok(files) => RewindAvailability {
                     can_rewind: true,
                     can_restore_files: files,
-                    reason: None,
+                    ..Default::default()
+                },
+                Err(ClientError::SessionChanged) => RewindAvailability {
+                    session_changed: true,
+                    ..Default::default()
                 },
                 Err(error) => RewindAvailability {
                     reason: Some(rewind_reason(error)),
@@ -301,6 +312,7 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
             confirmations.insert(
                 identity,
                 Confirmation {
+                    binding: self.runtime.bind_action(&key.environment, target.clone())?,
                     head: RewindHead::capture(&p),
                     checkpoint: id.clone(),
                     scope: scope.clone(),
@@ -319,7 +331,7 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
             Ok(files) => RewindAvailability {
                 can_rewind: true,
                 can_restore_files: files,
-                reason: None,
+                ..Default::default()
             },
             Err(error) => RewindAvailability {
                 reason: Some(rewind_reason(error)),
@@ -351,6 +363,9 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
                 .ok_or_else(|| {
                     Self::refused("The thread has changed. Select a message to rewind again.")
                 })?;
+            confirmation
+                .binding
+                .check(&service.runtime, Some(&target))?;
             let p = service.check_rewind_context(&key)?;
             confirmation.check(&p, restore_files)?;
             let message = confirmation.message.clone();
@@ -363,7 +378,11 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
                 .ok_or(ClientError::Unsupported("composer attachment preflight"))?;
             let prepared = attachments
                 .prepare(key.clone(), message.attachments.clone())
-                .await?;
+                .await;
+            confirmation
+                .binding
+                .check(&service.runtime, Some(&target))?;
+            let prepared = prepared?;
             let current = service.check_rewind_context(&key)?;
             confirmation.check(&current, restore_files)?;
             let id = crate::operations::allocate_command_id(&service.platform, None)?;
@@ -375,7 +394,6 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
                 Some(target.turn_count),
                 Some(restore_files),
             )?;
-            let endpoint = service.endpoint(&key.environment)?;
             let generation = service.session_generation(&key.environment);
             let drafts = service.runtime.composer_drafts();
             let draft_key = drafts.thread_draft_key(&key);
@@ -408,6 +426,13 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
                             target.turn_count,
                             id,
                             async {
+                                let endpoint = confirmation
+                                    .binding
+                                    .endpoint(&service.runtime, Some(&target))?;
+                                let current = service
+                                    .projection(&key)
+                                    .map_err(|_| ClientError::SessionChanged)?;
+                                confirmation.check(&current, restore_files)?;
                                 endpoint
                                     .command::<WsOrchestrationV2DispatchCommandRpc>(command)
                                     .await
@@ -447,7 +472,9 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
                         Ok::<_, ClientError>(drafts.view_key(&draft_key).prompt.to_string())
                     }
                     .await;
-                    if let Err(error) = &result {
+                    if let Err(error) = &result
+                        && !matches!(error, ClientError::Cancelled | ClientError::SessionChanged)
+                    {
                         service
                             .state
                             .rewind
