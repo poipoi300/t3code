@@ -22,6 +22,31 @@ pub struct ExecutionEnvironmentCapabilitiesFileAttachments {
     pub max_upload_bytes: i64,
 }
 
+/// Release channel convention shared by the registry, updater and version notices.
+pub fn cli_release_channel(version: &str) -> &'static str {
+    let Some((core, pre)) = version.split_once('-') else {
+        return "stable";
+    };
+    let mut parts = pre.split('.');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(channel @ ("nightly" | "preview")), Some(date), Some(build), None)
+            if !core.is_empty()
+                && !core.contains('+')
+                && date.len() == 8
+                && date.bytes().all(|b| b.is_ascii_digit())
+                && !build.is_empty()
+                && build.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            if channel == "nightly" {
+                "nightly"
+            } else {
+                "preview"
+            }
+        }
+        _ => "stable",
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ServerSelfUpdateCapability {
     #[serde(rename = "boot-service")]

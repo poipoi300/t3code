@@ -46,6 +46,8 @@ pub struct LocalServices {
     pub immutable_assets: std::collections::HashSet<String>,
     pub settings: Arc<SettingsService>,
     pub managed_policy: Option<t3_contracts::managed_policy::ManagedPolicyDocument>,
+    update_policy: Arc<t3_host::policy::ManagedPolicy>,
+    update_outcome: Option<t3_contracts::server::ServerSelfUpdateOutcome>,
     pub keybindings: Arc<KeybindingsService>,
     pub lifecycle: LifecycleEvents,
     themes: Arc<t3_host::environment_theme::EnvironmentThemes>,
@@ -60,6 +62,9 @@ impl LocalServices {
         policy: Option<t3_contracts::managed_policy::ManagedPolicyDocument>,
     ) -> crate::Result<Self> {
         config.port = port;
+        let update_policy = Arc::new(
+            t3_host::policy::ManagedPolicy::from_document(policy.clone()).map_err(service_error)?,
+        );
         config.ensure_directories().map_err(service_error)?;
         let owner = ServerOwner::acquire(&config.paths)
             .await
@@ -84,6 +89,7 @@ impl LocalServices {
         environment.capabilities.database_storage =
             cfg!(all(feature = "host", feature = "orchestration")).then_some(true);
         environment.capabilities.usage_limit_sources = cfg!(feature = "providers").then_some(true);
+        environment.capabilities.npm_release_lookup = cfg!(feature = "host").then_some(true);
         let settings =
             SettingsService::with_database(config.paths.settings(), Some(database.clone()));
         let keybindings = KeybindingsService::new(config.paths.keybindings());
@@ -112,6 +118,8 @@ impl LocalServices {
             environment,
             immutable_assets,
             managed_policy: policy,
+            update_policy,
+            update_outcome: None,
             settings,
             keybindings,
             themes,
@@ -120,6 +128,43 @@ impl LocalServices {
             watchers,
             owner: std::sync::Mutex::new(owner),
         })
+    }
+    pub(crate) async fn start_server_updates(
+        &mut self,
+        domains: &mut crate::services::Domains,
+        options: &crate::runtime::StartOptions,
+    ) -> crate::Result<()> {
+        use t3_contracts::environment::ServerSelfUpdateCapability;
+        use t3_host::{pinned_runtime::PinnedRuntimeInstaller, self_update::*};
+
+        if self.config.mode == RuntimeMode::Desktop {
+            self.environment.capabilities.server_self_update =
+                Some(ServerSelfUpdateCapability::DesktopManaged);
+            return Ok(());
+        }
+        let host = options.server_update_host.clone().or_else(|| {
+            let launcher = options.server_update_launcher.clone()?;
+            let installer = PinnedRuntimeInstaller::native(self.config.paths.base_dir.clone());
+            Some(Arc::new(NativeUpdateHost::new(
+                self.database.clone(),
+                Arc::new(installer),
+                launcher,
+            )))
+        });
+        let Some(host) = host.filter(|h| matches!(h.launcher_protocol(), Some(3 | 4))) else {
+            return Ok(());
+        };
+        self.update_outcome = host.startup_outcome();
+        self.environment.database_migration = host.migration_head().await;
+        self.environment.capabilities.server_self_update =
+            Some(ServerSelfUpdateCapability::BootService);
+        self.environment.capabilities.server_self_update_progress = Some(true);
+        domains.insert(Arc::new(ServerSelfUpdate::boot_service(
+            self.environment.server_version.0.clone(),
+            self.config.paths.database(),
+            self.update_policy.clone(),
+            host,
+        )))
     }
     pub async fn get_config(&self) -> crate::Result<ServerConfig> {
         self.get_config_for(false).await
@@ -133,7 +178,7 @@ impl LocalServices {
         )?;
         let observability =
             t3_telemetry::logging::server_observability(&self.config).map_err(service_error)?;
-        serde_json::from_value(json!({
+        let mut config = json!({
             "environment": self.environment, "auth": self.auth.descriptor(),
             "cwd": self.config.cwd.to_string_lossy(), "keybindingsConfigPath": self.config.paths.keybindings().to_string_lossy(),
             "keybindings": keys.keybindings, "issues": keys.issues, "settings": settings,
@@ -141,7 +186,11 @@ impl LocalServices {
             // Upstream 2d80cb6bc7: clients count live timers on the host clock.
             "serverTime": super::auth::now_iso()?,
             "observability":observability
-        })).map_err(service_error)
+        });
+        if let Some(policy) = self.update_policy.summary() {
+            config["managedPolicy"] = json!(policy);
+        }
+        serde_json::from_value(config).map_err(service_error)
     }
     /// `server.upsertKeybinding`.
     pub async fn upsert_keybinding(
@@ -285,10 +334,11 @@ impl LocalServices {
     }
     /// Publishes `ready`, after the command gate opens.
     pub fn publish_ready(&self) -> crate::Result<()> {
-        self.lifecycle.publish(
-            "ready",
-            json!({"at": super::auth::now_iso()?, "environment": self.environment}),
-        )?;
+        let mut payload = json!({"at": super::auth::now_iso()?, "environment": self.environment});
+        if let Some(outcome) = &self.update_outcome {
+            payload["updateOutcome"] = json!(outcome);
+        }
+        self.lifecycle.publish("ready", payload)?;
         Ok(())
     }
     /// Writes the runtime file under the owner's id, once activation is reached, so a client
@@ -306,7 +356,8 @@ impl LocalServices {
             self.config.port,
             super::auth::now_iso()?,
             env!("CARGO_PKG_VERSION").into(),
-            false,
+            self.environment.capabilities.server_self_update
+                == Some(t3_contracts::environment::ServerSelfUpdateCapability::BootService),
             None,
         );
         state.owner_id = Some(owner_id);
@@ -340,6 +391,8 @@ impl LocalServices {
             immutable_assets: _,
             settings,
             managed_policy: _,
+            update_policy: _,
+            update_outcome: _,
             keybindings,
             lifecycle: _,
             themes: _,
@@ -599,8 +652,7 @@ pub fn managed_policy(
 /// The parts of a managed policy this server does not enforce yet. Starting anyway would
 /// silently ignore the organisation's policy, so start is refused while any is present.
 /// Enforced: `clients` (bind address and auth), `connect`, `maxRuntimeMode` (thread creation,
-/// mode changes and every turn), `providers` (provider registry), `updates` (no update method
-/// is served).
+/// mode changes and every turn), `providers` (provider registry), and `updates` (self-update).
 pub fn unenforced_policy(
     document: &t3_contracts::managed_policy::ManagedPolicyDocument,
 ) -> Vec<&'static str> {

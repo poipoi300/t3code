@@ -126,6 +126,11 @@ pub struct StartOptions {
     pub host_leftovers: crate::adapters::host_leftovers::HostLeftoversOptions,
     /// The upload ledger's clock (`adapters/attachments.rs`).
     pub attachments: crate::adapters::attachments::AttachmentOptions,
+    /// Connected supervisor supplied by the process owner. Environment variables alone
+    /// cannot establish that the server has a launcher that will accept a handoff.
+    pub server_update_launcher: Option<Arc<dyn t3_host::self_update::LauncherClient>>,
+    /// An embedder may supply its own installer and supervisor (the socket tests use fakes).
+    pub server_update_host: Option<Arc<dyn t3_host::self_update::UpdateHost>>,
 }
 
 pub async fn start(inputs: crate::adapters::config::ConfigInputs) -> crate::Result<RunningServer> {
@@ -248,6 +253,7 @@ async fn start_configured(
     let shutdown = CancellationToken::new();
     let mut domains = Domains::default();
     let prepared = async {
+        local.start_server_updates(&mut domains, &options).await?;
         let pairing_credential = local.auth.startup_pairing_credential().await?;
         start_domains(
             &mut local,

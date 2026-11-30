@@ -20,6 +20,7 @@ pub mod repository_trust;
 pub mod source_control;
 pub mod telemetry;
 mod unsupported;
+mod updates;
 pub mod vcs;
 pub mod workspace_terminal;
 use crate::{registry::HandlerRegistry, services::Domains};
@@ -62,6 +63,7 @@ pub fn registry_with(domains: &Domains) -> crate::Result<HandlerRegistry> {
     git_actions::register_with(&mut registry, domains)?;
     launch::register_with(&mut registry, domains)?;
     guest::register_with(&mut registry, domains)?;
+    updates::register_with(&mut registry, domains)?;
     unsupported::register(&mut registry)?;
     registry.validate()?;
     Ok(registry)

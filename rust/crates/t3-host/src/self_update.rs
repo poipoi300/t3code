@@ -21,20 +21,7 @@ pub fn update_error(reason: impl Into<String>) -> ServerSelfUpdateError {
     }
 }
 pub fn release_channel(version: &str) -> &'static str {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| {
-        regex::Regex::new(r"^[^-+]+-(nightly|preview)\.[0-9]{8}\.[0-9]+$")
-            .expect("constant channel regex")
-    });
-    match re
-        .captures(version)
-        .and_then(|c| c.get(1))
-        .map(|s| s.as_str())
-    {
-        Some("nightly") => "nightly",
-        Some("preview") => "preview",
-        _ => "stable",
-    }
+    t3_contracts::environment::cli_release_channel(version)
 }
 pub fn track_switch_block_reason(
     from: &str,
@@ -69,6 +56,9 @@ pub struct RuntimeRequest {
 #[async_trait]
 pub trait UpdateHost: Send + Sync {
     fn launcher_protocol(&self) -> Option<u32>;
+    fn startup_outcome(&self) -> Option<ServerSelfUpdateOutcome> {
+        None
+    }
     /// Read the current persisted migration head, at least this build's head; unavailable means None.
     async fn migration_head(&self) -> Option<i64>;
     async fn install_runtime(&self, request: RuntimeRequest) -> UpdateResult<PathBuf>;
@@ -80,7 +70,7 @@ pub struct ServerSelfUpdate {
     current_version: String,
     database_path: PathBuf,
     desktop_managed: bool,
-    desktop: Arc<DesktopAppUpdate>,
+    desktop: Option<Arc<DesktopAppUpdate>>,
     policy: Arc<ManagedPolicy>,
     host: Arc<dyn UpdateHost>,
     in_flight: AtomicBool,
@@ -98,7 +88,23 @@ impl ServerSelfUpdate {
             current_version,
             database_path,
             desktop_managed,
-            desktop,
+            desktop: Some(desktop),
+            policy,
+            host,
+            in_flight: AtomicBool::new(false),
+        }
+    }
+    pub fn boot_service(
+        current_version: String,
+        database_path: PathBuf,
+        policy: Arc<ManagedPolicy>,
+        host: Arc<dyn UpdateHost>,
+    ) -> Self {
+        Self {
+            current_version,
+            database_path,
+            desktop_managed: false,
+            desktop: None,
             policy,
             host,
             in_flight: AtomicBool::new(false),
@@ -165,13 +171,12 @@ impl ServerSelfUpdate {
             }
         };
         if self.desktop_managed {
-            if !self.desktop.available {
+            let Some(desktop) = self.desktop.as_ref().filter(|desktop| desktop.available) else {
                 return Err(update_error(
                     "This server is managed by the T3 Code desktop app on its machine; update the desktop app to update it.",
                 ));
-            }
-            return self
-                .desktop
+            };
+            return desktop
                 .run_checked(
                     |stage| {
                         emit(stage);
@@ -245,6 +250,10 @@ impl ServerSelfUpdate {
     ) -> UpdateResult<std::convert::Infallible> {
         let service = self.clone();
         tokio::spawn(async move {
+            let desktop = service
+                .desktop
+                .as_ref()
+                .ok_or_else(|| update_error("Desktop updates are unavailable."))?;
             let (accepted, wait) = tokio::sync::oneshot::channel();
             let host = service.host.clone();
             let notify = tokio::spawn(async move {
@@ -252,8 +261,7 @@ impl ServerSelfUpdate {
                     host.handoff_accepted().await;
                 }
             });
-            let result = service
-                .desktop
+            let result = desktop
                 .commit(&request_id, || {
                     let _ = accepted.send(());
                 })
@@ -268,6 +276,9 @@ impl ServerSelfUpdate {
 #[async_trait]
 pub trait LauncherClient: Send + Sync {
     fn protocol(&self) -> Option<u32>;
+    fn startup_outcome(&self) -> Option<ServerSelfUpdateOutcome> {
+        None
+    }
     async fn request_update(&self, version: &str, database: &Path) -> UpdateResult<String>;
     async fn handoff_accepted(&self);
 }
@@ -293,6 +304,9 @@ impl NativeUpdateHost {
 impl UpdateHost for NativeUpdateHost {
     fn launcher_protocol(&self) -> Option<u32> {
         self.launcher.protocol()
+    }
+    fn startup_outcome(&self) -> Option<ServerSelfUpdateOutcome> {
+        self.launcher.startup_outcome()
     }
     async fn migration_head(&self) -> Option<i64> {
         self.database
