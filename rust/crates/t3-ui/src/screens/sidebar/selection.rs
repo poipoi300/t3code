@@ -78,12 +78,12 @@ impl ThreadSelectionStore {
     pub(super) fn retain_environment(
         self,
         environment: &t3_client::types::EnvironmentId,
-        threads: &t3_client::state::sharing::SharedShellSnapshot,
+        threads: Option<&t3_client::state::sharing::SharedShellSnapshot>,
     ) {
         let prefix = environment_prefix(environment);
         let present = threads
-            .threads
-            .iter()
+            .into_iter()
+            .flat_map(|shell| shell.threads.iter())
             .filter(|row| row.archived_at.is_none() && row.deleted_at.is_none())
             .map(|row| row.id.0.as_str())
             .collect::<std::collections::HashSet<_>>();
@@ -145,10 +145,7 @@ impl Interactions {
         if toggle {
             self.store.toggle_thread(&scoped);
         } else if event.modifiers.shift {
-            let ordered = self
-                .visible_threads
-                .with_untracked(|rows| rows.iter().map(row_key).collect::<Vec<_>>());
-            self.store.range_select_to(&scoped, &ordered);
+            self.range_select_to(&scoped);
         } else if event.clicks < 2 {
             self.store.clear_selection();
             self.store.set_anchor(&scoped);
@@ -160,8 +157,12 @@ impl Interactions {
         if !self.store.is_selected(&row_key(key)) {
             return (vec![key.clone()], false);
         }
+        (self.selected_targets(), true)
+    }
+
+    pub fn selected_targets(self) -> Vec<ThreadKey> {
         let selected = self.store.selected_thread_keys();
-        let threads = self.available_threads.with(|rows| {
+        self.available_threads.with(|rows| {
             selected
                 .iter()
                 .filter_map(|selected| {
@@ -170,8 +171,39 @@ impl Interactions {
                         .map(|(key, _)| key.clone())
                 })
                 .collect()
+        })
+    }
+
+    fn range_select_to(self, target: &str) {
+        self.visible_threads.with_untracked(|rows| {
+            self.store
+                .range_select_to(target, &rows.iter().map(row_key).collect::<Vec<_>>());
         });
-        (threads, true)
+    }
+
+    pub fn install_row_keys(self, focused: Signal<bool>, key: Memo<Option<ThreadKey>>) {
+        effect(move || {
+            if !focused.get() {
+                return;
+            }
+            let options = KeyOptions {
+                when: nsh_core::keymap::When::NotEditing,
+                for_focus: true,
+                ..Default::default()
+            };
+            for (shortcut, range) in [("mod+space", false), ("shift+space", true)] {
+                on_key_with(shortcut, options, move |_| {
+                    if let Some(key) = key.get_untracked() {
+                        let target = row_key(&key);
+                        if range {
+                            self.range_select_to(&target);
+                        } else {
+                            self.store.toggle_thread(&target);
+                        }
+                    }
+                });
+            }
+        });
     }
 
     pub fn plan_navigation(
@@ -278,3 +310,8 @@ pub(super) fn install_escape(store: ThreadSelectionStore) {
 /// The last archive registered to return to the thread that was open when it started.
 #[derive(Clone, Default)]
 pub(super) struct ArchiveReturn(pub Option<ThreadKey>);
+
+#[derive(Clone, Default)]
+pub(super) struct SelectionSessions(
+    pub std::collections::BTreeMap<t3_client::types::EnvironmentId, t3_client::types::Generation>,
+);

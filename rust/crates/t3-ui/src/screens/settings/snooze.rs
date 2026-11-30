@@ -37,6 +37,10 @@ pub(crate) fn snooze_time_zone(name: &str) -> t3_i18n::TimeZone {
     }
 }
 
+pub(crate) fn wall_zone() -> jiff::tz::TimeZone {
+    jiff::tz::TimeZone::get(locale_settings().time_zone.as_str()).unwrap_or(jiff::tz::TimeZone::UTC)
+}
+
 /// The local calendar snooze presets resolve against: the system time zone (DST-aware through
 /// `t3-i18n`), the user's clock format, and `now_ms`.
 pub fn with_snooze_calendar<R>(
@@ -47,19 +51,36 @@ pub fn with_snooze_calendar<R>(
     use t3_client::view_logic::session::timestamps::resolve_hour12;
     use t3_i18n::DateFormat;
     use t3_i18n::format::civil;
-    const DAY_MS: i64 = 86_400_000;
     let settings = locale_settings();
-    let zone = snooze_time_zone(settings.time_zone.as_str());
+    let name = settings.time_zone.as_str();
+    let zone = snooze_time_zone(name);
+    let wall_zone = wall_zone();
     let hour12 = resolve_hour12(format, settings.hour_cycle.twelve_hour());
-    let offset = |ms: i64| i64::from(zone.offset_seconds(ms)) * 1000;
     let today = civil(now_ms, &zone).day;
-    // `Date#setDate` + `setHours`: a wall time `days` ahead, through the zone's offset at that
-    // instant (resolved twice, so a DST change between now and then is honoured).
+    let local = jiff::Timestamp::from_millisecond(now_ms)
+        .ok()
+        .map(|instant| instant.to_zoned(wall_zone.clone()).datetime());
     let local_wake = |days: i64, hour: u32, minute: u32| {
-        let local = (today.index + days) * DAY_MS
-            + i64::from(hour) * 3_600_000
-            + i64::from(minute) * 60_000;
-        Some(local - offset(local - offset(local)))
+        let local = local?;
+        let date = local
+            .date()
+            .checked_add(jiff::Span::new().try_days(days).ok()?)
+            .ok()?;
+        // JavaScript resolves setDate before setHours, including zones that skip a civil day.
+        let date = wall_zone
+            .to_ambiguous_zoned(date.to_datetime(local.time()))
+            .compatible()
+            .ok()?
+            .date();
+        let time =
+            jiff::civil::Time::new(hour.try_into().ok()?, minute.try_into().ok()?, 0, 0).ok()?;
+        Some(
+            wall_zone
+                .to_ambiguous_timestamp(date.to_datetime(time))
+                .compatible()
+                .ok()?
+                .as_millisecond(),
+        )
     };
     let same_day = |a: i64, b: i64| civil(a, &zone).day.index == civil(b, &zone).day.index;
     let formats = crate::i18n::formats();

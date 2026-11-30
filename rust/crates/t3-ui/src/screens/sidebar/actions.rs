@@ -1,4 +1,4 @@
-//! Port of apps/web/src/components/sidebar/SidebarThreadRow.tsx ThreadRenameInput.
+//! Sidebar row menus, batch controls, rename, and the undo notice.
 //!
 //! Context-menu items come from the client's port of threadActionMenu.logic.ts. Until the
 //! runtime exposes that operation resource, `None` renders disabled actions with a reason.
@@ -6,11 +6,27 @@
 use std::rc::Rc;
 
 use nsh_core::{element::ImageSrc, keymap::When, prelude::*};
+use t3_client::{
+    thread_views::{shelves::SnoozePreset, thread_ops::actions::BatchReport},
+    types::ThreadKey,
+};
 use t3_contracts::ipc::ContextMenuItemSchema;
 
-use crate::i18n::{Value, t, tr};
-use crate::theme::{Scope, cn, tw, tw_with};
-use crate::ui::menu::{self, ItemOptions, MenuOptions, Variant};
+use super::{
+    row::RowThreadActions,
+    selection::{ArchiveReturn, Interactions},
+};
+use crate::{
+    i18n::{Value, t, tr},
+    runtime::tasks::TaskOwner,
+    state::nav::{Navigator, Route},
+    theme::{Scope, cn, tw, tw_with},
+    ui::{
+        button::{ButtonContent, ButtonSize, ButtonVariant, button},
+        icon::{Icon, icon_with_class},
+        menu::{self, ItemOptions, MenuOptions, Variant},
+    },
+};
 
 /// The client supplies availability and already-authorized menu items; the UI never grants it.
 #[derive(Clone, Debug, PartialEq)]
@@ -26,6 +42,222 @@ impl From<t3_client::thread_views::thread_ops::actions::ThreadActionMenu> for Th
             unavailable_reason: menu.unavailable_reason,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SidebarActionDispatch {
+    nav: Navigator,
+    tasks: TaskOwner,
+    interactions: Option<Interactions>,
+    archive_return: Signal<ArchiveReturn>,
+}
+
+impl SidebarActionDispatch {
+    pub fn new(nav: Navigator, tasks: TaskOwner, interactions: Option<Interactions>) -> Self {
+        Self {
+            nav,
+            tasks,
+            interactions,
+            archive_return: global(),
+        }
+    }
+
+    pub fn run(
+        self,
+        client: Rc<dyn RowThreadActions>,
+        keys: Vec<ThreadKey>,
+        bulk: bool,
+        id: String,
+        shown: &[SnoozePreset],
+    ) {
+        let Some(first) = keys.first() else { return };
+        let Self {
+            nav,
+            tasks,
+            interactions,
+            archive_return,
+        } = self;
+        let choice = match id.strip_prefix("snooze:") {
+            Some("custom") => {
+                let Some(choice) = super::snooze::request() else {
+                    return;
+                };
+                Some(choice)
+            }
+            Some(preset) => {
+                let until = client.preset(first, preset, shown);
+                match until {
+                    Ok(until) => {
+                        Some(Box::pin(futures::future::ready(Some(until))) as super::snooze::Choice)
+                    }
+                    Err(t3_client::ClientError::InvalidPayload(message)) => {
+                        use crate::ui::toast::{ToastOptions, Variant, toast_manager};
+                        toast_manager().add(ToastOptions {
+                            variant: Variant::Warning,
+                            title: "Could not snooze thread".into(),
+                            description: Some(crate::i18n::Text::client_key(message)),
+                            ..Default::default()
+                        });
+                        return;
+                    }
+                    Err(error) => {
+                        action_failed("snooze", error);
+                        return;
+                    }
+                }
+            }
+            None => None,
+        };
+        let first = first.clone();
+        let selection_revision = interactions.map(|interactions| interactions.store.revision());
+        tasks.spawn(async move {
+            let (id, until) = if let Some(choice) = choice {
+                let Some(until) = choice.await else {
+                    return;
+                };
+                (String::from("snooze"), Some(until))
+            } else {
+                (id, None)
+            };
+            let mut navigation =
+                interactions.and_then(|interactions| interactions.plan_navigation(nav, &id, &keys));
+            if let Some(plan) = &mut navigation {
+                plan.project = plan.requested.thread().and_then(|key| client.project(key));
+            }
+            let archive = navigation
+                .as_ref()
+                .filter(|_| id == "archive")
+                .and_then(|plan| {
+                    let key = plan.requested.thread()?.clone();
+                    Some((plan.requested.clone(), plan.project.clone()?, key))
+                });
+            let result = if bulk {
+                client.sidebar_batch(keys.clone(), id.clone(), until).await
+            } else {
+                let operation = match until {
+                    Some(until) => client.snooze(first.clone(), until),
+                    None => client.perform(first.clone(), id.clone()),
+                };
+                operation.await.map(|()| BatchReport {
+                    completed: vec![first],
+                    ..Default::default()
+                })
+            };
+            match result {
+                Ok(report) => {
+                    if let Some(interactions) = interactions {
+                        interactions.finish(
+                            nav,
+                            &id,
+                            &keys,
+                            &report.completed,
+                            client.as_ref(),
+                            navigation,
+                        );
+                    }
+                    if bulk
+                        && !matches!(id.as_str(), "archive" | "delete")
+                        && let Some(interactions) = interactions
+                        && selection_revision == Some(interactions.store.revision())
+                    {
+                        interactions.store.remove_from_selection(
+                            &report
+                                .completed
+                                .iter()
+                                .map(super::selection::row_key)
+                                .collect::<Vec<_>>(),
+                        );
+                    }
+                    if matches!(id.as_str(), "archive" | "unarchive" | "delete") {
+                        archive_return.update(|state| {
+                            if state
+                                .0
+                                .as_ref()
+                                .is_some_and(|key| report.completed.contains(key))
+                            {
+                                state.0 = None;
+                            }
+                        });
+                    }
+                    if let Some((requested, project, key)) = archive
+                        && report.completed.contains(&key)
+                    {
+                        archive_return.update(|state| state.0 = Some(key.clone()));
+                        if nav.top() == requested && !client.can_still_show(&key) {
+                            match client.project_draft(project).await {
+                                Ok(draft)
+                                    if nav.top() == requested && !client.can_still_show(&key) =>
+                                {
+                                    nav.open(Route::Draft(draft));
+                                }
+                                Err(error) => action_failed("archive-draft", error),
+                                _ => {}
+                            }
+                        }
+                    }
+                    if bulk {
+                        batch_failed(&id, report.failed);
+                    } else if let Some((_, error)) = report.failed.into_iter().next() {
+                        action_failed(&id, error);
+                    }
+                }
+                Err(error) => action_failed(&id, error),
+            }
+        });
+    }
+}
+
+pub(super) fn batch_bar(
+    interactions: Interactions,
+    nav: Navigator,
+    client: Rc<dyn RowThreadActions>,
+) -> impl IntoElement {
+    let dispatch = SidebarActionDispatch::new(nav, interactions.tasks, Some(interactions));
+    let open = signal(false);
+    let opened_at = signal(nsh_core::time::unix_ms() as i64);
+    effect(move || {
+        if open.get() {
+            opened_at.set(nsh_core::time::unix_ms() as i64);
+        }
+    });
+    let menu_client = client.clone();
+    let prepared = computed(move || {
+        let keys = interactions.selected_targets();
+        (!keys.is_empty()).then(|| menu_client.sidebar_menu(&keys, opened_at.get(), true))
+    });
+    let model = computed(move || prepared.with(|menu| menu.as_ref().map(|(menu, _)| menu.clone())));
+    let count = move || interactions.store.state().selected.len();
+    let clear = button(
+        ButtonContent::Icon {
+            icon: Icon::X,
+            label: t("Clear selection"),
+        },
+        ButtonVariant::Ghost,
+        ButtonSize::IconSm,
+        || false,
+        move || interactions.store.clear_selection(),
+    );
+    let trigger = nsh_base::button()
+        .accessibility_label(t("Selected thread actions"))
+        .app_class(tw("flex min-h-8 items-center gap-1.5 rounded-md px-2 text-sm font-medium hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-ring"))
+        .child(text(move || tr("{count} selected", &[("count", Value::Int(count() as i64))])))
+        .child(icon_with_class(Icon::ChevronDown, "size-3.5"));
+    view()
+        .app_class(tw("mx-2 mb-1 flex items-center justify-between rounded-md border border-sidebar-border bg-sidebar px-1"))
+        .child(menu::menu(
+            trigger,
+            MenuOptions { open: Some(open), ..Default::default() },
+            thread_action_menu_content(model, move |id| {
+                let keys = interactions.selected_targets();
+                if !keys.is_empty() {
+                    prepared.with_untracked(|menu| {
+                        let shown = menu.as_ref().map_or(&[][..], |(_, shown)| shown.as_slice());
+                        dispatch.run(client.clone(), keys, true, id, shown);
+                    });
+                }
+            }),
+        ))
+        .child(clear)
 }
 
 /// Port of Sidebar.tsx handleThreadContextMenu's api.contextMenu.show presentation.

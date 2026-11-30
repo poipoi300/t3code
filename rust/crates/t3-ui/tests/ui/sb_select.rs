@@ -363,3 +363,48 @@ fn live_sidebar_deletes_the_hidden_selection_too() {
     app.wait_for("Selection 0")
         .expect("hidden selection also clears");
 }
+
+#[test]
+fn live_sidebar_batch_controls_can_be_used_without_a_context_click() {
+    use super::sb_actions_1::{assert_commands, start_live_sidebar, wait_for_undo_summary};
+
+    for window in [DESKTOP, PHONE] {
+        let mut app = start_live_sidebar(window);
+        select_two(&mut app);
+        app.press("role:button[Selected thread actions]")
+            .expect("open the selected-thread action bar");
+        app.press("role:menuitem[Settle (2)]")
+            .expect("settle the selection");
+        wait_for_undo_summary(&mut app, "Settled 2,");
+        assert_commands(&mut app, "thread.settle:alpha thread.settle:beta");
+        app.press_key("ctrl+z").expect("undo both settlements");
+        assert_commands(
+            &mut app,
+            "thread.settle:alpha thread.settle:beta thread.unsettle:alpha thread.unsettle:beta",
+        );
+    }
+}
+
+#[test]
+fn live_sidebar_keyboard_can_toggle_a_focused_thread() {
+    use super::sb_actions_1::start_live_sidebar;
+
+    let mut app = start_live_sidebar(DESKTOP);
+    app.press("role:button[Alpha thread, Project]")
+        .expect("focus and open Alpha");
+    app.press_key("ctrl+space").expect("select the focused row");
+    app.wait_for("Selection 1")
+        .expect("keyboard selected Alpha");
+    app.press_key("ctrl+space")
+        .expect("deselect the focused row");
+    app.wait_for("Selection 0")
+        .expect("keyboard deselected Alpha");
+    app.press_key("shift+space")
+        .expect("extend the range to the focused row");
+    app.wait_for("Selection 1")
+        .expect("keyboard range starts at Alpha");
+    app.press_key("escape")
+        .expect("clear the keyboard selection");
+    app.wait_for("Selection 0")
+        .expect("keyboard cleared selection");
+}

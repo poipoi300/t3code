@@ -510,6 +510,34 @@ fn LiveSidebarFixture(props: LiveSidebarFixtureProps) -> impl IntoElement {
             );
         },
     );
+    let snoozed = store.clone();
+    let snooze_server = server.clone();
+    on_key("shift+f8", move |_| {
+        let command = snooze_server
+            .calls(dispatch)
+            .into_iter()
+            .find(|payload| payload["type"] == "thread.snooze" && payload["threadId"] == "alpha")
+            .expect("Alpha has a snooze command");
+        let mut snapshot = shell(&[("alpha", "Alpha thread"), ("beta", "Beta thread")]);
+        snapshot["snapshotSequence"] = json!(100);
+        snapshot["threads"][0]["snoozedAt"] = json!(t3_client::time::iso_from_epoch_ms(
+            nsh_core::time::unix_ms() as u64
+        ));
+        snapshot["threads"][0]["snoozedUntil"] = command["snoozedUntil"].clone();
+        let id = t3_client::types::EnvironmentId("sidebar-remote".into());
+        let session = snoozed.snapshot().environments[&id].session;
+        snoozed.apply_shell(
+            &id,
+            session,
+            vec![
+                serde_json::from_value(json!({
+                    "kind": "snapshot",
+                    "snapshot": snapshot,
+                }))
+                .expect("server publishes snoozed Alpha"),
+            ],
+        );
+    });
     let client = ClientRuntime::new(
         platform,
         store.clone(),

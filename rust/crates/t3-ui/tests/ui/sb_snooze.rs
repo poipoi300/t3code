@@ -16,9 +16,16 @@ fn uses_a_configured_snooze_preset(window: (f32, f32)) {
     use super::sb_actions_1::{assert_commands, open_row_menu, start_live_sidebar};
 
     let mut app = start_live_sidebar(window);
-    open_row_menu(&mut app, window, "Alpha thread");
-    app.press("role:menuitem[Snooze]")
-        .expect("open snooze submenu");
+    if window == DESKTOP {
+        let row = "role:button[Alpha thread, Project]";
+        app.hover(row).expect("show the row's snooze control");
+        app.press(&format!("{row} >> role:button[Snooze thread]"))
+            .expect("open inline snooze presets");
+    } else {
+        open_row_menu(&mut app, window, "Alpha thread");
+        app.press("role:menuitem[Snooze]")
+            .expect("open snooze submenu");
+    }
     app.press("role:menuitem[In 17 minutes]")
         .expect("choose snooze preset");
     assert_commands(&mut app, "thread.snooze:alpha");
@@ -60,4 +67,86 @@ fn custom_snooze(window: (f32, f32)) {
     app.press("role:button[Snooze]")
         .expect("snooze for the custom duration");
     assert_commands(&mut app, "thread.snooze:alpha");
+}
+
+#[test]
+fn live_sidebar_custom_snooze_can_choose_a_calendar_day() {
+    use super::sb_actions_1::{assert_commands, open_row_menu, start_live_sidebar};
+
+    let mut app = start_live_sidebar(DESKTOP);
+    open_row_menu(&mut app, DESKTOP, "Alpha thread");
+    app.press("role:menuitem[Snooze]")
+        .expect("open snooze submenu");
+    app.press("role:menuitem[Custom…]")
+        .expect("open custom snooze");
+    app.press("role:button[Choose snooze date]")
+        .expect("open calendar");
+    app.press("role:button[Go to the Next Month]")
+        .expect("advance one month");
+    app.press("id:calendar >> text:15")
+        .expect("choose the 15th of the next month");
+    app.wait_for_gone("id:calendar", std::time::Duration::from_secs(5))
+        .expect("calendar closes on selection");
+    app.press("role:button[Snooze]")
+        .expect("use future calendar date and time");
+    assert_commands(&mut app, "thread.snooze:alpha");
+}
+
+#[test]
+fn live_sidebar_snooze_calendar_matches_javascript_at_offset_transitions() {
+    use nsh_core::prelude::*;
+    use nsh_engine::{EngineConfig, Root};
+    use nsh_testing::Headless;
+    use t3_client::time::{epoch_ms, iso_from_epoch_ms};
+    use t3_contracts::settings::TimestampFormat;
+    use t3_ui::screens::settings::snooze::with_snooze_calendar;
+
+    #[component]
+    fn WakeTomorrow() -> impl IntoElement {
+        let epoch = match locale_settings().time_zone.as_str() {
+            "America/Los_Angeles" => "2027-03-13T20:00:00Z",
+            "Pacific/Auckland" => "2027-04-03T00:00:00Z",
+            zone => panic!("unexpected test zone {zone}"),
+        };
+        let now = epoch_ms(epoch).expect("fixture epoch");
+        let wake = with_snooze_calendar(now, &TimestampFormat::Locale, |calendar| {
+            (calendar.local_wake)(1, 2, 30).expect("resolve tomorrow at 02:30")
+        });
+        text(iso_from_epoch_ms(wake as u64))
+    }
+
+    for (zone, wake) in [
+        ("America/Los_Angeles", "2027-03-14T10:30:00.000Z"),
+        ("Pacific/Auckland", "2027-04-03T13:30:00.000Z"),
+    ] {
+        let mut config = EngineConfig {
+            viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
+            ..EngineConfig::new(Root::of::<WakeTomorrow>())
+        };
+        config.pinned.time_zone = nsh_core::platform::TimeZone::parse(zone);
+        let mut app = Headless::start(config).expect("calendar fixture starts");
+        app.wait_for(wake).expect("JavaScript-compatible wall time");
+    }
+}
+
+#[test]
+fn live_sidebar_snoozed_row_displays_a_wake_countdown_and_can_wake_now() {
+    use super::sb_actions_1::{assert_commands, open_row_menu, start_live_sidebar};
+
+    let mut app = start_live_sidebar(DESKTOP);
+    open_row_menu(&mut app, DESKTOP, "Alpha thread");
+    app.press("role:menuitem[Snooze]")
+        .expect("open snooze submenu");
+    app.press("role:menuitem[In 17 minutes]")
+        .expect("choose snooze preset");
+    assert_commands(&mut app, "thread.snooze:alpha");
+    app.press_key("shift+f8")
+        .expect("publish the server's snoozed shell");
+    app.press("role:button[Snoozed]")
+        .expect("expand snoozed shelf");
+    app.wait_for("17m")
+        .expect("wake countdown on the snoozed row");
+    app.press("role:button[Wake thread now]")
+        .expect("wake from the row");
+    assert_commands(&mut app, "thread.snooze:alpha thread.unsnooze:alpha");
 }

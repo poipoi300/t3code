@@ -1,23 +1,38 @@
 //! Port of CustomSnoozeDialog.tsx, using the client's date and duration validation.
 
+use std::rc::Rc;
+
 use futures::channel::oneshot;
 use futures::future::LocalBoxFuture;
 use nsh_core::prelude::*;
 use t3_client::thread_views::shelves::{
     resolve_custom_snooze_date, resolve_custom_snooze_duration,
 };
-use t3_contracts::settings::TimestampFormat;
+use t3_client::types::ThreadKey;
 use t3_contracts::wire::WireDateTime;
-use t3_i18n::format::civil;
+use t3_i18n::{CalendarDay, DateFormat, format::civil};
+
+use super::{
+    actions::{self, SidebarActionDispatch, ThreadActionMenu},
+    row::RowThreadActions,
+};
 
 use crate::{
     i18n::{Text, t},
-    screens::settings::snooze::{snooze_time_zone, with_snooze_calendar},
+    screens::settings::{
+        shell::{open_settings_target, settings_select},
+        snooze::{snooze_time_zone, wall_zone},
+    },
+    state::nav::SettingsPage,
     theme::tw,
     ui::{
         button::{ButtonContent, ButtonSize, ButtonVariant, button},
-        calendar::calendar_day,
+        calendar::{CalendarOptions, calendar},
         dialog::{self, FooterVariant, MaxWidth, PopupOptions},
+        icon::{Icon, icon_with_class},
+        menu::{self, MenuOptions},
+        popover::{PopoverOptions, popover, popover_create_handle},
+        slider::{NumberFieldProps, NumberFieldSize, number_field_control},
     },
 };
 
@@ -62,11 +77,12 @@ pub(super) fn dialog_host() -> impl IntoElement {
                 ..Default::default()
             },
             move || {
-                let initial = local_date_time(now() + 3_600_000);
-                let date = signal(initial.0);
-                let time = signal(initial.1);
-                let amount = signal(String::from("2"));
-                let unit = signal(3_600_000_u64);
+                let initial = local_civil(now() + 3_600_000);
+                let date = signal(initial.day);
+                let initial_time = format!("{:02}:{:02}:00", initial.hour, initial.minute);
+                let time = signal(initial_time.parse().ok().map(nsh_base::TimeOfDay));
+                let amount = signal(Some(2.0));
+                let unit = signal(String::from("hours"));
                 let duration = signal(false);
                 let invalid = signal(false);
                 let mode = |is_duration, label| {
@@ -75,17 +91,6 @@ pub(super) fn dialog_host() -> impl IntoElement {
                         .selected(move || duration.get() == is_duration)
                         .on_press(move || {
                             duration.set(is_duration);
-                            invalid.set(false);
-                        })
-                        .app_class(tw("flex-1 rounded-md px-2 py-1 text-sm"))
-                        .child(text(t(label)))
-                };
-                let select_unit = move |label, value| {
-                    nsh_base::button()
-                        .accessibility_label(t(label))
-                        .selected(move || unit.get() == value)
-                        .on_press(move || {
-                            unit.set(value);
                             invalid.set(false);
                         })
                         .app_class(tw("flex-1 rounded-md px-2 py-1 text-sm"))
@@ -114,24 +119,13 @@ pub(super) fn dialog_host() -> impl IntoElement {
                             .child(
                                 when(
                                     move || duration.get(),
-                                    move || {
-                                        view()
-                                            .app_class(tw("flex flex-col gap-2"))
-                                            .child(field("Snooze for", amount, invalid))
-                                            .child(
-                                                view()
-                                                    .app_class(tw("flex flex-row gap-2"))
-                                                    .child(select_unit("Minutes", 60_000))
-                                                    .child(select_unit("Hours", 3_600_000))
-                                                    .child(select_unit("Days", 86_400_000)),
-                                            )
-                                    },
+                                    move || duration_fields(amount, unit, invalid),
                                 )
                                 .otherwise(move || {
                                     view()
                                         .app_class(tw("grid grid-cols-1 gap-3 sm:grid-cols-2"))
-                                        .child(field("Date", date, invalid))
-                                        .child(field("Time", time, invalid))
+                                        .child(date_field(date, invalid))
+                                        .child(time_field(time, invalid))
                                 }),
                             )
                             .child(when(
@@ -152,6 +146,19 @@ pub(super) fn dialog_host() -> impl IntoElement {
                         state,
                         FooterVariant::Default,
                         view()
+                            .child(button(
+                                ButtonContent::IconLabel {
+                                    icon: Icon::Settings2,
+                                    label: t("Edit snooze options"),
+                                },
+                                ButtonVariant::GhostMuted,
+                                ButtonSize::Default,
+                                || false,
+                                move || {
+                                    close(None);
+                                    open_settings_target(SettingsPage::Threads, "snooze-options");
+                                },
+                            ))
                             .child(dialog::dialog_close(
                                 state,
                                 ButtonContent::Label(t("Cancel")),
@@ -167,19 +174,28 @@ pub(super) fn dialog_host() -> impl IntoElement {
                                 move || {
                                     let now = now();
                                     let wake = if duration.get_untracked() {
-                                        resolve_custom_snooze_duration(
-                                            &amount.get_untracked(),
-                                            unit.get_untracked(),
-                                            now,
-                                        )
+                                        let unit_ms = match unit.get_untracked().as_str() {
+                                            "minutes" => 60_000,
+                                            "days" => 86_400_000,
+                                            _ => 3_600_000,
+                                        };
+                                        amount.get_untracked().and_then(|amount| {
+                                            resolve_custom_snooze_duration(
+                                                &amount.to_string(),
+                                                unit_ms,
+                                                now,
+                                            )
+                                        })
                                     } else {
-                                        resolve_custom_snooze_date(
-                                            &date.get_untracked(),
-                                            &time.get_untracked(),
-                                            now,
-                                            |date, time| local_epoch(date, time, now),
-                                            local_date_time,
-                                        )
+                                        time.get_untracked().and_then(|time| {
+                                            resolve_custom_snooze_date(
+                                                &date_string(date.get_untracked()),
+                                                &time.0.format("%H:%M").to_string(),
+                                                now,
+                                                local_epoch,
+                                                local_date_time,
+                                            )
+                                        })
                                     };
                                     if let Some(wake) = wake {
                                         close(Some(WireDateTime(
@@ -196,16 +212,111 @@ pub(super) fn dialog_host() -> impl IntoElement {
     })
 }
 
-fn field(label: &'static str, value: Signal<String>, invalid: Signal<bool>) -> impl IntoElement {
+pub(super) fn row_menu(
+    client: Rc<dyn RowThreadActions>,
+    key: Memo<Option<ThreadKey>>,
+    dispatch: SidebarActionDispatch,
+) -> impl IntoElement {
+    let open = signal(false);
+    let opened_at = signal(now());
+    effect(move || {
+        if open.get() {
+            opened_at.set(now());
+        }
+    });
+    let menus = client.clone();
+    let prepared = computed(move || {
+        let key = key.get()?;
+        Some(menus.sidebar_menu(&[key], opened_at.get(), false))
+    });
+    let model = computed(move || {
+        prepared.with(|menu| {
+            let (menu, _) = menu.as_ref()?;
+            let item = menu.items.iter().find(|item| item.id == "snooze")?;
+            Some(ThreadActionMenu {
+                items: item.children.clone()?,
+                unavailable_reason: menu.unavailable_reason.clone(),
+            })
+        })
+    });
+    menu::menu(
+        nsh_base::button()
+            .accessibility_label(t("Snooze thread"))
+            .app_class(tw("inline-flex h-6 items-center rounded-md px-1.5 text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"))
+            .child(icon_with_class(Icon::AlarmClock, "size-3.5")),
+        MenuOptions { open: Some(open), ..Default::default() },
+        actions::thread_action_menu_content(model, move |id| {
+            if let Some(key) = key.get_untracked() {
+                prepared.with_untracked(|menu| {
+                    let shown = menu.as_ref().map_or(&[][..], |(_, shown)| shown.as_slice());
+                    dispatch.run(client.clone(), vec![key], false, id, shown);
+                });
+            }
+        }),
+    )
+}
+
+const DAY_MS: i64 = 86_400_000;
+
+fn date_field(date: Signal<CalendarDay>, invalid: Signal<bool>) -> impl IntoElement {
+    let handle = popover_create_handle();
     view()
         .app_class(tw("flex min-w-0 flex-col gap-2"))
-        .child(text(t(label)).app_class(tw("text-sm font-medium")))
+        .child(text(t("Date")).app_class(tw("text-sm font-medium")))
+        .child(popover(
+            handle,
+            PopoverOptions { align: Align::Start, calendar: true, ..Default::default() },
+            nsh_base::button()
+                .accessibility_label(t("Choose snooze date"))
+                .app_class(tw("flex h-9 w-full items-center justify-between gap-2 rounded-md border border-input px-2 text-sm sm:h-8"))
+                .child(text(move || {
+                    crate::i18n::formats().date(
+                        DateFormat::MonthShortDayYear,
+                        date.get().index * DAY_MS,
+                        &t3_i18n::TimeZone::Utc,
+                        None,
+                    )
+                }))
+                .child(icon_with_class(Icon::Calendar, "size-4 text-muted-foreground")),
+            move || {
+                let today = local_civil(now()).day;
+                let mut options = CalendarOptions::new(
+                    computed(move || Some(date.get())),
+                    computed(move || local_civil(crate::state::clock::now_ms().max(now())).day),
+                    move |selected| {
+                        if let Some(selected) = selected {
+                            date.set(selected);
+                            invalid.set(false);
+                            handle.set_open(false);
+                        }
+                    },
+                );
+                options.required = true;
+                options.disabled_before = Some(today);
+                options.week_starts_on = locale_settings().first_day_of_week.number() % 7;
+                calendar(options).into_element()
+            },
+        ))
+}
+
+fn time_field(
+    time: Signal<Option<nsh_base::TimeOfDay>>,
+    invalid: Signal<bool>,
+) -> impl IntoElement {
+    view()
+        .app_class(tw("flex min-w-0 flex-col gap-2"))
+        .child(text(t("Time")).app_class(tw("text-sm font-medium")))
         .child(
-            nsh_base::input()
-                .label(t(label))
-                .value(move || value.get())
-                .on_change(move |text: &str| {
-                    value.set(text.into());
+            nsh_base::time_field()
+                .value(move || time.get())
+                .accessibility_label(t("Time"))
+                .hour_cycle(if locale_settings().hour_cycle.twelve_hour() {
+                    nsh_base::HourCycle::H12
+                } else {
+                    nsh_base::HourCycle::H23
+                })
+                .on_change(move |value: &nsh_base::TimeOfDay| {
+                    time.set(Some(*value));
                     invalid.set(false);
                 })
                 .app_class(tw(
@@ -214,32 +325,80 @@ fn field(label: &'static str, value: Signal<String>, invalid: Signal<bool>) -> i
         )
 }
 
+fn duration_fields(
+    amount: Signal<Option<f64>>,
+    unit: Signal<String>,
+    invalid: Signal<bool>,
+) -> impl IntoElement {
+    let mut number = NumberFieldProps::new(t("Snooze for"), Prop::bind(move || amount.get()));
+    number.min = Some(0.0).into();
+    number.invalid = Prop::bind(move || invalid.get());
+    view()
+        .app_class(tw("grid grid-cols-1 gap-3 sm:grid-cols-2"))
+        .child(
+            view()
+                .app_class(tw("flex min-w-0 flex-col gap-2"))
+                .child(text(t("Snooze for")).app_class(tw("text-sm font-medium")))
+                .child(number_field_control(
+                    number,
+                    NumberFieldSize::Default,
+                    move |value| {
+                        amount.set(value);
+                        invalid.set(false);
+                    },
+                )),
+        )
+        .child(
+            view()
+                .app_class(tw("flex min-w-0 flex-col gap-2"))
+                .child(text(t("Unit")).app_class(tw("text-sm font-medium")))
+                .child(settings_select(
+                    "Unit",
+                    "w-full",
+                    vec![
+                        ("minutes", "Minutes".into()),
+                        ("hours", "Hours".into()),
+                        ("days", "Days".into()),
+                    ],
+                    move || unit.get(),
+                    || false,
+                    move |value| {
+                        unit.set(value);
+                        invalid.set(false);
+                    },
+                )),
+        )
+}
+
 fn now() -> i64 {
     nsh_core::time::unix_ms() as i64
 }
 
+fn local_civil(at: i64) -> t3_i18n::format::Civil {
+    civil(at, &snooze_time_zone(locale_settings().time_zone.as_str()))
+}
+
+fn date_string(day: CalendarDay) -> String {
+    format!("{:04}-{:02}-{:02}", day.year, day.month, day.day)
+}
+
 fn local_date_time(at: i64) -> (String, String) {
-    let local = civil(at, &snooze_time_zone(locale_settings().time_zone.as_str()));
-    let day = local.day;
+    let local = local_civil(at);
     (
-        format!("{:04}-{:02}-{:02}", day.year, day.month, day.day),
+        date_string(local.day),
         format!("{:02}:{:02}", local.hour, local.minute),
     )
 }
 
-fn local_epoch(date: &str, time: &str, now: i64) -> Option<i64> {
-    let year = date.get(..4)?.parse().ok()?;
-    let month = date.get(5..7)?.parse().ok()?;
-    let day = date.get(8..)?.parse().ok()?;
-    let hour = time.get(..2)?.parse().ok()?;
-    let minute = time.get(3..)?.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 {
-        return None;
-    }
-    let zone = snooze_time_zone(locale_settings().time_zone.as_str());
-    let target = calendar_day(year, month, day);
-    let today = civil(now, &zone).day;
-    with_snooze_calendar(now, &TimestampFormat::Locale, |calendar| {
-        (calendar.local_wake)(target.index - today.index, hour, minute)
-    })
+fn local_epoch(date: &str, time: &str) -> Option<i64> {
+    let local = format!("{date}T{time}:00")
+        .parse::<jiff::civil::DateTime>()
+        .ok()?;
+    Some(
+        wall_zone()
+            .to_ambiguous_timestamp(local)
+            .compatible()
+            .ok()?
+            .as_millisecond(),
+    )
 }

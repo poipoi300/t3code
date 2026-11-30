@@ -608,6 +608,20 @@ pub fn screen_for<P: t3_client::platform::Platform + Clone + 'static>(
     })
 }
 
+pub(crate) fn open_settings_target(page: SettingsPage, anchor: &str) {
+    if let Some(urls) = use_context::<UrlState>()
+        && urls.available.get_untracked()
+    {
+        urls.request(UrlRequest::Push(format!(
+            "{}#{anchor}",
+            settings_path(page)
+        )));
+    } else {
+        LOCAL_ADDRESS.with_borrow_mut(|address| address.1 = anchor.into());
+        navigator().open(Route::Settings(page));
+    }
+}
+
 /// `SettingsRouteLayout` with `SettingsScopeProvider`.
 fn settings_route_layout(page: SettingsPage, runtime: Option<SettingsRuntime>) -> impl IntoElement {
     let location = SettingsLocation {

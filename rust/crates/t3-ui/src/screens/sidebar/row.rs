@@ -63,6 +63,10 @@ type Thread = Memo<Option<Shared<OrchestrationV2ThreadShell>>>;
 pub trait RowThreadActions {
     fn menu(&self, key: &ThreadKey) -> ThreadActionMenu;
 
+    fn can_operate_thread(&self, _: &ThreadKey) -> bool {
+        false
+    }
+
     fn sidebar_menu(
         &self,
         keys: &[ThreadKey],
@@ -215,6 +219,10 @@ impl<P: t3_client::platform::Platform + Clone + 'static> RowThreadActions
             }
             _ => service.perform_action(key, action),
         }
+    }
+
+    fn can_operate_thread(&self, key: &ThreadKey) -> bool {
+        self.thread_actions().can_operate(key)
     }
 
     fn sidebar_menu(
@@ -845,7 +853,12 @@ pub fn sidebar_thread_row(
     ])))
     };
     let action_client = client.clone();
-    let archive_return = global::<super::selection::ArchiveReturn>();
+    let dispatch = super::actions::SidebarActionDispatch::new(nav, tasks, interactions);
+    let focused = signal(false);
+    let row_node = element_ref();
+    if let Some(interactions) = interactions {
+        interactions.install_row_keys(focused, key);
+    }
     let on_action = move |id: String| {
         let (Some(client), Some((keys, bulk))) = (action_client.clone(), untracked(targets)) else {
             return;
@@ -858,125 +871,9 @@ pub fn sidebar_thread_row(
             renaming.set(true);
             return;
         }
-        let choice = match id.strip_prefix("snooze:") {
-            Some("custom") => {
-                let Some(choice) = super::snooze::request() else {
-                    return;
-                };
-                Some(choice)
-            }
-            Some(preset) => {
-                let until = prepared_menu.with_untracked(|menu| {
-                    let shown = menu.as_ref().map_or(&[][..], |(_, shown)| shown.as_slice());
-                    client.preset(&keys[0], preset, shown)
-                });
-                match until {
-                    Ok(until) => {
-                        Some(Box::pin(futures::future::ready(Some(until))) as super::snooze::Choice)
-                    }
-                    Err(error) => {
-                        super::actions::action_failed("snooze", error);
-                        return;
-                    }
-                }
-            }
-            None => None,
-        };
-        let selection_revision = interactions.map(|interactions| interactions.store.revision());
-        tasks.spawn(async move {
-            let (id, until) = if let Some(choice) = choice {
-                let Some(until) = choice.await else {
-                    return;
-                };
-                (String::from("snooze"), Some(until))
-            } else {
-                (id, None)
-            };
-            let mut navigation =
-                interactions.and_then(|interactions| interactions.plan_navigation(nav, &id, &keys));
-            if let Some(plan) = &mut navigation {
-                plan.project = plan.requested.thread().and_then(|key| client.project(key));
-            }
-            let archive = navigation
-                .as_ref()
-                .filter(|_| id == "archive")
-                .and_then(|plan| {
-                    let key = plan.requested.thread()?.clone();
-                    Some((plan.requested.clone(), plan.project.clone()?, key))
-                });
-            let result = if bulk {
-                client.sidebar_batch(keys.clone(), id.clone(), until).await
-            } else {
-                let key = keys[0].clone();
-                let operation = match until {
-                    Some(until) => client.snooze(key.clone(), until),
-                    None => client.perform(key.clone(), id.clone()),
-                };
-                operation.await.map(|()| BatchReport {
-                    completed: vec![key],
-                    ..Default::default()
-                })
-            };
-            match result {
-                Ok(report) => {
-                    if let Some(interactions) = interactions {
-                        interactions.finish(
-                            nav,
-                            &id,
-                            &keys,
-                            &report.completed,
-                            client.as_ref(),
-                            navigation,
-                        );
-                    }
-                    if bulk
-                        && !matches!(id.as_str(), "archive" | "delete")
-                        && let Some(interactions) = interactions
-                        && selection_revision == Some(interactions.store.revision())
-                    {
-                        interactions.store.remove_from_selection(
-                            &report
-                                .completed
-                                .iter()
-                                .map(super::selection::row_key)
-                                .collect::<Vec<_>>(),
-                        );
-                    }
-                    if matches!(id.as_str(), "archive" | "unarchive" | "delete") {
-                        archive_return.update(|state| {
-                            if state
-                                .0
-                                .as_ref()
-                                .is_some_and(|key| report.completed.contains(key))
-                            {
-                                state.0 = None;
-                            }
-                        });
-                    }
-                    if let Some((requested, project, key)) = archive
-                        && report.completed.contains(&key)
-                    {
-                        archive_return.update(|state| state.0 = Some(key.clone()));
-                        if nav.top() == requested && !client.can_still_show(&key) {
-                            match client.project_draft(project).await {
-                                Ok(draft)
-                                    if nav.top() == requested && !client.can_still_show(&key) =>
-                                {
-                                    nav.open(Route::Draft(draft));
-                                }
-                                Err(error) => super::actions::action_failed("archive-draft", error),
-                                _ => {}
-                            }
-                        }
-                    }
-                    if bulk {
-                        super::actions::batch_failed(&id, report.failed);
-                    } else if let Some((_, error)) = report.failed.into_iter().next() {
-                        super::actions::action_failed(&id, error);
-                    }
-                }
-                Err(error) => super::actions::action_failed(&id, error),
-            }
+        prepared_menu.with_untracked(|menu| {
+            let shown = menu.as_ref().map_or(&[][..], |(_, shown)| shown.as_slice());
+            dispatch.run(client, keys, bulk, id, shown);
         });
     };
     let rename_client = client.clone();
@@ -1057,6 +954,58 @@ pub fn sidebar_thread_row(
             }
         })
     };
+    let single_client = stored(client.clone());
+    let snooze_available = computed(move || {
+        config.with(|config| {
+            config
+                .as_ref()
+                .is_some_and(|config| config.environment.capabilities.thread_snooze == Some(true))
+        }) && key.with(|key| {
+            key.as_ref().is_some_and(|key| {
+                single_client
+                    .get()
+                    .is_some_and(|client| client.can_operate_thread(key))
+            })
+        })
+    });
+    let can_snooze = computed(move || {
+        if !snooze_available.get() || snooze_wake_label.get().is_some() {
+            return false;
+        }
+        let now = crate::state::clock::now_ms().max(nsh_core::time::unix_ms() as i64);
+        model.with(|model| {
+            model.as_ref().is_some_and(|model| {
+                let shelf = ThreadInput::from_environment_shell(model, None, &timestamp_ms).shelf;
+                t3_client::thread_views::shelves::can_snooze(&shelf, now)
+            })
+        })
+    });
+    let snooze_control = move || {
+        when(
+            move || can_snooze.get(),
+            move || {
+                single_client
+                    .get()
+                    .map(|client| super::snooze::row_menu(client, key, dispatch))
+            },
+        )
+    };
+    let wake_control = move || {
+        when(
+            move || snooze_wake_label.get().is_some() && snooze_available.get(),
+            move || {
+                nsh_base::button()
+                    .accessibility_label(t("Wake thread now"))
+                    .app_class(class("inline-flex h-6 items-center rounded-md px-1 text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"))
+                    .child(icon_with_class(Icon::AlarmClockOff, "size-3"))
+                    .on_press(move || {
+                        if let (Some(client), Some(key)) = (single_client.get(), key.get_untracked()) {
+                            dispatch.run(client, vec![key], false, "unsnooze".into(), &[]);
+                        }
+                    })
+            },
+        )
+    };
     let details = tooltip_create_handle();
     let card_body = move || {
         view()
@@ -1076,6 +1025,7 @@ pub fn sidebar_thread_row(
                 .child(view().app_class(move || Some(class(&cn([
                     Some(if presented.get().is_some_and(|p| p.top.is_some_and(|top| top.icon == TopStatusIcon::Woke)) { "pointer-events-auto" } else { "pointer-events-none group-any-hover/sidebar-row:absolute group-any-hover/sidebar-row:right-0 group-any-hover/sidebar-row:opacity-0" }),
                     Some("flex items-center self-center justify-self-end tabular-nums text-secondary-label"),
+                    can_snooze.get().then_some("group-focus-within/sidebar-row:opacity-0"),
                 ]))))
                     .child(dynamic(move || presented.get().and_then(|p| p.top).map(|top| {
                         if top.icon == TopStatusIcon::Woke { return woke_button(false).into_element(); }
@@ -1085,7 +1035,10 @@ pub fn sidebar_thread_row(
                             .into_element()
                     })))
                     .child(when(move || presented.get().is_none_or(|p| p.top.is_none()), age)))
-))
+                .child(view()
+                    .app_class(class("absolute inset-y-0 right-0 flex items-center opacity-0 pointer-events-none group-any-hover/sidebar-row:opacity-100 group-any-hover/sidebar-row:pointer-events-auto group-focus-within/sidebar-row:opacity-100 group-focus-within/sidebar-row:pointer-events-auto"))
+                    .child(snooze_control())))
+)
         .child(view().app_class(class("mt-1 flex min-w-0 items-center gap-1.5")).child(title_element())
             .child(when(meta_empty, move || sidebar_provider_stack(model, providers))))
         .child(when(move || !meta_empty(), move || meta_line(thread, model, extras, providers)))
@@ -1101,8 +1054,9 @@ pub fn sidebar_thread_row(
         when(move || has_draft.get(), || view().role(AccessibilityRole::Text).label(t("Unsent draft")).child(icon(Icon::SquarePen, 12.0, move || palette().warning_foreground))).into_element(),
         title_element().into_element(), pin_indicator(thread).into_element(),
         view().app_class(class("relative ml-auto flex h-6 min-w-8 shrink-0 items-center justify-end"))
-            .child(view().app_class(move || Some(class(&cn([Some("inline-flex justify-end tabular-nums text-secondary-label transition-opacity text-xs"), (!presented.get().is_some_and(|p| p.woke)).then_some("group-any-hover/sidebar-row:opacity-0")]))))
+            .child(view().app_class(move || Some(class(&cn([Some("inline-flex justify-end tabular-nums text-secondary-label transition-opacity text-xs"), (snooze_wake_label.get().is_none() && !presented.get().is_some_and(|p| p.woke)).then_some("group-any-hover/sidebar-row:opacity-0")]))))
                 .child(when(move || snooze_wake_label.get().is_some(), move || view().app_class(class("inline-flex items-center gap-1 text-xs text-info-foreground tabular-nums")).child(icon_with_class(Icon::AlarmClock, "size-3 text-info-foreground")).child(text(move || SharedString::from(snooze_wake_label.get().unwrap_or_default())))).otherwise(move || when(move || presented.get().is_some_and(|p| p.woke), || woke_button(true)).otherwise(age))))
+            .child(wake_control())
 .into_element(),
     ]
             })
@@ -1125,6 +1079,9 @@ pub fn sidebar_thread_row(
             view()
                 .role(AccessibilityRole::Button)
                 .focusable(true)
+                .element_ref(&row_node)
+                .on_focus(move || focused.set(true))
+                .on_blur(move || focused.set(false))
                 .test_id(if untracked(card) {
                     "sidebar-row-card"
                 } else {
@@ -1156,6 +1113,9 @@ pub fn sidebar_thread_row(
                         return;
                     };
                     if let Some(interactions) = interactions {
+                        if !crate::state::layout::layout_class().is_compact() {
+                            row_node.focus();
+                        }
                         interactions.press(key, nav, event);
                     } else {
                         nav.open(Route::Thread(key));

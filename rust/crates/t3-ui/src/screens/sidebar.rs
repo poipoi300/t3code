@@ -812,14 +812,38 @@ pub fn sidebar() -> impl IntoElement {
                 .collect::<Vec<_>>()
         })
     });
+    let selection_sessions = global::<selection::SelectionSessions>();
     effect(move || {
+        use t3_client::connection::Phase;
+
         let environments = environments.get();
+        selection_sessions.update(|selection::SelectionSessions(sessions)| {
+            sessions.retain(|id, _| {
+                let present = environments.iter().any(|entry| &entry.id == id);
+                if !present {
+                    selection_store.retain_environment(id, None);
+                }
+                present
+            });
+            for entry in environments
+                .iter()
+                .filter(|entry| entry.state.phase == Phase::Connected)
+            {
+                if sessions
+                    .insert(entry.id.clone(), entry.state.generation)
+                    .is_some_and(|prior| prior != entry.state.generation)
+                {
+                    selection_store.retain_environment(&entry.id, None);
+                }
+            }
+        });
         loaded.with(|shells| {
             for (id, shell) in shells {
-                if environments.iter().any(|entry| {
-                    entry.id == *id && entry.state.phase == t3_client::connection::Phase::Connected
-                }) {
-                    selection_store.retain_environment(id, shell);
+                if environments
+                    .iter()
+                    .any(|entry| entry.id == *id && entry.state.phase == Phase::Connected)
+                {
+                    selection_store.retain_environment(id, Some(shell));
                 }
             }
         });
@@ -1000,7 +1024,11 @@ pub fn sidebar() -> impl IntoElement {
                         snooze_wake_label: (row.source.section == Section::Snoozed).then(|| {
                             let label = t3_client::thread_views::shelves::snooze_wake_label(
                                 date(&row.source.thread.snoozed_until).and_then(timestamp_ms),
-                                Some(crate::state::clock::now_ms().max(clock.get())),
+                                Some(
+                                    crate::state::clock::now_ms()
+                                        .max(clock.get())
+                                        .max(nsh_core::time::unix_ms() as i64),
+                                ),
                             );
                             if label == "now" { t("now") } else { label }
                         }),
@@ -1312,6 +1340,9 @@ pub fn sidebar() -> impl IntoElement {
                         .app_class(tw_with(Scope::Sidebar, "inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-sidebar-border px-2.5 py-1 text-2xs font-medium text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground", &[]))
                         .child(text(t("Show all projects")))
                 }))
+        }))
+        .child(when(move || selection_store.has_selection(), move || {
+            client.get().map(|client| actions::batch_bar(interactions, nav, client))
         }))
         .child(list)
         .child(snooze_dialog)
