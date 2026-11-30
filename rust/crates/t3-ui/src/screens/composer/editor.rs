@@ -110,10 +110,31 @@ impl PartialEq for ComposerPasteDroppedCallback {
         Rc::ptr_eq(&self.0, &other.0)
     }
 }
+/// A paste about to be inserted: its text and HTML, and the selection it would replace in the
+/// prompt's UTF-16 offsets. True when the owner took the text as an attachment instead, as it
+/// does for text too large to edit.
+#[derive(Clone)]
+pub struct ComposerPasteFoldCallback(Rc<PasteFoldFn>);
+type PasteFoldFn = dyn Fn(&str, &str, (usize, usize)) -> bool;
+
+impl ComposerPasteFoldCallback {
+    pub fn new(callback: impl Fn(&str, &str, (usize, usize)) -> bool + 'static) -> Self {
+        Self(Rc::new(callback))
+    }
+    pub fn call(&self, text: &str, html: &str, selection: (usize, usize)) -> bool {
+        (self.0)(text, html, selection)
+    }
+}
+impl PartialEq for ComposerPasteFoldCallback {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
 type SubmitHandler = Arc<dyn Fn(ComposerSnapshot) -> bool + Send + Sync>;
 type CommandKeyHandler = Arc<dyn Fn(&KeyEvent, bool) -> bool + Send + Sync>;
 type PasteContextHandler = Arc<dyn Fn(&str, &str) -> String + Send + Sync>;
 type PasteDroppedHandler = Arc<dyn Fn() + Send + Sync>;
+type PasteFoldHandler = Arc<dyn Fn(&str, &str, (usize, usize)) -> bool + Send + Sync>;
 
 /// Provider metadata is resolved by the owner; unknown skills and models remain editable text.
 #[derive(Clone)]
@@ -438,6 +459,9 @@ struct EditorData {
     command_key: Option<CommandKeyHandler>,
     paste_context: Option<PasteContextHandler>,
     paste_dropped: Option<PasteDroppedHandler>,
+    paste_fold: Option<PasteFoldHandler>,
+    /// The last key was the paste-as-text shortcut, so its paste stays in the editor.
+    paste_as_text: bool,
 }
 
 /// A key plugin keeps this weak handle rather than owning the session that owns the plugin.
@@ -561,6 +585,8 @@ impl ComposerEditor {
             command_key: None,
             paste_context: None,
             paste_dropped: None,
+            paste_fold: None,
+            paste_as_text: false,
         }));
         let initial = lock(&data).source.view().clone();
         let doc = if mode == EditorMode::Rich {
@@ -1396,7 +1422,14 @@ impl PluginSpec for ComposerDocumentPlugin {
         event: &KeyEvent,
         dispatch: &mut dyn FnMut(Transaction),
     ) -> bool {
-        let command = lock(&self.0).command_key.clone();
+        let command = {
+            let mut data = lock(&self.0);
+            // `isPasteAsTextShortcut`, by the typed letter: the editor's events carry no
+            // physical key for a layout without a Latin V.
+            data.paste_as_text =
+                event.mod_key && event.shift && !event.alt && event.key.eq_ignore_ascii_case("v");
+            data.command_key.clone()
+        };
         let in_list = if event.key == "Enter" {
             let attrs = Default::default();
             is_active(state, Some("taskItem"), &attrs) || is_active(state, Some("listItem"), &attrs)
@@ -1431,12 +1464,14 @@ impl PluginSpec for ComposerDocumentPlugin {
         event: &nsh_core::PasteEvent,
         dispatch: &mut dyn FnMut(Transaction),
     ) -> bool {
-        let (mode, context, dropped) = {
-            let data = lock(&self.0);
+        let (mode, context, dropped, fold) = {
+            let mut data = lock(&self.0);
+            let as_text = std::mem::take(&mut data.paste_as_text);
             (
                 data.mode,
                 data.paste_context.clone(),
                 data.paste_dropped.clone(),
+                data.paste_fold.clone().filter(|_| !as_text),
             )
         };
         // Text past the platform's limit arrives empty: the web's error toast, nothing inserted.
@@ -1445,6 +1480,19 @@ impl PluginSpec for ComposerDocumentPlugin {
                 dropped();
             }
             return true;
+        }
+        // The web's capture-phase `onComposerPaste`: text too large to edit becomes a file before
+        // the editor reads it. A literal answer to a question is never folded.
+        if let Some(fold) = fold.filter(|_| mode != EditorMode::Literal) {
+            let map = map_for(&self.0, state);
+            let offset = |pos| map.flat_to_markdown(map.pm_to_flat(pos));
+            let selection = (
+                offset(state.selection().from()),
+                offset(state.selection().to()),
+            );
+            if fold(&event.text, &event.html, selection) {
+                return true;
+            }
         }
         // Matches ProseMirror's default clipboard parser, which a custom handlePaste bypasses.
         let text = event.text.replace("\r\n", "\n").replace('\r', "\n");
@@ -1663,6 +1711,8 @@ pub struct ComposerPromptEditorProps {
     pub on_paste_context: Prop<Option<ComposerPasteContextCallback>>,
     /// Tells the user a paste's text was too large to take at all.
     pub on_paste_dropped: Prop<Option<ComposerPasteDroppedCallback>>,
+    /// Takes large pasted text as an attachment; without it all pasted text is inserted.
+    pub on_paste_fold: Prop<Option<ComposerPasteFoldCallback>>,
 }
 
 pub fn composer_prompt_editor_tiptap(
@@ -1708,6 +1758,12 @@ fn composer_prompt_editor_tiptap_inner(
                 callback.call();
             }
         }));
+        data.paste_fold = Some(Arc::new(move |text, html, selection| {
+            props
+                .on_paste_fold
+                .get()
+                .is_some_and(|callback| callback.call(text, html, selection))
+        }));
     }
     let callbacks = Arc::downgrade(&handle.data);
     cleanup(move || {
@@ -1717,6 +1773,7 @@ fn composer_prompt_editor_tiptap_inner(
             data.command_key = None;
             data.paste_context = None;
             data.paste_dropped = None;
+            data.paste_fold = None;
         }
     });
     // Synchronizes the controlled read-only state with the imperative editor session.

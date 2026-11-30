@@ -16,8 +16,9 @@ use crate::screens::composer::attachments::{
     left_out_text_toast,
 };
 use crate::screens::composer::editor::{
-    ComposerEditor, ComposerPasteDroppedCallback, ComposerPromptEditorProps, ComposerResolvers,
-    ComposerSubmitCallback, EditorMode, composer_prompt_editor_tiptap,
+    ComposerEditor, ComposerPasteDroppedCallback, ComposerPasteFoldCallback,
+    ComposerPromptEditorProps, ComposerResolvers, ComposerSubmitCallback, EditorMode,
+    composer_prompt_editor_tiptap,
 };
 use crate::screens::composer::model_picker::{PickerProps, provider_model_picker};
 use crate::screens::composer::send::{
@@ -510,6 +511,13 @@ fn draft_chat_view(
             on_paste_dropped: Prop::new(Some(ComposerPasteDroppedCallback::new(move || {
                 left_out_text_toast(attachments);
             }))),
+            on_paste_fold: Prop::new(Some(ComposerPasteFoldCallback::new(
+                move |text, _, selection| {
+                    attachments.is_some_and(|attachments| {
+                        attachments.fold_pasted_text(text, false, Some(selection))
+                    })
+                },
+            ))),
             ..Default::default()
         },
         move |snapshot| {

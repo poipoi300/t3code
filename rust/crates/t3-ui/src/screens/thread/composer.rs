@@ -11,6 +11,7 @@ use t3_client::composition::{ClientRuntime, SendError};
 use t3_client::operations::ComposerDispatchMode;
 use t3_client::platform::Platform;
 use t3_client::thread_views::composer::banners::BannerOutcome;
+use t3_client::thread_views::composer::paste_context::plan_paste;
 use t3_client::thread_views::composer::send::SendOptions;
 use t3_client::thread_views::composer::target::ComposerTarget;
 use t3_client::thread_views::composer::{context_records, reply, resolvers};
@@ -35,8 +36,9 @@ use crate::screens::composer::chips::{ChipContext, ChipData, composer_prompt_edi
 use crate::screens::composer::drafts::ComposerDrafts;
 use crate::screens::composer::editor::{
     ComposerCommandKeyCallback, ComposerEditor, ComposerPasteContextCallback,
-    ComposerPasteDroppedCallback, ComposerPromptEditorProps, ComposerResolvers, ComposerSnapshot,
-    ComposerSubmitCallback, EditorMode, composer_prompt_editor_tiptap,
+    ComposerPasteDroppedCallback, ComposerPasteFoldCallback, ComposerPromptEditorProps,
+    ComposerResolvers, ComposerSnapshot, ComposerSubmitCallback, EditorMode,
+    composer_prompt_editor_tiptap,
 };
 use crate::screens::composer::keys::{ComposerKeyProps, composer_key_plugin};
 use crate::screens::composer::model_picker::{model_picker_create_handle, provider_model_picker};
@@ -712,6 +714,21 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
         ))),
         on_paste_dropped: Prop::new(Some(ComposerPasteDroppedCallback::new(move || {
             left_out_text_toast(attachments.get_untracked());
+        }))),
+        on_paste_fold: Prop::new(Some(ComposerPasteFoldCallback::new({
+            let environment = key.environment.clone();
+            move |text, html, selection| {
+                // Copied context pastes as its chips. While a question owns the composer the
+                // paste stays text, since its answer may not take attachments.
+                if pending.get_untracked().is_some()
+                    || plan_paste(text, html, &environment).is_some()
+                {
+                    return false;
+                }
+                attachments.get_untracked().is_some_and(|attachments| {
+                    attachments.fold_pasted_text(text, false, Some(selection))
+                })
+            }
         }))),
         ..Default::default()
     };

@@ -69,6 +69,8 @@ struct FixtureProps {
     files: bool,
     /// Whether an agent's question owns the composer.
     question: bool,
+    /// The largest file the environment stages, when it accepts files.
+    upload_limit: u64,
 }
 
 /// The production composer, with the client's draft prompt and context-record ids on screen.
@@ -99,7 +101,7 @@ fn PasteFixture(props: FixtureProps) -> impl IntoElement {
     server.edit_config(|config| {
         if props.files {
             config["environment"]["capabilities"]["fileAttachments"] =
-                json!({"maxUploadBytes":1024});
+                json!({"maxUploadBytes":props.upload_limit});
         } else {
             config["environment"]["capabilities"]
                 .as_object_mut()
@@ -200,12 +202,17 @@ fn start(files: bool) -> Headless {
 }
 
 fn start_with(files: bool, question: bool) -> Headless {
+    start_staging(files, question, 1024)
+}
+
+fn start_staging(files: bool, question: bool, upload_limit: u64) -> Headless {
     let mut config = EngineConfig {
         ui_sets: t3_ui::registries(),
         viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
         ..EngineConfig::new(Root::new::<PasteFixture>(move || FixtureProps {
             files,
             question,
+            upload_limit,
         }))
     };
     config.environment.os = nsh_core::platform::Os::Linux;
@@ -557,4 +564,40 @@ fn a_pasted_chip_deleted_before_sending_takes_its_record_out_of_the_message() {
     app.wait_for("Client draft \"just words\"").expect("saved");
     let gone = send(&mut app, "just words");
     assert!(!gone.contains(record), "no chip, no record: {gone}");
+}
+
+/// `PASTED_TEXT_ATTACHMENT_THRESHOLD_BYTES`: the web never puts this much into the editor.
+#[test]
+fn a_paste_too_large_to_edit_becomes_a_text_file_unless_pasted_as_text() {
+    let large = "a".repeat(32 * 1024);
+    let small = "b".repeat(1024);
+
+    let mut app = start_staging(true, false, 1_000_000);
+    paste(&mut app, &large, "");
+    app.wait_for("pasted-text.txt")
+        .expect("the paste is a file");
+    let draft = |app: &mut Headless| {
+        let texts = app.screen().texts();
+        let draft = texts.iter().find(|text| text.starts_with("Client draft "));
+        draft.map(|text| text.to_string()).unwrap_or_default()
+    };
+    let folded = draft(&mut app);
+    assert!(
+        folded.starts_with("Client draft \"[pasted-text.txt](t3-context://v1/file/")
+            && folded.len() < 200,
+        "only the file's chip was inserted, got {folded:?}"
+    );
+    paste(&mut app, &small, "");
+    assert!(draft(&mut app).contains(&small), "a small paste is text");
+
+    let mut app = start_staging(true, false, 1_000_000);
+    // Typing gives the editor the keyboard, as the shortcut needs.
+    app.type_text("id:composer-editor", "x").expect("type");
+    app.press_key("ctrl+shift+v").expect("paste as text");
+    paste(&mut app, &large, "");
+    assert!(
+        draft(&mut app).contains(&large),
+        "pasted as text on request"
+    );
+    assert!(!app.screen().shows("pasted-text.txt"));
 }
