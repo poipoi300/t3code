@@ -71,14 +71,14 @@ pub fn draft_chip_records(
 /// editor's rich mode, which shows code as code: a reference in it is no chip.
 fn shown_chips(prompt: &str, styled: bool) -> BTreeSet<(String, String)> {
     fn walk(node: &Value, chips: &mut BTreeSet<(String, String)>) {
+        // By the kind the chip is written with, as it resolves its record: a legacy `element`
+        // reference shows unresolved, and sends nothing.
         if node["type"] == "composer-context-reference" {
-            let kind = string(&node["attrs"], "kind");
-            let kind = if kind == "element" {
-                "preview-annotation"
-            } else {
-                kind
-            };
-            chips.insert((kind.into(), string(&node["attrs"], "contextId").into()));
+            let attrs = &node["attrs"];
+            chips.insert((
+                string(attrs, "kind").into(),
+                string(attrs, "contextId").into(),
+            ));
         }
         for child in array(node, "content") {
             walk(child, chips);

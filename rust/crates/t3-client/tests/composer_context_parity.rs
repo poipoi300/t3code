@@ -346,3 +346,17 @@ fn an_answer_projects_only_the_chips_its_editor_shows() {
     );
     assert_eq!(project(None), text);
 }
+
+/// A legacy `element` reference renders as unresolved, so its record is not sent.
+#[test]
+fn an_unresolved_element_reference_sends_no_record() {
+    let draft = json!({"previewAnnotations":[{"id":"a1","pageUrl":"https://example.com",
+        "pageTitle":"Page","comment":"secret note","elements":[],"regions":[],"strokes":[],
+        "styleChanges":[],"screenshot":null,"createdAt":"2026-01-01T00:00:00.000Z"}]});
+    let send = |kind: &str| {
+        let prompt = format!("see [Note](t3-context://v1/{kind}/preview-annotation_a1)");
+        outgoing_message_context(&draft, &prompt, true, &[]).unwrap()
+    };
+    assert!(send("preview-annotation").is_some());
+    assert!(send("element").is_none(), "{:?}", send("element"));
+}
