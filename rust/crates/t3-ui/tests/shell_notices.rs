@@ -1,0 +1,572 @@
+//! S13 through App's mounted toast host, with scripted RPC sockets, storage and a manual clock.
+use std::{
+    rc::Rc,
+    time::{Duration, SystemTime},
+};
+
+use nsh_core::prelude::*;
+use nsh_engine::{EngineConfig, Root};
+use nsh_testing::Headless;
+use serde_json::json;
+use t3_client::{
+    ClientStore,
+    composition::{ClientRuntime, Spawner},
+    platform::{HostReply, PlatformEvent, Storage, StorageArea, StorageKey, StorageWrite},
+    rpc::RpcEndpoint,
+    testing::{
+        CallKind,
+        environment::{EnvironmentPlatform, FakeEnvironment},
+    },
+    types::EnvironmentId,
+};
+use t3_contracts::{
+    orchestration_v2::OrchestrationV2CreationSource,
+    rpc::{
+        Empty, WsOrchestrationV2DispatchCommandRpc, WsServerProbeRpc, WsServerRefreshProvidersRpc,
+    },
+};
+use t3_ui::{
+    app::{app_tree, provide_client_services},
+    runtime::{
+        Rt,
+        host::Choice,
+        tasks::{TaskOwner, watch},
+    },
+    state::nav::Route,
+};
+
+const PROBE: &str = "server.probe";
+const REFRESH: &str = "server.refreshProviders";
+const STARRED: &str = "sourceControl.starred";
+const STAR: &str = "sourceControl.star";
+const PROMPT: &str = "Enjoying T3 Code?";
+const SLOW: &str = "Some requests are slow";
+const NS: &str = "t3code:github-star-prompt";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Forge {
+    Missing,
+    AlreadyStarred,
+    StarSucceeds,
+    StarFails,
+}
+
+#[derive(Clone, Copy, PartialEq, Props)]
+struct FixtureProps {
+    starred: Option<bool>,
+    star_succeeds: bool,
+    saved_dismissal: bool,
+}
+
+type Client = ClientRuntime<EnvironmentPlatform>;
+
+fn control(label: &'static str, run: impl Fn() + 'static) -> impl IntoElement {
+    nsh_base::button()
+        .accessibility_label(Some(label.into()))
+        .on_press(run)
+        .child(text(label.to_owned()))
+}
+
+fn send(
+    owner: TaskOwner,
+    client: Client,
+    environment: &'static str,
+    count: u64,
+    command: &'static str,
+    complete: Signal<u64>,
+) {
+    owner.spawn(async move {
+        let session = client
+            .client(&EnvironmentId(environment.into()))
+            .and_then(|client| client.session())
+            .expect("paired session");
+        for id in 0..count {
+            let input = serde_json::from_value(json!({
+                "type": "message.dispatch",
+                "commandId": format!("{command}-{id}"),
+                "threadId": "thread",
+                "messageId": format!("{command}-{id}"),
+                "createdBy": "user",
+                "creationSource": "web",
+                "text": "A prompt",
+                "attachments": [],
+                "dispatchMode": {"type": "start_immediately"}
+            }))
+            .expect("message command");
+            session
+                .call::<WsOrchestrationV2DispatchCommandRpc>(input)
+                .await
+                .expect("acknowledged send");
+            complete.update(|value| *value += 1);
+        }
+    });
+}
+
+#[component]
+fn Fixture(props: FixtureProps) -> impl IntoElement {
+    let owner = TaskOwner::here();
+    let app_owner = Owner::current();
+    let spawner: Spawner = Rc::new(move |task| {
+        app_owner.run(|| {
+            watch(task);
+        })
+    });
+    let primary = FakeEnvironment::new("primary", spawner.clone());
+    let secondary = FakeEnvironment::at_origin("secondary", "https://second.test", spawner.clone());
+    primary.set_permissions(&["orchestration:read", "orchestration:operate"]);
+    secondary.set_permissions(&[
+        "orchestration:read",
+        "orchestration:operate",
+        "source-control:write",
+    ]);
+    // A different answer on the first environment makes it observable which account was checked.
+    primary.register(STARRED, CallKind::Unary);
+    primary.reply(STARRED, Ok(json!(true)));
+    if let Some(starred) = props.starred {
+        secondary.register(STARRED, CallKind::Unary);
+        secondary.reply(STARRED, Ok(json!(starred)));
+        secondary.register(STAR, CallKind::Unary);
+        secondary.reply(STAR, Ok(json!(props.star_succeeds)));
+    }
+    primary.set_label("Primary machine");
+    secondary.set_label("Second machine");
+    secondary.register(REFRESH, CallKind::Unary);
+
+    let platform = primary.platform().with_environment(&secondary);
+    let clock = platform.fake.clone();
+    let store = ClientStore::default();
+    let client = ClientRuntime::new(
+        platform.clone(),
+        store.clone(),
+        OrchestrationV2CreationSource::Web,
+        spawner,
+    );
+
+    let ready = signal(false);
+    let paired = client.clone();
+    let a = primary.pairing();
+    let b = secondary.pairing();
+    let persisted = platform.clone();
+    let restart = props.saved_dismissal;
+    watch(async move {
+        if restart {
+            persisted
+                .write(
+                    StorageArea::Ordinary,
+                    vec![
+                        StorageWrite {
+                            key: StorageKey::new(NS, None, "sent"),
+                            value: Some(b"6".to_vec()),
+                        },
+                        StorageWrite {
+                            key: StorageKey::new(NS, None, "dismissed"),
+                            value: Some(b"true".to_vec()),
+                        },
+                    ],
+                )
+                .await
+                .expect("restore star prompt preferences");
+        }
+        let a = paired.pair(a).await.expect("pair primary");
+        let b = paired.pair(b).await.expect("pair secondary");
+        for environment in [a, b] {
+            paired
+                .client(&environment)
+                .expect("saved environment")
+                .ready()
+                .await
+                .expect("live session");
+        }
+        ready.set(true);
+    });
+
+    let complete = signal(0_u64);
+    let first = client.clone();
+    let sixth = client.clone();
+    let after_restart = client.clone();
+    let short_call = client.clone();
+    let long_call = client.clone();
+    let short_reply = stored(None);
+    let long_reply = stored(None);
+    let stored_result = signal(String::new());
+    let set_dismissed = platform.clone();
+    let snapshot = {
+        let platform = platform.clone();
+        let primary = primary.clone();
+        let secondary = secondary.clone();
+        move || {
+            let platform = platform.clone();
+            let primary = primary.clone();
+            let secondary = secondary.clone();
+            owner.spawn(async move {
+                let read = |record| platform.get(StorageArea::Ordinary, StorageKey::new(NS, None, record));
+                let sent = read("sent").await.expect("read count");
+                let dismissed = read("dismissed").await.expect("read dismissal");
+                let decode = |value: Option<Vec<u8>>| {
+                    value.map(|bytes| String::from_utf8(bytes).expect("storage JSON"))
+                        .unwrap_or_else(|| "unset".into())
+                };
+                let opened = platform.fake.opened_urls();
+                let opened = if opened.is_empty() { "none".to_owned() } else { opened.join(", ") };
+                stored_result.set(format!(
+                    "Count {}, dismissed {}, primary checks {}, secondary checks {}, stars {}, opened {}",
+                    decode(sent), decode(dismissed), primary.calls(STARRED).len(),
+                    secondary.calls(STARRED).len(), secondary.calls(STAR).len(),
+                    opened,
+                ));
+            });
+        }
+    };
+    let short_server = primary.clone();
+    let long_server = secondary.clone();
+    let short_done = signal(false);
+    let long_done = signal(false);
+    let clock_14999 = clock.clone();
+    let clock_1 = clock.clone();
+    let clock_29999 = clock.clone();
+    let clock_104999 = clock.clone();
+    let suspend = clock.clone();
+    let resume = clock.clone();
+    view()
+        .w_full()
+        .h_full()
+        .child(when(
+            move || ready.get(),
+            || text("Paired test environments".to_owned()),
+        ))
+        .child(text(move || format!("Accepted sends {}", complete.get())))
+        .child(text(move || stored_result.get()))
+        .child(when(
+            move || short_done.get(),
+            || text("Short RPC settled".to_owned()),
+        ))
+        .child(when(
+            move || long_done.get(),
+            || text("Long RPC settled".to_owned()),
+        ))
+        .child(
+            view()
+                .flex_row()
+                .gap(px(4.0))
+                .child(control("Send five", move || {
+                    send(owner, first.clone(), "primary", 5, "first", complete)
+                }))
+                .child(control("Send sixth", move || {
+                    send(owner, sixth.clone(), "secondary", 1, "sixth", complete)
+                }))
+                .child(control("Send again", move || {
+                    send(
+                        owner,
+                        after_restart.clone(),
+                        "secondary",
+                        1,
+                        "again",
+                        complete,
+                    )
+                }))
+                .child(control("Inspect storage", snapshot))
+                .child(control("Dismiss from another window", move || {
+                    let platform = set_dismissed.clone();
+                    owner.spawn(async move {
+                        platform
+                            .write(
+                                StorageArea::Ordinary,
+                                vec![StorageWrite {
+                                    key: StorageKey::new(NS, None, "dismissed"),
+                                    value: Some(b"true".to_vec()),
+                                }],
+                            )
+                            .await
+                            .expect("write dismissal");
+                    });
+                })),
+        )
+        .child(
+            view()
+                .flex_row()
+                .gap(px(4.0))
+                .child(control("14999 ms", move || clock_14999.advance(14_999)))
+                .child(control("1 ms", move || clock_1.advance(1)))
+                .child(control("29999 ms", move || clock_29999.advance(29_999)))
+                .child(control("104999 ms", move || clock_104999.advance(104_999)))
+                .child(control("Suspend", move || {
+                    suspend.emit(PlatformEvent::Suspended)
+                }))
+                .child(control("Resume", move || {
+                    resume.emit(PlatformEvent::Foreground)
+                })),
+        )
+        .child(
+            view()
+                .flex_row()
+                .gap(px(4.0))
+                .child(control("Start short RPC", move || {
+                    short_done.set(false);
+                    short_reply.replace(Some(short_server.defer_reply(PROBE)));
+                    let session = short_call
+                        .client(&"primary".into())
+                        .and_then(|client| client.session())
+                        .expect("primary session");
+                    owner.spawn(async move {
+                        session
+                            .call::<WsServerProbeRpc>(Empty {})
+                            .await
+                            .expect("probe");
+                        short_done.set(true);
+                    });
+                }))
+                .child(control("Start long RPC", move || {
+                    long_done.set(false);
+                    long_reply.replace(Some(long_server.defer_reply(REFRESH)));
+                    let session = long_call
+                        .client(&"secondary".into())
+                        .and_then(|client| client.session())
+                        .expect("secondary session");
+                    let payload = serde_json::from_value(json!({})).expect("refresh payload");
+                    owner.spawn(async move {
+                        // A typed failure also settles the observation.
+                        let _ = session.call::<WsServerRefreshProvidersRpc>(payload).await;
+                        long_done.set(true);
+                    });
+                }))
+                .child(control("Finish short RPC", move || {
+                    short_reply
+                        .with(Option::take)
+                        .expect("short reply")
+                        .send(Ok(json!({})))
+                        .expect("short request is waiting");
+                }))
+                .child(control("Finish long RPC", move || {
+                    long_reply
+                        .with(Option::take)
+                        .expect("long reply")
+                        .send(Err(json!({"message": "refused"})))
+                        .expect("long request is waiting");
+                }))
+                .child(control("Allow fake link open", move || {
+                    clock.push_host(Ok(HostReply::Unit))
+                })),
+        )
+        .child({
+            let runtime = Rt::new(store, Rc::new(client.clone()), Choice::Client);
+            app_tree(runtime, Route::Home, move || {
+                provide_client_services(&client)
+            })
+        })
+}
+
+fn start(forge: Forge) -> Headless {
+    start_with_dismissal(forge, false)
+}
+
+fn start_with_dismissal(forge: Forge, saved_dismissal: bool) -> Headless {
+    let mut fixture = Registry::new();
+    fixture.register::<Fixture>();
+    let mut sets = t3_ui::registries();
+    sets.push(fixture);
+    let mut config = EngineConfig {
+        ui_sets: sets,
+        viewport: size(px(1250.0), px(850.0)),
+        clock: nsh_core::time::Clock::manual(SystemTime::UNIX_EPOCH),
+        ..EngineConfig::new(Root::new::<Fixture>(move || FixtureProps {
+            starred: (forge != Forge::Missing).then_some(forge == Forge::AlreadyStarred),
+            star_succeeds: forge == Forge::StarSucceeds,
+            saved_dismissal,
+        }))
+    };
+    config.environment.os = nsh_core::platform::Os::Linux;
+    config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    let mut app = Headless::start(config).expect("headless app");
+    app.wait_for("Paired test environments")
+        .expect("fixture pairs");
+    app
+}
+
+fn press(app: &mut Headless, button: &str) {
+    app.press(&format!("role:button[{button}]")).expect(button);
+    app.settle();
+}
+
+fn sixth_send(app: &mut Headless) {
+    press(app, "Send five");
+    app.wait_for("Accepted sends 5")
+        .expect("first five settled");
+    press(app, "Inspect storage");
+    app.wait_for(
+        "Count 5, dismissed unset, primary checks 0, secondary checks 0, stars 0, opened none",
+    )
+    .expect("five sends across the launch do not query forge");
+    assert!(!app.screen().shows(PROMPT));
+    press(app, "Send sixth");
+    app.wait_for("Accepted sends 6").expect("sixth settled");
+}
+
+fn idle(app: &mut Headless) {
+    press(app, "29999 ms");
+    assert!(!app.screen().shows(PROMPT));
+    press(app, "1 ms");
+}
+
+fn gone(app: &mut Headless, message: &str) {
+    app.fast_forward(Duration::from_millis(600))
+        .expect("exit transition");
+    assert!(!app.screen().shows(message), "{message} stayed on screen");
+}
+
+#[test]
+fn sixth_send_uses_its_environment_then_waits_for_foreground_idle_and_persists_dismissal() {
+    let mut app = start(Forge::StarSucceeds);
+    sixth_send(&mut app);
+    press(&mut app, "Inspect storage");
+    app.wait_for(
+        "Count 6, dismissed unset, primary checks 0, secondary checks 1, stars 0, opened none",
+    )
+    .expect("checked only the sixth send's environment");
+
+    press(&mut app, "Suspend");
+    idle(&mut app);
+    assert!(!app.screen().shows(PROMPT));
+    press(&mut app, "Resume");
+    idle(&mut app);
+    app.wait_for(PROMPT)
+        .expect("prompt after 30 seconds in foreground");
+    press(&mut app, "Dismiss");
+    gone(&mut app, PROMPT);
+
+    press(&mut app, "Inspect storage");
+    app.wait_for(
+        "Count 6, dismissed true, primary checks 0, secondary checks 1, stars 0, opened none",
+    )
+    .expect("dismissal was persisted");
+    drop(app);
+
+    let mut restarted = start_with_dismissal(Forge::StarSucceeds, true);
+    press(&mut restarted, "Send again");
+    restarted
+        .wait_for("Accepted sends 1")
+        .expect("send after restart");
+    idle(&mut restarted);
+    press(&mut restarted, "Inspect storage");
+    restarted
+        .wait_for(
+            "Count 6, dismissed true, primary checks 0, secondary checks 0, stars 0, opened none",
+        )
+        .expect("a new app launch honors dismissal");
+    assert!(!restarted.screen().shows(PROMPT));
+}
+
+#[test]
+fn a_missing_forge_suppresses_the_toast_and_already_starred_persists_dismissal() {
+    for (forge, expected) in [
+        (
+            Forge::Missing,
+            "Count 6, dismissed unset, primary checks 0, secondary checks 0, stars 0, opened none",
+        ),
+        (
+            Forge::AlreadyStarred,
+            "Count 6, dismissed true, primary checks 0, secondary checks 1, stars 0, opened none",
+        ),
+    ] {
+        let mut app = start(forge);
+        sixth_send(&mut app);
+        idle(&mut app);
+        assert!(!app.screen().shows(PROMPT));
+        press(&mut app, "Inspect storage");
+        app.wait_for(expected).expect("forge gate settled");
+    }
+}
+
+#[test]
+fn a_dismissal_written_during_idle_suppresses_the_toast() {
+    let mut app = start(Forge::StarSucceeds);
+    sixth_send(&mut app);
+    press(&mut app, "Dismiss from another window");
+    idle(&mut app);
+    assert!(!app.screen().shows(PROMPT));
+}
+
+#[test]
+fn star_success_thanks_in_place_and_failure_opens_through_the_fake_platform() {
+    for forge in [Forge::StarSucceeds, Forge::StarFails] {
+        let mut app = start(forge);
+        sixth_send(&mut app);
+        idle(&mut app);
+        app.wait_for(PROMPT).expect("idle star prompt");
+        press(&mut app, "Allow fake link open");
+        press(&mut app, "Star on GitHub");
+        let (thanks, opened) = match forge {
+            Forge::StarSucceeds => (true, "none"),
+            _ => (false, "https://github.com/pingdotgg/t3code"),
+        };
+        if thanks {
+            app.wait_for("Thanks for the star!")
+                .expect("success replaces the toast");
+            app.fast_forward(Duration::from_millis(4_999))
+                .expect("before thanks timeout");
+            assert!(app.screen().shows("Thanks for the star!"));
+            app.fast_forward(Duration::from_millis(1))
+                .expect("thanks timeout");
+            gone(&mut app, "Thanks for the star!");
+        }
+        gone(&mut app, PROMPT);
+        press(&mut app, "Inspect storage");
+        app.wait_for(&format!(
+            "Count 6, dismissed true, primary checks 0, secondary checks 1, stars 1, opened {opened}"
+        )).expect("star used the secondary session and only fallback used the host");
+    }
+}
+
+#[test]
+fn one_warning_tracks_slow_transport_acknowledgements_across_environments() {
+    let mut app = start(Forge::Missing);
+    press(&mut app, "Start short RPC");
+    press(&mut app, "Start long RPC");
+    press(&mut app, "14999 ms");
+    assert!(!app.screen().shows(SLOW));
+    press(&mut app, "1 ms");
+    app.wait_for("1 request waiting longer than 15s.")
+        .expect("ordinary threshold");
+    press(&mut app, "Show requests");
+    app.wait_for("server.probe · Primary machine")
+        .expect("method and environment label");
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|text| text.starts_with("Started "))
+    );
+
+    press(&mut app, "104999 ms");
+    assert!(app.screen().shows("1 request waiting longer than 15s."));
+    press(&mut app, "1 ms");
+    app.wait_for("2 requests waiting longer than 15s.")
+        .expect("both slow, lower threshold");
+    app.wait_for("server.refreshProviders · Second machine")
+        .expect("second environment, same toast");
+    press(&mut app, "Finish short RPC");
+    app.wait_for("1 request waiting longer than 120s.")
+        .expect("ordinary acknowledgement clears its detail");
+    assert!(!app.screen().shows("server.probe · Primary machine"));
+
+    press(&mut app, "Dismiss notification");
+    gone(&mut app, SLOW);
+    press(&mut app, "Start short RPC");
+    press(&mut app, "14999 ms");
+    press(&mut app, "1 ms");
+    assert!(
+        !app.screen().shows(SLOW),
+        "manually dismissed until all slow calls settle"
+    );
+    press(&mut app, "Finish short RPC");
+    press(&mut app, "Finish long RPC");
+    app.wait_for("Long RPC settled")
+        .expect("rejected call also completed");
+
+    press(&mut app, "Start short RPC");
+    press(&mut app, "14999 ms");
+    press(&mut app, "1 ms");
+    app.wait_for(SLOW)
+        .expect("next slow group shows a fresh toast");
+    press(&mut app, "Finish short RPC");
+    gone(&mut app, SLOW);
+}
