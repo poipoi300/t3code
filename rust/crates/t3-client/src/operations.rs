@@ -8,6 +8,7 @@ use crate::{
     },
     rpc::{RpcCallError, RpcEndpoint},
     types::{CommandId, EnvironmentId},
+    view_logic::is_js_whitespace,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -1077,57 +1078,7 @@ pub fn thread_title_text_from_prompt(text: &str) -> String {
         cursor = reference.end;
     }
     prose.push_str(&text[cursor..]);
-    let mut normalized = String::with_capacity(prose.len());
-    cursor = 0;
-    while let Some(relative) = prose[cursor..].find("model:") {
-        let start = cursor + relative;
-        normalized.push_str(&prose[cursor..start]);
-        let prefix_ok = prose[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| c.is_whitespace() || ",([\"'".contains(c));
-        let rest = &prose[start + 6..];
-        let token_end = rest
-            .find(|c: char| c.is_whitespace() || ",\"'".contains(c))
-            .unwrap_or(rest.len());
-        let token = &rest[..token_end];
-        if prefix_ok
-            && let Some((instance, model)) = token.split_once('/')
-            && instance
-                .as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_alphabetic)
-            && instance
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
-            && !model.is_empty()
-        {
-            let mut end = model.len();
-            while let Some(last) = model[..end].chars().next_back() {
-                let unbalanced = match last {
-                    ')' => model.matches(')').count() > model.matches('(').count(),
-                    ']' => model.matches(']').count() > model.matches('[').count(),
-                    _ => false,
-                };
-                if ".;:!?".contains(last) || unbalanced {
-                    end -= last.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            if end > 0 {
-                normalized.push_str(&model[..end]);
-                normalized.push_str(&model[end..]);
-            } else {
-                normalized.push_str(&prose[start..start + 6 + token_end]);
-            }
-            cursor = start + 6 + token_end;
-        } else {
-            normalized.push_str("model:");
-            cursor = start + 6;
-        }
-    }
-    normalized.push_str(&prose[cursor..]);
+    let normalized = model_mentions_as_slugs(&prose);
     let normalized = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
     if !normalized.is_empty() {
         normalized
@@ -1138,6 +1089,47 @@ pub fn thread_title_text_from_prompt(text: &str) -> String {
             _ => "Attached images".into(),
         }
     }
+}
+/// `modelMentionsAsSlugs`: `model:<instance>/<slug>` reads as the slug in a title. Reads the text
+/// once: an instance ends before the next `model:` can start, and a token is passed over whole.
+fn model_mentions_as_slugs(prose: &str) -> String {
+    let mut normalized = String::with_capacity(prose.len());
+    let mut cursor = 0;
+    for (start, word) in prose.match_indices("model:") {
+        if start < cursor {
+            continue;
+        }
+        let rest = &prose[start + word.len()..];
+        let instance = rest
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            .count();
+        let opens = prose[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| is_js_whitespace(c) || ",([\"'".contains(c))
+            && rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && rest.as_bytes().get(instance) == Some(&b'/');
+        if !opens {
+            continue;
+        }
+        let rest = &rest[instance + 1..];
+        let slug = &rest[..rest
+            .find(|c: char| is_js_whitespace(c) || ",\"'".contains(c))
+            .unwrap_or(rest.len())];
+        if slug.is_empty() {
+            continue;
+        }
+        let from = start + word.len() + instance + 1;
+        // Trimming a slug of sentence punctuation and unmatched brackets leaves nothing only
+        // when it holds nothing else; such a one is no mention and stays as written.
+        let mention = !slug.bytes().all(|b| b".;:!?)]".contains(&b));
+        normalized.push_str(&prose[cursor..if mention { start } else { from }]);
+        normalized.push_str(slug);
+        cursor = from + slug.len();
+    }
+    normalized.push_str(&prose[cursor..]);
+    normalized
 }
 fn title_citations(text: &str) -> String {
     let mut output = String::with_capacity(text.len());

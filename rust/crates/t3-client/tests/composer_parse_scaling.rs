@@ -11,6 +11,7 @@ use std::{
 
 use serde_json::{Value, json};
 use t3_client::{
+    operations::derive_thread_title_seed,
     thread_views::{
         composer::{
             context_records::outgoing_message_context,
@@ -22,7 +23,8 @@ use t3_client::{
         lists,
     },
     view_logic::{
-        context_references::remove_reference, session::thread_links::replace_thread_links,
+        context_references::{provider_text_for_display, remove_reference},
+        session::thread_links::replace_thread_links,
     },
 };
 
@@ -192,6 +194,14 @@ fn families() -> Vec<(&'static str, Shape)> {
             })
         }),
         ("table rows", of("|a|---|\n")),
+        ("model without instance", of("model:/")),
+        ("model unbalanced", after("model:a/", "))(")),
+        ("ref markers", of("; ref=")),
+        ("ref opened markers", of("[; ref=")),
+        (
+            "unclosed envelopes",
+            of("[A: b; ref=x]\n\n<t3_context version=\"1\">\n<context kind=\"k\" id=\"x\""),
+        ),
         ("indented code", of("    a\n")),
     ]
 }
@@ -208,7 +218,7 @@ fn build(text: &str) -> Value {
 /// What each way into the composer runs over the whole text.
 type Operation = (&'static str, fn(&str));
 
-const OPERATIONS: [Operation; 8] = [
+const OPERATIONS: [Operation; 10] = [
     // A restored draft, a thread switch or a mode change: `ComposerEditor::reset`.
     ("open", |text| {
         let document = build(text);
@@ -250,6 +260,14 @@ const OPERATIONS: [Operation; 8] = [
         black_box(lists::continuation_for_enter(text, end));
         black_box(lists::indent_for_tab(text, end, end));
         black_box(lists::outdent_for_tab(text, end, end));
+    }),
+    // Send on a new thread names it after the prompt.
+    ("title", |text| {
+        black_box(derive_thread_title_seed(text, &[], &[]));
+    }),
+    // A question answer as it is shown back.
+    ("display", |text| {
+        black_box(provider_text_for_display(text));
     }),
     // The message list of a prompt typed in plain mode.
     ("literal", |text| {

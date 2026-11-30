@@ -1,5 +1,5 @@
 //! The inline-reference operations used when snapshotting a composer send.
-use crate::view_logic::JsTrim;
+use crate::{thread_views::text_scan::Next, view_logic::JsTrim};
 
 pub use t3_shared::composer_context_references::{ContextReference, is_context_id};
 
@@ -23,10 +23,18 @@ pub fn provider_text_for_display(text: &str) -> String {
     let mut result = String::new();
     let mut cursor = 0;
     let mut scan = 0;
+    // The last `[` before a marker, looked for once past each stretch of the text.
+    let mut open = None;
+    let mut looked = 0;
+    let mut closes = Next::default();
     while let Some(relative) = text[scan..].find("; ref=") {
         let marker = scan + relative;
         scan = marker + 6;
-        let Some(start) = text[..marker].rfind('[').filter(|start| *start >= cursor) else {
+        if let Some(found) = text[looked..marker].rfind('[') {
+            open = Some(looked + found);
+        }
+        looked = marker;
+        let Some(start) = open.filter(|start| *start >= cursor) else {
             continue;
         };
         let Some(end) = text[marker..].find(']').map(|n| marker + n + 1) else {
@@ -52,7 +60,11 @@ pub fn provider_text_for_display(text: &str) -> String {
             continue;
         };
         let close = "</t3_context>";
-        let Some(close_index) = tail[kind_end..].find(close).filter(|_| valid_label) else {
+        let from = end + prefix.len() + kind_end;
+        let Some(close_at) = closes
+            .at(from, || text[from..].find(close).map(|at| from + at))
+            .filter(|_| valid_label)
+        else {
             result.push_str(&text[cursor..end]);
             cursor = end;
             continue;
@@ -61,8 +73,9 @@ pub fn provider_text_for_display(text: &str) -> String {
         result.push('[');
         result.push_str(label);
         result.push(']');
-        cursor = end + prefix.len() + kind_end + close_index + close.len();
+        cursor = close_at + close.len();
         scan = cursor;
+        looked = looked.max(cursor.min(text.len()));
     }
     result.push_str(&text[cursor..]);
     result
