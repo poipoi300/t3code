@@ -140,11 +140,6 @@ pub struct ChatGptHandoff<P: Platform + Clone + 'static> {
 }
 
 impl<P: Platform + Clone + 'static> ChatGptHandoff<P> {
-    /// Refuses once either computer's session has been replaced.
-    pub fn check(&self) -> Result<(), ClientError> {
-        self.sessions.check()
-    }
-
     fn endpoint(&self, environment: &EnvironmentId) -> Result<SessionEndpoint, ClientError> {
         self.sessions
             .bound

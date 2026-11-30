@@ -1837,7 +1837,6 @@ fn handoff_actions(
             let (picked, key) = (chatgpt.clone(), key.clone());
             chatgpt.pick_account(accounts.clone(), move |method| {
                 if let Some(bound) = bound.take() {
-                    let bound = bound.and_then(|handoff| handoff.check().map(|()| handoff));
                     picked.start(key.clone(), bound, method, false);
                 }
             });

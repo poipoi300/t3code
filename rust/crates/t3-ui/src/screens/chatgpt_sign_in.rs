@@ -46,7 +46,6 @@ type Outcome<T = ()> = LocalBoxFuture<'static, Result<T, ClientError>>;
 
 /// [`ChatGptHandoff`] without its platform type.
 pub(crate) trait Handoff {
-    fn check(&self) -> Result<(), ClientError>;
     fn authorize(
         self: Rc<Self>,
         method: String,
@@ -58,9 +57,6 @@ pub(crate) trait Handoff {
 }
 
 impl<P: Platform + Clone + 'static> Handoff for ChatGptHandoff<P> {
-    fn check(&self) -> Result<(), ClientError> {
-        ChatGptHandoff::check(self)
-    }
     fn authorize(
         self: Rc<Self>,
         method: String,
@@ -292,10 +288,6 @@ impl SignIn {
         };
         attempt.abort.abort();
         self.reset();
-        if let Err(error) = attempt.handoff.check() {
-            crate::ui::toast::report_session_refusal(&error);
-            return;
-        }
         if let Some(operation) = install {
             let stopped = attempt.handoff.cancel_install(operation);
             let (shown, error_signal) = (self.key, self.error);
@@ -442,8 +434,8 @@ impl SignIn {
         row.into_element()
     }
 
-    /// Asks which saved account to reconnect. `select` is called with the chosen auth method
-    /// and has to refuse a session that was replaced while the dialog was open.
+    /// Asks which saved account to reconnect. `select` is called with the chosen auth method;
+    /// bind its sign-in now, so a reconnect while the dialog is open refuses it.
     pub(crate) fn pick_account(
         &self,
         accounts: Vec<(String, String)>,
