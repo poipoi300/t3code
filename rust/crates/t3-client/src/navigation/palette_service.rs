@@ -1725,7 +1725,7 @@ fn resolve_thread_current_pull_request_link(
 }
 
 /// `threadContextRecord` in a version 1 `ComposerContextClipboardFragment`.
-fn thread_chip_fragment(key: &ThreadKey, label: &str) -> String {
+pub fn thread_chip_fragment(key: &ThreadKey, label: &str) -> String {
     serde_json::json!({
         "version": 1,
         "source": { "environmentId": key.environment.0 },
@@ -1744,7 +1744,7 @@ fn thread_chip_fragment(key: &ThreadKey, label: &str) -> String {
 
 /// `encodeComposerContextClipboardHtml` without HTML of its own: hosts carry only plain text and
 /// HTML, so the fragment travels in the HTML flavour.
-fn clipboard_html(text: &str, fragment: &str) -> String {
+pub fn clipboard_html(text: &str, fragment: &str) -> String {
     let escaped = text
         .replace('&', "&amp;")
         .replace('<', "&lt;")

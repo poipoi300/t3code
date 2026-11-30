@@ -201,6 +201,11 @@ impl ComposerAttachments {
         });
     }
 
+    /// The toast (title, description) for pasted text the platform left out as too large.
+    pub fn left_out_text_notice(self) -> (&'static str, &'static str) {
+        self.client.with(|client| client.left_out_text_notice())
+    }
+
     /// CMP-EDITOR-1's native editor forwards its already-decoded files here.
     pub fn paste_files(self, paste: &RichEditorPastedFiles) {
         if self.disabled.get_untracked() {

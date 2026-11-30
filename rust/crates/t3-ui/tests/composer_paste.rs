@@ -1,0 +1,492 @@
+//! Composer paste through NSH's synchronous paste hook: the production thread composer over a
+//! paired fake environment, driven by real `PasteEvent`s in the headless engine.
+//!
+//! The clipboard side is what the palette's "Copy thread" writes (`palette_service`'s
+//! `thread_chip_fragment` and `clipboard_html`), so a round trip is the real producer's output.
+
+use std::rc::Rc;
+
+use futures::{FutureExt, StreamExt};
+use nsh_core::prelude::*;
+use nsh_engine::{EngineConfig, Root};
+use nsh_testing::Headless;
+use serde_json::{Value, json};
+use t3_client::ClientStore;
+use t3_client::composition::{ClientRuntime, Spawner};
+use t3_client::navigation::palette_service::{clipboard_html, thread_chip_fragment};
+use t3_client::persistence::encode_uri_component;
+use t3_client::testing::environment::{self, FakeEnvironment};
+use t3_client::types::{EnvironmentId, ThreadId, ThreadKey};
+use t3_client::view_logic::context_references::kind_scoped_id;
+use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
+use t3_ui::keys::bindings::{Keybindings, keyboard_events};
+use t3_ui::runtime::{Rt, backend::Unavailable, host::Choice};
+use t3_ui::screens::thread::composer::thread_composer;
+use t3_ui::state::nav::{Navigator, Route};
+
+const DESKTOP: (f32, f32) = (1280.0, 800.0);
+const LINK_B: &str = "https://app.t3.codes/threads/env/thread-b";
+const CHIP_B: &str = "[Parser rewrite](t3-context://v1/thread/thread_thread-b)";
+
+fn key() -> ThreadKey {
+    ThreadKey {
+        environment: EnvironmentId("env".into()),
+        thread: ThreadId("thread-a".into()),
+    }
+}
+
+fn thread_b() -> ThreadKey {
+    ThreadKey {
+        environment: EnvironmentId("env".into()),
+        thread: ThreadId("thread-b".into()),
+    }
+}
+
+fn projection(question: bool) -> Value {
+    if !question {
+        return environment::projection("thread-a", "Composer thread", json!([]), json!([]));
+    }
+    let at = environment::NOW;
+    environment::projection(
+        "thread-a",
+        "Composer thread",
+        json!([{"id":"request","nodeId":"node","providerTurnId":null,"nativeRequestRef":null,
+            "kind":"user_input","status":"pending",
+            "responseCapability":{"type":"live","providerSessionId":"session"},
+            "createdAt":at,"resolvedAt":null}]),
+        json!([{"type":"user_input_request","id":"input-item","threadId":"thread-a","runId":null,
+            "nodeId":"node","providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,
+            "parentItemId":null,"ordinal":0,"status":"running","title":null,"startedAt":null,
+            "completedAt":null,"updatedAt":at,"requestId":"request",
+            "questions":[{"id":"scope","header":"Scope","question":"Which scope should change?",
+                "options":[{"label":"Parser only","description":"Touch the parser","value":"parser"}]}]}]),
+    )
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct FixtureProps {
+    /// Whether the environment accepts file attachments (a staging limit exists).
+    files: bool,
+    /// Whether an agent's question owns the composer.
+    question: bool,
+}
+
+/// The production composer, with the client's draft prompt and context-record ids on screen.
+#[component]
+fn PasteFixture(props: FixtureProps) -> impl IntoElement {
+    t3_ui::theme::install(&Default::default());
+    let store = ClientStore::default();
+    provide_context(Rt::new(
+        store.clone(),
+        Rc::new(Unavailable("fixture".into())),
+        Choice::Demo,
+    ));
+    provide_context(Navigator::new(Route::Home));
+    let keys = Keybindings::attach(store.clone(), signal(vec![]), signal(None));
+    provide_context(keys);
+    let owner = Owner::current();
+    let spawner: Spawner = Rc::new(move |future| {
+        owner.run(|| {
+            spawn(future);
+        });
+    });
+    let server = FakeEnvironment::new("env", spawner.clone());
+    server.set_shell(environment::shell(&[
+        ("thread-a", "Composer thread"),
+        ("thread-b", "Parser rewrite"),
+    ]));
+    server.set_thread("thread-a", projection(props.question));
+    server.edit_config(|config| {
+        if props.files {
+            config["environment"]["capabilities"]["fileAttachments"] =
+                json!({"maxUploadBytes":1024});
+        } else {
+            config["environment"]["capabilities"]
+                .as_object_mut()
+                .expect("environment capabilities")
+                .remove("fileAttachments");
+        }
+    });
+    let client = ClientRuntime::new(
+        server.platform(),
+        store.clone(),
+        OrchestrationV2CreationSource::Web,
+        spawner.clone(),
+    );
+    let pairing = client.pair(server.pairing());
+    let opening = client.clone();
+    spawner(
+        async move {
+            if pairing.await.is_ok() {
+                opening.open_thread(&key());
+            }
+        }
+        .boxed_local(),
+    );
+    let ready = signal(false);
+    {
+        let client = client.clone();
+        let mut changes = store.subscribe();
+        spawn(async move {
+            while changes.next().await.is_some() {
+                let session = client
+                    .client(&key().environment)
+                    .and_then(|connected| connected.session())
+                    .is_some();
+                let thread = client
+                    .store()
+                    .snapshot()
+                    .environments
+                    .get(&key().environment)
+                    .and_then(|environment| environment.threads.get(&key().thread))
+                    .is_some_and(|thread| thread.projection.is_some());
+                ready.set(session && thread);
+            }
+        });
+    }
+    let draft = signal(String::new());
+    let records = signal(String::from("[]"));
+    {
+        let drafts = client.composer_drafts();
+        let mut changes = drafts.changes();
+        spawn(async move {
+            while changes.next().await.is_some() {
+                draft.set(drafts.view(&key()).prompt.to_string());
+                // The draft the editor writes: the thread's, or the active question's.
+                let id = drafts.editor_draft_key(&key());
+                let document = drafts.document();
+                let document = document.borrow();
+                let ids = t3_client::thread_views::composer::context_records::draft_chip_records(
+                    &document["draftsByThreadKey"][&id],
+                )
+                .map(|records| records.into_keys().collect::<Vec<_>>())
+                .unwrap_or_default();
+                records.set(format!("{ids:?}"));
+            }
+        });
+    }
+    let content = view()
+        .w_full()
+        .h_full()
+        .child(text(move || {
+            if ready.get() {
+                "Session ready"
+            } else {
+                "No session"
+            }
+        }))
+        .child(text(move || format!("Client draft {:?}", draft.get())))
+        .child(text(move || format!("Client records {}", records.get())))
+        .child(thread_composer(client, key()));
+    t3_ui::ui::toast::toast_provider(
+        keyboard_events(keys, content),
+        t3_ui::ui::toast::Position::TopRight,
+    )
+}
+
+fn start(files: bool) -> Headless {
+    start_with(files, false)
+}
+
+fn start_with(files: bool, question: bool) -> Headless {
+    let mut config = EngineConfig {
+        ui_sets: t3_ui::registries(),
+        viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
+        ..EngineConfig::new(Root::new::<PasteFixture>(move || FixtureProps {
+            files,
+            question,
+        }))
+    };
+    config.environment.os = nsh_core::platform::Os::Linux;
+    config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    let mut app = Headless::start(config).expect("composer fixture starts");
+    app.wait_for("id:composer-editor")
+        .expect("the composer mounts");
+    app.wait_for("Session ready")
+        .expect("paired and the thread is open");
+    app
+}
+
+fn paste(app: &mut Headless, text: &str, html: &str) {
+    let mut event = nsh_core::PasteEvent::default();
+    event.text = text.into();
+    event.html = html.into();
+    app.paste("id:composer-editor", &event).expect("paste");
+    app.settle();
+}
+
+fn paste_event(app: &mut Headless, event: &nsh_core::PasteEvent) {
+    app.paste("id:composer-editor", event).expect("paste");
+    app.settle();
+}
+
+fn shows_draft(app: &mut Headless, prompt: &str) -> bool {
+    app.screen().shows(&format!("Client draft {prompt:?}"))
+}
+
+fn thread_record(environment: &str, thread: &str, label: &str) -> Value {
+    json!({
+        "version": 1,
+        "kind": "thread",
+        "contextId": kind_scoped_id("thread", thread),
+        "label": label,
+        "environmentId": environment,
+        "threadId": thread,
+        "title": label,
+    })
+}
+
+fn fragment(records: Vec<Value>) -> Value {
+    json!({"version": 1, "source": {"environmentId": "env"}, "records": records})
+}
+
+/// The HTML flavour the palette writes for `fragment` beside `text`.
+fn html_of(text: &str, fragment: &Value) -> String {
+    clipboard_html(text, &fragment.to_string())
+}
+
+/// A wrapper that carries `fragment` as an attribute, as another producer might write it.
+fn wrapped(attribute: &str, body: &str) -> String {
+    format!("<div {attribute}>{body}</div>")
+}
+
+fn assert_plain(app: &mut Headless, label: &str, prompt: &str) {
+    assert!(
+        shows_draft(app, prompt),
+        "{label}: the text pasted as text, got {:?}",
+        app.screen().texts()
+    );
+    assert!(
+        app.screen().shows("Client records []"),
+        "{label}: nothing was imported, got {:?}",
+        app.screen().texts()
+    );
+}
+
+#[test]
+fn the_palettes_copy_pastes_back_as_a_thread_chip_backed_by_a_draft_record() {
+    let mut app = start(true);
+    let fragment = thread_chip_fragment(&thread_b(), "Parser rewrite");
+    paste(&mut app, LINK_B, &clipboard_html(LINK_B, &fragment));
+    assert!(
+        shows_draft(&mut app, CHIP_B),
+        "the link became the chip's reference, got {:?}",
+        app.screen().texts()
+    );
+    assert!(
+        app.screen().shows("Client records [\"thread_thread-b\"]"),
+        "the record is in the draft, got {:?}",
+        app.screen().texts()
+    );
+}
+
+#[test]
+fn a_fragment_refused_for_any_reason_pastes_the_text_alone() {
+    let mut app = start(true);
+    let good = thread_record("env", "thread-b", "Parser rewrite");
+    let valid = fragment(vec![good.clone()]);
+    let encoded = encode_uri_component(&valid.to_string());
+    let mut expected = String::new();
+    let mut check = |app: &mut Headless, label: &str, html: String| {
+        paste(app, LINK_B, &html);
+        expected.push_str(LINK_B);
+        assert_plain(app, label, &expected);
+    };
+
+    // Past the fragment limit once decoded, though the HTML itself fits.
+    let mut padded = valid.clone();
+    padded["pad"] = json!("x".repeat(16_000_001));
+    check(
+        &mut app,
+        "oversized after decoding",
+        html_of(LINK_B, &padded),
+    );
+
+    // More records than a message may carry.
+    let many = fragment(
+        std::iter::once(good.clone())
+            .chain((0..200).map(|index| thread_record("env", &format!("extra-{index}"), "Extra")))
+            .collect(),
+    );
+    check(&mut app, "too many records", html_of(LINK_B, &many));
+
+    // Malformed escapes, a short escape, bytes that are not UTF-8, and JSON that stops short.
+    check(
+        &mut app,
+        "bad percent digits",
+        wrapped(
+            &format!("data-t3-context-fragment=\"%ZZ{encoded}\""),
+            LINK_B,
+        ),
+    );
+    check(
+        &mut app,
+        "truncated percent escape",
+        wrapped(&format!("data-t3-context-fragment=\"{encoded}%4\""), LINK_B),
+    );
+    check(
+        &mut app,
+        "invalid UTF-8",
+        wrapped(
+            &format!("data-t3-context-fragment=\"%FF{encoded}\""),
+            LINK_B,
+        ),
+    );
+    check(
+        &mut app,
+        "malformed JSON",
+        wrapped(
+            &format!(
+                "data-t3-context-fragment=\"{}\"",
+                encode_uri_component(&valid.to_string()[..40])
+            ),
+            LINK_B,
+        ),
+    );
+
+    // The attribute's text in ordinary HTML is not an attribute.
+    for (label, html) in [
+        (
+            "text node",
+            format!("<p>data-t3-context-fragment=\"{encoded}\"</p>"),
+        ),
+        (
+            "comment",
+            format!("<!-- <div data-t3-context-fragment=\"{encoded}\"> --><p>{LINK_B}</p>"),
+        ),
+        (
+            "script",
+            format!("<script>var a = '<div data-t3-context-fragment=\"{encoded}\">';</script>"),
+        ),
+        (
+            "other attribute's value",
+            format!("<a title='data-t3-context-fragment=\"{encoded}\"'>{LINK_B}</a>"),
+        ),
+        (
+            "escaped markup",
+            format!("&lt;div data-t3-context-fragment=\"{encoded}\"&gt;"),
+        ),
+    ] {
+        check(&mut app, label, html);
+    }
+
+    // The same thread from a machine this agent is not linked to.
+    let foreign_link = "https://app.t3.codes/threads/elsewhere/thread-b";
+    let foreign = fragment(vec![thread_record(
+        "elsewhere",
+        "thread-b",
+        "Parser rewrite",
+    )]);
+    paste(&mut app, foreign_link, &html_of(foreign_link, &foreign));
+    expected.push_str(foreign_link);
+    assert_plain(&mut app, "foreign environment", &expected);
+}
+
+#[test]
+fn only_records_the_pasted_text_references_are_imported() {
+    let mut app = start(true);
+    let valid = fragment(vec![
+        thread_record("env", "thread-b", "Parser rewrite"),
+        thread_record("env", "thread-c", "Never referenced"),
+    ]);
+    paste(&mut app, LINK_B, &html_of(LINK_B, &valid));
+    assert!(shows_draft(&mut app, CHIP_B), "{:?}", app.screen().texts());
+    assert!(
+        app.screen().shows("Client records [\"thread_thread-b\"]"),
+        "the unreferenced record stayed out, got {:?}",
+        app.screen().texts()
+    );
+}
+
+#[test]
+fn a_paste_never_sees_the_html_of_the_one_before() {
+    let mut app = start(true);
+    let valid = fragment(vec![thread_record("env", "thread-b", "Parser rewrite")]);
+    // An HTML-only paste inserts nothing and imports nothing.
+    paste(&mut app, "", &html_of(LINK_B, &valid));
+    assert!(app.screen().shows("Client records []"));
+    // The text-only paste right after it has no fragment to use.
+    paste(&mut app, LINK_B, "");
+    assert_plain(&mut app, "text after an HTML-only paste", LINK_B);
+}
+
+#[test]
+fn text_left_out_past_the_limit_takes_the_webs_toast_and_inserts_nothing() {
+    let mut event = nsh_core::PasteEvent::default();
+    event.dropped.text = true;
+
+    let mut app = start(true);
+    paste_event(&mut app, &event);
+    assert!(
+        app.screen().shows("Pasted text is too large to attach"),
+        "{:?}",
+        app.screen().texts()
+    );
+    assert!(shows_draft(&mut app, ""));
+
+    // With nowhere to stage a file, the message cannot take it either.
+    let mut app = start(false);
+    paste_event(&mut app, &event);
+    assert!(
+        app.screen()
+            .shows("Pasted text is too large for this message"),
+        "{:?}",
+        app.screen().texts()
+    );
+    assert!(shows_draft(&mut app, ""));
+}
+
+#[test]
+fn html_left_out_past_the_limit_pastes_the_text_without_chips() {
+    let mut app = start(true);
+    let mut event = nsh_core::PasteEvent::default();
+    event.text = LINK_B.into();
+    event.dropped.html = true;
+    paste_event(&mut app, &event);
+    assert_plain(&mut app, "html left out", LINK_B);
+}
+
+#[test]
+fn files_all_left_out_reach_the_file_handler_and_take_its_toast() {
+    let mut app = start(true);
+    let mut event = nsh_core::PasteEvent::default();
+    event.dropped.files = 2;
+    paste_event(&mut app, &event);
+    assert!(
+        app.screen().shows("Pasted files are too large to attach"),
+        "{:?}",
+        app.screen().texts()
+    );
+    assert!(shows_draft(&mut app, ""));
+}
+
+#[test]
+fn a_pasted_machine_joins_a_message_but_not_an_answer_to_a_question() {
+    let machine = json!({"version":1,"kind":"environment","contextId":"environment_box",
+        "label":"Box","environmentId":"box"});
+    let text = "[Box](t3-context://v1/environment/environment_box) ";
+    let html = html_of(text, &fragment(vec![machine]));
+
+    let mut app = start(true);
+    paste(&mut app, text, &html);
+    assert!(
+        app.screen().shows("Client records [\"environment_box\"]"),
+        "{:?}",
+        app.screen().texts()
+    );
+
+    let mut app = start_with(true, true);
+    app.wait_for("text:Which scope should change?")
+        .expect("the question owns the composer");
+    paste(&mut app, text, &html);
+    assert!(
+        app.screen().shows("Client records []"),
+        "{:?}",
+        app.screen().texts()
+    );
+    assert!(
+        shows_draft(&mut app, text),
+        "the answer keeps the text as pasted, got {:?}",
+        app.screen().texts()
+    );
+}

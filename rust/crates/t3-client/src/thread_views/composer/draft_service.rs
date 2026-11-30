@@ -312,6 +312,47 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
         Ok(())
     }
 
+    /// The text to insert for a paste of `text` with `html` into `key`'s draft, after the context
+    /// records its HTML carries for that text are imported into the draft (one atomic update, so a
+    /// refused import leaves the draft as it was). Without usable records the text comes back as it
+    /// came. Nothing is kept between pastes.
+    pub fn import_pasted_context(
+        &self,
+        key: &ThreadKey,
+        text: &str,
+        html: &str,
+    ) -> Result<String, ClientError> {
+        let Some(mut pasted) = super::paste_context::plan_paste(text, html, &key.environment)
+        else {
+            return Ok(text.to_owned());
+        };
+        // The editor writes elsewhere only while it answers an agent's question, and an answer
+        // carries no machines.
+        if self.editor_targets.borrow().contains_key(key) {
+            pasted.records.retain(|record| {
+                !matches!(
+                    record,
+                    t3_contracts::composer_context::ComposerContextRecord::Environment(_)
+                )
+            });
+        }
+        let id = self.editor_draft_key(key);
+        let mut rewritten = BTreeMap::new();
+        self.update(|document| {
+            // A thread chip may name only this environment: the client holds no linked ones yet.
+            rewritten = super::context_records::import_records(
+                &*self.platform,
+                document,
+                &id,
+                Some(key),
+                &pasted.records,
+                &[],
+            )?;
+            Ok(())
+        })?;
+        Ok(pasted.rewrite(text, &rewritten))
+    }
+
     pub fn clear_revision(&self, key: &ThreadKey, revision: u64) -> Result<bool, ClientError> {
         self.clear_key_revision(&self.thread_draft_key(key), revision)
     }

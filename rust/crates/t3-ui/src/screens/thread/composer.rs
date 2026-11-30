@@ -33,8 +33,9 @@ use crate::screens::composer::banners::{
 use crate::screens::composer::chips::{ChipContext, ChipData, composer_prompt_editor_with_chips};
 use crate::screens::composer::drafts::ComposerDrafts;
 use crate::screens::composer::editor::{
-    ComposerCommandKeyCallback, ComposerEditor, ComposerPromptEditorProps, ComposerResolvers,
-    ComposerSnapshot, ComposerSubmitCallback, EditorMode, composer_prompt_editor_tiptap,
+    ComposerCommandKeyCallback, ComposerEditor, ComposerPasteContextCallback,
+    ComposerPasteDroppedCallback, ComposerPromptEditorProps, ComposerResolvers, ComposerSnapshot,
+    ComposerSubmitCallback, EditorMode, composer_prompt_editor_tiptap,
 };
 use crate::screens::composer::keys::{ComposerKeyProps, composer_key_plugin};
 use crate::screens::composer::model_picker::{model_picker_create_handle, provider_model_picker};
@@ -157,6 +158,47 @@ fn not_connected_toast() {
         description: Some(
             "Reconnecting to the environment. Try again once it is connected.".into(),
         ),
+        ..Default::default()
+    }));
+}
+
+/// The draft refused the copied context records: the paste is its text alone.
+fn paste_context_failed_toast(error: t3_client::ClientError) {
+    toast::toast_manager().add(toast::stacked_thread_toast(ToastOptions {
+        variant: toast::Variant::Error,
+        title: "Couldn't bring the copied context into this message".into(),
+        description: Some(Text::content(error.to_string())),
+        ..Default::default()
+    }));
+}
+
+/// useComposerAttachmentIntake.foldPastedText's refusal for text the platform left out.
+fn left_out_text_toast(title: &'static str, description: &'static str) {
+    toast::toast_manager().add(toast::stacked_thread_toast(ToastOptions {
+        variant: toast::Variant::Error,
+        title: title.into(),
+        description: Some(description.into()),
+        data: toast::ThreadToastData {
+            hide_copy_button: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+}
+
+/// Files or URLs the platform left out of a paste, past its limits: the paste reaches the file
+/// handler with nothing to attach, and the user is told, as for any file too large to attach.
+fn left_out_files_toast() {
+    toast::toast_manager().add(toast::stacked_thread_toast(ToastOptions {
+        variant: toast::Variant::Error,
+        title: "Pasted files are too large to attach".into(),
+        description: Some(
+            "Reduce the clipboard contents or attach the files from the file picker.".into(),
+        ),
+        data: toast::ThreadToastData {
+            hide_copy_button: true,
+            ..Default::default()
+        },
         ..Default::default()
     }));
 }
@@ -682,6 +724,27 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
         }),
         context_count: Prop::bind(move || chip_data.with(|data| data.records.len())),
         on_submit: Prop::new(Some(on_submit)),
+        // The paste's text and HTML arrive together: copied thread chips come back as chips.
+        on_paste_context: Prop::new(Some(ComposerPasteContextCallback::new(
+            move |text, html| {
+                drafts
+                    .import_pasted_context(text, html)
+                    .unwrap_or_else(|error| {
+                        paste_context_failed_toast(error);
+                        text.to_owned()
+                    })
+            },
+        ))),
+        on_paste_dropped: Prop::new(Some(ComposerPasteDroppedCallback::new(move || {
+            let (title, description) = attachments
+                .get_untracked()
+                .map(ComposerAttachments::left_out_text_notice)
+                .unwrap_or((
+                    "Pasted text is too large for this message",
+                    "Remove some text or an attachment, then paste again.",
+                ));
+            left_out_text_toast(title, description);
+        }))),
         ..Default::default()
     };
     let on_change = move |snapshot: ComposerSnapshot| {
@@ -690,6 +753,9 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
     };
     let prompt =
         composer_prompt_editor_with_chips(editor.clone(), props, chips, on_change, move |paste| {
+            if paste.dropped {
+                left_out_files_toast();
+            }
             if let Some(attachments) = attachments.get_untracked() {
                 attachments.paste_files(paste);
             }

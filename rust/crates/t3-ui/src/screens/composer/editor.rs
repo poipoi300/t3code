@@ -71,8 +71,49 @@ impl PartialEq for ComposerCommandKeyCallback {
         Rc::ptr_eq(&self.0, &other.0)
     }
 }
+
+/// What the editor inserts for a paste of `(text, html)`: the owner imports the context records
+/// the HTML carries for the plain text into the draft, and returns the text to insert. A refused
+/// or failed import returns the text as it came.
+#[derive(Clone)]
+pub struct ComposerPasteContextCallback(Rc<PasteContextFn>);
+type PasteContextFn = dyn Fn(&str, &str) -> String;
+
+impl ComposerPasteContextCallback {
+    pub fn new(callback: impl Fn(&str, &str) -> String + 'static) -> Self {
+        Self(Rc::new(callback))
+    }
+    pub fn call(&self, text: &str, html: &str) -> String {
+        (self.0)(text, html)
+    }
+}
+impl PartialEq for ComposerPasteContextCallback {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// The owner tells the user a paste's text was left out past the platform's limit.
+#[derive(Clone)]
+pub struct ComposerPasteDroppedCallback(Rc<dyn Fn()>);
+
+impl ComposerPasteDroppedCallback {
+    pub fn new(callback: impl Fn() + 'static) -> Self {
+        Self(Rc::new(callback))
+    }
+    pub fn call(&self) {
+        (self.0)()
+    }
+}
+impl PartialEq for ComposerPasteDroppedCallback {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
 type SubmitHandler = Arc<dyn Fn(ComposerSnapshot) -> bool + Send + Sync>;
 type CommandKeyHandler = Arc<dyn Fn(&KeyEvent, bool) -> bool + Send + Sync>;
+type PasteContextHandler = Arc<dyn Fn(&str, &str) -> String + Send + Sync>;
+type PasteDroppedHandler = Arc<dyn Fn() + Send + Sync>;
 
 /// Provider metadata is resolved by the owner; unknown skills and models remain editable text.
 #[derive(Clone)]
@@ -349,6 +390,8 @@ struct EditorData {
     controlled_snapshot: Option<ComposerSnapshot>,
     submit: Option<SubmitHandler>,
     command_key: Option<CommandKeyHandler>,
+    paste_context: Option<PasteContextHandler>,
+    paste_dropped: Option<PasteDroppedHandler>,
 }
 
 /// A key plugin keeps this weak handle rather than owning the session that owns the plugin.
@@ -470,6 +513,8 @@ impl ComposerEditor {
             controlled_snapshot: None,
             submit: None,
             command_key: None,
+            paste_context: None,
+            paste_dropped: None,
         }));
         let initial = lock(&data).source.view().clone();
         let doc = if mode == EditorMode::Rich {
@@ -1331,6 +1376,48 @@ impl PluginSpec for ComposerDocumentPlugin {
         true
     }
 
+    /// A paste's plain text and HTML arrive together (ComposerPromptEditorTiptap's `handlePaste`):
+    /// the text is what is inserted, and the HTML only names the context records the text refers
+    /// to. Nothing of the event outlives this call.
+    fn handle_paste_event(
+        &self,
+        state: &EditorState,
+        event: &nsh_core::PasteEvent,
+        dispatch: &mut dyn FnMut(Transaction),
+    ) -> bool {
+        let (mode, context, dropped) = {
+            let data = lock(&self.0);
+            (
+                data.mode,
+                data.paste_context.clone(),
+                data.paste_dropped.clone(),
+            )
+        };
+        // Text past the platform's limit arrives empty: the web's error toast, nothing inserted.
+        if event.dropped.text {
+            if let Some(dropped) = dropped {
+                dropped();
+            }
+            return true;
+        }
+        // Matches ProseMirror's default clipboard parser, which a custom handlePaste bypasses.
+        let text = event.text.replace("\r\n", "\n").replace('\r', "\n");
+        // An HTML-only paste: the composer imports the plain-text payload, never foreign HTML.
+        if text.is_empty() {
+            return true;
+        }
+        // Code and literal text are pasted verbatim; their HTML is never read.
+        let code = state.selection().resolved_from().parent().ty().spec().code;
+        let text = match context {
+            Some(import) if !code && mode != EditorMode::Literal => import(&text, &event.html),
+            _ => text,
+        };
+        let slice = self
+            .clipboard_text_parser(state, &text, state.selection().resolved_from(), false)
+            .unwrap_or_else(Slice::empty);
+        self.handle_paste(state, &slice, dispatch)
+    }
+
     fn transform_pasted_html(&self, _state: &EditorState, _html: String) -> String {
         // The web composer deliberately imports the plain-text payload, never foreign HTML styles.
         String::new()
@@ -1517,6 +1604,10 @@ pub struct ComposerPromptEditorProps {
     pub context_count: Prop<usize>,
     pub on_submit: Prop<Option<ComposerSubmitCallback>>,
     pub on_command_key_down: Prop<Option<ComposerCommandKeyCallback>>,
+    /// Imports a paste's context records into the draft; without it a paste is its text alone.
+    pub on_paste_context: Prop<Option<ComposerPasteContextCallback>>,
+    /// Tells the user a paste's text was too large to take at all.
+    pub on_paste_dropped: Prop<Option<ComposerPasteDroppedCallback>>,
 }
 
 pub fn composer_prompt_editor_tiptap(
@@ -1551,6 +1642,17 @@ fn composer_prompt_editor_tiptap_inner(
                 .get()
                 .is_some_and(|callback| callback.call(event, in_list))
         }));
+        data.paste_context = Some(Arc::new(move |text, html| {
+            match props.on_paste_context.get() {
+                Some(callback) => callback.call(text, html),
+                None => text.to_owned(),
+            }
+        }));
+        data.paste_dropped = Some(Arc::new(move || {
+            if let Some(callback) = props.on_paste_dropped.get() {
+                callback.call();
+            }
+        }));
     }
     let callbacks = Arc::downgrade(&handle.data);
     cleanup(move || {
@@ -1558,6 +1660,8 @@ fn composer_prompt_editor_tiptap_inner(
             let mut data = lock(&shared);
             data.submit = None;
             data.command_key = None;
+            data.paste_context = None;
+            data.paste_dropped = None;
         }
     });
     // Synchronizes the controlled read-only state with the imperative editor session.
@@ -1969,6 +2073,106 @@ mod tests {
             assert_eq!(map.markdown_to_flat(offset), 0);
         }
         assert_eq!(map.flat_to_markdown(0), 2);
+    }
+
+    /// A paste through the plugins' event hook, as NSH runs it: whether it was handled, and how
+    /// many transactions it dispatched.
+    fn paste_event(editor: &ComposerEditor, event: &nsh_core::PasteEvent) -> (bool, usize) {
+        let state = editor.session.state();
+        let mut transactions = Vec::new();
+        let handled = state.plugins().iter().any(|plugin| {
+            plugin.handle_paste_event(&state, event, &mut |tr| transactions.push(tr))
+        });
+        let count = transactions.len();
+        for tr in transactions {
+            editor.dispatch(tr).expect("paste");
+        }
+        (handled, count)
+    }
+
+    fn copied(text: &str, html: &str) -> nsh_core::PasteEvent {
+        let mut event = nsh_core::PasteEvent::default();
+        event.text = text.into();
+        event.html = html.into();
+        event
+    }
+
+    type Imports = Arc<Mutex<Vec<(String, String)>>>;
+
+    /// Records every import the editor asks for, and answers with `answer`.
+    fn importing(editor: &ComposerEditor, answer: &'static str) -> Imports {
+        let imports = Imports::default();
+        let seen = imports.clone();
+        lock(&editor.data).paste_context = Some(Arc::new(move |text, html| {
+            lock(&seen).push((text.into(), html.into()));
+            answer.to_owned()
+        }));
+        imports
+    }
+
+    #[test]
+    fn a_paste_hands_its_text_and_html_to_the_import_once_and_inserts_the_answer() {
+        let editor = editor("");
+        let imports = importing(&editor, "**rewritten** text");
+        let (handled, transactions) =
+            paste_event(&editor, &copied("one\r\ntwo\rthree", "<pre>other</pre>"));
+        assert!(handled);
+        assert_eq!(transactions, 1);
+        assert_eq!(
+            *lock(&imports),
+            [("one\ntwo\nthree".to_owned(), "<pre>other</pre>".to_owned())]
+        );
+        assert_eq!(editor.read_snapshot().value, "**rewritten** text");
+        assert!(editor.undo().expect("undo paste"));
+        assert_eq!(editor.read_snapshot().value, "");
+    }
+
+    #[test]
+    fn literal_text_and_code_blocks_paste_verbatim_without_reading_the_html() {
+        let text = "**bold** @README.md\n$browser";
+        let literal = ComposerEditor::new("", 0, EditorMode::Literal, resolvers()).expect("editor");
+        let imports = importing(&literal, "never");
+        assert_eq!(paste_event(&literal, &copied(text, "<p>x</p>")), (true, 1));
+        assert!(lock(&imports).is_empty());
+        assert_eq!(literal.read_snapshot().value, text);
+
+        let code =
+            ComposerEditor::new("```\n\n```", 4, EditorMode::Rich, resolvers()).expect("editor");
+        assert!(
+            code.session
+                .state()
+                .selection()
+                .resolved_from()
+                .parent()
+                .ty()
+                .spec()
+                .code,
+            "the caret is in the code block"
+        );
+        let imports = importing(&code, "never");
+        assert_eq!(paste_event(&code, &copied(text, "<p>x</p>")), (true, 1));
+        assert!(lock(&imports).is_empty());
+        assert_eq!(code.read_snapshot().value, format!("```\n{text}\n```"));
+    }
+
+    #[test]
+    fn an_html_only_paste_and_text_left_out_insert_nothing() {
+        let editor = editor("kept");
+        let imports = importing(&editor, "never");
+        let told = Arc::new(Mutex::new(0));
+        let count = told.clone();
+        lock(&editor.data).paste_dropped = Some(Arc::new(move || *lock(&count) += 1));
+        assert_eq!(
+            paste_event(&editor, &copied("", "<b>only html</b>")),
+            (true, 0)
+        );
+        assert_eq!(*lock(&told), 0);
+        let mut dropped = nsh_core::PasteEvent::default();
+        dropped.dropped.text = true;
+        assert_eq!(paste_event(&editor, &dropped), (true, 0));
+        assert_eq!(*lock(&told), 1);
+        assert!(lock(&imports).is_empty());
+        assert_eq!(editor.read_snapshot().value, "kept");
     }
 
     #[test]

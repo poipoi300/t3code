@@ -509,6 +509,14 @@ impl<P: Platform + 'static> ComposerDraftClient for DraftBinding<P> {
     ) -> Result<(), ClientError> {
         self.0.set_prompt(key, prompt, cursor)
     }
+    fn import_pasted_context(
+        &self,
+        key: &ThreadKey,
+        text: &str,
+        html: &str,
+    ) -> Result<String, ClientError> {
+        self.0.import_pasted_context(key, text, html)
+    }
 }
 
 pub fn primary_action_state(

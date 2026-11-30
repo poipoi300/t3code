@@ -709,6 +709,24 @@ impl AttachmentSession {
         self.intake_sources(files.into_iter().map(Source::Bytes).collect())
             .await
     }
+    /// The web's error toast (title, description) for text the platform left out of a paste
+    /// because it was past `PasteEvent::TEXT_LIMIT`, which no message or file takes: the refusals
+    /// of useComposerAttachmentIntake.foldPastedText for text that exceeds the input limit.
+    pub fn left_out_text_notice(&self) -> (&'static str, &'static str) {
+        if self.count() >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS
+            || self.capabilities().staging_limit().is_none()
+        {
+            (
+                "Pasted text is too large for this message",
+                "Remove some text or an attachment, then paste again.",
+            )
+        } else {
+            (
+                "Pasted text is too large to attach",
+                "Reduce the clipboard contents or save a smaller excerpt as a file.",
+            )
+        }
+    }
     /// Port of textPaste.ts and useComposerAttachmentIntake.foldPastedText.
     pub fn prepare_text_paste(
         &self,

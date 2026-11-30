@@ -36,13 +36,28 @@ pub trait ComposerDraftClient {
         prompt: String,
         utf16_cursor: usize,
     ) -> Result<(), ClientError>;
+    /// A paste's text with the context records its HTML carries for that text imported into the
+    /// draft: the text to insert. A client without records returns the text as it came.
+    fn import_pasted_context(
+        &self,
+        _key: &ThreadKey,
+        text: &str,
+        _html: &str,
+    ) -> Result<String, ClientError> {
+        Ok(text.to_owned())
+    }
 }
+
+/// A draft key, prompt and caret.
+type EditorInput = (String, Rc<str>, usize);
 
 /// A scoped subscription, created under the composer's owner. NSH cancels its task on unmount.
 #[derive(Clone, Copy)]
 pub struct ComposerDrafts {
     client: Stored<Rc<dyn ComposerDraftClient>>,
     key: Stored<ThreadKey>,
+    /// What the editor and the draft last agreed on.
+    agreed: Stored<Option<EditorInput>>,
     pub view: Signal<Shared<ComposerDraftView>>,
     pub error: Signal<Option<Text>>,
 }
@@ -61,6 +76,7 @@ impl ComposerDrafts {
         Self {
             client: stored(client),
             key: stored(key),
+            agreed: stored(None),
             view,
             error: signal(None),
         }
@@ -77,6 +93,13 @@ impl ComposerDrafts {
             if !draft.loaded {
                 return;
             }
+            // The editor follows the draft's prompt and caret, not its revision. Records and
+            // attachments change the revision while the editor may hold text its change event has
+            // not carried to the draft yet; following the older prompt would erase that text.
+            let input = (draft.draft_key.clone(), draft.prompt.clone(), draft.cursor);
+            if self.agreed.with(|agreed| agreed.replace(input.clone())) == Some(input) {
+                return;
+            }
             untracked(|| {
                 let result = editor.sync_draft(&draft.draft_key, &draft.prompt, draft.cursor);
                 self.error
@@ -90,11 +113,27 @@ impl ComposerDrafts {
         if untracked(|| self.disabled()) {
             return;
         }
+        // So a draft change back to an earlier prompt still reaches the editor.
+        let draft_key = self.view.with_untracked(|view| view.draft_key.clone());
+        self.agreed.replace(Some((
+            draft_key,
+            snapshot.value.as_str().into(),
+            snapshot.cursor,
+        )));
         let result = self.client.with(|client| {
             self.key
                 .with(|key| client.set_prompt(key, snapshot.value, snapshot.cursor))
         });
         self.error.set(result.err().map(client_error));
+    }
+
+    /// What the editor inserts for a paste of `text` with `html`: see
+    /// [`ComposerDraftClient::import_pasted_context`].
+    pub fn import_pasted_context(self, text: &str, html: &str) -> Result<String, ClientError> {
+        self.client.with(|client| {
+            self.key
+                .with(|key| client.import_pasted_context(key, text, html))
+        })
     }
 
     pub fn failure(self) -> Option<Text> {

@@ -31,6 +31,7 @@ pub mod model_search;
 pub mod model_service;
 pub mod model_traits;
 pub mod new_task;
+pub mod paste_context;
 pub mod path_search;
 pub mod policy;
 pub mod preferences;
