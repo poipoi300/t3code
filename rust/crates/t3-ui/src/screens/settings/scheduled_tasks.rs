@@ -13,11 +13,11 @@ use t3_client::{
         without_scheduled_task_link,
     },
     platform::Platform,
-    services::resources::Resource,
     services::settings::{
         scope::{ScopeEnvironment, settings_scope_environment_label},
         service::SettingsScopeView,
     },
+    services::{resources::Resource, sessions::SessionBoundAction},
     types::{EnvironmentId, Generation, QueryState, ThreadKey},
 };
 use t3_contracts::{
@@ -69,6 +69,7 @@ pub(super) trait Client {
     ) -> Call;
     fn archived(&self, id: &EnvironmentId) -> QueryLease<OrchestrationV2ArchivedShellSnapshot>;
     fn can_manage_archive(&self, key: &ThreadKey) -> bool;
+    fn archive_binding(&self, key: &ThreadKey) -> Option<SessionBoundAction<ThreadKey>>;
     fn archive_action(&self, key: ThreadKey, delete: bool) -> Call;
 }
 
@@ -105,6 +106,9 @@ impl<P: Platform + Clone + 'static> Client for ClientRuntime<P> {
     }
     fn can_manage_archive(&self, key: &ThreadKey) -> bool {
         self.thread_actions().can_operate(key)
+    }
+    fn archive_binding(&self, key: &ThreadKey) -> Option<SessionBoundAction<ThreadKey>> {
+        self.bind_action(&key.environment, key.clone()).ok()
     }
     fn archive_action(&self, key: ThreadKey, delete: bool) -> Call {
         self.thread_actions().manage_archived_thread(key, delete)

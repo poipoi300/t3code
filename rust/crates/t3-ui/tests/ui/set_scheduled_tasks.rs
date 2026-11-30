@@ -17,7 +17,7 @@ use t3_client::{
 use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
 use t3_ui::{
     runtime::{Rt, host::Choice},
-    screens::settings::shell,
+    screens::{archived, settings::shell},
     state::{
         nav::{Navigator, Route, SettingsPage},
         url::{Location, UrlClient, UrlRequest, UrlSnapshot, UrlState},
@@ -81,6 +81,8 @@ enum Case {
     ArchiveBackground,
     ArchiveLaggingShell,
     ArchiveReconnect,
+    ArchiveErrorReconnect,
+    StandaloneArchive,
     TaskReconnect,
     TaskRepair,
     TaskScheduleChange,
@@ -128,7 +130,12 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     } else {
         SettingsPage::ScheduledTasks
     };
-    let nav = Navigator::new(Route::Settings(page));
+    let route = if props.case == Case::StandaloneArchive {
+        Route::Archived
+    } else {
+        Route::Settings(page)
+    };
+    let nav = Navigator::new(route);
     provide_context(nav);
     if props.case == Case::TaskScopeChange {
         let urls = UrlState::install(
@@ -213,7 +220,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                         .expect("archive error delivered");
                 }
             });
-        } else if props.case == Case::ArchiveReconnect {
+        } else if matches!(props.case, Case::ArchiveReconnect | Case::StandaloneArchive) {
             server.reply(ARCHIVE, Ok(snapshots[0].clone()));
         } else if props.scoped {
             for _ in 0..3 {
@@ -326,13 +333,45 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         }
         .boxed_local(),
     );
-    if matches!(props.case, Case::ArchiveReconnect | Case::TaskReconnect) {
+    if props.case == Case::ArchiveErrorReconnect {
+        let held = stored(None);
+        let reconnect_server = server.clone();
+        let replacement_server = server.clone();
+        let client = client.clone();
+        let spawn = spawn.clone();
+        on_key("ctrl+shift+r", move |_| {
+            held.replace(Some(reconnect_server.defer_socket()));
+            spawn(
+                client
+                    .reconnect(&t3_client::types::EnvironmentId("env".into()))
+                    .map(|result| result.expect("reconnect fixture"))
+                    .boxed_local(),
+            );
+        });
+        on_key("ctrl+shift+t", move |_| {
+            let (_, snapshots) = archives(false);
+            replacement_server.reply(ARCHIVE, Ok(snapshots[0].clone()));
+            held.replace(None)
+                .expect("held handshake")
+                .send(())
+                .expect("resume handshake");
+        });
+    }
+    if matches!(
+        props.case,
+        Case::ArchiveReconnect | Case::StandaloneArchive | Case::TaskReconnect
+    ) {
         let server = server.clone();
         let client = client.clone();
         let spawn = spawn.clone();
-        let archive = props.archive;
+        let case = props.case;
         on_key("ctrl+shift+r", move |_| {
-            if archive {
+            if case == Case::StandaloneArchive {
+                let (shell, mut snapshots) = archives(false);
+                server.set_shell(shell);
+                snapshots[0]["threads"][0]["title"] = json!("Reconnected archive");
+                server.reply(ARCHIVE, Ok(snapshots[0].clone()));
+            } else if case == Case::ArchiveReconnect {
                 let mut shell = fixture_shell(&[("older", "Returned to live threads")]);
                 shell["snapshotSequence"] = json!(0);
                 server.set_shell(shell);
@@ -394,7 +433,11 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             .flex_1()
             .child(text(move || observed.get()))
             .child(bindings)
-            .child(shell::screen_for(page, &client))
+            .child(if props.case == Case::StandaloneArchive {
+                archived::screen_for(&client)
+            } else {
+                shell::screen_for(page, &client)
+            })
             .child(t3_ui::ui::confirm::confirm_dialog_host()),
         t3_ui::ui::toast::Position::TopRight,
     )
@@ -465,12 +508,18 @@ pub fn lagging_archive_shell_fixture() -> Headless {
 pub fn reconnect_archive_fixture() -> Headless {
     start_with(true, false, false, Case::ArchiveReconnect)
 }
+pub fn reconnect_archive_error_fixture() -> Headless {
+    start_with(true, false, true, Case::ArchiveErrorReconnect)
+}
+pub fn standalone_archive_fixture() -> Headless {
+    start_with(true, false, false, Case::StandaloneArchive)
+}
 pub fn live_change_archive_fixture() -> Headless {
     start_with(true, false, false, Case::ArchiveLiveChange)
 }
 fn start_with(archive: bool, scoped: bool, error: bool, case: Case) -> Headless {
     let (width, height) = crate::support::DESKTOP;
-    Headless::start(EngineConfig {
+    let mut config = EngineConfig {
         ui_sets: t3_ui::registries(),
         viewport: size(px(width), px(height)),
         ..EngineConfig::new(Root::new::<Fixture>(move || FixtureProps {
@@ -479,8 +528,12 @@ fn start_with(archive: bool, scoped: bool, error: bool, case: Case) -> Headless 
             error,
             case,
         }))
-    })
-    .expect("start settings fixture")
+    };
+    if archive {
+        config.environment.os = nsh_core::platform::Os::Linux;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    }
+    Headless::start(config).expect("start settings fixture")
 }
 
 #[test]

@@ -135,3 +135,60 @@ fn archived_delete_cancels_when_live_shell_restores_the_thread() {
         .expect("an informational refusal");
     assert!(!app.screen().shows("Failed to delete thread"));
 }
+
+#[test]
+fn archive_row_menu_unarchives_the_selected_thread() {
+    let mut app = archive_background_fixture();
+    app.wait_for("role:group[Newer archive]")
+        .expect("archive row");
+    app.right_click("role:group[Newer archive]")
+        .expect("open row menu");
+    app.press("role:menuitem[Unarchive]")
+        .expect("unarchive from menu");
+    let [_, _, _, _, actions] = read_calls(&mut app);
+    let [restore] = actions.as_slice() else {
+        panic!("expected one unarchive command: {actions:?}");
+    };
+    assert_eq!(restore["type"], "thread.unarchive");
+    assert_eq!(restore["threadId"], "newer");
+}
+
+#[test]
+fn archive_row_menu_deletes_only_after_confirmation() {
+    let mut app = archive_background_fixture();
+    app.wait_for("role:group[Older archive]")
+        .expect("archive row");
+    app.right_click("role:group[Older archive]")
+        .expect("open row menu");
+    app.press("role:menuitem[Delete]")
+        .expect("delete from menu");
+    app.wait_for("Delete thread \"Older archive\"?")
+        .expect("delete asks before sending");
+    assert!(read_calls(&mut app)[4].is_empty());
+    app.press("role:button[Confirm]").expect("confirm delete");
+    let [_, _, _, _, actions] = read_calls(&mut app);
+    let [delete] = actions.as_slice() else {
+        panic!("expected one delete command: {actions:?}");
+    };
+    assert_eq!(delete["type"], "thread.delete");
+    assert_eq!(delete["threadId"], "older");
+}
+
+#[test]
+fn archive_error_clears_as_the_session_is_replaced() {
+    let mut app = crate::set_scheduled_tasks::reconnect_archive_error_fixture();
+    app.wait_for("Loading archived threads")
+        .expect("archive request held");
+    app.press_key("ctrl+shift+y").expect("fail archive request");
+    app.wait_for("Could not load archived threads")
+        .expect("first session failed");
+    app.press_key("ctrl+shift+r")
+        .expect("reconnect and hold the handshake");
+    app.wait_for("Loading archived threads")
+        .expect("old error clears before the handshake");
+    assert!(!app.screen().shows("Could not load archived threads"));
+    app.press_key("ctrl+shift+t").expect("resume handshake");
+    app.wait_for("Older archive")
+        .expect("replacement archive loads");
+    assert!(!app.screen().shows("Could not load archived threads"));
+}

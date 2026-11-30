@@ -23,6 +23,7 @@ use crate::{
     ui::{
         button::{ButtonContent, ButtonSize, ButtonVariant, button},
         icon::Icon,
+        menu::{self, ItemOptions, MenuOptions, Variant},
     },
 };
 
@@ -234,14 +235,14 @@ fn thread_row(
             );
         });
     };
+    let disabled = move || {
+        context.revision();
+        key.with(|key| {
+            pending.with(|pending| pending.contains(key))
+                || !service.with(|service| service.0.can_manage_archive(key))
+        })
+    };
     let control = move || {
-        let disabled = move || {
-            context.revision();
-            key.with(|key| {
-                pending.with(|pending| pending.contains(key))
-                    || !service.with(|service| service.0.can_manage_archive(key))
-            })
-        };
         view()
             .app_class(tw("flex flex-row gap-2"))
             .child(button(
@@ -268,5 +269,68 @@ fn thread_row(
     let props = SettingsRowProps::titled("", Text::content(row.title))
         .description(description)
         .control(control);
-    settings_row(if first { props.first() } else { props })
+    menu::context_menu(
+        view()
+            .role(AccessibilityRole::Group)
+            .label(title.get())
+            .focusable(true)
+            .focus_visible(|style| {
+                style
+                    .ring(px(2.0))
+                    .ring_inset()
+                    .ring_color(move || crate::theme::palette().ring)
+            })
+            .child(settings_row(if first { props.first() } else { props })),
+        MenuOptions::default(),
+        disabled,
+        menu::menu_popup_with(move || {
+            let binding =
+                stored(key.with(|key| service.with(|service| service.0.archive_binding(key))));
+            let select = move |delete| {
+                let current =
+                    key.with(|key| service.with(|service| service.0.archive_binding(key)));
+                if current.is_none() || current != binding.get() {
+                    crate::ui::toast::report_session_refusal(
+                        &t3_client::ClientError::SessionChanged,
+                    );
+                    return;
+                }
+                act(delete);
+            };
+            view()
+                .child(archive_menu_item(
+                    "Unarchive",
+                    Icon::ArchiveRestore,
+                    Variant::Default,
+                    move || select(false),
+                ))
+                .child(archive_menu_item(
+                    "Delete",
+                    Icon::Trash2,
+                    Variant::Destructive,
+                    move || select(true),
+                ))
+        }),
+    )
+}
+
+fn archive_menu_item(
+    label: &'static str,
+    icon: Icon,
+    variant: Variant,
+    select: impl Fn() + 'static,
+) -> impl IntoElement {
+    let label = t(label);
+    menu::menu_item(
+        label.clone(),
+        ItemOptions {
+            variant,
+            ..Default::default()
+        },
+        view()
+            .app_class(tw("flex items-center gap-2"))
+            .child(menu::menu_item_icon(icon, variant))
+            .child(menu::menu_item_label(label)),
+        select,
+    )
 }
