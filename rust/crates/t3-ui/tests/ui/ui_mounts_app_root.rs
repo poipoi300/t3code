@@ -278,6 +278,13 @@ impl<T: t3_ui::runtime::services::terminal::TerminalClient>
     ) -> Option<futures::future::LocalBoxFuture<'static, ()>> {
         self.0.close_terminal(key, terminal)
     }
+    fn prepare_close(
+        &self,
+        key: &ThreadKey,
+        terminal: &str,
+    ) -> t3_client::services::terminal_sessions::DeferredTerminalClose {
+        self.0.prepare_close(key, terminal)
+    }
     fn write(
         &self,
         key: &ThreadKey,

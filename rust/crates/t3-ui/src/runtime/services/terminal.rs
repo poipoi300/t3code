@@ -8,8 +8,8 @@ use t3_client::{
     services::{
         terminal::TerminalGrid,
         terminal_sessions::{
-            LaunchLocation, Placement, TerminalDrawerLease, TerminalLaunch, TerminalSessionLease,
-            TerminalSessions,
+            DeferredTerminalClose, LaunchLocation, Placement, TerminalDrawerLease, TerminalLaunch,
+            TerminalSessionLease, TerminalSessions,
         },
     },
     types::ThreadKey,
@@ -49,6 +49,7 @@ pub trait TerminalClient {
         key: &ThreadKey,
         terminal: &str,
     ) -> Option<LocalBoxFuture<'static, ()>>;
+    fn prepare_close(&self, key: &ThreadKey, terminal: &str) -> DeferredTerminalClose;
     fn write(
         &self,
         key: &ThreadKey,
@@ -126,6 +127,9 @@ impl<P: Platform + Clone + 'static> TerminalClient for TerminalSessions<P> {
         terminal: &str,
     ) -> Option<LocalBoxFuture<'static, ()>> {
         self.close_drawer_terminal(key, terminal)
+    }
+    fn prepare_close(&self, key: &ThreadKey, terminal: &str) -> DeferredTerminalClose {
+        self.prepare_drawer_terminal_close(key, terminal)
     }
     fn write(
         &self,

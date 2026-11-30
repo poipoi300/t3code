@@ -285,16 +285,26 @@ impl Drawer {
                 initial_focus: None,
             }),
         );
+        let close = self.services.0.prepare_close(&self.key, terminal);
         let drawer = self.clone();
-        let terminal = terminal.to_owned();
         self.tasks.spawn(async move {
             // Without a dialog host the web closes at once, as without its local API.
             let confirmed = match answer {
                 Some(answer) => answer.await,
                 None => true,
             };
-            if confirmed && drawer.services.0.can_operate(&drawer.key) {
-                drawer.close(&terminal);
+            if confirmed {
+                match close() {
+                    Ok(closing) => {
+                        drawer
+                            .focus_request
+                            .set(drawer.services.0.active_terminal(&drawer.key));
+                        closing.await;
+                    }
+                    Err(error) => {
+                        crate::ui::toast::report_session_refusal(&error);
+                    }
+                }
             }
         });
     }

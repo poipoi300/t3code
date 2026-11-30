@@ -100,6 +100,9 @@ type InputWrite = (
 );
 type InputSlot = (ThreadKey, String);
 
+pub type DeferredTerminalClose =
+    Box<dyn FnOnce() -> Result<LocalBoxFuture<'static, ()>, ClientError>>;
+
 struct InputQueue {
     connection: (u64, Generation),
     waiting: RefCell<VecDeque<InputWrite>>,
@@ -847,10 +850,22 @@ impl<P: Platform + Clone + 'static> TerminalSessions<P> {
     {
         let lane = self.lifecycle_lane(key);
         let service = self.clone();
-        let environment = key.environment.clone();
+        let key = key.clone();
+        let binding = self
+            .runtime
+            .bind_action(&key.environment, key.clone())
+            .map_err(|_| ClientError::Disconnected);
         async move {
+            let binding = binding?;
             let _turn = lane.lock().await;
-            service.guarded::<M>(&environment, input).await
+            let endpoint = binding
+                .endpoint(&service.runtime, Some(&key))
+                .map_err(|_| ClientError::Cancelled)?;
+            Self::require_operate::<M>(&endpoint)?;
+            endpoint
+                .command::<M>(input)
+                .await
+                .map_err(RpcCallError::into_client_error)
         }
         .boxed_local()
     }
@@ -986,14 +1001,21 @@ impl<P: Platform + Clone + 'static> TerminalSessions<P> {
         let lane = self.lifecycle_lane(key);
         let service = self.clone();
         let slot = (key.clone(), terminal.to_owned());
+        let binding = self
+            .runtime
+            .bind_action(&key.environment, slot.clone())
+            .map_err(|_| ClientError::Disconnected);
         let input = TerminalCloseInput {
             thread_id: text(&key.thread.0),
             terminal_id: Some(Some(text(terminal))),
             delete_history: delete_history.then_some(Some(true)),
         };
         async move {
+            let binding = binding?;
             let _turn = lane.lock().await;
-            let endpoint = service.endpoint(&slot.0.environment)?;
+            let endpoint = binding
+                .endpoint(&service.runtime, Some(&slot))
+                .map_err(|_| ClientError::Cancelled)?;
             Self::require_operate::<WsTerminalCloseRpc>(&endpoint)?;
             if let Some(queue) = service.state.input.borrow().get(&slot) {
                 queue.waiting.borrow_mut().clear();
@@ -1065,14 +1087,15 @@ impl<P: Platform + Clone + 'static> TerminalSessions<P> {
             return futures::future::ready(()).boxed_local();
         }
         let service = self.clone();
-        let (key, terminal) = (key.clone(), terminal.to_owned());
+        let slot = (key.clone(), terminal.to_owned());
+        let binding = self.runtime.bind_action(&key.environment, slot.clone());
+        let close = self.close(key, terminal, true);
         async move {
-            let closed = service.close(&key, &terminal, true).await;
-            if let Err(error) = closed
+            if let Err(error) = close.await
                 && !matches!(error, ClientError::Cancelled)
-                && service.can_operate(&key.environment)
+                && binding.is_ok_and(|binding| binding.is_current(&service.runtime, &slot))
             {
-                let _ = service.write(&key, &terminal, "exit\n".into()).await;
+                let _ = service.write(&slot.0, &slot.1, "exit\n".into()).await;
             }
         }
         .boxed_local()
@@ -1187,6 +1210,26 @@ impl<P: Platform + Clone + 'static> TerminalSessions<P> {
             location,
             None,
         )
+    }
+
+    /// Captures the tab before asking whether to close its terminal.
+    pub fn prepare_drawer_terminal_close(
+        &self,
+        key: &ThreadKey,
+        terminal: &str,
+    ) -> DeferredTerminalClose {
+        let service = self.clone();
+        let slot = (key.clone(), terminal.to_owned());
+        let binding = self.runtime.bind_action(&key.environment, slot.clone());
+        Box::new(move || {
+            let exists = service.ui_state(&slot.0).terminal_ids.contains(&slot.1);
+            binding?.check(&service.runtime, exists.then_some(&slot))?;
+            service
+                .close_drawer_terminal(&slot.0, &slot.1)
+                .ok_or_else(|| ClientError::PermissionDenied {
+                    method: WsTerminalCloseRpc::NAME.into(),
+                })
+        })
     }
 
     /// Closes a drawer tab: its session ends and its history goes.

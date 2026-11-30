@@ -651,6 +651,33 @@ fn dropping_a_close_future_leaves_queued_input_untouched() {
 }
 
 #[test]
+fn a_terminal_close_prepared_in_one_session_cannot_close_in_its_replacement() {
+    let mut h = Harness::new("env");
+    let (runtime, terminal) = setup(&mut h, OPERATE);
+    let terminals = runtime.terminals();
+    terminals.set_open(&key(), true);
+    let close = terminals.close(&key(), "term-1", true);
+    let confirmed_close = terminals.prepare_drawer_terminal_close(&key(), "term-1");
+    let environment = key().environment;
+    let original = runtime.store().snapshot().environments[&environment].session;
+    h.run(runtime.reconnect(&environment)).unwrap();
+    h.settle();
+    assert_ne!(
+        runtime.store().snapshot().environments[&environment].session,
+        original
+    );
+    let result = h.run(close);
+    assert!(matches!(
+        confirmed_close(),
+        Err(ClientError::SessionChanged)
+    ));
+
+    assert!(requests(&terminal, "terminal.close").is_empty());
+    assert!(requests(&terminal, "terminal.write").is_empty());
+    assert!(matches!(result, Err(ClientError::Cancelled)), "{result:?}");
+}
+
+#[test]
 fn closing_a_tab_ends_its_session_and_a_failed_close_types_exit() {
     let mut h = Harness::new("env");
     let (runtime, terminal) = setup(&mut h, OPERATE);
