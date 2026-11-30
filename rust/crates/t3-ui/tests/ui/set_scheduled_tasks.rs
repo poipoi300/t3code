@@ -78,8 +78,11 @@ enum Case {
     #[default]
     Normal,
     MixedArchive,
+    ArchiveBackground,
+    ArchiveLaggingShell,
     ArchiveReconnect,
     TaskReconnect,
+    TaskRepair,
     TaskScheduleChange,
     TaskScopeChange,
     WorktreeBranch,
@@ -169,7 +172,18 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                 .expect("archive rows")
                 .push(retained);
         }
-        if props.case == Case::ArchiveLiveChange {
+        if props.case == Case::ArchiveLaggingShell {
+            shell = fixture_shell(&[("newer", "Still active in the older shell")]);
+            shell["snapshotSequence"] = json!(0);
+        }
+        if props.case == Case::ArchiveBackground {
+            server.stream_snapshot("orchestration.subscribeShell", vec![
+                json!({"kind":"snapshot","snapshot":shell}),
+                json!({"kind":"synchronized"}),
+                json!({"kind":"thread.removed","threadId":"newer","location":"active","sequence":2}),
+                json!({"kind":"thread.removed","threadId":"older","location":"active","sequence":3}),
+            ]);
+        } else if props.case == Case::ArchiveLiveChange {
             let updates = server.stream_updates("orchestration.subscribeShell");
             updates
                 .unbounded_send(json!({"kind":"snapshot","snapshot":shell}))
@@ -194,7 +208,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             let reply = std::cell::RefCell::new(Some(server.defer_reply(ARCHIVE)));
             on_key("ctrl+shift+y", move |_| {
                 if let Some(reply) = reply.borrow_mut().take() {
-                    reply.send(Err(json!({"_tag":"OrchestrationV2GetShellSnapshotError","message":"Archive read failed"})))
+                    reply.send(Err(json!({"_tag":"OrchestrationV2GetShellSnapshotError","message":"credential=secret"})))
                         .expect("archive error delivered");
                 }
             });
@@ -328,6 +342,29 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             );
         });
     }
+    if props.case == Case::TaskRepair {
+        let server = server.clone();
+        let client = client.clone();
+        on_key("ctrl+shift+r", move |_| {
+            let server = server.clone();
+            let client = client.clone();
+            spawn(
+                async move {
+                    let environment = t3_client::types::EnvironmentId("env".into());
+                    client.remove(&environment).await.expect("forget fixture");
+                    let mut row = task();
+                    row["title"] = json!("Re-paired summary");
+                    server
+                        .stream_snapshot(SUBSCRIBE, vec![json!({"tasks":[row],"timeZone":"UTC"})]);
+                    client
+                        .pair(server.pairing())
+                        .await
+                        .expect("re-pair fixture");
+                }
+                .boxed_local(),
+            );
+        });
+    }
     let observed = signal(String::new());
     let refresh = server.clone();
     on_key("ctrl+shift+u", move |_| {
@@ -408,6 +445,12 @@ pub fn error_fixture(archive: bool) -> Headless {
 }
 pub fn mixed_archive_fixture() -> Headless {
     start_with(true, false, false, Case::MixedArchive)
+}
+pub fn archive_background_fixture() -> Headless {
+    start_with(true, false, false, Case::ArchiveBackground)
+}
+pub fn lagging_archive_shell_fixture() -> Headless {
+    start_with(true, false, false, Case::ArchiveLaggingShell)
 }
 pub fn reconnect_archive_fixture() -> Headless {
     start_with(true, false, false, Case::ArchiveReconnect)
@@ -532,6 +575,41 @@ fn reconnect_and_task_removal_cancel_a_pending_run() {
     assert!(runs.is_empty(), "stale confirmation sent a run: {runs:?}");
     app.wait_for("Could not update scheduled task")
         .expect("explain cancellation");
+}
+
+#[test]
+fn repairing_cancels_confirmations_even_when_the_task_still_exists() {
+    for action in ["Run now", "Delete"] {
+        let mut app = start_with(false, false, false, Case::TaskRepair);
+        app.wait_for("Loading scheduled tasks")
+            .expect("task stream opened");
+        app.press_key("ctrl+shift+y").expect("publish task");
+        app.wait_for("Daily summary").expect("scheduled row");
+        app.press(&format!("role:button[{action} Daily summary]"))
+            .expect("request action");
+        app.wait_for("role:button[Confirm]")
+            .expect("confirmation open");
+        app.press_key("ctrl+shift+r").expect("re-pair environment");
+        app.wait_for("Re-paired summary")
+            .expect("same task loaded from the replacement session");
+        app.press("role:button[Confirm]")
+            .expect("confirm stale action");
+        let [_, _, runs, deletes, _] = read_calls(&mut app);
+        assert!(
+            runs.is_empty() && deletes.is_empty(),
+            "stale {action} crossed the re-pair: runs={runs:?}, deletes={deletes:?}"
+        );
+        app.wait_for("Could not update scheduled task")
+            .expect("explain cancellation");
+
+        app.press(&format!("role:button[{action} Re-paired summary]"))
+            .expect("request action in the current session");
+        app.press("role:button[Confirm]")
+            .expect("confirm current action");
+        let [_, _, runs, deletes, _] = read_calls(&mut app);
+        let sent = if action == "Run now" { runs } else { deletes };
+        assert_eq!(sent, vec![json!({"id":"daily"})]);
+    }
 }
 
 #[test]
@@ -791,7 +869,12 @@ fn scheduled_task_config_mutations_wait_for_the_serial_lane() {
 #[test]
 fn once_uses_target_zone_and_preserves_the_saved_offset_in_a_repeated_hour() {
     let mut app = edit_task(Case::Once);
-    for invalid in ["2026-02-31T09:00:00Z", "2026-03-08T02:30"] {
+    for invalid in [
+        "2026-02-31T09:00:00Z",
+        "2026-03-08T02:30",
+        "9999-12-31T23:59-00:01",
+        "0000-01-01T00:00+00:01",
+    ] {
         app.clear("label:Run at").expect("clear time");
         app.type_text("label:Run at", invalid)
             .expect("enter invalid time");

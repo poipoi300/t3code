@@ -1,13 +1,14 @@
 //! Archived thread settings interactions over the live client.
 
 use crate::set_scheduled_tasks::{
-    error_fixture, live_change_archive_fixture, mixed_archive_fixture, read_calls,
-    reconnect_archive_fixture, start,
+    archive_background_fixture, error_fixture, lagging_archive_shell_fixture,
+    live_change_archive_fixture, mixed_archive_fixture, read_calls, reconnect_archive_fixture,
+    start,
 };
 
 #[test]
 fn groups_archives_and_restores_or_deletes_with_confirmation() {
-    let mut app = start(true, false);
+    let mut app = archive_background_fixture();
     app.wait_for("role:header[Project]").expect("project group");
     app.wait_for("Newer archive")
         .expect("archived shell loaded");
@@ -40,6 +41,21 @@ fn groups_archives_and_restores_or_deletes_with_confirmation() {
 }
 
 #[test]
+fn newer_archived_snapshot_can_restore_a_thread_from_a_lagging_live_shell() {
+    let mut app = lagging_archive_shell_fixture();
+    app.wait_for("Newer archive")
+        .expect("newer archive snapshot still shows the thread");
+    app.press("role:button[Unarchive Newer archive]")
+        .expect("restore the archived thread");
+    let [_, _, _, _, dispatches] = read_calls(&mut app);
+    let [restore] = dispatches.as_slice() else {
+        panic!("expected a restore despite the lagging live shell: {dispatches:?}");
+    };
+    assert_eq!(restore["type"], "thread.unarchive");
+    assert_eq!(restore["threadId"], "newer");
+}
+
+#[test]
 fn project_scope_filters_archives() {
     let mut app = start(true, true);
     app.wait_for("Newer archive")
@@ -67,7 +83,8 @@ fn archive_loading_and_error_are_distinct_from_empty() {
         .expect("answer archive request with an error");
     app.wait_for("Could not load archived threads")
         .expect("failure shown");
-    assert!(app.screen().shows("Archive read failed"));
+    assert!(app.screen().shows("Failed to load archived threads."));
+    assert!(!app.screen().shows("credential=secret"));
     assert!(!app.screen().shows("No archived threads"));
 }
 
@@ -87,8 +104,9 @@ fn archive_failed_refresh_after_reconnect_hides_stale_rows() {
         .expect("initial archive snapshot");
     app.press_key("ctrl+shift+r")
         .expect("reconnect with a live thread and archive error");
-    app.wait_for("Archive refresh failed")
-        .expect("new session's server error");
+    app.wait_for("Failed to load archived threads.")
+        .expect("new session's archive failure");
+    assert!(!app.screen().shows("Archive refresh failed"));
     assert!(!app.screen().shows("Older archive"));
     assert!(!app.screen().shows("Newer archive"));
 }

@@ -48,7 +48,10 @@ pub(super) fn once_run_at(
     let input = trim_js(input);
     let format = DATE_TIME.captures(input).ok_or(INVALID_DATE)?;
     if format.get(1).is_some() {
-        input.parse::<Timestamp>().map_err(|_| INVALID_DATE)?;
+        let timestamp = input.parse::<Timestamp>().map_err(|_| INVALID_DATE)?;
+        if !(0..=9999).contains(&timestamp.to_zoned(TimeZone::UTC).year()) {
+            return Err(INVALID_DATE);
+        }
         return Ok(TrimmedNonEmptyString(input.to_owned()));
     }
     let local = input.parse::<DateTime>().map_err(|_| INVALID_DATE)?;
