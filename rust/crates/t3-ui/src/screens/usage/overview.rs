@@ -206,13 +206,18 @@ pub(super) fn loading(is_tokens: bool, hourly: bool) -> AnyElement {
         .into_element()
 }
 
+fn providers_with_usage(data: &Overview) -> impl Iterator<Item = (&'static str, &Figures)> {
+    PROVIDERS.into_iter().filter_map(|provider| {
+        let figures = data.providers.get(provider)?;
+        (figures.total_tokens() > 0.0 || figures.cost > 0.0).then_some((provider, figures))
+    })
+}
+
 fn chart(data: &Overview, period: &UsageSummaryInput, is_tokens: bool) -> AnyElement {
     let title = chart_title(metric_hourly(period), is_tokens);
     let periods = window::periods(period);
-    let mut series: Vec<_> = data
-        .providers
-        .keys()
-        .map(|&p| {
+    let mut series: Vec<_> = providers_with_usage(data)
+        .map(|(p, _)| {
             let values: Vec<_> = periods
                 .iter()
                 .map(|k| {
@@ -390,7 +395,7 @@ pub(super) fn overview(
             ),
             if is_tokens { "" } else { " · API estimate" }
         )));
-    let mut providers: Vec<_> = data.providers.iter().collect();
+    let mut providers: Vec<_> = providers_with_usage(data).collect();
     providers.sort_by(|a, b| value(b.1, is_tokens).total_cmp(&value(a.1, is_tokens)));
     let total = value(f, is_tokens);
     let fraction = |n: f64| if total > 0.0 { n / total } else { 0.0 };
@@ -488,10 +493,16 @@ pub(super) fn overview(
         }
     } else {
         let mut models: Vec<_> = data.models.iter().collect();
-        models.sort_by(|a, b| {
-            value(b.1, is_tokens)
-                .total_cmp(&value(a.1, is_tokens))
-                .then_with(|| b.1.cost.total_cmp(&a.1.cost))
+        models.sort_by(|(_, a), (_, b)| {
+            if is_tokens {
+                b.total_tokens()
+                    .total_cmp(&a.total_tokens())
+                    .then_with(|| b.cost.total_cmp(&a.cost))
+            } else {
+                b.cost
+                    .total_cmp(&a.cost)
+                    .then_with(|| b.total_tokens().total_cmp(&a.total_tokens()))
+            }
         });
         for ((provider, model), figures) in models {
             let key = (*provider, model.clone());

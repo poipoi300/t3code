@@ -69,20 +69,18 @@ pub(super) fn bind<P: Platform + Clone + 'static>(client: &ClientRuntime<P>, pag
     });
 }
 
-pub(super) fn shortcuts(page: Page, prices: Signal<bool>) {
+pub(super) fn shortcuts(page: Page, available: impl Fn() -> bool + Copy + 'static) {
     let Some(keys) = use_context::<Keybindings>() else {
         return;
     };
     let mut scope = Scope {
-        when: Rc::new(move |e| {
-            !e.key.editable_focus
-                && !e.inside_confirmation
-                && !prices.get_untracked()
-                && page.model.with_untracked(Option::is_none)
-                && !keys.context.read().get("commandPaletteOpen")
+        when: Rc::new(move |event| {
+            available()
+                && !event.key.editable_focus
+                && !event.inside_confirmation
                 && !keys.context.read().get("modelPickerOpen")
         }),
-        context: Rc::new(move || keys.context.read().with("usagePageOpen", true)),
+        context: Rc::new(move || keys.context.read().with("usagePageOpen", available())),
         ..Default::default()
     };
     for (command, metric) in [

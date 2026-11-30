@@ -19,8 +19,15 @@ pub struct ExternalLink {
     pub message: Option<String>,
     pub accounts: Vec<String>,
 }
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct WindowKey {
+    driver: String,
+    kind: u8,
+    id: String,
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct Window {
+    pub key: WindowKey,
     pub driver: String,
     pub label: String,
     pub remaining: f64,
@@ -29,6 +36,7 @@ pub struct Window {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Member {
+    pub key: String,
     pub name: String,
     pub remaining: f64,
     pub capacity: f64,
@@ -417,11 +425,16 @@ pub fn limits(targets: &[UsageTarget], hidden: &BTreeSet<String>, now: u64) -> L
             ));
         }
     }
-    for ((driver, kind, _), members) in pools {
+    for ((driver, kind, id), members) in pools {
         let weighted = members.iter().all(|m| m.2.is_some());
         let weight = |n: Option<f64>| if weighted { n.unwrap_or(1.0) } else { 1.0 };
         let capacity: f64 = members.iter().map(|m| weight(m.2)).sum();
         out.windows.push(Window {
+            key: WindowKey {
+                driver: driver.into(),
+                kind,
+                id: id.into(),
+            },
             driver: driver_label(driver).into(),
             label: members[0].1.into(),
             zero_caps: unique
@@ -457,6 +470,7 @@ pub fn limits(targets: &[UsageTarget], hidden: &BTreeSet<String>, now: u64) -> L
                                 .round()
                         });
                     Member {
+                        key: account.key.clone(),
                         name: display_name(account.name),
                         plan: account.plan.map(str::to_owned),
                         environments: account

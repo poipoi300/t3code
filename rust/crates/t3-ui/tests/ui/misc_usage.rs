@@ -29,8 +29,29 @@ fn usage_spawner() -> Spawner {
 
 #[component]
 fn UsageFixture() -> impl IntoElement {
+    build_usage_fixture(false)
+}
+
+#[component]
+fn BusyUsageFixture() -> impl IntoElement {
+    build_usage_fixture(true)
+}
+
+fn build_usage_fixture(defer_save: bool) -> impl IntoElement {
     theme::install(&theme::ThemeChoice::default());
-    provide_context(Navigator::new(Route::Usage));
+    let nav = Navigator::new(Route::Usage);
+    provide_context(nav);
+    let keys = usage_bindings(nav);
+    keys.register(t3_ui::keys::bindings::Scope::default().command(
+        "workspace.focusNext",
+        |event| {
+            event.claim();
+            true
+        },
+    ));
+    on_key("ctrl+shift+s", move |_| {
+        nav.open(Route::Settings(t3_ui::state::nav::SettingsPage::General));
+    });
     let spawner = usage_spawner();
     let server = FakeEnvironment::new("machine", spawner.clone());
     server.platform().fake.advance(1_781_913_600_000);
@@ -39,11 +60,13 @@ fn UsageFixture() -> impl IntoElement {
         config["usageLimitSources"]=json!([{"id":"hub","kind":"cliproxy","label":"Accounts","checkedAt":"2026-06-20T00:00:00Z","accounts":[{"id":"personal","driver":"codex","usageLimits":{"checkedAt":"2026-06-20T00:00:00Z","windows":[{"id":"week","kind":"weekly","label":"Weekly plan","usedPercent":32,"resetsAt":"2026-06-21T00:00:00Z","windowDurationMins":10080}]}}]}]);
     });
     server.register("server.getUsageSummary", CallKind::Unary);
-    for _ in 0..3 {
+    {
         server.reply("server.getUsageSummary",Ok(json!({
             "contractVersion":6,"readAt":"2026-06-20T00:00:00Z","timeZone":"UTC","sinceDay":"2026-05-22","untilDay":"2026-06-20",
-            "sources":[{"fingerprint":{"hostId":"host","provider":"codex","resolvedHomePath":"/transcripts","volumeId":"disk"},"status":"ok","scannedFiles":1,"skippedFiles":0,"malformedRecords":0,"distinctSessions":1234,"message":null}],
-            "buckets":[{"provider":"codex","day":"2026-06-20","model":"fixture-model","costUsd":3.5,"cacheSavingsUsd":0.25,"fastCostUsd":1,"speedPremiumUsd":0.125,"costSource":"modelPriced","records":1,"unpricedRecords":0,"sessions":1,"totals":{"uncachedInputTokens":50,"cachedInputTokens":30,"cacheCreationTokens":0,"outputTokens":20,"reasoningTokens":10}}],
+            "sources":[{"fingerprint":{"hostId":"host","provider":"codex","resolvedHomePath":"/transcripts","volumeId":"disk"},"status":"ok","scannedFiles":1,"skippedFiles":0,"malformedRecords":0,"distinctSessions":1234,"message":null},{"fingerprint":{"hostId":"host","provider":"claude","resolvedHomePath":"/claude","volumeId":"disk"},"status":"ok","scannedFiles":1,"skippedFiles":0,"malformedRecords":0,"distinctSessions":2,"message":null}],
+            "buckets":[{"provider":"codex","day":"2026-06-20","model":"fixture-model","costUsd":3.5,"cacheSavingsUsd":0.25,"fastCostUsd":1,"speedPremiumUsd":0.125,"costSource":"modelPriced","records":1,"unpricedRecords":0,"sessions":1,"totals":{"uncachedInputTokens":50,"cachedInputTokens":30,"cacheCreationTokens":0,"outputTokens":20,"reasoningTokens":10}},
+                {"provider":"codex","day":"2026-06-20","model":"a-fewer","costUsd":0,"cacheSavingsUsd":0,"costSource":"unpriced","records":1,"unpricedRecords":1,"sessions":1,"totals":{"uncachedInputTokens":1,"cachedInputTokens":0,"cacheCreationTokens":0,"outputTokens":0,"reasoningTokens":0}},
+                {"provider":"codex","day":"2026-06-20","model":"z-more","costUsd":0,"cacheSavingsUsd":0,"costSource":"unpriced","records":1,"unpricedRecords":1,"sessions":1,"totals":{"uncachedInputTokens":10,"cachedInputTokens":0,"cacheCreationTokens":0,"outputTokens":0,"reasoningTokens":0}}],
             "pricing":{"status":"fresh","source":"fixture","knownModels":1,"fetchedAt":null},"scanDurationMs":1
         })));
     }
@@ -51,7 +74,24 @@ fn UsageFixture() -> impl IntoElement {
         .expect("serializable default settings");
     saved["usagePriceOverrides"] =
         json!({"local-model":{"inputCostPerMillionTokens":0.5,"outputCostPerMillionTokens":2}});
-    server.reply("server.updateSettings", Ok(saved.clone()));
+    server.register("server.updateSettings", CallKind::Unary);
+    let reply = if defer_save {
+        stored(Some(server.defer_reply("server.updateSettings")))
+    } else {
+        server.reply("server.updateSettings", Ok(saved.clone()));
+        stored(None)
+    };
+    server.register("server.refreshUsageRates", CallKind::Unary);
+    server.reply(
+        "server.refreshUsageRates",
+        Ok(json!({"status":"fresh","source":"fixture","knownModels":1,"fetchedAt":null})),
+    );
+    for _ in 0..2 {
+        server.reply(
+            "server.getUsageSummary",
+            Err(json!({"message": "temporary failure"})),
+        );
+    }
     server.register("server.refreshProviders", CallKind::Unary);
     for _ in 0..2 {
         server.reply("server.refreshProviders", Ok(json!({"providers":[]})));
@@ -77,6 +117,10 @@ fn UsageFixture() -> impl IntoElement {
         assert!(changes.set_config(id, env.session, config));
         seen.set("Capabilities refreshed");
     });
+    let clock = server.platform().fake;
+    let hours = clock.clone();
+    on_key("ctrl+shift+a", move |_| hours.advance(2 * 60 * 60 * 1000));
+    on_key("ctrl+shift+y", move |_| clock.advance(24 * 60 * 60 * 1000));
     let limits_wire = server.clone();
     on_key("ctrl+shift+l", move |_| {
         assert_eq!(
@@ -85,10 +129,24 @@ fn UsageFixture() -> impl IntoElement {
         );
         seen.set("Limits refreshed twice");
     });
+    let answer = saved.clone();
+    on_key("ctrl+shift+d", move |_| {
+        if let Some(reply) = reply.replace(None) {
+            reply.send(Ok(answer.clone())).expect("save still pending");
+        }
+    });
     let wire = server.clone();
+    on_key("ctrl+shift+c", move |_| {
+        seen.set(if wire.calls("server.getUsageSummary").is_empty() {
+            "No background summary"
+        } else {
+            "Unexpected background summary"
+        });
+    });
+    let pairing = client.pair(server.pairing());
     on_key("ctrl+shift+i", move |_| {
         assert_eq!(
-            wire.calls("server.updateSettings"),
+            server.calls("server.updateSettings"),
             [
                 json!({"patch":{"usagePriceOverrides":{"local-model":{"inputCostPerMillionTokens":0.5,"outputCostPerMillionTokens":2}}}})
             ]
@@ -104,7 +162,6 @@ fn UsageFixture() -> impl IntoElement {
         assert!(config_store.set_config(id, env.session, config));
         seen.set("Price saved to machine");
     });
-    let pairing = client.pair(server.pairing());
     spawner(
         async move {
             pairing.await.expect("pair usage server");
@@ -113,7 +170,12 @@ fn UsageFixture() -> impl IntoElement {
     );
     view()
         .flex_1()
-        .child(usage::screen_for(&client))
+        .child(t3_ui::keys::bindings::bindings_host(keys))
+        .child(when(
+            move || nav.stack.with(|stack| stack.contains(&Route::Usage)),
+            move || usage::screen_for(&client),
+        ))
+        .child(text(move || nav.top().path()))
         .child(text(move || seen.get()))
 }
 
@@ -164,7 +226,7 @@ fn browse(window: (f32, f32)) {
     app.press("Cost").expect("cost metric");
     app.wait_for("fixture-model").expect("server summary");
     assert!(app.screen().shows("$3.50"));
-    assert!(app.screen().shows("1,234 sessions · API estimate"));
+    assert!(app.screen().shows("1,236 sessions · API estimate"));
     assert!(app.screen().shows("Premium $0.13"));
     if window == DESKTOP {
         app.hover("label:Daily cost").expect("inspect chart");
@@ -231,10 +293,26 @@ fn MixedFixture() -> impl IntoElement {
         server.edit_config(|c|{
             c["environment"]["label"]=json!(label);
             c["environment"]["capabilities"]["usageModelAliases"]=json!(alias);
+            c["settings"]["usagePriceOverrides"] = json!({
+                "cached": {"inputCostPerMillionTokens": 1, "outputCostPerMillionTokens": 2,
+                    "cacheReadCostPerMillionTokens": if alias { 3 } else { 4 },
+                    "cacheWriteCostPerMillionTokens": if alias { 5 } else { 6 }}
+            });
+            if alias {
+                c["settings"]["usageModelAliases"] = json!({"mapped": "canonical"});
+            } else {
+                c["settings"]["usagePriceOverrides"]["mapped"] =
+                    json!({"inputCostPerMillionTokens": 1, "outputCostPerMillionTokens": 2});
+            }
             c["usageLimitSources"]=json!([{"id":"hub","kind":"cliproxy","label":"Hub","checkedAt":"2026-06-20T00:00:00Z","accounts":[]}]);
         });
         server.register("server.getUsageSummary", CallKind::Unary);
-        for _ in 0..3 {
+        server.register("server.refreshUsageRates", CallKind::Unary);
+        server.reply(
+            "server.refreshUsageRates",
+            Ok(json!({"status":"fresh","source":"fixture","knownModels":1,"fetchedAt":null})),
+        );
+        for _ in 0..12 {
             server.reply(
                 "server.getUsageSummary",
                 Err(json!({"message":"internal diagnostic details"})),
@@ -243,9 +321,14 @@ fn MixedFixture() -> impl IntoElement {
         let mut saved = serde_json::to_value(t3_contracts::settings::ServerSettings::default())
             .expect("default settings");
         saved["usageModelAliases"] = json!({"short":"canonical"});
+        saved["usagePriceOverrides"] = json!({
+            "cached": {"inputCostPerMillionTokens": 1, "outputCostPerMillionTokens": 2}
+        });
         if label == "Work" {
-            saved["usagePriceOverrides"] = json!({"one-host":{"inputCostPerMillionTokens":1.25,"outputCostPerMillionTokens":2}});
+            saved["usagePriceOverrides"]["one-host"] =
+                json!({"inputCostPerMillionTokens":1.25,"outputCostPerMillionTokens":2});
         }
+        server.reply("server.updateSettings", Ok(saved.clone()));
         server.reply("server.updateSettings", Ok(saved));
     }
     let client = ClientRuntime::new(
@@ -268,6 +351,62 @@ fn MixedFixture() -> impl IntoElement {
     );
     let store = client.store().clone();
     let status = signal("");
+    let updates = store.clone();
+    let stage = signal(0);
+    on_key("ctrl+shift+p", move |_| {
+        let snap = updates.snapshot();
+        let (id, env) = snap
+            .environments
+            .iter()
+            .find(|(id, _)| id.0 == "a")
+            .expect("Home");
+        let mut config = env.config.as_deref().expect("loaded Home").clone();
+        let mut settings = serde_json::to_value(&config.settings).expect("settings");
+        if stage.get_untracked() == 0 {
+            settings["usagePriceOverrides"]["cached"]["inputCostPerMillionTokens"] = json!(11);
+        } else {
+            settings["usageModelAliases"]["mapped"] = json!("other-model");
+        }
+        config.settings = serde_json::from_value(settings).expect("valid config");
+        assert!(updates.set_config(id, env.session, config));
+        stage.update(|n| *n += 1);
+    });
+    let home = first.clone();
+    let work = second.clone();
+    on_key("ctrl+shift+o", move |_| {
+        status.set(
+            match (
+                home.calls("server.getUsageSummary").len(),
+                work.calls("server.getUsageSummary").len(),
+                home.calls("server.refreshUsageRates").len(),
+                work.calls("server.refreshUsageRates").len(),
+            ) {
+                (2, 2, 0, 0) => "Home 2, Work 2, no rates refreshed",
+                (4, 2, 0, 0) => "Home 4, Work 2, no rates refreshed",
+                (6, 2, 0, 0) => "Home 6, Work 2, no rates refreshed",
+                (2, 4, 0, 1) => "Only Work refreshed rates and summary",
+                _ => "Unexpected usage calls",
+            },
+        );
+    });
+    let home = first.clone();
+    let work = second.clone();
+    on_key("ctrl+shift+m", move |_| {
+        assert_eq!(
+            home.calls("server.updateSettings"),
+            [
+                json!({"patch":{"usageModelAliases":{"mapped":null}}}),
+                json!({"patch":{"usagePriceOverrides":{"cached":{"inputCostPerMillionTokens":1,"outputCostPerMillionTokens":2}}}})
+            ]
+        );
+        assert_eq!(
+            work.calls("server.updateSettings"),
+            [
+                json!({"patch":{"usagePriceOverrides":{"cached":{"inputCostPerMillionTokens":1,"outputCostPerMillionTokens":2}}}})
+            ]
+        );
+        status.set("Mixed alias and both optional rates cleared");
+    });
     on_key("ctrl+shift+r", move |_| {
         let snap = store.snapshot();
         let (id, env) = snap
@@ -488,13 +627,41 @@ fn usage_footer_returns_to_its_origin_and_keyboard_opens_usage() {
 #[component]
 fn EntryFixture() -> impl IntoElement {
     use t3_ui::{
-        keys::bindings::{Keybindings, bindings_host, install_shell_commands},
+        keys::bindings::bindings_host,
         screens::sidebar::chrome::{ChromeFooterSlots, sidebar_chrome_footer},
-        state::panels::Panels,
     };
     theme::install(&theme::ThemeChoice::default());
     let nav = Navigator::new(Route::NewThread);
     provide_context(nav);
+    let keys = usage_bindings(nav);
+    let spawner = usage_spawner();
+    let platform = FakeEnvironment::new("unpaired", spawner.clone()).platform();
+    let client = ClientRuntime::new(
+        platform,
+        ClientStore::default(),
+        OrchestrationV2CreationSource::Web,
+        spawner,
+    );
+    view()
+        .flex_1()
+        .child(bindings_host(keys))
+        .child(sidebar_chrome_footer(
+            false.into(),
+            Route::NewThread.into(),
+            ChromeFooterSlots::default(),
+        ))
+        .child(when(
+            move || nav.top() == Route::Usage,
+            move || usage::screen_for(&client),
+        ))
+        .child(text(move || nav.top().path()))
+}
+
+fn usage_bindings(nav: Navigator) -> t3_ui::keys::bindings::Keybindings {
+    use t3_ui::{
+        keys::bindings::{Keybindings, install_shell_commands},
+        state::panels::Panels,
+    };
     let panels = Panels::new();
     provide_context(panels);
     use t3_client::{
@@ -523,6 +690,10 @@ fn EntryFixture() -> impl IntoElement {
             json!({"key":"mod+u","command":"usage.open","when":"!usagePageOpen"}),
         )
         .expect("open chord"),
+        serde_json::from_value(
+            json!({"key":"z","command":"workspace.focusNext","when":"!editableFocus"}),
+        )
+        .expect("focus-sensitive chord"),
     ]);
     assert!(store.set_config(&id, session, config));
     let keys = Keybindings::attach(
@@ -541,27 +712,7 @@ fn EntryFixture() -> impl IntoElement {
     );
     install_shell_commands(keys, panels, nav);
     provide_context(keys);
-    let spawner = usage_spawner();
-    let platform = FakeEnvironment::new("unpaired", spawner.clone()).platform();
-    let client = ClientRuntime::new(
-        platform,
-        ClientStore::default(),
-        OrchestrationV2CreationSource::Web,
-        spawner,
-    );
-    view()
-        .flex_1()
-        .child(bindings_host(keys))
-        .child(sidebar_chrome_footer(
-            false.into(),
-            Route::NewThread.into(),
-            ChromeFooterSlots::default(),
-        ))
-        .child(when(
-            move || nav.top() == Route::Usage,
-            move || usage::screen_for(&client),
-        ))
-        .child(text(move || nav.top().path()))
+    keys
 }
 
 #[component]
@@ -624,6 +775,9 @@ fn quota_accounts_round_and_clamp_like_the_web_and_show_their_resets() {
 fn price_destinations_can_change_inside_the_editor() {
     let mut app = mixed(DESKTOP);
     app.wait_for("Both machines paired").expect("paired");
+    app.press("Cost").expect("read both reports");
+    app.wait_for("Fake host: This environment could not report usage.")
+        .expect("reports settled");
     app.press("role:button[All environments]")
         .expect("usage scope menu");
     app.press("Model prices").expect("price dialog");
@@ -640,4 +794,222 @@ fn price_destinations_can_change_inside_the_editor() {
     app.press_key("ctrl+shift+j").expect("check destinations");
     app.wait_for("Price written only to Work")
         .expect("write stays scoped");
+    app.press_key("ctrl+shift+o")
+        .expect("inspect refresh calls");
+    assert!(app.screen().shows("Only Work refreshed rates and summary"));
+}
+
+fn open_prices(app: &mut Headless) {
+    app.press("role:button[All environments]")
+        .expect("open usage menu");
+    app.press("Model prices").expect("open model prices");
+    app.wait_for("Custom model prices")
+        .expect("price dialog mounted");
+}
+
+#[test]
+fn usage_shortcuts_leave_letters_in_focused_price_fields() {
+    let mut app = start(DESKTOP);
+    app.wait_for("Weekly plan").expect("connected");
+    app.press_key("ctrl+shift+r").expect("enable alias field");
+    app.wait_for("Capabilities refreshed")
+        .expect("alias support");
+    open_prices(&mut app);
+    app.press("label:Add model price").expect("new row");
+    app.type_text("label:Model ID", "lo")
+        .expect("begin model id");
+    app.press_key("c").expect("type c in model id");
+    app.type_text("label:Model ID", "al-mode")
+        .expect("continue model id");
+    app.press_key("l").expect("type l in model id");
+    assert_eq!(
+        app.screen().input_text("label:Model ID"),
+        Ok(Some("local-model"))
+    );
+    app.type_text("label:Map to", "g")
+        .expect("begin model alias");
+    app.press_key("t").expect("type t in alias");
+    assert_eq!(app.screen().input_text("label:Map to"), Ok(Some("gt")));
+}
+
+#[test]
+fn text_fields_report_editable_focus_to_shared_keybindings() {
+    let mut app = start(DESKTOP);
+    app.wait_for("Weekly plan").expect("connected");
+    open_prices(&mut app);
+    app.press("label:Add model price").expect("new row");
+    app.type_text("label:Model ID", "a")
+        .expect("focus text field");
+    app.press_key("z")
+        .expect("type a key with a focus-sensitive binding");
+    assert_eq!(app.screen().input_text("label:Model ID"), Ok(Some("az")));
+}
+
+#[test]
+fn navigation_back_leaves_usage_in_place_while_a_child_dialog_is_open() {
+    let mut app = start(DESKTOP);
+    app.wait_for("Weekly plan").expect("connected");
+    open_prices(&mut app);
+    app.press_key("ctrl+u").expect("configured back chord");
+    assert!(app.screen().shows("Custom model prices"));
+    assert!(app.screen().shows("/usage"));
+    app.press_key("Escape").expect("close price dialog");
+    app.wait_for_gone("Custom model prices", std::time::Duration::from_secs(5))
+        .expect("child closed");
+    app.press_key("c").expect("usage shortcuts resume");
+    app.wait_for("fixture-model").expect("cost report");
+    app.press("fixture-model").expect("open model detail");
+    app.wait_for("Tokens by type").expect("model detail");
+    app.press_key("ctrl+u").expect("back over model detail");
+    assert!(app.screen().shows("Tokens by type"));
+    assert!(app.screen().shows("/usage"));
+}
+
+#[test]
+fn navigation_back_keeps_an_in_flight_price_save_alive() {
+    let mut app = headless(Root::of::<BusyUsageFixture>(), DESKTOP);
+    app.wait_for("Weekly plan").expect("connected");
+    open_prices(&mut app);
+    app.press("label:Add model price").expect("new row");
+    app.type_text("label:Model ID", "local-model")
+        .expect("model");
+    app.type_text("label:Input", "0.5").expect("input rate");
+    app.type_text("label:Output", "2").expect("output rate");
+    app.press("role:button[Save]").expect("start save");
+    app.press_key("Escape").expect("escape while saving");
+    app.press_key("ctrl+u")
+        .expect("configured back while saving");
+    assert!(app.screen().shows("Custom model prices"));
+    assert!(app.screen().shows("/usage"));
+    app.press_key("ctrl+shift+d").expect("finish pending write");
+    app.wait_for("Fake host: Saved").expect("save survives");
+}
+
+#[test]
+fn opening_settings_removes_usage_from_the_compact_stack() {
+    let mut app = start(PHONE);
+    app.wait_for("Weekly plan").expect("usage mounted");
+    app.press_key("ctrl+shift+s").expect("open Settings");
+    app.wait_for("/settings/general").expect("settings route");
+    app.press_key("c").expect("type c while Settings is open");
+    app.press_key("ctrl+shift+c").expect("inspect usage calls");
+    assert!(app.screen().shows("No background summary"));
+    assert_eq!(app.screen().count("role:dialog[Usage]"), Ok(0));
+}
+
+#[test]
+fn refreshing_limits_updates_the_countdown_without_a_config_change() {
+    let mut app = start(DESKTOP);
+    app.wait_for("Weekly plan").expect("connected");
+    app.press("role:button[personal]").expect("expand limit");
+    app.wait_for("resets in 1d 0h").expect("initial clock");
+    app.press_key("ctrl+shift+a")
+        .expect("advance clock two hours");
+    app.press("label:Refresh limits").expect("refresh limits");
+    app.wait_for("resets in 22h 0m").expect("updated countdown");
+}
+
+#[test]
+fn a_failed_manual_refresh_reports_the_error_beside_the_previous_totals() {
+    for rolls_window in [false, true] {
+        let mut app = start(DESKTOP);
+        app.wait_for("Weekly plan").expect("connected");
+        app.press("Cost").expect("request cost");
+        app.wait_for("$3.50").expect("initial cost");
+        if rolls_window {
+            app.press_key("ctrl+shift+y")
+                .expect("advance the report window");
+        }
+        app.press("label:Refresh usage").expect("refresh usage");
+        app.wait_for("This environment could not report usage.")
+            .expect("refresh failed");
+        assert!(
+            app.screen().shows("$3.50"),
+            "the answered figures remain visible"
+        );
+        assert!(app.screen().shows("Showing saved totals."));
+    }
+}
+
+#[test]
+fn usage_hides_session_only_providers() {
+    let mut app = start(DESKTOP);
+    app.wait_for("Weekly plan").expect("connected");
+    app.press("Cost").expect("cost report");
+    app.wait_for("1,236 sessions · API estimate")
+        .expect("both providers contribute sessions");
+    assert!(!app.screen().shows("Claude Code · 2 sessions"));
+    app.hover("label:Daily cost").expect("inspect chart");
+    app.wait_for("Codex · $0.00").expect("chart breakdown");
+    assert!(!app.screen().shows("Claude Code · $0.00"));
+}
+
+#[test]
+fn usage_sorts_cost_ties_by_tokens() {
+    let mut app = start(DESKTOP);
+    app.wait_for("Weekly plan").expect("connected");
+    app.press("Cost").expect("cost report");
+    app.wait_for("z-more").expect("unpriced models");
+    let screen = app.screen().texts().join(" | ");
+    let more = screen.find("z-more").expect("higher-token model");
+    let fewer = screen.find("a-fewer").expect("lower-token model");
+    assert!(
+        more < fewer,
+        "cost ties should show higher-token models first"
+    );
+}
+
+#[test]
+fn changed_prices_and_aliases_rescan_only_the_affected_environment() {
+    let mut app = mixed(DESKTOP);
+    app.wait_for("Both machines paired").expect("paired");
+    app.press("Cost").expect("read both reports");
+    app.wait_for("Fake host: This environment could not report usage.")
+        .expect("reports settled");
+    app.press_key("ctrl+shift+o")
+        .expect("inspect initial reads");
+    assert!(app.screen().shows("Home 2, Work 2, no rates refreshed"));
+    for expected in [
+        "Home 4, Work 2, no rates refreshed",
+        "Home 6, Work 2, no rates refreshed",
+        "Home 6, Work 2, no rates refreshed",
+    ] {
+        app.press_key("ctrl+shift+p")
+            .expect("publish settings snapshot");
+        app.press_key("ctrl+shift+o")
+            .expect("inspect updated reads");
+        assert!(
+            app.screen().shows(expected),
+            "expected {expected}, screen: {:?}",
+            app.screen().texts()
+        );
+    }
+}
+
+#[test]
+fn clearing_mixed_cells_writes_empty_alias_and_optional_rates() {
+    let mut app = mixed(DESKTOP);
+    app.wait_for("Both machines paired").expect("paired");
+    app.press_key("ctrl+shift+r")
+        .expect("enable aliases on Work");
+    app.wait_for("Work upgraded").expect("alias capability");
+    open_prices(&mut app);
+    app.press("role:button[mapped]").expect("edit alias");
+    app.type_text("label:Map to", "x")
+        .expect("edit mixed alias");
+    app.press_key("Backspace").expect("clear mixed alias");
+    app.press("role:button[Save]").expect("save cleared alias");
+    app.wait_for("role:button[cached]")
+        .expect("save closes row");
+    app.press("role:button[cached]").expect("edit cache prices");
+    for selector in ["label:Cache read", "label:Cache write"] {
+        app.type_text(selector, "9").expect("edit mixed rate");
+        app.press_key("Backspace").expect("clear mixed rate");
+    }
+    app.press("role:button[Save]").expect("save cleared rates");
+    app.wait_for("role:button[cached]")
+        .expect("save closes row");
+    app.press_key("ctrl+shift+m").expect("inspect mutations");
+    app.wait_for("Mixed alias and both optional rates cleared")
+        .expect("exact patches");
 }

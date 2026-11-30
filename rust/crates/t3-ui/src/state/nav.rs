@@ -55,22 +55,10 @@ pub fn next_stack(current: &[Route], route: Route) -> Vec<Route> {
             let base = Route::Thread(key.clone());
             vec![Route::Home, base, route]
         }
-        Route::Usage => {
+        Route::Usage | Route::Settings(_) => {
             let mut stack: Vec<_> = current
                 .iter()
-                .take_while(|entry| **entry != Route::Usage)
-                .cloned()
-                .collect();
-            if stack.is_empty() {
-                stack.push(Route::Home);
-            }
-            stack.push(route);
-            stack
-        }
-        Route::Settings(_) => {
-            let mut stack: Vec<Route> = current
-                .iter()
-                .take_while(|r| !matches!(r, Route::Settings(_)))
+                .take_while(|r| !matches!(r, Route::Usage | Route::Settings(_)))
                 .cloned()
                 .collect();
             if stack.is_empty() {

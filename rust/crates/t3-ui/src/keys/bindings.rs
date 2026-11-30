@@ -604,7 +604,6 @@ pub fn install_shell_commands(keys: Keybindings, panels: Panels, nav: Navigator)
         }),
     );
     let palette = crate::screens::palette::palette_controller();
-    let close_usage = crate::screens::usage::close_action(nav);
     keys.register(
         Scope {
             when: Rc::new(move |event| !nav.top().is_standalone() && !event.inside_confirmation),
@@ -621,14 +620,6 @@ pub fn install_shell_commands(keys: Keybindings, panels: Panels, nav: Navigator)
                 palette.close();
                 nav.open(Route::Usage);
             }
-            true
-        })
-        .command("navigation.back", move |event| {
-            if nav.top() != Route::Usage {
-                return false;
-            }
-            event.claim();
-            close_usage();
             true
         }),
     );

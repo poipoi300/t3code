@@ -20,7 +20,7 @@ pub(super) fn dialog_for<P: Platform + Clone + 'static>(
     initial_selection: Signal<Option<BTreeSet<String>>>,
     open: Signal<bool>,
     initial: Signal<String>,
-    refresh: Signal<u64>,
+    refresh: Signal<BTreeMap<EnvironmentId, u64>>,
 ) -> AnyElement {
     region(
         move || open.get(),
@@ -185,7 +185,7 @@ struct EditorState {
     edit: Signal<Option<String>>,
     busy: Signal<bool>,
     messages: Signal<Vec<String>>,
-    refresh: Signal<u64>,
+    refresh: Signal<BTreeMap<EnvironmentId, u64>>,
 }
 impl EditorState {
     fn open(&self, model: String) {
@@ -198,6 +198,7 @@ fn price_field(
     placeholder: String,
     label: String,
     locked: impl Fn() -> bool + 'static,
+    touched: Option<Signal<bool>>,
 ) -> AnyElement {
     region(locked, move |locked| {
         if locked {
@@ -210,6 +211,11 @@ fn price_field(
                 InputSize::Default,
                 || {},
             )
+            .on_change(move |_: &str| {
+                if let Some(touched) = touched {
+                    touched.set(true);
+                }
+            })
             .into_element()
         }
     })
@@ -246,6 +252,7 @@ fn editor<P: Platform + Clone + 'static>(
             _ => String::new(),
         })
     });
+    let touched = std::array::from_fn::<_, 5, _>(|_| signal(false));
     let original = stored(originals);
     let keys = stored(keys.clone());
     let retry = signal(BTreeSet::<EnvironmentId>::new());
@@ -257,7 +264,13 @@ fn editor<P: Platform + Clone + 'static>(
     if existing {
         body = body.child(text(initial.clone()));
     } else {
-        body = body.child(price_field(name, String::new(), t("Model ID"), locked));
+        body = body.child(price_field(
+            name,
+            String::new(),
+            t("Model ID"),
+            locked,
+            None,
+        ));
     }
     for (i, key) in ["Input", "Output", "Cache read", "Cache write", "Map to"]
         .into_iter()
@@ -281,17 +294,18 @@ fn editor<P: Platform + Clone + 'static>(
             }),
             t(key),
             locked,
+            Some(touched[i]),
         ));
     }
     let draft = computed(move || {
         let original = original.get();
         let field = |i: usize| {
             let value = fields[i].get();
-            let previous = match &original[i] {
-                PriceCell::Value(v) => v.as_str(),
-                _ => "",
+            let changed = match &original[i] {
+                PriceCell::Value(previous) => previous != &value,
+                PriceCell::Mixed | PriceCell::Unavailable => touched[i].get(),
             };
-            (previous != value).then_some(value)
+            changed.then_some(value)
         };
         PriceEdit {
             model: name.get().trim().to_owned(),
@@ -363,7 +377,7 @@ fn editor<P: Platform + Clone + 'static>(
             writes.push(async move {
                 let result = match plan {
                     Err(e) => Err(e),
-                    Ok(p) if p.is_empty() => Ok(()),
+                    Ok(p) if p.is_empty() => Ok(false),
                     Ok(p) => {
                         let scope = settings.scope_view(
                             SettingsPage::Chat,
@@ -376,7 +390,7 @@ fn editor<P: Platform + Clone + 'static>(
                         if outcome.failed || outcome.saved_environments.is_empty() {
                             Err("Could not save. Try again.".to_owned())
                         } else {
-                            Ok(())
+                            Ok(true)
                         }
                     }
                 };
@@ -391,7 +405,11 @@ fn editor<P: Platform + Clone + 'static>(
             let mut status = outcomes.get();
             while let Some((id, label, result)) = writes.next().await {
                 match result {
-                    Ok(()) => {
+                    Ok(written) => {
+                        if written {
+                            refresh
+                                .update(|versions| *versions.entry(id.clone()).or_default() += 1);
+                        }
                         status.insert(id, format!("{label}: {}", t("Saved")));
                     }
                     Err(error) => {
@@ -411,7 +429,6 @@ fn editor<P: Platform + Clone + 'static>(
             outcomes.replace(status);
             busy.set(false);
             if success {
-                refresh.update(|r| *r += 1);
                 edit.set(None);
             }
         });

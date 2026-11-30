@@ -2,7 +2,11 @@
 
 use nsh_core::prelude::*;
 
-use crate::theme::{metrics, palette};
+use crate::{
+    keys::bindings::Keybindings,
+    theme::{metrics, palette},
+};
+use std::{cell::Cell, rc::Rc};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum InputSize {
@@ -57,7 +61,7 @@ fn field(
             InputSize::Lg => m.control_lg,
         })
     };
-    nsh_base::input()
+    let input = nsh_base::input()
         .masked(masked)
         .disabled(disabled)
         .value(move || value.get())
@@ -79,7 +83,26 @@ fn field(
         })
         .text_size(move || px(metrics().text))
         .text_color(move || palette().foreground)
-        .focus_visible(|s| s.ring(px(2.0)).ring_inset().ring_color(palette().ring))
+        .focus_visible(|s| s.ring(px(2.0)).ring_inset().ring_color(palette().ring));
+    let Some(keys) = use_context::<Keybindings>() else {
+        return input;
+    };
+    let focused = Rc::new(Cell::new(false));
+    let blur = {
+        let focused = focused.clone();
+        move || {
+            if focused.replace(false) {
+                keys.context.set("editableFocus", false);
+            }
+        }
+    };
+    cleanup(blur.clone());
+    input
+        .on_focus(move || {
+            focused.set(true);
+            keys.context.set("editableFocus", true);
+        })
+        .on_blur(blur)
 }
 
 pub(crate) fn escape_input(

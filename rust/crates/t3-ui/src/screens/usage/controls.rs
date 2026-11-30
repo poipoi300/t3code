@@ -215,6 +215,7 @@ pub(super) fn limits_refresh<P: Platform + Clone + 'static>(
     client: &ClientRuntime<P>,
     selected: Memo<Vec<UsageTarget>>,
     visible: Memo<bool>,
+    now: Signal<u64>,
 ) -> LimitsButton {
     let targets = computed(move || {
         selected.with(|targets| {
@@ -242,12 +243,14 @@ pub(super) fn limits_refresh<P: Platform + Clone + 'static>(
             return;
         }
         pending.update(|n| *n += 1);
+        let clock = client.clone();
         owner.spawn(async move {
             for result in futures::future::join_all(reads).await {
                 if let Err(error) = result {
                     log::warn!("Could not refresh usage limits: {error}");
                 }
             }
+            now.set(clock.usage_clock_ms());
             pending.update(|n| *n -= 1);
         });
     });

@@ -6,6 +6,7 @@ mod prices;
 mod window;
 use crate::{
     i18n::{Value, t, tr},
+    keys::bindings::{Keybindings, Scope},
     runtime::{
         rt,
         tasks::{TaskOwner, watch},
@@ -13,7 +14,7 @@ use crate::{
     screens::settings::shell::region,
     state::{
         layout::layout_class,
-        nav::{Navigator, navigator},
+        nav::{Navigator, Route, navigator},
         url::UrlState,
     },
     theme::tw,
@@ -33,13 +34,45 @@ use t3_client::{
     composition::{ClientRuntime, usage::UsageTarget},
     platform::Platform,
     services::usage::{
-        limits::{Limits, limits},
+        limits::{Limits, WindowKey, limits},
         overview::{PROVIDERS, Report, merge},
     },
-    types::{EnvironmentId, QueryState},
+    types::{EnvironmentId, Generation, QueryState},
 };
-use t3_contracts::usage::{UsageSummary, UsageSummaryInput};
+use t3_contracts::{
+    server::ServerConfig,
+    usage::{UsageSummary, UsageSummaryInput},
+};
 type Reports = BTreeMap<EnvironmentId, QueryState<Rc<UsageSummary>>>;
+/// Config snapshots can change for unrelated settings while a report is in flight.
+#[derive(Clone)]
+struct ReadTarget {
+    id: EnvironmentId,
+    generation: Generation,
+    config: Option<Rc<ServerConfig>>,
+}
+impl PartialEq for ReadTarget {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.generation == other.generation
+            && match (&self.config, &other.config) {
+                (Some(a), Some(b)) => {
+                    a.settings.usage_model_filter == b.settings.usage_model_filter
+                        && a.settings.usage_price_overrides == b.settings.usage_price_overrides
+                        && a.settings.usage_model_aliases == b.settings.usage_model_aliases
+                }
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+struct ReportTask {
+    target: ReadTarget,
+    window: UsageSummaryInput,
+    task: Spawned<()>,
+}
+
 #[derive(Clone, Copy)]
 struct Page {
     metric: Signal<&'static str>,
@@ -49,6 +82,7 @@ struct Page {
     model: Signal<Option<(&'static str, String)>>,
     by_time: Signal<bool>,
     refresh: Signal<u64>,
+    price_refresh: Signal<BTreeMap<EnvironmentId, u64>>,
 }
 impl Page {
     fn new() -> Self {
@@ -60,16 +94,22 @@ impl Page {
             model: signal(None),
             by_time: signal(false),
             refresh: signal(0),
+            price_refresh: signal(BTreeMap::new()),
         }
     }
 }
 pub fn screen() -> AnyElement {
     rt().backend().client().as_ref().map_or_else(
-        || modal(text(t("Connect an environment to see limits.")).into_element()),
+        || {
+            modal(
+                text(t("Connect an environment to see limits.")).into_element(),
+                || true,
+            )
+        },
         screen_for,
     )
 }
-pub(crate) fn close_action(nav: Navigator) -> impl Fn() + Copy {
+fn close_action(nav: Navigator) -> impl Fn() + Copy {
     let urls = use_context::<UrlState>();
     move || {
         if let Some(urls) = urls {
@@ -79,7 +119,7 @@ pub(crate) fn close_action(nav: Navigator) -> impl Fn() + Copy {
         }
     }
 }
-fn modal(body: AnyElement) -> AnyElement {
+fn modal(body: AnyElement, can_close: impl Fn() -> bool + Copy + 'static) -> AnyElement {
     let panel = view()
         .app_class(tw("relative flex size-full min-h-0 min-w-0 flex-col overflow-hidden bg-background text-foreground sm:max-h-[60rem] sm:max-w-[80rem] sm:rounded-2xl sm:border"))
         .child(body);
@@ -89,7 +129,29 @@ fn modal(body: AnyElement) -> AnyElement {
             "flex size-full items-center justify-center sm:p-6 lg:p-10",
         ))
         .child(panel);
-    let close = close_action(navigator());
+    let nav = navigator();
+    let close = close_action(nav);
+    if let Some(keys) = use_context::<Keybindings>() {
+        keys.register(
+            Scope {
+                when: Rc::new(move |event| {
+                    nav.top() == Route::Usage && !event.inside_confirmation && can_close()
+                }),
+                context: Rc::new(move || keys.context.read().with("usagePageOpen", true)),
+                ..Default::default()
+            }
+            .command("navigation.back", move |event| {
+                event.claim();
+                close();
+                true
+            }),
+        );
+    }
+    let close = move || {
+        if can_close() {
+            close();
+        }
+    };
     let backdrop = view()
         .app_class(tw("absolute inset-0 bg-background/60"))
         .on_press(close);
@@ -138,25 +200,31 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
         selected.with(|all| {
             all.iter()
                 .filter(|t| t.connected && t.diagnostics)
-                .map(|t| {
-                    (
-                        t.id.clone(),
-                        t.generation,
-                        t.config
-                            .as_ref()
-                            .and_then(|c| c.settings.usage_model_filter.clone()),
-                    )
+                .map(|t| ReadTarget {
+                    id: t.id.clone(),
+                    generation: t.generation,
+                    config: t.config.clone(),
                 })
                 .collect::<Vec<_>>()
         })
     });
     let reports = signal(Reports::new());
-    let runtime = client.clone();
-    let limits_tab = computed(move || page.metric.get() == "limits");
-    let limit_refresh = controls::limits_refresh(client, selected, limits_tab);
-    let handled = stored(0u64);
-    let pending = signal(0_usize);
+    let pending = signal(BTreeSet::<EnvironmentId>::new());
     let active_read = signal(None);
+    let limits_tab = computed(move || page.metric.get() == "limits");
+    let limits_now = signal(client.usage_clock_ms());
+    let clock = client.clone();
+    effect(move || {
+        if limits_tab.get() {
+            limits_now.set(clock.usage_clock_ms());
+        }
+    });
+    let limit_refresh = controls::limits_refresh(client, selected, limits_tab, limits_now);
+    let runtime = client.clone();
+    let read_owner = Owner::current();
+    let tasks = stored(BTreeMap::<EnvironmentId, ReportTask>::new());
+    let handled = stored(0u64);
+    let handled_prices = stored(BTreeMap::new());
     effect(move || {
         let use_limits = limits_tab.get();
         let reads = reads.get();
@@ -164,37 +232,84 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
         let refresh = page.refresh.get();
         let manual = refresh != handled.get();
         handled.replace(refresh);
+        let price_refresh = page.price_refresh.get();
+        let refreshed_prices = handled_prices.replace(price_refresh.clone());
         let selection = (reads.clone(), input.clone());
-        let keep =
-            !use_limits && active_read.with_untracked(|old| old.as_ref() == Some(&selection));
+        let manually_refreshed = manual
+            || active_read.with_untracked(|active| {
+                active
+                    .as_ref()
+                    .is_some_and(|(previous, manual)| *manual && previous == &selection)
+            });
         batch(|| {
-            if !keep {
-                reports.set(Reports::new());
-            }
-            active_read.set((!use_limits).then_some(selection));
-            pending.set(if use_limits { 0 } else { reads.len() });
-        });
-        if use_limits {
-            return;
-        }
-        for (id, _, _) in reads {
-            let mut stream = runtime.usage_report(&id, input.clone(), manual);
-            watch(async move {
-                while let Some(mut state) = stream.next().await {
+            active_read.set((!use_limits).then_some((selection, manually_refreshed)));
+            let mut previous = tasks.replace(BTreeMap::new());
+            let mut next = BTreeMap::new();
+            for target in reads.into_iter().filter(|_| !use_limits) {
+                let id = target.id.clone();
+                let refresh = manual || price_refresh.get(&id) != refreshed_prices.get(&id);
+                let mut keep = false;
+                if let Some(old) = previous.remove(&id) {
+                    keep = old.target == target && old.window == input;
+                    if keep && !refresh {
+                        next.insert(id, old);
+                        continue;
+                    }
+                    old.task.cancel();
+                }
+                if !keep {
                     reports.update(|reports| {
-                        if keep && state.value.is_none() && state.error.is_none() {
-                            state.value = reports.get(&id).and_then(|old| old.value.clone());
-                            state.loading = true;
-                        }
-                        reports.insert(id.clone(), state);
+                        reports.remove(&id);
                     });
                 }
-                pending.update(|count| *count -= 1);
-            });
-        }
+                pending.update(|ids| {
+                    ids.insert(id.clone());
+                });
+                let mut stream = runtime.usage_report(&id, input.clone(), refresh);
+                let task_id = id.clone();
+                let task = read_owner.run(|| {
+                    watch(async move {
+                        while let Some(mut state) = stream.next().await {
+                            reports.update(|reports| {
+                                if keep && state.value.is_none() {
+                                    state.value =
+                                        reports.get(&task_id).and_then(|old| old.value.clone());
+                                    state.loading = state.error.is_none();
+                                }
+                                reports.insert(task_id.clone(), state);
+                            });
+                        }
+                        pending.update(|ids| {
+                            ids.remove(&task_id);
+                        });
+                    })
+                });
+                next.insert(
+                    id,
+                    ReportTask {
+                        target,
+                        window: input.clone(),
+                        task,
+                    },
+                );
+            }
+            for (id, old) in previous {
+                old.task.cancel();
+                reports.update(|reports| {
+                    reports.remove(&id);
+                });
+                pending.update(|ids| {
+                    ids.remove(&id);
+                });
+            }
+            tasks.replace(next);
+        });
     });
     let prices = signal(false);
-    preferences::shortcuts(page, prices);
+    let nav = navigator();
+    let palette = crate::screens::palette::palette_controller();
+    let can_close = move || !prices.get() && page.model.with(Option::is_none) && !palette.is_open();
+    preferences::shortcuts(page, move || nav.top() == Route::Usage && can_close());
     let price_model = signal(String::new());
     let on_price = move |model: String| {
         page.model.set(None);
@@ -284,7 +399,7 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
                     },
                     ButtonVariant::Ghost,
                     ButtonSize::IconSm,
-                    move || reads.with(Vec::is_empty) || pending.get() != 0,
+                    move || reads.with(Vec::is_empty) || !pending.with(BTreeSet::is_empty),
                     move || page.refresh.update(|n| *n += 1),
                 ));
             }
@@ -295,7 +410,7 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
                 },
                 ButtonVariant::Ghost,
                 ButtonSize::IconSm,
-                || false,
+                move || !can_close(),
                 close,
             ))
         },
@@ -303,7 +418,11 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
     let runtime = client.clone();
     let status_targets = computed(move || {
         let selection = (reads.get(), period.get());
-        let current = active_read.with(|request| request.as_ref() == Some(&selection));
+        let current = active_read.with(|request| {
+            request
+                .as_ref()
+                .is_some_and(|(active, _)| active == &selection)
+        });
         selected.with(|all| {
             reports.with(|reports| {
                 all.iter()
@@ -335,9 +454,12 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
             last_report.replace(Some((scope, answer.clone())));
             return Some(answer);
         }
-        current
-            .iter()
-            .any(ReportTarget::pending)
+        let keep_after_failure = active_read.with(|active| {
+            active
+                .as_ref()
+                .is_some_and(|((_, input), manual)| *manual && input == &window)
+        }) && current.iter().any(|report| report.failed);
+        (keep_after_failure || current.iter().any(ReportTarget::pending))
             .then(|| {
                 last_report.with(|previous| {
                     previous
@@ -348,11 +470,10 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
             })
             .flatten()
     });
-    let clock = client.clone();
     let limit_data = computed(move || {
         limits_tab
             .get()
-            .then(|| selected.with(|all| limits(all, &page.hidden.get(), clock.usage_clock_ms())))
+            .then(|| selected.with(|all| limits(all, &page.hidden.get(), limits_now.get())))
     });
     let sharing = computed(move || {
         !limits_tab.get()
@@ -369,6 +490,7 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
                     })
             })
     });
+    let expanded_limits = signal(BTreeSet::new());
     let content = region(
         move || {
             let metric = page.metric.get();
@@ -405,7 +527,9 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
                     })
                     .into_element();
                 }
-                UsageContent::Limits(limits) => return limit_view(&runtime, limits),
+                UsageContent::Limits(limits) => {
+                    return limit_view(&runtime, limits, expanded_limits);
+                }
                 UsageContent::Reports {
                     targets,
                     hidden,
@@ -438,6 +562,15 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
                         status
                     }));
                 }
+            }
+            let kept_window = shown
+                .as_ref()
+                .is_some_and(|(_, window)| *window != period.get_untracked());
+            if all
+                .iter()
+                .any(|target| target.failed && (target.value.is_some() || kept_window))
+            {
+                body = body.child(text(t("Showing saved totals.")));
             }
             let dimmed = all.iter().any(ReportTarget::pending);
             if let Some((reports, window)) = shown {
@@ -516,7 +649,7 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
         page.selected,
         prices,
         price_model,
-        page.refresh,
+        page.price_refresh,
     );
     modal(
         view()
@@ -531,6 +664,7 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
             .child(detail)
             .child(price_dialog)
             .into_element(),
+        can_close,
     )
 }
 fn metric_hourly(input: &UsageSummaryInput) -> bool {
@@ -583,6 +717,7 @@ fn answered(all: &[ReportTarget]) -> Vec<Report<'_>> {
 fn limit_view<P: Platform + Clone + 'static>(
     client: &ClientRuntime<P>,
     data: Limits,
+    expanded: Signal<BTreeSet<(WindowKey, String)>>,
 ) -> AnyElement {
     let mut body = view().app_class(tw("flex flex-col gap-3"));
     if data.windows.is_empty() && data.links.is_empty() && data.notices.is_empty() {
@@ -620,9 +755,10 @@ fn limit_view<P: Platform + Clone + 'static>(
         }
         card = card.child(segments);
         for member in w.accounts {
-            let expanded = signal(false);
+            let key = (w.key.clone(), member.key.clone());
+            let toggle = key.clone();
             let details = region(
-                move || expanded.get(),
+                move || expanded.with(|open| open.contains(&key)),
                 move |open| {
                     open.then(|| {
                         view()
@@ -689,7 +825,13 @@ fn limit_view<P: Platform + Clone + 'static>(
                             ButtonVariant::Ghost,
                             ButtonSize::Xs,
                             || false,
-                            move || expanded.update(|v| *v = !*v),
+                            move || {
+                                expanded.update(|open| {
+                                    if !open.remove(&toggle) {
+                                        open.insert(toggle.clone());
+                                    }
+                                });
+                            },
                         ))
                         .child(text(format!(
                             "{}%",
