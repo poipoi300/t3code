@@ -571,8 +571,11 @@ where
                     resource.cancel();
                     refresh = true;
                 }
-                if !same_session && !fresh_mount && connection.session.is_some() {
-                    resource.invalidate();
+                if !same_session && !fresh_mount {
+                    resource.clear_error();
+                    if connection.session.is_some() {
+                        resource.invalidate();
+                    }
                 }
                 if first {
                     refresh = !fresh_mount || resource.needs_refresh(platform.monotonic_ms());

@@ -351,6 +351,11 @@ impl<T> Resource<T> {
             inner.completed = false;
         });
     }
+    pub(super) fn clear_error(&self) {
+        if self.inner.borrow().state.error.is_some() {
+            self.change(|inner| inner.state.error = None);
+        }
+    }
     pub fn cancel(&self) {
         let active = {
             let mut inner = self.inner.borrow_mut();

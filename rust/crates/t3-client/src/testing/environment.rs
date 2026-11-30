@@ -86,6 +86,7 @@ struct State {
     script: BTreeMap<String, VecDeque<ScriptedReply>>,
     calls: Vec<(String, Value)>,
     deferred_reads: BTreeMap<StorageKey, DeferredRead>,
+    deferred_socket: Option<oneshot::Receiver<()>>,
     terminal_streams: BTreeMap<TerminalStream, VecDeque<mpsc::UnboundedReceiver<Value>>>,
     sequence: u64,
     signed_in: bool,
@@ -231,6 +232,13 @@ impl FakeEnvironment {
             .borrow_mut()
             .deferred_reads
             .insert(key, receive);
+        send
+    }
+
+    /// Holds the next WebSocket handshake until the test releases it.
+    pub fn defer_socket(&self) -> oneshot::Sender<()> {
+        let (send, receive) = oneshot::channel();
+        self.server.state.borrow_mut().deferred_socket = Some(receive);
         send
     }
 
@@ -549,6 +557,10 @@ impl Platform for EnvironmentPlatform {
     fn websocket(&self, request: SocketRequest) -> HostFuture<'_, Box<dyn WebSocket>> {
         let server = self.server_for(&request.url);
         async move {
+            let deferred = server.state.borrow_mut().deferred_socket.take();
+            if let Some(deferred) = deferred {
+                deferred.await.map_err(|_| PlatformError::Cancelled)?;
+            }
             let (to_server, server_incoming) = mpsc::unbounded::<Frame>();
             let (server_outgoing, from_server) = mpsc::unbounded::<Frame>();
             let handler = FakeHandler {
