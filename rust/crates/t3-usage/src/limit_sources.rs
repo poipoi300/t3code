@@ -168,7 +168,7 @@ impl UsageLimitSources {
             {
                 Ok(Ok(accounts)) => snapshot["accounts"] = serde_json::to_value(accounts)?,
                 Ok(Err(error)) => {
-                    tracing::debug!("usage limit source read failed");
+                    t3_contracts::log::debug!("usage limit source read failed");
                     snapshot["error"] = json!(detail(error));
                 }
                 Err(_) => snapshot["error"] = json!(STALLED),

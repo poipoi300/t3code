@@ -206,7 +206,7 @@ impl DesktopBrowserChannel {
                 .map_err(|_| Error::Timeout("desktop IPC".into()))
                 .and_then(|result| result)
         {
-            tracing::warn!(error = %error.loggable(),"desktop browser command failed");
+            t3_contracts::log::warn!(error = error.loggable(), "desktop browser command failed");
         }
     }
     pub async fn turn(&self, thread: &str, active: bool) {

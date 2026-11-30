@@ -11,6 +11,12 @@ use t3_contracts::keybindings::{
 };
 
 pub use t3_contracts::server::ServerConfigIssue as ConfigIssue;
+/// A built-in default keybinding's key or command, as a log value: both come from the built-in
+/// default list that `sync_defaults_inner` merges in, never from the user's file.
+fn default_loggable(text: &str) -> t3_contracts::log_safe::LogText {
+    t3_contracts::log_safe::LogText::new(text.to_owned())
+}
+
 fn malformed(message: String) -> ConfigIssue {
     use t3_contracts::{
         base_schemas::TrimmedNonEmptyString,
@@ -436,7 +442,11 @@ impl KeybindingsService {
                 continue;
             }
             if custom.iter().any(|c| context(c, default)) {
-                tracing::warn!(key = %default.key.0, command = %default.command.0, "skipping default keybinding due to shortcut conflict");
+                t3_contracts::log::warn!(
+                    key = default_loggable(&default.key.0),
+                    command = default_loggable(&default.command.0),
+                    "skipping default keybinding due to shortcut conflict"
+                );
                 continue;
             }
             missing.push(default.clone());
@@ -492,7 +502,7 @@ impl KeybindingsService {
         });
         raw.push(serde_json::to_value(rule)?);
         if raw.len() > MAX_KEYBINDINGS_COUNT {
-            tracing::warn!(
+            t3_contracts::log::warn!(
                 max_entries = MAX_KEYBINDINGS_COUNT,
                 "truncating keybindings config to max entries"
             );

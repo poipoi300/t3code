@@ -85,7 +85,10 @@ impl Created {
                 .delete_local_branch(launch_branch.unwrap_or(&self.branch), true)
                 .await
         {
-            tracing::warn!(error = %error.loggable(), "failed to delete an abandoned thread worktree branch");
+            t3_contracts::log::warn!(
+                error = error.loggable(),
+                "failed to delete an abandoned thread worktree branch"
+            );
         }
         removed
     }
@@ -129,7 +132,11 @@ fn repository_changed(detail: &str) -> Error {
 fn git_failure(operation: &'static str) -> impl Fn(t3_git::GitError) -> Error {
     // Git's own text can carry stderr, argv and URLs; the run's failure item gets a fixed text.
     move |error| {
-        tracing::warn!(error = %error.loggable(), operation, "thread launch git operation failed");
+        t3_contracts::log::warn!(
+            error = error.loggable(),
+            operation = operation,
+            "thread launch git operation failed"
+        );
         failure(operation, "Git could not complete the requested operation.")
     }
 }
@@ -675,7 +682,10 @@ impl Inner {
         // operation, before setup or a turn can write there. If it cannot be recorded, it is
         // removed rather than left unbound.
         if let Err(error) = self.late()?.orchestration.trust_repository(&path).await {
-            tracing::warn!(error = %error.loggable(), "could not record a new launch worktree's repository");
+            t3_contracts::log::warn!(
+                error = error.loggable(),
+                "could not record a new launch worktree's repository"
+            );
             let workspace = Workspace {
                 cwd: path.clone(),
                 branch: Some(branch.clone()),

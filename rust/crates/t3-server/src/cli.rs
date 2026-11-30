@@ -824,8 +824,8 @@ pub async fn run(invocation: Invocation) -> Result<(), CliError> {
             // server: the TypeScript server drops what it cannot write to stdout and serves on
             // (`apps/server/src/bin.ts`).
             if let Err(error) = write_startup_output(&output, dev_pairing.as_deref()) {
-                tracing::warn!(
-                    error = %error.loggable(),
+                t3_contracts::log::warn!(
+                    error = error.loggable(),
                     "the access details could not be written to stdout; the server keeps running"
                 );
             }

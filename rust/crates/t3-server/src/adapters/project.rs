@@ -194,7 +194,7 @@ impl ProjectAdapter {
         let project = match self.service.bootstrap(input).await {
             Ok((project, _)) => project,
             Err(ProjectError::Invalid(_)) => {
-                tracing::warn!("Skipped bootstrap project");
+                t3_contracts::log::warn!("Skipped bootstrap project");
                 return Ok(BootstrapTargets::default());
             }
             Err(error) => return Err(crate::Error::Service(error.to_string())),
@@ -218,8 +218,8 @@ impl ProjectAdapter {
             })
             .map(|shell| shell.id);
         if thread.is_none() {
-            tracing::warn!(
-                project = %project.id.0,
+            t3_contracts::log::warn!(
+                project = &project.id,
                 "Failed to launch bootstrap thread: thread launch is not available on this server"
             );
         }

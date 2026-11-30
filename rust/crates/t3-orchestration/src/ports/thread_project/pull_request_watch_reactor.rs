@@ -96,6 +96,16 @@ impl WatchLife {
         self.head_sha = head;
         self.reads += 1;
     }
+    /// [`Self::ended`] as a log value: ids, a pull request reference and counters (the TypeScript
+    /// reactor logs the same fields).
+    fn ended_loggable(
+        &self,
+        reason: &'static str,
+        now: i64,
+        booted: i64,
+    ) -> t3_contracts::log_safe::LogText {
+        t3_contracts::log_safe::LogText::new(self.ended(reason, now, booted).to_string())
+    }
     fn ended(&self, reason: &str, now: i64, booted: i64) -> Value {
         let minutes = |ms: i64| (ms.max(0) + 30_000) / 60_000;
         let quiet = now - self.pushed_at;
@@ -287,11 +297,11 @@ impl PullRequestWatchReactor {
                     _ = cadence.tick() => {
                         if let Err(error) = reactor.sweep().await
                             && !matches!(error, Error::Cancelled) {
-                            tracing::warn!("pull request watch sweep failed: {}", error.loggable());
+                            t3_contracts::log::warn!(error = error.loggable(), "pull request watch sweep failed");
                         }
                         if let Err(error) = reactor.scope.run(reactor.follow_changes()).await
                             && !matches!(error, Error::Cancelled) {
-                            tracing::warn!("pull request watch feeds failed: {}", error.loggable());
+                            t3_contracts::log::warn!(error = error.loggable(), "pull request watch feeds failed");
                         }
                     },
                 }
@@ -340,7 +350,10 @@ impl PullRequestWatchReactor {
                 Ok(changes) => changes,
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(error) => {
-                    tracing::warn!("pull request watch feed unavailable: {}", error.loggable());
+                    t3_contracts::log::warn!(
+                        error = error.loggable(),
+                        "pull request watch feed unavailable"
+                    );
                     continue;
                 }
             };
@@ -372,7 +385,7 @@ impl PullRequestWatchReactor {
                             };
                             if let Err(error) = result {
                                 if matches!(error, Error::Cancelled) { break; }
-                                tracing::warn!("pull request watch change read failed: {}", error.loggable());
+                                t3_contracts::log::warn!(error = error.loggable(), "pull request watch change read failed");
                             }
                         }
                     }
@@ -451,7 +464,10 @@ impl PullRequestWatchReactor {
                         if matches!(error, Error::Cancelled) {
                             return Err(error);
                         }
-                        tracing::warn!("pull request watch stop failed: {}", error.loggable());
+                        t3_contracts::log::warn!(
+                            error = error.loggable(),
+                            "pull request watch stop failed"
+                        );
                     } else {
                         let reason = if target
                             .link
@@ -482,13 +498,13 @@ impl PullRequestWatchReactor {
                 .collect();
             for key in stale {
                 if let Some(life) = cache.lives.remove(&key) {
-                    tracing::info!(
-                        "pull request watch ended: {}",
-                        life.ended(
+                    t3_contracts::log::info!(
+                        ended = life.ended_loggable(
                             "stopped",
                             date_ms(&self.services.clock.now().0).unwrap_or_default(),
                             self.booted_at
-                        )
+                        ),
+                        "pull request watch ended"
                     );
                 }
             }
@@ -535,7 +551,7 @@ impl PullRequestWatchReactor {
                             Ok(host) => host,
                             Err(Error::PullRequestHost(PullRequestHostError::RateLimited { .. })) => return Ok(Vec::new()),
                             Err(Error::Cancelled) => return Err(Error::Cancelled),
-                            Err(error) => { tracing::warn!("pull request watch fingerprint failed: {}", error.loggable()); None },
+                            Err(error) => { t3_contracts::log::warn!(error = error.loggable(), "pull request watch fingerprint failed"); None },
                         };
                         if changed && let Some(host) = &host {
                             let previous = reactor.cache.lock().await.reads.get(&group.key).cloned();
@@ -556,11 +572,14 @@ impl PullRequestWatchReactor {
                 Ok(Ok(wakes)) => held.extend(wakes),
                 Ok(Err(Error::Cancelled)) => return Err(Error::Cancelled),
                 Ok(Err(error)) => {
-                    tracing::warn!("pull request watch check failed: {}", error.loggable())
+                    t3_contracts::log::warn!(
+                        error = error.loggable(),
+                        "pull request watch check failed"
+                    )
                 }
-                Err(error) => tracing::error!(
-                    "pull request watch task failed: {}",
-                    crate::error::task_failure(&error)
+                Err(error) => t3_contracts::log::error!(
+                    error = crate::error::task_failure(&error),
+                    "pull request watch task failed"
                 ),
             }
         }
@@ -576,7 +595,7 @@ impl PullRequestWatchReactor {
             .or_insert_with(|| WatchLife::new(target))
             .wakes += 1;
     }
-    async fn end(&self, target: &Target, reason: &str) {
+    async fn end(&self, target: &Target, reason: &'static str) {
         let life = self
             .cache
             .lock()
@@ -584,13 +603,13 @@ impl PullRequestWatchReactor {
             .lives
             .remove(&life_key(target))
             .unwrap_or_else(|| WatchLife::new(target));
-        tracing::info!(
-            "pull request watch ended: {}",
-            life.ended(
+        t3_contracts::log::info!(
+            ended = life.ended_loggable(
                 reason,
                 date_ms(&self.services.clock.now().0).unwrap_or_default(),
                 self.booted_at
-            )
+            ),
+            "pull request watch ended"
         );
     }
     async fn invalidate(&self, target: &Target, notify: bool) -> Result<()> {
@@ -645,7 +664,10 @@ impl PullRequestWatchReactor {
                     return Err(error);
                 }
                 landed = false;
-                tracing::warn!("pull request watch ending failed: {}", error.loggable());
+                t3_contracts::log::warn!(
+                    error = error.loggable(),
+                    "pull request watch ending failed"
+                );
             }
         }
         if landed {
@@ -733,7 +755,10 @@ impl PullRequestWatchReactor {
                         if matches!(error, Error::Cancelled) {
                             return Err(error);
                         }
-                        tracing::warn!("pull request watch stop failed: {}", error.loggable());
+                        t3_contracts::log::warn!(
+                            error = error.loggable(),
+                            "pull request watch stop failed"
+                        );
                     } else {
                         self.end(&target, "merged").await;
                     }
@@ -824,7 +849,10 @@ impl PullRequestWatchReactor {
                     if matches!(error, Error::Cancelled) {
                         return Err(error);
                     }
-                    tracing::warn!("pull request watch update failed: {}", error.loggable());
+                    t3_contracts::log::warn!(
+                        error = error.loggable(),
+                        "pull request watch update failed"
+                    );
                 }
             } else {
                 let wake = pull_request_watch_message(
@@ -869,9 +897,9 @@ impl PullRequestWatchReactor {
             other => {
                 self.cache.lock().await.tails.remove(key);
                 if let Err(error) = other {
-                    tracing::warn!(
-                        "pull request watch comment pagination failed: {}",
-                        error.loggable()
+                    t3_contracts::log::warn!(
+                        error = error.loggable(),
+                        "pull request watch comment pagination failed"
                     );
                 }
                 Ok(None)
@@ -1058,7 +1086,10 @@ impl PullRequestWatchReactor {
                         return Err(error);
                     }
                     self.cache.lock().await.reads.remove(&item.key);
-                    tracing::warn!("pull request watch update failed: {}", error.loggable());
+                    t3_contracts::log::warn!(
+                        error = error.loggable(),
+                        "pull request watch update failed"
+                    );
                 } else {
                     self.woke(&item.target).await;
                     if let Some(reason) = item.reason {

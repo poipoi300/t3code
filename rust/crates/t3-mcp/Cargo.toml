@@ -36,7 +36,6 @@ tokio = { version = "1", features = ["io-util", "sync", "time", "rt", "macros"] 
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 percent-encoding = "2"
-tracing = "0.1"
 tokio-util = "0.7"
 uuid = { version = "1", features = ["v4"] }
 

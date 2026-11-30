@@ -1605,11 +1605,15 @@ fn degradations_name_the_subsystem_and_the_kind_of_failure() {
         vec![
             crate::Degradation {
                 subsystem: "reader connections",
-                cause: "reader connection is not in WAL mode".into()
+                cause: t3_contracts::log_safe::LogText::from_static(
+                    "reader connection is not in WAL mode"
+                )
             },
             crate::Degradation {
                 subsystem: "checkpoint worker",
-                cause: "I/O error (permission denied)".into()
+                cause: t3_contracts::log_safe::LogText::from_static(
+                    "I/O error (permission denied)"
+                )
             },
         ]
     );

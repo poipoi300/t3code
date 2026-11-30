@@ -141,7 +141,10 @@ impl McpSessions {
             (Some(shell), Some(bound)) => match bound.settings.snapshot().await {
                 Ok(settings) => agent_access(&settings, &shell.project_id.0),
                 Err(error) => {
-                    tracing::warn!(error = %error.loggable(), "Could not resolve agent access; withholding browser and device tools.");
+                    t3_contracts::log::warn!(
+                        error = error.loggable(),
+                        "Could not resolve agent access; withholding browser and device tools."
+                    );
                     (false, false)
                 }
             },
@@ -273,7 +276,7 @@ struct Published {
 impl Drop for Published {
     fn drop(&mut self) {
         if let Err(error) = self.credentials.release_runtime(&self.owner) {
-            tracing::warn!(error = %error.loggable(), "MCP credential release failed");
+            t3_contracts::log::warn!(error = error.loggable(), "MCP credential release failed");
         }
     }
 }

@@ -83,6 +83,35 @@ pub enum EnvironmentInternalErrorReason {
     InternalError,
 }
 
+/// The variant's name, as the server's 500 log line prints it.
+impl crate::log_safe::LogTag for EnvironmentInternalErrorReason {
+    fn log_tag(&self) -> &'static str {
+        match self {
+            Self::BootstrapValidationFailed => "BootstrapValidationFailed",
+            Self::BrowserSessionIssuanceFailed => "BrowserSessionIssuanceFailed",
+            Self::BrowserSessionCookieFailed => "BrowserSessionCookieFailed",
+            Self::AccessTokenIssuanceFailed => "AccessTokenIssuanceFailed",
+            Self::WebsocketTicketIssuanceFailed => "WebsocketTicketIssuanceFailed",
+            Self::PairingCredentialIssuanceFailed => "PairingCredentialIssuanceFailed",
+            Self::PairingLinksLoadFailed => "PairingLinksLoadFailed",
+            Self::PairingLinkRevokeFailed => "PairingLinkRevokeFailed",
+            Self::ClientSessionsLoadFailed => "ClientSessionsLoadFailed",
+            Self::ClientSessionRevokeFailed => "ClientSessionRevokeFailed",
+            Self::ConnectDeviceApproveFailed => "ConnectDeviceApproveFailed",
+            Self::ConnectDeviceRevokeFailed => "ConnectDeviceRevokeFailed",
+            Self::ProjectSnapshotFailed => "ProjectSnapshotFailed",
+            Self::ProjectMutationFailed => "ProjectMutationFailed",
+            Self::OrchestrationSnapshotFailed => "OrchestrationSnapshotFailed",
+            Self::OrchestrationThreadSnapshotFailed => "OrchestrationThreadSnapshotFailed",
+            Self::OrchestrationThreadBoundedSnapshotFailed => {
+                "OrchestrationThreadBoundedSnapshotFailed"
+            }
+            Self::OrchestrationThreadHistoryFailed => "OrchestrationThreadHistoryFailed",
+            Self::InternalError => "InternalError",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EnvironmentResourceNotFoundReason {
     #[serde(rename = "thread_not_found")]

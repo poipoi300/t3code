@@ -366,7 +366,11 @@ impl ProjectService {
                 json!({"projectSettingsOverrides":{input.project_id.0.clone():null}}),
             )?;
             if let Err(error) = self.0.services.settings.update(&patch).await {
-                tracing::warn!(project_id = ?input.project_id.0, error = %error.loggable(), "Failed to clear settings overrides for deleted project.");
+                t3_contracts::log::warn!(
+                    project_id = &input.project_id,
+                    error = error.loggable(),
+                    "Failed to clear settings overrides for deleted project."
+                );
             }
         }
         self.enrichment()

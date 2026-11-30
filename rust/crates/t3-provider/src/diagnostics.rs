@@ -1,4 +1,10 @@
-use crate::sensitive::{Sensitive, ServiceError};
+use crate::sensitive::ServiceError;
+
+/// The error's own sentence as a log value: `ServiceError` carries no data, so its `Display` is
+/// one of the literals in its `#[error(..)]` attributes.
+fn category_loggable(error: ServiceError) -> t3_contracts::log_safe::LogText {
+    t3_contracts::log_safe::LogText::new(error.to_string())
+}
 
 #[track_caller]
 pub(crate) fn failure<E: 'static>(
@@ -20,7 +26,16 @@ fn record<E: 'static>(
     source_line: u32,
 ) -> ServiceError {
     let source_kind = cause_kind(&cause);
-    tracing::warn!(operation, source_line, source_kind, category = %error, cause_type = std::any::type_name::<E>(), cause = ?Sensitive::new(cause), "Provider operation failed");
+    t3_contracts::log::warn!(
+        operation = operation,
+        source_line = source_line,
+        source_kind = source_kind,
+        category = category_loggable(error),
+        cause_type = std::any::type_name::<E>(),
+        // The cause can carry a token or a URL: it is named by `source_kind` and `cause_type` only.
+        cause = "[REDACTED]",
+        "Provider operation failed"
+    );
     error
 }
 #[track_caller]

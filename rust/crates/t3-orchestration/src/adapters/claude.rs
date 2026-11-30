@@ -52,7 +52,11 @@ const CLAUDE_ROOT_REFUSAL: &str =
 
 /// `ClaudeMcpRegistrationTimeoutError`: the open fails with the phase that timed out.
 fn mcp_registration_timeout(thread: &ThreadId, phase: &'static str) -> ProviderError {
-    tracing::warn!(thread = ?thread, phase, "orchestration-v2.claude-mcp-registration-timeout");
+    t3_contracts::log::warn!(
+        thread = thread,
+        phase = phase,
+        "orchestration-v2.claude-mcp-registration-timeout"
+    );
     operation(
         ProviderOperation::Open,
         if phase == "initialize" {
@@ -2641,7 +2645,11 @@ impl ClaudeSessionRuntime {
                 },
             };
             if !failed.is_empty() {
-                tracing::warn!(thread = ?input.thread_id, servers = failed.len(), "orchestration-v2.claude-mcp-servers-unavailable");
+                t3_contracts::log::warn!(
+                    thread = &input.thread_id,
+                    servers = failed.len(),
+                    "orchestration-v2.claude-mcp-servers-unavailable"
+                );
             }
             Ok(())
         };

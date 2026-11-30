@@ -209,7 +209,7 @@ pub mod editors {
             .await
             .map(|_| ())
             .map_err(|error| {
-                tracing::warn!(kind = error_kind(&error), "could not start the editor");
+                t3_contracts::log::warn!(kind = error_kind(&error), "could not start the editor");
                 t3_host::Error::Io
             })
         }

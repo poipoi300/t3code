@@ -121,7 +121,10 @@ async fn authenticate(
             Some(_) if token.is_empty() => "missing_bearer_token",
             Some(_) => "unknown_or_expired_token",
         };
-        tracing::warn!(reason, "rejected MCP request with an unusable credential");
+        t3_contracts::log::warn!(
+            reason = reason,
+            "rejected MCP request with an unusable credential"
+        );
         let provider_token = !token.is_empty() && !token.contains('.');
         let mut challenge = "Bearer".to_owned();
         if auth.clients.is_some() && !provider_token {

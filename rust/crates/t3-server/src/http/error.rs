@@ -7,6 +7,7 @@ use axum::{
 use serde_json::Value;
 use std::hash::{BuildHasher, Hasher};
 use t3_auth::Error;
+use t3_contracts::log_safe::LogTag as _;
 use t3_contracts::log_safe::{LogError as _, LogSafe};
 use t3_contracts::{
     base_schemas::TrimmedNonEmptyString,
@@ -42,15 +43,15 @@ impl ApiError {
     pub fn internal_because(reason: Internal, cause: Option<&dyn LogSafe>) -> Self {
         let trace_id = trace_id();
         match cause {
-            Some(cause) => tracing::error!(
-                ?reason,
-                trace_id = %trace_id.0,
-                cause = %cause,
+            Some(cause) => t3_contracts::log::error!(
+                reason = reason.log_tag(),
+                trace_id = trace_id_loggable(&trace_id),
+                cause = cause,
                 "environment api operation failed"
             ),
-            None => tracing::error!(
-                ?reason,
-                trace_id = %trace_id.0,
+            None => t3_contracts::log::error!(
+                reason = reason.log_tag(),
+                trace_id = trace_id_loggable(&trace_id),
                 "environment api operation failed"
             ),
         }
@@ -181,6 +182,11 @@ pub fn no_store(response: &mut Response) {
 }
 
 /// A 32-hex-digit identifier; the Rust server has no tracing span to take it from.
+/// The trace id as a log value: 32 hex digits this server generated a moment ago.
+fn trace_id_loggable(id: &TrimmedNonEmptyString) -> t3_contracts::log_safe::LogText {
+    t3_contracts::log_safe::LogText::new(id.0.clone())
+}
+
 pub fn trace_id() -> TrimmedNonEmptyString {
     let state = std::collections::hash_map::RandomState::new();
     let part = |salt: u8| {

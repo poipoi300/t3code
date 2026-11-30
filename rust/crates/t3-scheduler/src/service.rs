@@ -189,7 +189,10 @@ impl ScheduledTaskService {
             }),
         };
         if let Err(error) = service.recover().await {
-            tracing::warn!(error = %error.loggable(), "Could not reset interrupted schedule task runs");
+            t3_contracts::log::warn!(
+                error = error.loggable(),
+                "Could not reset interrupted schedule task runs"
+            );
         }
         Ok(service)
     }
@@ -784,11 +787,14 @@ async fn run_due(inner: Arc<Inner>) -> Result<()> {
             )
             .await
             {
-                tracing::warn!(error = %error.loggable(),"Could not reschedule missed task");
+                t3_contracts::log::warn!(
+                    error = error.loggable(),
+                    "Could not reschedule missed task"
+                );
             }
         } else {
             if let Err(error) = run_task(inner.clone(), task, Trigger::Scheduled, None).await {
-                tracing::warn!(error = %error.loggable(),"Scheduled task run failed");
+                t3_contracts::log::warn!(error = error.loggable(), "Scheduled task run failed");
             }
         }
     }
@@ -884,7 +890,11 @@ impl Drop for RunGuard {
                 for attempt in 0..3 {
                     match clear_interrupted(&inner, id.clone(), started.clone()).await {
                         Ok(()) => break,
-                        Err(error) => tracing::warn!(error = %error.loggable(), attempt, "Could not clear interrupted scheduled task run"),
+                        Err(error) => t3_contracts::log::warn!(
+                            error = error.loggable(),
+                            attempt = attempt,
+                            "Could not clear interrupted scheduled task run"
+                        ),
                     }
                 }
             });
@@ -932,7 +942,10 @@ pub(crate) async fn run_task(
     if let Some(started) = interrupted
         && let Err(error) = clear_interrupted(&inner, id.clone(), started).await
     {
-        tracing::warn!(error = %error.loggable(), "Scheduled task cleanup is still pending");
+        t3_contracts::log::warn!(
+            error = error.loggable(),
+            "Scheduled task cleanup is still pending"
+        );
         return Err(Error::AlreadyRunning(id));
     }
     let now = inner.clock.now();
@@ -1077,7 +1090,7 @@ pub(crate) async fn run_task(
             })
             .await
         {
-            tracing::warn!(error = %error.loggable(),"Could not bind scheduled task to its first thread");
+            t3_contracts::log::warn!(error = error.loggable(), "Could not bind scheduled task to its first thread");
         }
     }
     let dispatch_failed = result.is_err();
@@ -1131,7 +1144,10 @@ pub(crate) async fn run_task(
                 .unwrap_or(true)
             && let Err(error) = delete_thread_tasks(&inner, receipt.thread_id.0.clone()).await
         {
-            tracing::warn!(error = %error.loggable(),"Could not clean up scheduled tasks for a deleted thread");
+            t3_contracts::log::warn!(
+                error = error.loggable(),
+                "Could not clean up scheduled tasks for a deleted thread"
+            );
         }
         let follow = inner.clone();
         let start = started;

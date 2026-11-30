@@ -233,7 +233,10 @@ impl EffectWorker {
 
     async fn daemon_delay(&self, max_titles: Option<i64>) -> Duration {
         self.wake_delay(max_titles).await.unwrap_or_else(|error| {
-            tracing::warn!("effect worker deadline read failed: {}", error.loggable());
+            t3_contracts::log::warn!(
+                error = error.loggable(),
+                "effect worker deadline read failed"
+            );
             self.0.options.liveness_poll_interval
         })
     }
@@ -302,12 +305,12 @@ impl EffectWorker {
             .transaction(move |tx| outbox::claim_next_reporting(tx, &options, &now))
             .await?;
         for skipped in claim.undecodable {
-            tracing::error!(
-                "effect worker could not decode claimed effect {} ({}) for {:?}: {}",
-                skipped.effect_id,
-                skipped.effect_type,
-                skipped.thread_id,
-                skipped.summary
+            t3_contracts::log::error!(
+                effect_id = outbox::effect_id_loggable(&skipped.effect_id),
+                effect_type = skipped.effect_type,
+                thread = &skipped.thread_id,
+                summary = &skipped.summary,
+                "effect worker could not decode claimed effect"
             );
         }
         let row = claim.effect;
@@ -406,10 +409,10 @@ impl EffectWorker {
                         hook = self.0.executor.failed(row.clone(), &error, will_retry) => hook,
                     };
                     if let Err(hook_error) = hook {
-                        tracing::error!(
-                            "effect worker failure handler failed for {}: {}",
-                            row.id,
-                            hook_error.loggable()
+                        t3_contracts::log::error!(
+                            effect_id = outbox::effect_id_loggable(&row.id),
+                            error = hook_error.loggable(),
+                            "effect worker failure handler failed"
                         );
                     }
                 }

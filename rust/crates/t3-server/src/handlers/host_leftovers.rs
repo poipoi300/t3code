@@ -160,7 +160,7 @@ mod peer_links {
                     .to_owned(),
             ),
             Error::Storage => {
-                tracing::warn!("peer link storage failed");
+                t3_contracts::log::warn!("peer link storage failed");
                 (
                     Reason::Storage,
                     "Linked environments could not be read or saved here. The server log has details."
@@ -273,7 +273,7 @@ mod agent_sessions {
         registry::{Failure, HandlerRegistry, ServerDefect},
     };
     use std::sync::Arc;
-    use t3_contracts::{agent_sessions::*, base_schemas::ProjectId, rpc::*};
+    use t3_contracts::{agent_sessions::*, base_schemas::ProjectId, log_safe::LogTag as _, rpc::*};
     use t3_project::Error;
 
     fn scan_error(error: &Error) -> Option<AgentSessionScanError> {
@@ -289,7 +289,7 @@ mod agent_sessions {
             | Error::Orchestration(_) => AgentSessionScanOperation::ReadProjects,
             _ => return None,
         };
-        tracing::warn!(?operation, "agent session scan failed");
+        t3_contracts::log::warn!(operation = operation.log_tag(), "agent session scan failed");
         Some(AgentSessionScanError {
             _tag: AgentSessionScanErrorTag::Error,
             operation,
@@ -318,7 +318,7 @@ mod agent_sessions {
                             WsAgentSessionsScanError::AgentSessionScanError(Box::new(typed)),
                         ),
                         None => {
-                            tracing::warn!("agent session scan failed");
+                            t3_contracts::log::warn!("agent session scan failed");
                             defect()
                         }
                     })
@@ -357,7 +357,7 @@ mod agent_sessions {
                                 WsAgentSessionsImportError::AgentSessionScanError(Box::new(typed)),
                             ),
                             None => {
-                                tracing::warn!("agent session import failed");
+                                t3_contracts::log::warn!("agent session import failed");
                                 defect()
                             }
                         },

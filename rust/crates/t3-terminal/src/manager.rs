@@ -377,10 +377,16 @@ impl TerminalManager {
                     })
                     .await;
                     if let Err(error) = &result {
-                        tracing::error!(error = %t3_contracts::log_safe::task_failure(error.is_panic()), "terminal worker panicked");
+                        t3_contracts::log::error!(
+                            error = t3_contracts::log_safe::task_failure(error.is_panic()),
+                            "terminal worker panicked"
+                        );
                     }
                     if let Ok(Err(error)) = &result {
-                        tracing::warn!(error = %error.loggable(),"terminal background worker failed");
+                        t3_contracts::log::warn!(
+                            error = error.loggable(),
+                            "terminal background worker failed"
+                        );
                     }
                     if !persistence {
                         failures = if matches!(result, Ok(Ok(()))) {
@@ -752,7 +758,7 @@ impl TerminalManager {
         .await
         .is_err()
         {
-            tracing::warn!("terminal shutdown drain reached its deadline");
+            t3_contracts::log::warn!("terminal shutdown drain reached its deadline");
         }
         if let Some(e) = readers.1 {
             return Err(e);
@@ -1462,7 +1468,10 @@ impl Inner {
         let table = match process_table() {
             Ok(table) => table,
             Err(error) => {
-                tracing::warn!(error = %error.loggable(),"idle terminal inspection failed");
+                t3_contracts::log::warn!(
+                    error = error.loggable(),
+                    "idle terminal inspection failed"
+                );
                 return Ok(());
             }
         };
@@ -1578,7 +1587,10 @@ fn warn_persist(result: Result<(), TerminalError>) -> bool {
     match result {
         Ok(()) => true,
         Err(error) => {
-            tracing::warn!(error = %error.loggable(),"failed to persist terminal history");
+            t3_contracts::log::warn!(
+                error = error.loggable(),
+                "failed to persist terminal history"
+            );
             false
         }
     }

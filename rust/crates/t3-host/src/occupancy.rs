@@ -46,6 +46,12 @@ pub fn printable(text: &str) -> String {
         .collect()
 }
 
+/// [`printable`] as a log value: a kernel process name or a path on this machine's own file system
+/// (the operator needs it, and the cleanup report shows it too), control characters escaped.
+pub fn printed_loggable(text: &str) -> t3_contracts::log_safe::LogText {
+    t3_contracts::log_safe::LogText::new(printable(text))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Occupant {
     pub pid: u32,
@@ -53,6 +59,13 @@ pub struct Occupant {
     pub name: String,
     pub hold: Hold,
     pub path: PathBuf,
+}
+
+impl Occupant {
+    /// [`Display`](fmt::Display) as a log value: the process id and name and the path it holds.
+    pub fn loggable(&self) -> t3_contracts::log_safe::LogText {
+        t3_contracts::log_safe::LogText::new(self.to_string())
+    }
 }
 
 /// The full detail: for the server's log, not for clients (the process and the paths are the

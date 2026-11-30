@@ -96,7 +96,10 @@ impl LocalServices {
         match themes.start().await {
             Ok(watcher) => watchers.push(Box::new(watcher)),
             Err(error) => {
-                tracing::warn!(error = %error.loggable(), "could not watch environment themes")
+                t3_contracts::log::warn!(
+                    error = error.loggable(),
+                    "could not watch environment themes"
+                )
             }
         }
         let immutable_assets = load_immutable_assets(config.static_dir.as_deref()).await;

@@ -330,7 +330,7 @@ impl PreviewService {
                 });
             }
             BrowserEvent::Diagnostic { message } => {
-                tracing::warn!(length = message.len(), "preview driver diagnostic")
+                t3_contracts::log::warn!(length = message.len(), "preview driver diagnostic")
             }
         }
     }

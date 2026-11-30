@@ -79,12 +79,18 @@ struct Inner {
     checkpoint_cause: Option<String>,
 }
 
+/// A recorded cause as a log value: a `String` the database built from `Error::loggable()` or the
+/// I/O kind when the fallback happened, never SQLite's or the file system's own message.
+fn cause_loggable(cause: &str) -> t3_contracts::log_safe::LogText {
+    t3_contracts::log_safe::LogText::new(cause.to_owned())
+}
+
 /// A fallback the database chose when it opened, in a form a log line may carry: the subsystem
 /// and the failure's kind or SQLite result code, never the message the warnings quote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Degradation {
     pub subsystem: &'static str,
-    pub cause: String,
+    pub cause: t3_contracts::log_safe::LogText,
 }
 
 #[derive(Clone)]
@@ -222,7 +228,7 @@ impl Database {
         if let Some(cause) = &self.0.reader_cause {
             found.push(Degradation {
                 subsystem: "reader connections",
-                cause: cause.clone(),
+                cause: cause_loggable(cause),
             });
         }
         let checkpoint = self.0.checkpoint_cause.clone().or_else(|| {
@@ -234,7 +240,7 @@ impl Database {
         if let Some(cause) = checkpoint {
             found.push(Degradation {
                 subsystem: "checkpoint worker",
-                cause,
+                cause: cause_loggable(&cause),
             });
         }
         found

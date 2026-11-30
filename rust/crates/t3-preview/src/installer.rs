@@ -409,7 +409,11 @@ fn prune_versions(root: &Path, current: &str) -> Result<()> {
             continue;
         }
         if let Err(error) = std::fs::remove_dir_all(entry.path()) {
-            tracing::warn!(error = %error.loggable(),%name,"Could not remove an old preview browser");
+            t3_contracts::log::warn!(
+                error = error.loggable(),
+                path = entry.path().display(),
+                "Could not remove an old preview browser"
+            );
         }
     }
     Ok(())

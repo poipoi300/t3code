@@ -88,7 +88,10 @@ impl ProjectSetupAdapter {
             })
             .await?;
         if let RunScriptResult::Started(started) = result {
-            tracing::debug!(terminal = %started.terminal_id, "project setup script started");
+            t3_contracts::log::debug!(
+                terminal = terminal_loggable(&started.terminal_id),
+                "project setup script started"
+            );
         }
         Ok(())
     }
@@ -107,7 +110,10 @@ impl t3_forge::review_host::ReviewSetup for WorktreeSetup {
         worktree: &Path,
     ) -> Result<(), t3_git::GitError> {
         if let Err(error) = self.0.run_for_worktree(cwd, thread_id, worktree).await {
-            tracing::warn!(error = %error.loggable(), "GitManager.preparePullRequestThread setup script failed");
+            t3_contracts::log::warn!(
+                error = error.loggable(),
+                "GitManager.preparePullRequestThread setup script failed"
+            );
         }
         Ok(())
     }
@@ -132,4 +138,10 @@ impl t3_git::WorktreeHost for SetupWorktreeHost {
     ) -> Result<(), t3_git::GitError> {
         t3_forge::review_host::ReviewSetup::setup(&self.setup, cwd, thread_id, worktree).await
     }
+}
+
+/// A terminal id as a log value: the id the terminal manager assigned when it started the setup
+/// script.
+fn terminal_loggable(id: &str) -> t3_contracts::log_safe::LogText {
+    t3_contracts::log_safe::LogText::new(id.to_owned())
 }

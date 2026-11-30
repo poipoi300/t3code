@@ -540,7 +540,7 @@ async fn export_signals(protocol: &str) {
             async {
                 nested_span("disabled");
             },
-            tracing::Span::none(),
+            t3_telemetry::rpc::RequestSpan::none(),
         )
         .await;
         let span = t3_telemetry::rpc::request_span("server.probe");

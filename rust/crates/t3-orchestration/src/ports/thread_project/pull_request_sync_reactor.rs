@@ -79,6 +79,13 @@ pub struct PullRequestSyncReactor {
     tasks: TaskTracker,
     started: Mutex<bool>,
 }
+/// The group key as a log value: the pull request host, owner and repository the user linked. Not
+/// secret, but a private repository's or an internal forge host's name reaches OTLP logs; the
+/// TypeScript reactor logs the same `key` field (parity, the coordinator's decision).
+fn key_loggable(key: &str) -> t3_contracts::log_safe::LogText {
+    t3_contracts::log_safe::LogText::new(key.to_owned())
+}
+
 fn key(key: &ThreadPullRequestKey) -> String {
     format!("{}/{}#{}", key.host.0, key.repository.0, key.number)
 }
@@ -239,7 +246,10 @@ impl PullRequestSyncReactor {
                 let context = work.clone();
                 async move {
                     if let Err(error) = context.synchronize(all).await {
-                        tracing::warn!("pull request sync sweep failed: {}", error.loggable());
+                        t3_contracts::log::warn!(
+                            error = error.loggable(),
+                            "pull request sync sweep failed"
+                        );
                     }
                 }
             },
@@ -292,7 +302,7 @@ impl PullRequestSyncReactor {
                         Err(tokio::sync::broadcast::error::RecvError::Closed)=>break,
                     }
                 };
-                if let Err(error)=result {if matches!(error,Error::Cancelled){break;}tracing::warn!("pull request sync event failed: {}", error.loggable());}
+                if let Err(error)=result {if matches!(error,Error::Cancelled){break;}t3_contracts::log::warn!(error = error.loggable(), "pull request sync event failed");}
             }
         });
         Ok(())
@@ -427,7 +437,7 @@ impl PullRequestSyncReactor {
                     )?;
                     if let Err(error) = self.context.services.commands.dispatch(serde_json::from_value(json!({"type":"thread.pull-request.link","commandId":format!("server:pr-created-link:{}:{item}:{}",id.0,key(&created)),"threadId":id,"host":created.host,"repository":created.repository,"number":created.number,"url":url,"source":"created"}))?).await {
                         if matches!(error,Error::Cancelled) {return Err(error);}
-                        tracing::warn!("linking created pull request failed: {}", error.loggable());
+                        t3_contracts::log::warn!(error = error.loggable(), "linking created pull request failed");
                     }
                 }
                 if observation.pushes {
@@ -447,7 +457,7 @@ impl PullRequestSyncReactor {
                         });
                     if answered && let Err(error) = self.context.services.commands.dispatch(serde_json::from_value(json!({"type":"thread.pull-request-watch.checks-reopen","commandId":format!("server:pr-push-checks:{}:{item}",id.0),"threadId":id}))?).await {
                             if matches!(error,Error::Cancelled) {return Err(error);}
-                            tracing::warn!("reopening watch checks failed: {}", error.loggable());
+                            t3_contracts::log::warn!(error = error.loggable(), "reopening watch checks failed");
                     }
                 }
                 if observation.closes {
@@ -596,9 +606,10 @@ impl Context {
                                 let pause = state.pauses.entry(host.clone()).or_default();
                                 *pause = (*pause).max(at);
                             }
-                            tracing::warn!(
-                                "pull request sync skipped: {key}: {}",
-                                error.loggable()
+                            t3_contracts::log::warn!(
+                                key = key_loggable(key),
+                                error = error.loggable(),
+                                "pull request sync skipped"
                             );
                         }
                         Ok(())
@@ -758,9 +769,9 @@ impl Context {
                     return Err(error);
                 }
                 self.state.lock().await.retry_stacks.insert(key.into());
-                tracing::warn!(
-                    "pull request sync persistence skipped: {}",
-                    error.loggable()
+                t3_contracts::log::warn!(
+                    error = error.loggable(),
+                    "pull request sync persistence skipped"
                 );
             }
         }

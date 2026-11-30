@@ -745,7 +745,7 @@ pub async fn read_provider_limits(
     {
         Ok(Ok(l)) => Ok(l),
         _ => {
-            tracing::warn!("Provider usage limit probe failed");
+            t3_contracts::log::warn!("Provider usage limit probe failed");
             unavailable(
                 checked_at,
                 "probeFailed",

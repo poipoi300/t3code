@@ -121,7 +121,10 @@ impl DeviceAdapter {
         tokio::spawn(async move {
             while status.changed().await.is_ok() {
                 if let Some(error) = status.borrow_and_update().as_ref() {
-                    tracing::warn!(error = %error.loggable(), "device host reconciliation failed");
+                    t3_contracts::log::warn!(
+                        error = error.loggable(),
+                        "device host reconciliation failed"
+                    );
                 }
             }
         });

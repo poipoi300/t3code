@@ -148,7 +148,7 @@ impl UsageService {
                     Ok(value) => value,
                     Err(error) => {
                         if error.kind() != std::io::ErrorKind::NotFound {
-                            tracing::warn!("Usage scan cache could not be read");
+                            t3_contracts::log::warn!("Usage scan cache could not be read");
                         }
                         continue;
                     }
@@ -257,7 +257,10 @@ impl UsageService {
                         Ok(())
                     })
                 {
-                    tracing::warn!(error = %error.loggable(), "Usage rates cache write failed");
+                    t3_contracts::log::warn!(
+                        error = error.loggable(),
+                        "Usage rates cache write failed"
+                    );
                 }
             })
             .await
@@ -269,7 +272,7 @@ impl UsageService {
         if !state.rates.is_empty() {
             state.rates_status = "cached".into();
         }
-        tracing::warn!("Usage rate fetch failed");
+        t3_contracts::log::warn!("Usage rate fetch failed");
         Ok(())
     }
     pub async fn refresh_rates(&self) -> Result<UsagePricing, Error> {
@@ -352,7 +355,7 @@ impl UsageService {
                         Ok(crate::sources::MuseHome::Pending) => None,
                         Ok(crate::sources::MuseHome::Unavailable) => continue,
                         Err(_) => {
-                            tracing::warn!("Muse usage home discovery failed");
+                            t3_contracts::log::warn!("Muse usage home discovery failed");
                             continue;
                         }
                     }
@@ -447,7 +450,9 @@ impl UsageService {
                         .provider_probe
                         .codex_tiers(&requests)
                         .await
-                        .inspect_err(|_| tracing::warn!("Codex usage tier recovery failed"))
+                        .inspect_err(|_| {
+                            t3_contracts::log::warn!("Codex usage tier recovery failed")
+                        })
                 {
                     let correct = |r: &mut UsageRecord| {
                         if let Some(turn) = &r.unresolved_service_tier_turn_id
@@ -897,7 +902,7 @@ fn scan(
             }
         }
         if failed > 0 {
-            tracing::warn!(paths = failed, "Usage input paths could not be read");
+            t3_contracts::log::warn!(paths = failed, "Usage input paths could not be read");
             result.status = Some("partial".into());
             result.message = Some(format!(
                 "{failed} transcript path(s) could not be read; usage may be incomplete."
@@ -1140,7 +1145,7 @@ fn persist(
     if let Err(error) = atomic_write(&config.state_dir.join(SCAN_CACHE_FILE_NAME), |w| {
         write_scan_cache(w, &state.cache, extra)
     }) {
-        tracing::warn!(error = %error.loggable(), "Usage scan cache write failed");
+        t3_contracts::log::warn!(error = error.loggable(), "Usage scan cache write failed");
         return false;
     }
     if !cleaned.swap(true, Ordering::Relaxed) {
@@ -1214,7 +1219,10 @@ fn host_identity(config: &ServiceConfig) -> String {
         }
     })();
     if let Err(error) = publish {
-        tracing::warn!(error = %error.loggable(), "Usage host identity could not be saved");
+        t3_contracts::log::warn!(
+            error = error.loggable(),
+            "Usage host identity could not be saved"
+        );
     }
     fs::read_to_string(path)
         .ok()
@@ -1230,7 +1238,7 @@ fn volume_id(path: &Path) -> Option<String> {
     let id = result
         .inspect_err(|_| {
             if path.exists() {
-                tracing::warn!("Usage source volume identity unavailable");
+                t3_contracts::log::warn!("Usage source volume identity unavailable");
             }
         })
         .ok()?;

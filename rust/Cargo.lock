@@ -5472,6 +5472,7 @@ version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tracing",
  "url",
 ]
 
@@ -5669,7 +5670,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tower",
- "tracing",
  "uuid",
 ]
 
@@ -5783,7 +5783,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
- "tracing",
  "url",
  "uuid",
  "winapi-util",
@@ -5940,7 +5939,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
- "tracing",
  "tz-rs",
  "url",
  "uuid",
@@ -6088,7 +6086,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
  "win32job",
 ]
 
@@ -6157,7 +6154,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
  "url",
  "uuid",
  "zstd",

@@ -1,7 +1,7 @@
 use crate::{
     Error, Result,
     background::Clock,
-    occupancy::{ProcessInspector, printable, scan_of, system_inspector},
+    occupancy::{ProcessInspector, printable, printed_loggable, scan_of, system_inspector},
     tree_removal::{RemoveError, TreeIdentity, remove_tree},
     worktrees::validate_cleanup_worktree,
 };
@@ -120,12 +120,19 @@ async fn refuse_occupied(host: &dyn CleanupHost, path: &Path) -> Result<()> {
     let scan = tokio::time::timeout(host.process_scan_deadline(), scan)
         .await
         .map_err(|_| {
-            tracing::warn!(path = %path.display(), "cleanup kept a checkout: the process scan timed out");
+            t3_contracts::log::warn!(
+                path = path.display(),
+                "cleanup kept a checkout: the process scan timed out"
+            );
             Error::Refused("running processes could not be inspected in time")
         })?
         .map_err(|_| Error::Service)?;
     let scan = scan.map_err(|error| {
-        tracing::warn!(path = %path.display(), error = %error.loggable(), "cleanup kept a checkout: the process scan failed");
+        t3_contracts::log::warn!(
+            path = path.display(),
+            error = error.loggable(),
+            "cleanup kept a checkout: the process scan failed"
+        );
         Error::Refused("running processes could not be inspected")
     })?;
     let own_user: Vec<String> = scan
@@ -135,21 +142,21 @@ async fn refuse_occupied(host: &dyn CleanupHost, path: &Path) -> Result<()> {
         .collect();
     match scan.occupant {
         None => {
-            tracing::info!(
-                path = %path.display(),
+            t3_contracts::log::info!(
+                path = path.display(),
                 skipped = scan.skipped,
-                skipped_own_user = ?own_user,
+                skipped_own_user = printed_loggable(&own_user.join(", ")),
                 namespaces = scan.namespaces,
                 "no running process uses the checkout"
             );
             Ok(())
         }
         Some(occupant) => {
-            tracing::info!(
-                path = %path.display(),
+            t3_contracts::log::info!(
+                path = path.display(),
                 pid = occupant.pid,
-                name = %printable(&occupant.name),
-                occupant = %occupant,
+                name = printed_loggable(&occupant.name),
+                occupant = occupant.loggable(),
                 skipped = scan.skipped,
                 "cleanup kept a checkout: a running process is using it"
             );
@@ -157,9 +164,9 @@ async fn refuse_occupied(host: &dyn CleanupHost, path: &Path) -> Result<()> {
         }
     }?;
     if let Some(mount) = scan.mounted_inside {
-        tracing::info!(
-            path = %path.display(),
-            mount = %printable(&mount.to_string_lossy()),
+        t3_contracts::log::info!(
+            path = path.display(),
+            mount = printed_loggable(&mount.to_string_lossy()),
             "cleanup kept a checkout: a filesystem is mounted inside it"
         );
         return Err(Error::MountedInside(mount));
@@ -200,10 +207,10 @@ fn mounted_reason(checkout: &Path, mount: &Path) -> String {
 fn walk_stop(checkout: &Path, error: RemoveError) -> Error {
     match error {
         RemoveError::Mounted { path, removed } => {
-            tracing::warn!(
-                path = %checkout.display(),
-                mount = %printable(&path.to_string_lossy()),
-                removed,
+            t3_contracts::log::warn!(
+                path = checkout.display(),
+                mount = printed_loggable(&path.to_string_lossy()),
+                removed = removed,
                 "cleanup stopped removing a folder: a filesystem is mounted inside it"
             );
             if !removed {
@@ -217,10 +224,10 @@ fn walk_stop(checkout: &Path, error: RemoveError) -> Error {
             }
         }
         RemoveError::TooDeep { limit, removed } => {
-            tracing::warn!(
-                path = %checkout.display(),
-                limit,
-                removed,
+            t3_contracts::log::warn!(
+                path = checkout.display(),
+                limit = limit,
+                removed = removed,
                 "cleanup stopped removing a folder: it is nested too deeply"
             );
             if removed {
@@ -232,8 +239,8 @@ fn walk_stop(checkout: &Path, error: RemoveError) -> Error {
             }
         }
         RemoveError::Replaced => {
-            tracing::warn!(
-                path = %checkout.display(),
+            t3_contracts::log::warn!(
+                path = checkout.display(),
                 "cleanup kept a folder: it is not the folder that was checked"
             );
             Error::Refused("folder was replaced since check")
@@ -252,7 +259,10 @@ fn check_pinned(path: &Path, pinned: TreeIdentity) -> std::result::Result<(), &'
     if TreeIdentity::of(path).is_ok_and(|now| now == pinned) {
         Ok(())
     } else {
-        tracing::warn!(path = %path.display(), "cleanup kept a folder: it is not the folder that was checked");
+        t3_contracts::log::warn!(
+            path = path.display(),
+            "cleanup kept a folder: it is not the folder that was checked"
+        );
         Err(REPLACED)
     }
 }

@@ -35,7 +35,7 @@ chrono = { version = "0.4", features = ["serde"] }
 [dev-dependencies]
 tempfile = "3"
 # The log audit reads every logging macro in the server's crates as syntax.
-syn = { version = "2", features = ["full", "parsing", "extra-traits"] }
+syn = { version = "2", features = ["full", "parsing", "extra-traits", "visit"] }
 proc-macro2 = "1"
 quote = "1"
 tokio = { version = "1", features = ["test-util", "process"] }

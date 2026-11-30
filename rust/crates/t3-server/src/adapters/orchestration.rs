@@ -4,6 +4,7 @@
 //! handlers and HTTP routes need, so that sibling API movement is absorbed here.
 use futures::{Stream, stream::BoxStream};
 use std::sync::Arc;
+use t3_contracts::log_safe::LogTag as _;
 use t3_contracts::{
     base_schemas::{IsoDateTime, ThreadId},
     environment::{ORCHESTRATION_PROTOCOL_HEADER, ORCHESTRATION_PROTOCOL_VERSION_TEXT},
@@ -427,7 +428,12 @@ impl OrchestrationAdapter {
             .map_err(|e| service(&e))?;
         let recovery = runtime.delegated_recovery();
         for failure in &recovery.failures {
-            tracing::warn!(phase = ?failure.phase, thread = ?failure.thread_id, error = %failure.cause.loggable(), "delegated task recovery failed");
+            t3_contracts::log::warn!(
+                phase = failure.phase.log_tag(),
+                thread = failure.thread_id.as_ref(),
+                error = failure.cause.loggable(),
+                "delegated task recovery failed"
+            );
         }
         log_lifecycle_failures(&runtime);
         let runtime = Arc::new(runtime);
@@ -810,7 +816,11 @@ impl OrchestrationAdapter {
 /// Committed-event consumer failures since start; each consumer keeps running after one.
 fn log_lifecycle_failures(runtime: &t3_orchestration::composition::OrchestrationRuntime) {
     for (consumer, error) in runtime.lifecycle_failures() {
-        tracing::warn!(consumer, error, "orchestration lifecycle consumer failed");
+        t3_contracts::log::warn!(
+            consumer = consumer,
+            error = &error,
+            "orchestration lifecycle consumer failed"
+        );
     }
 }
 
@@ -1082,8 +1092,8 @@ fn bind_project_folders(
                     ApplicationStoredEvent::Orchestration(_) => None,
                 },
                 Err(RecvError::Lagged(missed)) => {
-                    tracing::warn!(
-                        missed,
+                    t3_contracts::log::warn!(
+                        missed = missed,
                         "project binder missed events; their folders bind at first checkpoint"
                     );
                     None
@@ -1094,7 +1104,10 @@ fn bind_project_folders(
                 continue;
             };
             if let Err(error) = runtime.bind_repository(root.into()).await {
-                tracing::warn!(error = %error.loggable(), "could not record a project folder's repository");
+                t3_contracts::log::warn!(
+                    error = error.loggable(),
+                    "could not record a project folder's repository"
+                );
             }
         }
     });

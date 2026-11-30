@@ -1405,6 +1405,15 @@ pub enum DelegatedRecoveryPhase {
     DelegatedCompletions,
 }
 
+impl t3_contracts::log_safe::LogTag for DelegatedRecoveryPhase {
+    fn log_tag(&self) -> &'static str {
+        match self {
+            Self::SubagentResults => "SubagentResults",
+            Self::DelegatedCompletions => "DelegatedCompletions",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct DelegatedRecoveryFailure {
     pub phase: DelegatedRecoveryPhase,

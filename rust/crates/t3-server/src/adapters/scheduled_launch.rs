@@ -93,7 +93,11 @@ fn launch_failure(command_id: &CommandId, error: &OrchestrationError) -> Error {
             detail,
         } => Error::Dispatch(detail.clone()),
         error => {
-            tracing::warn!(error = %error.loggable(), command_id = %command_id.0, "scheduled thread launch failed");
+            t3_contracts::log::warn!(
+                error = error.loggable(),
+                command_id = &command_id,
+                "scheduled thread launch failed"
+            );
             Error::Dispatch(format!("Thread launch {} failed.", command_id.0))
         }
     }

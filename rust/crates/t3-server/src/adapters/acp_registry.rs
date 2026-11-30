@@ -163,7 +163,7 @@ impl AcpSessionHost for AcpHost {
             .map(|_| ())
             .map_err(|_| {
                 // The cause can carry agent text; it stays out of the log and the client frame.
-                tracing::warn!(thread = %thread.0, "Could not import ACP session history");
+                t3_contracts::log::warn!(thread = &thread, "Could not import ACP session history");
                 AcpError::new(
                     Reason::SessionImportFailed,
                     "Could not import the ACP session history.",
@@ -194,7 +194,7 @@ impl AcpSessionHost for AcpHost {
             return Ok(());
         };
         if domain.providers.refresh_providers(input).await.is_err() {
-            tracing::warn!(instance = %instance.0, "ACP Registry status refresh failed");
+            t3_contracts::log::warn!(instance = &instance, "ACP Registry status refresh failed");
         }
         Ok(())
     }

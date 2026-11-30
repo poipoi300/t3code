@@ -93,13 +93,16 @@ impl Profiles {
                     Some(resolve(catalog.profiles, catalog.default_profile_id))
                 }
                 _ => {
-                    tracing::warn!("ignoring invalid saved browser profiles");
+                    t3_contracts::log::warn!("ignoring invalid saved browser profiles");
                     None
                 }
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
-                tracing::warn!(error = %error.loggable(),"failed to read saved browser profiles");
+                t3_contracts::log::warn!(
+                    error = error.loggable(),
+                    "failed to read saved browser profiles"
+                );
                 None
             }
         };
@@ -249,7 +252,7 @@ impl ProfileReporter {
             .await
             .map_err(|e| Error::Io(e.to_string()))?;
         if saved.is_err() {
-            tracing::warn!("failed to save reported browser profiles");
+            t3_contracts::log::warn!("failed to save reported browser profiles");
         }
         Ok(())
     }

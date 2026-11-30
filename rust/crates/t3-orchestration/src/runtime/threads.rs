@@ -282,7 +282,7 @@ impl<K: Ord + Clone + Send + 'static, J: Send + 'static> ThreadProjectWorker<K, 
                     let mut execution = tokio::spawn((inner.work)(job, inner.cancellation.child_token()));
                     tokio::select! {
                         _ = inner.cancellation.cancelled() => { execution.abort(); let _ = execution.await; },
-                        result = &mut execution => { if let Err(error) = result { tracing::warn!("thread/project background job failed: {}", crate::error::task_failure(&error)); } },
+                        result = &mut execution => { if let Err(error) = result { t3_contracts::log::warn!(error = crate::error::task_failure(&error), "thread/project background job failed"); } },
                     }
                 }
                 drop(permit);

@@ -85,7 +85,7 @@ impl Scheduler {
                                 }
                             }
                             let _release = Release(running);
-                            tokio::select! { _=source_stop.cancelled()=>{},result=source.run_due_work()=>{if let Err(error)=result {tracing::warn!(error = %error.loggable(),"Scheduler source failed");}} }
+                            tokio::select! { _=source_stop.cancelled()=>{},result=source.run_due_work()=>{if let Err(error)=result {t3_contracts::log::warn!(error = error.loggable(), "Scheduler source failed");}} }
                         },
                     ));
                 }

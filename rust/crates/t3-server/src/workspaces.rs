@@ -204,7 +204,10 @@ mod authority {
                 )),
                 Ok(_) => None,
                 Err(error) => {
-                    tracing::warn!(error = %error.loggable(), "cannot read the folder's owner");
+                    t3_contracts::log::warn!(
+                        error = error.loggable(),
+                        "cannot read the folder's owner"
+                    );
                     None
                 }
             }
@@ -243,7 +246,10 @@ mod authority {
                     .map(PathBuf::from),
                 Ok(None) => None,
                 Err(error) => {
-                    tracing::warn!(error = %error.loggable(), "cannot read the thread's workspace");
+                    t3_contracts::log::warn!(
+                        error = error.loggable(),
+                        "cannot read the thread's workspace"
+                    );
                     None
                 }
             }
@@ -323,7 +329,10 @@ mod authority {
             let (projects, threads) = match read {
                 Ok(read) => read,
                 Err(error) => {
-                    tracing::warn!(error = %error.loggable(), "cannot read projects; only managed worktree folders are workspaces");
+                    t3_contracts::log::warn!(
+                        error = error.loggable(),
+                        "cannot read projects; only managed worktree folders are workspaces"
+                    );
                     return roots;
                 }
             };

@@ -169,7 +169,10 @@ impl HomeLayout {
             if let Err(error) =
                 fs::set_permissions(&self.state_dir, fs::Permissions::from_mode(0o700))
             {
-                tracing::warn!(error = %error.loggable(), "Could not restrict state directory permissions");
+                t3_contracts::log::warn!(
+                    error = error.loggable(),
+                    "Could not restrict state directory permissions"
+                );
             }
         }
         Ok(())

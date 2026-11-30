@@ -26,6 +26,12 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 pub use t3_forge::bindings::ProjectRecord;
 
+/// A pull-request error's `operation` as a log value: a fixed name the pull-request service gives
+/// each of its calls (`PullRequestService`), never a value from a request or a row.
+fn operation_loggable(operation: &str) -> t3_contracts::log_safe::LogText {
+    t3_contracts::log_safe::LogText::new(operation.to_owned())
+}
+
 /// What the pull-request application needs from the environment's forge registry: a binding
 /// per authoritative project, the canonical repository identity, and the shared public host.
 #[async_trait::async_trait]
@@ -148,7 +154,11 @@ impl ProjectSource for EnvironmentProjects {
                     match self.binder.bind(record).await {
                         Ok(binding) => Ok::<_, Error>(binding),
                         Err(error) => {
-                            tracing::debug!(project = %id.0.as_str(), operation = %error.operation, "pull request binding skipped");
+                            t3_contracts::log::debug!(
+                                project = &id,
+                                operation = operation_loggable(&error.operation),
+                                "pull request binding skipped"
+                            );
                             Ok(None)
                         }
                     }
@@ -257,35 +267,35 @@ impl PullRequestAdapter {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let stop = context.shutdown.child_token();
         let maintenance = TaskTracker::new();
-        let store: Arc<dyn CacheStore> = match FileStore::open(
-            context.local.config.paths.pull_request_cache(),
-        )
-        .await
-        {
-            Ok(store) => {
-                let store = Arc::new(store);
-                // `PullRequestReadCache`'s hourly prune of expired files.
-                let (pruned, clock, stop) = (store.clone(), clock.clone(), stop.clone());
-                maintenance.spawn(async move {
+        let store: Arc<dyn CacheStore> =
+            match FileStore::open(context.local.config.paths.pull_request_cache()).await {
+                Ok(store) => {
+                    let store = Arc::new(store);
+                    // `PullRequestReadCache`'s hourly prune of expired files.
+                    let (pruned, clock, stop) = (store.clone(), clock.clone(), stop.clone());
+                    maintenance.spawn(async move {
                     let mut hourly = tokio::time::interval(std::time::Duration::from_secs(3_600));
                     loop {
                         tokio::select! {
                             () = stop.cancelled() => break,
                             _ = hourly.tick() => {
                                 if pruned.prune(clock.now_ms()).await.is_err() {
-                                    tracing::debug!("pull request cache prune failed");
+                                    t3_contracts::log::debug!("pull request cache prune failed");
                                 }
                             }
                         }
                     }
                 });
-                store
-            }
-            Err(error) => {
-                tracing::warn!(error = %error.loggable(), "pull request cache directory unavailable; caching in memory");
-                Arc::new(MemoryStore::default())
-            }
-        };
+                    store
+                }
+                Err(error) => {
+                    t3_contracts::log::warn!(
+                        error = error.loggable(),
+                        "pull request cache directory unavailable; caching in memory"
+                    );
+                    Arc::new(MemoryStore::default())
+                }
+            };
         maintenance.close();
         let records: Arc<dyn Records> = Arc::new(t3_pull_request::sqlite::SqliteRecords::new(
             context.database.clone(),

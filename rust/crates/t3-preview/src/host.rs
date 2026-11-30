@@ -184,7 +184,10 @@ impl PreviewServices {
         }
         .await;
         if let Err(error) = &worker {
-            tracing::info!(error = %error.loggable(), "Server browser worker unavailable");
+            t3_contracts::log::info!(
+                error = error.loggable(),
+                "Server browser worker unavailable"
+            );
         }
         Self::build(input, worker, discovery_enabled).await
     }

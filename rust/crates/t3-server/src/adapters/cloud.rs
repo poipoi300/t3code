@@ -268,7 +268,7 @@ fn http_error(error: CloudError) -> axum::response::Response {
             }),
         ),
         _ => {
-            tracing::error!(error = %error.loggable(), "connect request failed");
+            t3_contracts::log::error!(error = error.loggable(), "connect request failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 serde_json::to_value(h::EnvironmentHttpInternalServerError {

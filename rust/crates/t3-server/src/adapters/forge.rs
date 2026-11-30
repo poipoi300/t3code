@@ -198,9 +198,7 @@ impl Credentials {
     /// server knows, rather than falling back to another account.
     fn github(&self, raw: &SourceControlHostSettings) -> CredentialSettings {
         t3_forge::settings::github(raw, &self.patch).unwrap_or_else(|_| {
-            tracing::warn!(
-                "a GitHub credential in settings cannot be resolved; GitHub credentials are off until it is fixed"
-            );
+            t3_contracts::log::warn!("a GitHub credential in settings cannot be resolved; GitHub credentials are off until it is fixed");
             CredentialSettings {
                 tokens: BTreeMap::new(),
                 accounts: BTreeMap::new(),
@@ -217,7 +215,7 @@ impl Credentials {
         match t3_forge::settings::bitbucket(raw, &self.patch) {
             Ok(credential) => credential.unwrap_or(ApiCredential::Anonymous),
             Err(_) => {
-                tracing::warn!(
+                t3_contracts::log::warn!(
                     "a Bitbucket credential in settings cannot be resolved; Bitbucket is anonymous until it is fixed"
                 );
                 ApiCredential::Anonymous
@@ -227,9 +225,7 @@ impl Credentials {
 
     fn gitcafe(&self, raw: &SourceControlHostSettings) -> GitCafeSettings {
         t3_forge::settings::gitcafe(raw, self.patch.clone()).unwrap_or_else(|_| {
-            tracing::warn!(
-                "a GitCafe credential in settings cannot be resolved; GitCafe has no token until it is fixed"
-            );
+            t3_contracts::log::warn!("a GitCafe credential in settings cannot be resolved; GitCafe has no token until it is fixed");
             GitCafeSettings {
                 token: None,
                 environment: Default::default(),
@@ -506,7 +502,10 @@ impl ForgeAdapter {
             .bitbucket
             .update_credential(credentials.bitbucket(host_settings(&hosts, "bitbucket")))
         {
-            tracing::warn!(error = %error.loggable(), "cannot apply the Bitbucket credential");
+            t3_contracts::log::warn!(
+                error = error.loggable(),
+                "cannot apply the Bitbucket credential"
+            );
         }
         credentials
             .gitcafe
@@ -1252,7 +1251,7 @@ impl t3_git::ReviewHost for StatusReviewHost {
                 Ok(requests)
             }
             Err(error) => {
-                tracing::warn!(error = %error.loggable(), "PR lookup failed.");
+                t3_contracts::log::warn!(error = error.loggable(), "PR lookup failed.");
                 Ok(last.get(&key).cloned().unwrap_or_default())
             }
         }

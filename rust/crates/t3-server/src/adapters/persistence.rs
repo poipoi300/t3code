@@ -9,9 +9,9 @@ pub async fn open(path: std::path::PathBuf) -> crate::Result<Database> {
     // `warnings` is SQLite and file-system error text, which can quote paths and values, so the
     // log names the subsystem and the kind of failure `degradations` reduced it to.
     for degradation in database.degradations() {
-        tracing::warn!(
+        t3_contracts::log::warn!(
             subsystem = degradation.subsystem,
-            cause = %degradation.cause,
+            cause = degradation.cause,
             "database opened in a degraded mode"
         );
     }

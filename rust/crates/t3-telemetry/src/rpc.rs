@@ -30,17 +30,36 @@ pub fn tracing_disabled(method: &str) -> bool {
             | "server.signalProcess"
     )
 }
-pub fn request_span(method: &'static str) -> tracing::Span {
-    if tracing_disabled(method) {
-        return tracing::Span::none();
+/// The span one WebSocket request runs in. It is a wrapper so that a server crate cannot
+/// `record` a value on it: `tracing::Span::record` takes any value, and it can be called on an
+/// inferred type without naming `tracing`.
+///
+/// ```compile_fail,E0599
+/// t3_telemetry::rpc::request_span("server.probe").record("rpc.method", "stored text");
+/// ```
+#[derive(Clone)]
+pub struct RequestSpan(tracing::Span);
+
+impl RequestSpan {
+    /// No span, for a request that must not be traced.
+    pub fn none() -> Self {
+        Self(tracing::Span::none())
     }
-    tracing::info_span!("ws.rpc",otel.name=%format!("ws.rpc.{method}"),"rpc.transport"="websocket","rpc.system"="effect-rpc","rpc.method"=method,"rpc.aggregate"=aggregate(method))
 }
-pub async fn poll<T>(method: &str, future: impl Future<Output = T>, span: tracing::Span) -> T {
+
+pub fn request_span(method: &'static str) -> RequestSpan {
+    if tracing_disabled(method) {
+        return RequestSpan::none();
+    }
+    RequestSpan(
+        tracing::info_span!("ws.rpc",otel.name=%format!("ws.rpc.{method}"),"rpc.transport"="websocket","rpc.system"="effect-rpc","rpc.method"=method,"rpc.aggregate"=aggregate(method)),
+    )
+}
+pub async fn poll<T>(method: &str, future: impl Future<Output = T>, span: RequestSpan) -> T {
     if tracing_disabled(method) {
         TRACING_DISABLED.scope(true, future).await
     } else {
-        future.instrument(span).await
+        future.instrument(span.0).await
     }
 }
 

@@ -192,7 +192,7 @@ impl ReviewGuideGenerator {
             .with_repository_binding(binding)
             .await
         else {
-            tracing::debug!("Could not rebind an interrupted review checkout");
+            t3_contracts::log::debug!("Could not rebind an interrupted review checkout");
             return;
         };
         let prefix = format!("{REF_ROOT}{id}/");
@@ -617,7 +617,7 @@ async fn finish_checkout(git: &Git, directory: &Path, refs: &[String]) {
     {
         remove_run_files(directory, true).await;
     } else {
-        tracing::debug!("Could not remove a review checkout; kept its recovery journal");
+        t3_contracts::log::debug!("Could not remove a review checkout; kept its recovery journal");
     }
 }
 

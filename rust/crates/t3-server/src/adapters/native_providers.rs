@@ -214,7 +214,11 @@ mod native {
                 Ok(registration) => Some(registration),
                 Err(reason) => {
                     // The reason is fixed text; paths and environment values stay out of logs.
-                    tracing::warn!(instance = %spec.instance_id.0, reason, "provider instance has no turn adapter");
+                    t3_contracts::log::warn!(
+                        instance = &spec.instance_id,
+                        reason = reason,
+                        "provider instance has no turn adapter"
+                    );
                     None
                 }
             }
@@ -486,7 +490,7 @@ mod native {
                 return candidate.to_string_lossy().into_owned();
             }
         }
-        tracing::warn!(
+        t3_contracts::log::warn!(
             "Claude launcher shim resolved but no known package entry was found next to it; the Claude Agent SDK cannot spawn launcher scripts directly."
         );
         binary

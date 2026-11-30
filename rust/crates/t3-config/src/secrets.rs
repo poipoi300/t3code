@@ -312,7 +312,7 @@ pub(crate) async fn migrate_inline(store: &SecretStore, value: &mut Value) -> bo
             set_slot(value, &slot, "", true);
             changed = true;
         } else {
-            tracing::warn!("failed to move a settings secret into the secret store");
+            t3_contracts::log::warn!("failed to move a settings secret into the secret store");
         }
     }
     changed
@@ -548,7 +548,10 @@ impl Drop for SecretTransaction {
                 }),
             };
             if let Err(error) = result {
-                tracing::warn!(error = %error.loggable(),"failed to roll back settings secret");
+                t3_contracts::log::warn!(
+                    error = error.loggable(),
+                    "failed to roll back settings secret"
+                );
             }
         }
     }

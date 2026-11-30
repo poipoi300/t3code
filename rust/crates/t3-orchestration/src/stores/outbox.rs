@@ -197,7 +197,13 @@ pub struct UndecodableEffect {
     pub effect_type: &'static str,
     /// Why decoding failed, as [`Error::loggable`] words it: no stored text. A Serde error
     /// quotes the value it rejected, so the error's own text never reaches this struct.
-    pub summary: String,
+    pub summary: t3_contracts::log_safe::LogText,
+}
+
+/// An effect id as a log value: T3 assigns it when it writes the row, and the operator needs it to
+/// find a row the worker cannot decode.
+pub fn effect_id_loggable(id: &str) -> t3_contracts::log_safe::LogText {
+    t3_contracts::log_safe::LogText::new(id.to_owned())
 }
 
 /// The effect type of a row that failed to decode, for the log only. It is read apart from the
@@ -345,7 +351,7 @@ pub fn claim_next_reporting(db: &Connection, options: &ClaimOptions, now: &str) 
                 effect_type: diagnostic_effect_type(db, &raw.id),
                 effect_id: raw.id,
                 thread_id: ThreadId(raw.thread_id),
-                summary: error.loggable().to_string(),
+                summary: error.loggable(),
             }),
         }
     }

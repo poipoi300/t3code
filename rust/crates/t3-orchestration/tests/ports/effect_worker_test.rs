@@ -734,7 +734,7 @@ async fn an_undecodable_effect_is_logged_without_its_stored_text() -> Result<()>
     assert!(claim.starts_with("ERROR"), "{claim}");
     for fact in [
         "poison",
-        "(unrecognized)",
+        "effect_type=unrecognized",
         "poisoned-thread",
         "JSON data error",
     ] {

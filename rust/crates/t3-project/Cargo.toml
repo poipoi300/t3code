@@ -28,7 +28,6 @@ unicode-segmentation = "1"
 unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
-tracing = "0.1"
 url = "2"
 regex = "1"
 t3-shared = { path = "../t3-shared" }
@@ -41,6 +40,8 @@ winapi-util = "0.1"
 libc = "0.2"
 
 [dev-dependencies]
+# Tests read the log lines the code writes; the code itself logs through `t3_contracts::log`.
+tracing = "0.1"
 tempfile = "3"
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
 tokio = { version = "1", features = ["full", "test-util"] }

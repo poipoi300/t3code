@@ -442,7 +442,10 @@ impl PortDiscovery {
             match self.listeners(&mut cache).await {
                 Ok(listeners) => (listeners, true),
                 Err(error) => {
-                    tracing::debug!(error = %error.loggable(),"preview listener discovery failed");
+                    t3_contracts::log::debug!(
+                        error = error.loggable(),
+                        "preview listener discovery failed"
+                    );
                     (vec![], false)
                 }
             }
@@ -837,7 +840,10 @@ impl PortDiscovery {
             state.retained > 0 || !state.subscriptions.is_empty()
         };
         if retained && let Err(error) = self.poll().await {
-            tracing::warn!(error = %error.loggable(),"preview port refresh after stop failed");
+            t3_contracts::log::warn!(
+                error = error.loggable(),
+                "preview port refresh after stop failed"
+            );
         }
         Ok(())
     }

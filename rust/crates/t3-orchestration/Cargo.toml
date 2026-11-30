@@ -22,6 +22,8 @@ testkit = []
 
 # This crate's own tests use the testkits.
 [dev-dependencies]
+# Tests read the log lines the code writes; the code itself logs through `t3_contracts::log`.
+tracing = "0.1"
 t3-orchestration = { path = ".", features = ["testkit"] }
 
 # The composed-runtime milestone runs on package 12's Replay provider.
@@ -47,7 +49,6 @@ serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 thiserror = "2"
 async-trait = "0.1"
 # Names-only provider warnings (the Claude adapter's MCP registration).
-tracing = "0.1"
 tokio = { version = "1", features = ["sync", "rt", "macros", "time", "test-util"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tempfile = "3"

@@ -383,9 +383,9 @@ impl ThreadSettlementService {
                         if let Err(error) =
                             sweep(&services, lookups.as_deref(), thread, false).await
                         {
-                            tracing::warn!(
-                                "automatic thread settlement sweep failed: {}",
-                                error.loggable()
+                            t3_contracts::log::warn!(
+                                error = error.loggable(),
+                                "automatic thread settlement sweep failed"
                             );
                         }
                     }
@@ -404,9 +404,9 @@ impl ThreadSettlementService {
                 let lookups = thread_lookups.clone();
                 async move {
                     if let Err(error) = sweep(&services, lookups.as_deref(), thread, false).await {
-                        tracing::warn!(
-                            "automatic thread settlement sweep failed: {}",
-                            error.loggable()
+                        t3_contracts::log::warn!(
+                            error = error.loggable(),
+                            "automatic thread settlement sweep failed"
                         );
                     }
                 }
@@ -482,7 +482,7 @@ impl ThreadSettlementService {
                             Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                 if let Err(error) = service.scope.run(sweep(&service.services, service.lookups.as_deref(), None, true)).await {
                                     if matches!(error, Error::Cancelled) { break; }
-                                    tracing::warn!("merge settlement sweep failed: {}", error.loggable());
+                                    t3_contracts::log::warn!(error = error.loggable(), "merge settlement sweep failed");
                                 }
                             },
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -515,7 +515,7 @@ impl ThreadSettlementService {
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     },
                 };
-                if let Err(error) = result { tracing::warn!("automatic thread settlement event failed: {}", error.loggable()); }
+                if let Err(error) = result { t3_contracts::log::warn!(error = error.loggable(), "automatic thread settlement event failed"); }
             }
         });
         Ok(())
@@ -534,7 +534,10 @@ impl ThreadSettlementService {
                     if matches!(error, Error::Cancelled) {
                         return Err(error);
                     }
-                    tracing::warn!("settled thread cleanup failed: {}", error.loggable());
+                    t3_contracts::log::warn!(
+                        error = error.loggable(),
+                        "settled thread cleanup failed"
+                    );
                 }
             } else if event["type"] == "turn-item.updated"
                 && event["payload"]["type"] == "command_execution"
@@ -719,7 +722,10 @@ async fn sweep(
                 Ok(false) => {}
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(error) => {
-                    tracing::warn!("automatic thread settlement skipped: {}", error.loggable());
+                    t3_contracts::log::warn!(
+                        error = error.loggable(),
+                        "automatic thread settlement skipped"
+                    );
                     continue;
                 }
             }
@@ -1014,9 +1020,9 @@ impl LookupState {
                                 if matches!(error, Error::Cancelled) {
                                     return Err(error);
                                 }
-                                tracing::warn!(
-                                    "automatic thread settlement skipped: {}",
-                                    error.loggable()
+                                t3_contracts::log::warn!(
+                                    error = error.loggable(),
+                                    "automatic thread settlement skipped"
                                 );
                             }
                         }
@@ -1024,9 +1030,9 @@ impl LookupState {
                     Ok(None) => {}
                     Err(Error::Cancelled) => return Err(Error::Cancelled),
                     Err(error) => {
-                        tracing::warn!(
-                            "automatic thread settlement lookup failed: {}",
-                            error.loggable()
+                        t3_contracts::log::warn!(
+                            error = error.loggable(),
+                            "automatic thread settlement lookup failed"
                         )
                     }
                 }
@@ -1102,8 +1108,8 @@ impl LookupState {
                     _ = cancellation.cancelled() => {},
                     result = completion => match result {
                         Ok(Ok(())) => {},
-                        Ok(Err(error)) => tracing::warn!("settle script completion failed: {}", error.loggable()),
-                        Err(_) => tracing::warn!("settle script completion failed: the runner dropped its result"),
+                        Ok(Err(error)) => t3_contracts::log::warn!(error = error.loggable(), "settle script completion failed"),
+                        Err(_) => t3_contracts::log::warn!("settle script completion failed: the runner dropped its result"),
                     }
                 }
             });

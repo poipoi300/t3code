@@ -152,8 +152,8 @@ impl Error {
     /// (`invalid type: string "..."`), and most `detail` and `reason` strings wrap another error's
     /// text. Those variants log their kind, and for JSON the category with its position, never
     /// the text. Persisted rows and clients still receive the full error; only logging is bounded.
-    pub fn loggable(&self) -> Loggable<'_> {
-        Loggable(self)
+    pub fn loggable(&self) -> t3_contracts::log_safe::LogText {
+        t3_contracts::log_safe::LogText::new(Loggable(self).to_string())
     }
 }
 
@@ -165,9 +165,7 @@ pub fn task_failure(error: &tokio::task::JoinError) -> &'static str {
 
 /// The log-safe rendering of an [`Error`]; see [`Error::loggable`]. The match is exhaustive on
 /// purpose: a new variant must be classified before it can be logged.
-pub struct Loggable<'a>(&'a Error);
-
-impl t3_contracts::log_safe::LogSafe for Loggable<'_> {}
+struct Loggable<'a>(&'a Error);
 
 fn sql(
     error: &t3_persistence::rusqlite::Error,

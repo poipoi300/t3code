@@ -1011,7 +1011,7 @@ impl OrchestrationRuntime {
 
     /// Failures of the committed-event consumers since start (most recent last, at most 64);
     /// each consumer keeps running after one.
-    pub fn lifecycle_failures(&self) -> Vec<(&'static str, String)> {
+    pub fn lifecycle_failures(&self) -> Vec<(&'static str, t3_contracts::log_safe::LogText)> {
         self.lifecycle.failures()
     }
 
@@ -1245,9 +1245,9 @@ impl OrchestrationRuntime {
             // Not part of TypeScript's project creation, so it cannot fail it: the scope's first
             // checkpoint operation, before any turn, binds the same way.
             if let Err(error) = self.repositories.bind_scope(root.clone(), false).await {
-                tracing::warn!(
-                    folder = %root.display(),
-                    error = %error.loggable(),
+                t3_contracts::log::warn!(
+                    folder = root.display(),
+                    error = error.loggable(),
                     "project folder not bound at creation; its first checkpoint binds it"
                 );
             }
@@ -1480,7 +1480,8 @@ async fn join_task(task: JoinHandle<Result<()>>, failure: &mut Option<Error>) {
 struct Lifecycle {
     cancellation: CancellationToken,
     tasks: tokio_util::task::TaskTracker,
-    failures: Arc<Mutex<std::collections::VecDeque<(&'static str, String)>>>,
+    failures:
+        Arc<Mutex<std::collections::VecDeque<(&'static str, t3_contracts::log_safe::LogText)>>>,
 }
 
 impl Lifecycle {
@@ -1531,7 +1532,7 @@ impl Lifecycle {
                             failures.pop_front();
                         }
                         // Kept for the startup log only, so it is stored already redacted.
-                        failures.push_back((event_type, error.loggable().to_string()));
+                        failures.push_back((event_type, error.loggable()));
                     }
                 }
             });
@@ -1540,7 +1541,7 @@ impl Lifecycle {
         Ok(lifecycle)
     }
 
-    fn failures(&self) -> Vec<(&'static str, String)> {
+    fn failures(&self) -> Vec<(&'static str, t3_contracts::log_safe::LogText)> {
         self.failures
             .lock()
             .unwrap_or_else(|e| e.into_inner())

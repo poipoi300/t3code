@@ -302,7 +302,7 @@ async fn start_configured(
         .map(|method| method.tag)
         .collect();
     let rpc_methods_served = t3_contracts::rpc::WS_METHODS.len() - unserved_methods.len();
-    tracing::info!(
+    t3_contracts::log::info!(
         served = rpc_methods_served,
         total = t3_contracts::rpc::WS_METHODS.len(),
         "RPC methods served"
@@ -366,12 +366,16 @@ async fn activate(services: &ServiceRegistry) -> crate::Result<()> {
     services.domains.activate().await?;
     if let Err(error) = services.local.publish_runtime_state().await {
         // As in TypeScript, a server that cannot write its runtime file still serves.
-        tracing::warn!(error = %error.loggable(), "failed to persist server runtime state");
+        t3_contracts::log::warn!(
+            error = error.loggable(),
+            "failed to persist server runtime state"
+        );
     }
     services.lifecycle.advance(Phase::CommandReady);
     services.local.publish_ready()?;
     services.lifecycle.advance(Phase::Ready);
-    tracing::info_span!("server.ready").in_scope(|| tracing::info!("server ready"));
+    t3_contracts::log::info_span!("server.ready")
+        .in_scope(|| t3_contracts::log::info!("server ready"));
     Ok(())
 }
 
@@ -386,7 +390,10 @@ async fn follow_peer_links_setting(services: &Arc<ServiceRegistry>) {
             .auth
             .set_peer_links_enabled(settings.linked_environments_enabled),
         Err(error) => {
-            tracing::warn!(error = %error.loggable(), "cannot read settings; peer links stay disabled")
+            t3_contracts::log::warn!(
+                error = error.loggable(),
+                "cannot read settings; peer links stay disabled"
+            )
         }
     }
     let follower = services.clone();
@@ -425,7 +432,10 @@ async fn seed_dev_replay_instance(local: &LocalServices) {
             })
             .is_some_and(|entry| !entry.is_null()),
         Err(error) => {
-            tracing::warn!(error = %error.loggable(), "cannot read settings; Replay (dev) is not seeded");
+            t3_contracts::log::warn!(
+                error = error.loggable(),
+                "cannot read settings; Replay (dev) is not seeded"
+            );
             return;
         }
     };
@@ -443,11 +453,14 @@ async fn seed_dev_replay_instance(local: &LocalServices) {
             .update_provider_instance(&mutation, &Default::default())
             .await
             .map(|_| ())
-            .map_err(|error| error.loggable().to_string()),
-        Err(error) => Err(error.loggable().to_string()),
+            .map_err(|error| error.loggable()),
+        Err(error) => Err(error.loggable().to_text()),
     };
     if let Err(error) = seeded {
-        tracing::warn!(%error, "cannot seed the Replay (dev) provider instance");
+        t3_contracts::log::warn!(
+            error = &error,
+            "cannot seed the Replay (dev) provider instance"
+        );
     }
 }
 
@@ -986,7 +999,7 @@ async fn accept(
         tokio::select! {
             () = services.shutdown.cancelled() => {}
             () = services.local.ownership_lost() => {
-                tracing::error!("server ownership lost; shutting down");
+                t3_contracts::log::error!("server ownership lost; shutting down");
             }
         }
     };
@@ -1001,7 +1014,7 @@ async fn accept(
                 // Per-connection failures (reset before accept, descriptor limits) do not stop
                 // the server; the next accept proceeds.
                 Err(error) => {
-                    tracing::warn!(error = %error.loggable(), "accept failed");
+                    t3_contracts::log::warn!(error = error.loggable(), "accept failed");
                     continue;
                 }
             },

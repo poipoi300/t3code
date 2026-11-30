@@ -633,7 +633,10 @@ mod runtime_intake {
                     Err(IntakeError::Other(Error::Dispatch(reason)))
                 }
                 Err(error) => {
-                    tracing::warn!(error = %error.loggable(), "scheduled message was not accepted");
+                    t3_contracts::log::warn!(
+                        error = error.loggable(),
+                        "scheduled message was not accepted"
+                    );
                     Err(IntakeError::Other(Error::Dispatch(
                         "The scheduled message could not be dispatched.".into(),
                     )))

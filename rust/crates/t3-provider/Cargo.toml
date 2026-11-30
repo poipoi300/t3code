@@ -18,7 +18,6 @@ t3-acp = { path = "../t3-acp" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
-tracing = "0.1"
 tokio = { version = "1", features = ["sync", "time", "rt", "macros", "fs", "net", "io-util"] }
 regex = "1"
 sha2 = "0.10"
@@ -38,6 +37,8 @@ zip = { version = "4.6.1", default-features = false, features = ["deflate"] }
 unicode-normalization = "0.1"
 
 [dev-dependencies]
+# Tests read the log lines the code writes; the code itself logs through `t3_contracts::log`.
+tracing = "0.1"
 futures = "0.3"
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
 tokio = { version = "1", features = ["rt-multi-thread", "test-util", "net", "io-util"] }

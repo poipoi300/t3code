@@ -129,6 +129,15 @@ pub enum AgentSessionScanOperation {
     #[serde(rename = "read-projects")]
     ReadProjects,
 }
+
+impl crate::log_safe::LogTag for AgentSessionScanOperation {
+    fn log_tag(&self) -> &'static str {
+        match self {
+            Self::ReadSettings => "ReadSettings",
+            Self::ReadProjects => "ReadProjects",
+        }
+    }
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AgentSessionScanErrorTag {
     #[serde(rename = "AgentSessionScanError")]

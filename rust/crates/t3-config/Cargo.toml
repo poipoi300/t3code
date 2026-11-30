@@ -19,7 +19,6 @@ sha2 = "0.10"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 file-id = "0.2"
-tracing = "0.1"
 sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 
 [features]
@@ -29,6 +28,8 @@ sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 dev-policy-overrides = []
 
 [dev-dependencies]
+# Tests read the log lines the code writes; the code itself logs through `t3_contracts::log`.
+tracing = "0.1"
 tokio = { version = "1", features = ["test-util"] }
 
 [target.'cfg(windows)'.dependencies]

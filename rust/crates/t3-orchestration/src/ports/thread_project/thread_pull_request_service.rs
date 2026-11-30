@@ -147,7 +147,10 @@ impl ThreadPullRequestService {
                     if let Err(error) = context.synchronize(request).await
                         && !matches!(error, Error::Cancelled)
                     {
-                        tracing::warn!("thread pull request refresh failed: {}", error.loggable());
+                        t3_contracts::log::warn!(
+                            error = error.loggable(),
+                            "thread pull request refresh failed"
+                        );
                     }
                 }
             },
@@ -203,7 +206,7 @@ impl ThreadPullRequestService {
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
                     };
-                    if let Err(error) = result && !matches!(error,Error::Cancelled) { tracing::warn!("thread pull request event failed: {}", error.loggable()); }
+                    if let Err(error) = result && !matches!(error,Error::Cancelled) { t3_contracts::log::warn!(error = error.loggable(), "thread pull request event failed"); }
                 }
             });
             let service = self.clone();
@@ -211,7 +214,7 @@ impl ThreadPullRequestService {
                 let cancellation = service.scope.cancellation();
                 loop {
                     tokio::select! { biased; _ = cancellation.cancelled() => break, changed = reordered.changed() => {if changed.is_err(){break;} reordered.borrow_and_update();} }
-                    if let Err(error) = service.scope.run(service.context.services.pull_requests.notify_linked_threads_changed()).await && !matches!(error,Error::Cancelled) { tracing::warn!("linked thread reorder notification failed: {}", error.loggable()); }
+                    if let Err(error) = service.scope.run(service.context.services.pull_requests.notify_linked_threads_changed()).await && !matches!(error,Error::Cancelled) { t3_contracts::log::warn!(error = error.loggable(), "linked thread reorder notification failed"); }
                     tokio::select! { biased; _ = cancellation.cancelled() => break, _ = tokio::time::sleep(Duration::from_secs(10)) => {} }
                 }
             });
@@ -446,14 +449,14 @@ impl Context {
                 Ok(Ok(())) => {}
                 Ok(Err(Error::Cancelled)) => return Err(Error::Cancelled),
                 Ok(Err(error)) => {
-                    tracing::warn!(
-                        "thread branch pull request lookup failed: {}",
-                        error.loggable()
+                    t3_contracts::log::warn!(
+                        error = error.loggable(),
+                        "thread branch pull request lookup failed"
                     )
                 }
-                Err(error) => tracing::error!(
-                    "thread pull request lookup task failed: {}",
-                    crate::error::task_failure(&error)
+                Err(error) => t3_contracts::log::error!(
+                    error = crate::error::task_failure(&error),
+                    "thread pull request lookup task failed"
                 ),
             }
         }
@@ -633,7 +636,10 @@ impl Context {
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(error) => {
                     self.fail_backfill(std::slice::from_ref(thread)).await;
-                    tracing::warn!("thread pull request discovery failed: {}", error.loggable());
+                    t3_contracts::log::warn!(
+                        error = error.loggable(),
+                        "thread pull request discovery failed"
+                    );
                 }
             }
         }
@@ -701,7 +707,10 @@ impl Context {
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(error) => {
                     self.fail_backfill(std::slice::from_ref(thread)).await;
-                    tracing::warn!("thread pull request update failed: {}", error.loggable());
+                    t3_contracts::log::warn!(
+                        error = error.loggable(),
+                        "thread pull request update failed"
+                    );
                 }
             }
         }

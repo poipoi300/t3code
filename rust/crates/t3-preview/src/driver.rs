@@ -281,7 +281,7 @@ impl PlaywrightDriver {
             let mut stdout = BufReader::new(stdout);
             while let Ok(Some(line)) = read_bounded_line(&mut stdout, 150 * 1024 * 1024).await {
                 let Ok(message) = serde_json::from_slice::<Value>(&line) else {
-                    tracing::warn!("Ignoring malformed preview driver JSON event");
+                    t3_contracts::log::warn!("Ignoring malformed preview driver JSON event");
                     continue;
                 };
                 if let Some(id) = message["id"].as_u64() {
@@ -309,7 +309,7 @@ impl PlaywrightDriver {
                         message: Box::new(event),
                     });
                 } else {
-                    tracing::warn!("Ignoring unknown or malformed preview driver event");
+                    t3_contracts::log::warn!("Ignoring unknown or malformed preview driver event");
                 }
             }
             let pending = std::mem::take(&mut *lock(&reader_pending));
@@ -335,7 +335,7 @@ impl PlaywrightDriver {
                 if count == 0 {
                     break;
                 }
-                tracing::debug!(bytes = count, "preview driver stderr");
+                t3_contracts::log::debug!(bytes = count, "preview driver stderr");
             }
         });
         Ok(Self {

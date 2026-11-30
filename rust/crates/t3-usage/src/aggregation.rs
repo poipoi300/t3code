@@ -212,7 +212,7 @@ impl UsageAggregator {
             None
         };
         if zone.is_none() && offset.is_none() {
-            tracing::warn!("Unknown usage time zone; using UTC");
+            t3_contracts::log::warn!("Unknown usage time zone; using UTC");
         }
         Self {
             options,
