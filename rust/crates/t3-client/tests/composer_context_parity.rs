@@ -360,3 +360,38 @@ fn an_unresolved_element_reference_sends_no_record() {
     assert!(send("preview-annotation").is_some());
     assert!(send("element").is_none(), "{:?}", send("element"));
 }
+
+#[test]
+fn a_formula_after_an_unfinished_link_stays_a_formula() {
+    fn bold(node: &Value) -> bool {
+        node["marks"][0]["type"] == "bold"
+            || node["content"]
+                .as_array()
+                .is_some_and(|nodes| nodes.iter().any(bold))
+    }
+    // As the web builds them: `**` is read only where a link's tail covers the formula.
+    for (source, styled) in [
+        ("[foo](bar\n$x_i + @README.md + **bold**$\n1) next", false),
+        ("[foo](bar) $a **b**$", false),
+        ("[foo]($a **b**$)", false),
+        ("[foo](bar\n\n$x **b**$)", false),
+        ("[foo](\nbar\n) $x **b**$", false),
+        ("[foo](bar \"t\n\n$a **b**$\") z", false),
+        ("[foo](<a\n$x **b**$>) z", false),
+        ("[foo](a(b)$c **d**$) z", false),
+        ("[foo](a(b $c **d**$) z", false),
+        ("[foo](a\\) $c **d**$) z", false),
+        ("[foo](a \\\n$c **d**$) z", false),
+        ("[foo](a\"$c **d**$\") z", false),
+        ("[foo]( $c **d**$ ) z", false),
+        ("[foo](bar \"x\" $c **d**$) z", false),
+        ("[foo](bar \"$a **b**$\") z", true),
+        ("[foo](bar '$a\n**b**$') z", true),
+        ("[foo](bar\n($a **b**$)\n) z", true),
+        ("[foo](<a $x **b**$>) z", true),
+        ("[foo](bar\t\"$c **d**$\"\n) z", true),
+        ("[foo](bar\r\n\"$c **d**$\"\r\n) z", true),
+    ] {
+        assert_eq!(bold(&build(source, true)), styled, "{source:?}");
+    }
+}

@@ -194,6 +194,13 @@ fn families() -> Vec<(&'static str, Shape)> {
             })
         }),
         ("table rows", of("|a|---|\n")),
+        // Link tails that share what ends them.
+        ("link spacing", after("[a](x", "                ")),
+        ("link angle tails", of("](<a> ")),
+        ("link title tails", of("](a \"")),
+        ("link paren titles", of("](a (")),
+        ("link open destinations", of("](a(")),
+        ("link spaced closers", after("", "](a \" \" ")),
         ("model without instance", of("model:/")),
         ("model unbalanced", after("model:a/", "))(")),
         ("ref markers", of("; ref=")),

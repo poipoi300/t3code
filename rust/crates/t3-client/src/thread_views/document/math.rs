@@ -24,7 +24,7 @@ pub(super) fn math_ranges(text: &str) -> Vec<(usize, usize)> {
         .lines()
         .any(|line| line.contains('|') && line.contains("---"));
     let mut links = Links::default();
-    let mut parens = None::<Parens>;
+    let mut tails = None::<LinkTails>;
     let mut backticks = None::<Runs>;
     let mut closers = [[TexClose::default(); 2]; 2];
     let mut dollar_index = None::<DollarIndex>;
@@ -101,9 +101,9 @@ pub(super) fn math_ranges(text: &str) -> Vec<(usize, usize)> {
             continue;
         }
         if tail.starts_with("](")
-            && let Some(end) = parens
-                .get_or_insert_with(|| Parens::new(text))
-                .closed(at + 1)
+            && let Some(end) = tails
+                .get_or_insert_with(|| LinkTails::new(text))
+                .closed(text, at + 1)
         {
             at = end;
             continue;
@@ -154,37 +154,160 @@ pub(super) fn math_ranges(text: &str) -> Vec<(usize, usize)> {
     ranges
 }
 
-/// Every `(` with the parenthesis that closes it, backslashes escaping what follows them.
-struct Parens(Vec<(usize, Option<usize>)>);
-impl Parens {
+/// Where the tail of a markdown link ends, `](destination "title")`, for every `](` of a text.
+/// The text is indexed once: each question is a few searches in it.
+struct LinkTails {
+    /// Every unescaped `(` with what closes it, in order.
+    parens: Vec<(usize, Option<usize>)>,
+    closes: Vec<usize>,
+    /// Spaces and controls: none is part of a bare destination.
+    stops: Vec<usize>,
+    /// Runs of spacing, each with how many line endings it holds.
+    spacing: Vec<(usize, usize, usize)>,
+    /// The lines that hold nothing, by where the one before them ends.
+    blanks: Vec<usize>,
+    /// Unescaped `"`, `'`, `>`, `<` and line endings.
+    double: Vec<usize>,
+    single: Vec<usize>,
+    angle_close: Vec<usize>,
+    angle_breaks: Vec<usize>,
+}
+impl LinkTails {
     fn new(text: &str) -> Self {
-        let mut pairs = Vec::new();
+        let bytes = text.as_bytes();
+        let mut tails = Self {
+            parens: Vec::new(),
+            closes: Vec::new(),
+            stops: Vec::new(),
+            spacing: Vec::new(),
+            blanks: Vec::new(),
+            double: Vec::new(),
+            single: Vec::new(),
+            angle_close: Vec::new(),
+            angle_breaks: Vec::new(),
+        };
         let mut open = Vec::new();
-        let mut chars = text.bytes().enumerate();
-        while let Some((at, byte)) = chars.next() {
-            match byte {
-                b'\\' => {
-                    chars.next();
+        let mut escaped = false;
+        // Where the last line ending was, while only spacing has followed it.
+        let mut ended = None;
+        for (at, &byte) in bytes.iter().enumerate() {
+            let ending = byte == b'\n' || (byte == b'\r' && bytes.get(at + 1) != Some(&b'\n'));
+            if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
+                match tails.spacing.last_mut() {
+                    Some(run) if run.1 == at => {
+                        run.1 += 1;
+                        run.2 += usize::from(ending);
+                    }
+                    _ => tails.spacing.push((at, at + 1, usize::from(ending))),
                 }
+            } else {
+                ended = None;
+            }
+            if ending {
+                if let Some(before) = ended {
+                    tails.blanks.push(before);
+                }
+                ended = Some(at);
+                tails.angle_breaks.push(at);
+            }
+            if byte <= b' ' || byte == 0x7f {
+                tails.stops.push(at);
+            }
+            if std::mem::take(&mut escaped) && byte.is_ascii_punctuation() {
+                continue;
+            }
+            match byte {
+                b'\\' => escaped = true,
                 b'(' => {
-                    open.push(pairs.len());
-                    pairs.push((at, None));
+                    open.push(tails.parens.len());
+                    tails.parens.push((at, None));
                 }
                 b')' => {
+                    tails.closes.push(at);
                     if let Some(index) = open.pop() {
-                        pairs[index].1 = Some(at + 1);
+                        tails.parens[index].1 = Some(at);
                     }
                 }
+                b'"' => tails.double.push(at),
+                b'\'' => tails.single.push(at),
+                b'>' => tails.angle_close.push(at),
+                b'<' => tails.angle_breaks.push(at),
                 _ => {}
             }
         }
-        Self(pairs)
+        // A `<` is found after the line ending that follows it in the text.
+        tails.angle_breaks.sort_unstable();
+        tails
     }
 
-    /// Just past what closes the `(` at `open`.
-    fn closed(&self, open: usize) -> Option<usize> {
-        let index = self.0.binary_search_by_key(&open, |pair| pair.0).ok()?;
-        self.0[index].1
+    /// Past the spacing at `at`, unless a line there holds nothing.
+    fn past_spacing(&self, at: usize) -> Option<usize> {
+        match self.spacing.binary_search_by_key(&at, |run| run.0) {
+            Ok(index) => {
+                let (_, end, endings) = self.spacing[index];
+                (endings < 2).then_some(end)
+            }
+            Err(_) => Some(at),
+        }
+    }
+
+    /// Just past the `)` of the link tail that the `(` at `open` starts.
+    fn closed(&self, text: &str, open: usize) -> Option<usize> {
+        let next = |positions: &[usize], from: usize| {
+            positions
+                .get(positions.partition_point(|found| *found < from))
+                .copied()
+        };
+        let bytes = text.as_bytes();
+        let start = self.past_spacing(open + 1)?;
+        let destination_end = match *bytes.get(start)? {
+            b')' => return Some(start + 1),
+            b'<' => {
+                let end = next(&self.angle_close, start + 1)?;
+                if next(&self.angle_breaks, start + 1).is_some_and(|found| found < end) {
+                    return None;
+                }
+                end + 1
+            }
+            _ => {
+                let index = self
+                    .parens
+                    .binary_search_by_key(&open, |pair| pair.0)
+                    .ok()?;
+                let stop = next(&self.stops, start).unwrap_or(text.len());
+                // What closes the tail's `(` ends a destination that no spacing ends first.
+                if let Some(close) = self.parens[index].1
+                    && close < stop
+                {
+                    return Some(close + 1);
+                }
+                // Otherwise every `(` of the destination is closed within it.
+                let opened = self.parens.partition_point(|pair| pair.0 < stop)
+                    - self.parens.partition_point(|pair| pair.0 < start);
+                let closed = self.closes.partition_point(|found| *found < stop)
+                    - self.closes.partition_point(|found| *found < start);
+                if opened != closed {
+                    return None;
+                }
+                stop
+            }
+        };
+        let mut at = self.past_spacing(destination_end)?;
+        if at > destination_end
+            && let Some(&marker) = bytes.get(at)
+            && matches!(marker, b'"' | b'\'' | b'(')
+        {
+            let end = match marker {
+                b'"' => next(&self.double, at + 1),
+                b'\'' => next(&self.single, at + 1),
+                _ => next(&self.closes, at + 1),
+            }?;
+            if next(&self.blanks, at + 1).is_some_and(|blank| blank < end) {
+                return None;
+            }
+            at = self.past_spacing(end + 1)?;
+        }
+        (bytes.get(at) == Some(&b')')).then_some(at + 1)
     }
 }
 
