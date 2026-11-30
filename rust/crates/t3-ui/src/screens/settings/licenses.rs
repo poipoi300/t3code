@@ -175,9 +175,10 @@ pub fn screen() -> AnyElement {
 }
 
 fn matches_query(notice: &Notice, query: &str) -> bool {
-    [&notice.name, &notice.version, &notice.license]
-        .iter()
-        .any(|field| field.to_lowercase().contains(query))
+    let fields = [&notice.name, &notice.version, &notice.license].map(|field| field.to_lowercase());
+    query
+        .split_whitespace()
+        .all(|term| fields.iter().any(|field| field.contains(term)))
 }
 
 fn notice_row(entry: Notice) -> AnyElement {
@@ -277,14 +278,33 @@ mod tests {
     }
 
     #[test]
+    fn notices_do_not_fall_back_to_missing_attributions() {
+        let all = notices(&manifest());
+        let missing: Vec<_> = all
+            .iter()
+            .filter(|row| {
+                row.notice
+                    .contains("A complete published notice was unavailable")
+            })
+            .map(|row| row.name.as_str())
+            .collect();
+        assert!(missing.is_empty(), "incomplete notices: {missing:?}");
+    }
+
+    #[test]
     fn notices_cover_bundled_native_and_browser_assets() {
         let all = notices(&manifest());
         for (name, license) in [
+            #[cfg(not(target_arch = "wasm32"))]
             ("Oniguruma", "BSD-2-Clause"),
             ("KaTeX mathematical fonts", "OFL-1.1"),
+            #[cfg(target_arch = "wasm32")]
             ("base64-js", "MIT"),
+            #[cfg(target_arch = "wasm32")]
             ("ieee754", "BSD-3-Clause"),
+            #[cfg(target_arch = "wasm32")]
             ("buffer", "MIT"),
+            #[cfg(target_arch = "wasm32")]
             ("path-browserify", "MIT"),
             ("INTER", "OFL-1.1"),
             ("LUCIDE", "ISC"),
@@ -297,21 +317,77 @@ mod tests {
         }
     }
 
+    #[test]
+    fn restored_mit_notices_include_attribution_permission_and_disclaimer() {
+        let all = notices(&manifest());
+        for name in [
+            "qrcodegen",
+            "rust-i18n-support",
+            "taffy",
+            "wuff",
+            #[cfg(target_arch = "wasm32")]
+            "rsqlite-vfs",
+            #[cfg(target_os = "linux")]
+            "tonic-prost",
+            #[cfg(target_os = "linux")]
+            "fff-grep",
+            #[cfg(target_os = "linux")]
+            "fff-query-parser",
+            #[cfg(target_os = "linux")]
+            "fff-search",
+            #[cfg(target_os = "linux")]
+            "heed",
+            #[cfg(target_os = "linux")]
+            "heed-traits",
+            #[cfg(target_os = "linux")]
+            "heed-types",
+            #[cfg(target_os = "linux")]
+            "uuid-simd",
+            #[cfg(target_os = "linux")]
+            "vsimd",
+            #[cfg(target_os = "linux")]
+            "javascriptcore6",
+            #[cfg(target_os = "linux")]
+            "javascriptcore6-sys",
+            #[cfg(target_os = "linux")]
+            "webkit6",
+            #[cfg(target_os = "linux")]
+            "webkit6-sys",
+        ] {
+            let entry = all
+                .iter()
+                .find(|row| row.name == name)
+                .unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(entry.license, "MIT", "{name}");
+            let notice = entry.notice.to_ascii_lowercase();
+            assert!(
+                notice.lines().any(|line| line.starts_with("copyright ")),
+                "{name}"
+            );
+            assert!(notice.contains("permission is hereby granted"), "{name}");
+            assert!(notice.contains("without warranty"), "{name}");
+        }
+        for name in [
+            "mac",
+            #[cfg(target_os = "linux")]
+            "glidesort",
+        ] {
+            let entry = all
+                .iter()
+                .find(|row| row.name == name)
+                .unwrap_or_else(|| panic!("{name}"));
+            assert!(entry.notice.contains("Apache License"), "{name}");
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn notices_cover_the_shipped_server_shell_and_linux_libraries() {
-        let manifest = manifest();
-        let all = notices(&manifest);
-        let missing = manifest["missingGraphs"].as_array().expect("graph status");
-        // A UI-only Cargo cache can omit the separately built artifacts.
-        if !missing.iter().any(|graph| graph == "t3-server") {
-            assert!(all.iter().any(|row| row.name == "option-ext"
-                && row.license == "MPL-2.0"
-                && row.source.is_some()));
-        }
-        if !missing.iter().any(|graph| graph == "t3-desktop") {
-            assert!(all.iter().any(|row| row.name == "nsh-platform-linux"));
-        }
+        let all = notices(&manifest());
+        assert!(all.iter().any(|row| row.name == "option-ext"
+            && row.license == "MPL-2.0"
+            && row.source.is_some()));
+        assert!(all.iter().any(|row| row.name == "nsh-platform-linux"));
         for name in ["GTK 4", "WebKitGTK 6.0"] {
             assert!(
                 all.iter().any(|row| row.name == name && row.when_bundled),
@@ -322,6 +398,12 @@ mod tests {
 
     #[test]
     fn generated_notices_cover_the_normal_ui_cargo_tree_for_the_build_target() {
+        let manifest = manifest();
+        let missing = manifest["missingGraphs"].as_array().expect("graph status");
+        assert!(
+            missing.is_empty(),
+            "could not generate shipped graphs: {missing:?}"
+        );
         let output = Command::new(env!("CARGO"))
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .args([
@@ -357,7 +439,7 @@ mod tests {
                 ))
             })
             .collect();
-        let generated: BTreeSet<_> = notices(&manifest())
+        let generated: BTreeSet<_> = notices(&manifest)
             .into_iter()
             .filter(|entry| !entry.version.is_empty())
             .map(|entry| (entry.name, entry.version))

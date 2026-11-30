@@ -713,7 +713,56 @@
       }
     },
     {
+      "repositoryUrl": "https://github.com/DioxusLabs/taffy",
+      "generatedNotice": {
+        "licenseId": "MIT",
+        "copyrights": ["Copyright (c) Alice Cecile, Johnathan Kelley, and Nico Burns"]
+      }
+    },
+    {
+      "repositoryUrl": "https://github.com/nicoburns/wuff",
+      "generatedNotice": {
+        "licenseId": "MIT",
+        "copyrights": [
+          "Copyright (c) Nico Burns",
+          "Copyright 2014 Google Inc. All Rights Reserved.",
+          "Copyright 2015 Google Inc. All Rights Reserved."
+        ]
+      }
+    },
+    {
+      "name": "rsqlite-vfs",
+      "version": "0.1.1",
+      "sourceUrl": "https://github.com/Spxg/sqlite-wasm-rs",
+      "generatedNotice": {
+        "licenseId": "MIT",
+        "copyrights": ["Copyright (c) 2024 Spxg"]
+      }
+    },
+    {
+      "repositoryUrl": "https://github.com/Kerollmops/heed",
+      "generatedNotice": {
+        "licenseId": "MIT",
+        "copyrights": ["Copyright (c) Kerollmops"]
+      }
+    },
+    {
+      "repositoryUrl": "https://github.com/Nugine/simd",
+      "generatedNotice": {
+        "licenseId": "MIT",
+        "copyrights": ["Copyright (c) Nugine"]
+      }
+    },
+    {
+      "repositoryUrl": "https://gitlab.gnome.org/World/Rust/webkit6-rs",
+      "generatedNotice": {
+        "licenseId": "MIT",
+        "copyrights": ["Copyright (c) Bilal Elmoussaoui"]
+      }
+    },
+    {
       "repositoryUrl": "https://github.com/dmtrKovalenko/fff",
+      "cargoPackages": ["fff-grep", "fff-query-parser", "fff-search"],
       "generatedNotice": {
         "licenseId": "MIT",
         "copyrights": ["Copyright (c) 2025 Dmitriy Kovalenko"]

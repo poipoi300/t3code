@@ -9,12 +9,16 @@ fn licenses_list_contains_resolved_rust_dependencies() {
     let mut app = start(DESKTOP, SettingsPage::Licenses);
     app.wait_for("label:Search open-source licenses")
         .expect("license search");
-    app.type_text("label:Search open-source licenses", "qrcodegen")
-        .expect("search for a direct dependency");
+    app.type_text("label:Search open-source licenses", "qrcodegen 1.8")
+        .expect("search by name and version");
     let notice = "role:button[/^qrcodegen /]";
     app.press(notice).expect("open the qrcodegen notice");
-    app.wait_for("text:/A complete published notice was unavailable/")
-        .expect("flag the missing attribution");
+    app.wait_for("text:/Copyright.*Project Nayuki/")
+        .expect("show the published copyright notice");
+    app.wait_for("text:/Permission is hereby granted/")
+        .expect("show the MIT permission");
+    app.wait_for("text:/without warranty/")
+        .expect("show the MIT disclaimer");
     app.wait_for("role:button[View project source]")
         .expect("link to the upstream attribution");
     assert!(!app.screen().shows("<copyright holders>"));

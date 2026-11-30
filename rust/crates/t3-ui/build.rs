@@ -20,7 +20,17 @@ fn main() -> BuildResult<()> {
     let workspace = root.join("../..").canonicalize()?;
     let shell = workspace.join("shells");
     let templates = root.join("../../../third-party-licenses/spdx/v3.28.0");
+    let config_path = root.join("../../../third-party-licenses.config.json");
+    let config_directory = config_path
+        .parent()
+        .ok_or("missing license config directory")?;
+    watch(&config_path);
+    let config: Value = serde_json::from_slice(&fs::read(&config_path)?)?;
+    println!("cargo:rerun-if-env-changed=T3_APP_VERSION");
     let mut inventory = Inventory {
+        config: &config,
+        config_directory,
+        release: env::var_os("T3_APP_VERSION").is_some(),
         cargo: &cargo,
         target: &target,
         templates: &templates,
@@ -43,12 +53,12 @@ fn main() -> BuildResult<()> {
 
     if matches!(target_os.as_str(), "linux" | "macos" | "windows") {
         watch(&workspace.join("Cargo.lock"));
-        inventory.optional_graph("t3-server", || Ok(workspace.join("Cargo.toml")), None);
+        inventory.optional_graph("t3-server", || Ok(workspace.join("Cargo.toml")), None)?;
         inventory.optional_graph(
             "t3-desktop",
             || desktop_manifest(&cargo, &target, &shell, &workspace, &out, nsh_source),
             None,
-        );
+        )?;
     }
 
     let runner_os = if target.starts_with("wasm32-") {
@@ -68,11 +78,14 @@ fn main() -> BuildResult<()> {
         let manifest = runner.join("Cargo.toml");
         if manifest.is_file() {
             let package = format!("nsh-app-t3-ui-rust-{runner_os}");
-            inventory.optional_graph(&package, || Ok(manifest), Some(nsh_root));
+            inventory.optional_graph(&package, || Ok(manifest), Some(nsh_root))?;
         }
     }
 
-    add_assets(&root, nsh_root, &templates, &mut inventory.entries)?;
+    add_assets(&root, nsh_root, &templates, &config, &mut inventory.entries)?;
+    if runner_os == "web" {
+        add_browser_assets(nsh_root, &mut inventory.entries)?;
+    }
     if target_os == "linux" {
         for (name, license, source) in [
             (
@@ -106,6 +119,9 @@ fn main() -> BuildResult<()> {
 }
 
 struct Inventory<'a> {
+    config: &'a Value,
+    config_directory: &'a Path,
+    release: bool,
     cargo: &'a std::ffi::OsStr,
     target: &'a str,
     templates: &'a Path,
@@ -120,15 +136,19 @@ impl Inventory<'_> {
         package: &str,
         manifest: impl FnOnce() -> BuildResult<PathBuf>,
         nsh_checkout: Option<&Path>,
-    ) {
+    ) -> BuildResult<()> {
         let result = manifest().and_then(|manifest| self.graph(&manifest, package, nsh_checkout));
         if let Err(error) = result {
+            if self.release {
+                return Err(format!("License notices could not resolve {package}: {error}").into());
+            }
             println!(
                 "cargo:warning=License notices could not resolve {package}: {}",
                 error.to_string().lines().next().unwrap_or_default()
             );
             self.missing_graphs.push(package.to_owned());
         }
+        Ok(())
     }
 
     fn graph(
@@ -195,6 +215,7 @@ impl Inventory<'_> {
             .as_array()
             .ok_or("missing Cargo packages")?;
         let mut graph_entries = Entries::new();
+        let mut published = BTreeMap::new();
         for package in packages {
             let name = package["name"].as_str().ok_or("missing package name")?;
             let version = package["version"]
@@ -211,16 +232,51 @@ impl Inventory<'_> {
                 }
                 continue;
             }
-            let license = package["license"]
-                .as_str()
+            let repository = self.repository(package);
+            let package_override = self.package_override(name, version, repository.as_deref());
+            let license = package_override
+                .and_then(|entry| entry["license"].as_str())
+                .or_else(|| package["license"].as_str())
                 .or_else(|| package["license_file"].as_str())
                 .ok_or_else(|| format!("{name} {version} declares no license"))?;
-            let (notice, fallback) =
-                notice_text(directory, package, self.templates, license, is_nsh_path)?;
-            if fallback {
-                println!("cargo:warning=No complete published license notice for {name} {version}");
-            }
-            let source = project_source(package, name, version)
+            let override_text = self.override_notice(package_override)?;
+            let notice = match override_text {
+                Some(notice) => Some(notice),
+                None => {
+                    match cached_notice(&mut published, directory, package, license, is_nsh_path)? {
+                        Some(notice) => Some(notice),
+                        None => self.sibling_notice(
+                            packages,
+                            directory,
+                            repository.as_deref(),
+                            license,
+                            &mut published,
+                        )?,
+                    }
+                }
+            };
+            let notice = match notice {
+                Some(notice) => notice,
+                None => {
+                    let (text, fallback) = spdx_notice(self.templates, license)?;
+                    if fallback {
+                        println!(
+                            "cargo:warning=No complete published license notice for {name} {version}"
+                        );
+                    }
+                    text
+                }
+            };
+            let source = package_override
+                .and_then(|entry| entry["sourceUrl"].as_str().map(str::to_owned))
+                .or_else(|| {
+                    package["repository"]
+                        .is_null()
+                        .then(|| self.cargo_repository_alias(name))
+                        .flatten()
+                        .map(str::to_owned)
+                })
+                .or_else(|| project_source(package, name, version))
                 .or_else(|| is_nsh_path.then(|| "https://github.com/poipoi300/nsh".to_owned()));
             insert_notice(
                 &mut graph_entries,
@@ -243,6 +299,110 @@ impl Inventory<'_> {
         }
         self.entries.extend(graph_entries);
         Ok(packages.clone())
+    }
+
+    fn repository(&self, package: &Value) -> Option<String> {
+        let repository = package["repository"].as_str().or_else(|| {
+            let name = package["name"].as_str()?;
+            self.cargo_repository_alias(name)
+        })?;
+        Some(normalize_repository(repository))
+    }
+
+    /// Find the workspace repository when a published Cargo manifest omits it.
+    fn cargo_repository_alias(&self, name: &str) -> Option<&str> {
+        self.config["packageOverrides"]
+            .as_array()?
+            .iter()
+            .find(|entry| {
+                entry["cargoPackages"]
+                    .as_array()
+                    .is_some_and(|names| names.iter().any(|package| package.as_str() == Some(name)))
+            })?["repositoryUrl"]
+            .as_str()
+    }
+
+    fn package_override(
+        &self,
+        name: &str,
+        version: &str,
+        repository: Option<&str>,
+    ) -> Option<&Value> {
+        let overrides = self.config["packageOverrides"].as_array()?;
+        let by_name = |entry: &Value| entry["name"].as_str() == Some(name);
+        let by_repository = |entry: &Value| {
+            entry["repositoryUrl"].as_str().is_some_and(|url| {
+                repository.is_some_and(|repository| normalize_repository(url) == repository)
+            })
+        };
+        for matches in [&by_name as &dyn Fn(&Value) -> bool, &by_repository] {
+            for version in [Some(version), None] {
+                if let Some(entry) = overrides
+                    .iter()
+                    .find(|entry| matches(entry) && entry["version"].as_str() == version)
+                {
+                    return Some(entry);
+                }
+            }
+        }
+        None
+    }
+
+    fn override_notice(&self, package_override: Option<&Value>) -> BuildResult<Option<String>> {
+        let Some(entry) = package_override else {
+            return Ok(None);
+        };
+        if let Some(file) = entry["noticeFile"].as_str() {
+            let file = self.config_directory.join(file);
+            watch(&file);
+            return Ok(Some(fs::read_to_string(file)?.trim().to_owned()));
+        }
+        let notices = if let Some(notices) = entry["generatedNotices"].as_array() {
+            notices.as_slice()
+        } else if let Some(notice) = entry.get("generatedNotice") {
+            std::slice::from_ref(notice)
+        } else {
+            return Ok(None);
+        };
+        let texts = notices
+            .iter()
+            .map(|notice| render_generated_notice(self.templates, notice))
+            .collect::<BuildResult<Vec<_>>>()?;
+        Ok(Some(texts.join("\n\n---\n\n")))
+    }
+
+    fn sibling_notice(
+        &self,
+        packages: &[Value],
+        directory: &Path,
+        repository: Option<&str>,
+        license: &str,
+        published: &mut BTreeMap<PathBuf, Option<String>>,
+    ) -> BuildResult<Option<String>> {
+        let Some(repository) = repository else {
+            return Ok(None);
+        };
+        let mut siblings: Vec<_> = packages
+            .iter()
+            .filter(|sibling| {
+                !sibling["source"].is_null()
+                    && sibling["license"].as_str() == Some(license)
+                    && self.repository(sibling).as_deref() == Some(repository)
+            })
+            .collect();
+        siblings.sort_unstable_by_key(|&sibling| sibling["id"].as_str());
+        for sibling in siblings {
+            let sibling_directory = package_directory(sibling)?;
+            if directory == sibling_directory {
+                continue;
+            }
+            if let Some(notice) =
+                cached_notice(published, sibling_directory, sibling, license, false)?
+            {
+                return Ok(Some(notice));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -319,6 +479,15 @@ fn package_directory(package: &Value) -> BuildResult<&Path> {
     .ok_or_else(|| "missing package directory".into())
 }
 
+fn normalize_repository(repository: &str) -> String {
+    repository
+        .trim()
+        .trim_start_matches("git+")
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .to_ascii_lowercase()
+}
+
 fn project_source(package: &Value, name: &str, version: &str) -> Option<String> {
     let source = package["source"].as_str().unwrap_or_default();
     let git = source
@@ -370,7 +539,13 @@ fn add_file(
     Ok(())
 }
 
-fn add_assets(root: &Path, nsh: &Path, templates: &Path, entries: &mut Entries) -> BuildResult<()> {
+fn add_assets(
+    root: &Path,
+    nsh: &Path,
+    templates: &Path,
+    config: &Value,
+    entries: &mut Entries,
+) -> BuildResult<()> {
     for (name, license, source, file) in [
         (
             "INTER",
@@ -395,6 +570,39 @@ fn add_assets(root: &Path, nsh: &Path, templates: &Path, entries: &mut Entries) 
         "https://github.com/KaTeX/KaTeX",
         &nsh.join("crates/nsh-base/fonts/katex.LICENSE.txt"),
     )?;
+    let sounds = root.join("assets/sounds");
+    watch(&sounds);
+    let sounds = fs::read_dir(sounds)?
+        .map(|file| file.map(|file| file.file_name().to_string_lossy().into_owned()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    for asset in config["customNotices"].as_array().into_iter().flatten() {
+        let preamble = asset["generatedNotices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|notice| notice["preamble"].as_array().into_iter().flatten())
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if sounds.iter().any(|file| preamble.contains(file)) {
+            let name = asset["name"].as_str().ok_or("missing asset name")?;
+            let license = asset["license"].as_str().ok_or("missing asset license")?;
+            let (text, _) = spdx_notice(templates, license)?;
+            let notice = format!("{preamble}\n\n{text}");
+            insert_notice(
+                entries,
+                name,
+                "",
+                license,
+                &notice,
+                asset["sourceUrl"].as_str(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn add_browser_assets(nsh: &Path, entries: &mut Entries) -> BuildResult<()> {
     let browser_licenses = nsh.join("crates/nsh-platform-web/web/browser/LICENSES.txt");
     watch(&browser_licenses);
     let browser_notices = fs::read_to_string(browser_licenses)?.replace("\r\n", "\n");
@@ -431,52 +639,30 @@ fn add_assets(root: &Path, nsh: &Path, templates: &Path, entries: &mut Entries) 
         return Err("unlisted NSH vendored npm notice".into());
     }
 
-    let config = root.join("../../../third-party-licenses.config.json");
-    let sounds = root.join("assets/sounds");
-    watch(&config);
-    watch(&sounds);
-    let asset_config: Value = serde_json::from_slice(&fs::read(config)?)?;
-    let sounds = fs::read_dir(sounds)?
-        .map(|file| file.map(|file| file.file_name().to_string_lossy().into_owned()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    for asset in asset_config["customNotices"]
-        .as_array()
-        .into_iter()
-        .flatten()
-    {
-        let preamble = asset["generatedNotices"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .flat_map(|notice| notice["preamble"].as_array().into_iter().flatten())
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        if sounds.iter().any(|file| preamble.contains(file)) {
-            let name = asset["name"].as_str().ok_or("missing asset name")?;
-            let license = asset["license"].as_str().ok_or("missing asset license")?;
-            let (text, _) = spdx_notice(templates, license)?;
-            let notice = format!("{preamble}\n\n{text}");
-            insert_notice(
-                entries,
-                name,
-                "",
-                license,
-                &notice,
-                asset["sourceUrl"].as_str(),
-            );
-        }
-    }
     Ok(())
 }
 
-fn notice_text(
+fn cached_notice(
+    cache: &mut BTreeMap<PathBuf, Option<String>>,
     directory: &Path,
     package: &Value,
-    templates: &Path,
     license: &str,
     is_nsh_path: bool,
-) -> std::io::Result<(String, bool)> {
+) -> std::io::Result<Option<String>> {
+    if let Some(notice) = cache.get(directory) {
+        return Ok(notice.clone());
+    }
+    let notice = published_notice(directory, package, license, is_nsh_path)?;
+    cache.insert(directory.to_owned(), notice.clone());
+    Ok(notice)
+}
+
+fn published_notice(
+    directory: &Path,
+    package: &Value,
+    license: &str,
+    is_nsh_path: bool,
+) -> std::io::Result<Option<String>> {
     let mut files: BTreeSet<PathBuf> = package["license_file"]
         .as_str()
         .map(|file| directory.join(file))
@@ -508,10 +694,46 @@ fn notice_text(
             Err(error) => return Err(error),
         }
     }
-    if texts.is_empty() {
-        return spdx_notice(templates, license);
+    if !texts.is_empty() {
+        return Ok(Some(texts.into_iter().collect::<Vec<_>>().join("\n\n")));
     }
-    Ok((texts.into_iter().collect::<Vec<_>>().join("\n\n"), false))
+    if license == "MIT" {
+        return mit_header(&directory.join("src/lib.rs"));
+    }
+    Ok(None)
+}
+
+fn mit_header(file: &Path) -> std::io::Result<Option<String>> {
+    if !file.is_file() {
+        return Ok(None);
+    }
+    watch(file);
+    let source = fs::read_to_string(file)?;
+    let Some((header, _)) = source
+        .trim_start()
+        .strip_prefix("/*")
+        .and_then(|text| text.split_once("*/"))
+    else {
+        return Ok(None);
+    };
+    let notice = header
+        .lines()
+        .map(|line| {
+            line.trim_start()
+                .strip_prefix('*')
+                .unwrap_or(line)
+                .trim_end()
+        })
+        .map(|line| line.strip_prefix(' ').unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let notice = notice.trim();
+    let lower = notice.to_ascii_lowercase();
+    Ok((!has_placeholder(notice)
+        && lower.contains("copyright")
+        && lower.contains("permission is hereby granted")
+        && lower.contains("without warranty"))
+    .then(|| notice.to_owned()))
 }
 
 fn find_notices(
@@ -534,44 +756,118 @@ fn find_notices(
 }
 
 fn has_placeholder(text: &str) -> bool {
-    text.contains("<year>") || text.contains("<copyright holders>")
+    ["<year>", "<copyright holders>", "<owner>"]
+        .iter()
+        .any(|placeholder| text.contains(placeholder))
+}
+
+fn spdx_template(templates: &Path, id: &str) -> std::io::Result<Option<Value>> {
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return Ok(None);
+    }
+    let file = templates.join(format!("{id}.json"));
+    match fs::read(file) {
+        Ok(contents) => serde_json::from_slice(&contents)
+            .map(Some)
+            .map_err(Into::into),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn render_generated_notice(templates: &Path, config: &Value) -> BuildResult<String> {
+    let id = config["licenseId"]
+        .as_str()
+        .ok_or("missing SPDX license identifier")?;
+    let template =
+        spdx_template(templates, id)?.ok_or_else(|| format!("missing SPDX template {id}"))?;
+    let text = template["licenseText"]
+        .as_str()
+        .ok_or("missing SPDX license text")?;
+    let copyrights = notice_lines(&config["copyrights"], "\n");
+    let preamble = notice_lines(&config["preamble"], "\n\n");
+    let text = match text
+        .lines()
+        .find(|line| line.starts_with("Copyright") && has_placeholder(line))
+    {
+        Some(placeholder) if !copyrights.is_empty() => text.replacen(placeholder, &copyrights, 1),
+        _ if !copyrights.is_empty() => format!("{copyrights}\n\n{text}"),
+        _ => text.to_owned(),
+    };
+    if text.trim().is_empty() || has_placeholder(&text) {
+        return Err(format!("incomplete generated {id} notice").into());
+    }
+    Ok(format!("{preamble}\n\n{text}").trim().to_owned())
+}
+
+fn notice_lines(value: &Value, separator: &str) -> String {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(separator)
 }
 
 fn spdx_notice(templates: &Path, license: &str) -> std::io::Result<(String, bool)> {
-    let mut names = Vec::new();
-    let mut texts = BTreeSet::new();
-    let mut missing = false;
-    for id in license
-        .split(|character: char| {
-            !character.is_ascii_alphanumeric() && !matches!(character, '.' | '-')
-        })
-        .filter(|id| !matches!(*id, "" | "AND" | "OR" | "WITH"))
+    let expression = license.replace('/', " OR ");
+    if let Some(text) = complete_spdx_notice(templates, &expression)? {
+        return Ok((text, false));
+    }
+    Ok((
+        format!("{license}\n\nA complete published notice was unavailable. See project source."),
+        true,
+    ))
+}
+
+fn complete_spdx_notice(templates: &Path, expression: &str) -> std::io::Result<Option<String>> {
+    let expression = expression.trim();
+    // SPDX AND binds more tightly than OR. Cargo's legacy "/" is an OR.
+    if let Some((left, right)) = split_spdx(expression, " OR ") {
+        return match complete_spdx_notice(templates, left)? {
+            Some(notice) => Ok(Some(notice)),
+            None => complete_spdx_notice(templates, right),
+        };
+    }
+    if let Some((left, right)) = split_spdx(expression, " AND ") {
+        let left = complete_spdx_notice(templates, left)?;
+        let right = complete_spdx_notice(templates, right)?;
+        return Ok(left
+            .zip(right)
+            .map(|(left, right)| format!("{left}\n\n{right}")));
+    }
+    if let Some(inner) = expression
+        .strip_prefix('(')
+        .and_then(|inner| inner.strip_suffix(')'))
     {
-        let file = templates.join(format!("{id}.json"));
-        if !file.is_file() {
-            names.push(id.to_owned());
-            missing = true;
-            continue;
-        }
-        let content: Value = serde_json::from_slice(&fs::read(file)?)?;
-        names.push(content["name"].as_str().unwrap_or(id).to_owned());
-        let text = content["licenseText"].as_str().unwrap_or_default();
-        if text.trim().is_empty() || has_placeholder(text) {
-            missing = true;
-        } else {
-            texts.insert(text.to_owned());
+        return complete_spdx_notice(templates, inner);
+    }
+    let template = spdx_template(templates, expression)?;
+    Ok(template
+        .as_ref()
+        .and_then(|template| template["licenseText"].as_str())
+        .filter(|text| !text.trim().is_empty() && !has_placeholder(text))
+        .map(str::to_owned))
+}
+
+fn split_spdx<'a>(expression: &'a str, operator: &str) -> Option<(&'a str, &'a str)> {
+    let mut depth = 0;
+    for (index, character) in expression.char_indices() {
+        match character {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ' ' if depth == 0 && expression[index..].starts_with(operator) => {
+                return Some((&expression[..index], &expression[index + operator.len()..]));
+            }
+            _ => {}
         }
     }
-    if missing || texts.is_empty() {
-        return Ok((
-            format!(
-                "{}\n\nA complete published notice was unavailable. See project source.",
-                names.join(" / ")
-            ),
-            true,
-        ));
-    }
-    Ok((texts.into_iter().collect::<Vec<_>>().join("\n\n"), false))
+    None
 }
 
 fn is_notice(name: &str) -> bool {
