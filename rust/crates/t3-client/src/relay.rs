@@ -1199,17 +1199,20 @@ impl RelayOrigins {
 
 /// Whether a relay-supplied environment ID or label may be shown in a review. The relay chooses
 /// this text, so it must not hide or reorder what the user reads, and it must show something.
+/// An environment whose ID fails is not listed; one whose label fails is listed under its ID.
 ///
 /// Rejected: control, bidirectional-control, separator, other format and invisible-filler
 /// characters, private-use, unassigned and surrogate code points, glyph-less lookalikes (the
 /// braille blank, object replacement), long runs of combining marks, and text with no visible
 /// character. Allowed in context, because ordinary labels need them: a zero-width joiner or
-/// non-joiner between two characters, one of them not ASCII (emoji sequences, Persian and Indic
-/// words), and a variation selector after the symbol or ideograph it modifies (emoji
-/// presentation, keycaps, CJK variants).
+/// non-joiner between two non-ASCII characters (emoji sequences, Persian and Indic words), a
+/// variation selector after the non-ASCII symbol, punctuation, letter or ideograph it modifies
+/// (emoji presentation such as `‼️` and `ℹ️`, keycaps, CJK variants), and the tag characters of
+/// a flag sequence (the England flag) after the black flag, up to the cancel tag.
 fn valid_relay_identity_text(value: &str) -> bool {
     use unicode_general_category::{GeneralCategory as C, get_general_category};
     const MAX_MARK_RUN: usize = 4;
+    const MAX_TAG_RUN: usize = 8;
     let chars: Vec<char> = value.chars().collect();
     if chars.len() > 256 {
         return false;
@@ -1243,20 +1246,49 @@ fn valid_relay_identity_text(value: &str) -> bool {
     };
     let is_variation_selector =
         |ch: char| matches!(ch, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}');
-    let blank_glyph = |ch: char| matches!(ch, '\u{2800}' | '\u{fffc}' | '\u{fffd}');
+    let blank_glyph = |ch: char| matches!(ch, '\u{2800}' | '\u{fffc}' | '\u{fffd}' | '\u{1d159}');
+    // Punctuation, dashes and letters that take an emoji presentation (`‼`, `ℹ`, `〰`).
+    let is_text_like = |ch: char| {
+        is_letter(ch)
+            || matches!(
+                category(ch),
+                C::OtherPunctuation | C::DashPunctuation | C::ConnectorPunctuation
+            )
+    };
+    let mut tag_run = 0usize;
     let mut visible = 0usize;
     let mut mark_run = 0usize;
     for (index, &ch) in chars.iter().enumerate() {
         let previous = index.checked_sub(1).map(|i| chars[i]);
         let next = chars.get(index + 1).copied();
+        if tag_run > 0 && !matches!(ch, '\u{e0020}'..='\u{e007f}') {
+            return false;
+        }
         match ch {
             '\u{200c}' | '\u{200d}' => {
                 let joined = |c: Option<char>| c.is_some_and(|c| !c.is_ascii());
                 let ok = previous
                     .is_some_and(|p| is_letter(p) || is_mark(p) || is_symbol(p) || p == '\u{fe0f}')
                     && next.is_some_and(|n| is_letter(n) || is_symbol(n))
-                    && (joined(previous) || joined(next));
+                    && joined(previous)
+                    && joined(next);
                 if !ok {
+                    return false;
+                }
+                mark_run = 0;
+                continue;
+            }
+            '\u{e0020}'..='\u{e007f}' => {
+                let in_sequence = tag_run > 0 || previous == Some('\u{1f3f4}');
+                let valid_tag = matches!(ch, '\u{e0030}'..='\u{e0039}' | '\u{e0061}'..='\u{e007a}');
+                if ch == '\u{e007f}' {
+                    if tag_run == 0 {
+                        return false;
+                    }
+                    tag_run = 0;
+                } else if in_sequence && valid_tag && tag_run < MAX_TAG_RUN {
+                    tag_run += 1;
+                } else {
                     return false;
                 }
                 mark_run = 0;
@@ -1264,7 +1296,8 @@ fn valid_relay_identity_text(value: &str) -> bool {
             }
             c if is_variation_selector(c) => {
                 let ok = previous.is_some_and(|p| {
-                    is_symbol(p)
+                    (c == '\u{fe0f}' && !p.is_ascii() && (is_symbol(p) || is_text_like(p)))
+                        || is_symbol(p)
                         || (is_cjk(p) && c != '\u{fe0f}')
                         || (c == '\u{fe0f}'
                             && (p.is_ascii_digit() || matches!(p, '#' | '*'))
@@ -1308,7 +1341,7 @@ fn valid_relay_identity_text(value: &str) -> bool {
             visible += 1;
         }
     }
-    visible > 0
+    visible > 0 && tag_run == 0
 }
 
 fn review_origin(value: &str, scheme: &str) -> Option<String> {
@@ -1492,10 +1525,14 @@ impl RelayDiscovery {
         }
         let environments = match result {
             Ok(mut values) => {
-                values.retain(|env| {
-                    valid_relay_identity_text(&env.environment_id.0)
-                        && valid_relay_identity_text(&env.label.0)
-                });
+                values.retain(|env| valid_relay_identity_text(&env.environment_id.0));
+                for env in &mut values {
+                    if !valid_relay_identity_text(&env.label.0) {
+                        // The environment stays listed under its ID, which passed the same
+                        // check: its name is not something the relay may choose.
+                        env.label.0.clone_from(&env.environment_id.0);
+                    }
+                }
                 values
             }
             Err(error) => {

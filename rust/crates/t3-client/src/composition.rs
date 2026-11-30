@@ -350,6 +350,9 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                             ClientRuntime { inner }.restart_without_identity().await;
                         }
                     }
+                    // No session source on this host: asking again would not change the answer,
+                    // so wait for the host to say something instead of retrying.
+                    Err(crate::platform::PlatformError::Unsupported(_)) => failures = 0,
                     Err(_) => failures = failures.saturating_add(1),
                 }
                 // Wait for the host to say its session changed; while the read is failing, ask

@@ -2231,10 +2231,13 @@ fn relay_review_excludes_spoofed_or_oversized_identity_text() {
             let client = relay_runtime(&harness);
             harness.run(client.restore()).unwrap();
             assert!(client.relay_environments().unwrap().listed);
-            assert!(client.relay_route_review(&target).is_none());
+            client
+                .relay_route_review(&target)
+                .map(|review| review.label().to_owned())
         };
-        check(&text, "Fake host");
-        check(ENV, &text);
+        // An ID that could mislead is not listed; a label that could is replaced by the ID.
+        assert_eq!(check(&text, "Fake host"), None);
+        assert_eq!(check(ENV, &text).as_deref(), Some(ENV));
     }
 }
 
@@ -2464,7 +2467,8 @@ fn relay_review_a_saved_route_without_reviewed_origins_never_connects_even_with_
     }
 }
 
-fn label_is_listed(label: &str) -> bool {
+/// The name the review shows for an environment the relay lists under `label`.
+fn listed_name(label: &str) -> String {
     let mut harness = Harness::new(ENV);
     {
         let mut state = harness.server().state.borrow_mut();
@@ -2478,7 +2482,11 @@ fn label_is_listed(label: &str) -> bool {
         "{}",
         label.escape_unicode()
     );
-    client.relay_route_review(&environment(ENV)).is_some()
+    client
+        .relay_route_review(&environment(ENV))
+        .unwrap_or_else(|| panic!("hidden: {}", label.escape_unicode()))
+        .label()
+        .to_owned()
 }
 
 #[test]
@@ -2490,16 +2498,22 @@ fn relay_review_lists_ordinary_labels_that_use_joiners_and_variation_selectors()
         "\u{1F5A5}\u{FE0F}",
         "1\u{FE0F}\u{20E3} first",
         "\u{0644}\u{067E}\u{200C}\u{062A}\u{0627}\u{067E}",
+        "\u{0915}\u{094D}\u{200D}\u{0937}",
         "Fake h\u{043E}st",
         "\u{FDFD}",
         "Caf\u{E9} \u{1F680}",
+        "\u{203C}\u{FE0F} prod",
+        "\u{2139}\u{FE0F} info",
+        "\u{3030}\u{FE0F}",
+        "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F} London",
+        "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}",
     ] {
-        assert!(label_is_listed(label), "{}", label.escape_unicode());
+        assert_eq!(listed_name(label), label, "{}", label.escape_unicode());
     }
 }
 
 #[test]
-fn relay_review_refuses_labels_that_render_blank_or_hide_text() {
+fn relay_review_names_an_environment_by_its_id_when_its_label_renders_blank_or_hides_text() {
     for label in [
         "\u{2800}",
         "\u{3000}\u{2800}",
@@ -2516,14 +2530,43 @@ fn relay_review_refuses_labels_that_render_blank_or_hide_text() {
         "\u{1F468}\u{200D}\u{200D}\u{1F4BB}",
         "Machine\u{200D}hidden",
         "Machine\u{200C}hidden",
+        "caf\u{200D}\u{E9}",
         "Machine\u{FE0F}hidden",
         "\u{1F600}\u{FE0F}\u{FE0F}",
         "Machine\u{200B}hidden",
         "Machine\u{202E}exe",
         "Fake\nHTTP endpoint",
+        "\u{1D159}",
+        "\u{1D159}\u{1D159}\u{1D159}",
+        // Tag characters hide text unless they close a flag sequence.
+        "\u{1F3F4}\u{E0067}\u{E0062}",
+        "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}",
+        "x\u{E0067}\u{E007F}",
+        "\u{E007F}",
+        "\u{1F3F4}\u{E0047}\u{E007F}",
+        "\u{1F3F4}\u{E0067}x\u{E0062}\u{E007F}",
+        "\u{1F3F4}\u{E0067}\u{E007F}\u{E0062}\u{E007F}",
+        "\u{1F3F4}\u{E0061}\u{E0061}\u{E0061}\u{E0061}\u{E0061}\u{E0061}\u{E0061}\u{E0061}\u{E0061}\u{E007F}",
     ] {
-        assert!(!label_is_listed(label), "{}", label.escape_unicode());
+        assert_eq!(listed_name(label), ENV, "{}", label.escape_unicode());
     }
+}
+
+#[test]
+fn relay_review_hides_an_environment_whose_id_is_not_safe_to_show() {
+    let mut harness = Harness::new(ENV);
+    {
+        let mut state = harness.server().state.borrow_mut();
+        state.signed_in = true;
+        state.relay_other_environment = true;
+        state.relay_other_environment_id = Some("env\u{202E}evil".into());
+    }
+    let client = relay_runtime(&harness);
+    harness.run(client.restore()).unwrap();
+    let listing = client.relay_environments().unwrap();
+    assert!(listing.listed);
+    assert_eq!(listing.environments.len(), 1);
+    assert!(client.relay_route_review(&environment(ENV)).is_some());
 }
 
 #[test]
@@ -2647,6 +2690,85 @@ fn a_mixed_environment_connects_over_its_direct_route_while_the_host_session_fai
         route_modes(&restored),
         [ConnectionMode::Remote, ConnectionMode::Relay]
     );
+}
+
+#[test]
+fn a_mixed_environment_is_restarted_for_its_account_once_the_host_session_reads_again() {
+    let mut harness = Harness::new(ENV);
+    let client = relay_runtime(&harness);
+    harness.run(client.pair(pairing())).unwrap();
+    harness.server().state.borrow_mut().signed_in = true;
+    harness
+        .platform
+        .fake
+        .emit(t3_client::platform::PlatformEvent::CredentialsChanged);
+    harness.settle();
+    add_relay_route(&mut harness, &client, ENV);
+    harness.advance(5_000);
+    drop(client);
+    harness.settle();
+
+    harness.server().state.borrow_mut().host_session_fails = true;
+    let restored = relay_runtime(&harness);
+    harness.run(restored.restore()).unwrap();
+    harness.advance(5_000);
+    assert_eq!(restored.environments()[0].state.phase, Phase::Connected);
+
+    // While the read keeps failing nothing starts the environment again.
+    harness.advance(30_000);
+    harness
+        .server()
+        .state
+        .borrow_mut()
+        .environment_requests
+        .clear();
+    harness.advance(30_000);
+    assert!(requested_hosts(&harness).is_empty());
+
+    // The read recovers with no host event: the environment, captured without its account, is
+    // started again and now has it.
+    harness.server().state.borrow_mut().host_session_fails = false;
+    harness.advance(120_000);
+    assert!(
+        !requested_hosts(&harness).is_empty(),
+        "the environment was not restarted for its account"
+    );
+    assert_eq!(restored.environments()[0].state.phase, Phase::Connected);
+    assert_eq!(
+        route_modes(&restored),
+        [ConnectionMode::Remote, ConnectionMode::Relay]
+    );
+}
+
+#[test]
+fn a_host_without_a_session_source_is_asked_once_not_every_retry() {
+    let mut harness = Harness::new(ENV);
+    let reads = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let counter = reads.clone();
+    *harness.platform.cloud_session.borrow_mut() = Some(std::rc::Rc::new(move |action| {
+        matches!(action, t3_client::platform::HostAction::CloudIdentity).then(|| {
+            counter.set(counter.get() + 1);
+            futures::FutureExt::boxed_local(async {
+                Err(t3_client::platform::PlatformError::Unsupported(
+                    "no session source".into(),
+                ))
+            })
+        })
+    }));
+    let client = relay_runtime(&harness);
+    harness.run(client.restore()).unwrap();
+    harness.advance(600_000);
+    assert_eq!(reads.get(), 1, "an unsupported read was retried");
+
+    // A host event still makes it ask again.
+    harness
+        .platform
+        .fake
+        .emit(t3_client::platform::PlatformEvent::CredentialsChanged);
+    harness.settle();
+    assert_eq!(reads.get(), 2);
+    harness.advance(600_000);
+    assert_eq!(reads.get(), 2);
 }
 
 #[test]
