@@ -1126,7 +1126,7 @@ fn archive_errors_are_generic_and_children_follow_hidden_parents_across_environm
     let failed = QueryState {
         value: None,
         loading: false,
-        error: Some("Archive read failed".into()),
+        error: Some("credential=secret".into()),
         revision: 0,
     };
     let result = archived_thread_snapshots(
@@ -1139,7 +1139,10 @@ fn archive_errors_are_generic_and_children_follow_hidden_parents_across_environm
         &BTreeSet::new(),
         false,
     );
-    assert_eq!(result.error.as_deref(), Some("Archive read failed"));
+    assert_eq!(
+        result.error.as_deref(),
+        Some("Failed to load archived threads.")
+    );
     assert!(!result.is_loading);
     assert!(result.snapshots.is_empty());
 }

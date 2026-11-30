@@ -368,11 +368,8 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
         let store = self.runtime.store().snapshot();
         let state = &store.environments.get(&key.environment)?.shell;
         let shell = current_live_shell(state)?;
-        if shell.threads.iter().any(|row| row.id == key.thread)
-            || state
-                .removed_at
-                .get(&key.thread)
-                .is_some_and(|&sequence| sequence > archived.snapshot_sequence)
+        if shell.snapshot_sequence >= archived.snapshot_sequence
+            && shell.threads.iter().any(|row| row.id == key.thread)
         {
             return None;
         }

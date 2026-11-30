@@ -65,7 +65,10 @@ pub fn archived_thread_snapshots(
     let hidden = hidden_keys(&filters, already_hidden, live, hiding_anywhere);
     ArchivedThreadSnapshots {
         is_loading: environments.iter().any(|e| e.query.loading),
-        error: environments.iter().find_map(|e| e.query.error.clone()),
+        error: environments
+            .iter()
+            .any(|e| e.query.error.is_some())
+            .then(|| "Failed to load archived threads.".into()),
         snapshots: environments
             .iter()
             .filter_map(|e| {
