@@ -807,7 +807,198 @@ impl From<UnknownComposerContextKind> for ComposerContextKind {
     }
 }
 
+/// `Schema.Int` is a safe integer.
+fn safe_integer(value: u64) -> bool {
+    value < (1 << 53)
+}
+
+/// `isMaxLength`: UTF-16 code units, which never outnumber the bytes.
+fn fits(value: &str, max: usize) -> bool {
+    value.len() <= max || value.encode_utf16().nth(max).is_none()
+}
+
+/// `ShortString`.
+fn short(value: &str) -> bool {
+    fits(value, 2_048)
+}
+
+fn name(value: &crate::base_schemas::TrimmedNonEmptyString) -> bool {
+    fits(&value.0, 255)
+}
+
+fn attachment(id: &str, file: &str, mime: &str) -> bool {
+    crate::wire::normalize_id("ComposerContextId", id).is_ok() && fits(file, 255) && fits(mime, 100)
+}
+
+/// `ElementContextDetails`, which an element record and an annotation's elements both carry.
+fn element(
+    page_url: &str,
+    tag_name: &crate::base_schemas::TrimmedNonEmptyString,
+    [page_title, selector, component_name]: [&NullableShortString; 3],
+    source: &Option<ElementContextSource>,
+    [html_preview, styles]: [&str; 2],
+) -> bool {
+    let nullable = |value: &NullableShortString| value.as_deref().is_none_or(short);
+    short(page_url)
+        && name(tag_name)
+        && [page_title, selector, component_name]
+            .into_iter()
+            .all(nullable)
+        && source.as_ref().is_none_or(|source| {
+            nullable(&source.function_name)
+                && nullable(&source.file_name)
+                && source.line_number.is_none_or(safe_integer)
+                && source.column_number.is_none_or(safe_integer)
+        })
+        && fits(html_preview, 8_000)
+        && fits(styles, 8_000)
+}
+
+fn preview(record: &PreviewAnnotationContextRecord) -> bool {
+    short(&record.annotation_id)
+        && short(&record.page_url)
+        && record.page_title.as_deref().is_none_or(short)
+        && fits(&record.comment, 8_000)
+        && short(&record.target_summary)
+        && record.style_changes.len() <= 200
+        && record.style_changes.iter().all(|change| short(change))
+        && record.elements.as_ref().is_none_or(|elements| {
+            elements.len() <= 50
+                && elements.iter().all(|details| {
+                    element(
+                        &details.page_url,
+                        &details.tag_name,
+                        [
+                            &details.page_title,
+                            &details.selector,
+                            &details.component_name,
+                        ],
+                        &details.source,
+                        [&details.html_preview, &details.styles],
+                    )
+                })
+        })
+        && record
+            .element_ids
+            .as_ref()
+            .is_none_or(|ids| ids.len() <= 50 && ids.iter().all(|id| short(id)))
+        && record.region_count.is_none_or(safe_integer)
+        && record.stroke_count.is_none_or(safe_integer)
+        && record.style_change_details.as_ref().is_none_or(|changes| {
+            changes.len() <= 200
+                && changes.iter().all(|change| {
+                    short(&change.target_id)
+                        && change.selector.as_deref().is_none_or(short)
+                        && short(&change.property)
+                        && fits(&change.previous_value, 8_000)
+                        && fits(&change.value, 8_000)
+                })
+        })
+}
+
 impl ComposerContextRecord {
+    fn label(&self) -> &str {
+        match self {
+            Self::Image(record) => &record.label,
+            Self::File(record) => &record.label,
+            Self::Terminal(record) => &record.label,
+            Self::Element(record) => &record.label,
+            Self::PreviewAnnotation(record) => &record.label,
+            Self::ReviewComment(record) => &record.label,
+            Self::Mention(record) => &record.label,
+            Self::Skill(record) => &record.label,
+            Self::Thread(record) => &record.label,
+            Self::Environment(record) => &record.label,
+            Self::Response(record) => &record.label,
+            Self::Unknown(record) => &record.label,
+        }
+    }
+
+    /// Whether every length, count and integer is within the TypeScript schema's limit. Decoding
+    /// does not check these: a caller that takes records from an untrusted source does. The
+    /// context id, and an unknown record's kind and payload, are checked by decoding itself.
+    pub fn within_contract_limits(&self) -> bool {
+        use crate::assistant_citations::{
+            ASSISTANT_CITATION_CONTEXT_LENGTH, ASSISTANT_CITATION_MAX_COMMENT_LENGTH,
+            ASSISTANT_CITATION_MAX_ID_LENGTH, ASSISTANT_CITATION_MAX_TEXT_LENGTH,
+        };
+        let label = |value: &str| fits(value, COMPOSER_CONTEXT_LABEL_MAX_CHARS);
+        label(self.label())
+            && match self {
+                Self::Image(record) => {
+                    attachment(&record.attachment_id.0, &record.name.0, &record.mime_type.0)
+                        && safe_integer(record.size_bytes)
+                }
+                Self::File(record) => {
+                    attachment(&record.attachment_id.0, &record.name.0, &record.mime_type.0)
+                        && safe_integer(record.size_bytes)
+                }
+                Self::Terminal(record) => {
+                    name(&record.terminal_id)
+                        && name(&record.terminal_label)
+                        && safe_integer(record.line_start)
+                        && safe_integer(record.line_end)
+                        && fits(&record.text, COMPOSER_CONTEXT_TERMINAL_TEXT_MAX_CHARS)
+                }
+                Self::Element(record) => element(
+                    &record.page_url,
+                    &record.tag_name,
+                    [&record.page_title, &record.selector, &record.component_name],
+                    &record.source,
+                    [&record.html_preview, &record.styles],
+                ),
+                Self::PreviewAnnotation(record) => preview(record),
+                Self::ReviewComment(record) => {
+                    name(&record.section_id)
+                        && short(&record.section_title)
+                        && short(&record.file_path.0)
+                        && safe_integer(record.start_index)
+                        && safe_integer(record.end_index)
+                        && short(&record.range_label)
+                        && fits(&record.text, COMPOSER_CONTEXT_REVIEW_TEXT_MAX_CHARS)
+                        && fits(&record.diff, COMPOSER_CONTEXT_REVIEW_DIFF_MAX_CHARS)
+                        && record
+                            .fence_language
+                            .as_deref()
+                            .is_none_or(|language| fits(language, 64))
+                        && record.pull_request.as_ref().is_none_or(|pull_request| {
+                            safe_integer(pull_request.number)
+                                && short(&pull_request.title)
+                                && short(&pull_request.url)
+                                && short(&pull_request.head_branch)
+                                && short(&pull_request.base_branch)
+                        })
+                }
+                Self::Mention(record) => short(&record.path.0),
+                Self::Skill(record) => name(&record.name),
+                Self::Thread(record) => label(&record.title),
+                Self::Environment(_) | Self::Unknown(_) => true,
+                Self::Response(record) => {
+                    let citation = &record.citation;
+                    let id = |value: &str| fits(value, ASSISTANT_CITATION_MAX_ID_LENGTH);
+                    id(&citation.environment_id.0)
+                        && id(&citation.thread_id.0)
+                        && id(&citation.message_id.0)
+                        && fits(&citation.text, ASSISTANT_CITATION_MAX_TEXT_LENGTH)
+                        && citation.comment.as_ref().is_none_or(|comment| {
+                            comment.as_deref().is_none_or(|comment| {
+                                fits(comment, ASSISTANT_CITATION_MAX_COMMENT_LENGTH)
+                            })
+                        })
+                        && safe_integer(citation.start)
+                        && safe_integer(citation.end)
+                        && fits(&citation.prefix, ASSISTANT_CITATION_CONTEXT_LENGTH)
+                        && fits(&citation.suffix, ASSISTANT_CITATION_CONTEXT_LENGTH)
+                        && record.subagents.as_ref().is_none_or(|subagents| {
+                            subagents.as_ref().is_none_or(|subagents| {
+                                subagents.len() <= 20
+                                    && subagents.iter().all(|subagent| label(&subagent.title))
+                            })
+                        })
+                }
+            }
+    }
+
     pub fn context_id(&self) -> &ComposerContextId {
         match self {
             Self::Image(record) => &record.context_id,
@@ -826,36 +1017,61 @@ impl ComposerContextRecord {
     }
 }
 
-fn decode_context_records<E: serde::de::Error>(
-    values: Vec<serde_json::Value>,
-) -> Result<Vec<ComposerContextRecord>, E> {
-    if values.len() > COMPOSER_CONTEXT_MAX_RECORDS {
-        return Err(E::custom("too many context records"));
+/// A records array of at most `COMPOSER_CONTEXT_MAX_RECORDS` entries. It stops at the first entry
+/// past the limit, so a longer array is never built.
+fn deserialize_record_values<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<serde_json::Value>, D::Error> {
+    struct Bounded;
+    impl<'de> serde::de::Visitor<'de> for Bounded {
+        type Value = Vec<serde_json::Value>;
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an array of context records")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut sequence: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut values = Vec::new();
+            while values.len() < COMPOSER_CONTEXT_MAX_RECORDS {
+                let Some(value) = sequence.next_element()? else {
+                    return Ok(values);
+                };
+                values.push(value);
+            }
+            if sequence.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(serde::de::Error::custom("too many context records"));
+            }
+            Ok(values)
+        }
     }
-    Ok(values
+    deserializer.deserialize_seq(Bounded)
+}
+
+fn decode_context_records(values: Vec<serde_json::Value>) -> Vec<ComposerContextRecord> {
+    values
         .into_iter()
         .filter_map(|value| serde_json::from_value(value).ok())
-        .collect())
+        .collect()
 }
 
 pub(crate) fn deserialize_context_records<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<ComposerContextRecord>, D::Error> {
-    let values = <Vec<serde_json::Value> as serde::Deserialize>::deserialize(deserializer)?;
-    decode_context_records(values)
+    deserialize_record_values(deserializer).map(decode_context_records)
 }
 
 fn deserialize_message_records<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<ComposerContextRecord>, D::Error> {
-    let values = <Vec<serde_json::Value> as serde::Deserialize>::deserialize(deserializer)?;
+    let values = deserialize_record_values(deserializer)?;
     let encoded = serde_json::to_string(&values).map_err(serde::de::Error::custom)?;
     if encoded.encode_utf16().count() > 16_000_000 {
         return Err(serde::de::Error::custom(
             "context records exceed the serialized size limit",
         ));
     }
-    let records = decode_context_records::<D::Error>(values)?;
+    let records = decode_context_records(values);
     let mut ids = std::collections::BTreeSet::new();
     if records
         .iter()

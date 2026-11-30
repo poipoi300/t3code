@@ -97,3 +97,26 @@ fn transfer_credentials_enforce_token_limits_and_require_nullable_refresh_token(
         .remove("refreshToken");
     assert!(serde_json::from_value::<ChatGptTransferredCredentials>(missing).is_err());
 }
+
+#[test]
+fn a_context_record_array_is_refused_at_the_first_record_past_the_limit() {
+    let records = vec!["{}"; 201].join(",");
+    // What follows the 201st record is never read, so its not being JSON does not show.
+    let fragment = format!(
+        r#"{{"version":1,"source":{{"environmentId":"env"}},"records":[{records},nonsense"#
+    );
+    let message = format!(r#"{{"version":1,"records":[{records},nonsense"#);
+    for error in [
+        serde_json::from_str::<
+            t3_contracts::composer_context_clipboard::ComposerContextClipboardFragment,
+        >(&fragment)
+        .err(),
+        serde_json::from_str::<t3_contracts::composer_context::OrchestrationMessageContext>(
+            &message,
+        )
+        .err(),
+    ] {
+        let error = error.map(|error| error.to_string()).unwrap_or_default();
+        assert!(error.contains("too many context records"), "{error}");
+    }
+}

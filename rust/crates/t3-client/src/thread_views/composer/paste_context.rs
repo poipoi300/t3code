@@ -35,20 +35,34 @@ const ENCODED_FRAGMENT_MAX_CHARS: usize = MAX_FRAGMENT_CHARS * 9;
 const HTML_WRAPPER_SLACK_CHARS: usize = 4096;
 const ATTRIBUTE: &str = "data-t3-context-fragment";
 
+// The TypeScript schema bounds neither of the next three, and an import allocates by them. The
+// values are far past what a person draws or what an environment names a thread.
+/// Regions, and separately strokes, of one pasted annotation.
+pub const PASTED_ANNOTATION_MARKS_MAX: u64 = 1_000;
+/// Regions and strokes of all the annotations of one paste.
+pub const PASTED_MARKS_MAX: u64 = 4_000;
+/// An environment, thread or item id, in UTF-16 code units.
+const PASTED_ID_MAX_CHARS: usize = 4_096;
+/// Objects, arrays and their members in the fragment's JSON. Two hundred full records stay under
+/// it; it bounds what parsing the fields a record does not have can build.
+const FRAGMENT_MAX_VALUES: usize = 500_000;
+
 /// Why a fragment was not used. The text it came with is still pasted, as text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FragmentRefusal {
-    /// The HTML, the attribute or the decoded JSON is past its limit.
+    /// The HTML, the attribute, the decoded JSON, or a count or length in a record is past its
+    /// limit.
     TooLarge,
     /// A bad percent escape, bytes that are not UTF-8, JSON that does not parse, a record count
-    /// past `COMPOSER_CONTEXT_MAX_RECORDS`, or a shape the contract does not accept.
+    /// past `COMPOSER_CONTEXT_MAX_RECORDS`, a shape the contract does not accept, or a pull
+    /// request whose URL is not HTTPS.
     Malformed,
 }
 
 /// Whether `value` is past `limit` UTF-16 code units, counting no more than it must.
 fn exceeds_utf16(value: &str, limit: usize) -> bool {
     value.len() > limit.saturating_mul(3)
-        || (value.len() > limit && value.encode_utf16().count() > limit)
+        || (value.len() > limit && value.encode_utf16().nth(limit).is_some())
 }
 
 /// Elements whose content is not markup, so the attribute's text inside them is text.
@@ -202,7 +216,7 @@ fn percent_decode(encoded: &str, max_units: usize) -> Result<String, FragmentRef
     let mut decoded = Vec::with_capacity(bytes.len().min(cap));
     let mut at = 0;
     while at < bytes.len() {
-        if decoded.len() > cap {
+        if decoded.len() >= cap {
             return Err(FragmentRefusal::TooLarge);
         }
         if bytes[at] == b'%' {
@@ -220,6 +234,94 @@ fn percent_decode(encoded: &str, max_units: usize) -> Result<String, FragmentRef
         }
     }
     String::from_utf8(decoded).map_err(|_| FragmentRefusal::Malformed)
+}
+
+/// Whether `json` holds more than `limit` openers and separators outside its strings. Every value
+/// inside a container follows one, so this bounds what parsing builds, in one pass over the bytes.
+fn too_many_values(json: &str, limit: usize) -> bool {
+    let mut bytes = json.bytes();
+    let mut values = 0;
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'"' => {
+                while let Some(byte) = bytes.next() {
+                    match byte {
+                        b'\\' => {
+                            bytes.next();
+                        }
+                        b'"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            b'[' | b'{' | b',' => {
+                values += 1;
+                if values > limit {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The limits a pasted record must be within before anything is built from it.
+fn check_records(records: &[ComposerContextRecord]) -> Result<(), FragmentRefusal> {
+    let id = |value: &str| !exceeds_utf16(value, PASTED_ID_MAX_CHARS);
+    let mut marks = 0_u64;
+    for record in records {
+        if !record.within_contract_limits() {
+            return Err(FragmentRefusal::TooLarge);
+        }
+        let ids_fit = match record {
+            ComposerContextRecord::PreviewAnnotation(annotation) => {
+                for count in [annotation.region_count, annotation.stroke_count] {
+                    let count = count.unwrap_or(0);
+                    if count > PASTED_ANNOTATION_MARKS_MAX {
+                        return Err(FragmentRefusal::TooLarge);
+                    }
+                    marks += count;
+                }
+                true
+            }
+            ComposerContextRecord::Thread(thread) => {
+                id(&thread.environment_id.0) && id(&thread.thread_id.0)
+            }
+            ComposerContextRecord::Environment(environment) => id(&environment.environment_id.0),
+            ComposerContextRecord::Response(response) => {
+                id(&response.item_id.0)
+                    && response
+                        .subagents
+                        .iter()
+                        .flatten()
+                        .flatten()
+                        .all(|subagent| {
+                            id(&subagent.thread_id.0)
+                                && subagent
+                                    .environment_id
+                                    .iter()
+                                    .flatten()
+                                    .all(|environment| id(&environment.0))
+                        })
+            }
+            ComposerContextRecord::ReviewComment(comment) => {
+                if let Some(pull_request) = &comment.pull_request
+                    && url::Url::parse(&pull_request.url)
+                        .ok()
+                        .is_none_or(|url| url.scheme() != "https")
+                {
+                    return Err(FragmentRefusal::Malformed);
+                }
+                true
+            }
+            _ => true,
+        };
+        if !ids_fit || marks > PASTED_MARKS_MAX {
+            return Err(FragmentRefusal::TooLarge);
+        }
+    }
+    Ok(())
 }
 
 /// `decodeComposerContextClipboardHtml`: `Ok(None)` when the HTML names no fragment, an error when
@@ -241,12 +343,16 @@ pub fn fragment_from_html(
     }
     // The decoded JSON is bounded again, after decoding and before any parsing.
     let json = percent_decode(encoded, MAX_FRAGMENT_CHARS)?;
-    if exceeds_utf16(&json, MAX_FRAGMENT_CHARS) {
+    if exceeds_utf16(&json, MAX_FRAGMENT_CHARS) || too_many_values(&json, FRAGMENT_MAX_VALUES) {
         return Err(FragmentRefusal::TooLarge);
     }
-    serde_json::from_str(&json)
-        .map(Some)
-        .map_err(|_| FragmentRefusal::Malformed)
+    let fragment: ComposerContextClipboardFragment =
+        serde_json::from_str(&json).map_err(|_| FragmentRefusal::Malformed)?;
+    if exceeds_utf16(&fragment.source.environment_id.0, PASTED_ID_MAX_CHARS) {
+        return Err(FragmentRefusal::TooLarge);
+    }
+    check_records(&fragment.records)?;
+    Ok(Some(fragment))
 }
 
 /// The records a paste brings and how its text is rewritten once they are in the draft.
@@ -619,5 +725,196 @@ mod tests {
             pasted.rewrite(&text, &taken),
             text.replacen(LINK, "[Parser](t3-context://v1/thread/thread_thread-b)", 1)
         );
+    }
+
+    /// The error of a fragment holding `records`, or `None` when it is usable.
+    fn refusal(records: Vec<Value>) -> Option<FragmentRefusal> {
+        fragment_from_html(&html_of(records)).err()
+    }
+
+    fn with(mut record: Value, field: &str, value: Value) -> Value {
+        record[field] = value;
+        record
+    }
+
+    fn review(url: Option<&str>) -> Value {
+        let mut record = json!({"version":1,"kind":"review-comment","contextId":"review-comment_r",
+            "label":"Review","sectionId":"s","sectionTitle":"t","filePath":"f","startIndex":0,
+            "endIndex":0,"rangeLabel":"Line 1","text":"fix","diff":""});
+        if let Some(url) = url {
+            record["pullRequest"] = json!({"number":1,"title":"t","url":url,"headBranch":"h",
+                "baseBranch":"b","state":"open","isDraft":false});
+        }
+        record
+    }
+
+    #[test]
+    fn counts_and_lengths_past_the_contracts_refuse_the_whole_fragment() {
+        let long = |units: usize| json!("x".repeat(units));
+        let many = |count: usize, item: Value| Value::Array(vec![item; count]);
+        let note = || annotation("preview-annotation_a1", None);
+        let terminal = || {
+            json!({"version":1,"kind":"terminal","contextId":"terminal_t","label":"T",
+                "terminalId":"t","terminalLabel":"T","lineStart":1,"lineEnd":1,"text":"x"})
+        };
+        let element = |styles: usize| {
+            json!({"pageUrl":"u","pageTitle":null,"tagName":"a","selector":null,"htmlPreview":"",
+                "componentName":null,"source":null,"styles":"x".repeat(styles)})
+        };
+        let change = |value: usize| {
+            json!({"targetId":"t","selector":null,"property":"p","previousValue":"",
+                "value":"x".repeat(value)})
+        };
+        let pasted_record = |record: Value| refusal(vec![thread("thread-b"), record]);
+        for (name, at_limit, past) in [
+            (
+                "label",
+                with(note(), "label", long(200)),
+                with(note(), "label", long(201)),
+            ),
+            (
+                "comment",
+                with(note(), "comment", long(8_000)),
+                with(note(), "comment", long(8_001)),
+            ),
+            (
+                "pageUrl",
+                with(note(), "pageUrl", long(2_048)),
+                with(note(), "pageUrl", long(2_049)),
+            ),
+            (
+                "annotationId",
+                with(note(), "annotationId", long(2_048)),
+                with(note(), "annotationId", long(2_049)),
+            ),
+            (
+                "styleChanges",
+                with(note(), "styleChanges", many(200, json!("a: b → c"))),
+                with(note(), "styleChanges", many(201, json!("a: b → c"))),
+            ),
+            (
+                "elements",
+                with(note(), "elements", many(50, element(1))),
+                with(note(), "elements", many(51, element(1))),
+            ),
+            (
+                "element styles",
+                with(note(), "elements", many(1, element(8_000))),
+                with(note(), "elements", many(1, element(8_001))),
+            ),
+            (
+                "elementIds",
+                with(note(), "elementIds", many(50, json!("e"))),
+                with(note(), "elementIds", many(51, json!("e"))),
+            ),
+            (
+                "styleChangeDetails",
+                with(note(), "styleChangeDetails", many(200, change(1))),
+                with(note(), "styleChangeDetails", many(201, change(1))),
+            ),
+            (
+                "style value",
+                with(note(), "styleChangeDetails", many(1, change(8_000))),
+                with(note(), "styleChangeDetails", many(1, change(8_001))),
+            ),
+            (
+                "regionCount",
+                with(note(), "regionCount", json!(1_000)),
+                with(note(), "regionCount", json!(1_001)),
+            ),
+            (
+                "strokeCount",
+                with(note(), "strokeCount", json!(1_000)),
+                with(note(), "strokeCount", json!(2_000_000_u64)),
+            ),
+            (
+                "terminal text",
+                with(terminal(), "text", long(64_000)),
+                with(terminal(), "text", long(64_001)),
+            ),
+            (
+                "line number",
+                with(terminal(), "lineEnd", json!(9_007_199_254_740_991_u64)),
+                with(terminal(), "lineEnd", json!(9_007_199_254_740_992_u64)),
+            ),
+            (
+                "review diff",
+                with(review(None), "diff", long(32_000)),
+                with(review(None), "diff", long(32_001)),
+            ),
+            (
+                "thread id",
+                with(thread("thread-c"), "threadId", long(4_096)),
+                with(thread("thread-c"), "threadId", long(4_097)),
+            ),
+            (
+                "attachment id",
+                with(image("image_i"), "attachmentId", long(128)),
+                with(image("image_i"), "attachmentId", long(129)),
+            ),
+        ] {
+            assert_eq!(pasted_record(at_limit), None, "{name} at its limit");
+            assert_eq!(
+                pasted_record(past),
+                Some(FragmentRefusal::TooLarge),
+                "{name} past its limit"
+            );
+        }
+    }
+
+    #[test]
+    fn the_marks_of_one_paste_are_bounded_together() {
+        let annotations = |count: usize| {
+            (0..count)
+                .map(|index| {
+                    let mut record = annotation(&format!("preview-annotation_{index}"), None);
+                    record["regionCount"] = json!(500);
+                    record["strokeCount"] = json!(500);
+                    record
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(refusal(annotations(4)), None);
+        assert_eq!(refusal(annotations(5)), Some(FragmentRefusal::TooLarge));
+    }
+
+    #[test]
+    fn a_fragment_of_too_many_values_is_refused_before_it_is_built() {
+        let nested = |count: usize| {
+            vec![with(
+                thread("thread-b"),
+                "junk",
+                Value::Array(vec![json!(0); count]),
+            )]
+        };
+        assert_eq!(refusal(nested(400_000)), None);
+        assert_eq!(refusal(nested(600_000)), Some(FragmentRefusal::TooLarge));
+        // Punctuation inside strings is not structure.
+        let words = with(thread("thread-b"), "junk", json!("[{,\\\"".repeat(200_000)));
+        assert_eq!(refusal(vec![words]), None);
+    }
+
+    #[test]
+    fn a_pull_request_opens_over_https_only() {
+        assert_eq!(refusal(vec![review(Some("https://host.test/pr/1"))]), None);
+        for url in [
+            "file:///etc/passwd",
+            "http://host.test/pr/1",
+            "javascript:alert(1)",
+            "host.test/pr/1",
+            "",
+        ] {
+            assert_eq!(
+                refusal(vec![review(Some(url))]),
+                Some(FragmentRefusal::Malformed),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_decoder_stops_at_its_cap_without_growing_past_it() {
+        assert_eq!(percent_decode("aaa", 1).as_deref(), Ok("aaa"));
+        assert_eq!(percent_decode("aaaa", 1), Err(FragmentRefusal::TooLarge));
     }
 }
