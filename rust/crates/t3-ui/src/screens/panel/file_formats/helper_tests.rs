@@ -12,7 +12,7 @@ use std::{
 };
 
 use futures::{FutureExt, executor::block_on};
-use t3_platform::isolated::{CallError, Launcher, Payload, Worker};
+use t3_platform::isolated::{CallError, Launcher, Payload, Slots, Worker};
 
 use super::{
     font::{Raw, Refusal},
@@ -55,6 +55,8 @@ fn launcher() -> Launcher {
     Launcher::current_exe(["--exact", SERVE_TEST, "--nocapture", "--test-threads=1"])
         .expect("this test binary")
         .env(ENTRY, "1")
+        // Slots of its own: tests running together must not wait for each other's helpers.
+        .slots(Slots::new(2))
 }
 
 /// User and system CPU seconds of a process, from `/proc/<pid>/stat`.
@@ -264,7 +266,8 @@ fn assert_dropping_kills_the_helper<T>(
         Launcher::current_exe(["--exact", SERVE_TEST, "--nocapture", "--test-threads=1"])
             .expect("this test binary")
             .env(ENTRY, "spin")
-            .env(MARK, mark);
+            .env(MARK, mark)
+            .slots(Slots::new(1));
     let mut open = preview(Helper::provided(spinning));
     assert!(open.as_mut().now_or_never().is_none(), "{mark}");
     let mut pid = 0;

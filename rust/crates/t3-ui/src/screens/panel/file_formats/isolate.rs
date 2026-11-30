@@ -179,8 +179,9 @@ async fn helper_database(
     {
         Ok(reply) => Some(match wire::read_open_reply(&reply) {
             Some(Ok(tables)) => {
-                // A helper that is killed later is replaced by one that opens this file again.
-                worker.set_prelude(Some(payload));
+                // A helper that is killed later is replaced by one that opens this file again,
+                // in the time an open has and not in the time of the page that needs it.
+                worker.set_prelude(Some((payload, limit(OPEN_LIMIT))));
                 Ok(Opened {
                     tables,
                     engine: Engine::Helper(worker),

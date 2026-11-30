@@ -4,8 +4,9 @@
 //! re-reads the format to predict its cost can always be made to disagree with the real parser.
 //! So the parse runs in a helper process: the host ([`Worker`]) kills it at a wall-clock deadline,
 //! when the worker is dropped (the viewer closed) and when it exceeds the reply bound, and the
-//! helper ([`serve`]) limits its own address space. Only bytes cross: a request frame in, a reply
-//! frame out. The TypeScript reference did the same with a web worker it terminated after 30 s.
+//! helper ([`serve`]) limits its own address space. Only so many helpers live at once
+//! ([`Slots`]). Only bytes cross: a request frame in, a reply frame out. The TypeScript reference
+//! did the same with a web worker it terminated after 30 s.
 //!
 //! This is a resource boundary, not a sandbox: the helper has the app's privileges.
 //!
@@ -19,8 +20,8 @@ use std::{
     ffi::OsString,
     io::{self, Read, Write},
     sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
+        Arc, LazyLock,
+        atomic::{AtomicU32, AtomicUsize, Ordering},
         mpsc,
     },
     time::Duration,
@@ -30,7 +31,7 @@ use t3_process::{Environment, ProcessOptions, SpawnedProcess};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{ChildStdin, ChildStdout},
-    sync::{mpsc as jobs, oneshot},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc as jobs, oneshot},
 };
 
 /// What a helper writes before its first reply.
@@ -45,13 +46,16 @@ const PRELUDE_REPLY: usize = 16 * 1024 * 1024;
 const SELF_EXIT_SLACK: Duration = Duration::from_secs(5);
 /// The largest request a helper reads.
 const MAX_REQUEST: usize = 128 * 1024 * 1024;
+/// Helpers alive at once in this process, for launchers not given [`Slots`] of their own.
+const MAX_HELPERS: usize = 4;
 
 #[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
 pub enum CallError {
     /// No helper could be started or none answered: run without isolation or refuse.
     #[error("the helper process is unavailable")]
     Unavailable,
-    /// The deadline passed. The helper was killed and reaped before this was returned.
+    /// The deadline passed, or no [`Slots`] came free within it. A helper that was working on
+    /// the request was killed and reaped before this was returned.
     #[error("the helper did not answer before the deadline")]
     Deadline,
     /// The reply was larger than the caller allows. The helper was killed.
@@ -62,6 +66,56 @@ pub enum CallError {
     Failed,
 }
 
+/// How many helpers may live at once. A worker takes a slot to start a helper and gives it back
+/// when that helper is gone. When none is free, an idle helper is killed to make room (its
+/// worker's prelude restores it on its next call) and a busy one is waited for.
+#[derive(Debug)]
+pub struct Slots {
+    free: Arc<Semaphore>,
+    /// Workers waiting for a slot.
+    waiting: AtomicUsize,
+    /// Wakes one idle worker to give its slot up.
+    wanted: Notify,
+}
+
+/// Counts one waiting worker for as long as it waits, however the wait ends.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Slots {
+    pub fn new(helpers: usize) -> Arc<Self> {
+        Arc::new(Self {
+            free: Arc::new(Semaphore::new(helpers)),
+            waiting: AtomicUsize::new(0),
+            wanted: Notify::new(),
+        })
+    }
+
+    fn shared() -> Arc<Self> {
+        static SHARED: LazyLock<Arc<Slots>> = LazyLock::new(|| Slots::new(MAX_HELPERS));
+        SHARED.clone()
+    }
+
+    async fn take(&self) -> Option<OwnedSemaphorePermit> {
+        if let Ok(slot) = self.free.clone().try_acquire_owned() {
+            return Some(slot);
+        }
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let _waiting = Waiting(&self.waiting);
+        self.wanted.notify_one();
+        self.free.clone().acquire_owned().await.ok()
+    }
+
+    fn is_wanted(&self) -> bool {
+        self.waiting.load(Ordering::SeqCst) > 0
+    }
+}
+
 /// How to start a helper: the executable and its arguments. The default is the running
 /// executable with a flag its `main` recognises.
 #[derive(Clone, Debug)]
@@ -69,6 +123,7 @@ pub struct Launcher {
     program: OsString,
     args: Vec<OsString>,
     env: Environment,
+    slots: Arc<Slots>,
 }
 
 impl Launcher {
@@ -80,7 +135,15 @@ impl Launcher {
             program: program.into(),
             args: args.into_iter().map(Into::into).collect(),
             env: Environment::new(),
+            slots: Slots::shared(),
         }
+    }
+
+    /// Counts this launcher's helpers against `slots` and not the process's shared ones.
+    #[must_use]
+    pub fn slots(mut self, slots: Arc<Slots>) -> Self {
+        self.slots = slots;
+        self
     }
 
     /// The running executable, started with `args`.
@@ -117,20 +180,31 @@ impl From<Vec<u8>> for Payload {
     }
 }
 
-struct Job {
+/// What one [`Worker::call`] asks for.
+struct Request {
     payload: Payload,
     deadline: Duration,
     max_reply: usize,
+}
+
+struct Job {
+    request: Request,
     reply: oneshot::Sender<Result<Vec<u8>, CallError>>,
+}
+
+/// The request replayed to a replacement helper, and the time that may take.
+struct Prelude {
+    payload: Payload,
+    budget: Duration,
 }
 
 enum Message {
     Call(Job),
-    Prelude(Option<Payload>),
+    Prelude(Option<Prelude>),
 }
 
-/// One helper process at a time, started on the first call and again after it dies or is killed.
-/// Requests run one after another.
+/// One helper process at a time, started on the first call and again after it dies or is killed
+/// (an idle one also to make room in its [`Slots`]). Requests run one after another.
 ///
 /// Dropping the worker kills the helper, whatever it is doing. Dropping one call's future does
 /// not: a request not yet started is never sent, and one already running finishes within its
@@ -170,15 +244,19 @@ impl Worker {
         }
     }
 
-    /// Replays `payload` to every helper this starts, before the request that needed it, so a
-    /// helper replaced after a kill has the state (an opened database) its caller relies on.
-    pub fn set_prelude(&self, payload: Option<Payload>) {
-        let _ = self.jobs.send(Message::Prelude(payload));
+    /// Replays the payload to every helper this starts from now on, before the request that
+    /// needed it, so a replaced helper has the state (an opened database) its caller relies on.
+    /// Its duration bounds starting that helper and replaying, apart from the call's deadline:
+    /// state that was slow to build the first time does not use up a later request's time.
+    pub fn set_prelude(&self, prelude: Option<(Payload, Duration)>) {
+        let prelude = prelude.map(|(payload, budget)| Prelude { payload, budget });
+        let _ = self.jobs.send(Message::Prelude(prelude));
     }
 
-    /// Sends `payload` and waits for a reply of at most `max_reply` bytes. The whole call, starting
-    /// a helper included, is bounded by `deadline`. On any error the helper has been killed and
-    /// reaped by the time this returns.
+    /// Sends `payload` and waits for a reply of at most `max_reply` bytes. `deadline` bounds the
+    /// request, starting a first helper included. Waiting for a free slot is bounded by the same
+    /// duration, and replacing a helper by the prelude's own. On any error the helper has been
+    /// killed and reaped by the time this returns.
     pub async fn call(
         &self,
         payload: Payload,
@@ -188,9 +266,11 @@ impl Worker {
         let (reply, answer) = oneshot::channel();
         self.jobs
             .send(Message::Call(Job {
-                payload,
-                deadline,
-                max_reply,
+                request: Request {
+                    payload,
+                    deadline,
+                    max_reply,
+                },
                 reply,
             }))
             .map_err(|_| CallError::Unavailable)?;
@@ -207,6 +287,8 @@ struct Live {
     process: SpawnedProcess,
     stdin: ChildStdin,
     stdout: ChildStdout,
+    /// Held for as long as the helper lives; dropped after it has been killed.
+    _slot: OwnedSemaphorePermit,
 }
 
 async fn run(
@@ -215,20 +297,21 @@ async fn run(
     mut gone: oneshot::Receiver<()>,
     pid: Arc<AtomicU32>,
 ) {
+    let slots = launcher.slots.clone();
     let mut live: Option<Live> = None;
-    let mut prelude: Option<Payload> = None;
+    let mut prelude: Option<Prelude> = None;
     loop {
+        // An idle helper gives its slot to a worker that is waiting for one.
+        if live.is_some() && requests.is_empty() && slots.is_wanted() {
+            discard(&mut live, &pid).await;
+        }
         let message = tokio::select! {
             biased;
             _ = &mut gone => break,
             message = requests.recv() => message,
+            () = slots.wanted.notified(), if live.is_some() => continue,
         };
-        let Job {
-            payload,
-            deadline,
-            max_reply,
-            reply,
-        } = match message {
+        let Job { request, mut reply } = match message {
             Some(Message::Call(job)) => job,
             Some(Message::Prelude(next)) => {
                 prelude = next;
@@ -240,21 +323,25 @@ async fn run(
         if reply.is_closed() {
             continue;
         }
-        let work = exchange(
-            &launcher,
-            &mut live,
-            prelude.as_ref(),
-            &payload,
-            deadline,
-            max_reply,
-            &pid,
-        );
+        let mut slot = None;
+        if live.is_none() {
+            let taken = tokio::select! {
+                biased;
+                _ = &mut gone => break,
+                () = reply.closed() => continue,
+                taken = tokio::time::timeout(request.deadline, slots.take()) => taken,
+            };
+            let Ok(Some(taken)) = taken else {
+                let _ = reply.send(Err(CallError::Deadline));
+                continue;
+            };
+            slot = Some(taken);
+        }
+        let work = exchange(&launcher, &mut live, slot, prelude.as_ref(), &request, &pid);
         let finished = tokio::select! {
             biased;
             _ = &mut gone => None,
-            finished = tokio::time::timeout(deadline, work) => {
-                Some(finished.unwrap_or(Err(CallError::Deadline)))
-            }
+            finished = work => Some(finished),
         };
         let Some(outcome) = finished else {
             break;
@@ -267,6 +354,16 @@ async fn run(
     discard(&mut live, &pid).await;
 }
 
+/// `work`, or [`CallError::Deadline`] after `limit`.
+async fn within<T>(
+    limit: Duration,
+    work: impl Future<Output = Result<T, CallError>>,
+) -> Result<T, CallError> {
+    tokio::time::timeout(limit, work)
+        .await
+        .unwrap_or(Err(CallError::Deadline))
+}
+
 /// Kills the helper and waits until it is gone.
 async fn discard(live: &mut Option<Live>, pid: &AtomicU32) {
     pid.store(0, Ordering::Relaxed);
@@ -275,30 +372,50 @@ async fn discard(live: &mut Option<Live>, pid: &AtomicU32) {
     }
 }
 
+/// One request, starting a helper first where there is none (`slot` is then the new one's).
 async fn exchange(
     launcher: &Launcher,
     live: &mut Option<Live>,
-    prelude: Option<&Payload>,
-    payload: &Payload,
-    deadline: Duration,
-    max_reply: usize,
+    slot: Option<OwnedSemaphorePermit>,
+    prelude: Option<&Prelude>,
+    request: &Request,
     pid: &AtomicU32,
 ) -> Result<Vec<u8>, CallError> {
-    if live.is_none() {
-        let started = start(launcher).await?;
-        pid.store(started.process.id().unwrap_or(0), Ordering::Relaxed);
-        let live = live.insert(started);
-        if let Some(prelude) = prelude {
-            send(live, prelude, deadline).await?;
-            receive(live, PRELUDE_REPLY).await?;
-        }
+    // A replacement helper: starting it and replaying the prelude have the prelude's own time.
+    if live.is_none()
+        && let Some(prelude) = prelude
+    {
+        let slot = slot.ok_or(CallError::Failed)?;
+        within(prelude.budget, async {
+            let live = live.insert(start(launcher, slot, pid).await?);
+            send(live, &prelude.payload, prelude.budget).await?;
+            receive(live, PRELUDE_REPLY).await
+        })
+        .await?;
+        return within(request.deadline, ask(live, request)).await;
     }
-    let live = live.as_mut().ok_or(CallError::Failed)?;
-    send(live, payload, deadline).await?;
-    receive(live, max_reply).await
+    within(request.deadline, async {
+        if live.is_none() {
+            let slot = slot.ok_or(CallError::Failed)?;
+            *live = Some(start(launcher, slot, pid).await?);
+        }
+        ask(live, request).await
+    })
+    .await
 }
 
-async fn start(launcher: &Launcher) -> Result<Live, CallError> {
+/// Sends the request to the running helper and reads its reply.
+async fn ask(live: &mut Option<Live>, request: &Request) -> Result<Vec<u8>, CallError> {
+    let live = live.as_mut().ok_or(CallError::Failed)?;
+    send(live, &request.payload, request.deadline).await?;
+    receive(live, request.max_reply).await
+}
+
+async fn start(
+    launcher: &Launcher,
+    slot: OwnedSemaphorePermit,
+    pid: &AtomicU32,
+) -> Result<Live, CallError> {
     let mut options = ProcessOptions::new(&launcher.program).args(launcher.args.iter());
     options.env = launcher.env.clone();
     options.timeout = None;
@@ -322,9 +439,13 @@ async fn start(launcher: &Launcher) -> Result<Live, CallError> {
         process,
         stdin,
         stdout,
+        _slot: slot,
     };
     match tokio::time::timeout(HANDSHAKE, handshake(&mut live.stdout)).await {
-        Ok(true) => Ok(live),
+        Ok(true) => {
+            pid.store(live.process.id().unwrap_or(0), Ordering::Relaxed);
+            Ok(live)
+        }
         _ => {
             let _ = live.process.kill().await;
             Err(CallError::Unavailable)
@@ -431,7 +552,7 @@ pub fn serve(
         let allowed = deadline + SELF_EXIT_SLACK;
         std::thread::spawn(move || {
             if let Err(mpsc::RecvTimeoutError::Timeout) = watching.recv_timeout(allowed) {
-                std::process::exit(124);
+                end_at_once();
             }
         });
         let reply = handler(&request, deadline);
@@ -442,6 +563,15 @@ pub fn serve(
         output.write_all(&reply)?;
         output.flush()?;
     }
+}
+
+/// Ends this process without running destructors or `atexit` handlers, which could wait for a
+/// lock the overrunning request holds. Unix kills itself (`_exit` is not callable without
+/// `unsafe`); elsewhere `abort` is the immediate end.
+fn end_at_once() -> ! {
+    #[cfg(unix)]
+    let _ = nix::sys::signal::kill(nix::unistd::Pid::this(), nix::sys::signal::Signal::SIGKILL);
+    std::process::abort()
 }
 
 #[cfg(unix)]

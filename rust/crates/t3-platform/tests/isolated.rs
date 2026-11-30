@@ -1,18 +1,88 @@
-//! The isolated helper host against a real helper process (`tests/support/isolated_worker.rs`).
+//! The isolated helper host against a real helper process: this test binary again, run as the
+//! one test that serves requests.
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{hint::black_box, path::PathBuf, sync::Arc, time::Duration};
 
 use futures::{FutureExt, executor::block_on};
-use t3_platform::isolated::{CallError, Launcher, Payload, Worker};
+use t3_platform::isolated::{CallError, Launcher, Limits, Payload, Slots, Worker};
 
-const FIXTURE: &str = env!("CARGO_BIN_EXE_isolated-worker-fixture");
+/// Set in a helper's environment: [`serve_as_the_fixture_helper`] then serves.
+const ENTRY: &str = "T3_PLATFORM_TEST_HELPER";
+const SERVE: [&str; 4] = [
+    "--exact",
+    "serve_as_the_fixture_helper",
+    "--nocapture",
+    "--test-threads=1",
+];
 const REPLY: usize = 1024 * 1024;
 /// Long enough that a finished call is never the deadline.
 const LONG: Duration = Duration::from_secs(120);
 
+/// Not a test of its own: [`launcher`] starts this binary on it. An ordinary run returns.
+/// Request byte 0 picks what the helper does.
+#[test]
+fn serve_as_the_fixture_helper() {
+    if std::env::var_os(ENTRY).is_none() {
+        return;
+    }
+    let memory_bytes = std::env::var("FIXTURE_MEMORY_MIB")
+        .ok()
+        .and_then(|mib| mib.parse::<u64>().ok())
+        .map(|mib| mib * 1024 * 1024);
+    let mut flag = 0_u8;
+    let served =
+        t3_platform::isolated::serve(Limits { memory_bytes }, move |request, _deadline| {
+            match request.first() {
+                // Echo the rest.
+                Some(0) => request[1..].to_vec(),
+                // Spin on the CPU until killed.
+                Some(1) => loop {
+                    black_box(0_u64.wrapping_add(1));
+                },
+                // Touch that many times 16 MiB.
+                Some(2) => {
+                    let mib = usize::from(request[1]) * 16;
+                    let mut memory = vec![0_u8; mib * 1024 * 1024];
+                    for byte in memory.iter_mut().step_by(4096) {
+                        *byte = 1;
+                    }
+                    black_box(&memory);
+                    b"ok".to_vec()
+                }
+                // Sleep until killed.
+                Some(3) => loop {
+                    std::thread::sleep(Duration::from_secs(3600));
+                },
+                // Remember a fact.
+                Some(4) => {
+                    flag = request[1];
+                    Vec::new()
+                }
+                // Say it.
+                Some(5) => vec![flag],
+                // Reply with 16 * n KiB.
+                Some(6) => vec![7; usize::from(request[1]) * 16 * 1024],
+                // Say this process's id.
+                Some(7) => std::process::id().to_le_bytes().to_vec(),
+                // Take n tenths of a second (three without n), then answer.
+                Some(8) => {
+                    let tenths = request.get(1).copied().map_or(3, u64::from);
+                    std::thread::sleep(Duration::from_millis(100 * tenths));
+                    b"slow".to_vec()
+                }
+                _ => Vec::new(),
+            }
+        });
+    std::process::exit(i32::from(served.is_err()));
+}
+
+/// A helper counted against slots of its own, so tests running together do not share them.
 fn launcher() -> Launcher {
-    Launcher::new(FIXTURE, [] as [&str; 0])
+    Launcher::current_exe(SERVE)
+        .expect("this test binary")
+        .env(ENTRY, "1")
+        .slots(Slots::new(8))
 }
 
 fn request(bytes: &[u8]) -> Payload {
@@ -158,6 +228,17 @@ fn dropping_the_worker_kills_an_idle_helper() {
     gone(pid);
 }
 
+/// Waits until the helper is spinning on the request just sent.
+fn started_working(pid: u32) {
+    let before = cpu_seconds(pid).expect("running");
+    let mut waited = 0;
+    while cpu_seconds(pid).is_none_or(|cpu| cpu < before + 0.2) {
+        waited += 1;
+        assert!(waited < 3000, "the helper never started working");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn dropping_the_worker_kills_a_busy_helper() {
     // The viewer closing while the parser runs: a deadline a day away, so only the drop ends it.
@@ -171,12 +252,7 @@ fn dropping_the_worker_kills_a_busy_helper() {
             .await
     });
     assert!((&mut viewing).now_or_never().is_none());
-    let mut waited = 0;
-    while cpu_seconds(pid).is_none_or(|cpu| cpu < 0.2) {
-        waited += 1;
-        assert!(waited < 3000, "the helper never started working");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    started_working(pid);
     drop(viewing);
     gone(pid);
 }
@@ -213,7 +289,7 @@ fn a_reply_over_the_bound_is_refused_and_the_helper_killed() {
 #[test]
 fn a_prelude_is_replayed_to_a_replacement_helper() {
     let worker = Worker::new(launcher());
-    worker.set_prelude(Some(request(&[4, 42])));
+    worker.set_prelude(Some((request(&[4, 42]), LONG)));
     assert_eq!(
         block_on(worker.call(request(&[5]), LONG, REPLY)),
         Ok(vec![42])
@@ -241,5 +317,108 @@ fn a_program_that_is_not_a_helper_is_unavailable() {
     assert_eq!(
         block_on(silent.call(request(b"\0x"), LONG, REPLY)),
         Err(CallError::Unavailable)
+    );
+}
+
+/// The helper's own watchdog, with a host that never kills it: this test writes the frames itself.
+#[cfg(unix)]
+#[test]
+fn a_helper_whose_host_never_kills_it_ends_itself_without_exit_handlers() {
+    use std::{
+        io::Write,
+        os::unix::process::ExitStatusExt,
+        process::{Command, Stdio},
+    };
+
+    let mut helper = Command::new(std::env::current_exe().expect("this test binary"))
+        .args(SERVE)
+        .env(ENTRY, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("helper");
+    let mut stdin = helper.stdin.take().expect("stdin");
+    // A 100 ms deadline and the one-byte request that spins.
+    let mut frame = 100_u32.to_le_bytes().to_vec();
+    frame.extend(1_u32.to_le_bytes());
+    frame.push(1);
+    stdin.write_all(&frame).expect("request");
+    stdin.flush().expect("sent");
+    let pid = helper.id();
+    gone(pid);
+    let status = helper.wait().expect("ended");
+    // SIGKILL: no destructor or `atexit` handler ran, so none could wait on a lock.
+    assert_eq!(status.signal(), Some(9), "{status:?}");
+}
+
+#[test]
+fn a_replacement_helper_is_given_the_prelude_its_own_time() {
+    let worker = Worker::new(launcher());
+    // Replayed first, and slower (3 s) than the whole deadline of the call that needs it.
+    worker.set_prelude(Some((request(&[8, 30]), LONG)));
+    assert_eq!(
+        block_on(worker.call(request(b"\0page"), Duration::from_secs(2), REPLY)),
+        Ok(b"page".to_vec())
+    );
+}
+
+#[test]
+fn a_prelude_over_its_own_budget_fails_the_call_and_leaves_no_helper() {
+    let worker = Worker::new(launcher());
+    worker.set_prelude(Some((request(&[3]), Duration::from_millis(500))));
+    assert_eq!(
+        block_on(worker.call(request(b"\0page"), LONG, REPLY)),
+        Err(CallError::Deadline)
+    );
+    assert_eq!(worker.pid(), None);
+}
+
+#[test]
+fn an_idle_helper_makes_room_when_every_slot_is_taken() {
+    let launcher = launcher().slots(Slots::new(2));
+    let first = Worker::new(launcher.clone());
+    first.set_prelude(Some((request(&[4, 42]), LONG)));
+    let second = Worker::new(launcher.clone());
+    second.set_prelude(Some((request(&[4, 43]), LONG)));
+    let idle = [pid_of(&first), pid_of(&second)];
+    let third = Worker::new(launcher);
+    let newest = pid_of(&third);
+    assert!(exists(newest));
+    assert!(
+        idle.iter().filter(|pid| exists(**pid)).count() <= 1,
+        "no more than two helpers live at once"
+    );
+    // An evicted worker takes a slot back and is restored by its prelude.
+    for (worker, fact) in [(&first, 42), (&second, 43)] {
+        assert_eq!(
+            block_on(worker.call(request(&[5]), LONG, REPLY)),
+            Ok(vec![fact])
+        );
+    }
+}
+
+#[test]
+fn a_call_waits_for_a_busy_slot_and_gives_up_at_its_deadline() {
+    let launcher = launcher().slots(Slots::new(1));
+    let busy = Worker::new(launcher.clone());
+    let pid = pid_of(&busy);
+    let mut spinning = Box::pin(async move {
+        busy.call(request(&[1]), Duration::from_secs(24 * 3600), REPLY)
+            .await
+    });
+    assert!((&mut spinning).now_or_never().is_none());
+    started_working(pid);
+    let other = Worker::new(launcher);
+    assert_eq!(
+        block_on(other.call(request(b"\0x"), Duration::from_millis(500), REPLY)),
+        Err(CallError::Deadline)
+    );
+    assert_eq!(other.pid(), None, "no second helper was started");
+    assert!(exists(pid), "a busy helper is not evicted");
+    // The viewer holding the slot closes, and the waiting one gets it.
+    drop(spinning);
+    assert_eq!(
+        block_on(other.call(request(b"\0y"), LONG, REPLY)),
+        Ok(b"y".to_vec())
     );
 }

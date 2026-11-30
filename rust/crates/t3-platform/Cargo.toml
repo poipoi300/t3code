@@ -132,12 +132,6 @@ path = "tests/support/client_server.rs"
 required-features = ["integration-server"]
 test = false
 
-# The helper process the isolated-worker tests start; it answers requests as a preview helper does.
-[[bin]]
-name = "isolated-worker-fixture"
-path = "tests/support/isolated_worker.rs"
-test = false
-
 [[example]]
 name = "smoke"
 path = "examples/smoke.rs"
