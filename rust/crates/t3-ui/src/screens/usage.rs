@@ -11,7 +11,12 @@ use crate::{
         rt,
         tasks::{TaskOwner, watch},
     },
-    screens::settings::shell::region,
+    screens::{
+        composer::banners::{
+            PendingResetCredit, reset_credit_confirm_dialog, reset_credit_outcome_text,
+        },
+        settings::shell::region,
+    },
     state::{
         layout::layout_class,
         nav::{Navigator, Route, navigator},
@@ -31,10 +36,13 @@ use std::{
     rc::Rc,
 };
 use t3_client::{
-    composition::{ClientRuntime, usage::UsageTarget},
+    composition::{
+        ClientRuntime,
+        usage::{ResetCreditTarget, UsageTarget},
+    },
     platform::Platform,
     services::usage::{
-        limits::{Limits, WindowKey, limits},
+        limits::{Limits, ResetCreditChoice, WindowKey, limits},
         overview::{PROVIDERS, Report, merge},
     },
     types::{EnvironmentId, Generation, QueryState},
@@ -306,9 +314,19 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
         });
     });
     let prices = signal(false);
+    let pending_reset = signal(None::<PendingResetCredit>);
+    let pending_member = signal(None::<String>);
+    let redeem_busy = signal(false);
+    let redeem_status = signal(BTreeMap::<String, (bool, String)>::new());
+    let reset_tasks = TaskOwner::here();
     let nav = navigator();
     let palette = crate::screens::palette::palette_controller();
-    let can_close = move || !prices.get() && page.model.with(Option::is_none) && !palette.is_open();
+    let can_close = move || {
+        !prices.get()
+            && page.model.with(Option::is_none)
+            && pending_reset.with(Option::is_none)
+            && !palette.is_open()
+    };
     preferences::shortcuts(page, move || nav.top() == Route::Usage && can_close());
     let price_model = signal(String::new());
     let on_price = move |model: String| {
@@ -491,6 +509,81 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
             })
     });
     let expanded_limits = signal(BTreeSet::new());
+    let on_start_redeem: Rc<dyn Fn(String, ResetCreditChoice)> = {
+        let runtime = client.clone();
+        Rc::new(move |member_key: String, choice: ResetCreditChoice| {
+            if redeem_busy.get_untracked() {
+                return;
+            }
+            let target = ResetCreditTarget {
+                environment_id: choice.environment_id.clone(),
+                input: choice.input.clone(),
+            };
+            match runtime.bind_reset_credit(&target.environment_id, target.input.clone()) {
+                Ok(binding) => {
+                    pending_member.set(Some(member_key));
+                    pending_reset.set(Some(PendingResetCredit {
+                        choice,
+                        target,
+                        binding,
+                    }));
+                }
+                Err(error) => {
+                    if !crate::ui::toast::report_interrupted_write(&error) {
+                        redeem_status.update(|statuses| {
+                            statuses.insert(member_key, (true, error.to_string()));
+                        });
+                    }
+                }
+            }
+        })
+    };
+    let on_confirm_redeem: Rc<dyn Fn(PendingResetCredit)> = {
+        let runtime = client.clone();
+        Rc::new(move |item: PendingResetCredit| {
+            if redeem_busy.get_untracked() {
+                return;
+            }
+            let member_key = pending_member.get_untracked().unwrap_or_default();
+            let still_selected = page.metric.get_untracked() == "limits"
+                && selected
+                    .with_untracked(|all| all.iter().any(|t| t.id == item.target.environment_id));
+            if !still_selected {
+                crate::ui::toast::show_session_refusal();
+                return;
+            }
+            redeem_busy.set(true);
+            redeem_status.update(|statuses| {
+                statuses.remove(&member_key);
+            });
+            let operation = runtime.consume_reset_credit(&item.binding, &item.target);
+            reset_tasks.spawn(async move {
+                let result = operation.await;
+                redeem_busy.set(false);
+                match result {
+                    Ok(reply) => {
+                        let text = reply
+                            .warning
+                            .as_ref()
+                            .and_then(Option::as_ref)
+                            .map(|w| w.0.clone())
+                            .unwrap_or_else(|| reset_credit_outcome_text(&reply.outcome));
+                        redeem_status.update(|statuses| {
+                            statuses.insert(member_key, (false, text));
+                        });
+                    }
+                    Err(error) => {
+                        if !crate::ui::toast::report_interrupted_write(&error) {
+                            redeem_status.update(|statuses| {
+                                statuses.insert(member_key, (true, error.to_string()));
+                            });
+                        }
+                    }
+                }
+            });
+        })
+    };
+    let reset_dialog = reset_credit_confirm_dialog(pending_reset, redeem_busy, on_confirm_redeem);
     let content = region(
         move || {
             let metric = page.metric.get();
@@ -528,7 +621,14 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
                     .into_element();
                 }
                 UsageContent::Limits(limits) => {
-                    return limit_view(&runtime, limits, expanded_limits);
+                    return limit_view(
+                        &runtime,
+                        limits,
+                        expanded_limits,
+                        redeem_busy,
+                        redeem_status,
+                        on_start_redeem.clone(),
+                    );
                 }
                 UsageContent::Reports {
                     targets,
@@ -663,6 +763,7 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
             ))
             .child(detail)
             .child(price_dialog)
+            .child(reset_dialog)
             .into_element(),
         can_close,
     )
@@ -718,6 +819,9 @@ fn limit_view<P: Platform + Clone + 'static>(
     client: &ClientRuntime<P>,
     data: Limits,
     expanded: Signal<BTreeSet<(WindowKey, String)>>,
+    redeem_busy: Signal<bool>,
+    redeem_status: Signal<BTreeMap<String, (bool, String)>>,
+    on_start_redeem: Rc<dyn Fn(String, ResetCreditChoice)>,
 ) -> AnyElement {
     let mut body = view().app_class(tw("flex flex-col gap-3"));
     if data.windows.is_empty() && data.links.is_empty() && data.notices.is_empty() {
@@ -757,10 +861,94 @@ fn limit_view<P: Platform + Clone + 'static>(
         for member in w.accounts {
             let key = (w.key.clone(), member.key.clone());
             let toggle = key.clone();
+            let on_start_redeem = on_start_redeem.clone();
             let details = region(
                 move || expanded.with(|open| open.contains(&key)),
                 move |open| {
                     open.then(|| {
+                        let member_key = member.key.clone();
+                        let can_redeem = member.can_redeem;
+                        let mut credits_row = view().app_class(tw("flex flex-col gap-1"));
+                        if !member.reset_credits.is_empty() {
+                            for choice in &member.reset_credits {
+                                let choice = choice.clone();
+                                let summary = choice.summary.clone();
+                                let available = choice.available_count > 0;
+                                let on_redeem = on_start_redeem.clone();
+                                let status_member = member_key.clone();
+                                let action_label = if choice.action_label == "Use" {
+                                    t("Use")
+                                } else {
+                                    t("Use reset")
+                                };
+                                let btn = available.then(|| {
+                                    let choice_for_click = choice.clone();
+                                    let label = action_label.clone();
+                                    region(
+                                        move || redeem_busy.get(),
+                                        move |busy| {
+                                            let choice_for_click = choice_for_click.clone();
+                                            let on_redeem = on_redeem.clone();
+                                            let status_member = status_member.clone();
+                                            button(
+                                                ButtonContent::Label(if busy {
+                                                    t("Using…")
+                                                } else {
+                                                    label.clone()
+                                                }),
+                                                ButtonVariant::Outline,
+                                                ButtonSize::Xs,
+                                                move || busy || !can_redeem,
+                                                move || {
+                                                    on_redeem(
+                                                        status_member.clone(),
+                                                        choice_for_click.clone(),
+                                                    )
+                                                },
+                                            )
+                                        },
+                                    )
+                                });
+                                credits_row = credits_row.child(
+                                    view()
+                                        .app_class(tw("flex flex-row items-center gap-2"))
+                                        .child(text(summary))
+                                        .child(btn),
+                                );
+                            }
+                        } else if member.credits > 0 {
+                            credits_row = credits_row
+                                .child(text(tr(
+                                    "{count} reset credits banked",
+                                    &[("count", Value::Int(member.credits as i64))],
+                                )))
+                                .child(button(
+                                    ButtonContent::Label(t("Use reset")),
+                                    ButtonVariant::Outline,
+                                    ButtonSize::Xs,
+                                    || true,
+                                    || {},
+                                ));
+                        }
+                        let status_key = member_key.clone();
+                        let status_line = region(
+                            move || redeem_status.with(|all| all.get(&status_key).cloned()),
+                            move |status| {
+                                status.map(|(is_error, message)| {
+                                    text(message)
+                                        .role(if is_error {
+                                            AccessibilityRole::Alert
+                                        } else {
+                                            AccessibilityRole::None
+                                        })
+                                        .app_class(if is_error {
+                                            tw("text-xs text-destructive")
+                                        } else {
+                                            tw("text-xs text-muted-foreground")
+                                        })
+                                })
+                            },
+                        );
                         view()
                             .app_class(tw("flex flex-col gap-1 px-2 text-xs text-muted-foreground"))
                             .child(member.plan.as_ref().map(|plan| {
@@ -781,21 +969,8 @@ fn limit_view<P: Platform + Clone + 'static>(
                                     )],
                                 ))
                             }))
-                            .child((member.credits > 0).then(|| {
-                                text(tr(
-                                    "{count} reset credits banked",
-                                    &[("count", Value::Int(member.credits as i64))],
-                                ))
-                            }))
-                            .child((member.credits > 0).then(|| {
-                                button(
-                                    ButtonContent::Label(t("Use reset")),
-                                    ButtonVariant::Outline,
-                                    ButtonSize::Xs,
-                                    || true,
-                                    || {},
-                                )
-                            }))
+                            .child(credits_row)
+                            .child(status_line)
                             .child(member.reset.clone().map(text))
                             .child(
                                 (member.reset.is_some() && member.restores_percent > 0.).then(

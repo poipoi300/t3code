@@ -1222,3 +1222,200 @@ fn clearing_mixed_cells_writes_empty_alias_and_optional_rates() {
     app.wait_for("Mixed alias and both optional rates cleared")
         .expect("exact patches");
 }
+
+fn claude_provider_with_reset_credit() -> serde_json::Value {
+    json!([{
+        "instanceId": "claude-a",
+        "driver": "claudeAgent",
+        "enabled": true,
+        "installed": true,
+        "version": "2.1.301",
+        "status": "ready",
+        "auth": {"status": "authenticated", "email": "alpha@example.invalid"},
+        "checkedAt": "2026-06-20T00:00:00Z",
+        "models": [],
+        "skills": [],
+        "slashCommands": [],
+        "usageLimits": {
+            "checkedAt": "2026-06-20T00:00:00Z",
+            "windows": [{
+                "id": "five_hour",
+                "kind": "session",
+                "label": "Session",
+                "usedPercent": 100,
+                "resetsAt": "2026-06-20T05:00:00Z",
+                "windowDurationMins": 300
+            }],
+            "resetCredits": {
+                "availableCount": 1,
+                "options": [{
+                    "creditId": "grant-a",
+                    "label": "Session reset",
+                    "description": "Clears the 5-hour session window.",
+                    "availableCount": 1
+                }]
+            }
+        }
+    }])
+}
+
+#[component]
+fn ResetCreditUsageFixture() -> impl IntoElement {
+    build_reset_credit_usage_fixture(true)
+}
+
+#[component]
+fn ReadOnlyResetCreditUsageFixture() -> impl IntoElement {
+    build_reset_credit_usage_fixture(false)
+}
+
+fn build_reset_credit_usage_fixture(can_manage: bool) -> impl IntoElement {
+    theme::install(&theme::ThemeChoice::default());
+    let nav = Navigator::new(Route::Usage);
+    provide_context(nav);
+    let spawner = usage_spawner();
+    let server = FakeEnvironment::new("credits-env", spawner.clone());
+    server.platform().fake.advance(1_781_913_600_000);
+    if can_manage {
+        server.set_permissions(&["orchestration:read", "diagnostics:read", "providers:manage"]);
+    } else {
+        server.set_permissions(&["orchestration:read", "diagnostics:read"]);
+    }
+    server.edit_config(|config| {
+        config["providers"] = claude_provider_with_reset_credit();
+    });
+    server.register("provider.consumeResetCredit", CallKind::Unary);
+    let inflight = stored(Some(server.defer_reply("provider.consumeResetCredit")));
+    server.reply(
+        "provider.consumeResetCredit",
+        Ok(json!({"outcome": "reset"})),
+    );
+
+    let client = ClientRuntime::new(
+        server.platform(),
+        ClientStore::default(),
+        OrchestrationV2CreationSource::Web,
+        spawner.clone(),
+    );
+    let pairing = client.pair(server.pairing());
+    spawner(
+        async move {
+            pairing.await.expect("pair credits server");
+        }
+        .boxed_local(),
+    );
+
+    let status = signal(String::new());
+    let reconnect_client = client.clone();
+    let reconnect_spawn = spawner.clone();
+    on_key("ctrl+shift+k", move |_| {
+        let env = t3_client::types::EnvironmentId("credits-env".into());
+        let op = reconnect_client.reconnect(&env);
+        reconnect_spawn(
+            async move {
+                let _ = op.await;
+                status.set("Reconnected".into());
+            }
+            .boxed_local(),
+        );
+    });
+    let drop_server = server.clone();
+    on_key("ctrl+shift+x", move |_| {
+        let _ = inflight.replace(None);
+        drop_server.disconnect_sockets();
+        status.set("Dropped".into());
+    });
+    let inspect_server = server.clone();
+    on_key("ctrl+shift+q", move |_| {
+        let count = inspect_server.calls("provider.consumeResetCredit").len();
+        status.set(format!("Redeem calls: {count}"));
+    });
+
+    t3_ui::ui::toast::toast_provider(
+        view()
+            .flex_1()
+            .child(text(move || status.get()))
+            .child(usage::screen_for(&client)),
+        t3_ui::ui::toast::Position::TopRight,
+    )
+}
+
+#[test]
+fn reset_credit_redemption_confirms_handles_session_change_and_delivery_unknown() {
+    let mut sets = t3_ui::registries();
+    let mut fixtures = Registry::new();
+    fixtures.register::<ResetCreditUsageFixture>();
+    sets.push(fixtures);
+    let config = EngineConfig {
+        ui_sets: sets,
+        clock: nsh_engine::Clock::manual(std::time::UNIX_EPOCH),
+        viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
+        ..EngineConfig::new(Root::of::<ResetCreditUsageFixture>())
+    };
+    let mut app = Headless::start(config).expect("start reset credit usage");
+    app.wait_for("Session").expect("session limits");
+    app.press("role:button[Account AE]")
+        .expect("expand claude account");
+    app.wait_for("role:button[Use]").expect("use reset button");
+
+    // 1. Open confirmation dialog, reconnect before confirming -> SessionChanged, zero RPCs.
+    app.press("role:button[Use]").expect("open confirm");
+    app.wait_for("Use a reset credit?").expect("confirm title");
+    app.press_key("ctrl+shift+k").expect("reconnect");
+    app.wait_for("Reconnected").expect("reconnected");
+    app.press("role:button[Use credit]").expect("confirm stale");
+    app.wait_for("Connection or selection changed. Review and try again.")
+        .expect("session changed toast");
+    app.press_key("ctrl+shift+q").expect("check calls");
+    app.wait_for("Redeem calls: 0").expect("zero rpcs");
+
+    // 2. Confirm with reply lost mid-flight -> DeliveryUnknown, never retried after reconnect.
+    app.press("role:button[Use]").expect("open confirm 2");
+    app.wait_for("Use a reset credit?")
+        .expect("confirm title 2");
+    app.press("role:button[Use credit]").expect("send redeem");
+    app.press_key("ctrl+shift+x").expect("drop mid-flight");
+    app.wait_for("Connection lost. The change may not have applied.")
+        .expect("delivery unknown toast");
+    app.press_key("ctrl+shift+k").expect("reconnect after drop");
+    app.wait_for("Reconnected").expect("reconnected 2");
+    app.press_key("ctrl+shift+q").expect("check calls 2");
+    app.wait_for("Redeem calls: 1")
+        .expect("no automatic retry after DeliveryUnknown");
+
+    // 3. Fresh confirmation succeeds and displays outcome copy.
+    app.press("role:button[Use]").expect("open confirm 3");
+    app.wait_for("Use a reset credit?")
+        .expect("confirm title 3");
+    app.press("role:button[Use credit]")
+        .expect("confirm redeem");
+    app.wait_for("Reset applied. Your windows have cleared.")
+        .expect("outcome copy");
+    app.press_key("ctrl+shift+q").expect("check calls 3");
+    app.wait_for("Redeem calls: 2").expect("two total rpcs");
+}
+
+#[test]
+fn reset_credit_button_is_disabled_without_providers_manage() {
+    let mut sets = t3_ui::registries();
+    let mut fixtures = Registry::new();
+    fixtures.register::<ReadOnlyResetCreditUsageFixture>();
+    sets.push(fixtures);
+    let config = EngineConfig {
+        ui_sets: sets,
+        clock: nsh_engine::Clock::manual(std::time::UNIX_EPOCH),
+        viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
+        ..EngineConfig::new(Root::of::<ReadOnlyResetCreditUsageFixture>())
+    };
+    let mut app = Headless::start(config).expect("start read-only reset credit usage");
+    app.wait_for("Session").expect("session limits");
+    app.press("role:button[Account AE]")
+        .expect("expand claude account");
+    app.wait_for("role:button[Use]").expect("use reset button");
+    assert!(
+        app.screen()
+            .accessibility_state("role:button[Use]")
+            .expect("button state")
+            .disabled
+    );
+}

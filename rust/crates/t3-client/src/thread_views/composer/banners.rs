@@ -2,12 +2,62 @@
 use super::{send::Changes, target::ComposerTarget};
 use crate::{
     ClientError,
-    composition::ClientRuntime,
+    composition::{ClientRuntime, usage::ResetCreditTarget},
     connection::{PresentationPhase, present_connection_state},
     platform::Platform,
+    rpc::RpcEndpoint,
+    services::{
+        sessions::SessionBoundAction,
+        usage::limits::{ResetCreditChoice, reset_credit_choices},
+    },
+    store::Scope,
+    thread_views::threads::execution::{
+        derive_latest_thread_run, derive_thread_structure_runtime, limit_recovery_owns_snooze,
+    },
 };
 use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::LocalBoxStream};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use t3_contracts::{
+    auth::AuthEnvironmentScope,
+    base_schemas::RunId,
+    orchestration_v2::{
+        AppThreadSettledOverride, CommandThreadMetadataUpdate, OrchestrationV2Command,
+        OrchestrationV2LimitRecovery, OrchestrationV2LimitRecoveryUpdate,
+        OrchestrationV2ProviderFailureClass, OrchestrationV2RunStatus, RuntimeRequestStatus,
+    },
+    orchestration_v2_id_table::IdOrIndex,
+    provider_usage_limits::{
+        ProviderConsumeResetCreditInput, ProviderConsumeResetCreditResult,
+        ProviderInstanceConsumeResetCreditInput, UsageLimitSourceConsumeResetCreditInput,
+    },
+    rpc::WsOrchestrationV2DispatchCommandRpc,
+    wire::WireDateTime,
+};
+
+pub const CHATGPT_USAGE_LIMIT_CODE: &str = "chatgpt_usage_limit";
+pub const CHATGPT_WORKSPACE_USAGE_LIMIT_CODE: &str = "chatgpt_workspace_usage_limit";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsageLimitRecoveryState {
+    pub environment_id: crate::types::EnvironmentId,
+    pub run_id: RunId,
+    pub error_code: Option<String>,
+    pub reset_at: Option<String>,
+    pub stopped_at: String,
+    pub settled: bool,
+    pub request_pending: bool,
+    pub snoozed_until: Option<String>,
+    pub recovery: Option<OrchestrationV2LimitRecovery>,
+    pub can_schedule: bool,
+    pub resumes: bool,
+    pub snoozed: bool,
+    pub reset_passed: bool,
+    pub display_at: Option<String>,
+    pub is_workspace_limit: bool,
+    pub is_chatgpt: bool,
+    pub reset_credits: Vec<ResetCreditChoice>,
+    pub can_redeem_credit: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BannerVariant {
@@ -314,13 +364,39 @@ impl<P: Platform + Clone + 'static> ComposerBannersSession<P> {
                     .boxed_local(),
             );
         }
+        if let ComposerTarget::Thread(key) = &self.target {
+            let thread_key = key.clone();
+            sources.push(
+                self.runtime
+                    .store()
+                    .subscribe_environment(&key.environment)
+                    .filter_map(move |change| {
+                        let matched = change.scopes.iter().any(
+                            |scope| matches!(scope, Scope::Thread(thread) if thread == &thread_key),
+                        );
+                        async move { matched.then_some(()) }
+                    })
+                    .boxed_local(),
+            );
+        }
         let changes = futures::stream::select_all(sources).boxed_local();
         futures::stream::unfold((self.clone(),changes,true),|(this,mut changes,first)|async move {
             this.snapshot();
             if first { return Some(((),(this,changes,false))); }
             let deadline = {
                 let state=this.state.borrow();let now=this.platform.monotonic_ms();
-                [state.reconnect_since.map(|start|start.saturating_add(crate::view_logic::chat_view::ENVIRONMENT_RECONNECT_WARNING_GRACE_MS)),state.unavailable_since.map(|start|start.saturating_add(20_000))].into_iter().flatten().filter(|deadline|*deadline>now).min()
+                let mut soonest = [state.reconnect_since.map(|start|start.saturating_add(crate::view_logic::chat_view::ENVIRONMENT_RECONNECT_WARNING_GRACE_MS)),state.unavailable_since.map(|start|start.saturating_add(20_000))].into_iter().flatten().filter(|deadline|*deadline>now).min();
+                if let Some(recovery) = this.usage_limit_recovery()
+                    && let Some(reset_at) = recovery.reset_at.as_deref().and_then(crate::time::epoch_ms)
+                {
+                    let epoch_now = i64::try_from(this.platform.now_epoch_ms()).unwrap_or(i64::MAX);
+                    if reset_at > epoch_now {
+                        let delta = u64::try_from(reset_at - epoch_now).unwrap_or(u64::MAX);
+                        let target = now.saturating_add(delta);
+                        soonest = Some(soonest.map_or(target, |current| current.min(target)));
+                    }
+                }
+                soonest
             };
             if let Some(deadline)=deadline {
                 let timer=this.platform.sleep(deadline.saturating_sub(this.platform.monotonic_ms()));
@@ -328,6 +404,198 @@ impl<P: Platform + Clone + 'static> ComposerBannersSession<P> {
             } else {changes.next().await?;}
             Some(((),(this,changes,false)))
         }).boxed_local()
+    }
+    pub fn usage_limit_recovery(&self) -> Option<UsageLimitRecoveryState> {
+        let ComposerTarget::Thread(key) = &self.target else {
+            return None;
+        };
+        let snapshot = self.runtime.store().snapshot();
+        let env = snapshot.environments.get(&key.environment)?;
+        let projection = env.threads.get(&key.thread)?.projection.as_deref()?;
+        let millis = |value: &WireDateTime| crate::time::epoch_ms(&value.0).unwrap_or(0);
+        let runtime = derive_thread_structure_runtime(projection, &millis)?;
+        if runtime.status != Some(OrchestrationV2RunStatus::Failed)
+            || runtime.last_error_class != Some(OrchestrationV2ProviderFailureClass::UsageLimit)
+        {
+            return None;
+        }
+        let latest_run = derive_latest_thread_run(projection, &millis)?;
+        let IdOrIndex::Id(run_id) = latest_run.run_id else {
+            return None;
+        };
+        let reset_at = runtime.usage_limit_reset_at.clone();
+        let stopped_at = latest_run
+            .completed_at
+            .as_ref()
+            .unwrap_or(&projection.thread.updated_at)
+            .0
+            .clone();
+        let settled = projection.thread.settled_override == Some(AppThreadSettledOverride::Settled);
+        let request_pending = projection
+            .runtime_requests
+            .iter()
+            .any(|request| request.status == RuntimeRequestStatus::Pending);
+        let recovery = projection
+            .thread
+            .limit_recovery
+            .as_ref()
+            .and_then(Option::as_ref)
+            .cloned();
+        let snoozed_until = projection
+            .thread
+            .snoozed_until
+            .as_ref()
+            .and_then(Option::as_ref)
+            .map(|value| value.0.clone());
+        let reset_ms = reset_at.as_deref().and_then(crate::time::epoch_ms);
+        let stopped_ms = crate::time::epoch_ms(&stopped_at);
+        let can_schedule = !settled
+            && !request_pending
+            && reset_ms
+                .zip(stopped_ms)
+                .is_some_and(|(reset, stopped)| reset > stopped);
+        let resumes = can_schedule
+            && recovery.as_ref().is_some_and(|current| {
+                current.run_id == run_id
+                    && reset_at.as_deref() == Some(current.reset_at.0.as_str())
+                    && current.auto_resume
+            });
+        let now_ms = i64::try_from(self.platform.now_epoch_ms()).unwrap_or(i64::MAX);
+        let reset_passed = reset_ms.is_some_and(|reset| reset <= now_ms);
+        let snoozed = limit_recovery_owns_snooze(
+            Some(&IdOrIndex::Id(run_id.clone())),
+            reset_at.as_deref(),
+            recovery.as_ref(),
+            snoozed_until.as_deref(),
+            crate::time::epoch_ms,
+        ) && !reset_passed;
+        let display_at = if resumes
+            && let (Some(reset), Some(snooze)) = (
+                reset_ms,
+                snoozed_until.as_deref().and_then(crate::time::epoch_ms),
+            )
+            && snooze > reset
+        {
+            snoozed_until.clone()
+        } else {
+            reset_at.clone()
+        };
+        let error_code = runtime.last_error_code.clone();
+        let is_workspace_limit = error_code.as_deref() == Some(CHATGPT_WORKSPACE_USAGE_LIMIT_CODE);
+        let is_chatgpt =
+            is_workspace_limit || error_code.as_deref() == Some(CHATGPT_USAGE_LIMIT_CODE);
+        let can_redeem_credit = self
+            .runtime
+            .client(&key.environment)
+            .and_then(|client| client.session())
+            .and_then(|session| session.grants_scope(AuthEnvironmentScope::ProvidersManage))
+            == Some(true);
+        let instance_id = match &projection.thread.provider_instance_id {
+            IdOrIndex::Id(id) => id.clone(),
+            IdOrIndex::Index(_) => projection.thread.model_selection.instance_id.clone(),
+        };
+        let reset_credits = env
+            .config
+            .as_deref()
+            .map(|config| {
+                thread_reset_credit_choices(config, &key.environment, &instance_id, now_ms)
+            })
+            .unwrap_or_default();
+        Some(UsageLimitRecoveryState {
+            environment_id: key.environment.clone(),
+            run_id,
+            error_code,
+            reset_at,
+            stopped_at,
+            settled,
+            request_pending,
+            snoozed_until,
+            recovery,
+            can_schedule,
+            resumes,
+            snoozed,
+            reset_passed,
+            display_at,
+            is_workspace_limit,
+            is_chatgpt,
+            reset_credits,
+            can_redeem_credit,
+        })
+    }
+    pub fn update_limit_recovery(
+        &self,
+        update: OrchestrationV2LimitRecoveryUpdate,
+    ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
+        let ComposerTarget::Thread(key) = self.target.clone() else {
+            return futures::future::ready(Err(ClientError::EnvironmentMismatch)).boxed_local();
+        };
+        let binding = self.runtime.bind_action(&key.environment, key.clone());
+        let runtime = self.runtime.clone();
+        let command_id = crate::operations::allocate_command_id(&self.platform, None);
+        async move {
+            let binding = binding?;
+            let command_id = command_id?;
+            let endpoint = binding.endpoint(&runtime, Some(&key))?;
+            let command = OrchestrationV2Command::ThreadMetadataUpdate(Box::new(
+                CommandThreadMetadataUpdate {
+                    command_id,
+                    thread_id: t3_contracts::base_schemas::ThreadId(key.thread.0.clone()),
+                    title: None,
+                    regenerate_title: None,
+                    branch: None,
+                    worktree_path: None,
+                    expected_worktree_path: None,
+                    expected_branch: None,
+                    expected_empty: None,
+                    limit_recovery: Some(Some(update)),
+                    linked_pull_request: None,
+                    continuation: None,
+                },
+            ));
+            endpoint
+                .command::<WsOrchestrationV2DispatchCommandRpc>(command)
+                .await
+                .map(|_| ())
+                .map_err(|error| match error {
+                    crate::rpc::RpcCallError::NotSent(_) => ClientError::SessionChanged,
+                    crate::rpc::RpcCallError::Unknown => ClientError::DeliveryUnknown,
+                    other => other.into_client_error(),
+                })
+        }
+        .boxed_local()
+    }
+    pub fn bind_reset_credit(
+        &self,
+        input: ProviderConsumeResetCreditInput,
+    ) -> Result<SessionBoundAction<ResetCreditTarget>, ClientError> {
+        let ComposerTarget::Thread(key) = &self.target else {
+            return Err(ClientError::EnvironmentMismatch);
+        };
+        self.runtime.bind_reset_credit(&key.environment, input)
+    }
+    pub fn reset_credit_binding_current(
+        &self,
+        binding: &SessionBoundAction<ResetCreditTarget>,
+        current: &ResetCreditTarget,
+    ) -> bool {
+        let ComposerTarget::Thread(key) = &self.target else {
+            return false;
+        };
+        current.environment_id == key.environment
+            && self.runtime.reset_credit_binding_current(binding, current)
+    }
+    pub fn consume_reset_credit(
+        &self,
+        binding: &SessionBoundAction<ResetCreditTarget>,
+        current: &ResetCreditTarget,
+    ) -> LocalBoxFuture<'static, Result<ProviderConsumeResetCreditResult, ClientError>> {
+        let ComposerTarget::Thread(key) = &self.target else {
+            return futures::future::ready(Err(ClientError::EnvironmentMismatch)).boxed_local();
+        };
+        if current.environment_id != key.environment {
+            return futures::future::ready(Err(ClientError::SessionChanged)).boxed_local();
+        }
+        self.runtime.consume_reset_credit(binding, current)
     }
     pub fn invoke(
         &self,
@@ -410,6 +678,91 @@ impl<P: Platform + Clone + 'static> ComposerBannersSession<P> {
     }
 }
 
+fn trimmed(
+    value: &Option<Option<t3_contracts::base_schemas::TrimmedNonEmptyString>>,
+) -> Option<&str> {
+    value
+        .as_ref()?
+        .as_ref()
+        .map(|s| s.0.trim())
+        .filter(|s| !s.is_empty())
+}
+
+fn thread_reset_credit_choices(
+    config: &t3_contracts::server::ServerConfig,
+    environment_id: &crate::types::EnvironmentId,
+    instance_id: &t3_contracts::provider_instance::ProviderInstanceId,
+    now_ms: i64,
+) -> Vec<ResetCreditChoice> {
+    let Some(provider) = config
+        .providers
+        .0
+        .iter()
+        .find(|p| p.enabled && p.installed && &p.instance_id == instance_id)
+    else {
+        return Vec::new();
+    };
+    let provider_email = trimmed(&provider.auth.email);
+    let provider_workspace = trimmed(&provider.auth.workspace_id);
+    let provider_limits = provider.usage_limits.as_ref().and_then(Option::as_ref);
+    let provider_fp = provider_limits.and_then(|l| trimmed(&l.credential_fingerprint));
+    if let Some(Some(sources)) = &config.usage_limit_sources {
+        for source in &sources.0 {
+            for account in &source.accounts {
+                if account.driver != provider.driver {
+                    continue;
+                }
+                let email_match = provider_email
+                    .zip(trimmed(&account.email))
+                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+                let fp_match = provider_fp
+                    .zip(trimmed(&account.usage_limits.credential_fingerprint))
+                    .is_some_and(|(a, b)| a == b);
+                if !email_match && !fp_match {
+                    continue;
+                }
+                let account_workspace = trimmed(&account.workspace_id);
+                if provider_workspace.is_some()
+                    && account_workspace.is_some()
+                    && provider_workspace != account_workspace
+                {
+                    continue;
+                }
+                if let Some(Some(credits)) = &account.usage_limits.reset_credits
+                    && let Some(Some(credit_id)) = &credits.next_credit_id
+                    && credits.available_count > 0
+                {
+                    let input =
+                        ProviderConsumeResetCreditInput::UsageLimitSourceConsumeResetCreditInput(
+                            UsageLimitSourceConsumeResetCreditInput {
+                                source_id: source.id.clone(),
+                                account_id: account.id.clone(),
+                                credit_id: credit_id.clone(),
+                            },
+                        );
+                    return reset_credit_choices(credits, environment_id, &input, now_ms, true)
+                        .into_iter()
+                        .filter(|choice| choice.available_count > 0)
+                        .collect();
+                }
+            }
+        }
+    }
+    let Some(credits) = provider_limits.and_then(|l| l.reset_credits.as_ref()?.as_ref()) else {
+        return Vec::new();
+    };
+    let input = ProviderConsumeResetCreditInput::ProviderInstanceConsumeResetCreditInput(
+        ProviderInstanceConsumeResetCreditInput {
+            instance_id: provider.instance_id.clone(),
+            credit_id: None,
+        },
+    );
+    reset_credit_choices(credits, environment_id, &input, now_ms, true)
+        .into_iter()
+        .filter(|choice| choice.available_count > 0)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,5 +836,203 @@ mod tests {
             "{result:?}"
         );
         assert!(server.calls("server.updateServer").is_empty());
+    }
+
+    #[test]
+    fn usage_limit_recovery_scopes_credits_to_thread_instance_and_environment() {
+        let mut pool = LocalPool::new();
+        let spawner = pool.spawner();
+        let spawn: Spawner = Rc::new(move |task| spawner.spawn_local(task).expect("test task"));
+        let server = FakeEnvironment::new("env-a", spawn.clone());
+        server.platform().fake.advance(1_781_913_600_000); // 2026-06-20T00:00:00Z
+        server.set_permissions(&[
+            "orchestration:read",
+            "orchestration:operate",
+            "providers:manage",
+        ]);
+        server.register("orchestration.dispatchCommand", t3_rpc::CallKind::Unary);
+        server.register("provider.consumeResetCredit", t3_rpc::CallKind::Unary);
+        server.reply("orchestration.dispatchCommand", Ok(json!({"sequence": 1})));
+
+        server.edit_config(|config| {
+            config["providers"] = json!([
+                {
+                    "instanceId": "claude-a",
+                    "driver": "claudeAgent",
+                    "enabled": true,
+                    "installed": true,
+                    "version": "2.1.301",
+                    "status": "ready",
+                    "auth": {"status": "authenticated", "email": "a@example.invalid"},
+                    "checkedAt": "2026-06-20T00:00:00Z",
+                    "models": [],
+                    "skills": [],
+                    "slashCommands": [],
+                    "usageLimits": {
+                        "checkedAt": "2026-06-20T00:00:00Z",
+                        "windows": [{"id":"five_hour","kind":"session","label":"Session","usedPercent":100}],
+                        "resetCredits": {
+                            "availableCount": 1,
+                            "options": [{
+                                "creditId": "grant-a",
+                                "label": "Session reset",
+                                "description": "Clears the 5-hour session window.",
+                                "availableCount": 1
+                            }]
+                        }
+                    }
+                },
+                {
+                    "instanceId": "claude-b",
+                    "driver": "claudeAgent",
+                    "enabled": true,
+                    "installed": true,
+                    "version": "2.1.301",
+                    "status": "ready",
+                    "auth": {"status": "authenticated", "email": "b@example.invalid"},
+                    "checkedAt": "2026-06-20T00:00:00Z",
+                    "models": [],
+                    "skills": [],
+                    "slashCommands": [],
+                    "usageLimits": {
+                        "checkedAt": "2026-06-20T00:00:00Z",
+                        "windows": [{"id":"five_hour","kind":"session","label":"Session","usedPercent":100}],
+                        "resetCredits": {
+                            "availableCount": 3,
+                            "options": [{
+                                "creditId": "grant-b",
+                                "label": "Weekly reset",
+                                "description": "Clears weekly.",
+                                "availableCount": 3
+                            }]
+                        }
+                    }
+                }
+            ]);
+        });
+
+        let platform = server.platform();
+        let runtime = ClientRuntime::new(
+            platform.clone(),
+            ClientStore::default(),
+            OrchestrationV2CreationSource::Web,
+            spawn,
+        );
+        pool.run_until(runtime.pair(server.pairing())).unwrap();
+        pool.run_until_stalled();
+
+        let environment = EnvironmentId("env-a".into());
+        let thread = ThreadId("thread-1".into());
+        let session = runtime.store().session_generation(&environment).unwrap();
+        let mut proj = crate::testing::environment::projection(
+            "thread-1",
+            "Rate-limited thread",
+            json!([]),
+            json!([{
+                "id": "err-1",
+                "threadId": "thread-1",
+                "runId": "run-1",
+                "nodeId": "node-1",
+                "providerThreadId": null,
+                "providerTurnId": null,
+                "nativeItemRef": null,
+                "parentItemId": null,
+                "ordinal": 1,
+                "type": "error",
+                "status": "failed",
+                "title": null,
+                "startedAt": "2026-06-20T00:00:00Z",
+                "completedAt": null,
+                "updatedAt": "2026-06-20T00:00:00Z",
+                "failure": {
+                    "class": "usage_limit",
+                    "message": "Usage limit reached",
+                    "code": null,
+                    "retryable": null,
+                    "resetAt": "2026-06-20T02:00:00Z"
+                }
+            }]),
+        );
+        proj["thread"]["providerInstanceId"] = json!("claude-a");
+        proj["thread"]["modelSelection"] =
+            json!({"instanceId": "claude-a", "model": "claude-haiku-5-5"});
+        proj["runs"] = json!([{
+            "id": "run-1",
+            "threadId": "thread-1",
+            "ordinal": 1,
+            "providerInstanceId": "claude-a",
+            "modelSelection": {"instanceId": "claude-a", "model": "claude-haiku-5-5"},
+            "providerThreadId": null,
+            "userMessageId": "msg-1",
+            "rootNodeId": "node-1",
+            "activeAttemptId": null,
+            "status": "failed",
+            "requestedAt": "2026-06-20T00:00:00Z",
+            "startedAt": "2026-06-20T00:00:00Z",
+            "completedAt": "2026-06-20T00:00:00Z",
+            "checkpointId": null,
+            "contextHandoffId": null
+        }]);
+        let projection: t3_contracts::orchestration_v2::OrchestrationV2ThreadProjection =
+            serde_json::from_value(proj).expect("valid thread projection");
+        let key = ThreadKey {
+            environment: environment.clone(),
+            thread: thread.clone(),
+        };
+        runtime.store().update_thread(&key, session, |state| {
+            state.projection = Some(Rc::new(projection));
+            true
+        });
+
+        let banners = ComposerBannersSession::new(
+            runtime.clone(),
+            platform,
+            ComposerTarget::Thread(ThreadKey {
+                environment: environment.clone(),
+                thread,
+            }),
+        );
+        let state = banners
+            .usage_limit_recovery()
+            .expect("usage limit recovery projected");
+        assert!(state.can_schedule);
+        assert!(state.can_redeem_credit);
+        assert_eq!(state.reset_credits.len(), 1);
+        assert_eq!(state.reset_credits[0].key, "grant-a");
+        assert!(matches!(
+            state.reset_credits[0].input,
+            ProviderConsumeResetCreditInput::ProviderInstanceConsumeResetCreditInput(ref inst)
+                if inst.instance_id.0 == "claude-a"
+                    && inst.credit_id.as_ref().and_then(Option::as_ref).map(|s| s.0.as_str()) == Some("grant-a")
+        ));
+
+        // Cross-environment redemption target is refused without making any RPC.
+        let binding = banners
+            .bind_reset_credit(state.reset_credits[0].input.clone())
+            .expect("bind");
+        let foreign = ResetCreditTarget {
+            environment_id: EnvironmentId("env-b".into()),
+            input: state.reset_credits[0].input.clone(),
+        };
+        let err = pool
+            .run_until(banners.consume_reset_credit(&binding, &foreign))
+            .unwrap_err();
+        assert!(matches!(err, ClientError::SessionChanged));
+        assert!(server.calls("provider.consumeResetCredit").is_empty());
+
+        // Auto-resume dispatches thread.metadata.update with limitRecovery.
+        pool.run_until(
+            banners.update_limit_recovery(OrchestrationV2LimitRecoveryUpdate {
+                run_id: state.run_id,
+                reset_at: WireDateTime("2026-06-20T02:00:00Z".into()),
+                auto_resume: Some(Some(true)),
+                snooze: None,
+            }),
+        )
+        .expect("update limit recovery");
+        let calls = server.calls("orchestration.dispatchCommand");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["type"], "thread.metadata.update");
+        assert_eq!(calls[0]["limitRecovery"]["autoResume"], true);
     }
 }

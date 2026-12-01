@@ -258,3 +258,250 @@ fn multiline_details_stay_above_the_trigger_and_cap_the_long_content() {
     assert!(gap >= px(0.0) && gap < px(8.0), "popup gap: {gap:?}");
     assert!(node(&app, "notice-details-content").bounds.size.height <= px(320.0));
 }
+
+#[component]
+fn UsageLimitRecoveryComposerFixture() -> impl IntoElement {
+    use futures::FutureExt;
+    use serde_json::json;
+    use t3_client::{
+        ClientStore,
+        composition::{ClientRuntime, Spawner},
+        testing::{CallKind, environment::FakeEnvironment},
+        types::{EnvironmentId, ThreadId, ThreadKey},
+    };
+    use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
+
+    t3_ui::theme::install(&Default::default());
+    let store = ClientStore::default();
+    provide_context(t3_ui::runtime::Rt::new(
+        store.clone(),
+        Rc::new(t3_ui::runtime::backend::Unavailable("fixture".into())),
+        t3_ui::runtime::host::Choice::Demo,
+    ));
+    provide_context(t3_ui::state::nav::Navigator::new(
+        t3_ui::state::nav::Route::Home,
+    ));
+    let owner = Owner::current();
+    let spawner: Spawner = Rc::new(move |f| {
+        owner.run(|| {
+            spawn(f);
+        })
+    });
+    let server = FakeEnvironment::new("recovery-env", spawner.clone());
+    server.platform().fake.advance(1_781_913_600_000);
+    server.set_permissions(&[
+        "orchestration:read",
+        "orchestration:operate",
+        "providers:manage",
+    ]);
+    server.register("orchestration.dispatchCommand", CallKind::Unary);
+    server.reply("orchestration.dispatchCommand", Ok(json!({"sequence": 1})));
+    server.register("provider.consumeResetCredit", CallKind::Unary);
+    server.reply(
+        "provider.consumeResetCredit",
+        Ok(json!({"outcome": "reset"})),
+    );
+    server.edit_config(|config| {
+        config["providers"] = json!([
+            {
+                "instanceId": "claude-a",
+                "driver": "claudeAgent",
+                "enabled": true,
+                "installed": true,
+                "version": "2.1.301",
+                "status": "ready",
+                "auth": {"status": "authenticated", "email": "alpha@example.invalid"},
+                "checkedAt": "2026-06-20T00:00:00Z",
+                "models": [],
+                "skills": [],
+                "slashCommands": [],
+                "usageLimits": {
+                    "checkedAt": "2026-06-20T00:00:00Z",
+                    "windows": [{"id":"five_hour","kind":"session","label":"Session","usedPercent":100}],
+                    "resetCredits": {
+                        "availableCount": 1,
+                        "options": [{
+                            "creditId": "grant-a",
+                            "label": "Session reset",
+                            "description": "Clears the 5-hour session window.",
+                            "availableCount": 1
+                        }]
+                    }
+                }
+            },
+            {
+                "instanceId": "claude-b",
+                "driver": "claudeAgent",
+                "enabled": true,
+                "installed": true,
+                "version": "2.1.301",
+                "status": "ready",
+                "auth": {"status": "authenticated", "email": "beta@example.invalid"},
+                "checkedAt": "2026-06-20T00:00:00Z",
+                "models": [],
+                "skills": [],
+                "slashCommands": [],
+                "usageLimits": {
+                    "checkedAt": "2026-06-20T00:00:00Z",
+                    "windows": [{"id":"five_hour","kind":"session","label":"Session","usedPercent":100}],
+                    "resetCredits": {
+                        "availableCount": 2,
+                        "options": [{
+                            "creditId": "grant-b",
+                            "label": "Weekly reset",
+                            "description": "Clears weekly.",
+                            "availableCount": 2
+                        }]
+                    }
+                }
+            }
+        ]);
+    });
+
+    let client = ClientRuntime::new(
+        server.platform(),
+        store,
+        OrchestrationV2CreationSource::Web,
+        spawner.clone(),
+    );
+    let key = ThreadKey {
+        environment: EnvironmentId("recovery-env".into()),
+        thread: ThreadId("thread-limit".into()),
+    };
+    let pair_client = client.clone();
+    let pair_key = key.clone();
+    let pairing = client.pair(server.pairing());
+    spawner(
+        async move {
+            pairing.await.expect("pair recovery env");
+            let session = pair_client
+                .store()
+                .snapshot()
+                .environments
+                .get(&pair_key.environment)
+                .expect("session")
+                .session;
+            let mut proj = t3_client::testing::environment::projection(
+                "thread-limit",
+                "Rate-limited thread",
+                json!([]),
+                json!([{
+                    "id": "err-1",
+                    "threadId": "thread-limit",
+                    "runId": "run-1",
+                    "nodeId": "node-1",
+                    "providerThreadId": null,
+                    "providerTurnId": null,
+                    "nativeItemRef": null,
+                    "parentItemId": null,
+                    "ordinal": 1,
+                    "type": "error",
+                    "status": "failed",
+                    "title": null,
+                    "startedAt": "2026-06-20T00:00:00Z",
+                    "completedAt": null,
+                    "updatedAt": "2026-06-20T00:00:00Z",
+                    "failure": {
+                        "class": "usage_limit",
+                        "message": "Usage limit reached",
+                        "code": null,
+                        "retryable": null,
+                        "resetAt": "2026-06-20T02:00:00Z"
+                    }
+                }]),
+            );
+            proj["thread"]["providerInstanceId"] = json!("claude-a");
+            proj["thread"]["modelSelection"] =
+                json!({"instanceId": "claude-a", "model": "claude-haiku-5-5"});
+            proj["runs"] = json!([{
+                "id": "run-1",
+                "threadId": "thread-limit",
+                "ordinal": 1,
+                "providerInstanceId": "claude-a",
+                "modelSelection": {"instanceId": "claude-a", "model": "claude-haiku-5-5"},
+                "providerThreadId": null,
+                "userMessageId": "msg-1",
+                "rootNodeId": "node-1",
+                "activeAttemptId": null,
+                "status": "failed",
+                "requestedAt": "2026-06-20T00:00:00Z",
+                "startedAt": "2026-06-20T00:00:00Z",
+                "completedAt": "2026-06-20T00:00:00Z",
+                "checkpointId": null,
+                "contextHandoffId": null
+            }]);
+            let projection: t3_contracts::orchestration_v2::OrchestrationV2ThreadProjection =
+                serde_json::from_value(proj).expect("valid projection");
+            pair_client
+                .store()
+                .update_thread(&pair_key, session, |state| {
+                    state.projection = Some(Rc::new(projection));
+                    true
+                });
+        }
+        .boxed_local(),
+    );
+
+    let inspect = signal(String::new());
+    let check_server = server.clone();
+    on_key("ctrl+shift+q", move |_| {
+        let redeems = check_server.calls("provider.consumeResetCredit");
+        let dispatches = check_server.calls("orchestration.dispatchCommand");
+        let summary = format!(
+            "redeems={} last={:?} dispatches={}",
+            redeems.len(),
+            redeems
+                .last()
+                .map(|v| (v["instanceId"].as_str(), v["creditId"].as_str())),
+            dispatches.len(),
+        );
+        inspect.set(summary);
+    });
+
+    t3_ui::ui::toast::toast_provider(
+        view()
+            .w_full()
+            .h_full()
+            .child(text(move || inspect.get()))
+            .child(t3_ui::screens::thread::composer::thread_composer(
+                client, key,
+            )),
+        t3_ui::ui::toast::Position::TopRight,
+    )
+}
+
+#[test]
+fn usage_limit_recovery_banner_renders_recovery_and_redeems_thread_credit() {
+    let mut sets = t3_ui::registries();
+    let mut fixtures = Registry::new();
+    fixtures.register::<UsageLimitRecoveryComposerFixture>();
+    sets.push(fixtures);
+    let config = EngineConfig {
+        ui_sets: sets,
+        viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
+        clock: nsh_engine::Clock::manual(std::time::UNIX_EPOCH),
+        ..EngineConfig::new(Root::of::<UsageLimitRecoveryComposerFixture>())
+    };
+    let mut app = Headless::start(config).expect("start recovery composer");
+    app.wait_for("Usage limit reached")
+        .expect("usage limit recovery banner");
+    app.wait_for("role:button[Resume at reset]")
+        .expect("resume button");
+    app.wait_for("role:button[Snooze until reset]")
+        .expect("snooze button");
+    app.wait_for("role:button[Use]")
+        .expect("thread credit button");
+
+    app.press("role:button[Resume at reset]")
+        .expect("toggle auto-resume");
+    app.press("role:button[Use]").expect("open credit confirm");
+    app.wait_for("Use a reset credit?")
+        .expect("credit confirm dialog");
+    app.press("role:button[Use credit]")
+        .expect("confirm credit redeem");
+    app.wait_for("Reset applied. Your windows have cleared.")
+        .expect("redeem outcome");
+    app.press_key("ctrl+shift+q").expect("inspect rpcs");
+    app.wait_for("redeems=1 last=Some((Some(\"claude-a\"), Some(\"grant-a\"))) dispatches=1")
+        .expect("exact scoped rpc calls");
+}

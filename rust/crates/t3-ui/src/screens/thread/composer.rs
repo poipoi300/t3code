@@ -7,16 +7,19 @@ use std::rc::Rc;
 
 use futures::StreamExt;
 use nsh_core::prelude::*;
-use t3_client::composition::{ClientRuntime, SendError};
+use t3_client::composition::{ClientRuntime, SendError, usage::ResetCreditTarget};
 use t3_client::operations::ComposerDispatchMode;
 use t3_client::platform::Platform;
+use t3_client::services::usage::limits::ResetCreditChoice;
 use t3_client::thread_views::composer::banners::BannerOutcome;
 use t3_client::thread_views::composer::paste_context::plan_paste;
 use t3_client::thread_views::composer::send::SendOptions;
 use t3_client::thread_views::composer::target::ComposerTarget;
 use t3_client::thread_views::composer::{context_records, reply, resolvers};
 use t3_client::types::ThreadKey;
+use t3_contracts::orchestration_v2::OrchestrationV2LimitRecoveryUpdate;
 use t3_contracts::orchestration_v2_id_table::IdOrIndex;
+use t3_contracts::wire::WireDateTime;
 
 use crate::i18n::{Text, Value, tr, ts};
 use crate::keys::bindings::{Keybindings, Scope};
@@ -29,8 +32,10 @@ use crate::screens::composer::attachments::{
     left_out_files_toast, left_out_text_toast,
 };
 use crate::screens::composer::banners::{
-    ComposerBannerGroup, ComposerBannerStackItem, NoticeContent, StackOptions,
-    composer_banner_stack,
+    CHATGPT_USAGE_URL, CHATGPT_WORKSPACE_ADMIN_REQUEST, ComposerBannerGroup,
+    ComposerBannerStackItem, NoticeContent, PendingResetCredit, StackOptions,
+    UsageLimitRecoveryCallbacks, composer_banner_stack, reset_credit_confirm_dialog,
+    reset_credit_outcome_text, usage_limit_recovery_banner_item,
 };
 use crate::screens::composer::chips::{ChipContext, ChipData, composer_prompt_editor_with_chips};
 use crate::screens::composer::drafts::ComposerDrafts;
@@ -548,6 +553,202 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
         let source = banner_session.clone();
         watch(banner_session.changes(), move || Rc::new(source.snapshot()))
     };
+    let recovery = {
+        let source = banner_session.clone();
+        watch(banner_session.changes(), move || {
+            Rc::new(source.usage_limit_recovery())
+        })
+    };
+    let recovery_saving = signal(false);
+    let recovery_redeeming = signal(false);
+    let recovery_redeem_status = signal(None::<(bool, String)>);
+    let pending_reset = signal(None::<PendingResetCredit>);
+    let on_confirm_reset: Rc<dyn Fn(PendingResetCredit)> = {
+        let session = banner_session.clone();
+        Rc::new(move |item: PendingResetCredit| {
+            if recovery_redeeming.get_untracked() {
+                return;
+            }
+            recovery_redeeming.set(true);
+            recovery_redeem_status.set(None);
+            let operation = session.consume_reset_credit(&item.binding, &item.target);
+            tasks.spawn(async move {
+                let result = operation.await;
+                recovery_redeeming.set(false);
+                match result {
+                    Ok(reply) => {
+                        let text = reply
+                            .warning
+                            .as_ref()
+                            .and_then(Option::as_ref)
+                            .map(|w| w.0.clone())
+                            .unwrap_or_else(|| reset_credit_outcome_text(&reply.outcome));
+                        recovery_redeem_status.set(Some((false, text)));
+                    }
+                    Err(error) => {
+                        if !toast::report_interrupted_write(&error) {
+                            recovery_redeem_status.set(Some((true, error.to_string())));
+                        }
+                    }
+                }
+            });
+        })
+    };
+    let reset_dialog =
+        reset_credit_confirm_dialog(pending_reset, recovery_redeeming, on_confirm_reset);
+    let recovery_item = {
+        let session = banner_session.clone();
+        let runtime = client.clone();
+        computed(move || {
+            let current = recovery.get();
+            let state = current.as_ref()?;
+            let now_ms = i64::try_from(runtime.usage_clock_ms()).unwrap_or(i64::MAX);
+            let timestamp_format = settings.with(|s| s.timestamp_format.clone());
+            let redeem_status = recovery_redeem_status.get();
+            let toggle_resume = {
+                let session = session.clone();
+                let run_id = state.run_id.clone();
+                let reset_at = state.reset_at.clone();
+                let resumes = state.resumes;
+                Rc::new(move || {
+                    if recovery_saving.get_untracked() {
+                        return;
+                    }
+                    let Some(reset_at) = reset_at.clone() else {
+                        return;
+                    };
+                    recovery_saving.set(true);
+                    let op = session.update_limit_recovery(OrchestrationV2LimitRecoveryUpdate {
+                        run_id: run_id.clone(),
+                        reset_at: WireDateTime(reset_at),
+                        auto_resume: Some(Some(!resumes)),
+                        snooze: None,
+                    });
+                    tasks.spawn(async move {
+                        let result = op.await;
+                        recovery_saving.set(false);
+                        if let Err(error) = result
+                            && !toast::report_interrupted_write(&error)
+                        {
+                            toast::toast_manager().add(ToastOptions {
+                                variant: toast::Variant::Error,
+                                title: Text::from("Could not change auto-resume"),
+                                description: Some(Text::content(error.to_string())),
+                                ..Default::default()
+                            });
+                        }
+                    });
+                })
+            };
+            let toggle_snooze = {
+                let session = session.clone();
+                let runtime = runtime.clone();
+                let run_id = state.run_id.clone();
+                let reset_at = state.reset_at.clone();
+                let snoozed = state.snoozed;
+                Rc::new(move || {
+                    if recovery_saving.get_untracked() {
+                        return;
+                    }
+                    let Some(reset_at) = reset_at.clone() else {
+                        return;
+                    };
+                    let current_now = i64::try_from(runtime.usage_clock_ms()).unwrap_or(i64::MAX);
+                    if !snoozed
+                        && t3_client::time::epoch_ms(&reset_at)
+                            .is_some_and(|reset| reset <= current_now)
+                    {
+                        toast::toast_manager().add(ToastOptions {
+                            variant: toast::Variant::Error,
+                            title: Text::from("Could not snooze thread"),
+                            description: Some(Text::from(
+                                "The reset time has passed. Retry the thread manually.",
+                            )),
+                            ..Default::default()
+                        });
+                        return;
+                    }
+                    recovery_saving.set(true);
+                    let op = session.update_limit_recovery(OrchestrationV2LimitRecoveryUpdate {
+                        run_id: run_id.clone(),
+                        reset_at: WireDateTime(reset_at),
+                        auto_resume: None,
+                        snooze: Some(Some(!snoozed)),
+                    });
+                    tasks.spawn(async move {
+                        let result = op.await;
+                        recovery_saving.set(false);
+                        if let Err(error) = result
+                            && !toast::report_interrupted_write(&error)
+                        {
+                            toast::toast_manager().add(ToastOptions {
+                                variant: toast::Variant::Error,
+                                title: Text::from("Could not snooze thread"),
+                                description: Some(Text::content(error.to_string())),
+                                ..Default::default()
+                            });
+                        }
+                    });
+                })
+            };
+            let open_chatgpt = {
+                let runtime = runtime.clone();
+                Rc::new(move || {
+                    crate::runtime::services::links::link_opener(&runtime).open(CHATGPT_USAGE_URL);
+                })
+            };
+            let copy_admin = Rc::new(|| {
+                set_clipboard(CHATGPT_WORKSPACE_ADMIN_REQUEST.to_owned());
+                toast::toast_manager().add(ToastOptions {
+                    variant: toast::Variant::Success,
+                    title: Text::from("Request copied"),
+                    description: Some(Text::from("Send it to your workspace admin.")),
+                    ..Default::default()
+                });
+            });
+            let on_redeem = {
+                let session = session.clone();
+                Rc::new(move |choice: ResetCreditChoice| {
+                    if recovery_redeeming.get_untracked() {
+                        return;
+                    }
+                    let target = ResetCreditTarget {
+                        environment_id: choice.environment_id.clone(),
+                        input: choice.input.clone(),
+                    };
+                    match session.bind_reset_credit(target.input.clone()) {
+                        Ok(binding) => {
+                            pending_reset.set(Some(PendingResetCredit {
+                                choice,
+                                target,
+                                binding,
+                            }));
+                        }
+                        Err(error) => {
+                            if !toast::report_interrupted_write(&error) {
+                                recovery_redeem_status.set(Some((true, error.to_string())));
+                            }
+                        }
+                    }
+                })
+            };
+            Some(Shared(Rc::new(usage_limit_recovery_banner_item(
+                state.clone(),
+                now_ms,
+                &timestamp_format,
+                recovery_saving,
+                recovery_redeeming,
+                redeem_status,
+                UsageLimitRecoveryCallbacks {
+                    on_toggle_auto_resume: toggle_resume,
+                    on_toggle_snooze: toggle_snooze,
+                    on_open_chatgpt_usage: open_chatgpt,
+                    on_copy_admin_request: copy_admin,
+                    on_redeem_choice: on_redeem,
+                },
+            ))))
+        })
+    };
     let nav = navigator();
     let invoke: Rc<dyn Fn(String, String)> = {
         let session = banner_session.clone();
@@ -608,6 +809,7 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
                 .into_iter()
                 .map(Shared)
                 .collect::<Vec<_>>();
+            items.extend(recovery_item.get());
             items.extend(reply_item.get());
             // An open question owns the space above the composer; only machine problems stay.
             if pending.get().is_some() {
@@ -1116,7 +1318,8 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
             "mx-auto w-full min-w-0 max-w-(--chat-content-max-width)",
         ))
         .child(dock)
-        .child(view().app_class(tw("relative")).child(main));
+        .child(view().app_class(tw("relative")).child(main))
+        .child(reset_dialog);
     if let Some(keys) = keys {
         let form_ref = element_ref();
         keys.context.focus_within(form_ref, "composerFocus");

@@ -35,6 +35,17 @@ pub struct Window {
     pub zero_caps: Vec<String>,
 }
 #[derive(Clone, Debug, PartialEq)]
+pub struct ResetCreditChoice {
+    pub key: String,
+    pub summary: String,
+    pub action_label: String,
+    pub confirm_description: String,
+    pub available_count: u64,
+    pub environment_id: crate::types::EnvironmentId,
+    pub input: ProviderConsumeResetCreditInput,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Member {
     pub key: String,
     pub name: String,
@@ -47,6 +58,103 @@ pub struct Member {
     pub environments: Vec<String>,
     pub source_label: Option<String>,
     pub credits: u64,
+    pub reset_credits: Vec<ResetCreditChoice>,
+    pub can_redeem: bool,
+}
+
+fn format_duration(ms: i64) -> String {
+    let remaining = ms.max(0);
+    let days = remaining / 86_400_000;
+    let hours = (remaining % 86_400_000) / 3_600_000;
+    let minutes = (remaining % 3_600_000) / 60_000;
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else {
+        format!("{minutes}m")
+    }
+}
+
+pub fn reset_credit_choices(
+    credits: &ServerProviderResetCredits,
+    environment_id: &crate::types::EnvironmentId,
+    input: &ProviderConsumeResetCreditInput,
+    now: i64,
+    compact: bool,
+) -> Vec<ResetCreditChoice> {
+    let expires_in = |at: &Option<Option<t3_contracts::base_schemas::IsoDateTime>>| {
+        at.as_ref()?
+            .as_ref()
+            .and_then(|iso| crate::time::epoch_ms(&iso.0))
+            .map(|ms| format_duration(ms - now))
+    };
+    if let (
+        Some(Some(options)),
+        ProviderConsumeResetCreditInput::ProviderInstanceConsumeResetCreditInput(instance),
+    ) = (&credits.options, input)
+    {
+        return options
+            .iter()
+            .map(|option| {
+                let expires = expires_in(&option.expires_at);
+                let suffix = expires
+                    .map(|duration| format!(" · expires in {duration}"))
+                    .unwrap_or_default();
+                ResetCreditChoice {
+                    key: option.credit_id.0.clone(),
+                    summary: format!(
+                        "{} · {} left{suffix}",
+                        option.label.0, option.available_count
+                    ),
+                    action_label: "Use".into(),
+                    confirm_description: format!(
+                        "{}: {} This cannot be undone.",
+                        option.label.0, option.description.0
+                    ),
+                    available_count: option.available_count,
+                    environment_id: environment_id.clone(),
+                    input: ProviderConsumeResetCreditInput::ProviderInstanceConsumeResetCreditInput(
+                        ProviderInstanceConsumeResetCreditInput {
+                            instance_id: instance.instance_id.clone(),
+                            credit_id: Some(Some(option.credit_id.clone())),
+                        },
+                    ),
+                }
+            })
+            .collect();
+    }
+    let count = credits.available_count;
+    let expires = expires_in(&credits.next_expires_at);
+    let summary = if count == 0 {
+        "No reset credits banked".into()
+    } else if compact {
+        let suffix = expires
+            .map(|duration| format!(" · expires in {duration}"))
+            .unwrap_or_default();
+        format!("{count} banked{suffix}")
+    } else {
+        let noun = if count == 1 {
+            "reset credit"
+        } else {
+            "reset credits"
+        };
+        let suffix = expires
+            .map(|duration| format!(" · next expires in {duration}"))
+            .unwrap_or_default();
+        format!("{count} {noun} banked{suffix}")
+    };
+    vec![ResetCreditChoice {
+        key: "next".into(),
+        summary,
+        action_label: "Use reset".into(),
+        confirm_description:
+            "This redeems one credit on your account and clears the current rate-limit windows. It cannot be undone."
+                .into(),
+        available_count: count,
+        environment_id: environment_id.clone(),
+        input: input.clone(),
+    }]
 }
 fn display_name(name: &str) -> String {
     if let Some((local, domain)) = name.split_once('@') {
@@ -77,6 +185,14 @@ fn reset_label(left: i64) -> String {
 fn field(v: &Option<Option<TrimmedNonEmptyString>>) -> Option<&str> {
     v.as_ref()?.as_ref().map(|s| s.0.as_str())
 }
+#[derive(Clone, Debug, PartialEq)]
+struct RedeemTarget {
+    environment_id: crate::types::EnvironmentId,
+    input: ProviderConsumeResetCreditInput,
+    can_redeem: bool,
+    checked_at: Option<i64>,
+}
+
 struct Account<'a> {
     key: String,
     driver: &'a str,
@@ -89,6 +205,8 @@ struct Account<'a> {
     environments: Vec<(&'a crate::types::EnvironmentId, &'a str)>,
     source_label: Option<String>,
     credit_source: Option<&'a ServerProviderUsageLimits>,
+    redeem: Option<RedeemTarget>,
+    hub_redeem: Option<RedeemTarget>,
 }
 fn identity(
     driver: &str,
@@ -265,6 +383,18 @@ pub fn limits(targets: &[UsageTarget], hidden: &BTreeSet<String>, now: u64) -> L
                 );
                 continue;
             }
+            let credit_source = l.reset_credits.as_ref().and_then(Option::as_ref).map(|_| l);
+            let redeem = credit_source.map(|_| RedeemTarget {
+                environment_id: target.id.clone(),
+                input: ProviderConsumeResetCreditInput::ProviderInstanceConsumeResetCreditInput(
+                    ProviderInstanceConsumeResetCreditInput {
+                        instance_id: p.instance_id.clone(),
+                        credit_id: None,
+                    },
+                ),
+                can_redeem: target.providers_manage,
+                checked_at: crate::time::epoch_ms(&l.checked_at.0),
+            });
             accounts.push(Account {
                 key: format!("{}:{}", target.id.0, p.instance_id.0),
                 driver: &p.driver.0,
@@ -278,7 +408,9 @@ pub fn limits(targets: &[UsageTarget], hidden: &BTreeSet<String>, now: u64) -> L
                 plan_at: field(&p.auth.label).and_then(|_| crate::time::epoch_ms(&l.checked_at.0)),
                 environments: vec![(&target.id, &target.label)],
                 source_label: None,
-                credit_source: l.reset_credits.as_ref().and_then(Option::as_ref).map(|_| l),
+                credit_source,
+                redeem,
+                hub_redeem: None,
             });
         }
         if let Some(Some(sources)) = &config.usage_limit_sources {
@@ -314,6 +446,31 @@ pub fn limits(targets: &[UsageTarget], hidden: &BTreeSet<String>, now: u64) -> L
                     {
                         continue;
                     }
+                    let credit_source = a
+                        .usage_limits
+                        .reset_credits
+                        .as_ref()
+                        .and_then(Option::as_ref)
+                        .map(|_| &a.usage_limits);
+                    let hub_redeem = a
+                        .usage_limits
+                        .reset_credits
+                        .as_ref()
+                        .and_then(Option::as_ref)
+                        .and_then(|credits| credits.next_credit_id.as_ref())
+                        .and_then(Option::as_ref)
+                        .map(|credit_id| RedeemTarget {
+                            environment_id: target.id.clone(),
+                            input: ProviderConsumeResetCreditInput::UsageLimitSourceConsumeResetCreditInput(
+                                UsageLimitSourceConsumeResetCreditInput {
+                                    source_id: source.id.clone(),
+                                    account_id: a.id.clone(),
+                                    credit_id: credit_id.clone(),
+                                },
+                            ),
+                            can_redeem: target.providers_manage,
+                            checked_at: crate::time::epoch_ms(&a.usage_limits.checked_at.0),
+                        });
                     hubs.push(Account {
                         key: format!(
                             "{}:{}:{}",
@@ -335,12 +492,9 @@ pub fn limits(targets: &[UsageTarget], hidden: &BTreeSet<String>, now: u64) -> L
                         } else {
                             source.label.0.clone()
                         }),
-                        credit_source: a
-                            .usage_limits
-                            .reset_credits
-                            .as_ref()
-                            .and_then(Option::as_ref)
-                            .map(|_| &a.usage_limits),
+                        credit_source,
+                        redeem: None,
+                        hub_redeem,
                     });
                 }
             }
@@ -392,6 +546,22 @@ pub fn limits(targets: &[UsageTarget], hidden: &BTreeSet<String>, now: u64) -> L
                     })
                 {
                     prev.credit_source = Some(source);
+                }
+                if let Some(hub_redeem) = a.hub_redeem
+                    && prev
+                        .hub_redeem
+                        .as_ref()
+                        .is_none_or(|p| hub_redeem.checked_at > p.checked_at)
+                {
+                    prev.hub_redeem = Some(hub_redeem);
+                }
+                if let Some(redeem) = a.redeem
+                    && prev
+                        .redeem
+                        .as_ref()
+                        .is_none_or(|p| redeem.checked_at > p.checked_at)
+                {
+                    prev.redeem = Some(redeem);
                 }
                 if crate::time::epoch_ms(&a.limits.checked_at.0)
                     > crate::time::epoch_ms(&prev.limits.checked_at.0)
@@ -469,6 +639,20 @@ pub fn limits(targets: &[UsageTarget], hidden: &BTreeSet<String>, now: u64) -> L
                                 .clamp(0.0, 100.0)
                                 .round()
                         });
+                    let effective_redeem = account.hub_redeem.as_ref().or(account.redeem.as_ref());
+                    let credits_meta = account
+                        .credit_source
+                        .and_then(|l| l.reset_credits.as_ref()?.as_ref());
+                    let reset_credits = match (credits_meta, effective_redeem) {
+                        (Some(credits), Some(redeem)) => reset_credit_choices(
+                            credits,
+                            &redeem.environment_id,
+                            &redeem.input,
+                            now,
+                            false,
+                        ),
+                        _ => Vec::new(),
+                    };
                     Member {
                         key: account.key.clone(),
                         name: display_name(account.name),
@@ -479,10 +663,9 @@ pub fn limits(targets: &[UsageTarget], hidden: &BTreeSet<String>, now: u64) -> L
                             .map(|(_, label)| (*label).to_owned())
                             .collect(),
                         source_label: account.source_label.clone(),
-                        credits: account
-                            .credit_source
-                            .and_then(|l| l.reset_credits.as_ref()?.as_ref())
-                            .map_or(0, |c| c.available_count),
+                        credits: credits_meta.map_or(0, |c| c.available_count),
+                        reset_credits,
+                        can_redeem: effective_redeem.is_some_and(|r| r.can_redeem),
                         remaining: member.remaining,
                         restores_percent: (member.refill_percent * weight(*units) / capacity)
                             .round(),
@@ -517,6 +700,7 @@ mod tests {
             connected: true,
             diagnostics: true,
             settings_write: false,
+            providers_manage: true,
             config: Some(std::rc::Rc::new(
                 serde_json::from_value(config).expect("valid test target"),
             )),
@@ -653,5 +837,64 @@ mod tests {
         assert_eq!(result.windows[0].remaining, 55.0);
         assert!(result.windows[0].zero_caps.is_empty());
         assert!(result.notices.is_empty());
+    }
+
+    #[test]
+    fn reset_credit_choices_prefer_hub_redemption_and_respect_providers_manage() {
+        let mut machine = target(
+            "Home",
+            json!([{
+                "id": "acct-a.json",
+                "driver": "codex",
+                "email": "alpha@example.com",
+                "usageLimits": {
+                    "checkedAt": "2026-06-20T01:00:00Z",
+                    "windows": [{"id":"short","kind":"session","label":"Session","usedPercent":90}],
+                    "resetCredits": {
+                        "availableCount": 2,
+                        "nextCreditId": "hub-credit-1",
+                        "nextExpiresAt": "2026-06-22T00:00:00Z"
+                    }
+                }
+            }]),
+        );
+        let config = std::rc::Rc::make_mut(machine.config.as_mut().expect("fixture config"));
+        config.providers = serde_json::from_value(json!([{
+            "instanceId": "codex",
+            "driver": "codex",
+            "enabled": true,
+            "installed": true,
+            "version": null,
+            "status": "ready",
+            "auth": {"status": "authenticated", "email": "alpha@example.com"},
+            "checkedAt": "2026-06-20T00:00:00Z",
+            "models": [],
+            "skills": [],
+            "slashCommands": [],
+            "usageLimits": {
+                "checkedAt": "2026-06-20T00:30:00Z",
+                "windows": [{"id":"short","kind":"session","label":"Session","usedPercent":90}],
+                "resetCredits": {"availableCount": 2}
+            }
+        }]))
+        .expect("providers");
+
+        // With providers_manage = true: hub redemption wins over instance redemption.
+        let now = crate::time::epoch_ms("2026-06-20T00:00:00Z").unwrap() as u64;
+        let data = limits(std::slice::from_ref(&machine), &BTreeSet::new(), now);
+        let member = &data.windows[0].accounts[0];
+        assert!(member.can_redeem);
+        assert_eq!(member.reset_credits.len(), 1);
+        assert_eq!(member.reset_credits[0].action_label, "Use reset");
+        assert!(matches!(
+            member.reset_credits[0].input,
+            ProviderConsumeResetCreditInput::UsageLimitSourceConsumeResetCreditInput(ref s)
+                if s.source_id.0 == "hub" && s.account_id.0 == "acct-a.json" && s.credit_id.0 == "hub-credit-1"
+        ));
+
+        // Without providers_manage: choices are still listed, but can_redeem is false.
+        machine.providers_manage = false;
+        let locked = limits(&[machine], &BTreeSet::new(), now);
+        assert!(!locked.windows[0].accounts[0].can_redeem);
     }
 }

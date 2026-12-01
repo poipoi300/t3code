@@ -6,13 +6,26 @@ use std::time::Duration;
 use nsh_core::element::text_measurer;
 use nsh_core::prelude::*;
 
-use crate::i18n::{Text as UiText, Value, tr};
+use crate::i18n::{Text as UiText, Value, formats, t, tr};
 use crate::runtime::Shared;
 use crate::theme::{cn, tw};
 use crate::ui::alert::composer_banner as banner;
 use crate::ui::button::{ButtonContent, ButtonSize, ButtonVariant, button};
+use crate::ui::dialog::{
+    ActionVariant, FooterVariant, alert_dialog, alert_dialog_action, alert_dialog_close,
+    alert_dialog_description, alert_dialog_footer, alert_dialog_header, alert_dialog_popup,
+    alert_dialog_title,
+};
 use crate::ui::icon::Icon;
 use crate::ui::popover::{PopoverOptions, popover, popover_create_handle};
+use t3_client::{
+    composition::usage::ResetCreditTarget,
+    services::{sessions::SessionBoundAction, usage::limits::ResetCreditChoice},
+    thread_views::composer::banners::UsageLimitRecoveryState,
+};
+use t3_contracts::{
+    provider_usage_limits::ProviderConsumeResetCreditOutcome, settings::TimestampFormat,
+};
 
 pub type Node = Rc<dyn Fn() -> AnyElement>;
 
@@ -396,6 +409,289 @@ pub fn notice_text(
                 })
             })
         }))
+}
+
+pub const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/#settings/Usage";
+pub const CHATGPT_WORKSPACE_ADMIN_REQUEST: &str = "I've reached the limit for using my ChatGPT plan in T3 Code. Could you increase our workspace's usage limits so I can continue?\n\nGo to admin.openai.com → Workspace → Usage limits. Thank you!";
+
+pub fn reset_credit_outcome_text(outcome: &ProviderConsumeResetCreditOutcome) -> String {
+    match outcome {
+        ProviderConsumeResetCreditOutcome::Reset => t("Reset applied. Your windows have cleared."),
+        ProviderConsumeResetCreditOutcome::NothingToReset => t("Nothing to reset right now."),
+        ProviderConsumeResetCreditOutcome::NoCredit => t("No reset credit left."),
+        ProviderConsumeResetCreditOutcome::AlreadyRedeemed => {
+            t("That credit was already redeemed.")
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingResetCredit {
+    pub choice: ResetCreditChoice,
+    pub target: ResetCreditTarget,
+    pub binding: SessionBoundAction<ResetCreditTarget>,
+}
+
+pub fn reset_credit_confirm_dialog(
+    pending: Signal<Option<PendingResetCredit>>,
+    busy: Signal<bool>,
+    on_confirm: Rc<dyn Fn(PendingResetCredit)>,
+) -> AnyElement {
+    let open = signal(false);
+    effect(move || {
+        let has_pending = pending.with(Option::is_some);
+        if open.get_untracked() != has_pending {
+            open.set(has_pending);
+        }
+    });
+    effect(move || {
+        if !open.get() && pending.with_untracked(Option::is_some) {
+            pending.set(None);
+        }
+    });
+    alert_dialog(open, move |state| {
+        let on_confirm = on_confirm.clone();
+        alert_dialog_popup(state, Default::default(), move || {
+            let heading = alert_dialog_title(state, || UiText::from("Use a reset credit?"));
+            let description = alert_dialog_description(state, move || {
+                UiText::content(pending.with(|item| {
+                    item.as_ref()
+                        .map(|item| item.choice.confirm_description.clone())
+                        .unwrap_or_default()
+                }))
+            });
+            let cancel = alert_dialog_close(
+                state,
+                ButtonContent::Label(t("Cancel")),
+                ButtonVariant::Outline,
+                ButtonSize::Default,
+                || false,
+            );
+            let on_confirm = on_confirm.clone();
+            let accept = alert_dialog_action(
+                state,
+                ButtonContent::Label(t("Use credit")),
+                ActionVariant::Default,
+                ButtonSize::Default,
+                move || busy.get(),
+                move || {
+                    if busy.get_untracked() {
+                        return;
+                    }
+                    if let Some(item) = pending.get_untracked() {
+                        state.close();
+                        pending.set(None);
+                        on_confirm(item);
+                    }
+                },
+            );
+            view()
+                .child(alert_dialog_header(
+                    state,
+                    view().child(heading).child(description),
+                ))
+                .child(alert_dialog_footer(
+                    state,
+                    FooterVariant::Default,
+                    view()
+                        .app_class(tw("flex flex-row gap-2"))
+                        .child(cancel)
+                        .child(accept),
+                ))
+        })
+    })
+    .into_element()
+}
+
+pub fn format_upcoming_timestamp(iso: &str, now_ms: i64, format: &TimestampFormat) -> String {
+    use t3_client::view_logic::session::timestamps::resolve_hour12;
+    use t3_i18n::{DateFormat, TimeZone, format::civil};
+
+    let Some(target) = t3_client::time::epoch_ms(iso) else {
+        return iso.to_owned();
+    };
+    let locale = locale_settings();
+    let zone = TimeZone::Iana(locale.time_zone.as_str().to_owned());
+    let hour12 = resolve_hour12(format, locale.hour_cycle.twelve_hour());
+    let fmts = formats();
+    let today = civil(now_ms, &zone).day;
+    let day = civil(target, &zone).day;
+    let time = fmts.date(DateFormat::TimeHm, target, &zone, Some(hour12));
+    match day.index - today.index {
+        0 => tr("at {time}", &[("time", Value::Text(time))]),
+        1 => tr("tomorrow at {time}", &[("time", Value::Text(time))]),
+        _ => {
+            let style = if today.year == day.year {
+                DateFormat::MonthDayNumeric
+            } else {
+                DateFormat::MonthDayYearNumeric
+            };
+            let date = fmts.date(style, target, &zone, None);
+            tr(
+                "{date} at {time}",
+                &[("date", Value::Text(date)), ("time", Value::Text(time))],
+            )
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct UsageLimitRecoveryCallbacks {
+    pub on_toggle_auto_resume: Rc<dyn Fn()>,
+    pub on_toggle_snooze: Rc<dyn Fn()>,
+    pub on_open_chatgpt_usage: Rc<dyn Fn()>,
+    pub on_copy_admin_request: Rc<dyn Fn()>,
+    pub on_redeem_choice: Rc<dyn Fn(ResetCreditChoice)>,
+}
+
+pub fn usage_limit_recovery_banner_item(
+    state: UsageLimitRecoveryState,
+    now_ms: i64,
+    timestamp_format: &TimestampFormat,
+    saving: Signal<bool>,
+    redeeming: Signal<bool>,
+    redeem_status: Option<(bool, String)>,
+    callbacks: UsageLimitRecoveryCallbacks,
+) -> ComposerBannerStackItem {
+    let reset_description = match &state.display_at {
+        Some(display_at) => {
+            let when = format_upcoming_timestamp(display_at, now_ms, timestamp_format);
+            if state.resumes {
+                UiText::content(tr("Resumes {when}", &[("when", Value::Text(when))]))
+            } else {
+                UiText::content(tr("Resets {when}", &[("when", Value::Text(when))]))
+            }
+        }
+        None => UiText::from("Reset time unavailable; retry manually"),
+    };
+    let description = if state.is_workspace_limit {
+        UiText::from(
+            "You've reached your workspace's limit for using your ChatGPT plan in other apps.",
+        )
+    } else {
+        reset_description
+    };
+    let has_actions = state.can_schedule
+        || state.is_chatgpt
+        || state.reset_credits.iter().any(|c| c.available_count > 0);
+    let action_state = state.clone();
+    let actions: Option<Node> = has_actions.then(move || {
+        let state = action_state.clone();
+        let callbacks = callbacks.clone();
+        Rc::new(move || {
+            let mut row = view().app_class(tw("flex flex-wrap items-center gap-1.5"));
+            if state.can_schedule {
+                let on_resume = callbacks.on_toggle_auto_resume.clone();
+                let resumes = state.resumes;
+                let resume_label = if saving.get() {
+                    t("Saving…")
+                } else if resumes {
+                    t("Cancel auto-resume")
+                } else {
+                    t("Resume at reset")
+                };
+                row = row.child(button(
+                    ButtonContent::Label(resume_label),
+                    ButtonVariant::Ghost,
+                    ButtonSize::Xs,
+                    move || saving.get(),
+                    move || on_resume(),
+                ));
+                let on_snooze = callbacks.on_toggle_snooze.clone();
+                let snoozed = state.snoozed;
+                let reset_passed = state.reset_passed;
+                let snooze_label = if saving.get() {
+                    t("Saving…")
+                } else if snoozed {
+                    t("Wake now")
+                } else {
+                    t("Snooze until reset")
+                };
+                row = row.child(button(
+                    ButtonContent::Label(snooze_label),
+                    ButtonVariant::Ghost,
+                    ButtonSize::Xs,
+                    move || saving.get() || (!snoozed && reset_passed),
+                    move || on_snooze(),
+                ));
+            }
+            for choice in state.reset_credits.iter().filter(|c| c.available_count > 0) {
+                let choice = choice.clone();
+                let on_redeem = callbacks.on_redeem_choice.clone();
+                let can_redeem = state.can_redeem_credit;
+                let label = if redeeming.get() {
+                    t("Using…")
+                } else if choice.action_label == "Use" {
+                    t("Use")
+                } else {
+                    t("Use reset")
+                };
+                row = row.child(button(
+                    ButtonContent::Label(label),
+                    ButtonVariant::Outline,
+                    ButtonSize::Xs,
+                    move || redeeming.get() || !can_redeem,
+                    move || on_redeem(choice.clone()),
+                ));
+            }
+            if state.is_chatgpt {
+                if state.is_workspace_limit {
+                    let on_copy = callbacks.on_copy_admin_request.clone();
+                    row = row.child(button(
+                        ButtonContent::Label(t("Copy request for admin")),
+                        ButtonVariant::Ghost,
+                        ButtonSize::Xs,
+                        || false,
+                        move || on_copy(),
+                    ));
+                } else {
+                    let on_open = callbacks.on_open_chatgpt_usage.clone();
+                    row = row.child(button(
+                        ButtonContent::Label(t("Manage usage")),
+                        ButtonVariant::Ghost,
+                        ButtonSize::Xs,
+                        || false,
+                        move || on_open(),
+                    ));
+                }
+            }
+            row.into_element()
+        }) as Node
+    });
+    let children: Option<Node> = redeem_status.map(|(is_error, message)| {
+        Rc::new(move || {
+            let class = if is_error {
+                tw("pt-1 text-xs text-destructive")
+            } else {
+                tw("pt-1 text-xs text-muted-foreground")
+            };
+            text(message.clone())
+                .role(if is_error {
+                    AccessibilityRole::Alert
+                } else {
+                    AccessibilityRole::None
+                })
+                .app_class(class)
+                .into_element()
+        }) as Node
+    });
+    ComposerBannerStackItem {
+        id: format!("usage-limit-recovery:{}", state.run_id.0),
+        variant: banner::Variant::Warning,
+        group: ComposerBannerGroup::Environment,
+        icon: Icon::Gauge,
+        custom_icon: None,
+        title: NoticeContent::from(if state.is_chatgpt {
+            UiText::from("ChatGPT usage limit reached")
+        } else {
+            UiText::from("Usage limit reached")
+        }),
+        description: Some(NoticeContent::from(description)),
+        children,
+        actions,
+        dismiss_label: None,
+        on_dismiss: None,
+    }
 }
 
 #[cfg(test)]
