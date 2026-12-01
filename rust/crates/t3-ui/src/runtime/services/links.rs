@@ -12,20 +12,19 @@
 use std::rc::Rc;
 
 use futures::future::LocalBoxFuture;
-use nsh_core::prelude::*;
-use t3_client::composition::ClientRuntime;
+use nsh_core::{EventKind, EventPayload, prelude::*};
 use t3_client::persistence::external_links::{ExternalUrlSurface, safe_external_url};
 use t3_client::platform::{Platform, PlatformError};
 use t3_client::preview::browser::BrowserCommandError;
 use t3_client::types::ThreadKey;
+use t3_client::{ClientError, composition::ClientRuntime};
 use t3_contracts::preview::PreviewSessionSnapshot;
 
 use crate::{
-    i18n::Text,
     keys::bindings::Keybindings,
     runtime::tasks::TaskOwner,
     screens::panel::{Action, PanelHost},
-    ui::toast::{ToastOptions, Variant, toast_manager},
+    ui::toast::show_unknown_delivery,
 };
 
 type Check = dyn Fn(&str) -> Option<String>;
@@ -146,40 +145,57 @@ pub(crate) fn thread_external_link(
 ) -> nsh_base::LinkElement {
     let opener = link_opener_here();
     let checking = opener.clone();
+    let raw = Rc::new(raw);
+    let href = raw.clone();
     let panel = use_context::<PanelHost>();
     let keys = use_context::<Keybindings>();
     nsh_base::link()
-        .href(move || raw().and_then(|raw| checking.href(&raw)))
+        .href(move || href().and_then(|raw| checking.href(&raw)))
         .open_with(nsh_base::LinkOpenWith::App)
-        .on_open(move |href: &SharedString| {
-            let modified = keys.is_some_and(|keys| {
-                keys.context
-                    .modifiers
-                    .with_untracked(|state| state.modifiers.ctrl || state.modifiers.meta)
-            });
-            if !modified
-                && let Some((thread, panel)) = thread.clone().zip(panel)
-                && let Some(url) = (opener.check)(href)
-                && let Some(open) = (opener.preview)(thread.clone(), url)
-            {
-                opener.tasks.spawn(async move {
-                    match open.await {
-                        Ok(snapshot) => {
-                            panel.apply(&thread, Action::OpenBrowser(Some(snapshot.tab_id.0)))
-                        }
-                        Err(_) => {
-                            toast_manager().add(ToastOptions {
-                                variant: Variant::Error,
-                                title: Text::from("Unable to open browser"),
-                                ..Default::default()
-                            });
-                        }
-                    };
-                });
-            } else {
-                opener.open(href.to_string());
-            }
-        })
+        // Link's on_open only forwards href. Its root still receives the native press.
+        .__listen(
+            EventKind::Press,
+            (move |event: &EventPayload| {
+                let Some(url) = raw().and_then(|href| (opener.check)(&href)) else {
+                    return;
+                };
+                let modified = match event {
+                    EventPayload::Press(press) if press.clicks != 0 => {
+                        press.modifiers.ctrl || press.modifiers.cmd
+                    }
+                    _ => keys.is_some_and(|keys| {
+                        keys.context
+                            .modifiers
+                            .with_untracked(|state| state.modifiers.ctrl || state.modifiers.meta)
+                    }),
+                };
+                if !modified
+                    && let Some((thread, panel)) = thread.clone().zip(panel)
+                    && let Some(open) = (opener.preview)(thread.clone(), url.clone())
+                {
+                    let opener = opener.clone();
+                    opener.tasks.spawn(async move {
+                        match open.await {
+                            Ok(snapshot) => {
+                                panel.apply(&thread, Action::OpenBrowser(Some(snapshot.tab_id.0)))
+                            }
+                            Err(error) => {
+                                if matches!(
+                                    error,
+                                    BrowserCommandError::Client(ClientError::DeliveryUnknown)
+                                ) {
+                                    show_unknown_delivery();
+                                }
+                                opener.open(url);
+                            }
+                        };
+                    });
+                } else {
+                    opener.open(url);
+                }
+            })
+            .into(),
+        )
 }
 
 /// A link to a place inside the app (a route path, a workspace file the app opens in its own

@@ -1,5 +1,5 @@
 //! Browser preferences and capability reads for the selected environment.
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, rc::Rc};
 
 use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::LocalBoxStream};
 use t3_contracts::{
@@ -19,12 +19,15 @@ use t3_contracts::{
 use crate::{
     ClientError,
     composition::ClientRuntime,
+    connection::ConnectedClient,
     platform::Platform,
     rpc::{RpcCallError, RpcEndpoint, SessionEndpoint},
+    store::Scope,
+    thread_views::composer::preferences::{ComposerPreferences, SettingsHydration},
     types::{EnvironmentId, Generation},
 };
 
-use super::open::valid_search_template;
+pub use super::open::{CUSTOM_SEARCH_URL_MAX_LENGTH, valid_custom_search_url};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrowserCompatibility {
@@ -47,6 +50,7 @@ pub enum BrowserPreference {
     LinkTarget(BrowserLinkTarget),
     SearchEngine(BrowserSearchEngine),
     CustomSearchUrl(String),
+    ResetSearch,
 }
 
 #[derive(Clone)]
@@ -123,32 +127,40 @@ impl<P: Platform + Clone + 'static> BrowserSettings<P> {
 
     pub fn save(
         &self,
-        environment: &EnvironmentId,
+        environment: Option<&EnvironmentId>,
         preference: BrowserPreference,
     ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
-        let binding = self.runtime.bind_action(environment, ());
+        let reporting = environment
+            .filter(|environment| {
+                matches!(preference, BrowserPreference::Profile(_))
+                    && matches!(
+                        self.compatibility(environment),
+                        BrowserCompatibility::Available(_)
+                    )
+            })
+            .map(|environment| {
+                (
+                    environment.clone(),
+                    self.runtime.bind_action(environment, ()),
+                )
+            });
         let service = self.clone();
-        let environment = environment.clone();
         async move {
-            let binding = binding.map_err(|_| ClientError::SessionChanged)?;
+            let reporting = reporting
+                .map(|(environment, binding)| binding.map(|binding| (environment, binding)))
+                .transpose()?;
             let preferences = service.runtime.composer_preferences();
             preferences.load().await?;
-            let session = binding.endpoint(&service.runtime, Some(&()))?;
-            if !matches!(
-                service.compatibility(&environment),
-                BrowserCompatibility::Available(_)
-            ) {
-                return Err(ClientError::SessionChanged);
-            }
-            if let BrowserPreference::CustomSearchUrl(url) = &preference
-                && !url.is_empty()
-                && !valid_custom_search_url(url)
+            if let Some((environment, binding)) = &reporting
+                && let BrowserPreference::Profile(id) = &preference
             {
-                return Err(ClientError::InvalidPayload(
-                    "Invalid custom search URL.".into(),
-                ));
-            }
-            if let BrowserPreference::Profile(id) = &preference {
+                let session = binding.endpoint(&service.runtime, Some(&()))?;
+                if !matches!(
+                    service.compatibility(environment),
+                    BrowserCompatibility::Available(_)
+                ) {
+                    return Err(ClientError::SessionChanged);
+                }
                 let current = preferences.snapshot();
                 let catalog = profile_catalog(&current);
                 if id != DEFAULT_BROWSER_PROFILE_ID
@@ -157,7 +169,9 @@ impl<P: Platform + Clone + 'static> BrowserSettings<P> {
                     return Err(ClientError::SessionChanged);
                 }
                 let result = report_profiles(&session, &current, catalog, id.clone()).await;
-                binding.check(&service.runtime, Some(&()))?;
+                if !matches!(result, Err(ClientError::DeliveryUnknown)) {
+                    binding.check(&service.runtime, Some(&()))?;
+                }
                 result?;
             }
 
@@ -166,12 +180,13 @@ impl<P: Platform + Clone + 'static> BrowserSettings<P> {
             let mut applied = false;
             preferences
                 .update(|settings| {
-                    if !binding.is_current(&service.runtime, &())
-                        || !matches!(
-                            service.compatibility(&environment),
-                            BrowserCompatibility::Available(_)
-                        )
-                    {
+                    if reporting.as_ref().is_some_and(|(environment, binding)| {
+                        !binding.is_current(&service.runtime, &())
+                            || !matches!(
+                                service.compatibility(environment),
+                                BrowserCompatibility::Available(_)
+                            )
+                    }) {
                         return;
                     }
                     match preference {
@@ -192,7 +207,11 @@ impl<P: Platform + Clone + 'static> BrowserSettings<P> {
                             settings.browser_search_engine = engine
                         }
                         BrowserPreference::CustomSearchUrl(url) => {
-                            settings.browser_custom_search_url = url
+                            settings.browser_custom_search_url = url.trim().to_owned();
+                        }
+                        BrowserPreference::ResetSearch => {
+                            settings.browser_search_engine = BrowserSearchEngine::Duckduckgo;
+                            settings.browser_custom_search_url.clear();
                         }
                     }
                     applied = true;
@@ -243,8 +262,81 @@ pub fn default_profile(settings: &ClientSettingsSchema, catalog: &[BrowserProfil
         )
 }
 
-pub fn valid_custom_search_url(url: &str) -> bool {
-    url.encode_utf16().count() <= 2048 && valid_search_template(url)
+/// Follow settings and config for an attached environment. Key the last report by the
+/// authenticated session as well, since a reconnect can retain an identical config.
+pub(crate) fn follow_profile_reports<P: Platform + 'static>(
+    client: ConnectedClient,
+    preferences: Rc<ComposerPreferences<P>>,
+) -> LocalBoxFuture<'static, ()> {
+    async move {
+        let mut changes = futures::stream::select(
+            client
+                .store()
+                .subscribe_environment(client.environment())
+                .filter_map(|change| {
+                    let relevant = change
+                        .scopes
+                        .iter()
+                        .any(|scope| matches!(scope, Scope::All | Scope::Environment(_)));
+                    futures::future::ready(relevant.then_some(()))
+                }),
+            preferences.changes(),
+        );
+        let mut last = None;
+        while changes.next().await.is_some() {
+            let Some((generation, session, config)) = client
+                .live_store_endpoint()
+                .filter(|(_, session)| {
+                    session.grants_scope(AuthEnvironmentScope::PreviewOperate) == Some(true)
+                })
+                .and_then(|(generation, session)| {
+                    let state = client.store().snapshot();
+                    let config = state
+                        .environments
+                        .get(client.environment())?
+                        .config
+                        .as_ref()?;
+                    (config.environment.capabilities.server_browser == Some(true))
+                        .then(|| (generation, session, config.clone()))
+                })
+            else {
+                last = None;
+                continue;
+            };
+            if preferences.hydration() != SettingsHydration::Ready {
+                continue;
+            }
+            let settings = preferences.snapshot();
+            let catalog = profile_catalog(&settings);
+            let profile = default_profile(&settings, &catalog);
+            let input = profile_report(&settings, catalog, profile);
+            if last
+                .as_ref()
+                .is_some_and(|(previous, previous_config, previous_input)| {
+                    *previous == generation
+                        && Rc::ptr_eq(previous_config, &config)
+                        && previous_input == &input
+                })
+            {
+                continue;
+            }
+            last = Some((generation, config, input.clone()));
+            let _ = session.command::<WsPreviewReportProfilesRpc>(input).await;
+        }
+    }
+    .boxed_local()
+}
+
+fn profile_report(
+    settings: &ClientSettingsSchema,
+    profiles: Vec<BrowserProfile>,
+    default_profile_id: String,
+) -> PreviewReportProfilesInput {
+    PreviewReportProfilesInput {
+        profiles,
+        default_profile_id,
+        recording_frame_rate: Some(Some(settings.browser_recording_frame_rate)),
+    }
 }
 
 pub(super) async fn report_profiles(
@@ -254,11 +346,17 @@ pub(super) async fn report_profiles(
     default_profile_id: String,
 ) -> Result<(), ClientError> {
     session
-        .command::<WsPreviewReportProfilesRpc>(PreviewReportProfilesInput {
+        .command::<WsPreviewReportProfilesRpc>(profile_report(
+            settings,
             profiles,
             default_profile_id,
-            recording_frame_rate: Some(Some(settings.browser_recording_frame_rate)),
-        })
+        ))
         .await
-        .map_err(RpcCallError::into_client_error)
+        .map_err(|error| match error {
+            RpcCallError::Unknown => ClientError::DeliveryUnknown,
+            error => error.into_client_error(),
+        })
 }
+
+#[cfg(test)]
+mod tests;

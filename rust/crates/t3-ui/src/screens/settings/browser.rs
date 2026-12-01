@@ -8,8 +8,8 @@ use t3_client::{
     composition::ClientRuntime,
     platform::Platform,
     preview::settings::{
-        BrowserCompatibility, BrowserPreference, default_profile, profile_catalog,
-        valid_custom_search_url,
+        BrowserCompatibility, BrowserPreference, CUSTOM_SEARCH_URL_MAX_LENGTH, default_profile,
+        profile_catalog, valid_custom_search_url,
     },
     types::EnvironmentId,
 };
@@ -19,7 +19,7 @@ use t3_contracts::{
 };
 
 use super::shell::{
-    SettingsContext, SettingsRowProps, region, settings_page_container, settings_row,
+    RowReset, SettingsContext, SettingsRowProps, region, settings_page_container, settings_row,
     settings_section, settings_select, use_settings,
 };
 use crate::{
@@ -34,8 +34,10 @@ use crate::{
 
 type Compatibility = dyn Fn(&EnvironmentId) -> BrowserCompatibility;
 type Discovery = dyn Fn(&EnvironmentId) -> LocalBoxStream<'static, Result<usize, ClientError>>;
-type Save =
-    dyn Fn(&EnvironmentId, BrowserPreference) -> LocalBoxFuture<'static, Result<(), ClientError>>;
+type Save = dyn Fn(
+    Option<&EnvironmentId>,
+    BrowserPreference,
+) -> LocalBoxFuture<'static, Result<(), ClientError>>;
 
 #[derive(Clone)]
 pub(super) struct Services {
@@ -69,26 +71,23 @@ struct Page {
     host: Memo<Option<Host>>,
     services: Stored<Option<Services>>,
     saving: Signal<bool>,
-    save_error: Signal<Option<&'static str>>,
+    save_error: Signal<Option<Text>>,
 }
 
 impl Page {
     fn can_save(self) -> bool {
-        self.host.with(|host| {
-            host.as_ref().is_some_and(|host| {
-                matches!(host.compatibility, BrowserCompatibility::Available(_))
-            })
-        }) && !self.saving.get()
+        self.services.with(|services| services.is_some()) && !self.saving.get()
     }
 
     fn save(self, preference: BrowserPreference) {
         if !untracked(|| self.can_save()) {
             return;
         }
-        let (Some(host), Some(services)) = (self.host.get_untracked(), self.services.get()) else {
+        let Some(services) = self.services.get() else {
             return;
         };
-        let result = (services.save)(&host.environment, preference);
+        let host = self.host.get_untracked();
+        let result = (services.save)(host.as_ref().map(|host| &host.environment), preference);
         self.saving.set(true);
         self.save_error.set(None);
         self.context.spawn(async move {
@@ -97,9 +96,14 @@ impl Page {
             let _ = self.save_error.try_set(match result {
                 Ok(()) => None,
                 Err(ClientError::SessionChanged) => {
-                    Some("Connection or selection changed. Review and try again.")
+                    Some(Text::client_key(crate::ui::toast::SESSION_REFUSAL_NOTICE))
                 }
-                Err(_) => Some("The save failed. Try reconnecting and saving again."),
+                Err(ClientError::DeliveryUnknown) => {
+                    Some(Text::client_key(ClientError::DeliveryUnknown.to_string()))
+                }
+                Err(_) => Some(Text::from(
+                    "The save failed. Try reconnecting and saving again.",
+                )),
             });
         });
     }
@@ -153,9 +157,12 @@ pub fn screen() -> AnyElement {
                     .child(
                         text(move || {
                             if page.saving.get() {
-                                t("Saving browser settings…")
+                                t("Saving browser settings…").into()
                             } else {
-                                page.save_error.get().map(t).unwrap_or_default()
+                                page.save_error
+                                    .get()
+                                    .map(|message| message.resolve())
+                                    .unwrap_or_default()
                             }
                         })
                         .app_class(tw("text-muted-foreground text-sm")),
@@ -221,12 +228,17 @@ fn browser_status(page: Page) -> AnyElement {
 fn link_target_choice(page: Page) -> impl IntoElement {
     settings_row(
         SettingsRowProps::searchable("browser-link-target")
-            .description(|| Text::from("Choose where web links in chat open. Hold Control or Command to use the system browser."))
+            .description(|| Text::from("Where links in the chat open. Hold ⌘ or Ctrl while clicking a link to open it in your default browser either way."))
+            .reset(RowReset::new(
+                "link target",
+                move || page.can_save() && page.context.client_settings().browser_link_target != BrowserLinkTarget::System,
+                move || page.save(BrowserPreference::LinkTarget(BrowserLinkTarget::System)),
+            ))
             .control(move || {
                 let selected = computed(move || page.context.client_settings().browser_link_target.clone());
                 settings_select(
                     "Open links in", "w-full sm:w-48",
-                    vec![("system", Text::from("System browser")), ("app", Text::from("T3 Code"))],
+                    vec![("system", Text::from("Your default browser")), ("app", Text::from("T3 Code"))],
                     move || match selected.get() {
                         BrowserLinkTarget::System => "system".into(),
                         BrowserLinkTarget::App => "app".into(),
@@ -252,7 +264,7 @@ fn profile_choice(page: Page) -> impl IntoElement {
         SettingsRowProps::titled("browser-profiles", Text::from("Default browser profile"))
             .description(|| {
                 Text::from(
-                    "New preview tabs use this profile. Profiles keep cookies and logins separate.",
+                    "Profiles separate cookies and logins. Incognito data is cleared when the app closes.",
                 )
             })
             .control(move || {
@@ -301,8 +313,20 @@ fn search_choice(page: Page) -> impl IntoElement {
     settings_row(
         SettingsRowProps::searchable("browser-search-engine")
             .description(|| {
-                Text::from("The preview address bar uses this search engine for search terms.")
+                Text::from(
+                    "What the address bar searches when you type something that isn't a URL.",
+                )
             })
+            .reset(RowReset::new(
+                "search engine",
+                move || {
+                    let settings = page.context.client_settings();
+                    page.can_save()
+                        && (settings.browser_search_engine != BrowserSearchEngine::Duckduckgo
+                            || !settings.browser_custom_search_url.is_empty())
+                },
+                move || page.save(BrowserPreference::ResetSearch),
+            ))
             .control(move || {
                 let selected =
                     computed(move || page.context.client_settings().browser_search_engine.clone());
@@ -342,22 +366,28 @@ fn custom_search(page: Page) -> impl IntoElement {
     let draft = signal(saved.get_untracked());
     effect(move || draft.set(saved.get()));
     settings_row(SettingsRowProps::titled("browser-custom-search-url", Text::from("Custom search URL"))
-        .description(|| Text::from("Use %s where the search terms go. Press Enter to save."))
+        .description(|| Text::from("Use %s where the search terms go."))
         .status(move || (!saved.with(|url| valid_custom_search_url(url))).then(|| {
             Text::from("Enter an http or https URL containing %s. Searches use DuckDuckGo until then.")
         }))
         .control(move || {
-            view().app_class(tw("w-full sm:w-64")).child(text_field(
-                draft,
-                t("https://example.com/search?q=%s"),
-                t("Custom search URL"),
-                InputSize::Default,
-                move || {
-                    let next = draft.with_untracked(|url| url.trim().to_owned());
-                    if (next.is_empty() || valid_custom_search_url(&next)) && next != saved.get_untracked() {
-                        page.save(BrowserPreference::CustomSearchUrl(next));
-                    }
-                },
-            ).disabled(move || !page.can_save()))
+            let commit = move || {
+                let next = draft.with_untracked(|url| url.trim().to_owned());
+                if next != saved.get_untracked() {
+                    page.save(BrowserPreference::CustomSearchUrl(next));
+                }
+            };
+            view().app_class(tw("w-full sm:w-64")).child(
+                text_field(
+                    draft,
+                    t("https://example.com/search?q=%s"),
+                    t("Custom search URL"),
+                    InputSize::Default,
+                    commit,
+                )
+                .on_blur(commit)
+                .max_length(CUSTOM_SEARCH_URL_MAX_LENGTH)
+                .disabled(move || !page.can_save()),
+            )
         }))
 }

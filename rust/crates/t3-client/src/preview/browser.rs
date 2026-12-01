@@ -233,9 +233,7 @@ impl<P: Platform + Clone + 'static> BrowserPreview<P> {
                 BrowserCompatibility::Available(_)
             )
         {
-            report_profiles(&endpoint, &settings, catalog, profile_id.clone())
-                .await
-                .map_err(BrowserCommandError::Client)?;
+            let _ = report_profiles(&endpoint, &settings, catalog, profile_id.clone()).await;
         }
         let input = apply_defaults(
             PreviewOpenInput {
@@ -347,6 +345,7 @@ impl From<RpcCallError> for BrowserCommandError {
             RpcCallError::Defect | RpcCallError::NotSent(ClientError::Unsupported(_)) => {
                 Self::Unavailable
             }
+            RpcCallError::Unknown => Self::Client(ClientError::DeliveryUnknown),
             error => Self::Client(error.into_client_error()),
         }
     }

@@ -1969,6 +1969,10 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         let message_listeners = self.inner.message_listeners.clone();
         let tasks = vec![
             self.follow_welcome(&id),
+            self.spawn(crate::preview::settings::follow_profile_reports(
+                client.clone(),
+                self.composer_preferences(),
+            )),
             self.spawn(
                 async move {
                     while message_changes.next().await.is_some() {

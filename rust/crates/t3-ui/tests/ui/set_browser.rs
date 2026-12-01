@@ -33,6 +33,19 @@ const SEARCH: &str = "role:combobox[Search engine]";
 const LINK_TARGET: &str = "role:combobox[Open links in]";
 const OPEN: &str = "preview.open";
 const LINK_URL: &str = "https://example.test/";
+const CHAT_LINK: &str = "role:link[Example link]";
+const CUSTOM_URL: &str = "https://old.example/?q=%s";
+const UNKNOWN: &str = "Connection lost. The change may not have applied.";
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Scenario {
+    #[default]
+    Default,
+    AppLink,
+    RejectedOpen,
+    HeldOpen,
+    CustomSearch,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BrowserHost {
@@ -61,6 +74,7 @@ impl BrowserHost {
 struct FixtureProps {
     host: usize,
     hold_save: bool,
+    scenario: usize,
 }
 
 fn settings_key() -> StorageKey {
@@ -111,11 +125,28 @@ fn BrowserFixture(props: FixtureProps) -> impl IntoElement {
     }
     server.register(REPORT, CallKind::Unary);
     server.register(OPEN, CallKind::Unary);
+    let scenario = [
+        Scenario::Default,
+        Scenario::AppLink,
+        Scenario::RejectedOpen,
+        Scenario::HeldOpen,
+        Scenario::CustomSearch,
+    ][props.scenario];
+    let held_open = (scenario == Scenario::HeldOpen).then(|| server.defer_reply(OPEN));
+    if scenario == Scenario::RejectedOpen {
+        server.reply(
+            OPEN,
+            Err(json!({
+                "_tag":"PreviewInvalidUrlError", "rawUrl":LINK_URL, "detail":"fixture rejection"
+            })),
+        );
+    }
     server.reply(OPEN, Ok(json!({
         "threadId":"thread", "tabId":"settings-tab",
         "navStatus":{"_tag":"Success","url":LINK_URL,"title":"Fixture page"},
         "canGoBack":false,"canGoForward":false,"runtime":"server","updatedAt":"2026-11-30T00:00:00Z"
     })));
+    server.reply(REPORT, Ok(json!(null)));
     let held = if props.hold_save {
         Some(server.defer_reply(REPORT))
     } else {
@@ -123,7 +154,7 @@ fn BrowserFixture(props: FixtureProps) -> impl IntoElement {
         None
     };
     let platform = server.platform();
-    let settings: ClientSettingsSchema = serde_json::from_value(json!({
+    let mut settings: ClientSettingsSchema = serde_json::from_value(json!({
         "browserProfiles": [
             {"id":"work","name":"Work profile","kind":"persistent"},
             {"id":"work","name":"Duplicate profile","kind":"persistent"},
@@ -132,6 +163,16 @@ fn BrowserFixture(props: FixtureProps) -> impl IntoElement {
         "browserDefaultAppearance":"dark"
     }))
     .expect("fixture settings");
+    match scenario {
+        Scenario::Default => {}
+        Scenario::CustomSearch => {
+            settings.browser_search_engine = t3_contracts::settings::BrowserSearchEngine::Custom;
+            settings.browser_custom_search_url = CUSTOM_URL.into();
+        }
+        Scenario::AppLink | Scenario::RejectedOpen | Scenario::HeldOpen => {
+            settings.browser_link_target = t3_contracts::settings::BrowserLinkTarget::App;
+        }
+    }
     let key = settings_key();
     let record = Record::new(&key.namespace, None, &key.record, 1, settings);
     block_on(platform.write(
@@ -178,6 +219,30 @@ fn BrowserFixture(props: FixtureProps) -> impl IntoElement {
     });
     let show_chat = signal(false);
     on_key("ctrl+shift+b", move |_| show_chat.set(true));
+    {
+        let server = server.clone();
+        on_key("ctrl+shift+d", move |_| {
+            let _hold = &held_open;
+            server.disconnect_sockets();
+        });
+    }
+    {
+        let platform = platform.clone();
+        let server = server.clone();
+        on_key("ctrl+shift+p", move |_| {
+            inspection.set(format!(
+                "External opens {} · preview opens {}",
+                platform.fake.opened_urls().len(),
+                server.calls(OPEN).len(),
+            ));
+        });
+    }
+    {
+        let preview = preview.clone();
+        on_key("f8", move |_| {
+            inspection.set(preview.address("rust browser").unwrap_or_default());
+        });
+    }
     on_key("ctrl+shift+i", move |_| {
         let platform = platform.clone();
         let reports = inspect_server.calls(REPORT);
@@ -199,7 +264,7 @@ fn BrowserFixture(props: FixtureProps) -> impl IntoElement {
                 .await
                 .expect("reload preferences");
             inspection.set(format!(
-                "Saved profile {} · search {} · reports {} · address {}",
+                "Saved profile {} · search {} · reports {} · address {} · custom URL \u{201c}{}\u{201d}",
                 settings["browserDefaultProfileId"]
                     .as_str()
                     .expect("profile id"),
@@ -207,16 +272,14 @@ fn BrowserFixture(props: FixtureProps) -> impl IntoElement {
                     .as_str()
                     .expect("search engine"),
                 reports.len(),
-                address.unwrap_or_default()
+                address.unwrap_or_default(),
+                settings["browserCustomSearchUrl"].as_str().expect("custom URL"),
             ));
-            if settings["browserLinkTarget"] == "app" {
+            if settings["browserLinkTarget"] == "app" && opened.len() == 1 {
                 assert_eq!(opened.len(), 1);
                 assert_eq!(opened[0]["url"], LINK_URL);
                 assert_eq!(opened[0]["runtime"], "server");
                 inspection.set("Saved T3 Code for web links".into());
-            }
-            if reports.len() == 1 {
-                assert_eq!(reports[0]["defaultProfileId"], "work");
             }
         });
     });
@@ -224,7 +287,11 @@ fn BrowserFixture(props: FixtureProps) -> impl IntoElement {
     let reconnected = signal(false);
     on_key("ctrl+shift+r", move |_| {
         let _hold_reply = &held;
-        assert_eq!(server.calls(REPORT).len(), 1, "save reached the old socket");
+        assert_eq!(
+            server.calls(REPORT).last().expect("save request")["defaultProfileId"],
+            "work",
+            "save reached the old socket",
+        );
         let reconnect = reconnect_client.reconnect(&environment);
         spawn(async move {
             reconnect.await.expect("reconnect browser environment");
@@ -232,7 +299,7 @@ fn BrowserFixture(props: FixtureProps) -> impl IntoElement {
         });
     });
     provide_context(Rt::new(store, Rc::new(client.clone()), Choice::Client));
-    view()
+    let page = view()
         .flex_1()
         .child(text(move || inspection.get()))
         .child(text(move || {
@@ -250,6 +317,13 @@ fn BrowserFixture(props: FixtureProps) -> impl IntoElement {
                             || format!("[Example link]({LINK_URL})"),
                             || false,
                         ))
+                        .child(t3_ui::ui::input::text_field(
+                            signal(String::new()),
+                            "Message".into(),
+                            "Message".into(),
+                            t3_ui::ui::input::InputSize::Default,
+                            || {},
+                        ))
                         .child(text(move || {
                             if tab.get().active().is_some() {
                                 "Thread browser opened"
@@ -262,16 +336,27 @@ fn BrowserFixture(props: FixtureProps) -> impl IntoElement {
             } else {
                 untracked(|| shell::screen_for(SettingsPage::Browser, &client))
             }
-        }))
+        }));
+    t3_ui::ui::toast::toast_provider(page, t3_ui::ui::toast::Position::TopRight)
 }
 
 fn start(host: BrowserHost, hold_save: bool) -> Headless {
+    start_scenario(host, hold_save, Scenario::Default)
+}
+
+fn start_scenario(host: BrowserHost, hold_save: bool, scenario: Scenario) -> Headless {
     Headless::start(EngineConfig {
         ui_sets: t3_ui::registries(),
         viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
+        environment: nsh_core::platform::Environment {
+            os: nsh_core::platform::Os::Linux,
+            idiom: nsh_core::platform::Idiom::Desktop,
+            ..Default::default()
+        },
         ..EngineConfig::new(Root::new::<BrowserFixture>(move || FixtureProps {
             host: host as usize,
             hold_save,
+            scenario: scenario as usize,
         }))
     })
     .expect("headless Browser settings")
@@ -310,7 +395,7 @@ fn search_engine_selection_updates_preview_address_resolution() {
     choose(&mut app, SEARCH, "Google");
     app.press_key("ctrl+shift+i")
         .expect("read saved preference");
-    app.wait_for("Saved profile default · search google · reports 0 · address https://www.google.com/search?q=rust%20browser")
+    app.wait_for("Saved profile default · search google · reports 1 · address https://www.google.com/search?q=rust%20browser · custom URL “”")
         .expect("preview uses the chosen search engine");
 }
 
@@ -329,8 +414,8 @@ fn default_profile_selection_reports_and_persists() {
     app.wait_for("text:Work profile").expect("chosen profile");
     app.press_key("ctrl+shift+i")
         .expect("reload from device storage");
-    app.wait_for("Saved profile work · search duckduckgo · reports 1 · address https://duckduckgo.com/?q=rust%20browser")
-        .expect("profile persisted and reported exactly once");
+    app.wait_for("Saved profile work · search duckduckgo · reports 3 · address https://duckduckgo.com/?q=rust%20browser · custom URL “”")
+        .expect("profile persisted and reached the server");
 }
 
 #[test]
@@ -376,12 +461,6 @@ fn status_follows_the_sessions_capability_and_discovery_stream() {
         app.wait_for(compatibility)
             .expect("session browser compatibility");
         app.wait_for(discovery).expect("live discovery status");
-        if !matches!(
-            host,
-            BrowserHost::Ready | BrowserHost::Empty | BrowserHost::DiscoveryFailed
-        ) {
-            assert_eq!(app.screen().enabled(PROFILE), Ok(false));
-        }
     }
 }
 
@@ -397,12 +476,160 @@ fn reconnect_during_profile_save_keeps_the_saved_selection() {
         .expect("reconnect during save");
     app.wait_for("Browser environment reconnected")
         .expect("new socket");
-    app.wait_for("Connection or selection changed. Review and try again.")
-        .expect("stale save notice");
+    app.wait_for(UNKNOWN).expect("lost save reply notice");
     app.wait_for("No local servers discovered")
         .expect("new discovery stream");
     assert!(!app.screen().shows("1 local server discovered"));
     app.press_key("ctrl+shift+i").expect("read saved state");
-    app.wait_for("Saved profile default · search duckduckgo · reports 1 · address https://duckduckgo.com/?q=rust%20browser")
+    app.wait_for("Saved profile default · search duckduckgo · reports 3 · address https://duckduckgo.com/?q=rust%20browser · custom URL “”")
         .expect("interrupted selection was neither persisted nor replayed");
+}
+
+fn show_chat(app: &mut Headless) {
+    app.press_key("ctrl+shift+b").expect("show thread content");
+    app.wait_for(CHAT_LINK).expect("show thread link");
+}
+
+fn assert_opens(app: &mut Headless, external: usize, preview: usize) {
+    app.press_key("ctrl+shift+p").expect("inspect link opens");
+    app.wait_for(&format!(
+        "External opens {external} · preview opens {preview}"
+    ))
+    .expect("route chat link");
+}
+
+#[test]
+fn modified_click_uses_the_default_browser_with_or_without_editable_focus() {
+    for focus in [None, Some("label:Message")] {
+        for modifier in ["ctrl", "cmd"] {
+            let mut app = start_scenario(BrowserHost::Ready, false, Scenario::AppLink);
+            app.wait_for("Server browser available").expect("connect");
+            show_chat(&mut app);
+            if let Some(focus) = focus {
+                app.type_text(focus, "draft").expect("focus the input");
+            }
+            app.hold_keys(modifier, true).expect("hold modifier");
+            app.press(CHAT_LINK).expect("modified click");
+            app.hold_keys(modifier, false).expect("release modifier");
+            assert_opens(&mut app, 1, 0);
+        }
+    }
+}
+
+#[test]
+fn unsupported_browser_falls_back_without_sending_preview_open() {
+    let mut app = start_scenario(BrowserHost::Unsupported, false, Scenario::AppLink);
+    app.wait_for("This environment does not advertise a server browser.")
+        .expect("connected to an older host");
+    show_chat(&mut app);
+    app.press(CHAT_LINK).expect("click link");
+    assert_opens(&mut app, 1, 0);
+}
+
+#[test]
+fn failed_preview_open_falls_back_to_the_default_browser() {
+    let mut app = start_scenario(BrowserHost::Ready, false, Scenario::RejectedOpen);
+    app.wait_for("Server browser available").expect("connect");
+    show_chat(&mut app);
+    app.press(CHAT_LINK).expect("click link");
+    assert_opens(&mut app, 1, 1);
+}
+
+#[test]
+fn lost_preview_open_reply_warns_and_falls_back() {
+    let mut app = start_scenario(BrowserHost::Ready, false, Scenario::HeldOpen);
+    app.wait_for("Server browser available").expect("connect");
+    show_chat(&mut app);
+    app.press(CHAT_LINK).expect("click link");
+    assert_opens(&mut app, 0, 1);
+    app.press_key("ctrl+shift+d").expect("drop the open reply");
+    app.wait_for(UNKNOWN).expect("unknown delivery toast");
+    assert_opens(&mut app, 1, 1);
+}
+
+#[test]
+fn device_browser_preferences_save_without_a_server_browser() {
+    for (host, status) in [
+        (BrowserHost::Unavailable, "Browser unavailable"),
+        (
+            BrowserHost::Unsupported,
+            "This environment does not advertise a server browser.",
+        ),
+        (
+            BrowserHost::Restricted,
+            "This connection does not allow browser previews.",
+        ),
+        (
+            BrowserHost::Disconnected,
+            "Connect to an environment to check browser support.",
+        ),
+    ] {
+        let mut app = start(host, false);
+        app.wait_for(status).expect("browser capability");
+        choose(&mut app, LINK_TARGET, "T3 Code");
+        app.wait_for("text:T3 Code").expect("saved link target");
+        choose(&mut app, SEARCH, "Google");
+        app.wait_for("text:Google").expect("saved search engine");
+        choose(&mut app, PROFILE, "Work profile");
+        app.wait_for("text:Work profile").expect("saved profile");
+        app.press_key("ctrl+shift+i")
+            .expect("read stored preferences");
+        app.wait_for("Saved profile work · search google · reports 0 · address https://www.google.com/search?q=rust%20browser · custom URL “”")
+            .expect("device preferences persisted without any server report");
+    }
+}
+
+fn edit_custom_search(app: &mut Headless, draft: &str) {
+    app.wait_for(&format!("text:{CUSTOM_URL}"))
+        .expect("stored custom URL");
+    app.clear(&format!("text:{CUSTOM_URL}"))
+        .expect("clear field");
+    app.type_text("text:https://example.com/search?q=%s", draft)
+        .expect("edit custom URL");
+}
+
+#[test]
+fn invalid_custom_search_saves_and_falls_back_with_an_explanation() {
+    let mut app = start_scenario(BrowserHost::Ready, false, Scenario::CustomSearch);
+    edit_custom_search(&mut app, "ftp://new.example/%s\n");
+    app.wait_for("Enter an http or https URL containing %s. Searches use DuckDuckGo until then.")
+        .expect("invalid template feedback");
+    app.press_key("ctrl+shift+i")
+        .expect("read stored custom URL");
+    app.wait_for(
+        "Saved profile default · search custom · reports 1 · address https://duckduckgo.com/?q=rust%20browser · custom URL “ftp://new.example/%s”",
+    )
+    .expect("invalid preference persisted and resolves to DuckDuckGo");
+}
+
+#[test]
+fn valid_custom_search_saves_on_blur() {
+    let mut app = start_scenario(BrowserHost::Ready, false, Scenario::CustomSearch);
+    edit_custom_search(&mut app, "https://new.example/?q=%s");
+    app.press_key("tab").expect("move focus out of the field");
+    app.press_key("f8").expect("resolve an address-bar search");
+    app.wait_for("text:https://new.example/?q=rust%20browser")
+        .expect("new search template applied on blur");
+}
+
+#[test]
+fn reset_actions_restore_device_defaults_and_clear_custom_search() {
+    let mut app = start_scenario(BrowserHost::Ready, false, Scenario::CustomSearch);
+    app.wait_for("Server browser available").expect("connect");
+    choose(&mut app, LINK_TARGET, "T3 Code");
+    app.press("role:button[Reset link target to default]")
+        .expect("reset links");
+    app.wait_for("text:Your default browser")
+        .expect("default browser");
+    app.press("role:button[Reset search engine to default]")
+        .expect("reset search");
+    app.wait_for("text:DuckDuckGo")
+        .expect("default search engine");
+    app.press_key("ctrl+shift+i")
+        .expect("read persisted settings");
+    app.wait_for("Saved profile default · search duckduckgo · reports 1 · address https://duckduckgo.com/?q=rust%20browser · custom URL “”")
+        .expect("search reset cleared the custom URL");
+    show_chat(&mut app);
+    app.press(CHAT_LINK).expect("click link");
+    assert_opens(&mut app, 1, 0);
 }

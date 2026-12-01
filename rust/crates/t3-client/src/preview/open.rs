@@ -124,7 +124,7 @@ pub fn resolve_address(
         BrowserSearchEngine::Ecosia => "https://www.ecosia.org/search?q=%s",
         BrowserSearchEngine::Custom => {
             let custom = settings.browser_custom_search_url.trim();
-            if valid_search_template(custom) {
+            if valid_custom_search_url(custom) {
                 custom
             } else {
                 DEFAULT_SEARCH
@@ -140,8 +140,12 @@ fn web_url(input: &str) -> Option<String> {
     matches!(url.scheme(), "http" | "https").then(|| url.into())
 }
 
-pub(super) fn valid_search_template(template: &str) -> bool {
-    if !template.contains("%s") {
+pub const CUSTOM_SEARCH_URL_MAX_LENGTH: u32 = 2048;
+
+pub fn valid_custom_search_url(template: &str) -> bool {
+    if template.encode_utf16().count() > CUSTOM_SEARCH_URL_MAX_LENGTH as usize
+        || !template.contains("%s")
+    {
         return false;
     }
     let authority = |query| {
@@ -210,10 +214,15 @@ mod tests {
             resolve_address("a&b", &settings).as_deref(),
             Some("https://search.example/?q=a%26b&lang=en")
         );
-        settings.browser_custom_search_url = "https://%s@search.example/?q=%s".into();
-        assert_eq!(
-            resolve_address("a&b", &settings).as_deref(),
-            Some("https://duckduckgo.com/?q=a%26b")
-        );
+        for invalid in [
+            "https://%s@search.example/?q=%s".to_owned(),
+            format!("https://search.example/?q=%s&padding={}", "a".repeat(2048)),
+        ] {
+            settings.browser_custom_search_url = invalid;
+            assert_eq!(
+                resolve_address("a&b", &settings).as_deref(),
+                Some("https://duckduckgo.com/?q=a%26b")
+            );
+        }
     }
 }
