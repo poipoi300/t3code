@@ -14,7 +14,8 @@ use t3_client::{
     composition::ClientRuntime,
     connection::PairingInput,
     navigation::new_thread::{
-        DraftAuthority, DraftEdit, NewThreadRuntime, NewThreadState, NewThreadView, Target,
+        DraftAuthority, DraftEdit, DraftSetupAction, DraftSetupView, NewThreadRuntime,
+        NewThreadState, NewThreadView, Target,
     },
     platform::PlatformError,
     services::resources::{Resource, ResourcePolicy},
@@ -138,11 +139,11 @@ fn setup() -> (
     Rc<FakeDrafts>,
 ) {
     let mut h = Harness::new("env");
-    h.server()
-        .state
-        .borrow_mut()
-        .extra_methods
-        .push(("orchestration.launchThread", t3_rpc::CallKind::Unary));
+    h.server().state.borrow_mut().extra_methods.extend([
+        ("orchestration.launchThread", t3_rpc::CallKind::Unary),
+        ("subscribeWorktreeSetup", t3_rpc::CallKind::Stream),
+        ("worktreeSetup.cancel", t3_rpc::CallKind::Unary),
+    ]);
     h.server().state.borrow_mut().extra_rpc = Some(Rc::new(|request| {
         if request.tag == "orchestration.subscribeShell" {
             let mut shell = shell_snapshot(&["t1", "t2"]);
@@ -2002,5 +2003,613 @@ fn palette_caps_ranked_message_matches_at_ten() {
             "threads-messages"
         ),
         ids[..10].iter().map(String::as_str).collect::<Vec<_>>()
+    );
+}
+
+type DraftLaunchResult = Result<t3_client::types::ThreadKey, ClientError>;
+
+struct WorktreeDraft {
+    host: Harness,
+    client: ClientRuntime<TestPlatform>,
+    drafts: NewThreadRuntime<TestPlatform>,
+    id: String,
+    key: t3_client::types::ThreadKey,
+    selected: Rc<Cell<bool>>,
+    requests: Rc<RefCell<Vec<(String, Value)>>>,
+    frames: futures::channel::mpsc::UnboundedSender<Value>,
+    cancel_result: Option<futures::channel::oneshot::Sender<Value>>,
+    result: Rc<RefCell<Option<DraftLaunchResult>>>,
+}
+
+#[derive(Clone, Copy)]
+enum LocalLaunchReply {
+    Valid,
+    Invalid,
+    Rejected,
+    Pending,
+}
+
+impl WorktreeDraft {
+    fn start() -> Self {
+        Self::with_local_reply(LocalLaunchReply::Valid)
+    }
+
+    fn with_local_reply(local_reply: LocalLaunchReply) -> Self {
+        use t3_client::operations::ComposerDispatchMode;
+        let (mut host, client, _, _) = setup();
+        let drafts = client.new_threads();
+        let open = drafts.clone();
+        let id = host
+            .run(async move { open.open_project(project("project"), None, None).await })
+            .unwrap();
+        let key = drafts.draft_key(&id).unwrap();
+        let draft_id = id.clone();
+        client
+            .composer_drafts()
+            .update(move |doc| {
+                web_models::ModelPicks::default().set(
+                    doc,
+                    &draft_id,
+                    Some(
+                        &serde_json::from_value(json!({"instanceId":"codex","model":"gpt-5.4"}))
+                            .unwrap(),
+                    ),
+                    true,
+                    true,
+                );
+                let session = &mut doc["draftThreadsByThreadKey"][draft_id];
+                session["envMode"] = json!("worktree");
+                session["branch"] = json!("main");
+                session["startFromOrigin"] = json!(true);
+                Ok(())
+            })
+            .unwrap();
+        let revision = drafts.set_prompt(&id, "run this once".into(), 8).unwrap();
+        let (frames, updates) = futures::channel::mpsc::unbounded();
+        let updates = RefCell::new(Some(updates));
+        let (cancel_result, cancel_reply) = futures::channel::oneshot::channel();
+        let cancel_reply = RefCell::new(Some(cancel_reply));
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let recorded = requests.clone();
+        host.server().state.borrow_mut().extra_rpc = Some(Rc::new(move |request| {
+            use t3_rpc::{Exit, HandlerOutput};
+            let payload = &request.payload;
+            let output = match request.tag.as_str() {
+                "subscribeWorktreeSetup" => HandlerOutput::Stream(
+                    updates
+                        .borrow_mut()
+                        .take()
+                        .unwrap()
+                        .map(|frame| Ok(vec![frame]))
+                        .boxed_local(),
+                ),
+                "orchestration.launchThread" => {
+                    let thread = payload["threadId"].as_str().unwrap();
+                    let reply = if payload["workspaceStrategy"]["type"] == "root" {
+                        local_reply
+                    } else {
+                        LocalLaunchReply::Valid
+                    };
+                    let reply = match reply {
+                        LocalLaunchReply::Valid => {
+                            let answer = json!({"threadId":thread,"projection":thread_snapshot(thread)["projection"],
+                                "resumed":false,"sequence":20});
+                            futures::future::ready(Exit::success(answer)).boxed_local()
+                        }
+                        LocalLaunchReply::Invalid => {
+                            futures::future::ready(Exit::success(json!({}))).boxed_local()
+                        }
+                        LocalLaunchReply::Rejected => {
+                            let error = json!({"_tag":"OrchestrationV2ThreadLaunchError",
+                                "commandId":payload["commandId"],"projectId":"project","message":"could not read projection"});
+                            futures::future::ready(Exit::fail(error)).boxed_local()
+                        }
+                        LocalLaunchReply::Pending => futures::future::pending().boxed_local(),
+                    };
+                    HandlerOutput::Unary(reply)
+                }
+                "worktreeSetup.cancel" => {
+                    let reply = cancel_reply
+                        .borrow_mut()
+                        .take()
+                        .expect("one cancel request");
+                    HandlerOutput::Unary(
+                        async move { Exit::success(reply.await.unwrap()) }.boxed_local(),
+                    )
+                }
+                _ => return None,
+            };
+            recorded
+                .borrow_mut()
+                .push((request.tag.clone(), payload.clone()));
+            Some(output)
+        }));
+        let selected = Rc::new(Cell::new(true));
+        let selection = selected.clone();
+        let service = drafts.clone();
+        let draft = id.clone();
+        let result = Rc::new(RefCell::new(None));
+        let outcome = result.clone();
+        host.spawn(async move {
+            *outcome.borrow_mut() = Some(
+                service
+                    .submit_selected(
+                        draft,
+                        revision,
+                        ComposerDispatchMode::Auto,
+                        Rc::new(move || selection.get()),
+                    )
+                    .await,
+            );
+        });
+        host.settle();
+        let mut this = Self {
+            host,
+            client,
+            drafts,
+            id,
+            key,
+            selected,
+            requests,
+            frames,
+            cancel_result: Some(cancel_result),
+            result,
+        };
+        this.frame("running", 2, false);
+        this
+    }
+
+    fn frame(&mut self, phase: &str, sequence: u64, handed_off: bool) {
+        self.frame_for(&self.key.thread.0.clone(), phase, sequence, handed_off);
+    }
+
+    fn frame_for(&mut self, thread: &str, phase: &str, sequence: u64, handed_off: bool) {
+        self.frames.unbounded_send(json!({
+            "threadId":thread,"phase":phase,"startedAt":"2026-10-26T12:00:00.000Z",
+            "endedAt":null,"branch":"t3/test","baseRef":"main","worktreePath":null,"setupScript":null,
+            "stages":[{"id":"agent","status":if handed_off {"done"} else {"pending"},
+                "startedAt":null,"endedAt":null,"percent":null,"detail":null,"tail":[]}],
+            "error":if phase == "failed" {Some("Fetch authentication failed")} else {None},
+            "sequence":sequence
+        })).unwrap();
+        self.host.settle();
+    }
+
+    fn view(&mut self) -> Option<DraftSetupView> {
+        let drafts = self.drafts.clone();
+        let target = Target::Draft(self.id.clone());
+        match self
+            .host
+            .run(async move { drafts.resolve(&target).await })
+            .unwrap()
+        {
+            NewThreadView::Draft(view) => view.setup.clone(),
+            other => panic!("expected a draft, got {other:?}"),
+        }
+    }
+
+    fn publish_shell(&mut self, thread: &str) {
+        let env = &self.key.environment;
+        let generation = self.client.store().snapshot().environments[env].session;
+        self.client.store().update_shell(env, generation, |shell| {
+            let mut value = shell_snapshot(&[thread]);
+            value["threads"][0]["latestUserMessageAt"] = json!("2026-10-26T12:00:01.000Z");
+            shell.snapshot = Some(Rc::new(serde_json::from_value(value).unwrap()));
+            true
+        });
+        self.host.settle();
+    }
+
+    fn work_locally(
+        &self,
+        view: &DraftSetupView,
+    ) -> impl std::future::Future<Output = Result<(), ClientError>> + 'static {
+        let drafts = self.drafts.clone();
+        let id = self.id.clone();
+        let snapshot = view.snapshot.clone();
+        async move {
+            drafts
+                .act_on_draft_setup(id, snapshot, DraftSetupAction::WorkLocally)
+                .await
+        }
+    }
+
+    fn reply_cancel(&mut self, cancelled: Value) {
+        self.cancel_result.take().unwrap().send(cancelled).unwrap();
+        self.host.settle();
+    }
+
+    fn requests(&self, method: &str) -> Vec<Value> {
+        self.requests
+            .borrow()
+            .iter()
+            .filter(|(tag, _)| tag == method)
+            .map(|(_, input)| input.clone())
+            .collect()
+    }
+}
+
+#[test]
+fn draft_progress_precedes_promotion_and_retains_setup_failure() {
+    let mut h = WorktreeDraft::start();
+    assert_eq!(
+        h.requests("subscribeWorktreeSetup"),
+        [json!({"threadId":h.key.thread})]
+    );
+    assert!(h.view().unwrap().can_cancel);
+    h.publish_shell(&h.key.thread.0.clone());
+    assert!(
+        h.result.borrow().is_none(),
+        "a shell echo can precede handoff"
+    );
+    h.frame_for("previous-thread", "failed", 100, false);
+    h.frame("failed", 1, false);
+    assert_eq!(h.view().unwrap().snapshot.sequence, 2);
+    h.frame("failed", 3, false);
+    assert_eq!(
+        h.view().unwrap().snapshot.error.as_deref(),
+        Some("Fetch authentication failed")
+    );
+    assert!(!h.view().unwrap().can_cancel);
+    assert!(matches!(
+        &*h.result.borrow(),
+        Some(Err(ClientError::Rejected { .. }))
+    ));
+    assert_eq!(
+        h.client.composer_drafts().view_key(&h.id).prompt.as_ref(),
+        "run this once"
+    );
+}
+
+#[test]
+fn work_locally_waits_for_confirmed_pre_handoff_cancellation_and_sends_once() {
+    let mut h = WorktreeDraft::start();
+    let view = h.view().unwrap();
+    h.frame("running", 3, false);
+    let stale = h.work_locally(&view);
+    let result = Rc::new(RefCell::new(None));
+    let outcome = result.clone();
+    h.host
+        .spawn(async move { *outcome.borrow_mut() = Some(stale.await) });
+    h.host.settle();
+    assert!(
+        h.requests("worktreeSetup.cancel").is_empty(),
+        "a superseded frame cannot cancel"
+    );
+    assert!(matches!(
+        &*result.borrow(),
+        Some(Err(ClientError::SessionChanged))
+    ));
+    let view = h.view().unwrap();
+    let action = h.work_locally(&view);
+    h.host.spawn(async move { action.await.unwrap() });
+    h.host.settle();
+    let duplicate = h.work_locally(&view);
+    assert!(matches!(
+        h.host.run(duplicate),
+        Err(ClientError::SessionChanged)
+    ));
+    assert_eq!(
+        h.requests("worktreeSetup.cancel"),
+        [json!({"threadId":h.key.thread})]
+    );
+    h.frame("cancelled", 4, false);
+    assert_eq!(
+        h.requests("orchestration.launchThread").len(),
+        1,
+        "terminal frame cannot authorize a resend"
+    );
+    h.reply_cancel(json!({"cancelled":true}));
+    let launches = h.requests("orchestration.launchThread");
+    assert_eq!(launches.len(), 2);
+    assert_eq!(launches[0]["workspaceStrategy"]["type"], "worktree");
+    assert_eq!(launches[1]["workspaceStrategy"], json!({"type":"root"}));
+    assert_eq!(launches[1]["initialMessage"]["text"], "run this once");
+    assert_ne!(launches[0]["threadId"], launches[1]["threadId"]);
+    assert_ne!(launches[0]["commandId"], launches[1]["commandId"]);
+    h.publish_shell(launches[1]["threadId"].as_str().unwrap());
+    assert!(
+        matches!(&*h.result.borrow(), Some(Ok(key)) if key.thread.0 == launches[1]["threadId"])
+    );
+}
+
+#[test]
+fn draft_fallback_refuses_declined_unknown_and_post_handoff_cancellation() {
+    for (reply, phase, handed_off) in [
+        (json!({"cancelled":false}), "cancelled", false),
+        (json!({}), "cancelled", false),
+        (json!({"cancelled":true}), "cancelled", true),
+        (json!({"cancelled":true}), "failed", false),
+    ] {
+        let mut h = WorktreeDraft::start();
+        let view = h.view().unwrap();
+        let action = h.work_locally(&view);
+        let result = Rc::new(RefCell::new(None));
+        let outcome = result.clone();
+        h.host
+            .spawn(async move { *outcome.borrow_mut() = Some(action.await) });
+        h.host.settle();
+        h.reply_cancel(reply.clone());
+        if reply.get("cancelled").is_none() {
+            assert!(matches!(
+                &*result.borrow(),
+                Some(Err(ClientError::DeliveryUnknown))
+            ));
+            assert!(!h.view().unwrap().can_cancel);
+        }
+        h.frame(phase, 3, handed_off);
+        assert_eq!(h.requests("orchestration.launchThread").len(), 1);
+    }
+}
+
+#[test]
+fn draft_setup_cannot_cross_selection_thread_machine_or_session() {
+    for changed in ["selection", "thread", "machine", "session"] {
+        let mut h = WorktreeDraft::start();
+        let view = h.view().unwrap();
+        let action = h.work_locally(&view);
+        let result = Rc::new(RefCell::new(None));
+        let outcome = result.clone();
+        h.host
+            .spawn(async move { *outcome.borrow_mut() = Some(action.await) });
+        h.host.settle();
+        let id = h.id.clone();
+        match changed {
+            "selection" => h.selected.set(false),
+            "session" => {
+                let client = h.client.clone();
+                let environment = h.key.environment.clone();
+                let drafts = h.drafts.clone();
+                h.host.run(async move {
+                    // The store can install the next generation before the old socket closes.
+                    client.store().begin_session(environment);
+                    let view = drafts.resolve(&Target::Draft(id)).await.unwrap();
+                    assert!(
+                        matches!(view, NewThreadView::Draft(view) if view.setup.is_none()),
+                        "the replaced store session hides its old frame immediately"
+                    );
+                });
+            }
+            changed => {
+                h.client
+                    .composer_drafts()
+                    .update(move |doc| {
+                        let field = if changed == "thread" {
+                            "threadId"
+                        } else {
+                            "environmentId"
+                        };
+                        doc["draftThreadsByThreadKey"][id][field] = json!("replacement");
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        }
+        assert!(h.view().is_none(), "{changed} must hide the old frame");
+        if changed == "session" {
+            assert!(
+                h.cancel_result
+                    .take()
+                    .unwrap()
+                    .send(json!({"cancelled":true}))
+                    .is_err()
+            );
+            assert!(matches!(
+                &*result.borrow(),
+                Some(Err(ClientError::DeliveryUnknown))
+            ));
+        } else {
+            h.reply_cancel(json!({"cancelled":true}));
+            assert!(
+                matches!(&*result.borrow(), Some(Err(ClientError::SessionChanged))),
+                "{changed}"
+            );
+        }
+        let stale = h.work_locally(&view);
+        assert!(matches!(
+            h.host.run(stale),
+            Err(ClientError::SessionChanged)
+        ));
+        assert_eq!(
+            h.requests("orchestration.launchThread").len(),
+            1,
+            "{changed}"
+        );
+    }
+}
+
+#[test]
+fn a_cancel_refused_before_the_wire_reports_session_changed() {
+    let mut h = WorktreeDraft::start();
+    let view = h.view().unwrap();
+    h.client
+        .client(&h.key.environment)
+        .unwrap()
+        .session()
+        .unwrap()
+        .update_grants(t3_client::permissions::SessionGrants {
+            valid: false,
+            scopes: ["orchestration:read".into()].into(),
+        });
+    let action = h.work_locally(&view);
+    assert!(matches!(
+        h.host.run(action),
+        Err(ClientError::SessionChanged)
+    ));
+    assert!(h.requests("worktreeSetup.cancel").is_empty());
+    assert_eq!(h.requests("orchestration.launchThread").len(), 1);
+}
+
+#[test]
+fn changing_the_draft_while_cancellation_is_pending_keeps_the_edit_unsent() {
+    let mut h = WorktreeDraft::start();
+    let view = h.view().unwrap();
+    let action = h.work_locally(&view);
+    h.host.spawn(async move { action.await.unwrap() });
+    h.host.settle();
+    h.drafts
+        .set_prompt(&h.id, "the newer edit".into(), 0)
+        .unwrap();
+    h.reply_cancel(json!({"cancelled":true}));
+    h.frame("cancelled", 3, false);
+    assert!(matches!(
+        &*h.result.borrow(),
+        Some(Err(ClientError::SessionChanged))
+    ));
+    assert_eq!(h.requests("orchestration.launchThread").len(), 1);
+    assert_eq!(
+        h.client.composer_drafts().view_key(&h.id).prompt.as_ref(),
+        "the newer edit"
+    );
+}
+
+#[test]
+fn draft_promotes_after_setup_hands_off_and_the_shell_confirms_the_thread() {
+    let mut h = WorktreeDraft::start();
+    h.frame("running", 3, true);
+    assert!(!h.view().unwrap().can_cancel);
+    assert!(h.result.borrow().is_none());
+    h.publish_shell(&h.key.thread.0.clone());
+    assert!(matches!(&*h.result.borrow(), Some(Ok(key)) if key == &h.key));
+}
+
+#[test]
+fn unconfirmed_local_launch_is_never_replayed() {
+    for reply in [LocalLaunchReply::Invalid, LocalLaunchReply::Rejected] {
+        let mut h = WorktreeDraft::with_local_reply(reply);
+        let view = h.view().unwrap();
+        let action = h.work_locally(&view);
+        h.host.spawn(async move { action.await.unwrap() });
+        h.host.settle();
+        h.reply_cancel(json!({"cancelled":true}));
+        h.frame("cancelled", 3, false);
+        assert!(matches!(
+            &*h.result.borrow(),
+            Some(Err(ClientError::DeliveryUnknown))
+        ));
+        assert_eq!(h.requests("orchestration.launchThread").len(), 2);
+        h.host.advance(8_000);
+        assert_eq!(h.requests("orchestration.launchThread").len(), 2);
+    }
+}
+
+#[test]
+fn a_local_launch_written_before_reconnect_keeps_its_uncertain_delivery() {
+    let mut h = WorktreeDraft::with_local_reply(LocalLaunchReply::Pending);
+    let view = h.view().unwrap();
+    let action = h.work_locally(&view);
+    h.host.spawn(async move { action.await.unwrap() });
+    h.host.settle();
+    h.reply_cancel(json!({"cancelled":true}));
+    h.frame("cancelled", 3, false);
+    assert_eq!(h.requests("orchestration.launchThread").len(), 2);
+    assert!(h.result.borrow().is_none());
+    h.client
+        .client(&h.key.environment)
+        .unwrap()
+        .reconnect()
+        .unwrap();
+    h.host.settle();
+    assert!(matches!(
+        &*h.result.borrow(),
+        Some(Err(ClientError::DeliveryUnknown))
+    ));
+    h.host.advance(8_000);
+    assert_eq!(h.requests("orchestration.launchThread").len(), 2);
+}
+
+#[test]
+fn a_local_retry_in_the_outbox_cannot_dispatch_after_leaving_the_draft() {
+    let mut h = WorktreeDraft::start();
+    let view = h.view().unwrap();
+    let action = h.work_locally(&view);
+    h.host.spawn(async move { action.await.unwrap() });
+    h.host.settle();
+    let send = h.client.messages(&h.key.environment).unwrap();
+    // Pause the composer worker independently of the authenticated tracker connection.
+    send.disconnect();
+    h.reply_cancel(json!({"cancelled":true}));
+    h.frame("cancelled", 3, false);
+    let local_key = h.drafts.draft_key(&h.id).unwrap();
+    assert_ne!(local_key, h.key);
+    assert_eq!(h.client.pending_messages(&local_key).len(), 1);
+    assert_eq!(h.requests("orchestration.launchThread").len(), 1);
+    h.selected.set(false);
+    let snapshot = h.client.store().snapshot();
+    let environment = &snapshot.environments[&local_key.environment];
+    let endpoint = h
+        .client
+        .client(&local_key.environment)
+        .unwrap()
+        .session()
+        .unwrap();
+    send.connect(
+        environment.session,
+        Rc::new(endpoint),
+        environment.config.clone().unwrap(),
+    )
+    .unwrap();
+    h.host.settle();
+    assert!(matches!(
+        &*h.result.borrow(),
+        Some(Err(ClientError::SessionChanged))
+    ));
+    assert_eq!(h.requests("orchestration.launchThread").len(), 1);
+}
+
+#[test]
+fn restarting_the_composer_worker_does_not_replay_an_unconfirmed_local_launch() {
+    let mut h = WorktreeDraft::with_local_reply(LocalLaunchReply::Pending);
+    let view = h.view().unwrap();
+    let action = h.work_locally(&view);
+    h.host.spawn(async move { action.await.unwrap() });
+    h.host.settle();
+    h.reply_cancel(json!({"cancelled":true}));
+    h.frame("cancelled", 3, false);
+    assert_eq!(h.requests("orchestration.launchThread").len(), 2);
+    let send = h.client.messages(&h.key.environment).unwrap();
+    send.disconnect();
+    h.host.settle();
+    let snapshot = h.client.store().snapshot();
+    let environment = &snapshot.environments[&h.key.environment];
+    let endpoint = h
+        .client
+        .client(&h.key.environment)
+        .unwrap()
+        .session()
+        .unwrap();
+    send.connect(
+        environment.session,
+        Rc::new(endpoint),
+        environment.config.clone().unwrap(),
+    )
+    .unwrap();
+    h.host.settle();
+    assert_eq!(h.requests("orchestration.launchThread").len(), 2);
+    assert!(matches!(
+        &*h.result.borrow(),
+        Some(Err(ClientError::DeliveryUnknown))
+    ));
+}
+
+#[test]
+fn draft_cancel_restores_the_composer_without_requesting_the_local_fallback() {
+    let mut h = WorktreeDraft::start();
+    let view = h.view().unwrap();
+    let service = h.drafts.clone();
+    let draft = h.id.clone();
+    h.host.spawn(async move {
+        service
+            .act_on_draft_setup(draft, view.snapshot, DraftSetupAction::Cancel)
+            .await
+            .unwrap();
+    });
+    h.host.settle();
+    h.reply_cancel(json!({"cancelled":true}));
+    h.frame("cancelled", 3, false);
+    assert_eq!(h.requests("orchestration.launchThread").len(), 1);
+    assert_eq!(
+        h.client.composer_drafts().view_key(&h.id).prompt.as_ref(),
+        "run this once"
     );
 }

@@ -103,6 +103,7 @@ struct ObservedEndpoint<'a, E> {
     failure: Rc<RefCell<Option<Failure>>>,
     command: CommandId,
     launch: bool,
+    draft_guard: Option<&'a dyn Fn() -> bool>,
 }
 impl<E: RpcEndpoint> RpcEndpoint for ObservedEndpoint<'_, E> {
     fn destination(&self) -> Option<EnvironmentId> {
@@ -127,9 +128,23 @@ impl<E: RpcEndpoint> RpcEndpoint for ObservedEndpoint<'_, E> {
     where
         M::Output: 'static,
     {
-        let call = self.endpoint.command::<M>(input);
+        let call = if self.draft_guard.is_some_and(|guard| !guard()) {
+            futures::future::ready(Err(RpcCallError::NotSent(ClientError::SessionChanged)))
+                .boxed_local()
+        } else {
+            self.endpoint.command::<M>(input)
+        };
+        let scoped = self.draft_guard.is_some();
         async move {
-            let result = call.await;
+            let result = match call.await {
+                Err(RpcCallError::NotSent(_)) if scoped => {
+                    Err(RpcCallError::NotSent(ClientError::SessionChanged))
+                }
+                // Launch can fail after committing the initial message. Keep this command
+                // fenced until the authoritative projection confirms what happened.
+                Err(_) if scoped => Err(RpcCallError::Unknown),
+                result => result,
+            };
             let failure = match &result {
                 Err(RpcCallError::NotSent(error)) => {
                     let mut failure = Failure::error(error);
@@ -342,8 +357,9 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
         };
         let input = serde_json::to_value(command)?;
         let id: CommandId = serde_json::from_value(input["commandId"].clone())?;
-        let replay = M::TAG
-            == <WsOrchestrationV2LaunchThreadRpc as t3_contracts::rpc::RpcMethod>::TAG
+        let scoped = message.extra.contains_key(super::send::SCOPED_DRAFT_SEND);
+        let replay = !scoped
+            && M::TAG == <WsOrchestrationV2LaunchThreadRpc as t3_contracts::rpc::RpcMethod>::TAG
             && self
                 .inner
                 .launches
@@ -409,11 +425,13 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
             self.set_state(&message.message_id, SendState::Dispatching);
         }
         let failure = Rc::new(RefCell::new(None));
+        let guard = || self.check_draft_send(message).is_ok();
         let observed = ObservedEndpoint {
             endpoint: endpoint.as_ref(),
             failure: failure.clone(),
             command: id.clone(),
             launch: message.creation.is_some(),
+            draft_guard: scoped.then_some(&guard as &dyn Fn() -> bool),
         };
         // Launch is idempotent by command id; only this process's unchanged launch may replay.
         if unknown && replay {
@@ -487,6 +505,18 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
             }
         }
     }
+    fn check_draft_send(&self, message: &QueuedMessage) -> Result<(), ClientError> {
+        let current = !message.extra.contains_key(super::send::SCOPED_DRAFT_SEND)
+            || self
+                .inner
+                .draft_send_guards
+                .borrow()
+                .get(&message.message_id)
+                .and_then(std::rc::Weak::upgrade)
+                .is_some_and(|guard| guard());
+        current.then_some(()).ok_or(ClientError::SessionChanged)
+    }
+
     pub(super) async fn prepare_and_send(
         &self,
         message: &QueuedMessage,
@@ -551,6 +581,7 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
                 .command(message, serde_json::from_value(record.input)?, true)
                 .await;
         }
+        self.check_draft_send(message)?;
         self.set_state(&message.message_id, SendState::Preparing);
         let fallback = self
             .thread_settings(&message.thread_key())
@@ -914,14 +945,15 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
             .unwrap_or_else(|| Failure::error(&error));
         match failure.kind {
             FailureKind::Unknown => {
-                if self
-                    .inner
-                    .launches
-                    .borrow()
-                    .get(&message.message_id)
-                    .is_some_and(|(revision, _)| {
-                        *revision == self.inner.outbox.revision(&message.message_id)
-                    })
+                if !message.extra.contains_key(super::send::SCOPED_DRAFT_SEND)
+                    && self
+                        .inner
+                        .launches
+                        .borrow()
+                        .get(&message.message_id)
+                        .is_some_and(|(revision, _)| {
+                            *revision == self.inner.outbox.revision(&message.message_id)
+                        })
                 {
                     self.schedule_retry(&message.message_id, failure.reason);
                     return Ok(DeliveryResult::Retry);

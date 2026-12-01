@@ -251,7 +251,9 @@ impl<P: Platform + Clone + 'static> WorktreeSetup<P> {
                 let cancellation = held
                     .as_ref()
                     .filter(|held| {
-                        snapshot.is_some() && held.snapshot.phase == WorktreeSetupPhase::Running
+                        !awaiting_terminal
+                            && snapshot.is_some()
+                            && held.snapshot.phase == WorktreeSetupPhase::Running
                     })
                     .and_then(|held| {
                         let frame = held.frame.as_ref()?;

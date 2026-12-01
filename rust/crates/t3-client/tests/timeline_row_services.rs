@@ -672,6 +672,16 @@ fn assert_terminal_frame_survives_shell_end(phase: &str, shell_first: bool) {
     if shell_first {
         update_setup_shell(&runtime, ended);
         h.settle();
+        let waiting = watch
+            .next()
+            .now_or_never()
+            .flatten()
+            .expect("Cancel disappears as soon as the shell ends preparation");
+        assert_eq!(waiting.row_input.as_ref().unwrap()["phase"], "running");
+        assert!(
+            !waiting.can_cancel(),
+            "the terminal wait offers no cancel action"
+        );
         stream.unbounded_send(settled).unwrap();
     } else {
         stream.unbounded_send(settled).unwrap();

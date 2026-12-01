@@ -10,7 +10,8 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
             .get("promotedTo")
             .filter(|d| !d.is_null())
             .or_else(|| doc["promotedDraftRedirects"].get(id));
-        if let Some(destination) = destination.and_then(policy::session_key)
+        if !self.state.busy.borrow().contains(id)
+            && let Some(destination) = destination.and_then(policy::session_key)
             && self
                 .shell(&destination)
                 .as_ref()
@@ -86,6 +87,7 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
             has_content: web_has_user_content(&doc["draftsByThreadKey"][id]),
             unavailable,
             disabled_reason: reason,
+            setup: self.setup_view(id),
             banner: self
                 .state
                 .errors

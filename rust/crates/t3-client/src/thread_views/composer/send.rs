@@ -39,6 +39,15 @@ pub struct SendOptions {
     pub compact_before_send: bool,
     pub fresh_context: bool,
 }
+type DraftSendGuard = dyn Fn() -> bool;
+pub(super) const SCOPED_DRAFT_SEND: &str = "sessionBoundDraftSend";
+
+enum SubmissionSource {
+    Composer,
+    App,
+    ScopedDraft(Rc<DraftSendGuard>),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendState {
     Queued,
@@ -191,6 +200,7 @@ pub(super) struct SendInner<P: Platform, E: RpcEndpoint> {
     pub changes: Changes,
     pub interrupted: Changes,
     pub prepared: RefCell<BTreeMap<MessageId, PreparedAttachments>>,
+    pub draft_send_guards: RefCell<BTreeMap<MessageId, Weak<DraftSendGuard>>>,
     pub launches: RefCell<
         BTreeMap<
             MessageId,
@@ -258,6 +268,7 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
                 changes: Changes::default(),
                 interrupted: Changes::default(),
                 prepared: RefCell::new(BTreeMap::new()),
+                draft_send_guards: RefCell::default(),
                 launches: RefCell::new(BTreeMap::new()),
                 background_spawn: RefCell::new(None),
                 checkout_links: RefCell::new(BTreeMap::new()),
@@ -289,6 +300,20 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
     pub fn state(&self, id: &MessageId) -> Option<SendState> {
         self.inner.states.borrow().get(id).cloned()
     }
+    pub(crate) fn interrupted_draft_send(&self, id: &MessageId) -> ClientError {
+        let possibly_sent = self.state(id) == Some(SendState::AwaitingConfirmation)
+            || self.inner.outbox.messages().iter().any(|message| {
+                &message.message_id == id
+                    && self.inner.commands.status(&message.command_id)
+                        == Some(CommandStatus::UnknownDelivery)
+            });
+        if possibly_sent {
+            ClientError::DeliveryUnknown
+        } else {
+            ClientError::SessionChanged
+        }
+    }
+
     pub(super) fn set_state(&self, id: &MessageId, state: SendState) {
         self.inner.states.borrow_mut().insert(id.clone(), state);
         self.inner.changes.notify();
@@ -469,6 +494,7 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
         if removed.is_some() {
             self.inner.prepared.borrow_mut().remove(id);
             self.inner.launches.borrow_mut().remove(id);
+            self.inner.draft_send_guards.borrow_mut().remove(id);
             self.inner.states.borrow_mut().remove(id);
             self.inner.attempts.borrow_mut().remove(id);
             self.inner.changes.notify();
@@ -554,8 +580,26 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
         text: String,
         options: SendOptions,
     ) -> Result<MessageId, ClientError> {
-        self.enqueue_submission(key, text, options, None, None, true)
+        self.enqueue_submission(key, text, options, None, None, SubmissionSource::Composer)
             .await
+    }
+    /// A draft launch may be sent only by the screen and session that requested it.
+    pub(crate) async fn submit_scoped_draft(
+        &self,
+        key: &ThreadKey,
+        text: String,
+        options: SendOptions,
+        guard: Rc<DraftSendGuard>,
+    ) -> Result<MessageId, ClientError> {
+        self.enqueue_submission(
+            key,
+            text,
+            options,
+            None,
+            None,
+            SubmissionSource::ScopedDraft(guard),
+        )
+        .await
     }
     pub(crate) async fn submit_app_message(
         &self,
@@ -577,7 +621,7 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
             },
             None,
             None,
-            false,
+            SubmissionSource::App,
         )
         .await
     }
@@ -594,8 +638,15 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
                 "Queued edits cannot create or restart a thread.".into(),
             ));
         }
-        self.enqueue_submission(key, text, options, Some((run, message)), None, true)
-            .await
+        self.enqueue_submission(
+            key,
+            text,
+            options,
+            Some((run, message)),
+            None,
+            SubmissionSource::Composer,
+        )
+        .await
     }
     pub async fn submit_multiple(
         &self,
@@ -645,7 +696,14 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
                 let group = group.clone();
                 async move {
                     let message = self
-                        .enqueue_submission(&thread, target.text, options, None, Some(group), true)
+                        .enqueue_submission(
+                            &thread,
+                            target.text,
+                            options,
+                            None,
+                            Some(group),
+                            SubmissionSource::Composer,
+                        )
                         .await;
                     FanoutSubmission {
                         thread,
@@ -664,7 +722,7 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
         options: SendOptions,
         edit: Option<(t3_contracts::base_schemas::RunId, MessageId)>,
         fanout_group: Option<String>,
-        capture_draft: bool,
+        source: SubmissionSource,
     ) -> Result<MessageId, ClientError> {
         if key.environment != self.inner.environment {
             return Err(ClientError::EnvironmentMismatch);
@@ -677,7 +735,7 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
                 "Write a message or attach a file.".into(),
             ));
         }
-        let captured_draft = capture_draft
+        let captured_draft = (!matches!(source, SubmissionSource::App))
             .then(|| self.capture_web_draft(key, &text))
             .flatten();
         if let Some(validation) =
@@ -729,6 +787,16 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
         } else {
             MessageId(crate::operations::allocate_command_id(self.inner.platform.as_ref(), None)?.0)
         };
+        if let SubmissionSource::ScopedDraft(guard) = &source {
+            if !guard() {
+                return Err(ClientError::SessionChanged);
+            }
+            extra.insert(SCOPED_DRAFT_SEND.into(), true.into());
+            self.inner
+                .draft_send_guards
+                .borrow_mut()
+                .insert(message_id.clone(), Rc::downgrade(guard));
+        }
         let message = QueuedMessage {
             environment_id: key.environment.clone(),
             thread_id: key.thread.clone(),
@@ -751,6 +819,10 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
         self.set_state(&message_id, SendState::Queued);
         if let Err(error) = pending.await {
             self.inner.states.borrow_mut().remove(&message_id);
+            self.inner
+                .draft_send_guards
+                .borrow_mut()
+                .remove(&message_id);
             self.inner.changes.notify();
             return Err(error);
         }
@@ -1029,6 +1101,16 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
                 }
             },
         };
+        if matches!(
+            outcome,
+            DeliveryResult::Accepted(_) | DeliveryResult::Restored
+        ) || self.state(&message.message_id) == Some(SendState::AwaitingConfirmation)
+        {
+            self.inner
+                .draft_send_guards
+                .borrow_mut()
+                .remove(&message.message_id);
+        }
         if let Some(group) = message
             .extra
             .get("fanoutGroup")

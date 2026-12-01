@@ -8,6 +8,7 @@ mod open;
 mod policy;
 mod submit;
 mod view;
+mod worktree;
 use crate::{
     ClientError,
     composition::ClientRuntime,
@@ -44,6 +45,7 @@ use t3_contracts::{
     orchestration_v2::OrchestrationV2Command,
     rpc::{Empty, WsOrchestrationV2DispatchCommandRpc, WsProjectsEnsureScratchRpc},
 };
+pub use worktree::{DraftSetupAction, DraftSetupView};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Target {
@@ -81,6 +83,7 @@ pub struct DraftView {
     pub unavailable: bool,
     pub disabled_reason: Option<String>,
     pub banner: Option<String>,
+    pub setup: Option<DraftSetupView>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum NewThreadView {
@@ -105,6 +108,7 @@ pub enum NewThreadView {
 pub struct NewThreadState {
     changed: Resource<()>,
     busy: RefCell<BTreeSet<String>>,
+    setups: RefCell<BTreeMap<String, Rc<worktree::DraftSetup>>>,
     attempts: RefCell<BTreeMap<String, u64>>,
     next: Cell<u64>,
     destinations: RefCell<BTreeMap<Target, Destination>>,
@@ -122,6 +126,7 @@ impl Default for NewThreadState {
         Self {
             changed: Resource::new(ResourcePolicy::default(), Generation::default()),
             busy: RefCell::default(),
+            setups: RefCell::default(),
             attempts: RefCell::default(),
             next: Cell::new(0),
             destinations: RefCell::default(),
