@@ -55,7 +55,7 @@ methods! {
         crate::provider_usage_limits::ProviderConsumeResetCreditResult,
         WsProviderConsumeResetCreditError,
         false,
-        None
+        Some(crate::client_rpc_permissions::ClientGuardedRpcTag::ProviderConsumeResetCredit.scope())
     ),
     WsProviderAuthStartRpc => (
         "provider.auth.start",
@@ -87,7 +87,7 @@ methods! {
         Option<crate::provider_setup::ChatGptReconnectProfile>,
         ProviderSetupRpcError,
         false,
-        None
+        Some(crate::client_rpc_permissions::ClientGuardedRpcTag::ChatGptReconnectProfile.scope())
     ),
     WsChatGptImportProfileRpc => (
         "provider.chatgpt.import-profile",
@@ -95,7 +95,7 @@ methods! {
         crate::provider_setup::ProviderAuthState,
         ProviderSetupRpcError,
         false,
-        None
+        Some(crate::client_rpc_permissions::ClientGuardedRpcTag::ChatGptImportProfile.scope())
     ),
     WsChatGptHandoffSubscribeRpc => (
         "provider.chatgpt.handoff.subscribe",
@@ -103,7 +103,7 @@ methods! {
         crate::provider_setup::ChatGptHandoffState,
         ProviderSetupRpcError,
         true,
-        None
+        Some(crate::client_rpc_permissions::ClientGuardedRpcTag::ChatGptHandoffSubscribe.scope())
     ),
     WsProviderAuthCancelRpc => (
         "provider.auth.cancel",

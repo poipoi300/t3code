@@ -1097,19 +1097,47 @@ fn method_table_matches_manifest() -> Result<(), Box<dyn std::error::Error>> {
         expected.len() + t3_contracts::rpc::RUST_ONLY_METHODS.len(),
         "WebSocket method count"
     );
+    // Rust client-side guards matching server `providers:manage` enforcement where the frozen TS
+    // `fixtures/rpc.json` manifest predates client-side entries.
+    const RUST_CLIENT_GUARDED_OVERRIDES: &[(&str, AuthEnvironmentScope)] = &[
+        (
+            "provider.consumeResetCredit",
+            AuthEnvironmentScope::ProvidersManage,
+        ),
+        (
+            "provider.chatgpt.reconnect-profile",
+            AuthEnvironmentScope::ProvidersManage,
+        ),
+        (
+            "provider.chatgpt.import-profile",
+            AuthEnvironmentScope::ProvidersManage,
+        ),
+        (
+            "provider.chatgpt.handoff.subscribe",
+            AuthEnvironmentScope::ProvidersManage,
+        ),
+    ];
     for (tag, expected) in &expected {
         let actual = actual
             .get(tag.as_str())
             .unwrap_or_else(|| panic!("Missing Rust method {tag}"));
         assert_eq!(actual.tag, expected.tag);
         assert_eq!(actual.streams, expected.streams, "{tag} streaming");
-        assert_eq!(
-            actual.required_scope, expected.required_scope,
-            "{tag} scope"
-        );
+        let expected_scope = RUST_CLIENT_GUARDED_OVERRIDES
+            .iter()
+            .find(|(override_tag, _)| *override_tag == tag.as_str())
+            .map(|(_, scope)| {
+                assert_eq!(
+                    expected.required_scope, None,
+                    "{tag} now carries a TS manifest scope; remove override"
+                );
+                *scope
+            })
+            .or(expected.required_scope);
+        assert_eq!(actual.required_scope, expected_scope, "{tag} scope");
         assert_eq!(
             client_rpc_required_scope(tag),
-            expected.required_scope,
+            expected_scope,
             "{tag} client scope"
         );
     }

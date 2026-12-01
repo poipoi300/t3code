@@ -23,6 +23,10 @@ macro_rules! guarded_methods {
 }
 
 guarded_methods! {
+    ProviderConsumeResetCredit => ("provider.consumeResetCredit", ProvidersManage),
+    ChatGptReconnectProfile => ("provider.chatgpt.reconnect-profile", ProvidersManage),
+    ChatGptImportProfile => ("provider.chatgpt.import-profile", ProvidersManage),
+    ChatGptHandoffSubscribe => ("provider.chatgpt.handoff.subscribe", ProvidersManage),
     ProviderAuthRemoveMethod => ("provider.auth.removeMethod", ProvidersManage),
     PreviewClose => ("preview.close", PreviewOperate),
     PreviewStopLocalServer => ("preview.stopLocalServer", TerminalOperate),

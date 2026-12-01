@@ -1,7 +1,9 @@
 use super::super::Registry;
 use serde_json::json;
 use t3_contracts::{
-    auth::AuthEnvironmentScope::{OrchestrationOperate, OrchestrationRead, SourceControlWrite},
+    auth::AuthEnvironmentScope::{
+        OrchestrationOperate, OrchestrationRead, ProvidersManage, SourceControlWrite,
+    },
     client_rpc_permissions::client_rpc_required_scopes,
 };
 
@@ -18,6 +20,22 @@ fn scopes_depend_on_pull_request_action_and_thread() -> Result<(), serde_json::E
     let stacked = "git.runStackedAction";
     for (method, input, expected) in [
         ("future.method", None, vec![]),
+        ("provider.consumeResetCredit", None, vec![ProvidersManage]),
+        (
+            "provider.chatgpt.reconnect-profile",
+            None,
+            vec![ProvidersManage],
+        ),
+        (
+            "provider.chatgpt.import-profile",
+            None,
+            vec![ProvidersManage],
+        ),
+        (
+            "provider.chatgpt.handoff.subscribe",
+            None,
+            vec![ProvidersManage],
+        ),
         (prepare, None, vec![SourceControlWrite]),
         (stacked, None, vec![SourceControlWrite]),
         (
