@@ -1,5 +1,8 @@
 //! FirstRunGate.tsx: combine the saved settings and catalog with live, session-scoped
 //! workspace evidence. A bootstrap project can look exactly like a user's only project.
+mod project_import;
+pub use project_import::{ImportSummary, OnboardingImport, ProjectScans};
+
 use super::*;
 use crate::{
     services::providers::chatgpt::{SignInSessions, command_error},

@@ -4,7 +4,11 @@ use crate::types::{EnvironmentId, ProjectId};
 use crate::workspace::{
     project_ops::paths::find_project_by_path, projects::normalize_project_path_for_comparison,
 };
-use std::{cmp::Ordering, collections::BTreeSet};
+use serde::{Deserialize, Serialize};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+};
 use t3_contracts::agent_sessions::AgentSessionProjectCandidate;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,6 +210,57 @@ pub fn recent_onboarding_projects(
         .collect()
 }
 
+/// Explicit choices for paths the user saw. Newly found paths use the current defaults
+/// unless the user turned off the section's main checkbox.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportSelection {
+    known_keys: BTreeSet<String>,
+    keys: BTreeSet<String>,
+    opted_out: bool,
+}
+
+impl ImportSelection {
+    pub fn new(
+        environment: &EnvironmentId,
+        candidates: &[AgentSessionProjectCandidate],
+        selected: impl IntoIterator<Item = String>,
+        opted_out: bool,
+    ) -> Self {
+        Self {
+            known_keys: candidates
+                .iter()
+                .map(|candidate| onboarding_project_key(environment, &candidate.path.0))
+                .collect(),
+            keys: selected.into_iter().collect(),
+            opted_out,
+        }
+    }
+
+    pub fn selected<'a>(
+        &self,
+        environment: &EnvironmentId,
+        candidates: &'a [AgentSessionProjectCandidate],
+        recent: Vec<&AgentSessionProjectCandidate>,
+    ) -> Vec<&'a AgentSessionProjectCandidate> {
+        if self.opted_out {
+            return Vec::new();
+        }
+        let recent: BTreeSet<_> = recent.iter().map(|candidate| &candidate.path.0).collect();
+        candidates
+            .iter()
+            .filter(|candidate| {
+                let key = onboarding_project_key(environment, &candidate.path.0);
+                if self.known_keys.contains(&key) {
+                    self.keys.contains(&key)
+                } else {
+                    recent.contains(&candidate.path.0)
+                }
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct OnboardingProjectGroup<'a> {
     pub key: String,
@@ -226,6 +281,7 @@ pub fn group_onboarding_projects<'a>(
     Vec<&'a AgentSessionProjectCandidate>,
 ) {
     let mut groups: Vec<OnboardingProjectGroup<'a>> = Vec::new();
+    let mut positions = BTreeMap::<String, usize>::new();
     let mut other = Vec::new();
     for candidate in candidates {
         let (remote, repository) = match &candidate.git {
@@ -241,7 +297,8 @@ pub fn group_onboarding_projects<'a>(
             |remote| format!("remote:{remote}"),
         );
         let active = candidate.last_active_at.as_ref().map(|at| at.0.clone());
-        if let Some(group) = groups.iter_mut().find(|group| group.key == key) {
+        if let Some(&index) = positions.get(&key) {
+            let group = &mut groups[index];
             group.candidates.push(candidate);
             group.thread_count += candidate.thread_count;
             group.last_active_at = match (group.last_active_at.take(), active) {
@@ -250,6 +307,7 @@ pub fn group_onboarding_projects<'a>(
             };
             continue;
         }
+        positions.insert(key.clone(), groups.len());
         groups.push(OnboardingProjectGroup {
             key,
             label: repository
@@ -417,6 +475,26 @@ mod tests {
         );
         assert_eq!(groups[1].label, "Org/Lib");
         assert_eq!(other.len(), 1);
+    }
+
+    #[test]
+    fn saved_choices_override_defaults_only_for_known_projects_unless_the_section_is_off() {
+        let environment = EnvironmentId("machine".into());
+        let old = candidate("/old", json!({}));
+        let new = candidate("/new", json!({}));
+        let saved = ImportSelection::new(&environment, std::slice::from_ref(&old), [], false);
+        let candidates = [old, new];
+        let recent = vec![&candidates[0], &candidates[1]];
+        assert_eq!(
+            saved.selected(&environment, &candidates, recent.clone()),
+            [&candidates[1]]
+        );
+        let opted_out = ImportSelection::new(&environment, &candidates[..1], [], true);
+        assert!(
+            opted_out
+                .selected(&environment, &candidates, recent)
+                .is_empty()
+        );
     }
 
     #[test]
