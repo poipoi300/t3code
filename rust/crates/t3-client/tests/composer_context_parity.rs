@@ -445,3 +445,26 @@ fn a_citation_link_cut_by_any_space_is_text() {
         assert!(collect_atoms(&source).is_empty(), "{space:?}");
     }
 }
+
+/// The web's pattern takes the first opener whose href runs to a `)`, wherever the ones before it
+/// broke off.
+#[test]
+fn a_citation_right_after_an_unfinished_one_is_still_a_citation() {
+    let citation: t3_contracts::assistant_citations::AssistantCitation =
+        serde_json::from_value(json!({"version":1,"environmentId":"env","threadId":"t",
+            "messageId":"m","text":"quoted","start":0,"end":6,"prefix":"","suffix":""}))
+        .unwrap();
+    let whole = t3_client::thread_views::composer::citations::serialize(&citation);
+    for before in [
+        "[Assistant quote](x",
+        "[Assistant quote](",
+        "[Assistant quote](t3-citation://v1/",
+        "[Assistant quote](x[Assistant quote](y",
+    ] {
+        let source = format!("{before}{whole}");
+        let found = t3_client::thread_views::composer::citations::collect(&source);
+        assert_eq!(found.len(), 1, "{before:?}");
+        assert_eq!(found[0].source, whole, "{before:?}");
+        assert_eq!(found[0].range.start, before.len(), "{before:?}");
+    }
+}

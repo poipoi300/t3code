@@ -148,11 +148,12 @@ pub fn collect(text: &str) -> Vec<CitationMatch> {
         let Some(end) = tail.find(|c: char| c == ')' || is_js_whitespace(c)) else {
             break;
         };
-        offset = href_start + end;
         if tail.as_bytes()[end] != b')' {
+            // The next opener's own spacing ends this one, so it can start inside this href.
+            offset = href_start;
             continue;
         }
-        offset += 1;
+        offset = href_start + end + 1;
         if let Some(citation) = parse_href(&tail[..end]) {
             let start_units = units + utf16_len(&text[counted..start]);
             units = start_units + utf16_len(&text[start..offset]);
