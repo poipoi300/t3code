@@ -188,11 +188,16 @@ pub struct RoutePolicy {
 impl RoutePolicy {
     /// This client's answers to the web router's auth gate and build flags: signed in exactly
     /// when an environment is saved (T3 Connect's relay environments included). The hosted static
-    /// app, its cloud public config and connect-CLI OAuth client, and `T3CODE_FEATURE_SECRETS`
-    /// are web build facts this client does not have, so those routes stay closed.
+    /// app, its cloud public config and connect-CLI OAuth client are web build facts this client
+    /// does not have, so those routes stay closed.
+    ///
+    /// Secrets has no build flag here: its nav entries follow each host's `secretProviderSettings`
+    /// capability and the page says what a host lacks. The route stays open, since a guard on a
+    /// capability that has not arrived yet would redirect a launch link on a guess.
     pub fn for_client(signed_in: bool) -> Self {
         Self {
             authenticated_or_hosted: signed_in,
+            secrets_enabled: true,
             ..Self::default()
         }
     }

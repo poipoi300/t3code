@@ -102,11 +102,23 @@ fn redirects_match_the_captured_settings_aliases_and_preserve_legacy_thread_sear
         ("/settings/beta", "/settings/labs"),
         ("/settings/storage", "/settings/maintenance"),
         ("/settings/integrations", "/settings/browser"),
-        ("/settings/secrets", "/settings/general"),
     ] {
         assert_eq!(Location::resolve(from, policy).href(), to);
         assert_eq!(Location::resolve(to, policy).href(), to, "redirect settles");
     }
+    // The client keeps Secrets open; a policy without the feature closes it.
+    assert_eq!(
+        Location::resolve("/settings/secrets", policy).href(),
+        "/settings/secrets"
+    );
+    let closed = RoutePolicy {
+        secrets_enabled: false,
+        ..policy
+    };
+    assert_eq!(
+        Location::resolve("/settings/secrets", closed).href(),
+        "/settings/general"
+    );
     assert_eq!(
         Location::resolve("/settings/beta?machine=env#section", policy).href(),
         "/settings/labs?machine=env#section"
@@ -365,7 +377,7 @@ fn each_launch_address_lands_where_the_web_router_sends_it_in_each_state() {
             "/settings/secrets",
             "/settings/secrets",
             "/pair",
-            "/settings/general",
+            "/settings/secrets",
         ),
         ("/welcome", "/welcome", "/pair", "/welcome"),
         ("/pair", "/pair", "/pair", "/"),
