@@ -210,8 +210,13 @@ async fn refuses_hostile_oversized_deeply_nested_and_wrong_org_upstream_response
         "a".repeat((1024 * 1024) + 16)
     )
     .into_bytes();
-    // 2. Deeply nested JSON (> 32 levels).
-    let deep = format!("{}{}", "[".repeat(40), "]".repeat(40)).into_bytes();
+    // 2. Deeply nested JSON (> 32 levels) wrapping an otherwise valid cedar_ember payload.
+    let deep = format!(
+        r#"{{"cedar_ember":{{"eligible":true,"next_grant_id":"g-0","grants":[{{"id":"g-0","resets_left":1,"usable_now":true}}]}},"pad":{}{}}}"#,
+        "[".repeat(40),
+        "]".repeat(40)
+    )
+    .into_bytes();
     // 3. Hostile malformed result echoing the secret canary.
     let hostile = json!({"result": format!("unexpected-{canary}")})
         .to_string()

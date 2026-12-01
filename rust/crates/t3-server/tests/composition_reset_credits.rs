@@ -824,6 +824,7 @@ async fn guests_and_sessions_without_providers_manage_are_refused_server_side() 
     ] {
         let err = failure_value(no_manage.call("provider.consumeResetCredit", payload).await);
         assert_eq!(err["_tag"], "EnvironmentAuthorizationError");
+        assert_eq!(err["requiredPermission"], "providers:manage");
     }
 
     // Minimal guest-like read-only session is also refused.
@@ -837,6 +838,17 @@ async fn guests_and_sessions_without_providers_manage_are_refused_server_side() 
             .await,
     );
     assert_eq!(err["_tag"], "EnvironmentAuthorizationError");
+    assert_eq!(err["requiredPermission"], "providers:manage");
+
+    // Unauthenticated / guest-only cookie cannot mint an RPC WebSocket ticket at all.
+    let http = reqwest::Client::new();
+    let guest_ticket = http
+        .post(format!("{}/api/auth/websocket-ticket/rpc", server.origin))
+        .header("cookie", "t3_guest_session=guest.invalid")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(guest_ticket.status(), 401);
 
     assert_eq!(server.effects.claude_posts.load(Ordering::SeqCst), 0);
     assert_eq!(server.effects.hub_redeem_posts.load(Ordering::SeqCst), 0);

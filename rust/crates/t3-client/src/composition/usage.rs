@@ -405,6 +405,24 @@ mod tests {
         assert!(matches!(err, ClientError::SessionChanged));
         assert!(server.calls("provider.consumeResetCredit").is_empty());
 
+        // Session invalidated after endpoint resolution (RpcCallError::NotSent) -> SessionChanged.
+        let binding = runtime
+            .bind_reset_credit(&env_id, input.clone())
+            .expect("bind before invalidate");
+        let pending_not_sent = runtime.consume_reset_credit(&binding, &target);
+        runtime
+            .client(&env_id)
+            .expect("client")
+            .session()
+            .expect("session")
+            .invalidate();
+        let err = pool.run_until(pending_not_sent).unwrap_err();
+        assert!(matches!(err, ClientError::SessionChanged));
+        assert!(server.calls("provider.consumeResetCredit").is_empty());
+        pool.run_until(runtime.reconnect(&env_id))
+            .expect("reconnect after invalidate");
+        pool.run_until_stalled();
+
         // Typed rejection preserves safe server detail.
         let binding = runtime
             .bind_reset_credit(&env_id, input.clone())
