@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     ClientError,
-    rpc::RpcEndpoint,
+    rpc::{RpcCallError, RpcEndpoint},
     types::{EnvironmentId, Generation},
 };
 use futures::{FutureExt, future::LocalBoxFuture};
@@ -314,7 +314,24 @@ impl Services {
             } else {
                 input
             };
-            let result = endpoint.call::<M>(input).await?;
+            // Repeating these mutations after a lost reply can duplicate a task or run,
+            // or invalidate a webhook URL again. Keep the transport's sent/unsent distinction.
+            let report_unknown_delivery = match M::TAG {
+                "scheduledTasks.upsert" => original.get("id").is_none_or(Value::is_null),
+                "scheduledTasks.runNow" | "scheduledTasks.rotateWebhookToken" => true,
+                _ => false,
+            };
+            let result = if report_unknown_delivery {
+                endpoint
+                    .command::<M>(input)
+                    .await
+                    .map_err(|error| match error {
+                        RpcCallError::Unknown => ClientError::DeliveryUnknown,
+                        error => error.into_client_error(),
+                    })?
+            } else {
+                endpoint.call::<M>(input).await?
+            };
             if services.inner.borrow().sessions.get(&environment).copied() != generation {
                 return Err(ClientError::Cancelled);
             }

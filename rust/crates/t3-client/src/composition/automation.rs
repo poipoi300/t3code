@@ -210,7 +210,9 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                     .await
                 }
             };
-            binding.check(&client, Some(&()))?;
+            if !matches!(result, Err(ClientError::DeliveryUnknown)) {
+                binding.check(&client, Some(&()))?;
+            }
             result
         }
         .boxed_local()
