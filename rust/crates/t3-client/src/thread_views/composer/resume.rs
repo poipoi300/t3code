@@ -30,7 +30,7 @@ async fn dispatch<P: Platform>(
             method: "orchestration.dispatchCommand".into(),
         });
     }
-    let queue = OperationQueue::<()>::new(key.environment.clone());
+    let queue = OperationQueue::for_thread_actions(key.environment.clone());
     let id = queue
         .enqueue::<WsOrchestrationV2DispatchCommandRpc>(
             platform,

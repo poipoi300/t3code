@@ -45,7 +45,7 @@ impl RpcEndpoint for Observed<'_> {
             match pending.await {
                 Err(RpcCallError::NotSent(error)) => {
                     *self.error.borrow_mut() = Some(error);
-                    Err(RpcCallError::NotSent(ClientError::Cancelled))
+                    Err(RpcCallError::NotSent(ClientError::Disconnected))
                 }
                 result => result,
             }
@@ -103,7 +103,7 @@ pub async fn interrupt_thread<P: Platform>(
             }
         }
     };
-    let queue = OperationQueue::<()>::new(key.environment.clone());
+    let queue = OperationQueue::for_thread_actions(key.environment.clone());
     for planned in commands {
         if !endpoint.available::<WsOrchestrationV2DispatchCommandRpc>(&planned.command) {
             return Err(ClientError::PermissionDenied {

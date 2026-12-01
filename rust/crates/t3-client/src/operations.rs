@@ -109,6 +109,47 @@ pub struct OperationQueue<I> {
 pub(crate) const OUTBOX_NAMESPACE: &str = "operation-outbox";
 pub(crate) const THREAD_OUTBOX_NAMESPACE: &str = "thread-operation-outbox";
 
+pub(crate) fn warn_outbox(target: &'static str, message: &'static str) {
+    #[cfg(test)]
+    if outbox_warnings::record(message) {
+        return;
+    }
+    log::warn!(target: target, "{message}");
+}
+
+#[cfg(test)]
+pub(crate) mod outbox_warnings {
+    use std::cell::RefCell;
+
+    type Warnings = Vec<&'static str>;
+    thread_local! {
+        static CAPTURE: RefCell<Option<Warnings>> = const { RefCell::new(None) };
+    }
+
+    struct RestoreCapture(Option<Warnings>);
+    impl Drop for RestoreCapture {
+        fn drop(&mut self) {
+            CAPTURE.replace(self.0.take());
+        }
+    }
+
+    pub(crate) fn capture<T>(run: impl FnOnce() -> T) -> (T, Warnings) {
+        let _restore = RestoreCapture(CAPTURE.replace(Some(Vec::new())));
+        let result = run();
+        (result, CAPTURE.take().unwrap_or_default())
+    }
+
+    pub(super) fn record(message: &'static str) -> bool {
+        CAPTURE.with_borrow_mut(|capture| {
+            if let Some(warnings) = capture {
+                warnings.push(message);
+                return true;
+            }
+            false
+        })
+    }
+}
+
 /// Deletes every saved delivery record of `environment`, for a removed environment.
 pub async fn forget_environment(
     storage: &impl Storage,
@@ -405,15 +446,16 @@ impl<I: Clone + Serialize + DeserializeOwned> OperationQueue<I> {
                 record.status = CommandStatus::Pending;
                 CommandOutcome::NotSent
             }
-            Err(RpcCallError::NotSent(ClientError::Disconnected)) => {
-                // A failed deletion leaves the durable attempt fenced against replay.
+            Err(RpcCallError::NotSent(ClientError::Disconnected | ClientError::SessionChanged))
+                if self.thread_actions =>
+            {
                 {
                     let mut inner = self.inner.borrow_mut();
                     inner.records.remove(command);
                     inner.optimistic.reject(command);
                 }
                 let persistence_error = self
-                    .remove_persisted(storage, command, attempt_bytes)
+                    .remove_persisted(storage, command, attempt_bytes.clone())
                     .await
                     .and_then(|removed| {
                         removed.then_some(()).ok_or_else(|| {
@@ -424,7 +466,22 @@ impl<I: Clone + Serialize + DeserializeOwned> OperationQueue<I> {
                     })
                     .err();
                 if persistence_error.is_some() {
-                    log::warn!("Could not remove an unsent thread action from the outbox");
+                    warn_outbox(
+                        module_path!(),
+                        "Could not remove an unsent thread action from the outbox",
+                    );
+                    // Only a proved non-send can replace an attempt fence with a rejection.
+                    record.status = CommandStatus::Rejected("RPC request was not sent".into());
+                    if self
+                        .persist(storage, &record, Some(attempt_bytes))
+                        .await
+                        .is_err()
+                    {
+                        warn_outbox(
+                            module_path!(),
+                            "Could not save the unsent thread action for outbox cleanup",
+                        );
+                    }
                 }
                 return Ok(DeliveryReport {
                     outcome: CommandOutcome::NotSent,
@@ -457,13 +514,19 @@ impl<I: Clone + Serialize + DeserializeOwned> OperationQueue<I> {
             )
         {
             if persistence_error.is_some() {
-                log::warn!("Could not save the accepted thread action for outbox cleanup");
+                warn_outbox(
+                    module_path!(),
+                    "Could not save the accepted thread action for outbox cleanup",
+                );
             } else if !matches!(
                 self.remove_persisted(storage, command, self.bytes(&record)?)
                     .await,
                 Ok(true)
             ) {
-                log::warn!("Could not remove an accepted thread action from the outbox");
+                warn_outbox(
+                    module_path!(),
+                    "Could not remove an accepted thread action from the outbox",
+                );
             }
         }
         Ok(DeliveryReport {
@@ -892,11 +955,10 @@ impl<I: Clone + Serialize + DeserializeOwned> OperationQueue<I> {
                 else {
                     return Ok(None);
                 };
-                match decode_stored_operation::<I>(&key, &bytes) {
-                    Ok(record) => Ok(Some(record)),
-                    Err(_) if skip(&key, &bytes) => Ok(None),
-                    Err(error) => Err(error),
+                if skip(&key, &bytes) {
+                    return Ok(None);
                 }
+                decode_stored_operation::<I>(&key, &bytes).map(Some)
             }
             .await;
             match result {
@@ -2296,6 +2358,7 @@ mod tests {
     #[derive(Clone, Copy)]
     enum Reply {
         Accepted(u64),
+        NotSentSessionChanged,
         Rejected,
         Unknown,
         Pending,
@@ -2355,6 +2418,9 @@ mod tests {
                         serde_json::from_value(json!({"sequence":sequence}))
                             .map_err(|_| RpcCallError::InvalidResponse)
                     }
+                    Reply::NotSentSessionChanged => {
+                        Err(RpcCallError::NotSent(ClientError::SessionChanged))
+                    }
                     Reply::Rejected => {
                         Err(RpcCallError::Rejected(vec![json!({"_tag":"OrchestrationV2DispatchCommandError","message":"Failed to dispatch orchestration V2 command","detail":"service ProviderAdapterRegistry.get: No orchestration provider adapter is registered for codex."})]))
                     }
@@ -2390,6 +2456,167 @@ mod tests {
             .await
             .unwrap();
     }
+    #[test]
+    fn thread_action_unsent_after_session_change_is_discarded() {
+        block_on(async {
+            let storage = AtomicStorage::default();
+            let queue = OperationQueue::for_thread_actions(env());
+            enqueue(&queue, &storage).await;
+            let id = CommandId("c".into());
+            let endpoint = Endpoint::new(Reply::NotSentSessionChanged);
+            let report = queue.dispatch(&storage, &endpoint, &id).await.unwrap();
+
+            assert!(matches!(report.outcome, CommandOutcome::NotSent));
+            assert!(report.persistence_error.is_none());
+            assert!(queue.status(&id).is_none());
+            assert_eq!(
+                storage
+                    .get(StorageArea::Ordinary, queue.key(&id))
+                    .await
+                    .unwrap(),
+                None
+            );
+        });
+    }
+
+    #[test]
+    fn thread_action_accepted_after_projection_reset_is_still_removed() {
+        block_on(async {
+            let storage = AtomicStorage::default();
+            let queue = OperationQueue::for_thread_actions(env());
+            enqueue(&queue, &storage).await;
+            let during = queue.clone();
+            let endpoint = Endpoint {
+                on_call: Some(Box::new(move || during.reset(&key(), 1, 0))),
+                ..Endpoint::new(Reply::Accepted(5))
+            };
+            let id = CommandId("c".into());
+            let report = queue.dispatch(&storage, &endpoint, &id).await.unwrap();
+            assert!(matches!(
+                report.outcome,
+                CommandOutcome::UnknownAfterDisconnect
+            ));
+            assert_eq!(
+                storage
+                    .get(StorageArea::Ordinary, queue.key(&id))
+                    .await
+                    .unwrap(),
+                None
+            );
+        });
+    }
+
+    #[test]
+    fn thread_action_acceptance_write_failure_keeps_the_attempt_fence_and_warns() {
+        let ((), warnings) = outbox_warnings::capture(|| {
+            block_on(async {
+                let storage = AtomicStorage::default();
+                let queue = OperationQueue::for_thread_actions(env());
+                enqueue(&queue, &storage).await;
+                let fail_receipt = storage.fail.clone();
+                let endpoint = Endpoint {
+                    on_call: Some(Box::new(move || fail_receipt.set(true))),
+                    ..Endpoint::new(Reply::Accepted(5))
+                };
+                let id = CommandId("c".into());
+                let report = queue.dispatch(&storage, &endpoint, &id).await.unwrap();
+                assert!(matches!(report.outcome, CommandOutcome::Accepted { .. }));
+                assert!(report.persistence_error.is_some());
+                let key = queue.key(&id);
+                let saved = storage
+                    .get(StorageArea::Ordinary, key.clone())
+                    .await
+                    .unwrap()
+                    .expect("the unsaved receipt must leave the durable attempt fence");
+                let record = decode_stored_operation::<i32>(&key, &saved).unwrap();
+                assert_eq!(record.status, CommandStatus::UnknownDelivery);
+            })
+        });
+        assert_eq!(
+            warnings,
+            ["Could not save the accepted thread action for outbox cleanup"]
+        );
+    }
+
+    #[test]
+    fn outbox_warning_capture_is_scoped_to_one_thread_and_restores_the_parent() {
+        let ((), outer) = outbox_warnings::capture(|| {
+            assert!(outbox_warnings::record("first"));
+            let ((), inner) = outbox_warnings::capture(|| {
+                assert!(outbox_warnings::record("inner"));
+                std::thread::spawn(|| assert!(!outbox_warnings::record("other thread")))
+                    .join()
+                    .unwrap();
+            });
+            assert_eq!(inner, ["inner"]);
+            assert!(outbox_warnings::record("last"));
+        });
+        assert_eq!(outer, ["first", "last"]);
+        assert!(!outbox_warnings::record("outside"));
+    }
+
+    #[derive(Default)]
+    struct MoveBeforeForget {
+        host: FakePlatform,
+    }
+    impl Storage for MoveBeforeForget {
+        fn get(&self, area: StorageArea, key: StorageKey) -> HostFuture<'_, Option<Vec<u8>>> {
+            self.host.get(area, key)
+        }
+        fn list(&self, area: StorageArea, namespace: String) -> HostFuture<'_, Vec<StorageKey>> {
+            self.host.list(area, namespace)
+        }
+        fn write(&self, area: StorageArea, writes: Vec<StorageWrite>) -> HostFuture<'_, ()> {
+            async move {
+                self.host
+                    .write(
+                        area,
+                        vec![
+                            StorageWrite {
+                                key: StorageKey::new(OUTBOX_NAMESPACE, Some(env()), "c"),
+                                value: None,
+                            },
+                            StorageWrite {
+                                key: StorageKey::new(THREAD_OUTBOX_NAMESPACE, Some(env()), "c"),
+                                value: Some(vec![1]),
+                            },
+                        ],
+                    )
+                    .await?;
+                self.host.write(area, writes).await
+            }
+            .boxed_local()
+        }
+    }
+
+    #[test]
+    fn forget_covers_a_legacy_move_after_both_listings() {
+        block_on(async {
+            let storage = MoveBeforeForget::default();
+            let legacy = StorageKey::new(OUTBOX_NAMESPACE, Some(env()), "c");
+            let destination = StorageKey::new(THREAD_OUTBOX_NAMESPACE, Some(env()), "c");
+            storage
+                .host
+                .write(
+                    StorageArea::Ordinary,
+                    vec![StorageWrite {
+                        key: legacy,
+                        value: Some(vec![1]),
+                    }],
+                )
+                .await
+                .unwrap();
+            forget_environment(&storage, &env()).await.unwrap();
+            assert_eq!(
+                storage
+                    .get(StorageArea::Ordinary, destination)
+                    .await
+                    .unwrap(),
+                None
+            );
+        });
+    }
+
     #[test]
     fn durability_precedes_delivery_and_acceptance_waits_for_its_projection() {
         block_on(async {
