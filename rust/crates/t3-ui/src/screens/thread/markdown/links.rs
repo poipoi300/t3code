@@ -419,6 +419,11 @@ impl MarkdownLinkPlugin {
                 } => {
                     let title = title.clone();
                     let replacement = self.link_inline(url, content.clone(), false);
+                    if replacement.is_none() && url.starts_with("//") {
+                        // The TextView draws this link itself (one around only images) and
+                        // opens what it says, which needs the scheme the other links get.
+                        url.insert_str(0, "https:");
+                    }
                     replacement.map(|mut inline| {
                         set_link_title(&mut inline, title);
                         inline

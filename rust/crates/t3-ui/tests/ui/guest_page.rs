@@ -819,17 +819,21 @@ fn linked_images(window: (f32, f32), share: &str) {
         format!("<img src=\"/work/{name}.png\" alt=\"{name}\" width=\"14\" height=\"14\">")
     };
     // `alone` is all its link holds, so the link wraps it; `beside` shares its link with text;
-    // `filed` is in a link to a file on the owner's machine.
+    // `filed` is in a link to a file on the owner's machine; `relative` is alone in a link that
+    // leaves the scheme to the page, as `beside_relative` is with text.
     let reply = assistant_row(
         "thread:shared",
         "a1",
         1,
         &format!(
             "[{}](https://example.com/alone)\n\n[see {}](https://example.com/beside)\n\n\
-             [![](/work/c.png){}](/work/notes.md)\n\nEnd of reply",
+             [![](/work/c.png){}](/work/notes.md)\n\n[{}](//example.com/relative)\n\n\
+             [see {}](//example.com/beside_relative)\n\nEnd of reply",
             image("alone"),
             image("beside"),
             image("filed"),
+            image("relative"),
+            image("beside_relative"),
         ),
     );
     probe.push(
@@ -848,12 +852,17 @@ fn linked_images(window: (f32, f32), share: &str) {
             vec!["https://example.com/beside"],
         ),
         ("role:imagebutton[filed]", vec![]),
+        ("role:link[relative]", vec!["https://example.com/relative"]),
+        (
+            "role:imagebutton[beside_relative]",
+            vec!["https://example.com/beside_relative"],
+        ),
     ] {
         let before = app.screen().opened_urls().len();
         app.press(selector).expect(selector);
         assert_eq!(app.screen().opened_urls()[before..], urls, "{selector}");
     }
-    for name in ["alone", "beside", "filed"] {
+    for name in ["alone", "beside", "filed", "relative", "beside_relative"] {
         let anchor = format!("role:link[Preview {name}]");
         assert!(
             !app.screen().matches(&anchor).expect("selector"),
