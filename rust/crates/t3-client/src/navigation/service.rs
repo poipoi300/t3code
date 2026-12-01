@@ -1,7 +1,10 @@
-use super::{AppUrlRequest, AppUrlSnapshot, Location, app_path, normalize_app_path};
-use crate::{ClientError, platform::Platform};
+use super::{AppUrlRequest, Location, app_path, normalize_app_path};
+use crate::{
+    ClientError,
+    platform::{AppUrlChange, AppUrlChangeKind, Platform},
+};
 use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::LocalBoxStream};
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 #[derive(Clone)]
 pub struct UrlClient<P> {
@@ -22,25 +25,38 @@ impl<P: Platform + Clone + 'static> UrlClient<P> {
         async move { Ok(platform.app_url().await?) }.boxed_local()
     }
 
-    pub fn watch(&self) -> LocalBoxStream<'static, Result<AppUrlSnapshot, ClientError>> {
+    pub fn watch(&self) -> LocalBoxStream<'static, Result<AppUrlChange, ClientError>> {
         let client = self.clone();
         let changes = self.platform.app_url_changes();
+        let redirect = Rc::new(Cell::new(None));
         changes
             .then(move |change| {
                 let client = client.clone();
+                let redirect = redirect.clone();
                 async move {
                     let mut change = change?;
-                    let path = app_path(&change.path)
+                    let snapshot = &mut change.snapshot;
+                    let expected = redirect.take();
+                    if change.kind == AppUrlChangeKind::Replace
+                        && let Some((index, href, kind)) = expected
+                        && snapshot.history_index == index
+                        && snapshot.path == href
+                    {
+                        change.kind = kind;
+                    }
+                    let path = app_path(&snapshot.path)
                         .ok_or_else(|| ClientError::InvalidPayload("Invalid app URL.".into()))?;
-                    let location = Location::resolve(&normalize_app_path(&path), change.policy);
-                    if location.href() != change.path {
+                    let location = Location::resolve(&normalize_app_path(&path), snapshot.policy);
+                    let href = location.href();
+                    if href != snapshot.path {
                         // Only host-resolved snapshots are published, including redirect replacements.
                         client
-                            .navigate(AppUrlRequest::Replace(location.href()))
+                            .navigate(AppUrlRequest::Replace(href.clone()))
                             .await?;
+                        // Canonicalizing an address does not change how history arrived there.
+                        redirect.set(Some((snapshot.history_index, href, change.kind)));
                         return Ok(None);
                     }
-                    change.path = location.href();
                     Ok(Some(change))
                 }
             })

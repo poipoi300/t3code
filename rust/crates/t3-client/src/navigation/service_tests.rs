@@ -1,9 +1,9 @@
 use super::*;
-use crate::{platform::*, testing::FakePlatform};
+use crate::{navigation::AppUrlSnapshot, platform::*, testing::FakePlatform};
 use futures::{channel::mpsc, executor::block_on};
 use std::{cell::RefCell, rc::Rc};
 
-type UrlReceiver = mpsc::UnboundedReceiver<Result<AppUrlSnapshot, PlatformError>>;
+type UrlReceiver = mpsc::UnboundedReceiver<Result<AppUrlChange, PlatformError>>;
 
 #[derive(Clone, Default)]
 struct Host {
@@ -52,7 +52,7 @@ impl Platform for Host {
     fn host(&self, action: HostAction) -> HostFuture<'_, HostReply> {
         self.fake.host(action)
     }
-    fn app_url_changes(&self) -> LocalBoxStream<'static, Result<AppUrlSnapshot, PlatformError>> {
+    fn app_url_changes(&self) -> LocalBoxStream<'static, Result<AppUrlChange, PlatformError>> {
         self.changes
             .borrow_mut()
             .take()
@@ -106,14 +106,17 @@ fn traversal_and_following_navigation_are_serialized_and_cancellation_releases_t
         client.navigate(AppUrlRequest::Go(1)).await.unwrap();
     });
 }
-fn snapshot(path: &str, index: u64) -> AppUrlSnapshot {
-    AppUrlSnapshot {
-        path: path.into(),
-        history_index: index,
-        entry_key: None,
-        can_go_back: index > 0,
-        can_go_forward: false,
-        policy: Default::default(),
+fn change(path: &str, index: u64, kind: AppUrlChangeKind) -> AppUrlChange {
+    AppUrlChange {
+        snapshot: AppUrlSnapshot {
+            path: path.into(),
+            history_index: index,
+            entry_key: None,
+            can_go_back: index > 0,
+            can_go_forward: false,
+            policy: Default::default(),
+        },
+        kind,
     }
 }
 #[test]
@@ -122,10 +125,14 @@ fn host_snapshots_are_authoritative_and_dropping_a_watch_releases_it() {
         let host = Host::default();
         let (tx, rx) = mpsc::unbounded();
         *host.changes.borrow_mut() = Some(rx);
-        tx.unbounded_send(Ok(snapshot("/e/one", 0))).unwrap();
+        tx.unbounded_send(Ok(change("/e/one", 0, AppUrlChangeKind::Current)))
+            .unwrap();
         let client = UrlClient::new(host.clone());
         let mut changes = client.watch();
-        assert_eq!(changes.next().await.unwrap().unwrap().path, "/e/one");
+        assert_eq!(
+            changes.next().await.unwrap().unwrap().snapshot.path,
+            "/e/one"
+        );
         client
             .navigate(AppUrlRequest::Push("/e/two".into()))
             .await
@@ -134,8 +141,9 @@ fn host_snapshots_are_authoritative_and_dropping_a_watch_releases_it() {
             futures::poll!(changes.next()).is_pending(),
             "no command echo"
         );
-        tx.unbounded_send(Ok(snapshot("/e/two", 1))).unwrap();
-        assert_eq!(changes.next().await.unwrap().unwrap().history_index, 1);
+        let pushed = change("/e/two", 1, AppUrlChangeKind::Push);
+        tx.unbounded_send(Ok(pushed.clone())).unwrap();
+        assert_eq!(changes.next().await.unwrap().unwrap(), pushed);
         *host.denied.borrow_mut() = true;
         assert!(matches!(
             client.navigate(AppUrlRequest::Go(-1)).await,
@@ -152,8 +160,12 @@ fn redirect_waits_for_host_resolution_and_stream_termination_is_observable() {
         let host = Host::default();
         let (tx, rx) = mpsc::unbounded();
         *host.changes.borrow_mut() = Some(rx);
-        tx.unbounded_send(Ok(snapshot("/settings/beta?x=1#anchor", 1)))
-            .unwrap();
+        tx.unbounded_send(Ok(change(
+            "/settings/beta?x=1#anchor",
+            1,
+            AppUrlChangeKind::Current,
+        )))
+        .unwrap();
         let client = UrlClient::new(host.clone());
         let mut changes = client.watch();
         assert!(futures::poll!(changes.next()).is_pending());
@@ -161,11 +173,15 @@ fn redirect_waits_for_host_resolution_and_stream_termination_is_observable() {
             *host.requests.borrow(),
             [AppUrlRequest::Replace("/settings/labs?x=1#anchor".into())]
         );
-        tx.unbounded_send(Ok(snapshot("/settings/labs?x=1#anchor", 1)))
-            .unwrap();
+        tx.unbounded_send(Ok(change(
+            "/settings/labs?x=1#anchor",
+            1,
+            AppUrlChangeKind::Replace,
+        )))
+        .unwrap();
         assert_eq!(
-            changes.next().await.unwrap().unwrap().path,
-            "/settings/labs?x=1#anchor"
+            changes.next().await.unwrap().unwrap(),
+            change("/settings/labs?x=1#anchor", 1, AppUrlChangeKind::Current)
         );
         tx.unbounded_send(Err(PlatformError::Closed)).unwrap();
         assert!(matches!(
@@ -181,6 +197,49 @@ fn redirect_waits_for_host_resolution_and_stream_termination_is_observable() {
             Err(ClientError::InvalidPayload(_))
         ));
     });
+}
+
+#[test]
+fn canonicalizing_a_diff_link_preserves_the_history_operation() {
+    use AppUrlChangeKind::{Push, Replace, Traverse};
+    block_on(async {
+        let host = Host::default();
+        let (tx, rx) = mpsc::unbounded();
+        *host.changes.borrow_mut() = Some(rx);
+        let mut changes = UrlClient::new(host.clone()).watch();
+        const ALIAS: &str = "/threads/env/thread?diff=true";
+        const CANONICAL: &str = "/env/thread?diff=true";
+        for kind in [Push, Traverse] {
+            tx.unbounded_send(Ok(change(ALIAS, 1, kind))).unwrap();
+            assert!(futures::poll!(changes.next()).is_pending());
+            assert_eq!(
+                host.requests.borrow_mut().pop(),
+                Some(AppUrlRequest::Replace(CANONICAL.into()))
+            );
+            tx.unbounded_send(Ok(change(CANONICAL, 1, Replace)))
+                .unwrap();
+            assert_eq!(
+                changes.next().await.unwrap().unwrap(),
+                change(CANONICAL, 1, kind)
+            );
+        }
+        let unrelated = change("/env/other?diff=true", 1, Replace);
+        tx.unbounded_send(Ok(change(ALIAS, 1, Push))).unwrap();
+        assert!(futures::poll!(changes.next()).is_pending());
+        tx.unbounded_send(Ok(unrelated.clone())).unwrap();
+        assert_eq!(changes.next().await.unwrap().unwrap(), unrelated);
+        let explicit = change(CANONICAL, 1, Replace);
+        tx.unbounded_send(Ok(explicit.clone())).unwrap();
+        assert_eq!(changes.next().await.unwrap().unwrap(), explicit);
+    });
+}
+
+#[test]
+fn a_legacy_snapshot_does_not_claim_a_fresh_push() {
+    let original = change("/env/thread?diff=true", 1, AppUrlChangeKind::Current);
+    let legacy = serde_json::to_value(&original.snapshot).unwrap();
+    let decoded: AppUrlChange = serde_json::from_value(legacy).unwrap();
+    assert_eq!(decoded, original);
 }
 #[test]
 fn absent_host_capabilities_remain_typed_failures() {

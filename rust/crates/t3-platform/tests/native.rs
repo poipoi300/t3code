@@ -1638,7 +1638,7 @@ async fn deleting_a_moved_aside_database_deletes_its_key_too() {
 
 #[tokio::test]
 async fn the_app_location_starts_at_the_launch_link_and_follows_opened_links_and_navigation() {
-    use t3_client::navigation::AppUrlRequest;
+    use t3_client::{navigation::AppUrlRequest, platform::AppUrlChangeKind};
     let dir = tempfile::tempdir().unwrap();
     let secrets = Arc::new(EphemeralSecretStore::default());
     let mut launched = config(dir.path(), &secrets);
@@ -1649,11 +1649,15 @@ async fn the_app_location_starts_at_the_launch_link_and_follows_opened_links_and
         Some("t3code-dev://new")
     );
     let mut locations = platform.app_url_changes();
-    assert_eq!(locations.next().await.unwrap().unwrap().path, "/new");
+    let initial = locations.next().await.unwrap().unwrap();
+    assert_eq!(initial.snapshot.path, "/new");
+    assert_eq!(initial.kind, AppUrlChangeKind::Current);
     let mut events = platform.events();
     platform
         .open_link("t3code://pair?pairingUrl=https%3A%2F%2Fhost.test%2Fpair%23token%3Dabc".into());
-    assert_eq!(locations.next().await.unwrap().unwrap().path, "/pair");
+    let opened = locations.next().await.unwrap().unwrap();
+    assert_eq!(opened.snapshot.path, "/pair");
+    assert_eq!(opened.kind, AppUrlChangeKind::Push);
     let Some(PlatformEvent::OpenedLink(link)) = events.next().await else {
         panic!("the link is announced");
     };
@@ -1669,8 +1673,9 @@ async fn the_app_location_starts_at_the_launch_link_and_follows_opened_links_and
         .await
         .unwrap();
     let back = locations.next().await.unwrap().unwrap();
-    assert_eq!(back.path, "/new");
-    assert!(back.can_go_forward && !back.can_go_back);
+    assert_eq!(back.snapshot.path, "/new");
+    assert_eq!(back.kind, AppUrlChangeKind::Traverse);
+    assert!(back.snapshot.can_go_forward && !back.snapshot.can_go_back);
 }
 
 const PROMPT_ROUTES: &[(&str, Option<&str>)] = &[
@@ -1690,7 +1695,7 @@ async fn native_prompt_routes_validate_cold_launch() {
         let platform = NativePlatform::open(launch).await.unwrap();
         let mut history = platform.app_url_changes();
         assert_eq!(
-            history.next().await.unwrap().unwrap().path,
+            history.next().await.unwrap().unwrap().snapshot.path,
             expected.unwrap_or("/")
         );
         assert_eq!(
@@ -1708,12 +1713,12 @@ async fn native_prompt_routes_validate_warm_delivery() {
         .await
         .unwrap();
     let mut history = platform.app_url_changes();
-    assert_eq!(history.next().await.unwrap().unwrap().path, "/");
+    assert_eq!(history.next().await.unwrap().unwrap().snapshot.path, "/");
     let mut events = platform.events();
     for &(link, expected) in PROMPT_ROUTES {
         platform.open_prompt_link(link.to_owned());
         if let Some(path) = expected {
-            assert_eq!(history.next().await.unwrap().unwrap().path, path);
+            assert_eq!(history.next().await.unwrap().unwrap().snapshot.path, path);
             assert!(matches!(
                 events.next().await,
                 Some(PlatformEvent::OpenedLink(_))
@@ -1744,6 +1749,7 @@ async fn a_cold_pairing_launch_exposes_only_the_stripped_address_and_pair_route(
             .await
             .unwrap()
             .unwrap()
+            .snapshot
             .path,
         "/pair"
     );

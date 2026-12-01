@@ -1,7 +1,7 @@
 //! Thin adapters from the shared navigation services to UI contracts.
 use crate::{
     i18n::Text,
-    state::url::{UrlClient, UrlRequest, UrlSnapshot},
+    state::url::{UrlChange, UrlClient, UrlRequest, UrlSnapshot},
 };
 use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::LocalBoxStream};
 use std::{cell::RefCell, rc::Rc};
@@ -35,11 +35,17 @@ fn error(error: t3_client::ClientError) -> Text {
 }
 impl<P: Platform + Clone + 'static> UrlClient for UrlBinding<P> {
     fn watch(&self) -> LocalBoxStream<'static, UrlSnapshot> {
+        self.watch_changes()
+            .map(|change| change.snapshot)
+            .boxed_local()
+    }
+
+    fn watch_changes(&self) -> LocalBoxStream<'static, UrlChange> {
         let failure = self.failure.clone();
         self.client
             .watch()
             .map(move |item| match item {
-                Ok(snapshot) => Some(snapshot),
+                Ok(change) => Some(change),
                 Err(cause) => {
                     *failure.borrow_mut() = Some(cause);
                     None

@@ -26,7 +26,10 @@ use crate::{
     runtime::{Rt, host::Choice, tasks::TaskOwner},
     state::{
         nav::navigator,
-        url::{Location, RoutePolicy, UrlClient, UrlRequest, UrlSnapshot, UrlState},
+        url::{
+            Location, RoutePolicy, UrlChange, UrlChangeKind, UrlClient, UrlRequest, UrlSnapshot,
+            UrlState,
+        },
     },
 };
 
@@ -46,9 +49,9 @@ const AT: &str = "2026-11-30T12:00:00.000Z";
 
 struct History {
     entries: Signal<(Vec<String>, usize)>,
-    updates: mpsc::UnboundedSender<UrlSnapshot>,
+    updates: mpsc::UnboundedSender<UrlChange>,
     keyed: bool,
-    receiver: RefCell<Option<mpsc::UnboundedReceiver<UrlSnapshot>>>,
+    receiver: RefCell<Option<mpsc::UnboundedReceiver<UrlChange>>>,
 }
 
 impl History {
@@ -76,33 +79,57 @@ impl History {
 
 impl UrlClient for History {
     fn watch(&self) -> LocalBoxStream<'static, UrlSnapshot> {
-        futures::stream::iter([self.snapshot()])
-            .chain(
-                self.receiver
-                    .borrow_mut()
-                    .take()
-                    .expect("one history observer"),
-            )
+        self.watch_changes()
+            .map(|change| change.snapshot)
             .boxed_local()
     }
 
+    fn watch_changes(&self) -> LocalBoxStream<'static, UrlChange> {
+        futures::stream::iter([UrlChange {
+            snapshot: self.snapshot(),
+            kind: UrlChangeKind::Current,
+        }])
+        .chain(
+            self.receiver
+                .borrow_mut()
+                .take()
+                .expect("one history observer"),
+        )
+        .boxed_local()
+    }
+
     fn navigate(&self, request: UrlRequest) -> LocalBoxFuture<'static, Result<(), Text>> {
-        self.entries.update(|(paths, index)| match request {
+        let (mut paths, mut index) = self.entries.get_untracked();
+        let kind = match request {
             UrlRequest::Go(delta) => {
-                *index = index
-                    .saturating_add_signed(delta as isize)
-                    .min(paths.len() - 1)
+                let next = isize::try_from(delta)
+                    .ok()
+                    .and_then(|delta| index.checked_add_signed(delta))
+                    .filter(|&next| next != index && next < paths.len());
+                let Some(next) = next else {
+                    return futures::future::ready(Ok(())).boxed_local();
+                };
+                index = next;
+                UrlChangeKind::Traverse
             }
             UrlRequest::Push(path) => {
-                paths.truncate(*index + 1);
+                paths.truncate(index + 1);
                 paths.push(path);
-                *index += 1;
+                index += 1;
+                UrlChangeKind::Push
             }
-            UrlRequest::Replace(path) => paths[*index] = path,
+            UrlRequest::Replace(path) => {
+                paths[index] = path;
+                UrlChangeKind::Replace
+            }
             other => panic!("unexpected history request {other:?}"),
-        });
+        };
+        self.entries.set((paths, index));
         self.updates
-            .unbounded_send(self.snapshot())
+            .unbounded_send(UrlChange {
+                snapshot: self.snapshot(),
+                kind,
+            })
             .expect("live history");
         futures::future::ready(Ok(())).boxed_local()
     }
@@ -235,6 +262,8 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     let lazy_test = server.clone();
     let finish_file = stored(None);
     let deep_link = history.clone();
+    let host_forward = history.clone();
+    let host_replace = history.clone();
     let missing_link = history.clone();
     let host = crate::screens::panel::workspace_panel_host();
     let jump = server.clone();
@@ -269,6 +298,15 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             }))
             .child(control("p03-fresh-link", move || {
                 drop(deep_link.navigate(UrlRequest::Push(DIFF.into())));
+            }))
+            .child(control("p03-host-forward", move || {
+                drop(host_forward.navigate(UrlRequest::Go(1)));
+            }))
+            .child(control("p03-host-replace", move || {
+                drop(host_replace.navigate(UrlRequest::Replace(DIFF.into())));
+            }))
+            .child(control("p03-noop-go", move || {
+                url.get().expect("mounted history").request(UrlRequest::Go(1));
             }))
             .child(control("p03-fresh-missing", move || {
                 drop(missing_link.navigate(UrlRequest::Push(MISSING.into())));
@@ -554,15 +592,66 @@ fn p03_forward_to_an_unvisited_marked_entry_preserves_live_panel_state() {
         app.press("id:p03-forward")
             .expect("traverse to the old marked entry");
         assert_history(&mut app, 1, &[BASE, DIFF]);
-        assert!(app.settle());
-        assert_eq!(app.screen().matches(SCOPE), Ok(false));
-        assert!(
-            app.screen()
-                .accessibility_state("role:tab[Files]")
-                .expect("Files tab")
-                .selected
-        );
+        assert_files_stays_selected(&mut app);
     }
+}
+
+fn assert_files_stays_selected(app: &mut Headless) {
+    assert!(app.settle());
+    assert_eq!(app.screen().matches(SCOPE), Ok(false));
+    assert!(
+        app.screen()
+            .accessibility_state("role:tab[Files]")
+            .expect("Files tab")
+            .selected
+    );
+}
+
+#[test]
+fn p03_r2_probe_host_browser_forward_keyed_unvisited_must_not_reopen_diff() {
+    let mut app = start_fixture(&[BASE, DIFF], 0, true, false, false, 900.0);
+    show_files(&mut app);
+    app.press("id:p03-host-forward").expect("host Forward");
+    assert_history(&mut app, 1, &[BASE, DIFF]);
+    assert_files_stays_selected(&mut app);
+}
+
+#[test]
+fn p03_r2_probe_host_browser_forward_keyless_must_not_reopen_diff() {
+    let mut app = start_fixture(&[BASE, DIFF], 0, false, false, false, 900.0);
+    show_files(&mut app);
+    app.press("id:p03-forward").expect("visit the marked entry");
+    assert_history(&mut app, 1, &[BASE, DIFF]);
+    assert_files_stays_selected(&mut app);
+    app.press("id:p03-back").expect("return to the plain entry");
+    assert_history(&mut app, 0, &[BASE, DIFF]);
+    app.press("id:p03-host-forward").expect("host Forward");
+    assert_history(&mut app, 1, &[BASE, DIFF]);
+    assert_files_stays_selected(&mut app);
+}
+
+#[test]
+fn p03_r2_probe_noop_go_does_not_swallow_fresh_push() {
+    let mut app = start_fixture(&[BASE], 0, true, false, false, 900.0);
+    show_files(&mut app);
+    app.press("id:p03-noop-go")
+        .expect("request Go past the tip");
+    assert_history(&mut app, 0, &[BASE]);
+    assert!(app.settle());
+    app.press("id:p03-fresh-link")
+        .expect("host pushes the marked link");
+    assert_history(&mut app, 1, &[BASE, DIFF]);
+    app.wait_for(SCOPE).expect("fresh marked link opens Diff");
+}
+
+#[test]
+fn p03_a_marked_replace_preserves_live_panel_state() {
+    let mut app = start(BASE, false);
+    show_files(&mut app);
+    app.press("id:p03-host-replace")
+        .expect("replace the address");
+    assert_history(&mut app, 0, &[DIFF]);
+    assert_files_stays_selected(&mut app);
 }
 
 #[test]

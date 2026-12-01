@@ -4,6 +4,26 @@ use serde::{Deserialize, Serialize};
 use std::{cell::Cell, collections::BTreeMap, rc::Rc};
 use t3_contracts::base_schemas::EnvironmentId;
 pub type HostFuture<'a, T> = LocalBoxFuture<'a, Result<T, PlatformError>>;
+
+/// How the host reached the location in a history notification.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AppUrlChangeKind {
+    /// The initial subscription value or an update to route policy.
+    #[default]
+    Current,
+    Push,
+    Replace,
+    Traverse,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppUrlChange {
+    #[serde(flatten)]
+    pub snapshot: crate::navigation::AppUrlSnapshot,
+    #[serde(default)]
+    pub kind: AppUrlChangeKind,
+}
+
 #[derive(Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PlatformError {
     #[error("unsupported host capability")]
@@ -499,9 +519,7 @@ pub trait Platform: Storage {
         async { Err(PlatformError::Unsupported("app URL".into())) }.boxed_local()
     }
     /// Current first, then resolved history/claimed-link changes. Drop releases host listeners.
-    fn app_url_changes(
-        &self,
-    ) -> LocalBoxStream<'static, Result<crate::navigation::AppUrlSnapshot, PlatformError>> {
+    fn app_url_changes(&self) -> LocalBoxStream<'static, Result<AppUrlChange, PlatformError>> {
         futures::stream::once(async { Err(PlatformError::Unsupported("app URL history".into())) })
             .boxed_local()
     }

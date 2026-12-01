@@ -13,32 +13,38 @@ use t3_ui::{
     i18n::Text,
     state::{
         nav::{Navigator, Route, SettingsPage},
-        url::{self, Location, RoutePolicy, UrlClient, UrlRequest, UrlSnapshot, UrlState},
+        url::{
+            self, Location, RoutePolicy, UrlChange, UrlChangeKind, UrlClient, UrlRequest,
+            UrlSnapshot, UrlState,
+        },
     },
     theme,
 };
 
 use crate::support::{DESKTOP, PHONE};
 
-fn snapshot(path: &str, index: u64) -> UrlSnapshot {
-    UrlSnapshot {
-        path: path.into(),
-        history_index: index,
-        entry_key: None,
-        can_go_back: index > 0,
-        can_go_forward: false,
-        policy: Some(RoutePolicy {
-            authenticated_or_hosted: true,
-            ..Default::default()
-        }),
+fn change(path: &str, index: u64, kind: UrlChangeKind) -> UrlChange {
+    UrlChange {
+        snapshot: UrlSnapshot {
+            path: path.into(),
+            history_index: index,
+            entry_key: None,
+            can_go_back: index > 0,
+            can_go_forward: false,
+            policy: Some(RoutePolicy {
+                authenticated_or_hosted: true,
+                ..Default::default()
+            }),
+        },
+        kind,
     }
 }
 
 struct TestUrls {
     initial: String,
     reject: bool,
-    updates: mpsc::UnboundedSender<UrlSnapshot>,
-    receiver: RefCell<Option<mpsc::UnboundedReceiver<UrlSnapshot>>>,
+    updates: mpsc::UnboundedSender<UrlChange>,
+    receiver: RefCell<Option<mpsc::UnboundedReceiver<UrlChange>>>,
     requests: Signal<Vec<UrlRequest>>,
 }
 
@@ -48,7 +54,13 @@ impl UrlClient for TestUrls {
             .then(|| Text::content("URL history permission denied"))
     }
     fn watch(&self) -> LocalBoxStream<'static, UrlSnapshot> {
-        futures::stream::once(futures::future::ready(snapshot(&self.initial, 0)))
+        self.watch_changes()
+            .map(|change| change.snapshot)
+            .boxed_local()
+    }
+
+    fn watch_changes(&self) -> LocalBoxStream<'static, UrlChange> {
+        futures::stream::iter([change(&self.initial, 0, UrlChangeKind::Current)])
             .chain(self.receiver.borrow_mut().take().expect("one URL lease"))
             .boxed_local()
     }
@@ -61,9 +73,14 @@ impl UrlClient for TestUrls {
                 .boxed_local();
         }
         // A host acknowledgement, never a direct change to the navigator under test.
-        if let UrlRequest::Push(path) | UrlRequest::Replace(path) = request {
+        let update = match request {
+            UrlRequest::Push(path) => Some(change(&path, 1, UrlChangeKind::Push)),
+            UrlRequest::Replace(path) => Some(change(&path, 1, UrlChangeKind::Replace)),
+            _ => None,
+        };
+        if let Some(update) = update {
             self.updates
-                .unbounded_send(snapshot(&path, 1))
+                .unbounded_send(update)
                 .expect("live host stream");
         }
         futures::future::ready(Ok(())).boxed_local()
@@ -104,8 +121,12 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             nsh_base::button()
                 .accessibility_label(Some("Warm Settings link".into()))
                 .on_press(move || {
-                    host.unbounded_send(snapshot("/settings/appearance?machine=env#colors", 2))
-                        .expect("live host");
+                    host.unbounded_send(change(
+                        "/settings/appearance?machine=env#colors",
+                        2,
+                        UrlChangeKind::Push,
+                    ))
+                    .expect("live host");
                 })
                 .child(text("Warm Settings link")),
         )

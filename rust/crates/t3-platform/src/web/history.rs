@@ -6,7 +6,7 @@ use futures::{StreamExt, channel::mpsc, channel::oneshot, stream::LocalBoxStream
 use std::{cell::RefCell, rc::Rc};
 use t3_client::{
     navigation::{AppUrlRequest, AppUrlSnapshot, CloseModal, RoutePolicy},
-    platform::PlatformError,
+    platform::{AppUrlChange, AppUrlChangeKind, PlatformError},
 };
 use wasm_bindgen::JsValue;
 use web_sys::Window;
@@ -35,7 +35,7 @@ struct State {
     /// The furthest entry this tab knows is ahead of the first (pushed or traversed to).
     forward_limit: u64,
     policy: Option<RoutePolicy>,
-    listeners: Vec<mpsc::UnboundedSender<Result<AppUrlSnapshot, PlatformError>>>,
+    listeners: Vec<mpsc::UnboundedSender<Result<AppUrlChange, PlatformError>>>,
     traversal: Option<oneshot::Sender<()>>,
 }
 
@@ -84,11 +84,14 @@ fn snapshot(window: &Window, state: &State) -> AppUrlSnapshot {
     }
 }
 
-fn notify(window: &Window, state: &mut State) {
-    let current = snapshot(window, state);
+fn notify(window: &Window, state: &mut State, kind: AppUrlChangeKind) {
+    let change = AppUrlChange {
+        snapshot: snapshot(window, state),
+        kind,
+    };
     state
         .listeners
-        .retain(|listener| listener.unbounded_send(Ok(current.clone())).is_ok());
+        .retain(|listener| listener.unbounded_send(Ok(change.clone())).is_ok());
 }
 
 impl BrowserHistory {
@@ -125,7 +128,7 @@ impl BrowserHistory {
             let mut state = shared.borrow_mut();
             let reached = index(&observed);
             state.forward_limit = state.forward_limit.max(reached);
-            notify(&observed, &mut state);
+            notify(&observed, &mut state, AppUrlChangeKind::Traverse);
             if let Some(traversal) = state.traversal.take() {
                 let _ = traversal.send(());
             }
@@ -137,10 +140,13 @@ impl BrowserHistory {
         self.window.location().href().ok()
     }
 
-    pub(crate) fn changes(&self) -> LocalBoxStream<'static, Result<AppUrlSnapshot, PlatformError>> {
+    pub(crate) fn changes(&self) -> LocalBoxStream<'static, Result<AppUrlChange, PlatformError>> {
         let (sender, receiver) = mpsc::unbounded();
         let mut state = self.state.borrow_mut();
-        let _ = sender.unbounded_send(Ok(snapshot(&self.window, &state)));
+        let _ = sender.unbounded_send(Ok(AppUrlChange {
+            snapshot: snapshot(&self.window, &state),
+            kind: AppUrlChangeKind::Current,
+        }));
         state.listeners.push(sender);
         receiver.boxed_local()
     }
@@ -149,7 +155,7 @@ impl BrowserHistory {
         let mut state = self.state.borrow_mut();
         if state.policy != Some(policy) {
             state.policy = Some(policy);
-            notify(&self.window, &mut state);
+            notify(&self.window, &mut state, AppUrlChangeKind::Current);
         }
     }
 
@@ -165,23 +171,24 @@ impl BrowserHistory {
         }
         .map_err(history_error)?;
         let mut state = self.state.borrow_mut();
-        if push {
+        let kind = if push {
             // A push discards the entries that were ahead.
             state.forward_limit = next;
-        }
-        notify(&self.window, &mut state);
+            AppUrlChangeKind::Push
+        } else {
+            AppUrlChangeKind::Replace
+        };
+        notify(&self.window, &mut state, kind);
         Ok(())
     }
 
     /// Traverses and settles when the browser reports the new entry; out of range does nothing.
     async fn go(&self, delta: i64) -> Result<(), PlatformError> {
-        let target = index(&self.window) as i64 + delta;
         let limit = self.state.borrow().forward_limit as i64;
-        if delta == 0 || !(0..=limit).contains(&target) {
+        let target = (index(&self.window) as i64).checked_add(delta);
+        if delta == 0 || !target.is_some_and(|target| (0..=limit).contains(&target)) {
             return Ok(());
         }
-        let (sender, receiver) = oneshot::channel();
-        self.state.borrow_mut().traversal = Some(sender);
         let delta =
             i32::try_from(delta).map_err(|_| PlatformError::InvalidData("history step".into()))?;
         self.window
@@ -189,6 +196,8 @@ impl BrowserHistory {
             .map_err(history_error)?
             .go_with_delta(delta)
             .map_err(history_error)?;
+        let (sender, receiver) = oneshot::channel();
+        self.state.borrow_mut().traversal = Some(sender);
         receiver.await.map_err(|_| PlatformError::Cancelled)
     }
 

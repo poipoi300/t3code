@@ -1,6 +1,6 @@
 //! Port of apps/web/src/router.ts, threadRoutes.ts, navigationHistory.ts and sidebar/mainAppLocation.ts.
 
-use std::{collections::BTreeMap, rc::Rc};
+use std::rc::Rc;
 
 use futures::{StreamExt, channel::mpsc, future::LocalBoxFuture, stream::LocalBoxStream};
 use nsh_core::prelude::*;
@@ -16,11 +16,21 @@ pub use t3_client::navigation::{
     MainAppLocation, RoutePolicy, app_path, is_app_modal_page, is_sidebar_utility_page, parse,
     path_for,
 };
+pub use t3_client::platform::{AppUrlChange as UrlChange, AppUrlChangeKind as UrlChangeKind};
 
 /// Adapter for the client/platform URL service requested in ui-sh-routes.md. Its current-first
 /// stream merges address changes and claimed native links; dropping it releases the listener.
 pub trait UrlClient {
     fn watch(&self) -> LocalBoxStream<'static, UrlSnapshot>;
+    /// Location-only adapters can publish snapshots without claiming a fresh push.
+    fn watch_changes(&self) -> LocalBoxStream<'static, UrlChange> {
+        self.watch()
+            .map(|snapshot| UrlChange {
+                snapshot,
+                kind: UrlChangeKind::Current,
+            })
+            .boxed_local()
+    }
     fn navigate(&self, request: UrlRequest) -> LocalBoxFuture<'static, Result<(), Text>>;
     fn stream_error(&self) -> Option<Text> {
         None
@@ -34,16 +44,16 @@ pub trait UrlClient {
 pub(crate) struct UrlHistory {
     pub(crate) location: Location,
     client: Rc<dyn UrlClient>,
-    changes: LocalBoxStream<'static, UrlSnapshot>,
+    changes: LocalBoxStream<'static, UrlChange>,
 }
 
 impl UrlHistory {
     pub(crate) async fn read(client: Rc<dyn UrlClient>) -> Result<Option<Self>, Text> {
-        let mut changes = client.watch();
+        let mut changes = client.watch_changes();
         let Some(first) = changes.next().await else {
             return client.boot_error().map_or(Ok(None), Err);
         };
-        let location = Location::resolve(&first.path, first.policy);
+        let location = Location::resolve(&first.snapshot.path, first.snapshot.policy);
         let changes = futures::stream::iter([first]).chain(changes).boxed_local();
         Ok(Some(Self {
             location,
@@ -77,7 +87,7 @@ pub struct UrlState {
 
 impl UrlState {
     pub fn install(location: Location, navigator: Navigator, client: Rc<dyn UrlClient>) -> Self {
-        let changes = client.watch();
+        let changes = client.watch_changes();
         Self::install_stream(location, navigator, client, changes)
     }
 
@@ -85,7 +95,7 @@ impl UrlState {
         location: Location,
         navigator: Navigator,
         client: Rc<dyn UrlClient>,
-        mut changes: LocalBoxStream<'static, UrlSnapshot>,
+        mut changes: LocalBoxStream<'static, UrlChange>,
     ) -> Self {
         let (requests, mut receiver) = mpsc::unbounded();
         let state = Self {
@@ -103,7 +113,6 @@ impl UrlState {
             fresh_diff: signal(None),
         };
         let observer = client.clone();
-        let traversal = stored(None::<u64>);
         crate::runtime::tasks::watch(async move {
             while let Some(request) = receiver.next().await {
                 if !state.available.get_untracked() {
@@ -114,21 +123,7 @@ impl UrlState {
                     UrlRequest::Push(path) | UrlRequest::Replace(path) => Some(parse(path)),
                     _ => None,
                 };
-                let destination = match &request {
-                    UrlRequest::Go(delta)
-                    | UrlRequest::CloseModal(CloseModal::GoThenPush { delta, .. }) => state
-                        .history_index
-                        .get_untracked()
-                        .checked_add_signed(*delta),
-                    _ => None,
-                };
-                if destination.is_some() {
-                    traversal.replace(destination);
-                }
                 if let Err(error) = client.navigate(request).await {
-                    if traversal.get() == destination {
-                        traversal.replace(None);
-                    }
                     state.error.set(Some(error));
                     if requested_route.as_ref() == Some(&navigator.top()) {
                         let location = state.location.get_untracked();
@@ -138,9 +133,11 @@ impl UrlState {
             }
         });
         crate::runtime::tasks::watch(async move {
-            let mut visited = BTreeMap::new();
-            let mut previous: Option<UrlSnapshot> = None;
-            while let Some(change) = changes.next().await {
+            while let Some(UrlChange {
+                snapshot: change,
+                kind,
+            }) = changes.next().await
+            {
                 let location = Location::resolve(&change.path, change.policy);
                 if location.href() != change.path {
                     state.request(UrlRequest::Replace(location.href()));
@@ -150,38 +147,19 @@ impl UrlState {
                     .tracker
                     .with(|tracker| tracker.record(&location, change.history_index));
                 let identity = change.entry_identity();
-                let moved = previous
-                    .as_ref()
-                    .is_some_and(|old| old.history_index != change.history_index);
-                let traversed = moved && traversal.replace(None) == Some(change.history_index);
-                let new_entry = previous.as_ref().is_some_and(|previous| {
-                    // A forward step requested through this app is a traversal even when the
-                    // host supplies no entry key. An unsolicited push may reuse its index.
-                    !traversed
-                        && change.history_index > previous.history_index
-                        && !change.can_go_forward
-                        && change
-                            .entry_key
-                            .as_ref()
-                            .is_none_or(|key| visited.get(&change.history_index) != Some(key))
-                });
-                if new_entry {
-                    visited.retain(|&index, _| index < change.history_index);
-                }
-                if let Some(key) = &change.entry_key {
-                    visited.insert(change.history_index, key.clone());
-                }
                 let marked = match &location.route {
-                    Route::Thread(key) if new_entry && location.thread_diff_open() => {
+                    Route::Thread(key)
+                        if kind == UrlChangeKind::Push && location.thread_diff_open() =>
+                    {
                         Some(key.clone())
                     }
                     _ => None,
                 };
                 batch(|| {
-                    if new_entry
-                        || previous
-                            .as_ref()
-                            .is_some_and(|old| old.entry_identity() != identity)
+                    if kind != UrlChangeKind::Current
+                        || state
+                            .history_entry
+                            .with_untracked(|entry| entry.as_ref() != Some(&identity))
                         || !location.thread_diff_open()
                     {
                         state.fresh_diff.set(marked);
@@ -192,7 +170,6 @@ impl UrlState {
                     state.can_go_forward.set(change.can_go_forward);
                     state.accept(location, navigator);
                 });
-                previous = Some(change);
             }
             batch(|| {
                 if state.history_entry.get_untracked().is_none() {

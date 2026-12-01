@@ -402,7 +402,7 @@ impl Platform for WebPlatform {
     }
     fn app_url_changes(
         &self,
-    ) -> LocalBoxStream<'static, Result<t3_client::navigation::AppUrlSnapshot, PlatformError>> {
+    ) -> LocalBoxStream<'static, Result<t3_client::platform::AppUrlChange, PlatformError>> {
         self.inner.history.changes()
     }
     fn navigate_app_url(

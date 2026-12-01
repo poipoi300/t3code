@@ -4,10 +4,10 @@
 use futures::{StreamExt, channel::mpsc, stream::LocalBoxStream};
 use t3_client::{
     navigation::{AppUrlRequest, AppUrlSnapshot, CloseModal, RoutePolicy},
-    platform::PlatformError,
+    platform::{AppUrlChange, AppUrlChangeKind, PlatformError},
 };
 
-type Listener = mpsc::UnboundedSender<Result<AppUrlSnapshot, PlatformError>>;
+type Listener = mpsc::UnboundedSender<Result<AppUrlChange, PlatformError>>;
 
 pub(crate) struct MemoryHistory {
     entries: Vec<String>,
@@ -31,7 +31,7 @@ impl MemoryHistory {
         }
     }
 
-    pub(crate) fn snapshot(&self) -> AppUrlSnapshot {
+    fn snapshot(&self) -> AppUrlSnapshot {
         AppUrlSnapshot {
             path: self.entries[self.index].clone(),
             history_index: self.index as u64,
@@ -45,23 +45,29 @@ impl MemoryHistory {
     /// The current location first, then every change, until the stream is dropped.
     pub(crate) fn changes(
         &mut self,
-    ) -> LocalBoxStream<'static, Result<AppUrlSnapshot, PlatformError>> {
+    ) -> LocalBoxStream<'static, Result<AppUrlChange, PlatformError>> {
         let (sender, receiver) = mpsc::unbounded();
-        let _ = sender.unbounded_send(Ok(self.snapshot()));
+        let _ = sender.unbounded_send(Ok(AppUrlChange {
+            snapshot: self.snapshot(),
+            kind: AppUrlChangeKind::Current,
+        }));
         self.listeners.push(sender);
         receiver.boxed_local()
     }
 
-    fn notify(&mut self) {
-        let snapshot = self.snapshot();
+    fn notify(&mut self, kind: AppUrlChangeKind) {
+        let change = AppUrlChange {
+            snapshot: self.snapshot(),
+            kind,
+        };
         self.listeners
-            .retain(|listener| listener.unbounded_send(Ok(snapshot.clone())).is_ok());
+            .retain(|listener| listener.unbounded_send(Ok(change.clone())).is_ok());
     }
 
     pub(crate) fn set_policy(&mut self, policy: RoutePolicy) {
         if self.policy != Some(policy) {
             self.policy = Some(policy);
-            self.notify();
+            self.notify(AppUrlChangeKind::Current);
         }
     }
 
@@ -73,7 +79,7 @@ impl MemoryHistory {
         self.entries.push(href);
         self.entry_keys.push(key);
         self.index += 1;
-        self.notify();
+        self.notify(AppUrlChangeKind::Push);
     }
 
     fn allocate_key(&mut self) -> u64 {
@@ -87,10 +93,12 @@ impl MemoryHistory {
 
     fn go(&mut self, delta: i64) {
         // Out of range does nothing, as `history.go` does.
-        let target = self.index as i64 + delta;
-        if delta != 0 && (0..self.entries.len() as i64).contains(&target) {
+        if delta != 0
+            && let Some(target) = (self.index as i64).checked_add(delta)
+            && (0..self.entries.len() as i64).contains(&target)
+        {
             self.index = target as usize;
-            self.notify();
+            self.notify(AppUrlChangeKind::Traverse);
         }
     }
 
@@ -103,7 +111,7 @@ impl MemoryHistory {
                 let key = self.allocate_key();
                 self.entries[self.index] = href;
                 self.entry_keys[self.index] = key;
-                self.notify();
+                self.notify(AppUrlChangeKind::Replace);
             }
             AppUrlRequest::Go(delta) => self.go(delta),
             AppUrlRequest::CloseModal(CloseModal::GoThenPush { delta, href }) => {
@@ -127,18 +135,11 @@ mod tests {
 
     #[test]
     fn back_forward_and_a_push_that_prunes_forward_entries() {
+        use AppUrlChangeKind::{Current, Push, Replace, Traverse};
         let mut history = MemoryHistory::new(None);
         let mut changes = history.changes();
-        assert_eq!(
-            changes
-                .next()
-                .now_or_never()
-                .flatten()
-                .unwrap()
-                .unwrap()
-                .path,
-            "/"
-        );
+        let first = changes.next().now_or_never().flatten().unwrap().unwrap();
+        assert_eq!((first.snapshot.path.as_str(), first.kind), ("/", Current));
         history.apply(AppUrlRequest::Push("/settings".into()));
         history.apply(AppUrlRequest::Push("/usage".into()));
         history.apply(AppUrlRequest::Go(-2));
@@ -155,6 +156,7 @@ mod tests {
             ("/settings".into(), true, true),
             "out of range does nothing"
         );
+        history.apply(AppUrlRequest::Go(i64::MAX));
         history.apply(AppUrlRequest::Go(-1));
         history.apply(AppUrlRequest::Push("/archived".into()));
         assert_eq!(history.snapshot().history_index, settings.history_index);
@@ -169,20 +171,25 @@ mod tests {
         assert_eq!(history.snapshot().history_index, 1);
         assert_ne!(history.snapshot().entry_key, pushed_key);
         let seen: Vec<_> = std::iter::from_fn(|| changes.next().now_or_never().flatten())
-            .map(|snapshot| snapshot.unwrap().path)
+            .map(|change| {
+                let change = change.unwrap();
+                (change.snapshot.path, change.kind)
+            })
             .collect();
         assert_eq!(
-            seen,
+            seen.iter()
+                .map(|(path, kind)| (path.as_str(), *kind))
+                .collect::<Vec<_>>(),
             [
-                "/settings",
-                "/usage",
-                "/",
-                "/settings",
-                "/",
-                "/settings",
-                "/",
-                "/archived",
-                "/archived?x=1"
+                ("/settings", Push),
+                ("/usage", Push),
+                ("/", Traverse),
+                ("/settings", Traverse),
+                ("/", Traverse),
+                ("/settings", Traverse),
+                ("/", Traverse),
+                ("/archived", Push),
+                ("/archived?x=1", Replace),
             ]
         );
     }
@@ -192,10 +199,18 @@ mod tests {
         let mut history = MemoryHistory::new(Some("/e/env/t/thread".into()));
         history.apply(AppUrlRequest::Push("/settings".into()));
         history.apply(AppUrlRequest::Push("/settings/keybindings".into()));
+        let mut changes = history.changes();
+        let first = changes.next().now_or_never().flatten().unwrap().unwrap();
+        assert_eq!(first.kind, AppUrlChangeKind::Current);
         history.apply(AppUrlRequest::CloseModal(CloseModal::GoThenPush {
             delta: -2,
             href: "/".into(),
         }));
+        let traversed = changes.next().now_or_never().flatten().unwrap().unwrap();
+        assert_eq!(traversed.kind, AppUrlChangeKind::Traverse);
+        assert_eq!(traversed.snapshot.path, "/e/env/t/thread");
+        let pushed = changes.next().now_or_never().flatten().unwrap().unwrap();
+        assert_eq!(pushed.kind, AppUrlChangeKind::Push);
         assert_eq!(path(&history), ("/".into(), true, false));
         history.apply(AppUrlRequest::Go(-1));
         assert_eq!(history.snapshot().path, "/e/env/t/thread");
@@ -205,17 +220,13 @@ mod tests {
         };
         let mut changes = history.changes();
         let first = changes.next().now_or_never().flatten().unwrap().unwrap();
-        assert_eq!(first.policy, None, "unknown until the client publishes one");
-        history.set_policy(policy);
         assert_eq!(
-            changes
-                .next()
-                .now_or_never()
-                .flatten()
-                .unwrap()
-                .unwrap()
-                .policy,
-            Some(policy)
+            first.snapshot.policy, None,
+            "unknown until the client publishes one"
         );
+        history.set_policy(policy);
+        let update = changes.next().now_or_never().flatten().unwrap().unwrap();
+        assert_eq!(update.kind, AppUrlChangeKind::Current);
+        assert_eq!(update.snapshot.policy, Some(policy));
     }
 }
