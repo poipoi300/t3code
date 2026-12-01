@@ -69,8 +69,6 @@ pub struct WorktreeSetupContext {
     tasks: TaskOwner,
     progress: Option<Signal<WorktreeSetupView>>,
     terminal_focus: Option<TerminalFocusRequest>,
-    /// ChatView passes `onWorktreeSetupWorkLocally` only while the thread is a local draft.
-    pub work_locally: Option<Rc<dyn Fn()>>,
 }
 
 impl WorktreeSetupContext {
@@ -88,7 +86,6 @@ impl WorktreeSetupContext {
             tasks: TaskOwner::here(),
             progress: None,
             terminal_focus: use_context::<TerminalFocusRequest>(),
-            work_locally: None,
         }
     }
 
@@ -132,20 +129,19 @@ pub fn worktree_setup_timeline_row(
         );
         let context = context.clone();
         Some(untracked(move || {
-            worktree_setup_card(setup, context, shown).into_element()
+            timeline_card(setup, context, shown).into_element()
         }))
     })
 }
 
 /// Port of WorktreeSetupCard.tsx WorktreeSetupCard, with the row's callbacks resolved as
 /// WorktreeSetupTimelineRow resolves them.
-fn worktree_setup_card(
+fn timeline_card(
     row: WorktreeSetupRow,
     context: WorktreeSetupContext,
     shown: WorktreeSetupView,
 ) -> impl IntoElement {
     let snapshot = row.snapshot.clone();
-    let running = snapshot.phase == WorktreeSetupPhase::Running;
     let setup_stage = snapshot
         .stages
         .iter()
@@ -161,17 +157,66 @@ fn worktree_setup_card(
         .clone()
         .zip(terminal_id)
         .filter(|_| snapshot.thread_id == context.key.thread);
-    let show_terminal = open_terminal.is_some()
-        && setup_stage
-            .as_ref()
-            .is_some_and(|stage| stage.status != WorktreeSetupStageStatus::Pending);
-    let cancel =
-        (!row.embedded && shown.can_cancel() && shown.snapshot.as_ref() == Some(&snapshot))
-            .then(|| context.client.clone())
-            .flatten();
-    let work_locally = (!row.embedded && running)
-        .then(|| context.work_locally.clone())
-        .flatten();
+    let terminal = open_terminal
+        .filter(|_| {
+            setup_stage.is_some_and(|stage| stage.status != WorktreeSetupStageStatus::Pending)
+        })
+        .map(|(client, terminal)| {
+            let key = context.key.clone();
+            let snapshot = snapshot.clone();
+            let focus = context.terminal_focus;
+            Rc::new(move || {
+                if client.0.open_terminal(&key, &snapshot, &terminal)
+                    && let Some(focus) = &focus
+                {
+                    focus.request(&key, &terminal);
+                }
+            }) as Rc<dyn Fn()>
+        });
+    let cancel = context
+        .client
+        .filter(|_| {
+            !row.embedded && shown.can_cancel() && shown.snapshot.as_ref() == Some(&snapshot)
+        })
+        .map(|client| {
+            let key = context.key;
+            let tasks = context.tasks;
+            Rc::new(move || {
+                let cancelled = client.0.cancel(&key, &shown);
+                tasks.spawn(async move {
+                    let _ = cancelled.await;
+                });
+            }) as Rc<dyn Fn()>
+        });
+    worktree_setup_card(
+        row,
+        context.details,
+        SetupActions {
+            cancel,
+            terminal,
+            work_locally: None,
+        },
+    )
+}
+
+#[derive(Default)]
+pub(crate) struct SetupActions {
+    pub cancel: Option<Rc<dyn Fn()>>,
+    pub terminal: Option<Rc<dyn Fn()>>,
+    pub work_locally: Option<Rc<dyn Fn()>>,
+}
+
+pub(crate) fn worktree_setup_card(
+    row: WorktreeSetupRow,
+    details: Signal<BTreeSet<String>>,
+    callbacks: SetupActions,
+) -> impl IntoElement {
+    let snapshot = row.snapshot;
+    let running = snapshot.phase == WorktreeSetupPhase::Running;
+    let setup_stage = snapshot
+        .stages
+        .iter()
+        .find(|stage| stage.id == WorktreeSetupStageId::SetupScript);
     let collapsed = row.embedded && !running;
     let show_header = !row.embedded && !running && snapshot.phase != WorktreeSetupPhase::Done;
     let show_tail = setup_stage.as_ref().is_some_and(|stage| {
@@ -184,7 +229,6 @@ fn worktree_setup_card(
         set_interval(Duration::from_secs(1), move || now.set(unix_ms()));
         now
     });
-    let details = context.details;
     let id = row.id.clone();
     let details_open = computed(move || details.with(|open| open.contains(&id)));
 
@@ -225,8 +269,6 @@ fn worktree_setup_card(
             })
         },
     );
-    let tasks = context.tasks;
-    let key = context.key.clone();
     let mut actions = view()
         // ml-[calc(--spacing(6)+2px-(--spacing(2)-1px))] at the 4px spacing unit.
         .app_class(tw("mt-0.5 ml-[19px] flex flex-wrap items-center gap-0.5"))
@@ -242,55 +284,23 @@ fn worktree_setup_card(
                 .child(text(t("Details"))),
             "h-6 justify-center rounded-md px-2 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-2",
         ));
-    if show_terminal && let Some((client, terminal)) = open_terminal {
-        let (key, setup) = (key.clone(), snapshot.clone());
-        let focus = context.terminal_focus;
-        actions = actions.child(button(
-            ButtonContent::IconLabel {
-                icon: Icon::Terminal,
-                label: t("Open terminal"),
-            },
-            ButtonVariant::GhostMuted,
-            ButtonSize::Xs,
-            || false,
-            move || {
-                if client.0.open_terminal(&key, &setup, &terminal)
-                    && let Some(focus) = &focus
-                {
-                    focus.request(&key, &terminal);
-                }
-            },
-        ));
-    }
-    if let Some(work_locally) = work_locally {
-        actions = actions.child(button(
-            ButtonContent::IconLabel {
-                icon: Icon::Laptop,
-                label: t("Work locally"),
-            },
-            ButtonVariant::GhostMuted,
-            ButtonSize::Xs,
-            || false,
-            move || work_locally(),
-        ));
-    }
-    if running && let Some(client) = cancel {
-        actions = actions.child(button(
-            ButtonContent::IconLabel {
-                icon: Icon::X,
-                label: t("Cancel"),
-            },
-            ButtonVariant::GhostMuted,
-            ButtonSize::Xs,
-            || false,
-            move || {
-                // ChatView's `void cancelWorktreeSetup()`: the web reports no failure here.
-                let cancelled = client.0.cancel(&key, &shown);
-                tasks.spawn(async move {
-                    let _ = cancelled.await;
-                });
-            },
-        ));
+    for (icon, label, callback) in [
+        (Icon::Terminal, "Open terminal", callbacks.terminal),
+        (Icon::Laptop, "Work locally", callbacks.work_locally),
+        (Icon::X, "Cancel", callbacks.cancel),
+    ] {
+        if let Some(callback) = callback {
+            actions = actions.child(button(
+                ButtonContent::IconLabel {
+                    icon,
+                    label: t(label),
+                },
+                ButtonVariant::GhostMuted,
+                ButtonSize::Xs,
+                || false,
+                move || callback(),
+            ));
+        }
     }
 
     let failure = (snapshot.phase == WorktreeSetupPhase::Failed)
@@ -364,7 +374,7 @@ pub(crate) fn background_setup_chip(
                             let snapshot = progress.get()?;
                             let context = context.clone();
                             Some(untracked(move || {
-                                worktree_setup_card(
+                                timeline_card(
                                     WorktreeSetupRow {
                                         id: "background-worktree-setup".into(),
                                         snapshot,

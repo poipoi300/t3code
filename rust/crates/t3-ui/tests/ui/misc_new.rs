@@ -9,7 +9,10 @@ use nsh_core::prelude::*;
 use nsh_engine::{EngineConfig, Root};
 use nsh_testing::Headless;
 use t3_client::{
-    navigation::palette_service::clipboard_html,
+    navigation::{
+        new_thread::{DraftSetupAction, DraftSetupView},
+        palette_service::clipboard_html,
+    },
     operations::ComposerDispatchMode,
     testing::FakePlatform,
     thread_views::composer::attachment_intake::{AttachmentSession, Capabilities},
@@ -78,6 +81,29 @@ impl NewThreadClient for RejectedDraft {
         )))
         .boxed_local()
     }
+    fn act_on_draft_setup(
+        &self,
+        id: String,
+        snapshot: Rc<t3_contracts::worktree_setup::WorktreeSetupSnapshot>,
+        action: DraftSetupAction,
+    ) -> LocalBoxFuture<'static, Result<(), Text>> {
+        let mut draft = self.draft.borrow_mut();
+        assert_eq!(id, draft.id);
+        assert!(action == DraftSetupAction::WorkLocally);
+        let setup = draft.setup.as_mut().expect("setup was offered");
+        assert!(Rc::ptr_eq(&snapshot, &setup.snapshot));
+        let failed = Rc::make_mut(&mut setup.snapshot);
+        failed.phase = t3_contracts::worktree_setup::WorktreeSetupPhase::Failed;
+        failed.error = Some("Fetch authentication failed".into());
+        setup.can_cancel = false;
+        self.updates
+            .unbounded_send(Rc::new(NewThreadView::Draft(Rc::new(draft.clone()))))
+            .expect("mounted session");
+        futures::future::ready(Err(Text::client_key(
+            t3_client::ClientError::DeliveryUnknown.to_string(),
+        )))
+        .boxed_local()
+    }
     fn attachments(&self, _: &str) -> Option<AttachmentSession> {
         self.files.clone()
     }
@@ -91,6 +117,7 @@ struct HarnessProps {
     denied: bool,
     /// Whether the draft can take files.
     files: bool,
+    worktree: bool,
 }
 
 /// A draft's attachment intake on an environment that stages large files.
@@ -138,6 +165,15 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                 ..Default::default()
             },
             banner: None,
+            setup: props.worktree.then(|| DraftSetupView {
+                snapshot: Rc::new(serde_json::from_value(serde_json::json!({
+                    "threadId":"reserved","phase":"running","startedAt":"2026-10-26T12:00:00.000Z",
+                    "endedAt":null,"branch":"t3/feature","baseRef":"main","worktreePath":null,
+                    "setupScript":null,"stages":[{"id":"fetch","status":"running","startedAt":null,
+                    "endedAt":null,"percent":null,"detail":null,"tail":[]}],"error":null,"sequence":1
+                })).expect("running setup")),
+                can_cancel: true,
+            }),
         }),
         updates,
         receiver: RefCell::new(Some(receiver)),
@@ -165,9 +201,38 @@ fn start(window: (f32, f32), denied: bool) -> Headless {
         ..EngineConfig::new(Root::new::<Harness>(move || HarnessProps {
             denied,
             files: false,
+            worktree: false,
         }))
     })
     .expect("draft harness")
+}
+
+#[test]
+fn draft_shows_live_setup_and_keeps_the_action_result_after_the_card_updates() {
+    for (width, height) in [DESKTOP, PHONE] {
+        let mut app = Headless::start(EngineConfig {
+            ui_sets: t3_ui::registries(),
+            viewport: size(px(width), px(height)),
+            ..EngineConfig::new(Root::new::<Harness>(|| HarnessProps {
+                denied: false,
+                files: false,
+                worktree: true,
+            }))
+        })
+        .expect("draft setup harness");
+        app.wait_for("Fetch base branch")
+            .expect("live stage on the draft");
+        app.press("role:button[Work locally]")
+            .expect("request fallback");
+        app.wait_for("Worktree setup failed")
+            .expect("terminal phase is visible");
+        app.wait_for("Fetch authentication failed")
+            .expect("setup error");
+        app.wait_for("Connection lost. The change may not have applied.")
+            .expect("pending action survives the card update");
+        assert_eq!(app.screen().count("role:button[Work locally]"), Ok(0));
+        assert_eq!(app.screen().count("role:button[Cancel]"), Ok(0));
+    }
 }
 
 #[test]
@@ -178,6 +243,7 @@ fn a_large_copy_of_chips_pastes_into_a_draft_as_text() {
         ..EngineConfig::new(Root::new::<Harness>(|| HarnessProps {
             denied: false,
             files: true,
+            worktree: false,
         }))
     })
     .expect("draft harness");
@@ -628,6 +694,7 @@ fn SlowDraftHarness() -> impl IntoElement {
             editable: true,
             actions: PrimaryActionState::default(),
             banner: None,
+            setup: None,
         }),
         updates,
         receiver: RefCell::new(Some(receiver)),

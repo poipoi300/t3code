@@ -4,10 +4,12 @@ use std::rc::Rc;
 
 use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::LocalBoxStream};
 use nsh_core::prelude::*;
+use t3_client::navigation::new_thread::{DraftSetupAction, DraftSetupView};
 use t3_client::operations::ComposerDispatchMode;
 use t3_client::thread_views::composer::attachment_intake::AttachmentSession;
 use t3_client::types::ThreadKey;
 use t3_client::workspace::ProjectKey;
+use t3_contracts::worktree_setup::WorktreeSetupSnapshot;
 
 use crate::i18n::{Text, t};
 use crate::runtime::tasks::TaskOwner;
@@ -23,6 +25,9 @@ use crate::screens::composer::editor::{
 use crate::screens::composer::model_picker::{PickerProps, provider_model_picker};
 use crate::screens::composer::send::{
     PrimaryActionState, PrimaryActionsProps, composer_primary_actions,
+};
+use crate::screens::thread::rows::worktree_setup::{
+    SetupActions, WorktreeSetupRow, worktree_setup_card,
 };
 use crate::state::nav::{Route, navigator};
 use crate::theme::{palette, tw};
@@ -73,6 +78,7 @@ pub struct DraftView {
     pub editable: bool,
     pub actions: PrimaryActionState,
     pub banner: Option<Text>,
+    pub setup: Option<DraftSetupView>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -136,6 +142,26 @@ pub trait NewThreadClient {
         revision: u64,
         mode: ComposerDispatchMode,
     ) -> LocalBoxFuture<'static, Result<ThreadKey, Text>>;
+    fn submit_selected(
+        &self,
+        draft: String,
+        revision: u64,
+        mode: ComposerDispatchMode,
+        _selected: Rc<dyn Fn() -> bool>,
+    ) -> LocalBoxFuture<'static, Result<ThreadKey, Text>> {
+        self.submit(draft, revision, mode)
+    }
+    fn act_on_draft_setup(
+        &self,
+        _draft: String,
+        _snapshot: Rc<WorktreeSetupSnapshot>,
+        _action: DraftSetupAction,
+    ) -> LocalBoxFuture<'static, Result<(), Text>> {
+        futures::future::ready(Err(Text::client_key(
+            t3_client::ClientError::SessionChanged.to_string(),
+        )))
+        .boxed_local()
+    }
     fn attachments(&self, draft: &str) -> Option<AttachmentSession>;
     fn model_picker(&self, draft: &str) -> Option<PickerProps>;
     fn link_action(
@@ -472,6 +498,19 @@ fn draft_chat_view(
     let submit_owner = TaskOwner::here();
     let nav = navigator();
     let origin = nav.top();
+    let selected = {
+        let origin = origin.clone();
+        let mounted = Rc::new(std::cell::Cell::new(true));
+        let disposed = mounted.clone();
+        cleanup(move || disposed.set(false));
+        Rc::new(move || {
+            mounted.get()
+                && nav
+                    .stack
+                    .try_get()
+                    .is_some_and(|stack| stack.last() == Some(&origin))
+        })
+    };
     let submit = Rc::new(move |mode| {
         let Some(value) = draft(current) else {
             return;
@@ -483,7 +522,10 @@ fn draft_chat_view(
         }
         busy.set(true);
         error.set(None);
-        let operation = client.get().submit(value.id.clone(), value.revision, mode);
+        let operation =
+            client
+                .get()
+                .submit_selected(value.id.clone(), value.revision, mode, selected.clone());
         let origin = origin.clone();
         submit_owner.spawn(async move {
             let result = operation.await;
@@ -579,6 +621,45 @@ fn draft_chat_view(
     if let Some(attachments) = attachments {
         main = main.child(composer_attachment_strip(attachments));
     }
+    let details = signal(std::collections::BTreeSet::new());
+    let setup = computed(move || draft(current).and_then(|draft| draft.setup.clone()));
+    let setup_card = dynamic(move || {
+        let frame = setup.get()?;
+        Some(untracked(move || {
+            let callback = |action| {
+                let snapshot = frame.snapshot.clone();
+                Rc::new(move || {
+                    error.set(None);
+                    let operation =
+                        client
+                            .get()
+                            .act_on_draft_setup(id.get(), snapshot.clone(), action);
+                    submit_owner.spawn(async move {
+                        if let Err(message) = operation.await {
+                            error.set(Some(message));
+                        }
+                    });
+                }) as Rc<dyn Fn()>
+            };
+            let callbacks = SetupActions {
+                work_locally: frame
+                    .can_cancel
+                    .then(|| callback(DraftSetupAction::WorkLocally)),
+                cancel: frame.can_cancel.then(|| callback(DraftSetupAction::Cancel)),
+                ..SetupActions::default()
+            };
+            worktree_setup_card(
+                WorktreeSetupRow {
+                    id: frame.snapshot.thread_id.0.clone(),
+                    snapshot: frame.snapshot,
+                    embedded: false,
+                },
+                details,
+                callbacks,
+            )
+            .into_element()
+        }))
+    });
     let headline_mode = computed(move || {
         draft(current).map(|value| {
             (
@@ -600,11 +681,13 @@ fn draft_chat_view(
         .child(
             view()
                 .app_class(move || {
-                    Some(tw(if window().height.0 < 544.0 {
-                        "absolute inset-0 z-20 flex flex-col justify-end"
-                    } else {
-                        "absolute inset-0 z-20 flex flex-col justify-center"
-                    }))
+                    Some(tw(
+                        if window().height.0 < 544.0 || setup.with(Option::is_some) {
+                            "absolute inset-0 z-20 flex flex-col justify-end"
+                        } else {
+                            "absolute inset-0 z-20 flex flex-col justify-center"
+                        },
+                    ))
                 })
                 .child(
                     view()
@@ -620,15 +703,36 @@ fn draft_chat_view(
                                         .app_class(tw("absolute inset-x-0 bottom-full pb-4"))
                                         .child(dynamic(move || {
                                             let _ = headline_mode.get();
-                                            untracked(|| {
-                                                draft_hero_headline(
-                                                    current,
-                                                    client,
-                                                    error,
-                                                    submit_owner,
-                                                )
+                                            setup.with(Option::is_none).then(|| {
+                                                untracked(|| {
+                                                    draft_hero_headline(
+                                                        current,
+                                                        client,
+                                                        error,
+                                                        submit_owner,
+                                                    )
+                                                })
                                             })
                                         })),
+                                )
+                                .child(
+                                    scroll()
+                                        .max_h(move || {
+                                            if setup.with(Option::is_some) {
+                                                px(window().height.0 * 0.5)
+                                            } else {
+                                                px(0.0)
+                                            }
+                                        })
+                                        .child(
+                                            view()
+                                                .app_class(move || {
+                                                    setup.with(|view| {
+                                                        view.as_ref().map(|_| tw("pb-3"))
+                                                    })
+                                                })
+                                                .child(setup_card),
+                                        ),
                                 )
                                 .child(surface)
                                 .child(dynamic(move || {
@@ -828,6 +932,7 @@ mod tests {
                 ..Default::default()
             },
             banner: None,
+            setup: None,
         };
         assert!(can_submit(&value, false));
         assert!(!can_submit(&value, true));

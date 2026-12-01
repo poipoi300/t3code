@@ -389,12 +389,20 @@ fn new_view(view: &client_new::NewThreadView) -> ui_new::NewThreadView {
                 actions: crate::screens::composer::send::PrimaryActionState {
                     can_operate_thread: draft.can_operate,
                     is_send_busy: draft.busy,
+                    is_preparing_worktree: draft.setup.as_ref().is_some_and(|setup| {
+                        setup.snapshot.phase
+                            == t3_contracts::worktree_setup::WorktreeSetupPhase::Running
+                            && !t3_client::view_logic::chat_view::worktree_setup_agent_started(
+                                &setup.snapshot,
+                            )
+                    }),
                     send_disabled_reason: draft.disabled_reason.clone().map(Text::client_key),
                     is_environment_unavailable: draft.unavailable,
                     has_sendable_content: draft.has_content,
                     ..Default::default()
                 },
-                banner: draft.banner.clone().map(Text::content),
+                banner: draft.banner.clone().map(Text::client_key),
+                setup: draft.setup.clone(),
             }))
         }
     }
@@ -459,6 +467,37 @@ impl<P: Platform + Clone + 'static> ui_new::NewThreadClient for NewThreadBinding
     ) -> LocalBoxFuture<'static, Result<t3_client::types::ThreadKey, Text>> {
         let service = self.0.clone();
         async move { service.submit(id, revision, mode).await.map_err(error) }.boxed_local()
+    }
+    fn submit_selected(
+        &self,
+        id: String,
+        revision: u64,
+        mode: t3_client::operations::ComposerDispatchMode,
+        selected: Rc<dyn Fn() -> bool>,
+    ) -> LocalBoxFuture<'static, Result<t3_client::types::ThreadKey, Text>> {
+        let service = self.0.clone();
+        async move {
+            service
+                .submit_selected(id, revision, mode, selected)
+                .await
+                .map_err(error)
+        }
+        .boxed_local()
+    }
+    fn act_on_draft_setup(
+        &self,
+        id: String,
+        snapshot: Rc<t3_contracts::worktree_setup::WorktreeSetupSnapshot>,
+        action: client_new::DraftSetupAction,
+    ) -> LocalBoxFuture<'static, Result<(), Text>> {
+        let service = self.0.clone();
+        async move {
+            service
+                .act_on_draft_setup(id, snapshot, action)
+                .await
+                .map_err(error)
+        }
+        .boxed_local()
     }
     fn attachments(
         &self,
