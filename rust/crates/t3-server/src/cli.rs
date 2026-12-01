@@ -549,7 +549,36 @@ pub enum Invocation {
         inputs: Box<ConfigInputs>,
         json: bool,
     },
+    ServicePreflight {
+        database_path: PathBuf,
+        launcher_protocol: i64,
+    },
+    ServiceLauncher {
+        base_dir: PathBuf,
+        inherited_env: BTreeMap<String, String>,
+        log_file: Option<PathBuf>,
+        service_unit: Option<PathBuf>,
+    },
     Printed,
+}
+
+fn resolve_cli_path(raw: &str, home: &std::path::Path, cwd: &std::path::Path) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        return home.join(rest);
+    }
+    let path = PathBuf::from(trimmed);
+    if path.is_absolute() {
+        path
+    } else {
+        cwd.join(path)
+    }
 }
 
 /// Help, syntax errors and unavailable commands do not open a home or start services.
@@ -582,6 +611,70 @@ pub fn parse(
         let _ = command().print_long_help();
         out!();
         return Ok(Invocation::Printed);
+    }
+    if name == "__service-preflight" {
+        let cwd = std::env::current_dir()?;
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+            .map(PathBuf::from)
+            .unwrap_or_else(|| cwd.clone());
+        let raw_db = text(leaf, "database-path")
+            .ok_or_else(|| CliError::Usage("missing --database-path".into()))?;
+        let launcher_protocol = number::<i64>(leaf, "launcher-protocol")
+            .ok_or_else(|| CliError::Usage("missing --launcher-protocol".into()))?;
+        return Ok(Invocation::ServicePreflight {
+            database_path: resolve_cli_path(raw_db, &home, &cwd),
+            launcher_protocol,
+        });
+    }
+    if name == "__service-launcher" {
+        let inherited_env: BTreeMap<String, String> = std::env::vars().collect();
+        let home = if cfg!(windows) {
+            inherited_env
+                .get("USERPROFILE")
+                .or_else(|| inherited_env.get("HOME"))
+        } else {
+            inherited_env.get("HOME")
+        }
+        .map(PathBuf::from)
+        .ok_or_else(|| CliError::Usage("account home unavailable".into()))?;
+        let cwd = std::env::current_dir()?;
+        let raw_base = text(leaf, "base-dir")
+            .or_else(|| text(&matches, "base-dir"))
+            .or_else(|| text(leaf, "home-dir"))
+            .or_else(|| text(&matches, "home-dir"))
+            .or_else(|| inherited_env.get("T3CODE_HOME").map(String::as_str))
+            .filter(|s| !s.trim().is_empty());
+        let base_dir = raw_base
+            .map(|s| resolve_cli_path(s, &home, &cwd))
+            .unwrap_or_else(|| home.join(".t3"));
+        let log_file = text(leaf, "log-file")
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| resolve_cli_path(s, &home, &cwd));
+        let service_unit = text(leaf, "service-unit")
+            .filter(|s| !s.trim().is_empty())
+            .map(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.contains(['/', '\\']) || PathBuf::from(trimmed).is_absolute() {
+                    resolve_cli_path(trimmed, &home, &cwd)
+                } else if cfg!(target_os = "linux") && trimmed.ends_with(".service") {
+                    inherited_env
+                        .get("XDG_CONFIG_HOME")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| home.join(".config"))
+                        .join("systemd/user")
+                        .join(trimmed)
+                } else if cfg!(target_os = "macos") && trimmed.ends_with(".plist") {
+                    home.join("Library/LaunchAgents").join(trimmed)
+                } else {
+                    base_dir.join("runtime").join(trimmed)
+                }
+            });
+        return Ok(Invocation::ServiceLauncher {
+            base_dir,
+            inherited_env,
+            log_file,
+            service_unit,
+        });
     }
     if !matches!(name, "t3" | "start" | "serve" | "pair" | "status") {
         let mut path = format!("t3 {name}");
@@ -777,10 +870,87 @@ fn write_startup_output(output: &str, dev_pairing: Option<&str>) -> std::io::Res
 pub async fn run(invocation: Invocation) -> Result<(), CliError> {
     match invocation {
         Invocation::Printed => Ok(()),
-        Invocation::Serve(inputs) => {
+        Invocation::ServicePreflight {
+            database_path,
+            launcher_protocol,
+        } => {
+            let output = t3_host::service_launcher::run_service_preflight(
+                env!("CARGO_PKG_VERSION"),
+                &database_path,
+                launcher_protocol,
+            );
+            let encoded =
+                serde_json::to_string(&output).map_err(|e| CliError::Usage(e.to_string()))?;
+            out!("{encoded}");
+            Ok(())
+        }
+        Invocation::ServiceLauncher {
+            base_dir,
+            inherited_env,
+            log_file,
+            service_unit,
+        } => {
+            let mut options = t3_host::service_launcher::LauncherOptions::new(base_dir);
+            options.inherited_env = inherited_env;
+            options.log_file = log_file;
+            options.service_unit = service_unit;
+            let stop = tokio_util::sync::CancellationToken::new();
+            let signals = crate::shutdown::cancel_on_signal(stop.clone())?;
+            let result = t3_host::service_launcher::Launcher::run(options, stop)
+                .await
+                .map_err(CliError::Usage);
+            signals.abort();
+            result
+        }
+        Invocation::Serve(mut inputs) => {
+            #[cfg(unix)]
+            let inherited_ipc = if inputs
+                .env
+                .get(t3_host::service_launcher::SERVICE_LAUNCHER_SOCKET_ENV)
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                match inputs
+                    .env
+                    .get(t3_host::service_launcher::NODE_CHANNEL_FD_ENV)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(fd) => bootstrap::open_inherited_node_ipc_stream(fd)
+                        .map_err(|e| CliError::Usage(e.to_owned()))?,
+                    None => None,
+                }
+            } else {
+                None
+            };
+            #[cfg(not(unix))]
+            let inherited_ipc = None;
+            let launcher =
+                t3_host::service_launcher::NativeLauncherClient::from_environment_and_inherited_stream(
+                    &inputs.env,
+                    inherited_ipc,
+                    env!("CARGO_PKG_VERSION"),
+                    t3_host::pinned_runtime::current_euid(),
+                )
+                .await
+                .map_err(CliError::Usage)?;
+            if launcher.managed() {
+                inputs.service_managed = true;
+            }
             let config = crate::adapters::config::resolve(&inputs)?;
+            if config.private_network_only || config.tailscale_serve_enabled {
+                return Err(CliError::Unavailable(
+                    "LAN fencing and Tailscale Serve".into(),
+                ));
+            }
             let headless = inputs.headless;
-            let server = crate::runtime::start_with_global_tracing(*inputs).await?;
+            let options = crate::runtime::StartOptions {
+                server_update_launcher: launcher.managed().then(|| {
+                    launcher.clone() as std::sync::Arc<dyn t3_host::self_update::LauncherClient>
+                }),
+                ..Default::default()
+            };
+            let server =
+                crate::runtime::start_with_global_tracing_and_options(*inputs, options).await?;
             if !server.wait_ready().await {
                 server.wait().await?;
                 return Err(CliError::Usage(
@@ -792,6 +962,14 @@ pub async fn run(invocation: Invocation) -> Result<(), CliError> {
                 let token = server.shutdown_token();
                 move || token.cancel()
             });
+            if launcher.managed() {
+                let stop_launcher = launcher;
+                let token = server.shutdown_token();
+                tokio::spawn(async move {
+                    stop_launcher.wait_stop().await;
+                    token.cancel();
+                });
+            }
             if !headless && config.mode == RuntimeMode::Desktop {
                 server.run_until_signal().await?;
                 return Ok(());

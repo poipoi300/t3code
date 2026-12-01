@@ -249,23 +249,6 @@ async fn every_unassembled_command_is_recognized_and_fails_explicitly() {
         &["theme", "show"],
         &["trace", "summary", "--since", "15 minutes", "--limit", "5"],
         &["triage", "--agent", "codex", "--model", "luna"],
-        &["__service-launcher"],
-        &[
-            "__service-preflight",
-            "--database-path",
-            "db",
-            "--launcher-protocol",
-            "1",
-        ],
-        &[
-            "__service-launcher",
-            "--base-dir",
-            ".",
-            "--log-file",
-            "server.log",
-            "--service-unit",
-            "unit",
-        ],
         &["__document-text", "file", "docx"],
         &["__speech-worker", "discover", "module"],
         &["__claude-history", "method", "session", "{}"],
@@ -1260,4 +1243,189 @@ async fn the_server_stops_when_its_supervisor_closes_stdin_only_if_asked() {
             child.kill().await.unwrap();
         }
     }
+}
+
+#[tokio::test]
+async fn service_preflight_cli_validates_protocol_and_database_without_creating_state() {
+    let root = TempDir::new().unwrap();
+    let db = root.path().join("statev2.sqlite");
+
+    let ready = output(
+        root.path(),
+        &[
+            "__service-preflight",
+            "--database-path",
+            db.to_str().unwrap(),
+            "--launcher-protocol",
+            "4",
+        ],
+    )
+    .await;
+    assert!(ready.status.success(), "{}", stderr(&ready));
+    let parsed: Value = serde_json::from_str(stdout(&ready).trim()).unwrap();
+    assert_eq!(
+        parsed,
+        json!({
+            "status": "ready",
+            "version": env!("CARGO_PKG_VERSION"),
+            "launcherProtocol": 4,
+        })
+    );
+    assert!(!root.path().join("account").exists());
+
+    for bad_proto in ["1", "2", "5"] {
+        let blocked = output(
+            root.path(),
+            &[
+                "__service-preflight",
+                "--database-path",
+                db.to_str().unwrap(),
+                "--launcher-protocol",
+                bad_proto,
+            ],
+        )
+        .await;
+        assert!(blocked.status.success(), "{}", stderr(&blocked));
+        let parsed: Value = serde_json::from_str(stdout(&blocked).trim()).unwrap();
+        assert_eq!(parsed["status"], "blocked");
+        assert_eq!(parsed["version"], env!("CARGO_PKG_VERSION"));
+        assert!(
+            parsed["reason"]
+                .as_str()
+                .unwrap()
+                .contains("predates remote updates")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn service_launcher_cli_supervises_serve_over_ipc_and_commits_trial_on_ready() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = TempDir::new().unwrap();
+    let home = root.path().join("service-home");
+    let version = env!("CARGO_PKG_VERSION");
+    let version_dir = home.join("runtime/versions").join(version);
+    std::fs::create_dir_all(&version_dir).unwrap();
+    std::fs::set_permissions(home.join("runtime"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        home.join("runtime/versions"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    std::fs::set_permissions(&version_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let installed_bin = version_dir.join("t3");
+    if std::fs::hard_link(env!("CARGO_BIN_EXE_t3"), &installed_bin).is_err() {
+        std::fs::copy(env!("CARGO_BIN_EXE_t3"), &installed_bin).unwrap();
+    }
+    std::fs::set_permissions(&installed_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        version_dir.join(".install-complete"),
+        format!("{version}\n"),
+    )
+    .unwrap();
+
+    // Seed a pending trial from 0.0.1 -> CARGO_PKG_VERSION so `t3 __service-launcher` backs up DB,
+    // starts `t3 serve` in `trial` role, receives `prepared` over Unix IPC, commits `service-state.json`,
+    // and `t3 serve` publishes `bootServiceManaged: true`!
+    std::fs::create_dir_all(home.join("userdata")).unwrap();
+    let db_path = home.join("userdata/statev2.sqlite");
+    std::fs::write(&db_path, b"").unwrap();
+    std::fs::write(
+        home.join("service.env"),
+        "T3CODE_LAN=false\nT3CODE_PORT=0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("runtime/service-state.json"),
+        serde_json::to_string_pretty(&json!({
+            "protocol": 4,
+            "activeVersion": "0.0.1",
+            "update": {
+                "id": "cli-trial-1",
+                "status": "pending",
+                "fromVersion": "0.0.1",
+                "targetVersion": version,
+                "dbPath": db_path,
+            }
+        }))
+        .unwrap()
+            + "\n",
+    )
+    .unwrap();
+
+    let log_path = home.join("userdata/logs/launcher.log");
+    let mut launcher = command(root.path())
+        .args([
+            "__service-launcher",
+            "--base-dir",
+            home.to_str().unwrap(),
+            "--log-file",
+            log_path.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let runtime_file = home.join("userdata/server-runtime.json");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !runtime_file.is_file() {
+            if let Some(status) = launcher.try_wait().unwrap() {
+                panic!("launcher exited early with {status:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("launcher child did not publish server-runtime.json");
+
+    let runtime_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&runtime_file).unwrap()).unwrap();
+    assert_eq!(runtime_json["serviceManaged"], true);
+    assert_eq!(runtime_json["serverVersion"], version);
+
+    let committed_state: Value = serde_json::from_str(
+        &std::fs::read_to_string(home.join("runtime/service-state.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(committed_state["activeVersion"], version);
+    assert_eq!(committed_state["update"]["status"], "committed");
+    assert_eq!(committed_state["update"]["id"], "cli-trial-1");
+
+    // Unknown/old launcher protocol in T3_SERVICE_LAUNCHER_CONTEXT is refused cleanly by `t3 serve`.
+    let sock_dir = root.path().join("bad-proto-sock");
+    std::fs::create_dir(&sock_dir).unwrap();
+    std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sock_path = sock_dir.join("s");
+    let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let bad_serve = command(root.path())
+        .env("T3_SERVICE_LAUNCHER_SOCKET", &sock_path)
+        .env(
+            "T3_SERVICE_LAUNCHER_CONTEXT",
+            json!({"protocol": 2, "role": "active", "childVersion": version}).to_string(),
+        )
+        .args(["serve", "--host", "127.0.0.1", "--port", "0"])
+        .output()
+        .await
+        .unwrap();
+    drop(listener);
+    assert_eq!(bad_serve.status.code(), Some(1));
+    assert!(stderr(&bad_serve).contains("Unsupported service launcher protocol"));
+
+    // Send SIGTERM to launcher and verify clean stop + .service-stopping marker.
+    if let Some(pid) = launcher.id() {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+    }
+    let exit = tokio::time::timeout(Duration::from_secs(30), launcher.wait())
+        .await
+        .expect("launcher did not stop on SIGTERM")
+        .unwrap();
+    assert!(exit.success(), "{exit:?}");
+    assert!(home.join("runtime/.service-stopping").is_file());
 }

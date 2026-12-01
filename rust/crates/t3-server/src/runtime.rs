@@ -151,6 +151,13 @@ pub async fn start_with_global_tracing(
     start_configured(inputs, StartOptions::default(), true).await
 }
 
+pub async fn start_with_global_tracing_and_options(
+    inputs: crate::adapters::config::ConfigInputs,
+    options: StartOptions,
+) -> crate::Result<RunningServer> {
+    start_configured(inputs, options, true).await
+}
+
 /// One line in the format of the server's log output, for lines logged before it exists.
 fn print_migration_log(message: &str, fields: &[(&str, String)]) {
     use std::io::Write;
@@ -253,6 +260,7 @@ async fn start_configured(
     let shutdown = CancellationToken::new();
     let mut domains = Domains::default();
     let prepared = async {
+        local.set_update_search(&account_home, &environment);
         local.start_server_updates(&mut domains, &options).await?;
         let pairing_credential = local.auth.startup_pairing_credential().await?;
         start_domains(
@@ -360,6 +368,7 @@ async fn start_configured(
 /// publish `welcome`, activate (domain schedulers, the runtime file), open the command gate,
 /// then publish `ready`.
 async fn activate(services: &ServiceRegistry) -> crate::Result<()> {
+    services.local.prepare_server_update_trial().await?;
     #[cfg(feature = "project")]
     let bootstrap = match services.domain::<crate::adapters::project::ProjectAdapter>() {
         Some(projects) if services.local.config.auto_bootstrap_project_from_cwd => {
@@ -385,6 +394,7 @@ async fn activate(services: &ServiceRegistry) -> crate::Result<()> {
     services.lifecycle.advance(Phase::CommandReady);
     services.local.publish_ready()?;
     services.lifecycle.advance(Phase::Ready);
+    services.local.spawn_runtime_prune();
     t3_contracts::log::info_span!("server.ready")
         .in_scope(|| t3_contracts::log::info!("server ready"));
     Ok(())

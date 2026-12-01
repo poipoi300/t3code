@@ -224,6 +224,61 @@ pub(crate) fn read(fd: i64) -> Result<Option<DesktopBackendBootstrap>, Bootstrap
     decode(fd, &line).map(Some)
 }
 
+/// Duplicates an inherited Node IPC socketpair (`NODE_CHANNEL_FD`), sets `FD_CLOEXEC` so child
+/// processes never inherit it, and verifies that it is a Unix domain socket.
+#[cfg(unix)]
+pub fn open_inherited_node_ipc_stream(
+    raw_fd_str: &str,
+) -> Result<Option<tokio::net::UnixStream>, &'static str> {
+    use filedescriptor::FileDescriptor;
+    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+    use std::os::fd::{AsFd, AsRawFd, RawFd};
+
+    struct Inherited(RawFd);
+    impl AsRawFd for Inherited {
+        fn as_raw_fd(&self) -> RawFd {
+            self.0
+        }
+    }
+
+    let raw: RawFd = raw_fd_str
+        .trim()
+        .parse()
+        .map_err(|_| "IPC message is malformed.")?;
+    if raw < 3 {
+        return Err("IPC message is malformed.");
+    }
+    match fcntl(raw, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)) {
+        Ok(_) => {}
+        Err(nix::errno::Errno::EBADF) => return Ok(None),
+        Err(_) => return Err("IPC transport failed."),
+    }
+    let duped = match FileDescriptor::dup(&Inherited(raw)) {
+        Ok(fd) => fd,
+        Err(filedescriptor::Error::Dup { source, .. })
+            if source.raw_os_error() == Some(rustix::io::Errno::BADF.raw_os_error()) =>
+        {
+            return Ok(None);
+        }
+        Err(_) => return Err("IPC transport failed."),
+    };
+    let stat = nix::sys::stat::fstat(duped.as_raw_fd()).map_err(|_| "IPC message is malformed.")?;
+    if (stat.st_mode & nix::libc::S_IFMT) != nix::libc::S_IFSOCK {
+        return Err("IPC message is malformed.");
+    }
+    let owned = duped
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(|_| "IPC transport failed.")?;
+    let std_stream = std::os::unix::net::UnixStream::from(owned);
+    std_stream
+        .set_nonblocking(true)
+        .map_err(|_| "IPC transport failed.")?;
+    tokio::net::UnixStream::from_std(std_stream)
+        .map(Some)
+        .map_err(|_| "IPC transport failed.")
+}
+
 #[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -350,5 +405,49 @@ mod tests {
             assert!(matches!(error, BootstrapError::Decode(_)));
             assert!(!text.contains("private-fixture") && !text.contains("not json"));
         }
+    }
+
+    #[tokio::test]
+    async fn inherited_node_ipc_stream_requires_socket_above_stdio_and_sets_cloexec() {
+        for invalid in ["", "abc", "-1", "0", "1", "2"] {
+            assert!(
+                open_inherited_node_ipc_stream(invalid).is_err(),
+                "must reject {invalid:?}"
+            );
+        }
+        assert!(open_inherited_node_ipc_stream("999999").unwrap().is_none());
+
+        let temp_file = tempfile::NamedTempFile::new().unwrap();
+        let file_fd = temp_file.as_file().as_raw_fd().to_string();
+        assert_eq!(
+            open_inherited_node_ipc_stream(&file_fd).unwrap_err(),
+            "IPC message is malformed.",
+            "regular file fd must be rejected by S_IFSOCK"
+        );
+
+        let (pipe_r, _pipe_w) = nix::unistd::pipe().unwrap();
+        let pipe_fd = pipe_r.as_raw_fd().to_string();
+        assert_eq!(
+            open_inherited_node_ipc_stream(&pipe_fd).unwrap_err(),
+            "IPC message is malformed.",
+            "pipe fd must be rejected by S_IFSOCK"
+        );
+
+        let (_writer, reader) = pair();
+        let raw_fd = reader.as_raw_fd();
+        nix::fcntl::fcntl(
+            raw_fd,
+            nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty()),
+        )
+        .unwrap();
+        let stream = open_inherited_node_ipc_stream(&raw_fd.to_string())
+            .unwrap()
+            .expect("valid socketpair fd");
+        let flags = nix::fcntl::fcntl(raw_fd, nix::fcntl::FcntlArg::F_GETFD).unwrap();
+        assert!(
+            flags & nix::fcntl::FdFlag::FD_CLOEXEC.bits() != 0,
+            "FD_CLOEXEC must be set on inherited NODE_CHANNEL_FD"
+        );
+        drop(stream);
     }
 }

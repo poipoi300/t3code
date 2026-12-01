@@ -47,7 +47,10 @@ pub struct LocalServices {
     pub settings: Arc<SettingsService>,
     pub managed_policy: Option<t3_contracts::managed_policy::ManagedPolicyDocument>,
     update_policy: Arc<t3_host::policy::ManagedPolicy>,
-    update_outcome: Option<t3_contracts::server::ServerSelfUpdateOutcome>,
+    update_outcome: std::sync::Mutex<Option<t3_contracts::server::ServerSelfUpdateOutcome>>,
+    update_host: Option<Arc<dyn t3_host::self_update::UpdateHost>>,
+    update_search: Option<t3_host::pinned_runtime::LauncherSearch>,
+    update_managed: bool,
     /// The secret resolver started, so secret providers and references work here.
     secret_providers: bool,
     pub keybindings: Arc<KeybindingsService>,
@@ -121,7 +124,10 @@ impl LocalServices {
             immutable_assets,
             managed_policy: policy,
             update_policy,
-            update_outcome: None,
+            update_outcome: std::sync::Mutex::new(None),
+            update_host: None,
+            update_search: None,
+            update_managed: false,
             secret_providers: false,
             settings,
             keybindings,
@@ -131,6 +137,17 @@ impl LocalServices {
             watchers,
             owner: std::sync::Mutex::new(owner),
         })
+    }
+    pub(crate) fn set_update_search(
+        &mut self,
+        account_home: &std::path::Path,
+        environment: &std::collections::BTreeMap<String, String>,
+    ) {
+        self.update_search = Some(t3_host::pinned_runtime::LauncherSearch {
+            windows: cfg!(windows),
+            home: account_home.to_path_buf(),
+            environment: environment.clone(),
+        });
     }
     pub(crate) async fn start_server_updates(
         &mut self,
@@ -145,6 +162,8 @@ impl LocalServices {
                 Some(ServerSelfUpdateCapability::DesktopManaged);
             return Ok(());
         }
+        let managed =
+            options.server_update_launcher.is_some() || options.server_update_host.is_some();
         let host = options.server_update_host.clone().or_else(|| {
             let launcher = options.server_update_launcher.clone()?;
             let installer = PinnedRuntimeInstaller::native(self.config.paths.base_dir.clone());
@@ -157,7 +176,11 @@ impl LocalServices {
         let Some(host) = host.filter(|h| matches!(h.launcher_protocol(), Some(3 | 4))) else {
             return Ok(());
         };
-        self.update_outcome = host.startup_outcome();
+        if let Ok(mut slot) = self.update_outcome.lock() {
+            *slot = host.startup_outcome();
+        }
+        self.update_managed = managed;
+        self.update_host = Some(host.clone());
         self.environment.database_migration = host.migration_head().await;
         self.environment.capabilities.server_self_update =
             Some(ServerSelfUpdateCapability::BootService);
@@ -168,6 +191,61 @@ impl LocalServices {
             self.update_policy.clone(),
             host,
         )))
+    }
+    pub(crate) async fn prepare_server_update_trial(&self) -> crate::Result<()> {
+        let (Some(host), Some(search)) = (&self.update_host, &self.update_search) else {
+            return Ok(());
+        };
+        let outcome = host
+            .prepare_trial(&self.config.paths.base_dir, search)
+            .await
+            .map_err(|error| crate::Error::Service(error.reason.0))?;
+        if let Some(outcome) = outcome {
+            let mut slot = self
+                .update_outcome
+                .lock()
+                .map_err(|_| crate::Error::Service("update outcome poisoned".into()))?;
+            *slot = Some(outcome);
+        }
+        Ok(())
+    }
+    pub(crate) fn spawn_runtime_prune(&self) {
+        let Some(search) = &self.update_search else {
+            return;
+        };
+        if !self.update_managed {
+            return;
+        }
+        let base_dir = self.config.paths.base_dir.clone();
+        let version = self.environment.server_version.0.clone();
+        let search = t3_host::pinned_runtime::LauncherSearch {
+            windows: search.windows,
+            home: search.home.clone(),
+            environment: search.environment.clone(),
+        };
+        tokio::spawn(async move {
+            let Ok(exe) = std::env::current_exe() else {
+                return;
+            };
+            let installer = t3_host::pinned_runtime::PinnedRuntimeInstaller::native(base_dir);
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+                .unwrap_or(0);
+            let _ = installer
+                .prune_on_start(
+                    t3_host::pinned_runtime::RuntimeStartup {
+                        current_version: &version,
+                        managed: true,
+                        executable: &exe,
+                        unit_program: None,
+                    },
+                    now_ms,
+                    &t3_host::pinned_runtime::NativeRuntimeReferences,
+                    &search,
+                )
+                .await;
+        });
     }
     /// Advertises the secret and endpoint features that have a service behind them. TypeScript
     /// always composes all of them; here each follows its own service.
@@ -361,7 +439,12 @@ impl LocalServices {
     /// Publishes `ready`, after the command gate opens.
     pub fn publish_ready(&self) -> crate::Result<()> {
         let mut payload = json!({"at": super::auth::now_iso()?, "environment": self.environment});
-        if let Some(outcome) = &self.update_outcome {
+        let outcome = self
+            .update_outcome
+            .lock()
+            .map_err(|_| crate::Error::Service("update outcome poisoned".into()))?
+            .clone();
+        if let Some(outcome) = &outcome {
             payload["updateOutcome"] = json!(outcome);
         }
         self.lifecycle.publish("ready", payload)?;
@@ -419,6 +502,9 @@ impl LocalServices {
             managed_policy: _,
             update_policy: _,
             update_outcome: _,
+            update_host: _,
+            update_search: _,
+            update_managed: _,
             secret_providers: _,
             keybindings,
             lifecycle: _,
