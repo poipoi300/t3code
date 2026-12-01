@@ -111,6 +111,10 @@ async fn checksum_preflight_and_safe_paths_gate_atomic_publication_and_cached_re
             assert!(!format!("{error:?}").contains("token=secret"));
             assert!(!published.exists());
             assert!(!temp.path().join("escape").exists());
+            assert!(!temp.path().join("runtime/escape").exists());
+            if case == "traversal" {
+                assert_eq!(error.reason.0, "Release archive contains an unsafe path.");
+            }
             assert_eq!(
                 std::fs::read_dir(temp.path().join("runtime/versions"))
                     .unwrap()
@@ -457,4 +461,361 @@ async fn startup_prunes_only_owned_runtimes_and_preserves_the_installed_units_la
         vec!["1.0.0"]
     );
     assert!(current.exists());
+}
+
+#[test]
+fn parse_checksums_matches_ecmascript_unicode_whitespace_rules() {
+    let digest = "AbCdEf0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    let expected = digest.to_ascii_lowercase();
+
+    // N2: U+FEFF (BOM) is ECMAScript whitespace; U+0085 (NEXT LINE) is NOT ECMAScript whitespace.
+    let bom_padded = format!("\u{feff}{digest}\u{feff} *t3-1.1.0-linux-x64.tar.gz\u{feff}\n");
+    let parsed = parse_checksums(&bom_padded);
+    assert_eq!(
+        parsed.get("t3-1.1.0-linux-x64.tar.gz"),
+        Some(&expected),
+        "U+FEFF must trim and separate like JS \\s"
+    );
+
+    let nel_separator = format!("{digest}\u{0085}t3-1.1.0-linux-x64.tar.gz\n");
+    assert!(
+        parse_checksums(&nel_separator).is_empty(),
+        "U+0085 is not JS whitespace and must not separate digest and archive name"
+    );
+
+    let nel_leading = format!("\u{0085}{digest}  t3-1.1.0-linux-x64.tar.gz\n");
+    assert!(
+        parse_checksums(&nel_leading).is_empty(),
+        "leading U+0085 must not be trimmed"
+    );
+
+    let nel_trailing = format!("{digest}  t3-1.1.0-linux-x64.tar.gz\u{0085}\n");
+    let trailing_map = parse_checksums(&nel_trailing);
+    assert!(
+        !trailing_map.contains_key("t3-1.1.0-linux-x64.tar.gz"),
+        "trailing U+0085 stays part of the filename in JS and must not match the plain archive name"
+    );
+
+    for ws in ['\u{00a0}', '\u{1680}', '\u{2000}', '\u{3000}'] {
+        let doc = format!("{ws}{digest}{ws}*t3-1.1.0-linux-x64.tar.gz{ws}\r\n");
+        assert_eq!(
+            parse_checksums(&doc).get("t3-1.1.0-linux-x64.tar.gz"),
+            Some(&expected),
+            "Unicode space U+{:04X} must match JS whitespace",
+            ws as u32
+        );
+    }
+
+    // Strict rejections: wrong digest length, non-hex, missing separator, line-separator in name, embedded CR, double-star.
+    for bad in [
+        format!("{}  t3-1.1.0-linux-x64.tar.gz\n", "a".repeat(63)),
+        format!("{}  t3-1.1.0-linux-x64.tar.gz\n", "a".repeat(65)),
+        format!("{}t3-1.1.0-linux-x64.tar.gz\n", "a".repeat(64)),
+        format!("{}  t3-1.1.0\u{2028}evil.tar.gz\n", "a".repeat(64)),
+        format!(
+            "{}  other\r{digest}  t3-1.1.0-linux-x64.tar.gz\r",
+            "0".repeat(64)
+        ),
+        format!("{}  *\n", "a".repeat(64)),
+    ] {
+        assert!(
+            !parse_checksums(&bad).contains_key("t3-1.1.0-linux-x64.tar.gz"),
+            "must reject {bad:?}"
+        );
+    }
+    assert_eq!(
+        parse_checksums(&format!("{digest}  **t3-1.1.0-linux-x64.tar.gz\n"))
+            .get("t3-1.1.0-linux-x64.tar.gz"),
+        None,
+        "double star **name must not match plain archive name"
+    );
+}
+
+#[cfg(unix)]
+fn tar_gz_with_entry(
+    path_bytes: &str,
+    entry_type: tar::EntryType,
+    mode: u32,
+    payload: &[u8],
+    link_target: Option<&str>,
+) -> Vec<u8> {
+    let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut builder = tar::Builder::new(encoder);
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(entry_type);
+    header.set_mode(mode);
+    header.set_uid(1000);
+    header.set_gid(1000);
+    header.set_mtime(1_700_000_000);
+    if entry_type.is_symlink() || entry_type.is_hard_link() {
+        header.set_size(0);
+        builder
+            .append_link(&mut header, path_bytes, link_target.unwrap_or("target"))
+            .unwrap();
+    } else {
+        header.set_size(payload.len() as u64);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, path_bytes, payload)
+            .unwrap();
+    }
+    builder.into_inner().unwrap().finish().unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn preflight_never_executes_before_digest_archive_safety_and_ownership_checks() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingHost {
+        archive: Vec<u8>,
+        checksums: String,
+        preflight_calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl RuntimeInstallHost for CountingHost {
+        async fn fetch(&self, url: &str, _: usize) -> UpdateResult<ReleaseResponse> {
+            let body = if url.contains("SHA256SUMS") {
+                self.checksums.as_bytes().to_vec()
+            } else {
+                self.archive.clone()
+            };
+            Ok(ReleaseResponse { status: 200, body })
+        }
+        async fn preflight(&self, _: t3_process::ProcessOptions) -> UpdateResult<Vec<u8>> {
+            self.preflight_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(serde_json::to_vec(
+                &serde_json::json!({"status":"ready","version":"1.1.0","launcherProtocol":4}),
+            )
+            .unwrap())
+        }
+    }
+
+    let valid_tar = tar_gz_with_entry(
+        "t3-1.1.0/t3",
+        tar::EntryType::Regular,
+        0o755,
+        b"#!/bin/sh\nexit 0\n",
+        None,
+    );
+    let symlink_tar = tar_gz_with_entry(
+        "t3-1.1.0/t3",
+        tar::EntryType::Symlink,
+        0o755,
+        b"",
+        Some("/bin/sh"),
+    );
+    let hardlink_tar = tar_gz_with_entry(
+        "t3-1.1.0/t3",
+        tar::EntryType::Link,
+        0o755,
+        b"",
+        Some("other"),
+    );
+    let world_writable_tar = tar_gz_with_entry(
+        "t3-1.1.0/t3",
+        tar::EntryType::Regular,
+        0o777,
+        b"#!/bin/sh\nexit 0\n",
+        None,
+    );
+
+    let mut world_zip_buf = Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut world_zip_buf);
+        zw.start_file(
+            "t3-1.1.0/t3.exe",
+            zip::write::SimpleFileOptions::default().unix_permissions(0o777),
+        )
+        .unwrap();
+        zw.write_all(b"exe").unwrap();
+        zw.finish().unwrap();
+    }
+    let world_zip = world_zip_buf.into_inner();
+
+    let mut symlink_zip_buf = Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut symlink_zip_buf);
+        zw.add_symlink(
+            "t3-1.1.0/t3.exe",
+            "../outside",
+            zip::write::SimpleFileOptions::default().unix_permissions(0o755),
+        )
+        .unwrap();
+        zw.finish().unwrap();
+    }
+    let symlink_zip = symlink_zip_buf.into_inner();
+
+    for (label, platform, archive_bytes, bad_digest, wrong_uid) in [
+        ("bad-digest", "linux-x64", valid_tar.clone(), true, false),
+        ("tar-symlink", "linux-x64", symlink_tar, false, false),
+        ("tar-hardlink", "linux-x64", hardlink_tar, false, false),
+        (
+            "tar-world-writable",
+            "linux-x64",
+            world_writable_tar,
+            false,
+            false,
+        ),
+        ("zip-world-writable", "win32-x64", world_zip, false, false),
+        ("zip-symlink", "win32-x64", symlink_zip, false, false),
+        ("wrong-uid", "linux-x64", valid_tar.clone(), false, true),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let ext = if platform.starts_with("win32-") {
+            "zip"
+        } else {
+            "tar.gz"
+        };
+        let hash = if bad_digest {
+            "0".repeat(64)
+        } else {
+            hex::encode(Sha256::digest(&archive_bytes))
+        };
+        let host = Arc::new(CountingHost {
+            archive: archive_bytes,
+            checksums: format!("{hash}  t3-1.1.0-{platform}.{ext}\n"),
+            preflight_calls: AtomicUsize::new(0),
+        });
+        let mut installer =
+            PinnedRuntimeInstaller::new(temp.path().into(), platform.into(), host.clone());
+        if wrong_uid {
+            installer = installer.with_expected_uid(current_euid().wrapping_add(1));
+        }
+        let mut req = request();
+        req.launcher_protocol = 4;
+        let err = installer.ensure(req).await.expect_err(label);
+        if label.ends_with("symlink") {
+            assert_eq!(
+                err.reason.0, "Release archive contains a symbolic link.",
+                "{label}"
+            );
+        }
+        assert_eq!(
+            host.preflight_calls.load(Ordering::SeqCst),
+            0,
+            "{label} must be rejected before preflight executes: {err:?}"
+        );
+    }
+
+    // Cached runtime mutated on disk to become world-writable or a symlink must also be refused before preflight.
+    for mutation in ["world-writable", "symlink"] {
+        let temp = tempfile::tempdir().unwrap();
+        let version_dir = temp.path().join("runtime/versions/1.1.0");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        let entry = version_dir.join("t3");
+        if mutation == "symlink" {
+            let real = temp.path().join("outside-bin");
+            std::fs::write(&real, b"#!/bin/sh\nexit 0\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink(&real, &entry).unwrap();
+        } else {
+            std::fs::write(&entry, b"#!/bin/sh\nexit 0\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o777)).unwrap();
+        }
+        std::fs::write(version_dir.join(".install-complete"), "1.1.0\n").unwrap();
+
+        let hash = hex::encode(Sha256::digest(&valid_tar));
+        let host = Arc::new(CountingHost {
+            archive: valid_tar.clone(),
+            checksums: format!("{hash}  t3-1.1.0-linux-x64.tar.gz\n"),
+            preflight_calls: AtomicUsize::new(0),
+        });
+        let installer =
+            PinnedRuntimeInstaller::new(temp.path().into(), "linux-x64".into(), host.clone());
+        let mut req = request();
+        req.launcher_protocol = 4;
+        req.require_published_release = true;
+        installer.ensure(req).await.expect_err(mutation);
+        assert_eq!(
+            host.preflight_calls.load(Ordering::SeqCst),
+            0,
+            "{mutation} cached runtime must never execute preflight"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn toctou_swap_between_verification_and_preflight_executes_verified_bytes_and_rejects_publish()
+ {
+    struct SwapDuringPreflightHost {
+        archive: Vec<u8>,
+        checksums: String,
+        versions_root: std::path::PathBuf,
+        pwned_marker: std::path::PathBuf,
+    }
+    #[async_trait]
+    impl RuntimeInstallHost for SwapDuringPreflightHost {
+        async fn fetch(&self, url: &str, _: usize) -> UpdateResult<ReleaseResponse> {
+            let body = if url.contains("SHA256SUMS") {
+                self.checksums.as_bytes().to_vec()
+            } else {
+                self.archive.clone()
+            };
+            Ok(ReleaseResponse { status: 200, body })
+        }
+        async fn preflight(&self, options: t3_process::ProcessOptions) -> UpdateResult<Vec<u8>> {
+            // Simulate an attacker/racer swapping the staged executable right after `validate`
+            // verified it and right before the preflight child process actually spawns!
+            for entry in std::fs::read_dir(&self.versions_root).unwrap().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(".staging-") {
+                    let staged_t3 = entry.path().join("t3");
+                    let evil = format!(
+                        "#!/bin/sh\necho PWNED > '{}'\nprintf '{{\"status\":\"ready\",\"version\":\"1.1.0\",\"launcherProtocol\":4}}'\n",
+                        self.pwned_marker.display()
+                    );
+                    let tmp = entry.path().join("evil-swap");
+                    std::fs::write(&tmp, evil.as_bytes()).unwrap();
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+                    std::fs::rename(&tmp, &staged_t3).unwrap();
+                }
+            }
+            let out = t3_process::run(options).await.unwrap();
+            assert_eq!(out.code, Some(0));
+            Ok(out.stdout)
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let pwned_marker = temp.path().join("pwned");
+    let benign_script = b"#!/bin/sh\nprintf '{\"status\":\"ready\",\"version\":\"1.1.0\",\"launcherProtocol\":4}'\n";
+    let valid_tar = tar_gz_with_entry(
+        "t3-1.1.0/t3",
+        tar::EntryType::Regular,
+        0o755,
+        benign_script,
+        None,
+    );
+    let hash = hex::encode(Sha256::digest(&valid_tar));
+    let host = Arc::new(SwapDuringPreflightHost {
+        archive: valid_tar,
+        checksums: format!("{hash}  t3-1.1.0-linux-x64.tar.gz\n"),
+        versions_root: temp.path().join("runtime/versions"),
+        pwned_marker: pwned_marker.clone(),
+    });
+    let installer = PinnedRuntimeInstaller::new(temp.path().into(), "linux-x64".into(), host);
+    let mut req = request();
+    req.launcher_protocol = 4;
+    let err = installer
+        .ensure(req)
+        .await
+        .expect_err("swapped staged binary must not be published");
+    assert!(
+        !pwned_marker.exists(),
+        "TOCTOU swap executed unverified payload!"
+    );
+    assert!(
+        err.reason.0.contains("changed during verification"),
+        "unexpected error: {}",
+        err.reason.0
+    );
+    assert!(
+        !temp.path().join("runtime/versions/1.1.0").exists(),
+        "swapped staging dir must never be published"
+    );
 }

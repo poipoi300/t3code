@@ -1,3 +1,15 @@
+pub mod backup;
+pub mod ipc;
+pub mod lock;
+pub mod preflight;
+pub mod supervisor;
+
+pub use backup::*;
+pub use ipc::*;
+pub use lock::*;
+pub use preflight::*;
+pub use supervisor::*;
+
 use crate::{Error, Result};
 use std::{collections::BTreeMap, fs, path::Path};
 
@@ -271,6 +283,11 @@ pub fn compare_exact_service_versions(left: &str, right: &str) -> Result<std::cm
     }
 }
 pub fn parse_service_state(raw: &str) -> Result<ServiceState> {
+    if raw.len() > MAX_IPC_FRAME_BYTES
+        || !check_json_nesting_depth(raw.as_bytes(), MAX_IPC_JSON_DEPTH)
+    {
+        return Err(Error::Refused("service state is invalid or unsupported"));
+    }
     let value: serde_json::Value = serde_json::from_str(raw)
         .map_err(|_| Error::Refused("service state is invalid or unsupported"))?;
     let mut state: ServiceState = serde_json::from_value(value.clone())
@@ -388,6 +405,49 @@ pub fn disabled_service_task(xml: &str) -> String {
         )
     }
 }
+pub fn repoint_service_unit(contents: &str, version: &str) -> Result<String> {
+    if !is_exact_service_version(version) {
+        return Err(Error::Invalid);
+    }
+    static PATTERNS: std::sync::LazyLock<Vec<regex::Regex>> = std::sync::LazyLock::new(|| {
+        [
+            r#"(?m)^(ExecStart=.*?[\\/]runtime[\\/]versions[\\/])([^\\/\s"]+)([\\/]t3["\s])"#,
+            r#"(<string>[^<]*?[\\/]runtime[\\/]versions[\\/])([^\\/<]+)([\\/]t3</string>\s*<string>__service-launcher</string>)"#,
+            r#"(<Arguments>--headless "[^"<]*?[\\/]runtime[\\/]versions[\\/])([^\\/"<]+)([\\/]t3\.exe" "__service-launcher")"#,
+        ]
+        .into_iter()
+        .filter_map(|p| regex::Regex::new(p).ok())
+        .collect()
+    });
+    for pattern in PATTERNS.iter() {
+        let Some(captures) = pattern.captures(contents) else {
+            continue;
+        };
+        let (Some(whole), Some(prefix), Some(current), Some(suffix)) = (
+            captures.get(0),
+            captures.get(1),
+            captures.get(2),
+            captures.get(3),
+        ) else {
+            continue;
+        };
+        if is_exact_service_version(current.as_str())
+            && compare_exact_service_versions(current.as_str(), version)
+                .is_ok_and(|ord| ord != std::cmp::Ordering::Less)
+        {
+            return Ok(contents.to_owned());
+        }
+        let mut out = String::with_capacity(contents.len() + version.len());
+        out.push_str(&contents[..whole.start()]);
+        out.push_str(prefix.as_str());
+        out.push_str(version);
+        out.push_str(suffix.as_str());
+        out.push_str(&contents[whole.end()..]);
+        return Ok(out);
+    }
+    Ok(contents.to_owned())
+}
+
 pub fn read_service_environment(
     base: &Path,
     inherited: &BTreeMap<String, String>,
@@ -410,6 +470,12 @@ pub fn read_service_environment(
                 "T3CODE_HOME",
                 "T3_BOOT_SERVICE_UNIT",
                 "T3_SERVICE_LAUNCHER_CONTEXT",
+                "T3_SERVICE_LAUNCHER_SOCKET",
+                "NODE_CHANNEL_FD",
+                "NODE_CHANNEL_SERIALIZATION_MODE",
+                "LD_PRELOAD",
+                "LD_LIBRARY_PATH",
+                "DYLD_INSERT_LIBRARIES",
             ]
             .contains(&name.to_ascii_uppercase().as_str())
         {

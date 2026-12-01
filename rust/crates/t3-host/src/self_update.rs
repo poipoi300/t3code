@@ -1,6 +1,7 @@
 use crate::{
-    desktop_update::DesktopAppUpdate, policy::ManagedPolicy,
-    service_launcher::is_exact_service_version,
+    desktop_update::DesktopAppUpdate,
+    policy::ManagedPolicy,
+    service_launcher::{compare_exact_service_versions, is_exact_service_version},
 };
 use async_trait::async_trait;
 use std::{
@@ -58,6 +59,13 @@ pub trait UpdateHost: Send + Sync {
     fn launcher_protocol(&self) -> Option<u32>;
     fn startup_outcome(&self) -> Option<ServerSelfUpdateOutcome> {
         None
+    }
+    async fn prepare_trial(
+        &self,
+        _base_dir: &Path,
+        _search: &crate::pinned_runtime::LauncherSearch,
+    ) -> UpdateResult<Option<ServerSelfUpdateOutcome>> {
+        Ok(None)
     }
     /// Read the current persisted migration head, at least this build's head; unavailable means None.
     async fn migration_head(&self) -> Option<i64>;
@@ -198,6 +206,14 @@ impl ServerSelfUpdate {
                 "'{version}' is not an exact t3 version."
             )));
         }
+        if is_exact_service_version(&self.current_version)
+            && !compare_exact_service_versions(version, &self.current_version)
+                .is_ok_and(|ord| ord == std::cmp::Ordering::Greater)
+        {
+            return Err(update_error(
+                "Remote updates must select a newer server version.",
+            ));
+        }
         if self.in_flight.swap(true, Ordering::SeqCst) {
             return Err(update_error("A server update is already in progress."));
         }
@@ -279,6 +295,13 @@ pub trait LauncherClient: Send + Sync {
     fn startup_outcome(&self) -> Option<ServerSelfUpdateOutcome> {
         None
     }
+    async fn prepare_trial(
+        &self,
+        _base_dir: &Path,
+        _search: &crate::pinned_runtime::LauncherSearch,
+    ) -> UpdateResult<Option<ServerSelfUpdateOutcome>> {
+        Ok(None)
+    }
     async fn request_update(&self, version: &str, database: &Path) -> UpdateResult<String>;
     async fn handoff_accepted(&self);
 }
@@ -307,6 +330,13 @@ impl UpdateHost for NativeUpdateHost {
     }
     fn startup_outcome(&self) -> Option<ServerSelfUpdateOutcome> {
         self.launcher.startup_outcome()
+    }
+    async fn prepare_trial(
+        &self,
+        base_dir: &Path,
+        search: &crate::pinned_runtime::LauncherSearch,
+    ) -> UpdateResult<Option<ServerSelfUpdateOutcome>> {
+        self.launcher.prepare_trial(base_dir, search).await
     }
     async fn migration_head(&self) -> Option<i64> {
         self.database

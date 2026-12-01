@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 t3-contracts = { path = "../t3-contracts" }
-tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
+tokio = { version = "1", features = ["sync", "time", "rt", "macros", "net", "io-util", "process", "signal", "fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -29,7 +29,7 @@ getrandom = "0.3"
 hex = "0.4"
 tempfile = "3"
 dunce = "1"
-sysinfo = { version = "0.37", default-features = false, features = ["system"] }
+sysinfo = { version = "0.37", default-features = false, features = ["system", "disk"] }
 cap-std = "3.4.6"
 cap-fs-ext = "3.4.6"
 regex = "1"

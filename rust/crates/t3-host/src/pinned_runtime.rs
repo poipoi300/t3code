@@ -83,10 +83,205 @@ impl RuntimeInstallHost for NativeRuntimeInstallHost {
         Ok(output.stdout)
     }
 }
+pub fn current_euid() -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        static EUID: OnceLock<u32> = OnceLock::new();
+        *EUID.get_or_init(|| {
+            if let Ok(meta) = fs::metadata("/proc/self") {
+                return meta.uid();
+            }
+            tempfile::NamedTempFile::new()
+                .ok()
+                .and_then(|f| f.as_file().metadata().ok())
+                .map_or(u32::MAX, |m| m.uid())
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+fn is_js_whitespace(c: char) -> bool {
+    (c != '\u{0085}' && c.is_whitespace()) || c == '\u{feff}'
+}
+
+/// Parses `SHA256SUMS` with ECMAScript whitespace rules (`U+FEFF` is whitespace; `U+0085` is not).
+pub fn parse_checksums(text: &str) -> std::collections::BTreeMap<String, String> {
+    let mut checksums = std::collections::BTreeMap::new();
+    for raw_line in text
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+    {
+        let trimmed = raw_line.trim_matches(is_js_whitespace);
+        if trimmed.len() <= 64 || !trimmed.is_char_boundary(64) {
+            continue;
+        }
+        let (digest, after_hash) = trimmed.split_at(64);
+        if !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            continue;
+        }
+        let rest = after_hash.trim_start_matches(is_js_whitespace);
+        if rest.len() == after_hash.len() {
+            continue;
+        }
+        let candidate = rest.strip_prefix('*').unwrap_or(rest);
+        if !candidate
+            .chars()
+            .next()
+            .is_some_and(|c| !is_js_whitespace(c))
+            || candidate.contains(['\r', '\n', '\u{2028}', '\u{2029}'])
+        {
+            continue;
+        }
+        checksums.insert(candidate.to_owned(), digest.to_ascii_lowercase());
+    }
+    checksums
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExecutableIdentity {
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mtime_sec: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+}
+
+pub fn ensure_private_directory(path: &Path, expected_uid: u32) -> UpdateResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(path)
+                    .map_err(|_| update_error("Could not prepare the pinned runtime directory."))?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(path)
+                    .map_err(|_| update_error("Could not prepare the pinned runtime directory."))?;
+            }
+        }
+        Err(_) => {
+            return Err(update_error(
+                "Could not inspect the pinned runtime directory.",
+            ));
+        }
+    }
+    verify_owned_directory(path, expected_uid)
+}
+
+pub fn verify_owned_directory(path: &Path, expected_uid: u32) -> UpdateResult<()> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|_| update_error("Could not inspect the pinned runtime directory."))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(update_error("Pinned runtime directory is a symbolic link."));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if metadata.uid() != expected_uid {
+            return Err(update_error(
+                "Pinned runtime directory is owned by another user.",
+            ));
+        }
+        if metadata.permissions().mode() & 0o002 != 0 {
+            return Err(update_error("Pinned runtime directory is world-writable."));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = expected_uid;
+    Ok(())
+}
+
+pub fn verify_runtime_executable(
+    entry: &Path,
+    expected_uid: u32,
+    require_exec_bit: bool,
+) -> UpdateResult<fs::File> {
+    open_verified_executable(entry, expected_uid, require_exec_bit).map(|(file, _)| file)
+}
+
+fn open_verified_executable(
+    entry: &Path,
+    expected_uid: u32,
+    require_exec_bit: bool,
+) -> UpdateResult<(fs::File, ExecutableIdentity)> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(entry).map_err(|error| {
+        #[cfg(unix)]
+        if error.raw_os_error() == Some(libc::ELOOP) {
+            return update_error("Pinned runtime executable is a symbolic link.");
+        }
+        let _ = error;
+        update_error("The staged service runtime is missing.")
+    })?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| update_error("Could not inspect the staged service runtime."))?;
+    if !metadata.file_type().is_file() {
+        return Err(update_error("The staged service runtime is missing."));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if metadata.uid() != expected_uid {
+            return Err(update_error(
+                "Pinned runtime executable is owned by another user.",
+            ));
+        }
+        let mode = metadata.permissions().mode();
+        if mode & 0o002 != 0 {
+            return Err(update_error("Pinned runtime executable is world-writable."));
+        }
+        if require_exec_bit && mode & 0o111 == 0 {
+            return Err(update_error("Pinned runtime executable is not executable."));
+        }
+        Ok((
+            file,
+            ExecutableIdentity {
+                len: metadata.len(),
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                mtime_sec: metadata.mtime(),
+                mtime_nsec: metadata.mtime_nsec(),
+            },
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (expected_uid, require_exec_bit);
+        Ok((
+            file,
+            ExecutableIdentity {
+                len: metadata.len(),
+            },
+        ))
+    }
+}
+
 pub struct PinnedRuntimeInstaller {
     base_dir: PathBuf,
     platform_key: String,
     host: Arc<dyn RuntimeInstallHost>,
+    expected_uid: u32,
 }
 impl PinnedRuntimeInstaller {
     pub fn new(base_dir: PathBuf, platform_key: String, host: Arc<dyn RuntimeInstallHost>) -> Self {
@@ -94,7 +289,12 @@ impl PinnedRuntimeInstaller {
             base_dir,
             platform_key,
             host,
+            expected_uid: current_euid(),
         }
+    }
+    pub fn with_expected_uid(mut self, expected_uid: u32) -> Self {
+        self.expected_uid = expected_uid;
+        self
     }
     pub fn native(base_dir: PathBuf) -> Self {
         let os = if cfg!(windows) {
@@ -133,9 +333,10 @@ impl PinnedRuntimeInstaller {
             return Err(update_error("No t3 release archive supports this machine."));
         }
         let _lock = INSTALL_LOCK.get_or_init(|| Mutex::new(())).lock().await;
-        let root = self.base_dir.join("runtime/versions");
-        fs::create_dir_all(&root)
-            .map_err(|_| update_error("Could not prepare the pinned runtime directory."))?;
+        let runtime_dir = self.base_dir.join("runtime");
+        ensure_private_directory(&runtime_dir, self.expected_uid)?;
+        let root = runtime_dir.join("versions");
+        ensure_private_directory(&root, self.expected_uid)?;
         let destination = root.join(&request.target_version);
         let entry_name = if self.platform_key.starts_with("win32-") {
             "t3.exe"
@@ -154,6 +355,7 @@ impl PinnedRuntimeInstaller {
                 {
                     return Err(update_error("Pinned runtime directory is a symbolic link."));
                 }
+                verify_owned_directory(&destination, self.expected_uid)?;
                 true
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
@@ -163,7 +365,16 @@ impl PinnedRuntimeInstaller {
                 ));
             }
         };
-        let cached = entry.is_file()
+        if destination_exists
+            && fs::symlink_metadata(&entry).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(update_error(
+                "Pinned runtime executable is a symbolic link.",
+            ));
+        }
+        let cached = destination_exists
+            && fs::symlink_metadata(&entry)
+                .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
             && fs::read_to_string(&sentinel).is_ok_and(|s| s.trim() == request.target_version);
         if destination_exists && !cached {
             if !direct_directory(&root, &destination) {
@@ -189,32 +400,25 @@ impl PinnedRuntimeInstaller {
                 .await?;
             let checksums = String::from_utf8(raw)
                 .map_err(|_| update_error("Release checksums are invalid."))?;
-            let expected = checksums
-                .lines()
-                .rev()
-                .filter_map(|line| {
-                    let (hash, name) = line.trim().split_once(char::is_whitespace)?;
-                    let name = name.trim_start();
-                    Some((hash, name.strip_prefix('*').unwrap_or(name)))
-                })
-                .find(|(hash, name)| {
-                    *name == archive_name
-                        && hash.len() == 64
-                        && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-                })
-                .map(|(hash, _)| hash.to_ascii_lowercase());
-            Some(expected.ok_or_else(|| unpublished(&request))?)
+            let parsed = parse_checksums(&checksums);
+            Some(
+                parsed
+                    .get(&archive_name)
+                    .cloned()
+                    .ok_or_else(|| unpublished(&request))?,
+            )
         } else {
             None
         };
         if cached {
-            self.validate(&entry, &request).await?;
+            self.validate(&entry, entry_name, &root, &request).await?;
             return Ok(entry);
         }
         let staging = tempfile::Builder::new()
             .prefix(".staging-")
             .tempdir_in(&root)
             .map_err(|_| update_error("Could not prepare the pinned runtime directory."))?;
+        verify_owned_directory(staging.path(), self.expected_uid)?;
         let archive = self
             .asset(&request, &archive_name, "archive", ARCHIVE_LIMIT)
             .await?;
@@ -233,7 +437,8 @@ impl PinnedRuntimeInstaller {
         .map_err(|_| update_error("Release extraction timed out."))?
         .map_err(|_| update_error("Release extraction stopped unexpectedly."))??;
         let staged_entry = staging.path().join(entry_name);
-        self.validate(&staged_entry, &request).await?;
+        self.validate(&staged_entry, entry_name, &root, &request)
+            .await?;
         fs::write(
             staging.path().join(".install-complete"),
             format!("{}\n", request.target_version),
@@ -245,7 +450,8 @@ impl PinnedRuntimeInstaller {
             {
                 return Err(update_error("Could not publish the pinned runtime."));
             }
-            self.validate(&entry, &request).await?;
+            verify_owned_directory(&destination, self.expected_uid)?;
+            self.validate(&entry, entry_name, &root, &request).await?;
         }
         Ok(entry)
     }
@@ -300,26 +506,72 @@ impl PinnedRuntimeInstaller {
         }
         Err(update_error("Release download failed."))
     }
-    async fn validate(&self, entry: &Path, request: &RuntimeRequest) -> UpdateResult<()> {
-        if !entry.is_file() {
-            return Err(update_error("The staged service runtime is missing."));
+    async fn validate(
+        &self,
+        entry: &Path,
+        entry_name: &str,
+        root: &Path,
+        request: &RuntimeRequest,
+    ) -> UpdateResult<()> {
+        let require_exec = !self.platform_key.starts_with("win32-");
+        let (mut verified_file, before_identity) =
+            open_verified_executable(entry, self.expected_uid, require_exec)?;
+        let exec_dir = tempfile::Builder::new()
+            .prefix(".preflight-")
+            .tempdir_in(root)
+            .map_err(|_| update_error("Could not prepare the staged service preflight."))?;
+        verify_owned_directory(exec_dir.path(), self.expected_uid)?;
+        let stage_exec = exec_dir.path().join(".stage");
+        let exec_path = exec_dir.path().join(entry_name);
+        {
+            let mut open = fs::OpenOptions::new();
+            open.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open.mode(0o700).custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut out = open
+                .open(&stage_exec)
+                .map_err(|_| update_error("Could not prepare the staged service preflight."))?;
+            std::io::copy(&mut verified_file, &mut out)
+                .map_err(|_| update_error("Could not prepare the staged service preflight."))?;
+            out.sync_all()
+                .map_err(|_| update_error("Could not prepare the staged service preflight."))?;
         }
+        drop(verified_file);
+        fs::rename(&stage_exec, &exec_path)
+            .map_err(|_| update_error("Could not prepare the staged service preflight."))?;
         let protocol = request.launcher_protocol.to_string();
-        let mut options = t3_process::ProcessOptions::new(entry.as_os_str()).args([
+        let mut options = t3_process::ProcessOptions::new(exec_path.as_os_str()).args([
             "__service-preflight",
             "--database-path",
             &request.database_path.to_string_lossy(),
             "--launcher-protocol",
             &protocol,
         ]);
+        for key in [
+            "NODE_CHANNEL_FD",
+            "NODE_CHANNEL_SERIALIZATION_MODE",
+            "T3_SERVICE_LAUNCHER_SOCKET",
+            "T3_SERVICE_LAUNCHER_CONTEXT",
+        ] {
+            options.env.insert(key.into(), None);
+        }
         options.timeout = Some(Duration::from_secs(180));
         options.max_output_bytes = 1024 * 1024;
         let bytes = tokio::time::timeout(Duration::from_secs(180), self.host.preflight(options))
             .await
             .map_err(|_| update_error("The staged service preflight timed out."))??;
+        drop(exec_dir);
         if bytes.len() > 1024 * 1024 {
             return Err(update_error(
                 "The staged service preflight output is too large.",
+            ));
+        }
+        if !crate::service_launcher::check_json_nesting_depth(&bytes, 16) {
+            return Err(update_error(
+                "Could not decode the staged service preflight.",
             ));
         }
         let result: serde_json::Value = serde_json::from_slice(&bytes)
@@ -339,6 +591,12 @@ impl PinnedRuntimeInstaller {
         {
             return Err(update_error(
                 "The staged service preflight protocol does not match.",
+            ));
+        }
+        let (_, after_identity) = open_verified_executable(entry, self.expected_uid, require_exec)?;
+        if after_identity != before_identity {
+            return Err(update_error(
+                "Pinned runtime executable changed during verification.",
             ));
         }
         Ok(())
@@ -395,6 +653,11 @@ fn extract_archive(bytes: &[u8], destination: &Path, is_zip: bool) -> UpdateResu
             if entry.is_symlink() {
                 return Err(update_error("Release archive contains a symbolic link."));
             }
+            if entry.unix_mode().is_some_and(|mode| mode & 0o002 != 0) {
+                return Err(update_error(
+                    "Release archive contains a world-writable entry.",
+                ));
+            }
             let name = entry.name().map_err(|_| failure())?.into_owned();
             let Some(relative) = stripped_path(Path::new(&name))? else {
                 continue;
@@ -411,17 +674,28 @@ fn extract_archive(bytes: &[u8], destination: &Path, is_zip: bool) -> UpdateResu
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).map_err(|_| failure())?;
             }
-            let mut output = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-                .map_err(|_| failure())?;
+            let mut open = fs::OpenOptions::new();
+            open.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut output = open.open(path).map_err(|_| failure())?;
             let size = entry.size();
             std::io::copy(
                 &mut entry.by_ref().take(size.saturating_add(1)),
                 &mut output,
             )
             .map_err(|_| failure())?;
+            output.flush().map_err(|_| failure())?;
+            #[cfg(unix)]
+            if let Some(mode) = entry.unix_mode() {
+                use std::os::unix::fs::PermissionsExt;
+                output
+                    .set_permissions(fs::Permissions::from_mode(mode & 0o755))
+                    .map_err(|_| failure())?;
+            }
         }
     } else {
         let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
@@ -430,11 +704,20 @@ fn extract_archive(bytes: &[u8], destination: &Path, is_zip: bool) -> UpdateResu
                 return Err(failure());
             }
             let mut entry = entry.map_err(|_| failure())?;
+            let kind = entry.header().entry_type();
+            if kind.is_symlink() {
+                return Err(update_error("Release archive contains a symbolic link."));
+            }
+            let raw_mode = entry.header().mode().map_err(|_| failure())?;
+            if raw_mode & 0o002 != 0 {
+                return Err(update_error(
+                    "Release archive contains a world-writable entry.",
+                ));
+            }
             let Some(relative) = stripped_path(&entry.path().map_err(|_| failure())?)? else {
                 continue;
             };
             let path = destination.join(relative);
-            let kind = entry.header().entry_type();
             if kind.is_dir() {
                 fs::create_dir_all(path).map_err(|_| failure())?;
                 continue;
@@ -451,23 +734,22 @@ fn extract_archive(bytes: &[u8], destination: &Path, is_zip: bool) -> UpdateResu
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).map_err(|_| failure())?;
             }
-            let mut output = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .map_err(|_| failure())?;
+            let mut open = fs::OpenOptions::new();
+            open.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut output = open.open(&path).map_err(|_| failure())?;
             std::io::copy(&mut entry, &mut output).map_err(|_| failure())?;
             output.flush().map_err(|_| failure())?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(
-                    path,
-                    fs::Permissions::from_mode(
-                        entry.header().mode().map_err(|_| failure())? & 0o777,
-                    ),
-                )
-                .map_err(|_| failure())?;
+                output
+                    .set_permissions(fs::Permissions::from_mode(raw_mode & 0o755))
+                    .map_err(|_| failure())?;
             }
         }
     }
@@ -819,4 +1101,104 @@ async fn remove_runtime_directory(root: PathBuf, path: PathBuf) -> UpdateResult<
     })
     .await
     .map_err(|_| update_error("Runtime removal stopped unexpectedly."))?
+}
+
+/// Repoints owned CLI launchers referencing `<base>/runtime/versions/*` to `<version>`.
+pub fn repoint_launchers(base: &Path, version: &str, search: &LauncherSearch) -> usize {
+    use std::collections::BTreeSet;
+    if !is_exact_service_version(version) {
+        return 0;
+    }
+    let root = base.join("runtime/versions");
+    let real_root = dunce::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let entry_name = if search.windows { "t3.exe" } else { "t3" };
+    let next_target = root.join(version).join(entry_name);
+    if !next_target.is_file() {
+        return 0;
+    }
+    let records = base.join("runtime/launchers");
+    let recorded = fs::read_to_string(&records).unwrap_or_default();
+    let mut candidates = recorded
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(PathBuf::from)
+        .collect::<BTreeSet<_>>();
+    let bin = search
+        .environment
+        .get("T3CODE_INSTALL_BIN_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| search.home.join(".local/bin"));
+    let launcher_name = if search.windows { "t3.cmd" } else { "t3" };
+    candidates.insert(bin.join(launcher_name));
+    if let Some(path) = search
+        .environment
+        .get("PATH")
+        .or_else(|| search.environment.get("Path"))
+    {
+        for dir in path.split(if search.windows { ';' } else { ':' }) {
+            let dir = Path::new(dir);
+            if dir.is_absolute() {
+                candidates.insert(dir.join(launcher_name));
+            }
+        }
+    }
+    let expected_uid = current_euid();
+    let mut repointed = 0usize;
+    for launcher in candidates {
+        let Some(parent) = launcher.parent() else {
+            continue;
+        };
+        if verify_owned_directory(parent, expected_uid).is_err() {
+            continue;
+        }
+        if search.windows {
+            let target_str = next_target.to_string_lossy();
+            if target_str.contains(['"', '\r', '\n', '\0']) {
+                continue;
+            }
+            let current = fs::read_to_string(&launcher).ok().and_then(|s| {
+                s.lines().find_map(|l| {
+                    l.strip_prefix('"')
+                        .and_then(|s| s.split_once('"'))
+                        .map(|(path, _)| PathBuf::from(path))
+                })
+            });
+            let Some(current) = current else {
+                continue;
+            };
+            if !(current.starts_with(&root) || current.starts_with(&real_root)) {
+                continue;
+            }
+            let temp = parent.join(format!(".t3-repoint-{}.cmd", uuid::Uuid::new_v4()));
+            if fs::write(&temp, format!("@echo off\r\n\"{target_str}\" %*\r\n")).is_ok() {
+                if fs::rename(&temp, &launcher).is_ok() {
+                    repointed += 1;
+                } else {
+                    let _ = fs::remove_file(&temp);
+                }
+            }
+        } else {
+            #[cfg(unix)]
+            {
+                if fs::read_link(&launcher).is_err() {
+                    continue;
+                }
+                let Some(resolved) = dunce::canonicalize(&launcher).ok() else {
+                    continue;
+                };
+                if !(resolved.starts_with(&root) || resolved.starts_with(&real_root)) {
+                    continue;
+                }
+                let temp = parent.join(format!(".t3-repoint-{}", uuid::Uuid::new_v4()));
+                if std::os::unix::fs::symlink(&next_target, &temp).is_ok() {
+                    if fs::rename(&temp, &launcher).is_ok() {
+                        repointed += 1;
+                    } else {
+                        let _ = fs::remove_file(&temp);
+                    }
+                }
+            }
+        }
+    }
+    repointed
 }

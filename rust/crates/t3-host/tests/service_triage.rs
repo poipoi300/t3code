@@ -48,7 +48,7 @@ fn service_executable_injection_and_protected_environment_are_refused() {
         assert!(render_systemd(&p).is_err());
     }
     let temp = tempfile::tempdir().unwrap();
-    std::fs::write(temp.path().join("service.env"),"PATH=evil\nT3CODE_HOME=other\nT3_BOOT_SERVICE_UNIT=other\nT3_SERVICE_LAUNCHER_CONTEXT=evil\nexport T3CODE_PORT=1234 # comment\nCUSTOM='a # b'\nMULTILINE=\"first\nsecond\"\nESCAPED=\"a\\nb\"\nLITERAL=\"literal $HOME ${USER} $(whoami) # token\"\nEMPTY=\ninvalid-name=no\n").unwrap();
+    std::fs::write(temp.path().join("service.env"),"PATH=evil\nT3CODE_HOME=other\nT3_BOOT_SERVICE_UNIT=other\nT3_SERVICE_LAUNCHER_CONTEXT=evil\nT3_SERVICE_LAUNCHER_SOCKET=/tmp/evil.sock\nNODE_CHANNEL_FD=3\nNODE_CHANNEL_SERIALIZATION_MODE=json\nLD_PRELOAD=/tmp/evil.so\nLD_LIBRARY_PATH=/tmp/evil\nDYLD_INSERT_LIBRARIES=/tmp/evil.dylib\nexport T3CODE_PORT=1234 # comment\nCUSTOM='a # b'\nMULTILINE=\"first\nsecond\"\nESCAPED=\"a\\nb\"\nLITERAL=\"literal $HOME ${USER} $(whoami) # token\"\nEMPTY=\ninvalid-name=no\n").unwrap();
     let inherited = BTreeMap::from([("PATH".into(), "original".into())]);
     let env = read_service_environment(temp.path(), &inherited).unwrap();
     assert_eq!(env["PATH"], "original");
@@ -58,8 +58,31 @@ fn service_executable_injection_and_protected_environment_are_refused() {
     assert_eq!(env["ESCAPED"], "a\nb");
     assert_eq!(env["LITERAL"], "literal $HOME ${USER} $(whoami) # token");
     assert_eq!(env["EMPTY"], "");
-    assert!(!env.contains_key("T3CODE_HOME"));
-    assert!(!env.contains_key("invalid-name"));
+    for blocked in [
+        "T3CODE_HOME",
+        "T3_BOOT_SERVICE_UNIT",
+        "T3_SERVICE_LAUNCHER_CONTEXT",
+        "T3_SERVICE_LAUNCHER_SOCKET",
+        "NODE_CHANNEL_FD",
+        "NODE_CHANNEL_SERIALIZATION_MODE",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "invalid-name",
+    ] {
+        assert!(!env.contains_key(blocked), "{blocked} must be stripped");
+    }
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("service-definitions.json")).unwrap();
+    let systemd_unit = fixture["systemd"].as_str().unwrap();
+    let repointed = repoint_service_unit(systemd_unit, "99.0.0").unwrap();
+    assert!(repointed.contains("runtime/versions/99.0.0/t3"));
+    assert_eq!(
+        repoint_service_unit(&repointed, "1.0.0").unwrap(),
+        repointed,
+        "repoint_service_unit must never downgrade a unit already on a newer version"
+    );
+    assert!(repoint_service_unit(systemd_unit, "1.0.0\nExecStart=/bin/sh").is_err());
 }
 #[test]
 fn source_ref_prefers_peeled_tag_then_main_and_rejects_unsafe_commit_names() {

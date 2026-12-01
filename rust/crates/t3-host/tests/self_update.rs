@@ -104,9 +104,15 @@ async fn update_refuses_policy_invalid_versions_and_incompatible_track_before_in
         "latest",
         "1.1.0;echo bad",
         "1.1.0-nightly.20261028.1",
+        "1.0.0",
+        "0.9.9",
     ] {
         assert!(s.update(input(version)).await.is_err());
     }
+    assert_eq!(
+        s.update(input("0.9.9")).await.unwrap_err().reason.0,
+        "Remote updates must select a newer server version."
+    );
     assert_eq!(h.calls.load(Ordering::SeqCst), 0);
     let policy=serde_json::from_value(serde_json::json!({"schemaVersion":1,"organization":"Example Corp","limits":{"updates":{"mode":"off"}}})).unwrap();
     let s = service(
