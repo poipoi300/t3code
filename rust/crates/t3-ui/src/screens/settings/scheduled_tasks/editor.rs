@@ -175,7 +175,7 @@ struct Draft {
     clock: Signal<String>,
     weekdays: Signal<BTreeSet<i64>>,
     run_date: Signal<String>,
-    run_time: Signal<Option<nsh_base::TimeOfDay>>,
+    run_time: Signal<String>,
     saved_run_at: Stored<Option<String>>,
     webhook: WebhookDraft,
 }
@@ -279,14 +279,9 @@ impl Draft {
                 _ => (1..6).collect(),
             }),
             run_date: signal(local.map_or_else(String::new, |local| local.date().to_string())),
-            run_time: signal(local.and_then(|local| {
-                local
-                    .strftime("%H:%M")
-                    .to_string()
-                    .parse()
-                    .ok()
-                    .map(nsh_base::TimeOfDay)
-            })),
+            run_time: signal(
+                local.map_or_else(String::new, |local| local.strftime("%H:%M").to_string()),
+            ),
             saved_run_at: stored(saved_run_at),
             webhook: WebhookDraft::new(match schedule {
                 Some(ScheduledTaskSchedule::Webhook(webhook)) => Some(webhook),
@@ -360,7 +355,7 @@ impl Draft {
                 }
                 let run_at = once_run_at(
                     &self.run_date.get_untracked(),
-                    self.run_time.get_untracked(),
+                    self.run_time.with_untracked(|time| parse_run_time(time)),
                     self.saved_run_at.get().as_deref(),
                     time_zone,
                 )?;
@@ -927,7 +922,7 @@ pub(super) fn screen(
             .child(text_field("Prompt", draft.prompt, saving, true))
             .child(connected)
             .child(project_picker)
-            .child(schedule_fields(draft, task, machine_context, actions))
+            .child(schedule_fields(draft, task, machine_context, actions, zone))
             .child(destination_fields(draft, machine_context, project, actions))
             .child(workspace_fields(draft, saving))
             .child(model_picker)
@@ -1039,6 +1034,7 @@ fn schedule_fields(
     task: Stored<Option<Rc<ScheduledTask>>>,
     catalog: Memo<Catalog>,
     actions: EditorActions,
+    zone: Stored<TimeZone>,
 ) -> impl IntoElement {
     let saving = actions.saving;
     let choices = region(
@@ -1075,8 +1071,15 @@ fn schedule_fields(
                 "interval" => {
                     text_field("Interval (minutes)", draft.interval, saving, false).into_element()
                 }
-                "once" => once_fields(draft, saving).into_element(),
-                "webhook" => webhook_fields(draft.webhook, actions).into_element(),
+                "once" => once_fields(draft, saving, zone).into_element(),
+                "webhook" => {
+                    let saved = task.with(|task| {
+                        task.as_ref().is_some_and(|task| {
+                            matches!(task.schedule, ScheduledTaskSchedule::Webhook(_))
+                        })
+                    });
+                    webhook_fields(draft.webhook, actions, saved).into_element()
+                }
                 _ => {
                     let mut days = view().app_class(tw("flex flex-row flex-wrap gap-2"));
                     for day in [1, 2, 3, 4, 5, 6, 0] {
@@ -1116,16 +1119,18 @@ fn schedule_fields(
         ))
 }
 
-fn once_fields(draft: Draft, saving: Signal<bool>) -> impl IntoElement {
+fn parse_run_time(time: &str) -> Option<nsh_base::TimeOfDay> {
+    let time = time.trim();
+    if time.len() != 5 {
+        return None;
+    }
+    time.parse().ok().map(nsh_base::TimeOfDay)
+}
+
+fn once_fields(draft: Draft, saving: Signal<bool>, zone: Stored<TimeZone>) -> impl IntoElement {
     use crate::ui::calendar::{CalendarOptions, calendar, calendar_day, local_today};
 
     let calendar_open = signal(false);
-    let time = element_ref();
-    time.on_focus_in(move || {
-        if draft.run_time.get_untracked().is_none() {
-            draft.run_time.set(Some(nsh_base::TimeOfDay::default()));
-        }
-    });
     let selected = move || {
         let date = parse_date(&draft.run_date.get())?;
         Some(calendar_day(
@@ -1139,7 +1144,54 @@ fn once_fields(draft: Draft, saving: Signal<bool>) -> impl IntoElement {
     } else {
         nsh_base::HourCycle::H23
     };
-    let zone = locale_settings().time_zone.to_string();
+    let zone_name = zone.with(|zone| zone.iana_name().unwrap_or("UTC").to_owned());
+    let today = move || {
+        let Ok(now) = jiff::Timestamp::from_millisecond(crate::state::clock::now_ms()) else {
+            return local_today();
+        };
+        let date = now.to_zoned(zone.get()).date();
+        calendar_day(i32::from(date.year()), date.month() as u8, date.day() as u8)
+    };
+    // NSH's segmented clock starts at midnight and emits changes only when the time
+    // changes. An empty text field can represent both an unset time and explicit midnight.
+    let has_saved_time = draft.saved_run_at.with(|saved| saved.is_some())
+        && draft
+            .run_time
+            .with_untracked(|time| parse_run_time(time).is_some());
+    let time = if !has_saved_time {
+        field(
+            "Run time",
+            crate::ui::input::editable_input()
+                .label(t("Run time"))
+                .placeholder(t("HH:MM (24-hour)"))
+                .value(move || draft.run_time.get())
+                .disabled(move || saving.get())
+                .on_change(move |time: &str| draft.run_time.set(time.to_owned()))
+                .app_class(tw(
+                    "h-9 w-full rounded-md border border-input bg-background px-3 text-sm",
+                )),
+        )
+        .into_element()
+    } else {
+        field(
+            "Run time",
+            view().child(
+                crate::ui::input::time_input()
+                    .value(move || draft.run_time.with(|time| parse_run_time(time)))
+                    .hour_cycle(hour_cycle)
+                    .disabled(move || saving.get())
+                    .accessibility_label(t("Run time"))
+                    .on_change(move |time: &nsh_base::TimeOfDay| {
+                        draft.run_time.set(time.0.format("%H:%M").to_string())
+                    })
+                    .segment_class(tw("rounded px-1 focus:bg-accent"))
+                    .app_class(tw(
+                        "h-9 min-w-24 rounded-md border border-input px-2 text-sm",
+                    )),
+            ),
+        )
+        .into_element()
+    };
     view()
         .app_class(tw("flex flex-col gap-2"))
         .child(
@@ -1156,30 +1208,14 @@ fn once_fields(draft: Draft, saving: Signal<bool>) -> impl IntoElement {
                     move || saving.get(),
                     move || calendar_open.update(|open| *open = !*open),
                 ))
-                .child(field(
-                    "Run time",
-                    view().element_ref(&time).child(
-                        crate::ui::input::time_input()
-                            .value(move || draft.run_time.get())
-                            .hour_cycle(hour_cycle)
-                            .disabled(move || saving.get())
-                            .accessibility_label(t("Run time"))
-                            .on_change(move |time: &nsh_base::TimeOfDay| {
-                                draft.run_time.set(Some(*time))
-                            })
-                            .segment_class(tw("rounded px-1 focus:bg-accent"))
-                            .app_class(tw(
-                                "h-9 min-w-24 rounded-md border border-input px-2 text-sm",
-                            )),
-                    ),
-                )),
+                .child(time),
         )
-        .child(text(zone).app_class(tw("text-xs text-muted-foreground")))
+        .child(text(zone_name).app_class(tw("text-xs text-muted-foreground")))
         .child(region(
             move || calendar_open.get() && !saving.get(),
             move |open| {
                 open.then(|| {
-                    let mut options = CalendarOptions::new(selected, local_today, move |day| {
+                    let mut options = CalendarOptions::new(selected, today, move |day| {
                         if let Some(day) = day {
                             draft
                                 .run_date
@@ -1276,7 +1312,9 @@ impl EditorActions {
             }
             if let Err(error) = result {
                 // A server's diagnostic may contain the previous or replacement URL.
-                if !crate::ui::toast::report_session_refusal(&error) {
+                if matches!(error, ClientError::DeliveryUnknown) {
+                    crate::ui::toast::show_unknown_delivery();
+                } else if !crate::ui::toast::report_session_refusal(&error) {
                     crate::ui::toast::toast_manager().add(crate::ui::toast::ToastOptions {
                         variant: crate::ui::toast::Variant::Error,
                         title: Text::from("Could not rotate webhook URL"),
@@ -1288,7 +1326,7 @@ impl EditorActions {
     }
 }
 
-fn webhook_endpoint(actions: EditorActions) -> impl IntoElement {
+fn webhook_endpoint(actions: EditorActions, saved: bool) -> impl IntoElement {
     region(
         move || {
             actions.context.revision();
@@ -1302,9 +1340,13 @@ fn webhook_endpoint(actions: EditorActions) -> impl IntoElement {
         },
         move |address| {
             let Some((copyable, note)) = address else {
-                return text(t("The URL appears after you save."))
-                    .app_class(tw("text-xs text-muted-foreground"))
-                    .into_element();
+                return text(t(if saved {
+                    "The webhook URL is unavailable in this connection."
+                } else {
+                    "The URL appears after you save."
+                }))
+                .app_class(tw("text-xs text-muted-foreground"))
+                .into_element();
             };
             view()
                 .app_class(tw("flex flex-col gap-1.5"))
@@ -1343,11 +1385,11 @@ fn webhook_endpoint(actions: EditorActions) -> impl IntoElement {
     )
 }
 
-fn webhook_fields(draft: WebhookDraft, actions: EditorActions) -> impl IntoElement {
+fn webhook_fields(draft: WebhookDraft, actions: EditorActions, saved: bool) -> impl IntoElement {
     let saving = actions.saving;
     view()
         .app_class(tw("flex flex-col gap-3"))
-        .child(webhook_endpoint(actions))
+        .child(webhook_endpoint(actions, saved))
         .child(filters::fields(draft.filters, saving))
         .child(setting_switch("Require signature", draft.signature, saving))
         .child(region(
@@ -1434,6 +1476,7 @@ fn destination_fields(
         computed(move || !offers_thread_modes(&catalog.get()) || draft.destination.get() != "new");
     let search = signal(String::new());
     let (lease, older) = destinations::search(actions, project, shown, search);
+    let older_selection = signal(None::<(EnvironmentId, ProjectId, SelectItem)>);
     let search_field = region(
         move || shown.get() && project.get().is_some(),
         move |show| show.then(|| text_field("Search threads", search, saving, false)),
@@ -1477,9 +1520,14 @@ fn destination_fields(
                     if !current.is_empty()
                         && !candidates.iter().any(|thread| thread.id.0 == current)
                     {
-                        items.push(SelectItem::new(
-                            current.clone(),
-                            format!("Thread {current}"),
+                        let cached = older_selection.get().filter(|(environment, id, item)| {
+                            *environment == actions.environment.get()
+                                && Some(id) == project.as_ref()
+                                && item.value.as_str() == current
+                        });
+                        items.push(cached.map_or_else(
+                            || SelectItem::new(current.clone(), format!("Thread {current}")),
+                            |(_, _, item)| item,
                         ));
                     }
                     items.extend(
@@ -1506,6 +1554,18 @@ fn destination_fields(
                     },
                     move || saving.get(),
                     move |next| {
+                        older_selection.set(older.with_untracked(|threads| {
+                            threads
+                                .iter()
+                                .find(|thread| thread.id.0 == next)
+                                .map(|thread| {
+                                    (
+                                        actions.environment.get_untracked(),
+                                        thread.project_id.clone(),
+                                        SelectItem::new(next.clone(), thread.title.clone()),
+                                    )
+                                })
+                        }));
                         if next == NO_THREAD {
                             draft.unbind();
                         } else {

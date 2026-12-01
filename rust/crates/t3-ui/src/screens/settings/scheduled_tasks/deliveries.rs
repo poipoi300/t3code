@@ -124,7 +124,7 @@ pub(super) fn screen(
                                     .iter()
                                     .map(|entry| {
                                         let id = entry.id.clone();
-                                        let label = format!(
+                                        let status = format!(
                                             "{} · {} · {}",
                                             t(outcome_label(
                                                 &entry.outcome,
@@ -133,14 +133,41 @@ pub(super) fn screen(
                                             entry.method.0,
                                             entry.received_at.0,
                                         );
-                                        button(
-                                            ButtonContent::Label(label),
-                                            ButtonVariant::Outline,
-                                            ButtonSize::Sm,
-                                            || false,
-                                            move || selected.set(Some(id.clone())),
+                                        let reason = matches!(
+                                            entry.outcome,
+                                            SummaryOutcome::Known(Outcome::Filtered)
                                         )
-                                        .into_element()
+                                        .then_some(entry.error.as_deref())
+                                        .flatten()
+                                        .filter(|reason| !reason.is_empty());
+                                        let count = entry.missing_fields.len();
+                                        let placeholders = match count {
+                                            0 => None,
+                                            1 => Some(t("1 empty placeholder")),
+                                            _ => Some(tr(
+                                                "{count} empty placeholders",
+                                                &[("count", t3_i18n::Value::Text(count.to_string()))],
+                                            )),
+                                        };
+                                        let label = std::iter::once(status.as_str())
+                                            .chain(reason)
+                                            .chain(placeholders.as_deref())
+                                            .collect::<Vec<_>>()
+                                            .join(" · ");
+                                        nsh_base::button()
+                                            .accessibility_label(Some(label.into()))
+                                            .app_class(tw(
+                                                "flex flex-col items-start gap-1 rounded-md border border-border px-3 py-2 text-sm hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring",
+                                            ))
+                                            .on_press(move || selected.set(Some(id.clone())))
+                                            .child(text(status).app_class(tw("text-sm font-medium")))
+                                            .child(reason.map(|reason| {
+                                                text(reason.to_owned()).app_class(tw("text-xs text-muted-foreground"))
+                                            }))
+                                            .child(placeholders.map(|label| {
+                                                text(label).app_class(tw("text-xs text-muted-foreground"))
+                                            }))
+                                            .into_element()
                                     })
                                     .collect::<Vec<_>>(),
                             )
@@ -241,7 +268,8 @@ fn outcome_label(outcome: &SummaryOutcome, pending: bool) -> &'static str {
 }
 
 fn detail(entry: &ScheduledTaskWebhookDelivery) -> impl IntoElement {
-    let status = outcome_label(&entry.outcome, entry.pending_window.flatten() == Some(true));
+    let pending = entry.pending_window.flatten() == Some(true);
+    let status = outcome_label(&entry.outcome, pending);
     view()
         .app_class(tw("flex flex-col gap-3"))
         .child(text(format!(
@@ -257,10 +285,33 @@ fn detail(entry: &ScheduledTaskWebhookDelivery) -> impl IntoElement {
         )
         .child(
             entry
-                .rendered_prompt
-                .clone()
-                .map(|prompt| block("Prompt sent to the agent", prompt)),
+                .error
+                .as_ref()
+                .filter(|error| !error.is_empty())
+                .map(|error| {
+                    text(error.clone()).app_class(tw(
+                        if matches!(entry.outcome, SummaryOutcome::Known(Outcome::Filtered)) {
+                            "text-sm text-muted-foreground"
+                        } else {
+                            "text-sm text-destructive"
+                        },
+                    ))
+                }),
         )
+        .child(block(
+            if pending {
+                "Scheduled run"
+            } else {
+                "Prompt sent to the agent"
+            },
+            entry.rendered_prompt.clone().unwrap_or_else(|| {
+                t(if pending {
+                    "Run scheduled when the window closes; no run started yet."
+                } else {
+                    "No run was started for this request."
+                })
+            }),
+        ))
         .child(
             (!entry.missing_fields.is_empty())
                 .then(|| block("Empty placeholders", entry.missing_fields.join(", "))),
@@ -281,7 +332,11 @@ fn detail(entry: &ScheduledTaskWebhookDelivery) -> impl IntoElement {
             } else {
                 "Body"
             },
-            entry.body.clone(),
+            if entry.body.is_empty() {
+                t("(empty)")
+            } else {
+                entry.body.clone()
+            },
         ))
 }
 

@@ -15,7 +15,10 @@ use t3_contracts::{
 
 use super::EditorActions;
 use crate::screens::settings::shell::region;
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
+
+const SEARCH_DEBOUNCE_MS: u64 = 120;
+const MAX_QUERY_UNITS: usize = 200;
 
 #[derive(Clone, PartialEq)]
 struct Search {
@@ -33,13 +36,27 @@ pub(super) fn search(
     query: Signal<String>,
 ) -> (AnyElement, Memo<Vec<OrchestrationV2ThreadShell>>) {
     let store = stored(actions.service.with(|service| service.0.store()));
+    let normalized = computed(move || normalized_query(&query.get()));
+    let settled = signal(None::<String>);
+    let debounce = region(
+        move || normalized.get(),
+        move |query| {
+            if let Some(query) = query {
+                set_timeout(Duration::from_millis(SEARCH_DEBOUNCE_MS), move || {
+                    settled.set(Some(query));
+                });
+            } else {
+                settled.set(None);
+            }
+            view()
+        },
+    );
     let request = computed(move || {
         if !shown.get() {
             return None;
         }
-        let query = query.get();
-        let query = trim_js(&query);
-        if query.is_empty() {
+        let query = normalized.get()?;
+        if !settled.with(|settled| settled.as_ref() == Some(&query)) {
             return None;
         }
         actions.context.revision();
@@ -52,7 +69,7 @@ pub(super) fn search(
         let older = state.shell.snapshot.as_ref()?.older_settled.as_ref()?;
         Some(Search {
             input: thread_search_input(
-                query,
+                &query,
                 &ThreadSearchScope {
                     project_ids: Some(vec![project.get()?]),
                     titles_only: Some(true),
@@ -131,5 +148,19 @@ pub(super) fn search(
             .cloned()
             .collect()
     });
-    (lease, older)
+    (view().child(debounce).child(lease).into_element(), older)
+}
+
+fn normalized_query(query: &str) -> Option<String> {
+    let query = trim_js(query);
+    let mut units = 0;
+    let end = query
+        .char_indices()
+        .find_map(|(index, character)| {
+            units += character.len_utf16();
+            (units > MAX_QUERY_UNITS).then_some(index)
+        })
+        .unwrap_or(query.len());
+    let query = trim_js(&query[..end]);
+    (query.encode_utf16().count() >= 2).then(|| query.to_owned())
 }

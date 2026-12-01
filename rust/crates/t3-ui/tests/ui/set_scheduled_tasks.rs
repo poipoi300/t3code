@@ -5,7 +5,10 @@ use nsh_core::prelude::*;
 use nsh_engine::{EngineConfig, Root};
 use nsh_testing::Headless;
 use serde_json::{Value, json};
-use std::rc::Rc;
+use std::{
+    rc::Rc,
+    time::{Duration, SystemTime},
+};
 use t3_client::{
     ClientStore,
     composition::{ClientRuntime, Spawner},
@@ -54,6 +57,9 @@ fn task() -> Value {
 const TS_FILTERS: &str = r#"[{"path":"body.action","op":"equals","value":"  opened  "},{"path":"headers.x-event","op":"notEquals","value":""},{"path":"query.kind","op":"in","value":["pr","issue","pr"]},{"path":"body.ref","op":"startsWith","value":"refs/heads/"},{"path":"body.items.[].id","op":"exists"}]"#;
 const WEBHOOK_PATH: &str = "/webhook/test-fixture-route";
 const ROTATED_PATH: &str = "/webhook/test-fixture-rotated-route";
+const FILTER_REASON: &str = "Filter 1 (body.action) did not match.";
+const UNKNOWN_DELIVERY: &str = "Connection lost. The change may not have applied.";
+const SESSION_CHANGED: &str = "Connection or selection changed. Review and try again.";
 
 fn webhook_task(public: bool) -> Value {
     let mut row = task();
@@ -105,7 +111,11 @@ enum Case {
     StandaloneArchive,
     TaskReconnect,
     SaveReconnect,
+    CreateLost,
+    RunLost,
+    RotateLost,
     RotateReconnect,
+    WebhookErrors,
     TaskRepair,
     TaskScheduleChange,
     TaskScopeChange,
@@ -117,6 +127,7 @@ enum Case {
     FixedTime,
     Once,
     OnceUnscheduled,
+    OnceUnknownZone,
     Webhook,
     WebhookFilters,
     WebhookAddress,
@@ -291,13 +302,13 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             let mut entry = json!({
                 "id":"delivery", "taskId":"daily", "receivedAt":"2026-11-21T00:00:00Z",
                 "method":"POST", "contentType":null,"bodyBytes":7, "outcome":"filtered",
-                "signatureVerified":true,"missingFields":[],"error":null
+                "signatureVerified":true,"missingFields":["body.issue"],"error":FILTER_REASON
             });
             server.reply(DELIVERIES, Ok(json!({"deliveries":[entry]})));
             server.reply(DELIVERIES, Ok(json!({"deliveries":[]})));
             entry["query"] = json!("");
             entry["headers"] = json!({});
-            entry["body"] = json!("fixture body");
+            entry["body"] = json!("");
             entry["bodyTruncated"] = json!(true);
             entry["renderedPrompt"] = Value::Null;
             server.reply(DELIVERY, Ok(json!({"delivery":entry})));
@@ -307,7 +318,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                 config["managedPolicy"] = json!({"organization":"Fixture policy","lockedSettings":[],"limits":{"webhookTasks":false}});
             });
         }
-        if props.case == Case::DisabledProvider {
+        if matches!(props.case, Case::DisabledProvider | Case::CreateLost) {
             server.edit_config(|config| {
                 let provider = |id, enabled, model| {
                     json!({
@@ -324,13 +335,38 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                 ]);
             });
         }
-        if matches!(props.case, Case::Once | Case::OnceUnscheduled) {
+        if matches!(
+            props.case,
+            Case::Once | Case::OnceUnscheduled | Case::OnceUnknownZone
+        ) {
             server.edit_config(|config| {
                 config["environment"]["capabilities"]["oneTimeSchedules"] = json!(true);
             });
         }
         let mut updated = task();
         updated["title"] = json!("Edited summary");
+        if props.case == Case::WebhookErrors {
+            let diagnostic = json!({
+                "_tag":"ScheduledTaskError",
+                "message":"Webhook fixture diagnostic https://example.test/webhook/private-fixture",
+                "cause":{"message":"private fixture signing secret"}
+            });
+            for method in [UPSERT, ROTATE] {
+                server.reply(method, Err(diagnostic.clone()));
+            }
+        }
+        if let Some(method) = match props.case {
+            Case::CreateLost => Some(UPSERT),
+            Case::RunLost => Some(RUN),
+            Case::RotateLost => Some(ROTATE),
+            _ => None,
+        } {
+            let delayed = stored(server.defer_reply(method));
+            let disconnect = server.clone();
+            on_key("ctrl+shift+r", move |_| {
+                delayed.with(|_| disconnect.disconnect_sockets());
+            });
+        }
         if props.case == Case::SaveReconnect {
             let delayed = stored(Some(server.defer_reply(UPSERT)));
             on_key("ctrl+shift+t", move |_| {
@@ -501,6 +537,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     }
     let observed = signal(String::new());
     let rotations = signal(0usize);
+    let search_queries = signal(Vec::new());
     let refresh = server.clone();
     on_key("ctrl+shift+u", move |_| {
         let mut calls = [UPSERT, ENABLE, RUN, DELETE, DISPATCH].map(|method| refresh.calls(method));
@@ -514,6 +551,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         }
         let calls = serde_json::to_string(&calls).expect("serialize observed RPCs");
         rotations.set(refresh.calls(ROTATE).len());
+        search_queries.set(refresh.calls(SEARCH));
         observed.set(format!("Settings RPCs {calls}"));
     });
     if let Some(updates) = task_updates {
@@ -529,8 +567,15 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             .flex_1()
             .child(text(move || observed.get()))
             .child(
-                matches!(props.case, Case::WebhookAddress | Case::RotateReconnect)
-                    .then(|| text(move || format!("Rotation count {}", rotations.get()))),
+                matches!(
+                    props.case,
+                    Case::WebhookAddress | Case::RotateReconnect | Case::RotateLost
+                )
+                .then(|| text(move || format!("Rotation count {}", rotations.get()))),
+            )
+            .child(
+                (props.case == Case::OlderDestinations)
+                    .then(|| text(move || format!("Search calls {}", json!(search_queries.get())))),
             )
             .child(bindings)
             .child(if props.case == Case::StandaloneArchive {
@@ -566,7 +611,7 @@ fn publish_task(updates: &mpsc::UnboundedSender<Value>, step: usize, case: Case)
                 "filters":serde_json::from_str::<Value>(TS_FILTERS).expect("TS filter fixture")});
         }
         Case::WebhookAddress | Case::WebhookDeliveries => row = webhook_task(step > 0),
-        Case::RotateReconnect => row = webhook_task(false),
+        Case::RotateReconnect | Case::RotateLost | Case::WebhookErrors => row = webhook_task(false),
         Case::TaskScheduleChange if step > 0 => {
             row["schedule"] = json!({"type":"webhook","signature":null});
         }
@@ -576,12 +621,12 @@ fn publish_task(updates: &mpsc::UnboundedSender<Value>, step: usize, case: Case)
         Case::FixedTime => {
             row["schedule"] = json!({"type":"fixed_time","timeOfDay":"09:00","weekdays":[1]});
         }
-        Case::Once => {
+        Case::Once | Case::OnceUnknownZone => {
             row["schedule"] = json!({"type":"once","runAt":"2026-11-01T06:30:17.100Z"});
         }
         _ => {}
     }
-    if step >= 1 {
+    if step >= 1 && case != Case::WebhookAddress {
         row["title"] = json!("Edited summary");
     }
     if step == 2 {
@@ -639,10 +684,20 @@ fn start_with(archive: bool, scoped: bool, error: bool, case: Case) -> Headless 
         config.environment.os = nsh_core::platform::Os::Linux;
         config.environment.idiom = nsh_core::platform::Idiom::Desktop;
     }
-    if matches!(case, Case::Once | Case::OnceUnscheduled) {
+    if case == Case::OlderDestinations {
+        config.clock = nsh_core::time::Clock::manual(SystemTime::UNIX_EPOCH);
+    }
+    if matches!(
+        case,
+        Case::Once | Case::OnceUnscheduled | Case::OnceUnknownZone
+    ) {
         use nsh_core::platform::{HourCycle, TimeZone};
-        config.environment.locale_settings.time_zone =
-            TimeZone::parse("America/New_York").expect("host zone");
+        let zone = if case == Case::OnceUnknownZone {
+            "Future/Unknown"
+        } else {
+            "America/New_York"
+        };
+        config.environment.locale_settings.time_zone = TimeZone::parse(zone).expect("host zone");
         config.environment.locale_settings.hour_cycle = HourCycle::H23;
     }
     Headless::start(config).expect("start settings fixture")
@@ -949,6 +1004,12 @@ fn date_only_once_schedule_is_rejected_before_saving() {
     choose(&mut app, "Schedule", "Once");
     app.type_text("label:Run on", "2026-12-01")
         .expect("enter date without a time");
+    assert!(
+        !app.screen().texts().contains(&"00"),
+        "an unset time looks like midnight"
+    );
+    app.type_text("label:Run time", "")
+        .expect("focus the time without editing it");
     app.press("role:button[Save task]")
         .expect("validate the schedule");
     app.wait_for("Pick a date and time.")
@@ -1103,6 +1164,121 @@ fn reconnect_cancels_pending_webhook_rotation() {
 }
 
 #[test]
+fn a_replaced_endpoint_cancels_rotation_in_the_same_session() {
+    let mut app = edit_task(Case::WebhookAddress);
+    app.press("role:button[Rotate]").expect("request rotation");
+    app.press_key("ctrl+shift+y")
+        .expect("change only the endpoint");
+    app.press("role:button[Confirm]")
+        .expect("answer stale confirmation");
+    read_calls(&mut app);
+    assert!(app.screen().shows("Rotation count 0"));
+    app.wait_for(SESSION_CHANGED)
+        .expect("explain refused rotation");
+}
+
+fn assert_webhook_error_is_redacted(app: &Headless) {
+    assert!(
+        !app.screen().texts().iter().any(|text| {
+            text.contains("private-fixture") || text.contains("private fixture signing secret")
+        }),
+        "webhook error exposed a secret"
+    );
+}
+
+#[test]
+fn webhook_save_error_hides_secrets() {
+    let mut app = edit_task(Case::WebhookErrors);
+    app.press("role:button[Save task]").expect("save webhook");
+    app.wait_for("Could not save scheduled task")
+        .expect("show save error");
+    assert_webhook_error_is_redacted(&app);
+}
+
+#[test]
+fn webhook_rotate_error_hides_secrets() {
+    let mut app = edit_task(Case::WebhookErrors);
+    app.press("role:button[Rotate]").expect("request rotation");
+    app.press("role:button[Confirm]").expect("confirm rotation");
+    app.wait_for("Could not rotate webhook URL")
+        .expect("show rotation error");
+    assert_webhook_error_is_redacted(&app);
+}
+
+fn assert_lost_reply(app: &mut Headless) {
+    app.press_key("ctrl+shift+r")
+        .expect("drop transport after receiving request");
+    app.wait_for(UNKNOWN_DELIVERY)
+        .expect("show uncertain delivery");
+    assert!(!app.screen().shows(SESSION_CHANGED));
+}
+
+#[test]
+fn a_lost_create_reply_keeps_the_draft_without_replaying() {
+    let mut app = start_with(false, false, false, Case::CreateLost);
+    app.wait_for("Loading scheduled tasks")
+        .expect("open task stream");
+    app.press_key("ctrl+shift+y")
+        .expect("publish initial tasks");
+    app.press("role:button[New task]").expect("open new task");
+    app.type_text("label:Title", "Create once")
+        .expect("enter title");
+    app.type_text("label:Prompt", "Summarize activity")
+        .expect("enter prompt");
+    app.press("role:button[Save task]").expect("create task");
+    let [saves, _, _, _, _] = read_calls(&mut app);
+    assert_eq!(saves.len(), 1, "on screen: {:?}", app.screen().texts());
+    assert!(saves[0].get("id").is_none());
+    assert_lost_reply(&mut app);
+    assert_eq!(
+        app.screen().input_text("label:Title"),
+        Ok(Some("Create once"))
+    );
+    let [saves, _, _, _, _] = read_calls(&mut app);
+    assert_eq!(saves.len(), 1);
+}
+
+#[test]
+fn a_lost_run_now_reply_reports_uncertain_delivery() {
+    let mut app = start_with(false, false, false, Case::RunLost);
+    app.wait_for("Loading scheduled tasks")
+        .expect("open task stream");
+    app.press_key("ctrl+shift+y")
+        .expect("publish initial tasks");
+    app.press("role:button[Run now Daily summary]")
+        .expect("request run");
+    app.press("role:button[Confirm]").expect("confirm run");
+    let [_, _, runs, _, _] = read_calls(&mut app);
+    assert_eq!(runs.len(), 1);
+    assert_lost_reply(&mut app);
+    let [_, _, runs, _, _] = read_calls(&mut app);
+    assert_eq!(runs.len(), 1);
+}
+
+#[test]
+fn a_lost_rotate_reply_reports_uncertain_delivery() {
+    let mut app = edit_task(Case::RotateLost);
+    app.press("role:button[Rotate]").expect("request rotation");
+    app.press("role:button[Confirm]").expect("confirm rotation");
+    read_calls(&mut app);
+    assert!(app.screen().shows("Rotation count 1"));
+    assert_lost_reply(&mut app);
+    read_calls(&mut app);
+    assert!(app.screen().shows("Rotation count 1"));
+}
+
+#[test]
+fn saved_webhook_url_is_unavailable_while_disconnected() {
+    let mut app = edit_task(Case::RotateLost);
+    app.press_key("ctrl+shift+r").expect("drop transport");
+    app.wait_for("Reconnect this environment before saving.")
+        .expect("editor is disconnected");
+    assert!(!app.screen().shows("The URL appears after you save."));
+    app.wait_for("The webhook URL is unavailable in this connection.")
+        .expect("explain why the saved URL is unavailable");
+}
+
+#[test]
 fn webhook_delivery_history_opens_details_and_refreshes() {
     let mut app = start_with(false, false, false, Case::WebhookDeliveries);
     app.wait_for("Loading scheduled tasks")
@@ -1110,12 +1286,18 @@ fn webhook_delivery_history_opens_details_and_refreshes() {
     app.press_key("ctrl+shift+y").expect("publish webhook task");
     app.press("role:button[Deliveries for Daily summary]")
         .expect("open deliveries");
-    let row = "role:button[Filtered · POST · 2026-11-21T00:00:00Z]";
-    app.wait_for(row).expect("show the filtered request");
-    app.press(row).expect("inspect delivery");
+    let row = format!(
+        "role:button[Filtered · POST · 2026-11-21T00:00:00Z · {FILTER_REASON} · 1 empty placeholder]"
+    );
+    app.wait_for(&row)
+        .expect("show the filtered request and its reason");
+    assert!(app.screen().shows(FILTER_REASON));
+    app.press(&row).expect("inspect delivery");
     app.wait_for("Body (truncated)")
-        .expect("show truncated body label");
-    assert!(app.screen().shows("fixture body"));
+        .expect("show delivery details");
+    assert!(app.screen().shows(FILTER_REASON));
+    assert!(app.screen().shows("No run was started for this request."));
+    assert!(app.screen().shows("(empty)"));
     app.press("role:button[Back]").expect("back to history");
     app.press("role:button[Refresh]")
         .expect("refresh deliveries");
@@ -1127,10 +1309,27 @@ fn webhook_delivery_history_opens_details_and_refreshes() {
 #[test]
 fn older_destination_search_limits_results_to_the_task_project() {
     let mut app = edit_task(Case::OlderDestinations);
-    let mut query = nsh_core::PasteEvent::default();
-    query.text = "Older".into();
-    app.paste("label:Search threads", &query)
-        .expect("search titles");
+    app.type_text("label:Search threads", "O")
+        .expect("enter one character");
+    app.fast_forward(Duration::from_millis(120))
+        .expect("advance debounce clock");
+    read_calls(&mut app);
+    assert!(app.screen().shows("Search calls []"));
+    app.press_keys(&["l", "d", "e", "r"])
+        .expect("enter remaining title");
+    read_calls(&mut app);
+    assert!(app.screen().shows("Search calls []"));
+    app.fast_forward(Duration::from_millis(120))
+        .expect("advance debounce clock");
+    read_calls(&mut app);
+    assert!(
+        app.screen().texts().iter().any(|text| {
+            text.strip_prefix("Search calls ")
+                .and_then(|calls| serde_json::from_str::<Vec<Value>>(calls).ok())
+                .is_some_and(|calls| calls.len() == 1 && calls[0]["query"] == "Older")
+        }),
+        "only the full query should reach the server"
+    );
     app.press("role:combobox[Destination]")
         .expect("open destinations");
     assert!(
@@ -1149,6 +1348,25 @@ fn older_destination_search_limits_results_to_the_task_project() {
     );
     app.press("role:option[Older destination]")
         .expect("use older thread");
+    app.clear("label:Search threads").expect("clear the search");
+    app.wait_for("Older destination")
+        .expect("keep the selected title");
+    let long_query = "x".repeat(201);
+    let mut paste = nsh_core::PasteEvent::default();
+    paste.text = long_query;
+    app.paste("label:Search threads", &paste)
+        .expect("paste a long query");
+    app.fast_forward(Duration::from_millis(120))
+        .expect("advance debounce clock");
+    read_calls(&mut app);
+    assert!(
+        app.screen().texts().iter().any(|text| {
+            text.strip_prefix("Search calls ")
+                .and_then(|calls| serde_json::from_str::<Vec<Value>>(calls).ok())
+                .is_some_and(|calls| calls.len() == 2 && calls[1]["query"] == "x".repeat(200))
+        }),
+        "cap the pasted query at 200 characters"
+    );
     app.press("role:button[Save task]")
         .expect("save destination");
     let [saves, _, _, _, _] = read_calls(&mut app);
@@ -1319,12 +1537,38 @@ fn a_new_one_time_schedule_chooses_the_earlier_repeated_hour() {
     choose(&mut app, "Schedule", "Once");
     app.type_text("label:Run on", "2026-11-01")
         .expect("date in the repeated hour");
-    app.press("text:00 >> nth=0").expect("focus hour");
-    app.press_keys(&["0", "1", "3", "0"])
+    app.type_text("label:Run time", "01:30")
         .expect("set the clock");
     app.press("role:button[Save task]").expect("save time");
     let [saves, _, _, _, _] = read_calls(&mut app);
     assert_eq!(saves[0]["schedule"]["runAt"], "2026-11-01T05:30:00.000Z");
+}
+
+#[test]
+fn a_new_one_time_schedule_accepts_explicit_midnight() {
+    let mut app = edit_task(Case::OnceUnscheduled);
+    choose(&mut app, "Schedule", "Once");
+    app.type_text("label:Run on", "2026-12-01")
+        .expect("enter date");
+    app.type_text("label:Run time", "invalid")
+        .expect("enter invalid time");
+    choose(&mut app, "Schedule", "Interval");
+    choose(&mut app, "Schedule", "Once");
+    assert_eq!(
+        app.screen().input_text("label:Run time"),
+        Ok(Some("invalid"))
+    );
+    replace_text(&mut app, "label:Run time", "00:00");
+    app.press("role:button[Save task]").expect("save time");
+    let [saves, _, _, _, _] = read_calls(&mut app);
+    assert_eq!(saves[0]["schedule"]["runAt"], "2026-12-01T05:00:00.000Z");
+}
+
+#[test]
+fn an_unknown_device_zone_displays_the_utc_fallback() {
+    let app = edit_task(Case::OnceUnknownZone);
+    assert!(app.screen().texts().contains(&"UTC"));
+    assert!(!app.screen().shows("Future/Unknown"));
 }
 
 #[test]
