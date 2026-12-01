@@ -175,6 +175,7 @@ impl NodeView for ComposerChipNodeView {
     fn create(&self, cx: &NodeViewCx, node: &Node) -> AnyElement {
         let node = node.clone();
         let selected = cx.selected();
+        let citation_position = cx.get_pos();
         let context = use_context::<ChipContext>()
             .unwrap_or_else(|| ChipContext::new(computed(ChipData::default)));
         // The editor may call `create` while tracking; the frame's theme read must not subscribe it.
@@ -188,7 +189,42 @@ impl NodeView for ComposerChipNodeView {
                     "composer-mention" => composer_mention_node_view(&node, context),
                     "composer-skill" => composer_skill_node_view(&node, context),
                     "composer-model" => composer_model_node_view(&node, context),
-                    "composer-citation" => composer_citation_node_view(&node, context),
+                    "composer-citation" => {
+                        let chip = composer_citation_node_view(&node, context);
+                        let Some(edit) =
+                            use_context::<crate::screens::thread::citation_editor::EditCitation>()
+                        else {
+                            return chip;
+                        };
+                        let source = attr(&node, "source").to_owned();
+                        let has_comment = node
+                            .attrs()
+                            .get("citation")
+                            .and_then(|value| value.get("comment"))
+                            .is_some_and(|comment| !comment.is_null());
+                        view()
+                            .app_class(tw("flex flex-row items-center"))
+                            .child(chip)
+                            .child(
+                                nsh_base::button()
+                                    .test_id("citation-comment-trigger")
+                                    .accessibility_label(t(if has_comment {
+                                        "Edit citation comment"
+                                    } else {
+                                        "Add comment to citation"
+                                    }))
+                                    .app_class(tw(
+                                        "rounded px-1 text-muted-foreground hover:text-foreground",
+                                    ))
+                                    .on_press(move || {
+                                        if let Some(pos) = citation_position() {
+                                            (edit.0)(pos, &source);
+                                        }
+                                    })
+                                    .child(icon_with_class(Icon::Pencil, "size-3")),
+                            )
+                            .into_element()
+                    }
                     "composer-context-reference" => {
                         composer_context_reference_node_view(&node, context)
                     }
@@ -1147,8 +1183,9 @@ fn render_context_reference(
             None,
         ),
         ComposerContextRecord::Response(_) if draft => unresolved_chip(label.to_owned(), true),
-        // TL-ROWS-USER/TL-MARKDOWN owns ResponseReplyCard; do not substitute an inline chip.
-        ComposerContextRecord::Response(_) => view().into_element(),
+        ComposerContextRecord::Response(record) => {
+            assistant_citation_chip(record.citation.clone(), context)
+        }
         ComposerContextRecord::Unknown(_) => unresolved_chip(label.to_owned(), draft),
     }
 }

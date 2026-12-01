@@ -11,7 +11,7 @@ use futures::future::LocalBoxFuture;
 use futures::stream::LocalBoxStream;
 use futures::{FutureExt, StreamExt};
 use t3_client::composition::{ClientRuntime, CommandOutputLease, QueryLease};
-use t3_client::connection::{ConnectionFailure, FailureKind, PairingInput};
+use t3_client::connection::{ConnectedClient, ConnectionFailure, FailureKind, PairingInput};
 use t3_client::platform::Platform;
 use t3_client::services::resources::ResourcePolicy;
 use t3_client::types::{EnvironmentId, ThreadKey};
@@ -90,6 +90,10 @@ pub trait Backend {
     }
 
     fn palette(&self) -> Option<Rc<dyn PaletteClient>> {
+        None
+    }
+
+    fn history_connection(&self, _environment: &EnvironmentId) -> Option<ConnectedClient> {
         None
     }
 
@@ -195,6 +199,10 @@ impl<P: Platform + Clone + 'static> Backend for ClientRuntime<P> {
             .into(),
         );
         Some(Rc::new(palette))
+    }
+
+    fn history_connection(&self, environment: &EnvironmentId) -> Option<ConnectedClient> {
+        ClientRuntime::client(self, environment)
     }
 
     fn client(&self) -> Option<HostClient> {

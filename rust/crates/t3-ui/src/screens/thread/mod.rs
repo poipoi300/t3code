@@ -1,6 +1,8 @@
 //! `/$environmentId/$threadId`: one thread, in PNL-HOST's workspace.
 
 pub mod blocks;
+pub(in crate::screens) mod citation_editor;
+mod citations;
 pub mod composer;
 pub mod find;
 pub mod guest_pending;
@@ -27,5 +29,6 @@ pub fn screen(key: ThreadKey) -> AnyElement {
         );
     }
     crate::screens::panel::diff::restore_fresh_link(&key);
+    citations::provide_thread_citations(key.clone());
     crate::screens::panel::thread_workspace(key).into_element()
 }

@@ -11,9 +11,11 @@ use super::flatten::{
 use crate::i18n::t;
 use crate::runtime::{Shared, rt};
 use crate::screens::composer::send::{ComposerSendClient, PendingMessages, pending_messages};
+use crate::screens::thread::citations::{CitationDocument, ThreadCitations, selection_toolbar};
 use crate::screens::thread::find::{FindKind, FindState, ThreadFind, thread_find_bar};
 use crate::screens::thread::markdown::base::{
-    chat_markdown, chat_markdown_blocks, chat_markdown_leaf, starts_with_heading,
+    ChatMarkdownSettings, MarkdownCitationMark, chat_markdown, chat_markdown_blocks,
+    chat_markdown_leaf, parse_chat_markdown, starts_with_heading,
 };
 use crate::screens::thread::markdown::code_block::{
     CodeBlockOptions, CodeBlockProps, CodeBlockState, extract_fence_title,
@@ -52,6 +54,7 @@ use futures::FutureExt;
 use nsh_core::prelude::*;
 use t3_client::thread_views::messages_timeline::{MessagesTimelineRow, MessagesTimelineRowContent};
 use t3_client::types::ThreadKey;
+use t3_contracts::orchestration_v2_id_table::IdOrIndex;
 
 pub type TimelineRows = Memo<Shared<Vec<Rc<MessagesTimelineRow>>>>;
 
@@ -507,6 +510,36 @@ impl BlockListModel {
         })
     }
 
+    fn citation_document(
+        &self,
+        row_id: &str,
+        math: bool,
+        plugins: &nsh_base::text_view::MarkdownPlugins,
+    ) -> Option<CitationDocument> {
+        let entry = self.entries.get(row_id)?;
+        let message = entry.message.as_ref()?;
+        let mut document = CitationDocument::default();
+        for leaf in message.leaves.values() {
+            let block = &leaf.block;
+            let rendered = match &block.kind {
+                BlockKind::Header | BlockKind::Definition { .. } => continue,
+                BlockKind::Code(code) => code.text.clone(),
+                BlockKind::Output { .. } => block.text.as_deref().unwrap_or_default().to_owned(),
+                _ => parse_chat_markdown(
+                    block.text.as_deref().unwrap_or_default(),
+                    leaf.streaming,
+                    math,
+                    &plugins
+                        .clone()
+                        .with(PreserveLineBreaks(leaf.preserve_line_breaks)),
+                )
+                .plain_text(),
+            };
+            document.add(block.id.clone(), &rendered);
+        }
+        Some(document)
+    }
+
     /// The list index of a block, for find's scroll target.
     pub fn index_of_block(&self, id: &BlockId) -> Option<usize> {
         let entry = self.entries.get(&id.message_id)?;
@@ -636,6 +669,7 @@ pub struct BlockListThreadContext {
     pub header: Option<Rc<dyn Fn() -> AnyElement>>,
     pub viewed_images: ViewedImagesContext,
     pub find_state: Signal<FindState>,
+    pub(super) citations: Option<ThreadCitations>,
 }
 
 impl BlockListOptions {
@@ -680,6 +714,7 @@ impl BlockListOptions {
             header: None,
             viewed_images: ViewedImagesContext::new(services.key.clone()),
             find_state: services.find_state,
+            citations: ThreadCitations::for_thread(&services.key),
         });
         options
     }
@@ -835,6 +870,83 @@ pub fn messages_timeline(rows: TimelineRows, options: BlockListOptions) -> impl 
             move |key| state.model.with(|model| model.index_for_key(key)),
         )
     });
+    let citations = thread.as_ref().and_then(|thread| thread.citations.clone());
+    if let (Some(citations), Some(viewport)) = (citations.clone(), viewport) {
+        let plugins = use_context::<nsh_base::text_view::MarkdownPlugins>().unwrap_or_default();
+        let math = use_context::<ChatMarkdownSettings>().map(|settings| settings.math_enabled);
+        let visited = stored(None::<Rc<t3_contracts::assistant_citations::AssistantCitation>>);
+        let timeout = stored(None::<Spawned<()>>);
+        effect(move || {
+            let request = citations.request.get();
+            let Some(request) = request else {
+                citations.mark.set(None);
+                return;
+            };
+            let current = revision.get();
+            let Some(row) = current.iter().find(|row| {
+                matches!(&row.content, MessagesTimelineRowContent::Message { message, .. }
+                    if message.role == "assistant" && message.id == IdOrIndex::Id(request.message_id.clone()))
+            }) else {
+                citations.mark.set(None);
+                return;
+            };
+            let math = math.is_some_and(|enabled| enabled.get());
+            let (mark, index) = state.model.with(|model| {
+                let mark = model
+                    .citation_document(&row.id, math, &plugins)
+                    .and_then(|document| document.resolve(&request));
+                let index = mark
+                    .as_ref()
+                    .and_then(|mark| model.index_of_block(&mark.block))
+                    .or_else(|| model.entries.get(&row.id).map(|entry| entry.start));
+                (mark, index)
+            });
+            citations.mark.set(mark.map(Rc::new));
+            if visited.with(|prior| {
+                prior
+                    .as_ref()
+                    .is_some_and(|prior| Rc::ptr_eq(prior, &request))
+            }) {
+                return;
+            }
+            let Some(index) = index else { return };
+            visited.replace(Some(request.clone()));
+            let target = citations.request;
+            after_answer({
+                let request = request.clone();
+                move || {
+                    if target.with_untracked(|active| {
+                        active
+                            .as_ref()
+                            .is_some_and(|active| Rc::ptr_eq(active, &request))
+                    }) {
+                        viewport.scroll_to_index(index, px(-96.0));
+                    }
+                }
+            });
+            if citations.mark.get_untracked().is_none() {
+                crate::screens::thread::citations::notice(
+                    "The quoted text has changed",
+                    "Showing the source response. The saved quote is unchanged.",
+                );
+            }
+            if let Some(previous) = timeout.replace(None) {
+                previous.cancel();
+            }
+            timeout.replace(Some(set_timeout(
+                std::time::Duration::from_secs(3),
+                move || {
+                    if target.with_untracked(|active| {
+                        active
+                            .as_ref()
+                            .is_some_and(|active| Rc::ptr_eq(active, &request))
+                    }) {
+                        target.set(None);
+                    }
+                },
+            )));
+        });
+    }
     // ChatView's `chat.find` (Mod+F by default) opens or refocuses the bar.
     if let (Some(find), Some(keys)) = (find, use_context::<crate::keys::bindings::Keybindings>()) {
         keys.register(
@@ -906,7 +1018,9 @@ pub fn messages_timeline(rows: TimelineRows, options: BlockListOptions) -> impl 
     view()
         .flex_1()
         .min_h(px(0.0))
-        .selectable(true)
+        // NSH delivers selection to the outermost selectable scope. Citation-enabled
+        // timelines scope it to a virtual cell so its offsets have a stable owner.
+        .selectable(citations.is_none())
         .app_class(tw("relative"))
         .child(list)
         .child(expanded_html)
@@ -1039,7 +1153,9 @@ fn timeline_row_content(
                     .into_element()
                 }
                 Some(5) => view().into_element(),
-                Some(_) => prose_cell(leaf).into_element(),
+                Some(_) => {
+                    prose_cell(leaf, cell, row_kind == RowKind::Assistant, &options).into_element()
+                }
                 None if footer => assistant_footer(row, options.assistant.clone()).into_element(),
                 None => standalone_row(row, row_kind, options.clone()),
             };
@@ -1247,18 +1363,39 @@ impl nsh_base::text_view::MarkdownPlugin for PreserveLineBreaks {
     }
 }
 
-fn prose_cell(leaf: Memo<Option<Shared<BlockLeaf>>>) -> impl IntoElement {
+fn prose_cell(
+    leaf: Memo<Option<Shared<BlockLeaf>>>,
+    cell: ReadSignal<BlockCell>,
+    assistant: bool,
+    options: &BlockListOptions,
+) -> AnyElement {
     let preserve = computed(move || {
         leaf.with(|leaf| leaf.as_ref().is_some_and(|leaf| leaf.preserve_line_breaks))
     });
     let plugins = use_context::<nsh_base::text_view::MarkdownPlugins>().unwrap_or_default();
-    view()
+    let citations = options
+        .thread
+        .as_ref()
+        .and_then(|thread| thread.citations.clone())
+        .filter(|_| assistant);
+    let mark = citations.as_ref().map(|citations| {
+        let mark = citations.mark;
+        MarkdownCitationMark(computed(move || {
+            let mark = mark.get()?;
+            cell.with(|cell| (cell.id == CellId::Block(mark.block.clone())).then_some(mark))
+        }))
+    });
+    let citation_plugins = plugins.clone();
+    let prose = view()
         .app_class(tw("min-w-0"))
         .label(move || SharedString::from(t("T3 Code")))
         .child(dynamic(move || {
             let preserve = preserve.get();
             untracked(|| {
                 provide_context(plugins.clone().with(PreserveLineBreaks(preserve)));
+                if let Some(mark) = mark {
+                    provide_context(mark);
+                }
                 chat_markdown(
                     move || {
                         leaf.with(|leaf| {
@@ -1271,6 +1408,36 @@ fn prose_cell(leaf: Memo<Option<Shared<BlockLeaf>>>) -> impl IntoElement {
                 )
             })
         }))
+        .into_element();
+    let Some(citations) = citations else {
+        return prose;
+    };
+    let key = options.thread.as_ref().map(|thread| thread.key.clone());
+    let math = use_context::<ChatMarkdownSettings>().map(|settings| settings.math_enabled);
+    let state = options.state;
+    selection_toolbar(prose, citations, move |selection| {
+        let key = key.as_ref()?;
+        cell.with_untracked(|cell| {
+            let MessagesTimelineRowContent::Message { message, .. } = &cell.row.content else {
+                return None;
+            };
+            let IdOrIndex::Id(message_id) = &message.id else {
+                return None;
+            };
+            let CellId::Block(block) = &cell.id else {
+                return None;
+            };
+            state.model.with(|model| {
+                model
+                    .citation_document(
+                        &cell.row.id,
+                        math.is_some_and(|math| math.get_untracked()),
+                        &citation_plugins,
+                    )?
+                    .capture(key, message_id.clone(), block, selection)
+            })
+        })
+    })
 }
 
 fn code_cell(

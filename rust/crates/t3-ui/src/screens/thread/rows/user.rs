@@ -10,6 +10,7 @@ use t3_contracts::composer_context::{ComposerContextRecord, PreviewAnnotationCon
 
 use crate::i18n::{Value, t, tr};
 use crate::runtime::services::assets::AssetUrlBinding;
+use crate::screens::composer::chips::CitationAction;
 use crate::screens::thread::timeline::TimelineServices;
 use crate::state::layout::{Pointer, pointer};
 use crate::theme::{cn, palette, tw};
@@ -18,14 +19,15 @@ use crate::ui::icon::{Icon, icon};
 use crate::ui::tooltip::{tooltip, tooltip_create_handle};
 use futures::StreamExt;
 use t3_client::services::assets::AssetUrlState;
+use t3_client::thread_views::composer::citations;
 use t3_client::thread_views::messages_timeline::MessagesTimelineRowContent;
 use t3_client::view_logic::session::select_message_image_resources;
 use t3_contracts::assets::AssetResource;
 use t3_contracts::orchestration_v2::OrchestrationV2TurnItem;
 
 use nsh_base::text_view::{
-    CustomNode, Inline, MarkdownOptions, MarkdownPlugin, ParseContext, Parser, TextViewClasses,
-    mdast,
+    Block, CustomNode, Document, Inline, MarkdownOptions, MarkdownPlugin, ParseContext, Parser,
+    TextViewClasses, mdast,
 };
 use t3_client::thread_views::messages_timeline::MessagesTimelineRow;
 use t3_client::thread_views::user_message::present_user_message_row;
@@ -134,6 +136,7 @@ pub type ContextChipRenderer = Rc<
 struct UserMarkdownPlugin {
     row: Rc<UserRow>,
     chip: ContextChipRenderer,
+    open_citation: Option<CitationAction>,
 }
 
 impl MarkdownPlugin for UserMarkdownPlugin {
@@ -145,14 +148,45 @@ impl MarkdownPlugin for UserMarkdownPlugin {
         node: &mdast::Node,
         context: &mut ParseContext<'_>,
     ) -> Option<nsh_base::text_view::Block> {
-        let mdast::Node::Heading(heading) = node else {
-            return None;
-        };
-        Some(nsh_base::text_view::Block::Heading {
-            level: (heading.depth + 3).min(6),
-            content: context.inlines(&heading.children),
-            anchor: None,
-        })
+        match node {
+            mdast::Node::Heading(heading) => Some(Block::Heading {
+                level: (heading.depth + 3).min(6),
+                content: context.inlines(&heading.children),
+                anchor: None,
+            }),
+            mdast::Node::Paragraph(paragraph) => {
+                let source = context.node_source(node)?;
+                if !source.contains("t3-citation://") {
+                    return None;
+                }
+                let mut children = Vec::new();
+                let mut text = Vec::new();
+                let mut found = false;
+                let flush = |text: &mut Vec<Inline>, children: &mut Vec<Block>| {
+                    let part = Block::paragraph(std::mem::take(text));
+                    if !t3_contracts::wire::trim_js(&part.plain_text()).is_empty() {
+                        children.push(part);
+                    }
+                };
+                for inline in context.inlines(&paragraph.children) {
+                    match inline {
+                        Inline::Custom(citation) if citation.name == "user-assistant-citation" => {
+                            found = true;
+                            flush(&mut text, &mut children);
+                            children.push(Block::Custom(citation));
+                        }
+                        inline => text.push(inline),
+                    }
+                }
+                flush(&mut text, &mut children);
+                found.then(|| {
+                    Block::Custom(
+                        CustomNode::new("user-citation-paragraph").with_children(children),
+                    )
+                })
+            }
+            _ => None,
+        }
     }
     fn inline(&self, node: &mdast::Node, context: &mut ParseContext<'_>) -> Option<Inline> {
         if let mdast::Node::Text(text) = node {
@@ -164,6 +198,15 @@ impl MarkdownPlugin for UserMarkdownPlugin {
             return None;
         }
         let source = context.node_source(node)?;
+        if let mdast::Node::Link(link) = node
+            && let Some(citation) = citations::parse_href(&link.url)
+        {
+            return Some(Inline::Custom(
+                CustomNode::new("user-assistant-citation")
+                    .with_text(citation.text)
+                    .with_attribute("href", link.url.clone()),
+            ));
+        }
         let reference = t3_client::thread_views::user_message::context_references(source)
             .into_iter()
             .next()?;
@@ -175,6 +218,54 @@ impl MarkdownPlugin for UserMarkdownPlugin {
         ))
     }
     fn render(&self, node: &CustomNode) -> Option<AnyElement> {
+        if node.name == "user-citation-paragraph" {
+            return Some(user_message_document(
+                Document::new(node.children.clone()),
+                self.clone(),
+            ));
+        }
+        if node.name == "user-assistant-citation" {
+            let mut citation = citations::parse_href(node.attributes.get("href")?)?;
+            let comment = citation.comment.take().flatten();
+            let label = tr(
+                "Go to quoted response: {label}",
+                &[("label", Value::from(citations::label(&citation)))],
+            );
+            let flat = |part: &str| part.split_whitespace().collect::<Vec<_>>().join(" ");
+            let prefix =
+                (!citation.prefix.is_empty()).then(|| format!("…{}", flat(&citation.prefix)));
+            let suffix =
+                (!citation.suffix.is_empty()).then(|| format!("{}…", flat(&citation.suffix)));
+            let has_context = prefix.is_some() || suffix.is_some();
+            let preview = text(String::new())
+                .app_class(tw("line-clamp-2 text-sm"))
+                .child(prefix.map(text))
+                .child(text(flat(&citation.text)).when(has_context, |quote| {
+                    quote.app_class(tw("rounded-sm bg-foreground/12 text-foreground"))
+                }))
+                .child(suffix.map(text));
+            let card = if let Some(open) = self.open_citation.clone() {
+                nsh_base::button()
+                    .accessibility_label(label)
+                    .app_class(tw("min-w-0 rounded-lg bg-black/10 px-2.5 py-1.5 text-muted-foreground hover:bg-black/15 dark:bg-black/35"))
+                    .on_press(move || open(&citation))
+                    .child(preview)
+                    .into_element()
+            } else {
+                view().label(label)
+                    .app_class(tw("min-w-0 rounded-lg bg-black/10 px-2.5 py-1.5 text-muted-foreground dark:bg-black/35"))
+                    .child(preview)
+                    .into_element()
+            };
+            return Some(
+                view()
+                    .test_id("sent-assistant-citation")
+                    .app_class(tw("min-w-0 max-w-full gap-1.5"))
+                    .child(card)
+                    .child(comment.map(|comment| text(comment).select_text()))
+                    .into_element(),
+            );
+        }
         if node.name != "user-context-reference" {
             return None;
         }
@@ -296,6 +387,7 @@ pub struct UserRowContext {
     pub timestamp_format: Memo<TimestampFormat>,
     environment: t3_client::types::EnvironmentId,
     context_chip: ContextChipRenderer,
+    open_citation: Option<CitationAction>,
     events: crate::screens::thread::rows::events::EventRowContext,
     assets: Option<AssetUrlBinding>,
     open_sender: Option<RowAction>,
@@ -316,6 +408,8 @@ impl UserRowContext {
             timestamp_format: services.timestamp_format,
             environment: key.environment.clone(),
             context_chip: services.chips.clone(),
+            open_citation: super::super::citations::ThreadCitations::for_thread(&key)
+                .map(|citations| citations.open_action()),
             events: services.events.clone(),
             assets: services.assets.clone(),
             open_sender: None,
@@ -1148,6 +1242,7 @@ fn user_message_body(row: &UserRow, context: &UserRowContext) -> AnyElement {
     let plugin = UserMarkdownPlugin {
         row: Rc::new(row.clone()),
         chip: context.context_chip.clone(),
+        open_citation: context.open_citation.clone(),
     };
     let document = Parser::new()
         .options(MarkdownOptions {
@@ -1156,6 +1251,10 @@ fn user_message_body(row: &UserRow, context: &UserRowContext) -> AnyElement {
         })
         .plugin(plugin.clone())
         .markdown(&row.text);
+    user_message_document(document, plugin)
+}
+
+fn user_message_document(document: Document, plugin: UserMarkdownPlugin) -> AnyElement {
     nsh_base::text_view()
         .document(Some(document))
         .render_custom(move |node| plugin.render(node).unwrap_or_else(|| view().into_element()))

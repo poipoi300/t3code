@@ -53,18 +53,14 @@ pub fn chat_markdown_with_root_classes(
     let parse_streaming = streaming.clone();
     let math = use_context::<ChatMarkdownSettings>().map(|settings| settings.math_enabled);
     let math_enabled = move || math.is_some_and(|math| math.get());
-    let parsed = computed(move || {
-        Parser::new()
-            .options(MarkdownOptions {
-                streaming: parse_streaming(),
-                math: math_enabled(),
-                ..Default::default()
-            })
-            .plugins(&plugins)
-            .markdown(&text())
-    });
+    let mark = use_context::<MarkdownCitationMark>();
+    let parsed =
+        computed(move || parse_chat_markdown(&text(), parse_streaming(), math_enabled(), &plugins));
     let document = computed(move || {
         let mut document = parsed.get();
+        if let Some(mark) = mark.and_then(|mark| mark.0.get()) {
+            super::super::citations::mark_document(&mut document, &mark);
+        }
         super::links::MarkdownLinkPlugin {
             context: context.get(),
         }
@@ -107,6 +103,27 @@ pub fn chat_markdown_with_root_classes(
             }
         })
         .into_element()
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::screens::thread) struct MarkdownCitationMark(
+    pub Memo<Option<std::rc::Rc<super::super::citations::CitationMark>>>,
+);
+
+pub(in crate::screens::thread) fn parse_chat_markdown(
+    text: &str,
+    streaming: bool,
+    math: bool,
+    plugins: &MarkdownPlugins,
+) -> Document {
+    Parser::new()
+        .options(MarkdownOptions {
+            streaming,
+            math,
+            ..Default::default()
+        })
+        .plugins(plugins)
+        .markdown(text)
 }
 
 /// What a press does on an image outside a link (ChatMarkdown's `onImageExpand`, which an image

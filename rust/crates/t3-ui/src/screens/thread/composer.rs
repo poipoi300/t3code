@@ -483,7 +483,9 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
         Some(answer) => answer.with(|data| ChipData::clone(data)),
         None => chip_view.with(|data| ChipData::clone(data)),
     });
-    let chips = ChipContext::for_thread(chip_data, key.clone());
+    let mut chips = ChipContext::for_thread(chip_data, key.clone());
+    chips.open_citation = super::citations::ThreadCitations::for_thread(&key)
+        .map(|citations| citations.open_action());
 
     // CMP-ATTACH: one client session for each draft the composer writes.
     let attachments_disabled = signal(false);
@@ -773,6 +775,7 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
         })
     };
     let reply_item = {
+        let open_citation = chips.open_citation.clone();
         let client = client.clone();
         let key = key.clone();
         computed(move || {
@@ -780,6 +783,22 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
                 let client = client.clone();
                 let key = key.clone();
                 let label = t3_client::thread_views::composer::citations::label(&record.citation);
+                let rich = open_citation.clone().map(|open| {
+                    let citation = record.citation.clone();
+                    let label = label.clone();
+                    Rc::new(move || {
+                        let citation = citation.clone();
+                        let open = open.clone();
+                        crate::ui::button::button(
+                            crate::ui::button::ButtonContent::Label(label.clone()),
+                            crate::ui::button::ButtonVariant::Link,
+                            crate::ui::button::ButtonSize::Xs,
+                            || false,
+                            move || open(&citation),
+                        )
+                        .into_element()
+                    }) as Rc<dyn Fn() -> AnyElement>
+                });
                 Shared(Rc::new(ComposerBannerStackItem {
                     id: "reply-to".into(),
                     variant: banner::Variant::Default,
@@ -787,9 +806,10 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
                     icon: Icon::Reply,
                     custom_icon: None,
                     title: NoticeContent::from(Text::from("Replying to")),
-                    // The web's description is a button that navigates to the cited response;
-                    // TL-ROWS-ASSISTANT has no citation navigation yet, so it is the label alone.
-                    description: Some(NoticeContent::from(Text::content(label))),
+                    description: Some(NoticeContent {
+                        text: Text::content(label),
+                        rich,
+                    }),
                     children: None,
                     actions: None,
                     dismiss_label: Some(Text::from("Cancel reply")),
@@ -1016,6 +1036,17 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
         }))),
         ..Default::default()
     };
+    let editor_boundary = element_ref();
+    let allowed = computed(move || !editor_disabled.get() && pending.get().is_none());
+    let citation_editor = super::citation_editor::composer_citation_editor(
+        client.composer_drafts(),
+        key.clone(),
+        drafts,
+        editor.clone(),
+        allowed,
+        submit.clone(),
+        editor_boundary,
+    );
     let on_change = move |snapshot: ComposerSnapshot| {
         drafts.on_change(snapshot);
         suggestions.observe();
@@ -1031,7 +1062,6 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
         });
 
     // SH-KEYS focus facts: digits and other shortcuts never take keys typed into the editor.
-    let editor_boundary = element_ref();
     if let Some(keys) = keys {
         keys.context.focus_within(editor_boundary, "editableFocus");
         let report = keys.context.focus_claim("composerRichTextFocus");
@@ -1097,7 +1127,8 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
                 .element_ref(&editor_boundary)
                 .app_class(tw("relative"))
                 .child(prompt),
-        );
+        )
+        .child(citation_editor);
 
     // `ComposerPromptLengthValidation`, with the draft binding's failure as the web's store errors.
     let validation_line = dynamic(move || {

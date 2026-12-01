@@ -10,14 +10,17 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use futures::StreamExt;
+use futures::{
+    StreamExt,
+    future::{AbortHandle, Abortable},
+};
 use nsh_core::prelude::*;
 use t3_client::services::models::{present_thread_shell, thread_runtime_is_active};
 use t3_client::state::selectors::thread_shell;
 use t3_client::thread_views::composer::target::ComposerTarget;
 use t3_client::thread_views::messages_timeline::{
     MessagesTimelineRowsInput, MessagesTimelineRowsProjection, TimelineLatestRun,
-    derive_messages_timeline_rows_with_state,
+    derive_messages_timeline_rows_with_state, timeline_turn_fold_run_ids_by_entry_id,
 };
 use t3_client::types::{EnvironmentId, ThreadKey};
 use t3_contracts::base_schemas::RunId;
@@ -35,6 +38,7 @@ use crate::runtime::{Shared, rt};
 use crate::screens::composer::chips::{ChipContext, ChipData, user_message_chip_renderer};
 use crate::screens::settings::shell::SettingsRuntime;
 use crate::screens::thread::blocks::list::{BlockListOptions, messages_timeline};
+use crate::screens::thread::citations::{self, ThreadCitations, source_thread};
 use crate::screens::thread::markdown::base::ChatMarkdownSettings;
 use crate::screens::thread::rewind::{TimelineRewind, use_timeline_rewind};
 use crate::screens::thread::rows::approval::{ApprovalContext, ApprovalRowsState};
@@ -160,10 +164,7 @@ impl TimelineServices {
         Self {
             worktree_setup: WorktreeSetupContext::new(key.clone()),
             rewind: use_timeline_rewind(key.clone()),
-            chips: user_message_chip_renderer(ChipContext::for_thread(
-                chip_data(&key),
-                key.clone(),
-            )),
+            chips: user_message_chip_renderer(thread_chip_context(&key)),
             assets: use_context::<AssetUrlBinding>().or_else(host_asset_urls),
             reply: use_context::<ReplyService>()
                 .map(|service| service.0)
@@ -226,6 +227,12 @@ fn chip_data(key: &ThreadKey) -> Memo<ChipData> {
             .unwrap_or_default()
     });
     computed(move || data.clone())
+}
+
+fn thread_chip_context(key: &ThreadKey) -> ChipContext {
+    let mut context = ChipContext::for_thread(chip_data(key), key.clone());
+    context.open_citation = ThreadCitations::for_thread(key).map(|state| state.open_action());
+    context
 }
 
 /// ChatView derives the rewind range from confirmed provider turns and the loaded history window.
@@ -296,7 +303,7 @@ pub fn timeline(key: ThreadKey) -> impl IntoElement {
     let run = services.run;
     let visibility = services.tool_call_visibility;
     let setup = services.worktree_setup.follow();
-    let rows = computed(move || {
+    let row_input = computed(move || {
         let run = run.get();
         let mut input = MessagesTimelineRowsInput {
             timeline_entries: entries.with(|t| t.entries.as_ref().clone()),
@@ -321,11 +328,51 @@ pub fn timeline(key: ThreadKey) -> impl IntoElement {
                 })
                 .collect()
         });
+        Shared(Rc::new(input))
+    });
+    let rows = computed(move || {
+        let input = row_input.get();
         let next = derive_messages_timeline_rows_with_state(&input, previous.borrow().as_ref());
         let rows = next.rows.clone();
         *previous.borrow_mut() = Some(next);
         Shared(rows)
     });
+    if let Some(citations) = ThreadCitations::for_thread(&key) {
+        bind_cited_history(key.clone(), entries, citations.clone());
+        let expanded = stored(None::<Rc<t3_contracts::assistant_citations::AssistantCitation>>);
+        effect(move || {
+            let Some(request) = citations.request.get() else {
+                return;
+            };
+            if expanded.with(|last| last.as_ref().is_some_and(|last| Rc::ptr_eq(last, &request))) {
+                return;
+            }
+            let input = row_input.get();
+            let Some(entry) = cited_entry(&input.timeline_entries, &request.message_id) else {
+                return;
+            };
+            if !is_assistant_entry(entry) {
+                return;
+            }
+            expanded.replace(Some(request));
+            let run = timeline_turn_fold_run_ids_by_entry_id(&input).remove(&entry.id);
+            let attempt = entry.attempt.as_ref().filter(|attempt| {
+                attempt.status == t3_contracts::orchestration_v2::RunAttemptStatus::Superseded
+            });
+            if let Some(run) = run {
+                groups.expanded_run_ids.update(|ids| {
+                    ids.insert(run);
+                });
+            }
+            if let Some(attempt) = attempt
+                && let IdOrIndex::Id(id) = &attempt.id
+            {
+                groups.expanded_attempt_ids.update(|ids| {
+                    ids.insert(id.0.clone());
+                });
+            }
+        });
+    }
     thread_activity_announcer(&services, &key, entries);
     provide_context(ChatMarkdownSettings {
         math_enabled: services.math_rendering_enabled,
@@ -359,6 +406,163 @@ pub fn timeline(key: ThreadKey) -> impl IntoElement {
             })
         }))
         .child(messages_timeline(rows, options))
+}
+
+fn cited_entry<'a>(
+    entries: &'a [Rc<t3_client::view_logic::session::TimelineEntry>],
+    message_id: &t3_contracts::base_schemas::MessageId,
+) -> Option<&'a t3_client::view_logic::session::TimelineEntry> {
+    use t3_client::view_logic::session::TimelineContent;
+    entries
+        .iter()
+        .find(|entry| {
+            matches!(&entry.content, TimelineContent::Message { message, .. }
+            if matches!(&message.id, IdOrIndex::Id(id) if id == message_id))
+        })
+        .map(Rc::as_ref)
+}
+
+fn is_assistant_entry(entry: &t3_client::view_logic::session::TimelineEntry) -> bool {
+    use t3_client::view_logic::session::TimelineContent;
+    matches!(&entry.content, TimelineContent::Message { message, .. } if message.role == "assistant")
+}
+
+fn bind_cited_history(key: ThreadKey, entries: Memo<Shared<Timeline>>, citations: ThreadCitations) {
+    use t3_client::state::{selectors, sync::HistoryLoadResult};
+    use t3_client::types::SyncStatus;
+
+    let runtime = rt();
+    let store = runtime.store.store();
+    let backend = runtime.backend();
+    let pending = stored(None::<AbortHandle>);
+    cleanup(move || {
+        if let Some(abort) = pending.try_with(Option::take).flatten() {
+            abort.abort();
+        }
+    });
+    let tasks = crate::runtime::tasks::TaskOwner::here();
+    effect(move || {
+        if let Some(abort) = pending.replace(None) {
+            abort.abort();
+        }
+        let Some(citation) = citations.request.get() else {
+            return;
+        };
+        if source_thread(&citation) != key {
+            citations.request.set(None);
+            citations::unavailable();
+            return;
+        }
+        let (abort, registration) = AbortHandle::new_pair();
+        pending.replace(Some(abort));
+        let store = store.clone();
+        let backend = backend.clone();
+        let key = key.clone();
+        let request = citations.request;
+        tasks.spawn(async move {
+            let finish = async {
+                let mut changes = store.subscribe();
+                let mut attempts = 0;
+                loop {
+                    if let Some(role_is_assistant) = entries.with_untracked(|timeline| {
+                        cited_entry(&timeline.entries, &citation.message_id).map(is_assistant_entry)
+                    }) {
+                        if !role_is_assistant {
+                            citations::notice(
+                                "The citation does not refer to an assistant response",
+                                "The selected text is still saved in your citation.",
+                            );
+                        }
+                        return role_is_assistant;
+                    }
+                    let connected = backend.history_connection(&key.environment);
+                    let snapshot = store.snapshot();
+                    let thread = selectors::thread(&snapshot, &key);
+                    // The UI memo follows store notifications on its own task. Inspect the
+                    // current projection too, before declaring a just-loaded page exhausted.
+                    if let Some(role_is_assistant) = thread.and_then(|state| state.projection.as_ref())
+                        .and_then(|projection| projected_citation_role(projection, &citation.message_id))
+                    {
+                        if !role_is_assistant {
+                            citations::notice(
+                                "The citation does not refer to an assistant response",
+                                "The selected text is still saved in your citation.",
+                            );
+                        }
+                        return role_is_assistant;
+                    }
+                    if thread.is_some_and(|thread| thread.status == SyncStatus::Deleted) {
+                        citations::unavailable();
+                        return false;
+                    }
+                    if thread.is_some_and(|thread| thread.error.is_some() || thread.history.error.is_some()) {
+                        break;
+                    }
+                    let Some(connected) = connected else {
+                        citations::unavailable();
+                        return false;
+                    };
+                    if thread.is_none_or(|thread| thread.projection.is_none() || thread.history.loading) {
+                        if changes.next().await.is_none() {
+                            return false;
+                        }
+                        continue;
+                    }
+                    if thread.is_some_and(|thread| !thread.history.has_more) {
+                        citations::unavailable();
+                        return false;
+                    }
+                    if attempts >= 20 {
+                        break;
+                    }
+                    match connected.load_earlier_through(key.thread.clone(), citation.message_id.0.clone()).await {
+                        Ok(HistoryLoadResult::Loaded) => attempts += 1,
+                        Ok(HistoryLoadResult::Busy) => {
+                            if changes.next().await.is_none() { return false; }
+                        }
+                        Ok(HistoryLoadResult::Noop) => {
+                            citations::unavailable();
+                            return false;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                citations::notice(
+                    "Could not load the cited response",
+                    "Load earlier turns, then click the citation to try again. Your saved quote is unchanged.",
+                );
+                false
+            };
+            if Abortable::new(finish, registration).await == Ok(false)
+                && request.with_untracked(|active| active.as_ref().is_some_and(|active| Rc::ptr_eq(active, &citation)))
+            {
+                request.set(None);
+            }
+        });
+    });
+}
+
+fn projected_citation_role(
+    projection: &t3_contracts::orchestration_v2::OrchestrationV2ThreadProjection,
+    message_id: &t3_contracts::base_schemas::MessageId,
+) -> Option<bool> {
+    use t3_contracts::orchestration_v2::OrchestrationV2TurnItem;
+    projection
+        .visible_turn_items
+        .iter()
+        .find_map(|row| match &row.item {
+            OrchestrationV2TurnItem::AssistantMessage(item)
+                if item.message_id == IdOrIndex::Id(message_id.clone()) =>
+            {
+                Some(true)
+            }
+            OrchestrationV2TurnItem::UserMessage(item)
+                if item.message_id == IdOrIndex::Id(message_id.clone()) =>
+            {
+                Some(false)
+            }
+            _ => None,
+        })
 }
 
 /// MessagesTimeline.tsx `listHeaderLeadingContent` with a parent link: the TimelineSystemDivider
