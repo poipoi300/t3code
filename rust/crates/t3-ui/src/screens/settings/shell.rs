@@ -516,7 +516,7 @@ impl SettingsContext {
     }
 }
 
-fn show_outcome(outcome: &SettingsUpdateOutcome) {
+pub(super) fn show_outcome(outcome: &SettingsUpdateOutcome) {
     let Some(toast) = &outcome.toast else {
         return;
     };
@@ -2174,6 +2174,14 @@ pub fn advanced_settings(
     target_ids: &'static [&'static str],
     children: impl IntoElement,
 ) -> impl IntoElement {
+    advanced_settings_with_close(target_ids, children, || {})
+}
+
+pub(super) fn advanced_settings_with_close(
+    target_ids: &'static [&'static str],
+    children: impl IntoElement,
+    on_close: impl Fn() + 'static,
+) -> impl IntoElement {
     use crate::ui::collapsible::{
         CollapsibleHandle, collapsible, collapsible_panel, collapsible_trigger,
     };
@@ -2185,8 +2193,16 @@ pub fn advanced_settings(
             open.set(true);
         }
     });
-    let handle =
-        CollapsibleHandle::controlled(move || open.get(), || false, move |next| open.set(next));
+    let handle = CollapsibleHandle::controlled(
+        move || open.get(),
+        || false,
+        move |next| {
+            if !next {
+                on_close();
+            }
+            open.set(next);
+        },
+    );
     collapsible(
         view()
             .app_class(tw("border-t border-border/50"))

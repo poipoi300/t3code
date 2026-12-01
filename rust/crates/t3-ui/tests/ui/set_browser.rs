@@ -32,6 +32,7 @@ const PROFILE: &str = "role:combobox[Default browser profile]";
 const SEARCH: &str = "role:combobox[Search engine]";
 const LINK_TARGET: &str = "role:combobox[Open links in]";
 const OPEN: &str = "preview.open";
+const CLEAR: &str = "preview.clearProfile";
 const LINK_URL: &str = "https://example.test/";
 const CHAT_LINK: &str = "role:link[Example link]";
 const CUSTOM_URL: &str = "https://old.example/?q=%s";
@@ -46,6 +47,7 @@ enum Scenario {
     RejectedOpen,
     HeldOpen,
     CustomSearch,
+    HeldRemoval,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -127,13 +129,31 @@ fn BrowserFixture(props: FixtureProps) -> impl IntoElement {
     }
     server.register(REPORT, CallKind::Unary);
     server.register(OPEN, CallKind::Unary);
+    server.register(CLEAR, CallKind::Unary);
     let scenario = [
         Scenario::Default,
         Scenario::AppLink,
         Scenario::RejectedOpen,
         Scenario::HeldOpen,
         Scenario::CustomSearch,
+        Scenario::HeldRemoval,
     ][props.scenario];
+    if scenario == Scenario::HeldRemoval {
+        let reply = stored(Some(server.defer_reply(CLEAR)));
+        on_key("f10", move |_| {
+            reply
+                .replace(None)
+                .expect("held profile clear")
+                .send(Err(json!({
+                    "_tag":"EnvironmentAuthorizationError",
+                    "requiredScope":"preview:operate",
+                    "message":"fixture rejection"
+                })))
+                .expect("reject profile clear");
+        });
+    }
+    server.reply(CLEAR, Ok(json!(null)));
+    server.reply(CLEAR, Ok(json!(null)));
     let held_open = (scenario == Scenario::HeldOpen).then(|| server.defer_reply(OPEN));
     if scenario == Scenario::RejectedOpen {
         server.reply(
@@ -166,7 +186,7 @@ fn BrowserFixture(props: FixtureProps) -> impl IntoElement {
     }))
     .expect("fixture settings");
     match scenario {
-        Scenario::Default => {}
+        Scenario::Default | Scenario::HeldRemoval => {}
         Scenario::CustomSearch => {
             settings.browser_search_engine = t3_contracts::settings::BrowserSearchEngine::Custom;
             settings.browser_custom_search_url = CUSTOM_URL.into();
@@ -285,6 +305,42 @@ fn BrowserFixture(props: FixtureProps) -> impl IntoElement {
             }
         });
     });
+    {
+        let server = server.clone();
+        let platform = server.platform();
+        on_key("f9", move |_| {
+            let calls = server.calls(CLEAR);
+            let platform = platform.clone();
+            spawn(async move {
+                let raw = platform
+                    .get(StorageArea::Ordinary, settings_key())
+                    .await
+                    .expect("read settings")
+                    .expect("stored settings");
+                let record: Record<ClientSettingsSchema> =
+                    serde_json::from_slice(&raw).expect("settings");
+                let settings = record.payload;
+                let names = settings
+                    .browser_profiles
+                    .iter()
+                    .map(|profile| profile.name.as_str())
+                    .collect::<Vec<_>>();
+                let cleared = calls
+                    .iter()
+                    .map(|call| call["profileId"].as_str().expect("profile id"))
+                    .collect::<Vec<_>>();
+                let viewport = serde_json::to_string(&settings.browser_default_viewport)
+                    .expect("viewport JSON");
+                let appearance = serde_json::to_string(&settings.browser_default_appearance)
+                    .expect("appearance JSON");
+                inspection.set(format!(
+                    "Profiles {names:?}; selected {}; cleared {cleared:?}; viewport {viewport}; zoom {}; appearance {appearance}; float {}",
+                    settings.browser_default_profile_id, settings.browser_default_zoom_factor,
+                    settings.browser_auto_show_floating_preview,
+                ));
+            });
+        });
+    }
     let reconnect_client = client.clone();
     let reconnected = signal(false);
     on_key("ctrl+shift+r", move |_| {
@@ -350,9 +406,18 @@ fn start(host: BrowserHost, hold_report: bool) -> Headless {
 }
 
 fn start_scenario(host: BrowserHost, hold_report: bool, scenario: Scenario) -> Headless {
+    start_scenario_at(host, hold_report, scenario, DESKTOP)
+}
+
+fn start_scenario_at(
+    host: BrowserHost,
+    hold_report: bool,
+    scenario: Scenario,
+    viewport: (f32, f32),
+) -> Headless {
     Headless::start(EngineConfig {
         ui_sets: t3_ui::registries(),
-        viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
+        viewport: size(px(viewport.0), px(viewport.1)),
         environment: nsh_core::platform::Environment {
             os: nsh_core::platform::Os::Linux,
             idiom: nsh_core::platform::Idiom::Desktop,
@@ -618,6 +683,10 @@ fn valid_custom_search_saves_on_blur() {
 }
 
 fn assert_saved_custom_url(app: &mut Headless) {
+    assert_persisted_custom_url(app, EDITED_URL);
+}
+
+fn assert_persisted_custom_url(app: &mut Headless, value: &str) {
     app.press_key("ctrl+shift+i").expect("read device settings");
     app.settle();
     let screen = app.screen();
@@ -627,7 +696,7 @@ fn assert_saved_custom_url(app: &mut Headless) {
         .find(|text| text.starts_with("Saved profile "))
         .expect("device settings inspection");
     assert!(
-        saved.ends_with(&format!("custom URL “{EDITED_URL}”")),
+        saved.ends_with(&format!("custom URL “{value}”")),
         "custom URL edit should persist without Enter or Tab: {saved}"
     );
 }
@@ -684,4 +753,201 @@ fn reset_actions_restore_device_defaults_and_clear_custom_search() {
     show_chat(&mut app);
     app.press(CHAT_LINK).expect("click link");
     assert_opens(&mut app, 1, 0);
+}
+
+#[test]
+fn invalid_or_empty_search_drafts_save_on_leave_and_fall_back() {
+    for draft in ["invalid search", ""] {
+        let mut app = start_scenario(BrowserHost::Ready, false, Scenario::CustomSearch);
+        if draft.is_empty() {
+            app.wait_for(&format!("text:{CUSTOM_URL}"))
+                .expect("existing search URL");
+            app.clear(&format!("text:{CUSTOM_URL}"))
+                .expect("clear the search field");
+        } else {
+            edit_custom_search(&mut app, draft);
+        }
+        app.press("role:button[General]")
+            .expect("leave Browser settings");
+        app.wait_for("Notifications").expect("General settings");
+        assert_persisted_custom_url(&mut app, draft);
+        app.press("role:button[Browser]")
+            .expect("return to Browser");
+        app.wait_for(
+            "Enter an http or https URL containing %s. Searches use DuckDuckGo until then.",
+        )
+        .expect("explain the fallback for the saved draft");
+        app.press_key("f8")
+            .expect("resolve a search using the saved template");
+        app.wait_for("text:https://duckduckgo.com/?q=rust%20browser")
+            .expect("use fallback search");
+    }
+}
+
+#[test]
+fn invalid_search_draft_survives_changing_the_search_engine() {
+    let mut app = start_scenario(BrowserHost::Ready, false, Scenario::CustomSearch);
+    edit_custom_search(&mut app, "invalid search");
+    choose(&mut app, SEARCH, "Google");
+    app.wait_for("text:Google").expect("select Google");
+    assert_persisted_custom_url(&mut app, "invalid search");
+    choose(&mut app, SEARCH, "Custom");
+    app.wait_for("Enter an http or https URL containing %s. Searches use DuckDuckGo until then.")
+        .expect("show the fallback message on returning to Custom");
+}
+
+#[test]
+fn blank_profile_can_be_created_renamed_on_leave_and_removed_with_confirmation() {
+    let mut app = start(BrowserHost::Ready, false);
+    app.wait_for("Server browser available").expect("connect");
+    app.press("role:button[Add profile]")
+        .expect("open profile menu");
+    app.press("role:menuitem[Blank profile]")
+        .expect("create blank profile");
+    let rename = "label:Rename New profile";
+    app.wait_for(rename).expect("blank profile exists");
+    app.clear(rename).expect("clear profile name");
+    app.type_text(rename, "Research")
+        .expect("edit profile name");
+    app.press("role:button[General]")
+        .expect("leave after editing");
+    app.wait_for("Notifications").expect("General settings");
+    app.press("role:button[Browser]")
+        .expect("return to profiles");
+    app.wait_for("label:Rename Research")
+        .expect("rename persisted");
+    app.press("role:button[Research options]")
+        .expect("open profile options");
+    app.press("role:menuitem[Remove profile and data]")
+        .expect("request removal");
+    app.wait_for("Remove “Research”?").expect("confirmation");
+    assert_inspection(&mut app, "cleared []");
+    app.press("role:button[Cancel]").expect("cancel removal");
+    assert!(
+        app.screen()
+            .matches("label:Rename Research")
+            .expect("profile selector")
+    );
+    app.press("role:button[Research options]")
+        .expect("open profile options again");
+    app.press("role:menuitem[Remove profile and data]")
+        .expect("request removal again");
+    app.press("role:button[Remove profile]")
+        .expect("confirm removal");
+    app.settle();
+    assert!(
+        !app.screen()
+            .matches("label:Rename Research")
+            .expect("profile selector")
+    );
+}
+
+#[test]
+fn confirming_clear_on_default_keeps_the_profile() {
+    let mut app = start(BrowserHost::Ready, false);
+    app.wait_for("Server browser available").expect("connect");
+    app.press("role:button[Default options]")
+        .expect("open default profile options");
+    assert!(
+        !app.screen()
+            .matches("role:menuitem[Remove profile and data]")
+            .expect("remove item selector")
+    );
+    app.press("role:menuitem[Clear cookies and cache]")
+        .expect("request clear");
+    app.wait_for("Clear “Default”’s cookies and cache?")
+        .expect("confirmation");
+    app.press("role:button[Clear data]").expect("confirm clear");
+    app.wait_for("Cleared Default’s cookies and cache")
+        .expect("clear succeeded");
+    assert_inspection(&mut app, "selected default; cleared [\"default\"]");
+}
+
+#[test]
+fn advanced_controls_save_viewport_zoom_appearance_and_floating_defaults() {
+    let mut app = start_scenario_at(
+        BrowserHost::Ready,
+        false,
+        Scenario::Default,
+        (1280.0, 2200.0),
+    );
+    app.wait_for("Server browser available").expect("connect");
+    app.press("role:button[Advanced]")
+        .expect("expand browser defaults");
+    let viewport = "role:combobox[Default browser viewport]";
+    choose(&mut app, viewport, "iPhone SE");
+    app.press("role:button[Rotate]").expect("rotate viewport");
+    choose(&mut app, "role:combobox[Default browser zoom]", "125%");
+    choose(
+        &mut app,
+        "role:combobox[Default browser appearance]",
+        "Light",
+    );
+    app.press("role:switch[Auto-show floating preview]")
+        .expect("turn off floating preview");
+    assert_inspection(
+        &mut app,
+        "viewport {\"_tag\":\"preset\",\"width\":667,\"height\":375,\"presetId\":\"iphone-se\"}; zoom 1.25; appearance \"light\"; float false",
+    );
+
+    let width = "label:Default viewport width";
+    app.clear(width).expect("select width");
+    app.type_text(width, "900")
+        .expect("edit the width without Enter");
+    app.press("role:button[Advanced]")
+        .expect("collapse viewport defaults");
+    assert_inspection(
+        &mut app,
+        "viewport {\"_tag\":\"freeform\",\"width\":900,\"height\":375}",
+    );
+
+    app.press("role:button[Advanced]")
+        .expect("open viewport defaults again");
+    app.clear(width).expect("select width");
+    app.type_text(width, "901")
+        .expect("edit the width again without Enter");
+    app.press("role:button[General]").expect("leave Settings");
+    app.wait_for("Notifications").expect("General settings");
+    assert_inspection(
+        &mut app,
+        "viewport {\"_tag\":\"freeform\",\"width\":901,\"height\":375}",
+    );
+}
+
+fn assert_inspection(app: &mut Headless, expected: &str) {
+    app.press_key("f9").expect("inspect persisted settings");
+    app.settle();
+    let texts = app.screen().texts();
+    assert!(
+        texts
+            .iter()
+            .any(|line| line.starts_with("Profiles ") && line.contains(expected)),
+        "Expected {expected:?} in persisted settings. Got {texts:?}"
+    );
+}
+
+#[test]
+fn a_pending_removal_stays_open_and_explains_a_rejected_clear() {
+    let mut app = start_scenario(BrowserHost::Ready, false, Scenario::HeldRemoval);
+    app.wait_for("Server browser available").expect("connect");
+    app.press("role:button[Work profile options]")
+        .expect("open profile options");
+    app.press("role:menuitem[Remove profile and data]")
+        .expect("request removal");
+    app.press("role:button[Remove profile]")
+        .expect("confirm removal");
+    app.wait_for("Removing…").expect("clear in flight");
+    app.press_key("escape")
+        .expect("attempt to dismiss while removing");
+    assert!(app.screen().shows("Remove “Work profile”?"));
+    app.press_key("f10").expect("reject profile clear");
+    app.wait_for("Profile data could not be deleted. Try again.")
+        .expect("explain refusal");
+    app.press("role:button[Cancel]")
+        .expect("leave the failed confirmation");
+    assert!(
+        app.screen()
+            .matches("label:Rename Work profile")
+            .expect("profile field")
+    );
 }

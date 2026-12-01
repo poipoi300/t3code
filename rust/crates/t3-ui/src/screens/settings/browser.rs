@@ -8,9 +8,10 @@ use t3_client::{
     composition::ClientRuntime,
     platform::Platform,
     preview::settings::{
-        BrowserCompatibility, BrowserPreference, CUSTOM_SEARCH_URL_MAX_LENGTH, default_profile,
-        profile_catalog, valid_custom_search_url,
+        BrowserCompatibility, BrowserPreference, CUSTOM_SEARCH_URL_MAX_LENGTH, ProfileDataAction,
+        ProfileDataOperation, default_profile, profile_catalog, valid_custom_search_url,
     },
+    services::settings::service::{SettingsScopeView, SettingsUpdateOutcome},
     types::EnvironmentId,
 };
 use t3_contracts::{
@@ -19,8 +20,9 @@ use t3_contracts::{
 };
 
 use super::shell::{
-    RowReset, SettingsContext, SettingsRowProps, region, settings_page_container, settings_row,
-    settings_section, settings_select, use_settings,
+    RowReset, SettingsContext, SettingsRowProps, advanced_settings_with_close, region,
+    settings_page_container, settings_row, settings_section, settings_select, show_outcome,
+    use_settings,
 };
 use crate::{
     i18n::{Text, t, tr},
@@ -32,6 +34,9 @@ use crate::{
     },
 };
 
+mod defaults;
+mod profiles;
+
 type Compatibility = dyn Fn(&EnvironmentId) -> BrowserCompatibility;
 type Discovery = dyn Fn(&EnvironmentId) -> LocalBoxStream<'static, Result<usize, ClientError>>;
 type Save = dyn Fn(
@@ -40,11 +45,21 @@ type Save = dyn Fn(
     Option<String>,
 ) -> LocalBoxFuture<'static, Result<(), ClientError>>;
 
+type SetAgentAccess =
+    dyn Fn(&SettingsScopeView, bool) -> LocalBoxFuture<'static, SettingsUpdateOutcome>;
+type BindProfile = dyn Fn(ProfileDataOperation, String) -> Result<ProfileDataAction, ClientError>;
+type RunProfile = dyn Fn(ProfileDataAction) -> LocalBoxFuture<'static, Result<(), ClientError>>;
+
 #[derive(Clone)]
 pub(super) struct Services {
     compatibility: Rc<Compatibility>,
     discovery: Rc<Discovery>,
     save: Rc<Save>,
+    hydrated: Rc<dyn Fn() -> bool>,
+    set_agent_access: Rc<SetAgentAccess>,
+    can_clear_profiles: Rc<dyn Fn() -> bool>,
+    bind_profile: Rc<BindProfile>,
+    run_profile: Rc<RunProfile>,
 }
 
 impl Services {
@@ -52,7 +67,29 @@ impl Services {
         let settings = client.browser_settings();
         let compatibility = settings.clone();
         let discovery = settings.clone();
+        let preferences = client.composer_preferences();
+        let scoped_settings = client.settings();
+        let profile_data = settings.clone();
+        let profile_binding = settings.clone();
+        let profile_run = settings.clone();
         Self {
+            set_agent_access: Rc::new(move |view, enabled| {
+                scoped_settings.update_bound(
+                    view,
+                    [("enableAgentBrowserAccess".into(), enabled.into())]
+                        .into_iter()
+                        .collect(),
+                )
+            }),
+            hydrated: Rc::new(move || {
+                preferences.hydration()
+                    == t3_client::thread_views::composer::preferences::SettingsHydration::Ready
+            }),
+            can_clear_profiles: Rc::new(move || profile_data.can_clear_profiles()),
+            bind_profile: Rc::new(move |operation, id| {
+                profile_binding.bind_profile_data(operation, id)
+            }),
+            run_profile: Rc::new(move |action| profile_run.run_profile_data(action)),
             compatibility: Rc::new(move |environment| compatibility.compatibility(environment)),
             discovery: Rc::new(move |environment| discovery.discovery(environment)),
             save: Rc::new(move |environment, preference, custom_search_url| {
@@ -81,6 +118,16 @@ struct Page {
 impl Page {
     fn can_save(self) -> bool {
         self.services.with(|services| services.is_some()) && !self.saving.get()
+    }
+
+    fn set_agent_access(self, enabled: bool) {
+        let (Some(services), Some(view)) = (self.services.get(), untracked(|| self.context.view()))
+        else {
+            return;
+        };
+        let result = (services.set_agent_access)(&view, enabled);
+        self.context
+            .spawn(async move { show_outcome(&result.await) });
     }
 
     fn save(self, preference: BrowserPreference) {
@@ -112,6 +159,9 @@ impl Page {
                 Ok(()) => None,
                 Err(ClientError::SessionChanged) => {
                     Some(Text::client_key(crate::ui::toast::SESSION_REFUSAL_NOTICE))
+                }
+                Err(ClientError::DeliveryUnknown) => {
+                    Some(Text::client_key(ClientError::DeliveryUnknown.to_string()))
                 }
                 Err(_) => Some(Text::from(
                     "The save failed. Try reconnecting and saving again.",
@@ -149,9 +199,15 @@ pub fn screen() -> AnyElement {
         saving: signal(false),
         save_error: signal(None),
     };
+    let (viewport, commit_viewport) = defaults::viewport(page);
     settings_page_container(
         view()
             .app_class(tw("flex flex-col gap-8"))
+            .child(settings_section(
+                "browser-agent-access",
+                Text::from("Agent access"),
+                defaults::agent_access(page),
+            ))
             .child(settings_section(
                 "browser",
                 Text::from("Browsing"),
@@ -159,6 +215,8 @@ pub fn screen() -> AnyElement {
                     .child(browser_status(page))
                     .child(link_target_choice(page))
                     .child(profile_choice(page))
+                    .child(profiles::manage(page))
+                    .child(defaults::floating_preview(page))
                     .child(search_choice(page))
                     .child(region(
                         move || {
@@ -166,6 +224,18 @@ pub fn screen() -> AnyElement {
                                 == BrowserSearchEngine::Custom
                         },
                         move |custom| custom.then(|| custom_search(page)),
+                    ))
+                    .child(advanced_settings_with_close(
+                        &[
+                            "browser-default-viewport",
+                            "browser-default-zoom",
+                            "browser-default-appearance",
+                        ],
+                        view()
+                            .child(viewport)
+                            .child(defaults::zoom(page))
+                            .child(defaults::appearance(page)),
+                        commit_viewport,
                     ))
                     .child(
                         text(move || {
@@ -274,41 +344,32 @@ fn link_target_choice(page: Page) -> impl IntoElement {
 
 fn profile_choice(page: Page) -> impl IntoElement {
     settings_row(
-        SettingsRowProps::titled("browser-profiles", Text::from("Default browser profile"))
-            .description(|| {
-                Text::from(
-                    "Profiles separate cookies and logins. Incognito data is cleared when the app closes.",
-                )
-            })
-            .control(move || {
-                let catalog = computed(move || profile_catalog(&page.context.client_settings()));
-                let selected = computed(move || {
-                    default_profile(&page.context.client_settings(), &catalog.get())
-                });
-                let mut props = SelectProps::new("Default browser profile");
-                props.items = Prop::bind(move || {
-                    std::iter::once(SelectItem::new(DEFAULT_BROWSER_PROFILE_ID, t("Default")))
-                        .chain(
-                            catalog
-                                .get()
-                                .into_iter()
-                                .map(|profile| SelectItem::new(profile.id, profile.name)),
-                        )
-                        .collect()
-                });
-                props.value = Prop::bind(move || Value::Controlled(Some(selected.get().into())));
-                props.disabled = Prop::bind(move || !page.can_save());
-                props.size = Size::Sm;
-                view()
-                    .app_class(tw("w-full sm:w-48"))
-                    .child(select(props, move |next| {
-                        if let Some(next) =
-                            next.filter(|id| id.as_ref() != selected.get_untracked())
-                        {
-                            page.save(BrowserPreference::Profile(next.to_string()));
-                        }
-                    }))
-            }),
+        SettingsRowProps::searchable("browser-default-profile").control(move || {
+            let catalog = computed(move || profile_catalog(&page.context.client_settings()));
+            let selected =
+                computed(move || default_profile(&page.context.client_settings(), &catalog.get()));
+            let mut props = SelectProps::new("Default browser profile");
+            props.items = Prop::bind(move || {
+                std::iter::once(SelectItem::new(DEFAULT_BROWSER_PROFILE_ID, t("Default")))
+                    .chain(
+                        catalog
+                            .get()
+                            .into_iter()
+                            .map(|profile| SelectItem::new(profile.id, profile.name)),
+                    )
+                    .collect()
+            });
+            props.value = Prop::bind(move || Value::Controlled(Some(selected.get().into())));
+            props.disabled = Prop::bind(move || !page.can_save());
+            props.size = Size::Sm;
+            view()
+                .app_class(tw("w-full sm:w-48"))
+                .child(select(props, move |next| {
+                    if let Some(next) = next.filter(|id| id.as_ref() != selected.get_untracked()) {
+                        page.save(BrowserPreference::Profile(next.to_string()));
+                    }
+                }))
+        }),
     )
 }
 
@@ -391,7 +452,7 @@ fn custom_search(page: Page) -> impl IntoElement {
         // owns the write, so it can finish after the settings page disappears.
         cleanup(move || {
             let next = pending.borrow_mut().take();
-            if let Some(url) = next.filter(|url| valid_custom_search_url(url)) {
+            if let Some(url) = next {
                 drop((services.save)(
                     None,
                     BrowserPreference::CustomSearchUrl(url),
