@@ -19,7 +19,29 @@ use html5ever::{
 };
 use t3_shared::markdown_destination::{image_destination_host_path, safe_decode_uri_component};
 
+/// A longer reply names no image: the readers slow down with the square of some shapes.
+const MAX_REPLY_BYTES: usize = 128 * 1024;
+/// The readers recurse once for each level of nesting, and a reply can nest a level a byte. The
+/// size is reserved; only what a reply uses is committed.
+const PARSE_STACK_BYTES: usize = 256 * 1024 * 1024;
+
 pub(super) fn image_paths(text: &str) -> Vec<String> {
+    if text.len() > MAX_REPLY_BYTES {
+        return Vec::new();
+    }
+    // A thread of its own: for the stack, and because `markdown-rs` panics on a few shapes. Such a
+    // reply names no image, and the share's other replies still do.
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(PARSE_STACK_BYTES)
+            .spawn_scoped(scope, || shown_paths(text))
+            .ok()
+            .and_then(|reader| reader.join().ok())
+            .unwrap_or_default()
+    })
+}
+
+fn shown_paths(text: &str) -> Vec<String> {
     if differs_from_typescript(text) {
         return Vec::new();
     }
@@ -471,6 +493,24 @@ fn color_scheme(media: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_the_parser_cannot_survive_names_no_image() {
+        let image = "![a](/work/a.png)\n\n";
+        // `markdown-rs` panics on these.
+        for shape in ["a\n-|\n- <", "i\n-\n--\ne\n-"] {
+            assert!(
+                image_paths(&format!("{image}{shape}")).is_empty(),
+                "{shape:?}"
+            );
+        }
+        // Deeper than a worker's stack holds: still read.
+        let deep = format!("{image}{}<b>x</b>", ">".repeat(20_000));
+        assert_eq!(image_paths(&deep), ["/work/a.png"]);
+        // Too long to read.
+        let long = format!("{image}{}", "word ".repeat(30_000));
+        assert!(image_paths(&long).is_empty());
+    }
 
     #[test]
     fn only_the_images_a_reply_shows_name_a_path() {

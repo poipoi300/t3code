@@ -427,9 +427,14 @@ impl GuestShareContent {
         let named = path.to_str().ok_or_else(unavailable)?;
         // The name is checked before the disk is touched, so an answer says nothing about a
         // file no reply shows.
-        let visible = visible_image(&self.sent, &context.share, named, |text| {
-            self.content.host_image_paths(text)
-        });
+        // Reading a long reply takes a while, so it does not hold up an async worker.
+        let (sent, content) = (self.sent.clone(), self.content.clone());
+        let (share, asked) = (context.share.clone(), named.to_owned());
+        let visible = tokio::task::spawn_blocking(move || {
+            visible_image(&sent, &share, &asked, |text| content.host_image_paths(text))
+        })
+        .await
+        .map_err(|_| unavailable())?;
         if !visible {
             return Err(unavailable());
         }
