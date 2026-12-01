@@ -347,10 +347,13 @@ impl ThemeState {
     }
 
     pub(crate) fn choose(self, edit: Edit) {
-        self.save(edit, |result| {
-            if let Err(error) = result {
-                save_error(error);
-            }
+        self.choose_with(edit, || {});
+    }
+
+    pub(crate) fn choose_with(self, edit: Edit, on_saved: impl FnOnce() + 'static) {
+        self.save(edit, |result| match result {
+            Ok(()) => on_saved(),
+            Err(error) => save_error(error),
         });
     }
 }

@@ -210,13 +210,22 @@ pub fn command_palette(children: impl IntoElement) -> impl IntoElement {
                 theme_client.set_theme_groups(themes, appearance);
             });
             if let Some(keys) = use_context::<Keybindings>() {
+                let toast = stored(None);
                 keys.register(Scope::default().command("appearance.cycle", move |event| {
                     event.claim();
                     let current = state
                         .choice
                         .with_untracked(|choice| crate::theme::mode_key(choice.mode));
-                    let mode = t3_client::view_logic::shell::shortcuts::next_appearance(current);
-                    state.choose(crate::theme::Edit::Mode(mode.into()));
+                    use t3_client::view_logic::shell::shortcuts::{
+                        PaletteCommandAction, palette_command,
+                    };
+                    if let Some(Some(PaletteCommandAction::SetAppearance(mode))) =
+                        palette_command(true, "appearance.cycle", event.key.repeat, current)
+                    {
+                        state.choose_with(crate::theme::Edit::Mode(mode.into()), move || {
+                            theme_commands::show_appearance_toast(toast, mode);
+                        });
+                    }
                     true
                 }));
             }

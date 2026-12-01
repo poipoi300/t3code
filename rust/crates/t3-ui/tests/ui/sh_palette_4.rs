@@ -714,6 +714,10 @@ fn start(root: Root) -> Headless {
 }
 
 fn start_waiting(root: Root, row: &str) -> Headless {
+    start_with_clock(root, row, nsh_core::time::Clock::system())
+}
+
+fn start_with_clock(root: Root, row: &str, clock: nsh_core::time::Clock) -> Headless {
     let mut fixtures = Registry::new();
     fixtures.register::<ThreadWithSession>();
     fixtures.register::<ThreadNoSessionNoRepo>();
@@ -729,6 +733,7 @@ fn start_waiting(root: Root, row: &str) -> Headless {
     let mut config = EngineConfig {
         ui_sets: sets,
         viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
+        clock,
         ..EngineConfig::new(root)
     };
     config.environment.os = nsh_core::platform::Os::Linux;
@@ -1376,4 +1381,53 @@ fn show_linked_pull_requests_is_gated_on_visible_links_and_opens_the_panel() {
         .wait_for("role:tab[Pull requests]")
         .expect("the thread's pull requests panel opened");
     assert!(!linked.screen().shows("role:combobox[Command palette]"));
+}
+
+#[test]
+fn appearance_shortcut_ignores_repeat_and_updates_one_toast() {
+    let _fixture = super::sh_keys::NSH_FIXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut app = start_with_clock(
+        Root::of::<HomeView>(),
+        "role:button[Alpha thread, Project]",
+        nsh_core::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH),
+    );
+    app.press_key("mod+alt+shift+a").expect("cycle from System");
+    app.wait_for("Appearance: Light")
+        .expect("light-mode feedback");
+    let row = app
+        .screen()
+        .press_target("role:button[Alpha thread, Project]")
+        .expect("thread row selector")
+        .expect("thread row");
+    let mut repeat = nsh_core::KeyEvent::default();
+    repeat.key = "A".into();
+    repeat.code = "KeyA".into();
+    repeat.modifiers = nsh_core::keymap::Modifiers {
+        ctrl: true,
+        alt: true,
+        shift: true,
+        ..Default::default()
+    };
+    repeat.repeat = true;
+    app.engine().control().dispatch_event(
+        row,
+        nsh_core::EventKind::KeyDown,
+        nsh_core::EventPayload::Key(repeat),
+    );
+    assert!(app.settle());
+    assert!(app.shows("Appearance: Light"));
+    assert!(!app.shows("Appearance: Dark"));
+    app.press_key("mod+alt+shift+a").expect("cycle from Light");
+    app.wait_for("Appearance: Dark")
+        .expect("dark-mode feedback");
+    assert!(!app.shows("Appearance: Light"), "update the existing toast");
+    app.fast_forward(std::time::Duration::from_secs(1))
+        .expect("while the toast is visible");
+    assert!(app.shows("Appearance: Dark"));
+    app.run_for(std::time::Duration::from_secs(1))
+        .expect("past the toast timeout");
+    app.wait_for_gone("Appearance: Dark", std::time::Duration::from_millis(600))
+        .expect("appearance notice uses the short timeout");
 }

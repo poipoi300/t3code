@@ -4,7 +4,29 @@ use nsh_core::prelude::*;
 use t3_client::view_logic::shell::palette::{Group, Item};
 use t3_theme::palette::{Appearance, AppearanceMode, built_in_themes};
 
+use crate::i18n::{Text, Value, t, tr};
 use crate::theme::{Edit, ThemeState, mode_key};
+use crate::ui::toast::{ToastId, ToastOptions, toast_manager};
+
+const APPEARANCES: [(&str, &str); 3] = [("system", "System"), ("light", "Light"), ("dark", "Dark")];
+
+pub(super) fn show_appearance_toast(last: Stored<Option<ToastId>>, mode: &str) {
+    let Some((_, label)) = APPEARANCES.iter().find(|(key, _)| *key == mode) else {
+        return;
+    };
+    let options = ToastOptions {
+        title: Text::content(tr("Appearance: {mode}", &[("mode", Value::from(t(label)))])),
+        timeout: Some(std::time::Duration::from_millis(1500)),
+        ..Default::default()
+    };
+    let manager = toast_manager();
+    if !last
+        .try_with(|id| id.is_some_and(|id| manager.update(id, options.clone())))
+        .unwrap_or(true)
+    {
+        last.replace(Some(manager.add(options)));
+    }
+}
 
 pub(super) fn groups(state: ThemeState) -> (Group, Group) {
     let choice = state.choice.get();
@@ -47,7 +69,7 @@ pub(super) fn groups(state: ThemeState) -> (Group, Group) {
             item
         })
         .collect();
-    let appearance = [("system", "System"), ("light", "Light"), ("dark", "Dark")]
+    let appearance = APPEARANCES
         .into_iter()
         .map(|(key, title)| {
             let mut item = Item::action(format!("appearance:{key}"), title);
