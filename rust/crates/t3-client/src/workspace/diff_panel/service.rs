@@ -957,13 +957,7 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
         let Some((_, Some(cwd))) = self.cwd(key) else {
             return futures::stream::once(async { BranchCommitsView::default() }).boxed_local();
         };
-        let base = self
-            .store()
-            .borrow()
-            .branch_base
-            .get(key)
-            .cloned()
-            .flatten();
+        let base = self.store().borrow().base(key);
         let input = ReviewBranchCommitsInput {
             cwd: trimmed(&cwd),
             base_ref: base.as_deref().map(|b| Some(trimmed(b))),

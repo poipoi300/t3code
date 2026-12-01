@@ -103,6 +103,7 @@ impl UrlState {
             fresh_diff: signal(None),
         };
         let observer = client.clone();
+        let traversal = stored(None::<u64>);
         crate::runtime::tasks::watch(async move {
             while let Some(request) = receiver.next().await {
                 if !state.available.get_untracked() {
@@ -113,7 +114,21 @@ impl UrlState {
                     UrlRequest::Push(path) | UrlRequest::Replace(path) => Some(parse(path)),
                     _ => None,
                 };
+                let destination = match &request {
+                    UrlRequest::Go(delta)
+                    | UrlRequest::CloseModal(CloseModal::GoThenPush { delta, .. }) => state
+                        .history_index
+                        .get_untracked()
+                        .checked_add_signed(*delta),
+                    _ => None,
+                };
+                if destination.is_some() {
+                    traversal.replace(destination);
+                }
                 if let Err(error) = client.navigate(request).await {
+                    if traversal.get() == destination {
+                        traversal.replace(None);
+                    }
                     state.error.set(Some(error));
                     if requested_route.as_ref() == Some(&navigator.top()) {
                         let location = state.location.get_untracked();
@@ -135,17 +150,27 @@ impl UrlState {
                     .tracker
                     .with(|tracker| tracker.record(&location, change.history_index));
                 let identity = change.entry_identity();
+                let moved = previous
+                    .as_ref()
+                    .is_some_and(|old| old.history_index != change.history_index);
+                let traversed = moved && traversal.replace(None) == Some(change.history_index);
                 let new_entry = previous.as_ref().is_some_and(|previous| {
-                    // An append from the tip is new. After going back, a push replaces
-                    // the forward entries and changes their identity.
-                    change.history_index > previous.history_index
+                    // A forward step requested through this app is a traversal even when the
+                    // host supplies no entry key. An unsolicited push may reuse its index.
+                    !traversed
+                        && change.history_index > previous.history_index
                         && !change.can_go_forward
-                        && (!previous.can_go_forward
-                            || visited
-                                .get(&change.history_index)
-                                .is_some_and(|old| old != &identity))
+                        && change
+                            .entry_key
+                            .as_ref()
+                            .is_none_or(|key| visited.get(&change.history_index) != Some(key))
                 });
-                visited.insert(change.history_index, identity.clone());
+                if new_entry {
+                    visited.retain(|&index, _| index < change.history_index);
+                }
+                if let Some(key) = &change.entry_key {
+                    visited.insert(change.history_index, key.clone());
+                }
                 let marked = match &location.route {
                     Route::Thread(key) if new_entry && location.thread_diff_open() => {
                         Some(key.clone())

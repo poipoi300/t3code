@@ -43,7 +43,7 @@ pub struct DiffStore {
     pub ignore_whitespace: Option<bool>,
 }
 impl DiffStore {
-    fn base(&self, key: &ThreadKey) -> Option<String> {
+    pub(crate) fn base(&self, key: &ThreadKey) -> Option<String> {
         match self.by_thread.get(key) {
             Some(Selection::Branch { base_ref } | Selection::Commit { base_ref, .. }) => {
                 base_ref.clone()

@@ -138,7 +138,7 @@ pub fn diff_panel_registration(runtime: DiffPanelRuntime, host: PanelHost) -> Pa
                 status
                     .as_ref()
                     .filter(|(key, is_repo)| !*is_repo && target.get().as_ref() == Some(key))
-                    .map(|_| Text::from("This project is not a git repository."))
+                    .map(|_| Text::from("Available for Git repositories."))
             })
         }),
         move |key| {
@@ -443,7 +443,9 @@ fn diff_panel_header(
                     let runtime = refresh_runtime.clone();
                     let key = refresh_key.clone();
                     can_refresh.then(|| {
-                        let refreshing = computed(move || read(&|s| s.refreshing));
+                        let refreshing = computed(move || read(&|s| {
+                            s.refreshing || s.file_patches.as_ref().is_some_and(|files| files.is_loading())
+                        }));
                         with_tooltip(
                             move || {
                                 if refreshing.get() {
@@ -1211,20 +1213,6 @@ fn diff_files(
         })
     });
     let shown = computed(move || snapshot.with(|s| s.as_ref().map(|s| s.shown_files.clone())));
-    let loading_boundary = computed(move || {
-        snapshot.with(|s| {
-            let s = s.as_ref()?;
-            let patches = s.file_patches.as_ref()?;
-            let next = patches.boundary()?;
-            // Hidden test files still count toward a batch. Place its boundary at the
-            // first visible pending header so filtering cannot stop further loads.
-            let (_, visible) = s
-                .shown_files
-                .iter()
-                .find(|(_, path)| patches.status(path) == Some(FilePatchStatus::Waiting))?;
-            Some((visible.clone(), next.to_owned()))
-        })
-    });
     let collapsed = computed(move || snapshot.with(|s| s.as_ref().map(|s| s.collapsed.clone())));
     let requested = computed(move || {
         snapshot.with(|s| {
@@ -1338,13 +1326,7 @@ fn diff_files(
                         )
                     })
                     .render_file_header(move |file: &DiffFile| {
-                        lazy_file_header(
-                            header_runtime.clone(),
-                            snapshot,
-                            diff,
-                            file.clone(),
-                            loading_boundary,
-                        )
+                        lazy_file_header(header_runtime.clone(), snapshot, diff, file.clone())
                     })
                     .on_stats_change(move |_: &nsh_base::DiffStats| {
                         stats_changed.update(|n| *n += 1)
@@ -1367,45 +1349,47 @@ fn lazy_file_header(
     snapshot: Signal<Option<Shared<DiffPanelSnapshot>>>,
     diff: ComponentRef<DiffView>,
     file: DiffFile,
-    boundary: Memo<Option<(String, String)>>,
 ) -> impl IntoElement {
     let path = stored(file.path.to_string());
     let status =
         computed(move || snapshot.with(|s| s.as_ref()?.file_patches.as_ref()?.status(&path.get())));
-    let next = computed(move || {
-        boundary.with(|boundary| {
-            boundary
+    let near = computed(move || {
+        snapshot.with(|snapshot| {
+            snapshot
                 .as_ref()
-                .filter(|(visible, _)| visible == &path.get())
-                .map(|(_, next)| next.clone())
+                .and_then(|s| s.file_patches.as_ref())
+                .is_some_and(|patches| patches.waiting_near_viewport(&path.get()))
         })
     });
+    let header = element_ref();
     effect(move || {
-        if let Some(next) = next.get()
-            && let Some(s) = snapshot.get_untracked()
-            && let Some(patches) = &s.file_patches
-        {
-            patches.load_next(&next);
+        if near.get() {
+            // The first batch changes the rows in view. Check after NSH reconciles the headers.
+            after_answer(move || {
+                if header.node().is_some()
+                    && near.get_untracked()
+                    && let Some(s) = snapshot.get_untracked()
+                    && let Some(patches) = &s.file_patches
+                {
+                    patches.load_next(&path.get());
+                }
+            });
         }
     });
     view()
+        .element_ref(&header)
         .size_full()
         .flex_row()
-        .child(dynamic(move || {
-            if matches!(
-                status.get(),
-                Some(FilePatchStatus::Waiting | FilePatchStatus::Loading)
-            ) {
-                return view()
+        .child(diff_file_header(runtime, snapshot, diff, file))
+        .child(dynamic(move || match status.get() {
+            Some(FilePatchStatus::Waiting | FilePatchStatus::Loading) => Some(
+                view()
                     .label(t("Loading diff…"))
                     .accessible(true)
-                    .app_class(tw("flex size-full flex-row items-center gap-2 px-3"))
-                    .child(skeleton(Shape::Pill, relative(0.48), px(10.0)))
-                    .into_element();
-            }
-            diff_file_header(runtime.clone(), snapshot, diff, file.clone()).into_element()
-        }))
-        .child(dynamic(move || match status.get() {
+                    .app_class(tw("flex h-full shrink-0 items-center px-2"))
+                    .child(skeleton(Shape::Pill, px(18.0), px(8.0)))
+                    .into_element(),
+            ),
             Some(FilePatchStatus::Failed) => Some(
                 button(
                     ButtonContent::Icon {

@@ -4,6 +4,7 @@ use super::{files, service::encoded};
 use crate::{
     ClientError,
     rpc::{RpcEndpoint, SessionEndpoint},
+    workspace::project_files::tree::compare_names,
 };
 use futures::{
     FutureExt, StreamExt, channel::mpsc, future::LocalBoxFuture, stream::FuturesUnordered,
@@ -35,7 +36,7 @@ pub enum FilePatchStatus {
 #[derive(Clone)]
 pub struct FilePatchesView {
     states: Rc<BTreeMap<String, FilePatchStatus>>,
-    boundary: Option<String>,
+    initial_loading: bool,
     endpoint: SessionEndpoint,
     demand: Rc<mpsc::UnboundedSender<Request>>,
 }
@@ -45,7 +46,7 @@ impl fmt::Debug for FilePatchesView {
         formatter
             .debug_struct("FilePatchesView")
             .field("states", &self.states)
-            .field("boundary", &self.boundary)
+            .field("initial_loading", &self.initial_loading)
             .finish_non_exhaustive()
     }
 }
@@ -54,7 +55,7 @@ impl PartialEq for FilePatchesView {
     fn eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.demand, &other.demand)
             && self.states == other.states
-            && self.boundary == other.boundary
+            && self.initial_loading == other.initial_loading
     }
 }
 
@@ -63,11 +64,18 @@ impl FilePatchesView {
         self.states.get(path).copied()
     }
 
-    pub fn boundary(&self) -> Option<&str> {
-        self.boundary.as_deref()
+    /// Wait for the first batch to lay out the code before using the viewport.
+    pub fn waiting_near_viewport(&self, path: &str) -> bool {
+        !self.initial_loading && self.status(path) == Some(FilePatchStatus::Waiting)
     }
 
-    /// The first unsettled file is near the viewport. Load the next batch.
+    pub fn is_loading(&self) -> bool {
+        self.states
+            .values()
+            .any(|status| *status == FilePatchStatus::Loading)
+    }
+
+    /// A pending header is near the viewport. Load a batch starting there.
     pub fn load_next(&self, at: &str) -> bool {
         self.send(Request::Near(at.to_owned()))
     }
@@ -141,6 +149,7 @@ impl FilePatches {
                 && previous.kind == source.kind
                 && previous.base_ref == source.base_ref
                 && previous.head_ref == source.head_ref
+                && old.input.ignore_whitespace == input.ignore_whitespace
         });
         let files: BTreeMap<_, _> = source
             .files
@@ -160,7 +169,7 @@ impl FilePatches {
             })
             .collect();
         let mut order: Vec<_> = files.keys().cloned().collect();
-        order.sort_by_cached_key(|path| path.to_lowercase());
+        order.sort_by(|left, right| compare_names(left, right));
         let (demand, requests) = mpsc::unbounded();
         let mut this = Self {
             preview,
@@ -203,21 +212,16 @@ impl FilePatches {
         }
     }
 
-    fn boundary(&self) -> Option<usize> {
-        let first = self.order.iter().position(|path| {
-            matches!(
-                self.files[path].status,
-                FilePatchStatus::Waiting | FilePatchStatus::Loading
-            )
-        })?;
-        (self.files[&self.order[first]].status == FilePatchStatus::Waiting).then_some(first)
-    }
-
     fn handle_request(&mut self, request: Request) {
         let (path, required) = match request {
             Request::Near(path) => {
-                if let Some(first) = self.boundary()
-                    && self.order[first] == path
+                if self
+                    .files
+                    .get(&path)
+                    .is_some_and(|file| file.status == FilePatchStatus::Waiting)
+                    && let Ok(first) = self
+                        .order
+                        .binary_search_by(|candidate| compare_names(candidate, &path))
                 {
                     for index in first..(first + BATCH_SIZE).min(self.order.len()) {
                         let path = &self.order[index];
@@ -297,9 +301,7 @@ impl FilePatches {
                     match answer {
                         Ok((patch, truncated)) => {
                             file.status = if truncated { FilePatchStatus::Truncated } else { FilePatchStatus::Ready };
-                            if !patch.is_empty() {
-                                file.patch = Some(patch);
-                            }
+                            file.patch = (!patch.is_empty()).then_some(patch);
                             self.rendered = None;
                         }
                         Err(_) => file.status = FilePatchStatus::Failed,
@@ -318,7 +320,11 @@ impl FilePatches {
                     .map(|(path, file)| (path.clone(), file.status))
                     .collect(),
             ),
-            boundary: self.boundary().map(|index| self.order[index].clone()),
+            initial_loading: self
+                .order
+                .iter()
+                .take(BATCH_SIZE)
+                .any(|path| self.files[path].status == FilePatchStatus::Loading),
             endpoint: self.endpoint.clone(),
             demand: self.demand.clone(),
         }
@@ -388,13 +394,13 @@ async fn read_file(
     if source.truncated {
         patch = files::complete_patch_prefix(patch);
     }
-    let parsed = files::parse_patch_files(patch);
-    let file = parsed.into_iter().find(|file| file.path() == path);
-    if let Some(file) = file {
-        return Ok((Rc::from(&patch[file.range]), source.truncated));
-    }
-    if source.truncated {
-        return Ok((Rc::from(""), true));
+    let matching: String = files::parse_patch_files(patch)
+        .into_iter()
+        .filter(|file| file.path() == path)
+        .map(|file| &patch[file.range])
+        .collect();
+    if !matching.is_empty() || source.truncated {
+        return Ok((Rc::from(matching), source.truncated));
     }
     Err(ClientError::InvalidPayload(
         "Diff no longer available. Refresh the comparison.".into(),
@@ -417,4 +423,191 @@ fn quote_path(path: &str) -> String {
     }
     quoted.push('"');
     quoted
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::{permissions::SessionGrants, rpc, types::EnvironmentId};
+    use serde_json::json;
+    use t3_rpc::{ClientMessage, Exit, Frame, ServerMessage, codec};
+
+    fn input(ignore: bool) -> ReviewDiffPreviewInput {
+        serde_json::from_value(json!({"cwd":"/repo","ignoreWhitespace":ignore})).unwrap()
+    }
+
+    fn preview() -> ReviewDiffPreviewResult {
+        serde_json::from_value(json!({"cwd":"/repo","generatedAt":"2026-12-01T00:00:00Z",
+            "sources":[{"id":"branch-range","kind":"branch-range","title":"Git diff","baseRef":"main",
+                "headRef":"feature","diff":"","diffHash":"hash","truncated":true,
+                "files":[{"path":"a.rs","previousPath":null,"additions":1,"deletions":1}]}]
+        })).unwrap()
+    }
+
+    fn grants() -> SessionGrants {
+        SessionGrants {
+            valid: true,
+            scopes: ["filesystem:read".into()].into(),
+        }
+    }
+
+    fn old_patches() -> FilePatches {
+        let (sink, _) = mpsc::unbounded::<Frame>();
+        let (_peer, incoming) = mpsc::unbounded::<Result<Frame, mpsc::SendError>>();
+        let (endpoint, _) = rpc::session(sink, incoming, EnvironmentId("diff".into()), grants(), 0);
+        let mut old = FilePatches::new(Rc::new(preview()), 0, input(false), endpoint, None);
+        let file = old.files.get_mut("a.rs").unwrap();
+        file.status = FilePatchStatus::Ready;
+        file.patch = Some(Rc::from("previous comparison"));
+        old
+    }
+
+    #[test]
+    fn only_the_same_comparison_reuses_loaded_file_patches() {
+        let old = old_patches();
+        let retained = |preview| {
+            FilePatches::new(
+                Rc::new(preview),
+                0,
+                input(false),
+                old.endpoint.clone(),
+                Some(&old),
+            )
+            .files["a.rs"]
+                .patch
+                .clone()
+        };
+        let original = preview();
+        assert_eq!(
+            retained(original.clone()).as_deref(),
+            Some("previous comparison")
+        );
+        let mut cwd = original.clone();
+        cwd.cwd.0 = "/other".into();
+        let mut kind = original.clone();
+        kind.sources[0].kind = ReviewDiffPreviewSourceKind::WorkingTree;
+        let mut base = original.clone();
+        base.sources[0].base_ref.as_mut().unwrap().0 = "release".into();
+        let mut head = original;
+        head.sources[0].head_ref.as_mut().unwrap().0 = "next".into();
+        for changed in [cwd, kind, base, head] {
+            assert!(retained(changed).is_none());
+        }
+    }
+
+    #[test]
+    fn changing_whitespace_does_not_show_the_old_patch_while_a_new_one_is_pending() {
+        let old = old_patches();
+        let next = FilePatches::new(
+            old.preview.clone(),
+            0,
+            input(true),
+            old.endpoint.clone(),
+            Some(&old),
+        );
+        assert_eq!(next.files["a.rs"].status, FilePatchStatus::Loading);
+        assert!(next.files["a.rs"].patch.is_none());
+    }
+
+    #[test]
+    fn initial_file_batch_uses_natural_path_order() {
+        let old = old_patches();
+        let mut preview = preview();
+        let files = preview.sources[0].files.as_mut().unwrap();
+        let seed = files.pop().unwrap();
+        for suffix in [10, 2, 1, 11, 3] {
+            let mut file = seed.clone();
+            file.path = format!("src/file{suffix}.rs");
+            files.push(file);
+        }
+        let next = FilePatches::new(
+            Rc::new(preview),
+            0,
+            input(false),
+            old.endpoint.clone(),
+            None,
+        );
+        let view = next.view();
+        assert_eq!(view.status("src/file2.rs"), Some(FilePatchStatus::Loading));
+        assert_eq!(view.status("src/file11.rs"), Some(FilePatchStatus::Waiting));
+    }
+
+    #[test]
+    fn distant_viewport_batches_share_the_four_read_limit() {
+        let old = old_patches();
+        let mut preview = preview();
+        let files = preview.sources[0].files.as_mut().unwrap();
+        let seed = files.pop().unwrap();
+        for suffix in 1..=12 {
+            let mut file = seed.clone();
+            file.path = format!("file{suffix}.rs");
+            files.push(file);
+        }
+        let mut next = FilePatches::new(
+            Rc::new(preview),
+            0,
+            input(false),
+            old.endpoint.clone(),
+            None,
+        );
+        assert!(!next.view().waiting_near_viewport("file12.rs"));
+        next.handle_request(Request::Near("file10.rs".into()));
+        next.start_reads();
+        assert_eq!(next.reads.len(), 4);
+        assert_eq!(next.queued, ["file10.rs", "file11.rs", "file12.rs"]);
+        assert_eq!(
+            next.view().status("file5.rs"),
+            Some(FilePatchStatus::Waiting)
+        );
+    }
+
+    #[test]
+    fn file_read_refuses_a_success_delivered_before_its_endpoint_closes() {
+        futures::executor::block_on(async {
+            let (sink, mut requests) = mpsc::unbounded::<Frame>();
+            let (peer, incoming) = mpsc::unbounded::<Result<Frame, mpsc::SendError>>();
+            let (endpoint, driver) =
+                rpc::session(sink, incoming, EnvironmentId("diff".into()), grants(), 0);
+            let mut input = input(false);
+            input.file = Some(ReviewDiffPreviewInputFile {
+                path: "a.rs".into(),
+                previous_path: None,
+                source_kind: ReviewDiffPreviewInputFileSourceKind::BranchRange,
+            });
+            let mut read = std::pin::pin!(read_file(
+                &endpoint,
+                input,
+                ReviewDiffPreviewSourceKind::BranchRange,
+                "a.rs"
+            ));
+            assert!(futures::poll!(read.as_mut()).is_pending());
+            let serve = async move {
+                let frame = requests.next().await.unwrap();
+                let messages: Vec<ClientMessage> = codec::decode(&frame).unwrap();
+                let Some(ClientMessage::Request(request)) = messages.into_iter().next() else {
+                    panic!("expected a file patch request");
+                };
+                assert_eq!(request.payload["file"]["path"], "a.rs");
+                let mut answer = preview();
+                let source = &mut answer.sources[0];
+                source.truncated = false;
+                source.diff = "diff --git a/a.rs b/a.rs\n@@ -1 +1 @@\n-old\n+new\n".into();
+                peer.unbounded_send(Ok(codec::encode(
+                    &ServerMessage::<serde_json::Value>::Exit {
+                        request_id: request.id,
+                        exit: Exit::success(serde_json::to_value(answer).unwrap()),
+                    },
+                )
+                .unwrap()))
+                    .unwrap();
+                // The driver delivers the terminal reply before observing the transport close.
+                // Leave the file future suspended until that close invalidates its endpoint.
+                drop(peer);
+            };
+            futures::join!(driver.run(futures::stream::pending(), || 0), serve);
+            assert!(!endpoint.is_active());
+            assert!(matches!(read.await, Err(ClientError::Disconnected)));
+        });
+    }
 }

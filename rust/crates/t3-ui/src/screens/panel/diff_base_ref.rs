@@ -14,6 +14,7 @@ use crate::{
     ui::{
         icon::{Icon, icon_with_class},
         switch::{self, ControlState, SwitchSize},
+        tooltip::{TooltipOptions, tooltip, tooltip_create_handle},
     },
 };
 
@@ -92,8 +93,21 @@ fn comparison_picker(
     let submit = select.clone();
     view()
         .app_class(tw("flex flex-row min-w-0 items-center gap-2 overflow-hidden text-xs text-muted-foreground"))
-        .child(text(head).app_class(tw("min-w-0 max-w-48 truncate")))
-        .child(icon_with_class(Icon::ArrowRight, "size-3.5 shrink-0 opacity-70"))
+        .child(
+            view()
+                .tooltip(tooltip(
+                    tooltip_create_handle(),
+                    TooltipOptions::default(),
+                    text(move || format!("{} → {}", head(), base())),
+                ))
+                .accessible(true)
+                .label(move || SharedString::from(tr("Comparing {head} against {base}", &[
+                    ("head", Value::Text(head())), ("base", Value::Text(base())),
+                ])))
+                .app_class(tw("flex flex-row min-w-0 items-center gap-2 overflow-hidden"))
+                .child(text(head).app_class(tw("min-w-0 max-w-48 truncate")))
+                .child(icon_with_class(Icon::ArrowRight, "size-3.5 shrink-0 opacity-70")),
+        )
         .child(nsh_base::popover()
             .open(move || Some(open.get()))
             .on_open_change(move |event: &nsh_base::PopoverEvent| {

@@ -38,6 +38,7 @@ const BASE: &str = "/env/thread?filter=one%20two#anchor";
 const DIFF: &str = "/env/thread?filter=one%20two&diff=true#anchor";
 const THREAD: &str = "/env/thread";
 const OTHER: &str = "/env/other";
+const MISSING: &str = "/env/gone?diff=true";
 const SCOPE: &str = "role:button[Diff scope: Latest turn]";
 const NO_REPO: &str = "Turn diffs are unavailable because this project is not a git repository.";
 const HEADER: &str = "role:button[Collapse src/source.rs]";
@@ -46,16 +47,17 @@ const AT: &str = "2026-11-30T12:00:00.000Z";
 struct History {
     entries: Signal<(Vec<String>, usize)>,
     updates: mpsc::UnboundedSender<UrlSnapshot>,
+    keyed: bool,
     receiver: RefCell<Option<mpsc::UnboundedReceiver<UrlSnapshot>>>,
 }
 
 impl History {
-    fn new(paths: Vec<String>) -> Self {
+    fn new(paths: Vec<String>, index: usize, keyed: bool) -> Self {
         let (updates, receiver) = mpsc::unbounded();
-        let index = paths.len() - 1;
         Self {
             entries: signal((paths, index)),
             updates,
+            keyed,
             receiver: RefCell::new(Some(receiver)),
         }
     }
@@ -64,7 +66,7 @@ impl History {
         self.entries.with_untracked(|(paths, index)| UrlSnapshot {
             path: paths[*index].clone(),
             history_index: *index as u64,
-            entry_key: None,
+            entry_key: self.keyed.then(|| format!("{index}:{}", paths[*index])),
             can_go_back: *index > 0,
             can_go_forward: *index + 1 < paths.len(),
             policy: Some(RoutePolicy::for_client(true)),
@@ -123,6 +125,8 @@ fn patch(added: &str) -> Value {
 #[derive(Clone, PartialEq, Props)]
 struct FixtureProps {
     paths: Vec<String>,
+    index: usize,
+    keyed: bool,
     git_unavailable: bool,
     git_features: bool,
 }
@@ -225,12 +229,17 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         .boxed_local(),
     );
     let settings = client.settings();
-    let history = Rc::new(History::new(props.paths));
+    let history = Rc::new(History::new(props.paths, props.index, props.keyed));
     let git_refs = server.clone();
     let ready_file = server.clone();
     let lazy_test = server.clone();
     let finish_file = stored(None);
     let deep_link = history.clone();
+    let missing_link = history.clone();
+    let host = crate::screens::panel::workspace_panel_host();
+    let jump = server.clone();
+    let check_jump = server.clone();
+    let check_neighbor = server.clone();
     let entries = history.entries;
     let location = Location::parse(&history.snapshot().path);
     let route = location.route.clone();
@@ -260,6 +269,25 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             }))
             .child(control("p03-fresh-link", move || {
                 drop(deep_link.navigate(UrlRequest::Push(DIFF.into())));
+            }))
+            .child(control("p03-fresh-missing", move || {
+                drop(missing_link.navigate(UrlRequest::Push(MISSING.into())));
+            }))
+            .child(control("p03-check-missing", move || {
+                let url = url.get().expect("mounted history");
+                let missing = ThreadKey { environment: EnvironmentId("env".into()), thread: ThreadId("gone".into()) };
+                assert_eq!(url.fresh_diff.get_untracked(), Some(missing.clone()), "the fresh marker waits for its thread");
+                assert!(!super::active_for_route(&missing, host), "a missing thread has no open Diff");
+            }))
+            .child(control("p03-script-jump", move || script_jump(&jump)))
+            .child(control("p03-check-before-jump", move || {
+                let calls = check_jump.calls(PREVIEW);
+                assert_eq!(calls.iter().filter(|call| call.get("file").is_some()).count(), 4);
+            }))
+            .child(control("p03-check-neighbor", move || {
+                let files: Vec<_> = check_neighbor.calls(PREVIEW).into_iter().filter_map(|call| call.get("file").map(|file| file["path"].as_str().expect("file path").to_owned())).collect();
+                assert!(files.iter().any(|path| path == "src/159.rs"), "the selected file was requested: {files:?}");
+                assert!(files.iter().any(|path| path == "src/160.rs"), "the neighboring file was requested: {files:?}");
             }))
             .child(control("p03-script-refs", move || {
                 git_refs.reply(REFS, Ok(refs(&[("worktree", None), ("release", None)])));
@@ -333,17 +361,40 @@ fn start_with_history(paths: &[&str], git_unavailable: bool) -> Headless {
 }
 
 fn start_with_features(paths: &[&str], git_unavailable: bool, git_features: bool) -> Headless {
+    start_fixture(
+        paths,
+        paths.len() - 1,
+        false,
+        git_unavailable,
+        git_features,
+        900.0,
+    )
+}
+
+fn start_fixture(
+    paths: &[&str],
+    index: usize,
+    keyed: bool,
+    git_unavailable: bool,
+    git_features: bool,
+    height: f32,
+) -> Headless {
     let paths: Vec<_> = paths.iter().map(|path| (*path).to_owned()).collect();
-    Headless::start(EngineConfig {
+    let mut config = EngineConfig {
         ui_sets: crate::registries(),
-        viewport: size(px(1550.0), px(900.0)),
+        viewport: size(px(1550.0), px(height)),
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::UNIX_EPOCH),
         ..EngineConfig::new(Root::new::<Fixture>(move || FixtureProps {
             paths: paths.clone(),
+            index,
+            keyed,
             git_unavailable,
             git_features,
         }))
-    })
-    .expect("production Diff fixture")
+    };
+    config.environment.os = nsh_core::platform::Os::Linux;
+    config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    Headless::start(config).expect("production Diff fixture")
 }
 
 fn assert_history(app: &mut Headless, index: usize, paths: &[&str]) {
@@ -462,6 +513,71 @@ fn p03_a_fresh_marked_link_activates_diff_over_existing_panel_state() {
     assert_eq!(app.screen().matches("role:tab[Files]"), Ok(true));
 }
 
+fn show_files(app: &mut Headless) {
+    app.wait_for("text:Diff history thread")
+        .expect("thread is available");
+    app.press("role:button[Toggle right panel]")
+        .expect("open the launcher");
+    app.press("role:button[Files]").expect("open Files");
+    app.wait_for("role:tab[Files]")
+        .expect("the thread has panel state");
+}
+
+#[test]
+fn p03_a_keyless_fresh_link_after_back_replaces_the_forward_entry() {
+    let mut app = start_with_history(&[OTHER, BASE], false);
+    show_files(&mut app);
+    app.press("id:p03-back")
+        .expect("go back before delivering the link");
+    assert_history(&mut app, 0, &[OTHER, BASE]);
+    app.press("id:p03-fresh-link").expect("push from the host");
+    assert_history(&mut app, 1, &[OTHER, DIFF]);
+    app.wait_for(SCOPE)
+        .expect("same index with a new link opens Diff");
+}
+
+#[test]
+fn p03_a_fresh_link_can_replace_an_unvisited_forward_entry() {
+    let mut app = start_fixture(&[BASE, OTHER], 0, true, false, false, 900.0);
+    show_files(&mut app);
+    app.press("id:p03-fresh-link")
+        .expect("push over the unseen forward slot");
+    assert_history(&mut app, 1, &[BASE, DIFF]);
+    app.wait_for(SCOPE).expect("fresh keyed link opens Diff");
+}
+
+#[test]
+fn p03_forward_to_an_unvisited_marked_entry_preserves_live_panel_state() {
+    for keyed in [false, true] {
+        let mut app = start_fixture(&[BASE, DIFF], 0, keyed, false, false, 900.0);
+        show_files(&mut app);
+        app.press("id:p03-forward")
+            .expect("traverse to the old marked entry");
+        assert_history(&mut app, 1, &[BASE, DIFF]);
+        assert!(app.settle());
+        assert_eq!(app.screen().matches(SCOPE), Ok(false));
+        assert!(
+            app.screen()
+                .accessibility_state("role:tab[Files]")
+                .expect("Files tab")
+                .selected
+        );
+    }
+}
+
+#[test]
+fn p03_a_fresh_marked_link_to_a_missing_thread_waits_for_the_shell() {
+    let mut app = start(BASE, false);
+    app.wait_for("text:Diff history thread")
+        .expect("the valid shell is live");
+    app.press("id:p03-fresh-missing")
+        .expect("push the missing thread");
+    assert_history(&mut app, 1, &[BASE, MISSING]);
+    app.press("id:p03-check-missing")
+        .expect("the host refused to open a missing thread");
+    assert_eq!(app.screen().matches("role:tab[Diff]"), Ok(false));
+}
+
 #[test]
 fn p03_the_launcher_disables_diff_until_the_checkout_recovers() {
     const DIFF_LAUNCHER: &str = "role:button[Diff]";
@@ -474,7 +590,7 @@ fn p03_the_launcher_disables_diff_until_the_checkout_recovers() {
         .expect("the Diff launcher is registered");
     app.press("id:p03-remove-repo")
         .expect("the checkout becomes a regular directory");
-    app.wait_for("text:This project is not a git repository.")
+    app.wait_for("text:Available for Git repositories.")
         .expect("explain the disabled launcher");
     assert!(
         app.screen()
@@ -486,7 +602,7 @@ fn p03_the_launcher_disables_diff_until_the_checkout_recovers() {
     assert_eq!(app.screen().matches("role:tab[Diff]"), Ok(false));
     app.press("id:p03-restore-repo")
         .expect("restore the repository");
-    app.wait_for_gone("text:This project is not a git repository.", WAIT)
+    app.wait_for_gone("text:Available for Git repositories.", WAIT)
         .expect("launcher availability updates");
     app.press(DIFF_LAUNCHER)
         .expect("open Diff through the recovered launcher");
@@ -528,6 +644,12 @@ fn select_changes(app: &mut Headless) {
 fn p03_the_comparison_picker_selects_a_remote_ref_and_resets_to_automatic() {
     let mut app = open_git_fixture();
     select_changes(&mut app);
+    app.wait_for("label:Comparing worktree against Automatic")
+        .expect("the comparison has an accessible label");
+    app.hover("label:Comparing worktree against Automatic")
+        .expect("hover the comparison");
+    app.wait_for("text:worktree → Automatic")
+        .expect("the comparison shows both refs on hover");
     app.press("id:p03-script-refs")
         .expect("script the local and remote ref results");
     app.press("id:diff-base-ref")
@@ -555,6 +677,66 @@ fn p03_the_comparison_picker_selects_a_remote_ref_and_resets_to_automatic() {
         .expect("automatic comparison is selected");
 }
 
+fn script_jump(server: &environment::FakeEnvironment) {
+    let paths: Vec<_> = (1..=160)
+        .map(|index| format!("src/{index:03}.rs"))
+        .collect();
+    let files: Vec<_> = paths
+        .iter()
+        .map(|path| json!({"path":path,"previousPath":null,"additions":1,"deletions":1}))
+        .collect();
+    server.reply(PREVIEW, Ok(git_preview_answer("", true, json!(files))));
+    let first: String = paths[..4].iter().map(|path| {
+        let context = " context line\n".repeat(179);
+        format!("diff --git a/{path} b/{path}\n@@ -1,180 +1,180 @@\n-before\n+initial-{path}\n{context}")
+    }).collect();
+    for _ in 0..4 {
+        server.reply(PREVIEW, Ok(git_preview_answer(&first, false, Value::Null)));
+    }
+    let tail: String = paths[4..]
+        .iter()
+        .map(|path| {
+            let mut patch = format!("diff --git a/{path} b/{path}\n");
+            if matches!(path.as_str(), "src/159.rs" | "src/160.rs") {
+                patch.push_str(&format!("@@ -1 +1 @@\n-before\n+jump-{path}\n"));
+            }
+            patch
+        })
+        .collect();
+    for _ in 4..paths.len() {
+        server.reply(PREVIEW, Ok(git_preview_answer(&tail, false, Value::Null)));
+    }
+}
+
+#[test]
+fn p03_a_file_tree_jump_loads_the_visible_deferred_neighbor() {
+    let mut app = start_fixture(&[DIFF], 0, false, false, true, 1500.0);
+    app.wait_for(SCOPE).expect("checkpoint scope open");
+    app.press("id:p03-script-jump")
+        .expect("script a long truncated patch");
+    select_changes(&mut app);
+    app.wait_for("text:initial-src/001.rs")
+        .expect("first patch appears");
+    app.wait_for("role:button[Refresh diff]")
+        .expect("the first batch has settled");
+    app.press("id:p03-check-before-jump")
+        .expect("only the first four files were requested");
+    app.press("role:button[Show file tree]")
+        .expect("show changed files");
+    app.wheel("label:Changes files", point(px(0.0), px(6000.0)))
+        .expect("scroll the file tree to its end");
+    app.press("text:159.rs")
+        .expect("reveal the penultimate file");
+    app.run_for(std::time::Duration::from_secs(1))
+        .expect("finish the animated reveal");
+    app.press("id:p03-check-neighbor")
+        .expect("both patches were requested");
+    app.wait_for("role:button[Collapse src/160.rs]")
+        .expect("the neighboring header is in view");
+    app.wait_for("text:jump-src/160.rs")
+        .expect("the visible neighbor loads too");
+}
+
 #[test]
 fn p03_a_deferred_file_shows_a_loading_boundary_and_can_be_retried_in_place() {
     let mut app = open_git_fixture();
@@ -565,6 +747,10 @@ fn p03_a_deferred_file_shows_a_loading_boundary_and_can_be_retried_in_place() {
         .expect("the first batch settled");
     app.wait_for("label:Loading diff…")
         .expect("the file boundary is pending");
+    app.wait_for("role:button[Collapse src/lazy.rs]")
+        .expect("the pending header keeps its file name");
+    app.wait_for("role:button[Refreshing diff]")
+        .expect("file reads count as refreshing");
     app.press("id:p03-fail-file").expect("fail the file read");
     app.wait_for("role:button[Retry loading diff]")
         .expect("the failed file offers retry");
