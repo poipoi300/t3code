@@ -243,12 +243,7 @@ fn chunk_ends(html: &str, escaped: &str, chunks: &[&str]) -> Option<Vec<usize>> 
 /// content: the tree builder was then not left inside a comment, a tag, a raw-text element, a
 /// `<select>` or `<svg>`/`<math>` there.
 fn all_closed(text: &str, html: &str, ends: &[usize]) -> bool {
-    // A name the reply does not write, so that only the marks themselves are counted.
-    let lower = text.to_ascii_lowercase();
-    let mut name = String::from("t3-end");
-    while lower.contains(&name) {
-        name.push('x');
-    }
+    let name = mark_name(&text.to_ascii_lowercase());
     let mut marked = String::new();
     let mut from = 0;
     for (index, &end) in ends.iter().enumerate() {
@@ -258,6 +253,26 @@ fn all_closed(text: &str, html: &str, ends: &[usize]) -> bool {
     }
     marked.push_str(&html[from..]);
     parse(marked).html_elements_named(&format!("{name}-")) == ends.len()
+}
+
+/// A mark name `t3-end{n}` such that the reply never writes `t3-end{n}-`, so only the marks
+/// themselves are counted. `n` is the smallest number the reply leaves free, found in one pass:
+/// growing the name until it is unused instead lets a reply make every mark as long as itself.
+fn mark_name(lower: &str) -> String {
+    let taken: HashSet<usize> = lower
+        .match_indices("t3-end")
+        .filter_map(|(at, found)| {
+            let rest = &lower[at + found.len()..];
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            // `t3-end-` and a number too long to parse can never be a free name.
+            let marked = digits > 0 && rest.as_bytes().get(digits) == Some(&b'-');
+            marked.then(|| rest[..digits].parse().ok()).flatten()
+        })
+        .collect();
+    let free = (0..)
+        .find(|n| !taken.contains(n))
+        .expect("a reply names finitely many marks");
+    format!("t3-end{free}")
 }
 
 const DOCUMENT: usize = 0;
@@ -596,6 +611,22 @@ mod tests {
         "<div><math><style><b><textarea></style>\n\n<select></textarea><img src=\"/work/a.png\"></select>",
         "<div><select><style></select><textarea></style>\n\n<!-- </textarea><img src=\"/work/a.png\"> -->",
     ];
+
+    #[test]
+    fn a_mark_name_stays_short_whatever_the_reply_writes() {
+        assert_eq!(mark_name("plain"), "t3-end0");
+        assert_eq!(
+            mark_name("<t3-end-1> <t3-end0-2> t3-end1-x t3-end2x-"),
+            "t3-end2"
+        );
+        // A reply cannot make the name, and so every mark, as long as itself.
+        let padded = format!("t3-end{}-", "x".repeat(65_000));
+        assert_eq!(mark_name(&padded), "t3-end0");
+        let counted: String = (0..5_000).map(|n| format!("t3-end{n}-")).collect();
+        assert_eq!(mark_name(&counted), "t3-end5000");
+        // A number too long to parse names nothing.
+        assert_eq!(mark_name(&format!("t3-end{}-", "9".repeat(40))), "t3-end0");
+    }
 
     #[test]
     fn raw_html_that_swallows_the_next_block_names_no_image() {
