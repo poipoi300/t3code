@@ -534,3 +534,91 @@ fn host_retry_requires_advertised_support_a_failed_host_and_operate_access() {
     );
     read_only.assert_no_commands();
 }
+
+#[test]
+fn device_rejections_surface_typescript_messages_from_the_wire() {
+    let mut fixture = Fixture::new(GRANTS, true);
+    let panel = fixture.panel();
+    let access = panel.access().expect("device access");
+    let node_reason = "Local device support requires Node.js. Install Node.js and make sure node is on PATH, then retry.";
+    let cases = [
+        (
+            json!({"_tag":"DeviceHostUnavailableError","hostId":"local","hostLabel":"This machine",
+                "reason":node_reason,"cause":{"name":"NodeRuntimeUnavailableError","message":node_reason}}),
+            format!("This machine is unavailable: {node_reason}"),
+        ),
+        (
+            json!({"_tag":"DeviceHostUnavailableError","hostId":"remote","reason":"Offline"}),
+            "Device host remote is unavailable: Offline".into(),
+        ),
+        (
+            json!({"_tag":"DevicePlatformUnavailableError","hostId":"mac","platform":"ios","reason":"Xcode is missing"}),
+            "ios devices are unavailable on host mac: Xcode is missing".into(),
+        ),
+        (
+            json!({"_tag":"DeviceNotFoundError","hostId":"local","deviceId":"pixel"}),
+            "Device pixel was not found on host local.".into(),
+        ),
+        (
+            json!({"_tag":"DeviceBootError","hostId":"local","deviceId":"pixel","reason":"disk_space",
+                "diagnostics":"Required 8 GB\nAvailable 2 GB","cause":{"message":"simctl refused boot"}}),
+            "Device pixel failed to boot: There is not enough free disk space on its device host.\n\nRequired 8 GB\nAvailable 2 GB".into(),
+        ),
+        (
+            json!({"_tag":"DeviceBootError","hostId":"local","deviceId":"pixel","reason":"timeout","cause":null}),
+            "Device pixel failed to boot: The device did not become ready in time. The device host sent no details. Try again or open another device; if it keeps failing, check the device on that host.".into(),
+        ),
+        (
+            json!({"_tag":"DeviceBootError","hostId":"local","deviceId":"pixel","reason":"launch_failed","diagnostics":"","cause":null}),
+            "Device pixel failed to boot: The simulator or emulator could not start. The device host sent no details. Try again or open another device; if it keeps failing, check the device on that host.".into(),
+        ),
+        (
+            json!({"_tag":"DeviceOperationError","operation":"shutdown","reason":"command_failed","exitCode":7,"cause":null}),
+            "Device shutdown failed: The device command failed (exit code 7).".into(),
+        ),
+        (
+            json!({"_tag":"DeviceOperationError","operation":"shutdown","reason":"command_failed","cause":null}),
+            "Device shutdown failed: The device command failed.".into(),
+        ),
+        (
+            json!({"_tag":"DeviceOperationError","operation":"list","reason":"request_failed","cause":null}),
+            "Device list failed: Could not communicate with device support. Try refreshing devices.".into(),
+        ),
+        (
+            json!({"_tag":"DeviceOperationError","operation":"open","reason":"invalid_payload","cause":null}),
+            "Device open failed: The device request could not be encoded.".into(),
+        ),
+        (
+            json!({"_tag":"DeviceOperationError","operation":"configure","reason":"settings_failed","cause":null}),
+            "Device configure failed: Could not read or save device settings.".into(),
+        ),
+        (
+            json!({"_tag":"DeviceOperationError","operation":"close","reason":"hub_rejected","cause":null}),
+            "Device close failed: The device hub could not complete the request.".into(),
+        ),
+        (
+            json!({"_tag":"DeviceActionUnavailableError","operation":"shutdown","platform":"android","reason":"helper_missing"}),
+            "Device shutdown requires a helper missing from this install. Set up device support again.".into(),
+        ),
+        (
+            json!({"_tag":"DeviceActionUnavailableError","operation":"shutdown","platform":"android","reason":"unsupported"}),
+            "Device shutdown is not supported on android.".into(),
+        ),
+        (
+            json!({"_tag":"EnvironmentAuthorizationError","message":"The host denied device access","requiredScope":"orchestration:operate"}),
+            "The host denied device access".into(),
+        ),
+    ];
+    for (wire, expected) in cases {
+        fixture.server.reply(OPEN, Err(wire.clone()));
+        let error = fixture
+            .pool
+            .run_until(panel.open(&access, Some(&fixture.key), device()))
+            .expect_err("wire rejection");
+        assert!(
+            matches!(error, ClientError::Rejected { .. }),
+            "{wire}: {error:?}"
+        );
+        assert_eq!(error.to_string(), expected, "{wire}");
+    }
+}

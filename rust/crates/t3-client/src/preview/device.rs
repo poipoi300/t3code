@@ -8,7 +8,13 @@ use crate::{
     types::ThreadKey,
 };
 use futures::{StreamExt, stream::LocalBoxStream};
-use t3_contracts::{auth::AuthEnvironmentScope, device::*, rpc::*};
+use std::borrow::Cow;
+use t3_contracts::{
+    auth::AuthEnvironmentScope,
+    device::*,
+    rpc::*,
+    speech::{NonFiniteSpeechNumber, SpeechNumber},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceAccess {
@@ -231,16 +237,13 @@ impl<P: Platform + Clone + 'static> DevicePreview<P> {
         .await
     }
 
-    async fn command<M: RpcMethod>(
+    async fn command<M: t3_contracts::rpc::RpcMethod<Error = WsDeviceTestHostError>>(
         &self,
         access: &DeviceAccess,
         selected: Option<&ThreadKey>,
         scope: AuthEnvironmentScope,
-        input: M::Input,
-    ) -> Result<M::Output, ClientError>
-    where
-        M::Output: 'static,
-    {
+        input: M::Payload,
+    ) -> Result<M::Success, ClientError> {
         let endpoint = access.binding.endpoint(
             &self.runtime,
             selected.filter(|thread| *thread == &self.thread),
@@ -250,7 +253,7 @@ impl<P: Platform + Clone + 'static> DevicePreview<P> {
             AuthEnvironmentScope::OrchestrationRead,
         )?;
         require_scope::<M>(&endpoint, scope)?;
-        endpoint.command::<M>(input).await.map_err(command_error)
+        endpoint.call_typed::<M>(input).await.map_err(command_error)
     }
 }
 
@@ -267,11 +270,113 @@ fn require_scope<M: RpcMethod>(
     }
 }
 
-fn command_error(error: RpcCallError) -> ClientError {
+fn command_error(error: RpcCallError<WsDeviceTestHostError>) -> ClientError {
     match error {
         RpcCallError::NotSent(_) => ClientError::SessionChanged,
-        RpcCallError::Rejected(_) => error.into_client_error(),
+        RpcCallError::Rejected(ref errors) => match errors.first() {
+            Some(WsDeviceTestHostError::DeviceError(error)) => ClientError::Rejected {
+                message: device_error_message(error),
+                detail: None,
+            },
+            _ => error.into_client_error(),
+        },
         _ => ClientError::DeliveryUnknown,
+    }
+}
+
+fn device_error_message(error: &DeviceError) -> String {
+    let platform = |platform: &DevicePlatform| match platform {
+        DevicePlatform::Ios => "ios",
+        DevicePlatform::Android => "android",
+    };
+    match error {
+        DeviceError::DeviceHostUnavailableError(error) => {
+            let label = error
+                .host_label
+                .as_ref()
+                .and_then(Option::as_ref)
+                .cloned()
+                .unwrap_or_else(|| format!("Device host {}", error.host_id));
+            format!("{label} is unavailable: {}", error.reason)
+        }
+        DeviceError::DevicePlatformUnavailableError(error) => format!(
+            "{} devices are unavailable on host {}: {}",
+            platform(&error.platform),
+            error.host_id,
+            error.reason
+        ),
+        DeviceError::DeviceNotFoundError(error) => format!(
+            "Device {} was not found on host {}.",
+            error.device_id, error.host_id
+        ),
+        DeviceError::DeviceBootError(error) => {
+            let explanation = match error.reason {
+                DeviceBootErrorReason::DiskSpace => {
+                    "There is not enough free disk space on its device host."
+                }
+                DeviceBootErrorReason::Timeout => "The device did not become ready in time.",
+                DeviceBootErrorReason::LaunchFailed => "The simulator or emulator could not start.",
+            };
+            let summary = format!("Device {} failed to boot: {explanation}", error.device_id);
+            match error
+                .diagnostics
+                .as_ref()
+                .and_then(Option::as_ref)
+                .filter(|details| !details.is_empty())
+            {
+                Some(details) => format!("{summary}\n\n{details}"),
+                None => format!(
+                    "{summary} The device host sent no details. Try again or open another device; if it keeps failing, check the device on that host."
+                ),
+            }
+        }
+        DeviceError::DeviceOperationError(error) => {
+            let explanation = match error.reason {
+                DeviceOperationErrorReason::CommandFailed => {
+                    Cow::Owned(match error.exit_code.as_ref().and_then(Option::as_ref) {
+                        Some(code) => {
+                            format!("The device command failed (exit code {}).", exit_code(code))
+                        }
+                        None => "The device command failed.".into(),
+                    })
+                }
+                DeviceOperationErrorReason::RequestFailed => Cow::Borrowed(
+                    "Could not communicate with device support. Try refreshing devices.",
+                ),
+                DeviceOperationErrorReason::InvalidPayload => {
+                    Cow::Borrowed("The device request could not be encoded.")
+                }
+                DeviceOperationErrorReason::SettingsFailed => {
+                    Cow::Borrowed("Could not read or save device settings.")
+                }
+                DeviceOperationErrorReason::HubRejected => {
+                    Cow::Borrowed("The device hub could not complete the request.")
+                }
+            };
+            format!("Device {} failed: {explanation}", error.operation)
+        }
+        DeviceError::DeviceActionUnavailableError(error) => match error.reason {
+            DeviceActionUnavailableErrorReason::HelperMissing => format!(
+                "Device {} requires a helper missing from this install. Set up device support again.",
+                error.operation
+            ),
+            DeviceActionUnavailableErrorReason::Unsupported => format!(
+                "Device {} is not supported on {}.",
+                error.operation,
+                platform(&error.platform)
+            ),
+        },
+    }
+}
+
+fn exit_code(code: &SpeechNumber) -> Cow<'static, str> {
+    match code {
+        SpeechNumber::Finite(code) => Cow::Owned(code.to_string()),
+        SpeechNumber::NonFinite(NonFiniteSpeechNumber::NaN) => Cow::Borrowed("NaN"),
+        SpeechNumber::NonFinite(NonFiniteSpeechNumber::Infinity) => Cow::Borrowed("Infinity"),
+        SpeechNumber::NonFinite(NonFiniteSpeechNumber::NegativeInfinity) => {
+            Cow::Borrowed("-Infinity")
+        }
     }
 }
 
