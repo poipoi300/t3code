@@ -23,7 +23,8 @@ use crate::{
         icon::{Icon, icon},
         input::{InputSize, text_field},
         menu::{
-            ItemOptions, MenuOptions, Variant, menu_button, menu_item, menu_item_label, menu_popup,
+            ItemOptions, MenuOptions, Variant, menu, menu_button, menu_item, menu_item_label,
+            menu_popup,
         },
         toast::{ToastOptions, Variant as ToastVariant, report_interrupted_write, toast_manager},
     },
@@ -58,12 +59,12 @@ impl Profiles {
     }
 
     fn can_clear(self) -> bool {
-        self.can_edit()
-            && self.page.services.with(|services| {
-                services
-                    .as_ref()
-                    .is_some_and(|services| (services.can_clear_profiles)())
-            })
+        self.page.context.revision();
+        self.page.services.with(|services| {
+            services
+                .as_ref()
+                .is_some_and(|services| (services.can_clear_profiles)())
+        })
     }
 
     fn confirm(self, operation: ProfileDataOperation, profile: BrowserProfile) {
@@ -165,16 +166,11 @@ pub(super) fn manage(page: Page) -> impl IntoElement {
                     default_profile(&settings, &profile_catalog(&settings))
                 });
                 region(
-                    move || profile_catalog(&page.context.client_settings()),
+                    move || profile_catalog(&page.context.client_settings()).into_iter().map(|profile| profile.id).collect::<Vec<_>>(),
                     move |custom| {
-                        let built_in = BrowserProfile {
-                            id: DEFAULT_BROWSER_PROFILE_ID.into(),
-                            name: t("Default"),
-                            kind: BrowserProfileKind::Persistent,
-                        };
                         view().app_class(tw("my-2 rounded-lg border border-border/60"))
-                            .children(std::iter::once(built_in).chain(custom)
-                                .map(|profile| row(controls, profile, default))
+                            .children(std::iter::once(DEFAULT_BROWSER_PROFILE_ID.to_owned()).chain(custom)
+                                .map(|id| row(controls, id, default))
                                 .collect::<Vec<_>>())
                     },
                 )
@@ -189,21 +185,37 @@ fn profile_message(template: &'static str, name: &str) -> Text {
     Text::content(tr(template, &[("name", Value::Text(name.to_owned()))]))
 }
 
-fn row(controls: Profiles, profile: BrowserProfile, default: Memo<String>) -> AnyElement {
+fn row(controls: Profiles, profile_id: String, default: Memo<String>) -> AnyElement {
     let page = controls.page;
-    let built_in = profile.id == DEFAULT_BROWSER_PROFILE_ID;
-    let id = stored(profile.id.clone());
+    let built_in = profile_id == DEFAULT_BROWSER_PROFILE_ID;
+    let id = stored(profile_id);
     let current = move || id.with(|id| default.with(|selected| id == selected));
     let menu_open = signal(false);
+    let profile = computed(move || {
+        if built_in {
+            return Some(BrowserProfile {
+                id: DEFAULT_BROWSER_PROFILE_ID.into(),
+                name: t("Default"),
+                kind: BrowserProfileKind::Persistent,
+            });
+        }
+        profile_catalog(&page.context.client_settings())
+            .into_iter()
+            .find(|profile| id.with(|id| id == &profile.id))
+    });
+    let saved = computed(move || {
+        profile.with(|profile| {
+            profile
+                .as_ref()
+                .map_or_else(String::new, |profile| profile.name.clone())
+        })
+    });
     let name = if built_in {
-        text(profile.name.clone())
-            .app_class(tw("text-sm"))
-            .into_element()
+        text(t("Default")).app_class(tw("text-sm")).into_element()
     } else {
-        rename_field(controls, profile.clone(), menu_open)
+        rename_field(controls, id, saved, menu_open)
     };
     let action = |operation, label, variant| {
-        let profile = profile.clone();
         menu_item(
             t(label),
             ItemOptions {
@@ -212,17 +224,25 @@ fn row(controls: Profiles, profile: BrowserProfile, default: Memo<String>) -> An
                 ..Default::default()
             },
             menu_item_label(t(label)),
-            move || controls.confirm(operation, profile.clone()),
+            move || {
+                if let Some(profile) = profile.get_untracked() {
+                    controls.confirm(operation, profile);
+                }
+            },
         )
         .into_element()
     };
-    let options_label = profile_message("{name} options", &profile.name).resolve();
-    let options = menu_button(
-        options_label.to_string(),
-        move || !controls.can_edit(),
-        view()
-            .app_class(tw("rounded-md p-1.5 hover:bg-muted"))
-            .child(icon(Icon::EllipsisVertical, 16.0, || palette().foreground)),
+    let options = menu(
+        nsh_base::button()
+            .accessibility_label(move || {
+                Some(saved.with(|name| profile_message("{name} options", name).resolve()))
+            })
+            .disabled(move || !controls.can_edit())
+            .child(
+                view()
+                    .app_class(tw("rounded-md p-1.5 hover:bg-muted"))
+                    .child(icon(Icon::EllipsisVertical, 16.0, || palette().foreground)),
+            ),
         MenuOptions {
             open: Some(menu_open),
             align: Align::End,
@@ -292,26 +312,27 @@ fn row(controls: Profiles, profile: BrowserProfile, default: Memo<String>) -> An
 
 fn rename_field(
     controls: Profiles,
-    profile: BrowserProfile,
+    id: Stored<String>,
+    saved: Memo<String>,
     menu_open: Signal<bool>,
 ) -> AnyElement {
     let page = controls.page;
-    let draft = signal(profile.name.clone());
+    let draft = signal(saved.get_untracked());
     let pending = Rc::new(RefCell::new(None));
-    let original = stored(profile.name.clone());
-    let id = stored(profile.id.clone());
+    effect(move || draft.set(saved.get()));
     effect({
         let pending = pending.clone();
         move || {
             let name = draft.with(|name| name.trim().to_owned());
-            *pending.borrow_mut() =
-                (!name.is_empty() && original.with(|original| *original != name)).then_some(name);
+            *pending.borrow_mut() = (!name.is_empty()
+                && saved.with_untracked(|original| *original != name))
+            .then_some(name);
         }
     });
     if let Some(services) = page.services.get() {
         let pending = pending.clone();
         let environment = page.host.get_untracked().map(|host| host.environment);
-        let profile_id = profile.id.clone();
+        let profile_id = id.get();
         cleanup(move || {
             if let Some(name) = pending.borrow_mut().take() {
                 drop((services.save)(
@@ -333,7 +354,7 @@ fn rename_field(
                 if let Some(name) = next {
                     page.save(BrowserPreference::RenameProfile { id: id.get(), name });
                 } else if draft.with_untracked(|draft| draft.trim().is_empty()) {
-                    draft.set(original.get());
+                    draft.set(saved.get_untracked());
                 }
             }
         }
@@ -349,12 +370,11 @@ fn rename_field(
             text_field(
                 draft,
                 String::new(),
-                profile_message("Rename {name}", &profile.name)
-                    .resolve()
-                    .to_string(),
+                String::new(),
                 InputSize::Default,
                 commit,
             )
+            .label(move || saved.with(|name| profile_message("Rename {name}", name).resolve()))
             .on_blur(commit)
             .max_length(BROWSER_PROFILE_NAME_MAX_LENGTH as u32)
             .disabled(move || !controls.can_edit()),
@@ -390,7 +410,10 @@ fn confirmation_dialog(controls: Profiles) -> AnyElement {
             let header = view()
                 .child(alert_dialog_title(state, move || title.get()))
                 .child(alert_dialog_description(state, move || Text::from(description)))
-                .child(region(move || controls.error.get(), |error| error.map(|error| text(error.resolve()))));
+                .child(region(move || controls.error.get(), |error| error.map(|error| text(error.resolve()))))
+                .child(region(move || operation == ProfileDataOperation::Remove && !controls.can_clear(), |unavailable| {
+                    unavailable.then(|| text(t("Connect to an environment to remove this profile and its data.")))
+                }));
             let cancel = button(ButtonContent::Label(t("Cancel")), ButtonVariant::Outline, ButtonSize::Default, busy,
                 move || controls.dialog_open.set(false));
             let confirm = region(busy, move |working| {
@@ -399,7 +422,11 @@ fn confirmation_dialog(controls: Profiles) -> AnyElement {
                     (ProfileDataOperation::Remove, false) => t("Remove profile"),
                     (ProfileDataOperation::Clear, _) => t("Clear data"),
                 };
-                button(ButtonContent::Label(label), ButtonVariant::Destructive, ButtonSize::Default, busy, move || controls.run())
+                view().test_id("profile-data-confirmation-action").child(button(
+                    ButtonContent::Label(label), ButtonVariant::Destructive, ButtonSize::Default,
+                    move || busy() || (operation == ProfileDataOperation::Remove && !controls.can_clear()),
+                    move || controls.run(),
+                ))
             });
             view().child(alert_dialog_header(state, header))
                 .child(alert_dialog_footer(state, Default::default(), view().flex_row().gap(px(8.0)).child(cancel).child(confirm)))

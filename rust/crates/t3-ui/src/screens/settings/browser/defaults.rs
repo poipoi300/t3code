@@ -19,6 +19,7 @@ use crate::{
     theme::tw,
     ui::{
         button::{ButtonContent, ButtonSize, ButtonVariant, button},
+        icon::Icon,
         input::{InputSize, text_field},
         select::{SelectItem, SelectProps, Size, Value, select},
         switch::{ControlState, Size as SwitchSize, switch},
@@ -67,7 +68,7 @@ pub(super) fn floating_preview(page: Page) -> impl IntoElement {
     };
     settings_row(
         SettingsRowProps::searchable("browser-auto-show-floating-preview")
-            .description(|| Text::from("Show the floating preview when an agent opens a browser or device unless the agent says otherwise."))
+            .description(|| Text::from("Save a default for floating previews. Floating previews are still in development."))
             .reset(RowReset::new(
                 "auto-show floating preview",
                 move || page.can_save() && value() != default,
@@ -266,6 +267,10 @@ pub(super) fn viewport(page: Page) -> (impl IntoElement, impl Fn() + 'static) {
             .with_untracked(|w| height.with_untracked(|h| resized(&value.get_untracked(), w, h)));
         if let Some(next) = next {
             apply(next);
+        } else {
+            let (w, h) = dimensions(&value.get_untracked());
+            width.set(w.to_string());
+            height.set(h.to_string());
         }
     };
     let row = settings_row(
@@ -280,10 +285,17 @@ pub(super) fn viewport(page: Page) -> (impl IntoElement, impl Fn() + 'static) {
             .control(move || {
                 let mut props = SelectProps::new("Default browser viewport");
                 props.items = Prop::new(vec![SelectItem::new("fill", t("Fill panel")), SelectItem::new("responsive", t("Responsive"))]
-                    .into_iter().chain(PRESETS.iter().map(|preset| SelectItem::new(preset.token, Text::from(preset.name).resolve()))).collect());
+                    .into_iter().chain(PRESETS.iter().map(|preset| SelectItem::new(preset.token, Text::from(preset.name).resolve()).group(t("Standard")))).collect());
                 props.value = Prop::bind(move || Value::Controlled(Some(select_value(&value.get()).into())));
                 props.disabled = Prop::bind(move || !page.can_save());
                 props.size = Size::Sm;
+                props.render_item = Some(Rc::new(|entry| {
+                    let detail = PRESETS.iter().find(|preset| preset.token == entry.value.as_ref())
+                        .map(|preset| text(format!("{} × {}", preset.width, preset.height))
+                            .app_class(tw("text-xs tabular-nums text-muted-foreground")));
+                    view().app_class(tw("flex w-full items-center justify-between gap-5"))
+                        .child(text(entry.title.clone())).child(detail).into_element()
+                }));
                 let picker = select(props, move |next| {
                     let Some(next) = next else { return; };
                     let next = match next.as_ref() {
@@ -314,17 +326,23 @@ pub(super) fn viewport(page: Page) -> (impl IntoElement, impl Fn() + 'static) {
                                 .child(dimension(width, "Default viewport width"))
                                 .child(text(t("×")))
                                 .child(dimension(height, "Default viewport height"))
-                                .child(button(ButtonContent::Label(t("Rotate")), ButtonVariant::Ghost, ButtonSize::Sm,
-                                    move || !page.can_save(), move || {
-                                        let current = draft.with(|draft| draft.borrow().clone())
-                                            .unwrap_or_else(|| value.get_untracked());
-                                        let (width, height) = dimensions(&current);
-                                        let rotated = match current {
-                                            Viewport::Preset { preset_id, .. } => Viewport::Preset { width: height, height: width, preset_id },
-                                            _ => Viewport::Freeform { width: height, height: width },
-                                        };
-                                        apply(rotated);
-                                    }))
+                                .child(region(move || {
+                                    let (w, h) = dimensions(&value.get());
+                                    h >= w
+                                }, move |landscape| {
+                                    let label = if landscape { t("Rotate to landscape") } else { t("Rotate to portrait") };
+                                    button(ButtonContent::Icon { icon: Icon::RotateCw, label }, ButtonVariant::Ghost, ButtonSize::IconSm,
+                                        move || !page.can_save(), move || {
+                                            let current = draft.with(|draft| draft.borrow().clone())
+                                                .unwrap_or_else(|| value.get_untracked());
+                                            let (width, height) = dimensions(&current);
+                                            let rotated = match current {
+                                                Viewport::Preset { preset_id, .. } => Viewport::Preset { width: height, height: width, preset_id },
+                                                _ => Viewport::Freeform { width: height, height: width },
+                                            };
+                                            apply(rotated);
+                                        })
+                                }))
                         })
                     }))
             }),

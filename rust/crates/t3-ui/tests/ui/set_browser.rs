@@ -48,6 +48,9 @@ enum Scenario {
     HeldOpen,
     CustomSearch,
     HeldRemoval,
+    AgentAccess,
+    HeldHydration,
+    FullProfiles,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -137,7 +140,21 @@ fn BrowserFixture(props: FixtureProps) -> impl IntoElement {
         Scenario::HeldOpen,
         Scenario::CustomSearch,
         Scenario::HeldRemoval,
+        Scenario::AgentAccess,
+        Scenario::HeldHydration,
+        Scenario::FullProfiles,
     ][props.scenario];
+    if scenario == Scenario::AgentAccess {
+        server.set_permissions(&["orchestration:read", "preview:operate", "settings:write"]);
+        server.register("server.updateSettings", CallKind::Unary);
+        let mut response = serde_json::Value::Null;
+        server.edit_config(|config| {
+            config["settings"]["enableAgentBrowserAccess"] = json!(true);
+            response = config["settings"].clone();
+            response["enableAgentBrowserAccess"] = json!(false);
+        });
+        server.reply("server.updateSettings", Ok(response));
+    }
     if scenario == Scenario::HeldRemoval {
         let reply = stored(Some(server.defer_reply(CLEAR)));
         on_key("f10", move |_| {
@@ -186,7 +203,22 @@ fn BrowserFixture(props: FixtureProps) -> impl IntoElement {
     }))
     .expect("fixture settings");
     match scenario {
-        Scenario::Default | Scenario::HeldRemoval => {}
+        Scenario::Default
+        | Scenario::HeldRemoval
+        | Scenario::AgentAccess
+        | Scenario::HeldHydration => {}
+        Scenario::FullProfiles => {
+            use t3_contracts::browser_profile::{
+                BROWSER_PROFILE_MAX_COUNT, BrowserProfile, BrowserProfileKind,
+            };
+            for index in settings.browser_profiles.len()..BROWSER_PROFILE_MAX_COUNT {
+                settings.browser_profiles.push(BrowserProfile {
+                    id: format!("profile-{index}"),
+                    name: format!("Profile {index}"),
+                    kind: BrowserProfileKind::Persistent,
+                });
+            }
+        }
         Scenario::CustomSearch => {
             settings.browser_search_engine = t3_contracts::settings::BrowserSearchEngine::Custom;
             settings.browser_custom_search_url = CUSTOM_URL.into();
@@ -197,14 +229,38 @@ fn BrowserFixture(props: FixtureProps) -> impl IntoElement {
     }
     let key = settings_key();
     let record = Record::new(&key.namespace, None, &key.record, 1, settings);
+    let encoded = serde_json::to_vec(&record).expect("encode settings");
     block_on(platform.write(
         StorageArea::Ordinary,
         vec![StorageWrite {
-            key,
-            value: Some(serde_json::to_vec(&record).expect("encode settings")),
+            key: key.clone(),
+            value: Some(encoded.clone()),
         }],
     ))
     .expect("seed settings");
+
+    let held_storage = stored(
+        (scenario == Scenario::HeldHydration).then(|| (server.defer_read(key), Some(encoded))),
+    );
+    {
+        let platform = platform.clone();
+        let server = server.clone();
+        on_key("f6", move |_| {
+            if let Some((release, bytes)) = held_storage.replace(None) {
+                release.send(bytes).expect("release settings read");
+            } else {
+                let platform = platform.clone();
+                let server = server.clone();
+                spawn(async move {
+                    let bytes = platform
+                        .get(StorageArea::Ordinary, settings_key())
+                        .await
+                        .expect("snapshot settings before holding read");
+                    held_storage.replace(Some((server.defer_read(settings_key()), bytes)));
+                });
+            }
+        });
+    }
 
     let store = ClientStore::default();
     let client = ClientRuntime::new(
@@ -224,6 +280,31 @@ fn BrowserFixture(props: FixtureProps) -> impl IntoElement {
     }
 
     let inspection = signal(String::new());
+    {
+        let server = server.clone();
+        on_key("f7", move |_| {
+            let writes = server.calls("server.updateSettings");
+            let values = writes
+                .iter()
+                .map(|call| &call["patch"]["enableAgentBrowserAccess"])
+                .collect::<Vec<_>>();
+            inspection.set(format!(
+                "Profile clear calls {}. Agent access patches {values:?}",
+                server.calls(CLEAR).len()
+            ));
+        });
+    }
+    {
+        let store = store.clone();
+        let environment = environment.clone();
+        on_key("f5", move |_| {
+            let snapshot = store.snapshot();
+            let state = &snapshot.environments[&environment];
+            let mut config = state.config.as_deref().expect("connected config").clone();
+            config.environment.capabilities.server_browser = Some(false);
+            assert!(store.set_config(&environment, state.session, config));
+        });
+    }
     let inspect_client = client.clone();
     let inspect_server = server.clone();
     let thread = ThreadKey {
@@ -876,7 +957,8 @@ fn advanced_controls_save_viewport_zoom_appearance_and_floating_defaults() {
         .expect("expand browser defaults");
     let viewport = "role:combobox[Default browser viewport]";
     choose(&mut app, viewport, "iPhone SE");
-    app.press("role:button[Rotate]").expect("rotate viewport");
+    app.press("role:button[Rotate to landscape]")
+        .expect("rotate viewport");
     choose(&mut app, "role:combobox[Default browser zoom]", "125%");
     choose(
         &mut app,
@@ -950,4 +1032,269 @@ fn a_pending_removal_stays_open_and_explains_a_rejected_clear() {
             .matches("label:Rename Work profile")
             .expect("profile field")
     );
+}
+
+fn tall_browser(host: BrowserHost, scenario: Scenario) -> Headless {
+    start_scenario_at(host, false, scenario, (1280.0, 2200.0))
+}
+
+#[test]
+fn agent_access_switch_sends_the_requested_value() {
+    let mut app = tall_browser(BrowserHost::Ready, Scenario::AgentAccess);
+    app.wait_for("Server browser available").expect("connect");
+    app.press("role:switch[Agent browser access]")
+        .expect("turn agent access off");
+    app.press_key("f7").expect("inspect RPC");
+    app.wait_for("text:Profile clear calls 0. Agent access patches [Bool(false)]")
+        .expect("the checked switch sends false");
+}
+
+#[test]
+fn busy_confirmation_blocks_normal_press_and_a_delivered_second_press() {
+    let mut app = tall_browser(BrowserHost::Ready, Scenario::HeldRemoval);
+    app.wait_for("Server browser available").expect("connect");
+    app.press("role:button[Work profile options]")
+        .expect("open options");
+    app.press("role:menuitem[Remove profile and data]")
+        .expect("open removal");
+    app.press("role:button[Remove profile]")
+        .expect("send clear");
+    app.wait_for("Removing…").expect("in flight");
+    let screen = app.screen();
+    assert!(
+        screen
+            .matches("role:button[Removing…]")
+            .expect("confirm button")
+    );
+    assert_eq!(
+        screen.press_target("role:button[Removing…]"),
+        Ok(None),
+        "confirm is disabled"
+    );
+    assert_eq!(
+        screen.press_target("role:button[Add profile]"),
+        Ok(None),
+        "profile edits are disabled"
+    );
+    let nodes = screen.layout_nodes();
+    let wrapper = nodes
+        .iter()
+        .find(|node| node.test_id.as_deref() == Some("profile-data-confirmation-action"))
+        .expect("confirm wrapper");
+    let confirm = nodes
+        .iter()
+        .find(|node| node.parent == wrapper.id)
+        .expect("confirm button node");
+    app.engine().control().dispatch_event(
+        confirm.id,
+        nsh_core::EventKind::Press,
+        nsh_core::EventPayload::None,
+    );
+    app.settle();
+    app.press_key("f7").expect("inspect call count");
+    app.wait_for("text:Profile clear calls 1. Agent access patches []")
+        .expect("one request in flight");
+}
+
+#[test]
+fn profile_data_menu_disables_clear_and_removal_without_a_browser() {
+    let mut app = tall_browser(BrowserHost::Unavailable, Scenario::Default);
+    app.wait_for("Browser unavailable").expect("connect");
+    app.press("role:button[Work profile options]")
+        .expect("open menu");
+    for label in ["Clear cookies and cache", "Remove profile and data"] {
+        let item = format!("role:menuitem[{label}]");
+        assert!(app.screen().matches(&item).expect("menu item"));
+        assert_eq!(
+            app.screen().press_target(&item),
+            Ok(None),
+            "{label} must be disabled"
+        );
+    }
+}
+
+#[test]
+fn profile_edit_controls_wait_for_settings_hydration() {
+    let mut app = tall_browser(BrowserHost::Ready, Scenario::HeldHydration);
+    app.wait_for("Server browser available").expect("connect");
+    assert!(
+        app.screen()
+            .matches("role:button[Add profile]")
+            .expect("add button")
+    );
+    assert_eq!(
+        app.screen().press_target("role:button[Add profile]"),
+        Ok(None)
+    );
+    app.press_key("f6").expect("finish hydration");
+    app.wait_for("label:Rename Work profile")
+        .expect("show saved profiles");
+    assert!(
+        app.screen()
+            .press_target("role:button[Add profile]")
+            .expect("add button")
+            .is_some()
+    );
+}
+
+#[test]
+fn removal_disables_confirmation_when_the_browser_becomes_unavailable() {
+    let mut app = tall_browser(BrowserHost::Ready, Scenario::Default);
+    app.wait_for("Server browser available").expect("connect");
+    app.press("role:button[Work profile options]")
+        .expect("open options");
+    app.press("role:menuitem[Remove profile and data]")
+        .expect("open removal");
+    app.press_key("f5").expect("withdraw browser capability");
+    app.wait_for("Connect to an environment to remove this profile and its data.")
+        .expect("explain unavailable action");
+    assert_eq!(
+        app.screen().press_target("role:button[Remove profile]"),
+        Ok(None)
+    );
+}
+
+#[test]
+fn interrupted_profile_data_actions_dismiss_the_confirmation() {
+    for lost_reply in [false, true] {
+        let mut app = tall_browser(BrowserHost::Ready, Scenario::HeldRemoval);
+        app.wait_for("Server browser available").expect("connect");
+        app.press("role:button[Work profile options]")
+            .expect("open options");
+        app.press("role:menuitem[Clear cookies and cache]")
+            .expect("open clear");
+        if lost_reply {
+            app.press("role:button[Clear data]").expect("send clear");
+            app.press_key("ctrl+shift+d").expect("drop reply");
+            app.wait_for(UNKNOWN).expect("unknown delivery");
+        } else {
+            app.press_key("f5").expect("withdraw capability");
+            app.press("role:button[Clear data]")
+                .expect("try stale confirmation");
+            app.wait_for("Connection or selection changed. Review and try again.")
+                .expect("session refusal");
+        }
+        app.wait_for_gone("role:alertdialog", nsh_testing::WAIT)
+            .expect("dismiss stale confirmation");
+    }
+}
+
+#[test]
+fn profile_menu_stays_open_while_saving_a_rename() {
+    let mut app = tall_browser(BrowserHost::Ready, Scenario::Default);
+    app.wait_for("Server browser available").expect("connect");
+    let rename = "label:Rename Work profile";
+    app.clear(rename).expect("clear name");
+    app.type_text(rename, "Research").expect("edit name");
+    app.press("role:button[Work profile options]")
+        .expect("open edited profile menu");
+    app.wait_for("role:menuitem[Clear cookies and cache]")
+        .expect("menu stays open");
+    assert_inspection(&mut app, "Profiles [\"Research\"");
+    app.press("role:menuitem[Clear cookies and cache]")
+        .expect("clear renamed profile");
+    app.wait_for("Clear “Research”’s cookies and cache?")
+        .expect("confirmation uses the new name");
+}
+
+#[test]
+fn blank_and_unchanged_renames_do_not_start_a_device_save() {
+    for unchanged in [false, true] {
+        let mut app = tall_browser(BrowserHost::Ready, Scenario::Default);
+        app.wait_for("Server browser available").expect("connect");
+        let rename = "label:Rename Work profile";
+        app.wait_for(rename).expect("profile editor");
+        app.press_key("f6").expect("hold the next storage read");
+        app.clear(rename).expect("clear name");
+        app.type_text(rename, if unchanged { "Work profile\n" } else { "\n" })
+            .expect("commit");
+        assert_eq!(app.screen().input_text(rename), Ok(Some("Work profile")));
+        assert!(!app.screen().shows("Saving browser settings…"));
+        if !unchanged {
+            // Leave with an empty draft too, to cover the pending-draft filter.
+            app.clear(rename).expect("clear name again");
+            app.press("role:button[General]").expect("leave settings");
+        }
+        app.press_key("f6").expect("release storage");
+        assert_inspection(&mut app, "Profiles [\"Work profile\"");
+    }
+}
+
+#[test]
+fn profile_limit_has_a_reason_and_disables_blank_profile_creation() {
+    let mut app = tall_browser(BrowserHost::Ready, Scenario::FullProfiles);
+    app.wait_for("You’ve reached the profile limit")
+        .expect("explain the limit");
+    app.press("role:button[Add profile]")
+        .expect("open profile menu");
+    assert_eq!(
+        app.screen().press_target("role:menuitem[Blank profile]"),
+        Ok(None)
+    );
+}
+
+#[test]
+fn viewport_preset_menu_and_rotation_show_the_current_choices() {
+    let mut app = tall_browser(BrowserHost::Ready, Scenario::Default);
+    app.wait_for("Server browser available").expect("connect");
+    app.press("role:button[Advanced]").expect("advanced");
+    app.press("role:combobox[Default browser viewport]")
+        .expect("open presets");
+    app.wait_for("Standard").expect("preset group");
+    app.wait_for("375 × 667").expect("preset dimensions");
+    app.press("role:option[iPhone SE]").expect("choose preset");
+    app.press("role:button[Rotate to landscape]")
+        .expect("rotate portrait preset");
+    app.wait_for("role:button[Rotate to portrait]")
+        .expect("show reverse rotation");
+    let width = "label:Default viewport width";
+    app.clear(width).expect("clear width");
+    app.type_text(width, "99999\n")
+        .expect("submit invalid width");
+    assert_eq!(app.screen().input_text(width), Ok(Some("667")));
+    assert_inspection(
+        &mut app,
+        "viewport {\"_tag\":\"preset\",\"width\":667,\"height\":375",
+    );
+}
+
+#[test]
+fn changing_viewport_mode_discards_the_older_dimension_draft_on_leave() {
+    let mut app = tall_browser(BrowserHost::Ready, Scenario::Default);
+    app.wait_for("Server browser available").expect("connect");
+    app.press("role:button[Advanced]").expect("advanced");
+    let viewport = "role:combobox[Default browser viewport]";
+    choose(&mut app, viewport, "iPhone SE");
+    app.press_key("f6").expect("hold storage for mode change");
+    let width = "label:Default viewport width";
+    app.clear(width).expect("clear width");
+    app.type_text(width, "420")
+        .expect("draft a responsive width");
+    assert!(!app.screen().shows("Saving browser settings…"));
+    let reset = app
+        .screen()
+        .press_target("role:button[Reset default browser viewport to default]")
+        .expect("reset selector")
+        .expect("reset button");
+    // Deliver Reset while the width is still focused, before the host reports blur.
+    app.engine().control().dispatch_event(
+        reset,
+        nsh_core::EventKind::Press,
+        nsh_core::EventPayload::None,
+    );
+    app.wait_for("Saving browser settings…")
+        .expect("reset is waiting for storage");
+    app.press("role:button[General]")
+        .expect("leave before storage responds");
+    app.press_key("f6").expect("release the first save");
+    assert_inspection(&mut app, "viewport {\"_tag\":\"fill\"}");
+}
+
+#[test]
+fn floating_preview_copy_explains_that_only_the_preference_is_available() {
+    let mut app = tall_browser(BrowserHost::Ready, Scenario::Default);
+    app.wait_for(
+        "Save a default for floating previews. Floating previews are still in development.",
+    )
+    .expect("state the current behavior");
 }
