@@ -1,7 +1,7 @@
 //! Welcome through the app root, with the production client paired to a fake computer.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     rc::Rc,
     sync::{Mutex, mpsc},
 };
@@ -19,6 +19,7 @@ use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
 use t3_ui::{
     runtime::{Rt, host::Choice},
     state::nav::Route,
+    state::url::{Location, RoutePolicy, UrlClient, UrlRequest, UrlSnapshot, UrlState},
 };
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -32,21 +33,67 @@ enum Scenario {
     NoWelcome,
     MultipleProjects,
     ConflictingCompletion,
+    Import,
+    ImportWithHistory,
 }
 
-struct Probe {
-    server: FakeEnvironment,
-    client: ClientRuntime<t3_client::testing::environment::EnvironmentPlatform>,
+pub(super) struct Probe {
+    pub(super) server: FakeEnvironment,
+    pub(super) remote: Option<FakeEnvironment>,
+    pub(super) client: ClientRuntime<t3_client::testing::environment::EnvironmentPlatform>,
     release_catalog: Cell<Option<futures::channel::oneshot::Sender<()>>>,
     stack_depth: Cell<usize>,
+    pub(super) location: Cell<Option<UrlState>>,
+}
+
+struct WelcomeHistory {
+    updates: futures::channel::mpsc::UnboundedSender<UrlSnapshot>,
+    watch: RefCell<Option<futures::channel::mpsc::UnboundedReceiver<UrlSnapshot>>>,
+}
+
+impl UrlClient for WelcomeHistory {
+    fn watch(&self) -> futures::stream::LocalBoxStream<'static, UrlSnapshot> {
+        self.watch
+            .borrow_mut()
+            .take()
+            .expect("one history listener")
+            .boxed_local()
+    }
+
+    fn navigate(
+        &self,
+        request: UrlRequest,
+    ) -> futures::future::LocalBoxFuture<'static, Result<(), t3_ui::i18n::Text>> {
+        let UrlRequest::Replace(path) = request else {
+            return futures::future::ready(Err("Expected a history replacement".into()))
+                .boxed_local();
+        };
+        self.updates
+            .unbounded_send(UrlSnapshot {
+                path,
+                history_index: 0,
+                entry_key: None,
+                can_go_back: false,
+                can_go_forward: false,
+                policy: Some(RoutePolicy {
+                    authenticated_or_hosted: true,
+                    ..Default::default()
+                }),
+            })
+            .expect("host acknowledged history change");
+        futures::future::ready(Ok(())).boxed_local()
+    }
 }
 
 // The engine owns the !Send client. Only commands and their plain results cross threads.
 type Command = Box<dyn FnOnce(&Probe) + Send>;
-struct Controls(futures::channel::mpsc::UnboundedSender<Command>);
+pub(super) struct Controls(futures::channel::mpsc::UnboundedSender<Command>);
 
 impl Controls {
-    fn inspect<T: Send + 'static>(&self, run: impl FnOnce(&Probe) -> T + Send + 'static) -> T {
+    pub(super) fn inspect<T: Send + 'static>(
+        &self,
+        run: impl FnOnce(&Probe) -> T + Send + 'static,
+    ) -> T {
         let (reply, result) = mpsc::sync_channel(1);
         self.0
             .unbounded_send(Box::new(move |probe| {
@@ -97,6 +144,18 @@ fn Setup() -> impl IntoElement {
     });
     let store = ClientStore::default();
     let server = FakeEnvironment::new("env", spawner.clone());
+    let imports = matches!(scenario, Scenario::Import | Scenario::ImportWithHistory);
+    let remote = imports.then(|| {
+        let remote =
+            FakeEnvironment::at_origin("remote%machine", "https://remote.test", spawner.clone());
+        server.set_label("This computer");
+        remote.set_label("Other computer");
+        server.platform().fake.advance(1_796_080_000_000);
+        super::onb_3::script_import(&server, false);
+        super::onb_3::script_import(&remote, true);
+        remote.set_shell(shell(&[]));
+        remote
+    });
     if scenario == Scenario::FailedSettings || scenario == Scenario::Completed {
         let bytes = if scenario == Scenario::FailedSettings {
             b"damaged record".to_vec()
@@ -141,21 +200,26 @@ fn Setup() -> impl IntoElement {
             .as_array_mut()
             .expect("projects")
             .push(second);
-    } else {
+    } else if !imports {
         empty["projects"] = serde_json::json!([]);
     }
     server.set_shell(empty);
     let client = ClientRuntime::new(
-        server.platform(),
+        remote.as_ref().map_or_else(
+            || server.platform(),
+            |remote| server.platform().with_environment(remote),
+        ),
         store.clone(),
         OrchestrationV2CreationSource::Web,
         spawner.clone(),
     );
     let probe = Rc::new(Probe {
         server: server.clone(),
+        remote: remote.clone(),
         client: client.clone(),
         release_catalog: Cell::new(None),
         stack_depth: Cell::new(0),
+        location: Cell::new(None),
     });
     let inspected = probe.clone();
     spawn(async move {
@@ -199,6 +263,9 @@ fn Setup() -> impl IntoElement {
                     .expect("simulate competing settings write");
             }
             setup.supply_test_primary_route(&id);
+            if let Some(remote) = remote {
+                setup.pair(remote.pairing()).await.expect("pair remote");
+            }
             if scenario == Scenario::NoWelcome {
                 return;
             }
@@ -232,6 +299,17 @@ fn Setup() -> impl IntoElement {
         .h_full()
         .child(t3_ui::app::app_tree(runtime, route, move || {
             let nav = t3_ui::state::nav::navigator();
+            if scenario == Scenario::ImportWithHistory {
+                let (updates, watch) = futures::channel::mpsc::unbounded();
+                probe.location.set(Some(UrlState::install(
+                    Location::parse("/welcome"),
+                    nav,
+                    Rc::new(WelcomeHistory {
+                        updates,
+                        watch: RefCell::new(Some(watch)),
+                    }),
+                )));
+            }
             effect(move || probe.stack_depth.set(nav.stack.with(Vec::len)));
             t3_ui::app::provide_client_services(&client);
             provide_context(t3_ui::screens::onboarding::welcome::Onboarding::new(
@@ -252,6 +330,14 @@ pub(super) fn open_with(route: Route, failed_settings: bool, ready_agent: bool) 
         Scenario::Fresh
     };
     launch(route, scenario, ready_agent).0
+}
+
+pub(super) fn launch_import() -> (Headless, Controls) {
+    launch(Route::Welcome, Scenario::Import, true)
+}
+
+pub(super) fn launch_import_with_history() -> (Headless, Controls) {
+    launch(Route::Welcome, Scenario::ImportWithHistory, true)
 }
 
 fn launch(route: Route, scenario: Scenario, ready_agent: bool) -> (Headless, Controls) {

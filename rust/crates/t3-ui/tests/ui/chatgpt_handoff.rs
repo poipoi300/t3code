@@ -235,6 +235,26 @@ fn Handoff(props: Fixture) -> impl IntoElement {
         &second,
         vec![provider("codex", "Second Codex", false, "unauthenticated")],
     );
+    if props.scenario.contains("refresh") {
+        let updates = target.stream_updates("subscribeServerConfig");
+        target.edit_config(|config| {
+            updates
+                .unbounded_send(json!({"version":1,"type":"snapshot","config":config}))
+                .expect("config snapshot");
+        });
+        let mut checking = provider("codex", "Fixture Codex", false, "unknown");
+        checking["installed"] = json!(false);
+        for (chord, providers) in [("ctrl+alt+y", json!([checking])), ("ctrl+alt+z", json!([]))] {
+            let updates = updates.clone();
+            on_key(chord, move |_| {
+                updates
+                    .unbounded_send(json!({
+                        "version":1,"type":"providerStatuses","payload":{"providers":providers}
+                    }))
+                    .expect("provider statuses");
+            });
+        }
+    }
     let mut methods = base_methods(saved.then_some("saved@example.com")).to_vec();
     if saved {
         methods.push(method(
@@ -1354,4 +1374,57 @@ fn onboarding_keeps_a_sign_in_that_is_turning_managed_mode_on() {
     // And the card can start over from the existing CLI.
     app.press("role:button[Continue with ChatGPT]");
     assert_eq!(app.dump().target[UPDATE_SETTINGS].len(), 2);
+}
+
+#[test]
+fn onboarding_keeps_the_codex_card_visible_while_the_provider_is_checked() {
+    let mut app = App::welcome("welcome refresh");
+    app.key("ctrl+alt+y");
+    app.wait("Checking Remote machine…");
+    assert!(
+        app.app
+            .screen()
+            .matches("role:button[Use existing CLI]")
+            .expect("Codex card controls")
+    );
+    assert!(app.shows("Code with your ChatGPT subscription."));
+}
+
+#[test]
+fn an_empty_provider_status_frame_keeps_the_card_until_this_computer_loses_its_route() {
+    let mut app = App::welcome("welcome refresh");
+    app.press("role:button[Continue with ChatGPT]");
+    app.wait("role:button[Cancel]");
+    assert_eq!(app.dump().handoffs_dropped, [false]);
+    app.key("ctrl+alt+z");
+    assert_eq!(
+        app.dump().handoffs_dropped,
+        [false],
+        "temporary rebuild keeps the sign-in"
+    );
+    assert!(
+        !app.app
+            .screen()
+            .matches("role:button[Set up: Fixture Codex]")
+            .expect("empty providers")
+    );
+    assert!(
+        app.app
+            .screen()
+            .matches("role:button[Cancel]")
+            .expect("retained card")
+    );
+    app.key("ctrl+shift+s");
+    app.wait(NO_ROUTE);
+    assert_eq!(
+        app.dump().handoffs_dropped,
+        [true],
+        "a cached card cannot retain a lost route"
+    );
+    assert!(
+        !app.app
+            .screen()
+            .matches("role:button[Cancel]")
+            .expect("sign-in ended")
+    );
 }

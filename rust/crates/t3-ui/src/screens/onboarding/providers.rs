@@ -95,6 +95,8 @@ struct Agents<P: Platform + Clone + 'static> {
     chatgpt_accounts: Signal<Vec<(String, String)>>,
     /// The open card's provider while it was last seen managed and able to sign in.
     managed_card: std::cell::RefCell<Option<ProviderInstanceId>>,
+    last_card: std::cell::RefCell<Option<ServerProvider>>,
+    refresh_scan: Rc<dyn Fn()>,
 }
 
 pub(super) fn section<P: Platform + Clone + 'static>(
@@ -102,6 +104,7 @@ pub(super) fn section<P: Platform + Clone + 'static>(
     id: EnvironmentId,
     config: Memo<Option<Shared<ServerConfig>>>,
     label: Memo<String>,
+    refresh_scan: Rc<dyn Fn()>,
 ) -> AnyElement {
     let chatgpt = SignIn::here();
     let chatgpt_route = computed({
@@ -128,6 +131,8 @@ pub(super) fn section<P: Platform + Clone + 'static>(
         chatgpt_route,
         chatgpt_accounts: signal(Vec::new()),
         managed_card: Default::default(),
+        last_card: Default::default(),
+        refresh_scan,
     }));
     follow_accounts(state);
     let refresh = client.first_run();
@@ -440,7 +445,7 @@ fn handoff_controls<P: Platform + Clone + 'static>(
             ButtonVariant::GhostMuted,
             ButtonSize::Sm,
             move || existing_cli_disabled,
-            move || enable(state, id.clone(), true),
+            move || enable(state, id.clone(), true, true),
         ))
         .into_element()
     }
@@ -473,45 +478,43 @@ fn codex_card<P: Platform + Clone + 'static>(
     let can_manage = s.client.first_run().can_manage(&s.id);
     let can_operate = s.client.terminals().can_operate(&s.id);
     let mut body = view();
-    // As TS mounts the managed setup only for a managed provider that can sign in, a card that
-    // had one and loses it ends its sign-in. One still on the existing CLI keeps its sign-in,
-    // which turns managed mode on.
-    if let Some(cfg) = cfg
-        && let Some(p) = cfg
-            .providers
+    let listed = cfg.and_then(|cfg| {
+        cfg.providers
             .0
             .iter()
             .find(|p| Some(&p.instance_id) == card.as_ref())
+    });
+    let mut last = s.last_card.borrow_mut();
+    if let Some(p) = listed {
+        *last = Some(p.clone());
+    } else if !last.as_ref().is_some_and(|p| {
+        Some(&p.instance_id) == card.as_ref()
+            && cfg.is_some_and(|cfg| cfg.settings.provider_instances.contains_key(&p.instance_id))
+    }) {
+        *last = None;
+    }
+    // As TS mounts the managed setup only for a managed provider that can sign in, a card that
+    // had one and loses it ends its sign-in. One still on the existing CLI keeps its sign-in,
+    // which turns managed mode on.
+    if let (Some(cfg), Some(id)) = (cfg, card.as_ref())
+        && let Some(p) = listed.or(last.as_ref())
     {
-        let ready = managed_mode(cfg, &p.instance_id) && can_authenticate(p);
-        let before = s.managed_card.replace(ready.then(|| p.instance_id.clone()));
-        if !ready && before.as_ref() == Some(&p.instance_id) {
-            s.chatgpt.withdraw((s.id.clone(), p.instance_id.clone()));
+        let ready = managed_mode(cfg, id) && can_authenticate(p);
+        let before = s.managed_card.replace(ready.then(|| id.clone()));
+        if !ready && before.as_ref() == Some(id) {
+            s.chatgpt.withdraw((s.id.clone(), id.clone()));
         }
     }
     // The open card is the view of its provider's ChatGPT sign-in while it signs in through
     // this computer: without that route it draws no controls for one. As TS, a provider being
     // checked keeps it open.
-    if let (Some(cfg), Some(card)) = (cfg, &card)
-        && matches!(
-            s.chatgpt_route.get_untracked(),
-            ChatGptSignInRoute::Handoff(_)
-        )
-        && logic::codex_card_provider(
+    if let Some(cfg) = cfg
+        && let Some(p) = logic::codex_card_provider(
             Some(&cfg.providers.0),
-            Some(&card.0),
-            None,
+            card.as_ref().map(|id| id.0.as_str()),
+            last.as_ref(),
             Some(&cfg.settings),
         )
-        .is_some()
-    {
-        s.chatgpt.hold((s.id.clone(), card.clone()));
-    }
-    if let Some(cfg) = cfg
-        && let Some(p) = cfg.providers.0.iter().find(|p| {
-            Some(&p.instance_id) == card.as_ref()
-                && logic::codex_needs_setup(p, Some(&cfg.settings))
-        })
     {
         let id = p.instance_id.clone();
         let sign_in = id.clone();
@@ -534,6 +537,7 @@ fn codex_card<P: Platform + Clone + 'static>(
             s.chatgpt_route.get_untracked(),
             ChatGptSignInRoute::Handoff(_)
         ) {
+            s.chatgpt.hold((s.id.clone(), id.clone()));
             let (stage, error) = s.chatgpt.status(&(s.id.clone(), id.clone()));
             let description = s
                 .chatgpt
@@ -624,7 +628,7 @@ fn codex_card<P: Platform + Clone + 'static>(
                     ButtonVariant::GhostMuted,
                     ButtonSize::Sm,
                     move || !can_operate || !can_manage || (managed && mode_locked),
-                    move || enable(state, id.clone(), true),
+                    move || enable(state, id.clone(), true, true),
                 )),
         );
     }
@@ -643,12 +647,14 @@ fn enable<P: Platform + Clone + 'static>(
     state: Stored<Rc<Agents<P>>>,
     id: ProviderInstanceId,
     existing_cli: bool,
+    import_source: bool,
 ) {
     {
         let s = state.get();
         let service = s.client.first_run();
         let env = s.id.clone();
         let pending = s.pending_cli;
+        let refresh_scan = s.refresh_scan.clone();
         s.tasks.spawn(async move {
             match service
                 .enable_provider(&env, &id, existing_cli.then_some(CodexSetupMode::Existing))
@@ -666,8 +672,14 @@ fn enable<P: Platform + Clone + 'static>(
                     },
                     error,
                 ),
-                Ok(()) if existing_cli => pending.set(Some(id)),
-                Ok(()) => {}
+                Ok(()) => {
+                    if import_source {
+                        refresh_scan();
+                    }
+                    if existing_cli {
+                        pending.set(Some(id));
+                    }
+                }
             }
         });
     };
@@ -781,9 +793,10 @@ fn agent_row<P: Platform + Clone + 'static>(
             let installable = matches!(status, State::Install | State::SignIn) && command(cfg,p).is_some();
             let setup = logic::codex_needs_setup(p, Some(&cfg.settings));
             let terminal_action = installable && !setup && !logic::is_broken_version(p);
+            let import_source = matches!(p.driver.0.as_str(), "claudeAgent" | "codex" | "pi");
             let (label, disabled, press): (&str, bool, Rc<dyn Fn()>) =
                 if status == State::Disabled {
-                    ("Turn on", !can_manage, Rc::new(move || enable(state,id.clone(),false)))
+                    ("Turn on", !can_manage, Rc::new(move || enable(state,id.clone(),false,import_source)))
                 } else if logic::is_broken_version(p) {
                     ("Update", false, Rc::new(settings))
                 } else if setup {
