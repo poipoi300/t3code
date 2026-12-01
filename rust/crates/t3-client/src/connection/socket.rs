@@ -9,7 +9,7 @@ use crate::{
     ClientError,
     authorization::{AuthorizedEnvironment, RemoteAuthorization},
     permissions::{EnvironmentHttpClient, SessionGrants},
-    platform::{Platform, PlatformError, SocketRequest, WebSocket},
+    platform::{Platform, PlatformError, SocketRequest, SocketSendProgress, WebSocket},
     rpc::{RpcEndpoint, RpcMethod, SessionEndpoint, activity::RpcActivity},
 };
 use futures::{
@@ -23,7 +23,12 @@ use t3_rpc::Frame;
 
 const CLOSE_TIMEOUT_MS: u64 = 5_000;
 
-type FrameSink = Pin<Box<dyn Sink<Frame, Error = PlatformError>>>;
+struct OutgoingFrame {
+    frame: Frame,
+    progress: SocketSendProgress,
+}
+
+type FrameSink = Pin<Box<dyn Sink<OutgoingFrame, Error = PlatformError>>>;
 
 struct SessionScope {
     endpoint: SessionEndpoint,
@@ -196,12 +201,13 @@ impl SessionFactory for PlatformSessionFactory {
             let (outgoing, outgoing_rx) = mpsc::channel(16);
             let (incoming_tx, incoming) = mpsc::channel(8);
             let sink: FrameSink = Box::pin(outgoing.sink_map_err(|_| PlatformError::Closed));
-            let (endpoint, rpc) = crate::rpc::session(
+            let (endpoint, rpc) = crate::rpc::session_with_frame_mapper(
                 sink,
                 incoming,
                 prepared.session.environment.clone(),
                 grants,
                 self.platform.monotonic_ms(),
+                |frame, progress| OutgoingFrame { frame, progress },
             );
             let rpc = match &self.activity {
                 Some((activity, label)) => rpc.observe(
@@ -302,7 +308,7 @@ impl SessionFactory for PlatformSessionFactory {
 
 async fn pump(
     socket: &mut dyn WebSocket,
-    mut outgoing: mpsc::Receiver<Frame>,
+    mut outgoing: mpsc::Receiver<OutgoingFrame>,
     mut incoming: mpsc::Sender<Result<Frame, PlatformError>>,
     mut frames: Option<mpsc::Sender<super::ConnectionEvent>>,
     generation: crate::types::Generation,
@@ -310,7 +316,7 @@ async fn pump(
     let mut pending = None;
     loop {
         enum Step {
-            Send(Option<Frame>),
+            Send(Option<OutgoingFrame>),
             Receive(Result<Option<Frame>, PlatformError>),
             Deliver(Result<(), mpsc::SendError>),
         }
@@ -328,8 +334,8 @@ async fn pump(
             }
         };
         match step {
-            Step::Send(Some(frame)) => {
-                if socket.send(frame).await.is_err() {
+            Step::Send(Some(OutgoingFrame { frame, progress })) => {
+                if socket.send_with_progress(frame, progress).await.is_err() {
                     break;
                 }
             }
@@ -405,7 +411,14 @@ mod tests {
             crate::types::Generation(1),
         ));
         assert!(driver.as_mut().now_or_never().is_none());
-        assert!(outgoing.try_send(Frame::Text("request".into())).is_ok());
+        assert!(
+            outgoing
+                .try_send(OutgoingFrame {
+                    frame: Frame::Text("request".into()),
+                    progress: SocketSendProgress::default(),
+                })
+                .is_ok()
+        );
         assert!(driver.as_mut().now_or_never().is_none());
         assert_eq!(*sent.borrow(), vec![Frame::Text("request".into())]);
         assert!(

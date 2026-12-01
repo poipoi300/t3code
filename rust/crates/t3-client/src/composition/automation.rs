@@ -369,3 +369,49 @@ pub fn without_scheduled_task_link(search: &str) -> String {
         format!("?{query}")
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scheduled_task_send_failure_checks_the_session_when_no_frame_was_written() {
+        use crate::testing::environment::FakeEnvironment;
+        use futures::{executor::LocalPool, task::LocalSpawnExt};
+        use t3_rpc::CallKind;
+
+        let mut pool = LocalPool::new();
+        let executor = pool.spawner();
+        let spawn: Spawner = Rc::new(move |future| executor.spawn_local(future).unwrap());
+        let server = FakeEnvironment::new("one", spawn.clone());
+        server.register("scheduledTasks.setEnabled", CallKind::Unary);
+        let client = ClientRuntime::new(
+            server.platform(),
+            ClientStore::default(),
+            OrchestrationV2CreationSource::Web,
+            spawn,
+        );
+        let environment = pool.run_until(client.pair(server.pairing())).unwrap();
+        pool.run_until_stalled();
+
+        server.disconnect_sockets();
+        let mut write = client.scheduled_task_action(
+            environment,
+            ScheduledTaskAction::SetEnabled {
+                id: ScheduledTaskId("daily".into()),
+                enabled: false,
+            },
+        );
+        assert!(
+            write.as_mut().now_or_never().is_none(),
+            "RPC entered the session queue"
+        );
+        let outcome = pool.run_until(write);
+        assert!(server.calls("scheduledTasks.setEnabled").is_empty());
+        assert!(
+            matches!(outcome, Err(ClientError::SessionChanged)),
+            "{outcome:?}"
+        );
+    }
+}

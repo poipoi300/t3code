@@ -6,6 +6,7 @@ mod subscription_tests;
 use crate::{
     ClientError,
     permissions::{ContractPermissionPolicy, DestinationSessions, SessionGrants},
+    platform::SocketSendProgress,
     types::EnvironmentId,
 };
 use futures::{
@@ -208,10 +209,21 @@ enum DriverCommand {
 }
 #[derive(Default)]
 struct Mailbox {
+    send_progress: SocketSendProgress,
     chunks: VecDeque<Vec<Value>>,
     terminal: Option<Result<Option<Value>, RpcCallError>>,
     waker: Option<Waker>,
 }
+impl Mailbox {
+    fn disconnect(&self) -> RpcCallError {
+        if self.send_progress.may_have_sent() {
+            RpcCallError::Unknown
+        } else {
+            RpcCallError::NotSent(ClientError::Disconnected)
+        }
+    }
+}
+
 const MAX_CALLS: usize = 256;
 const MAX_BUFFERED_CHUNKS: usize = 8;
 
@@ -368,7 +380,10 @@ impl SessionEndpoint {
         }
         let id: RequestId = inner.next_id.into();
         inner.next_id += 1;
-        let mailbox = Rc::new(RefCell::new(Mailbox::default()));
+        let mailbox = Rc::new(RefCell::new(Mailbox {
+            send_progress: SocketSendProgress::tracked(),
+            ..Mailbox::default()
+        }));
         inner
             .commands
             .unbounded_send(DriverCommand::Start(
@@ -562,8 +577,10 @@ impl Stream for RawCall {
     }
 }
 
-pub struct SessionDriver<S, R> {
-    client: AsyncClient<S, R>,
+type SessionFrameMapper<T> = Box<dyn FnMut(Frame, Option<&RequestId>) -> T>;
+
+pub struct SessionDriver<S, R, T = Frame> {
+    client: AsyncClient<S, R, Value, Value, Value, SessionFrameMapper<T>>,
     inner: Rc<RefCell<Session>>,
     commands: mpsc::UnboundedReceiver<DriverCommand>,
     activity: Option<activity::ActivitySession>,
@@ -581,6 +598,31 @@ where
     S::Error: Display,
     R: Stream<Item = Result<Frame, S::Error>> + Unpin,
 {
+    session_with_frame_mapper(
+        sink,
+        incoming,
+        environment,
+        grants,
+        now_ms,
+        |frame, progress| {
+            progress.mark_maybe_sent();
+            frame
+        },
+    )
+}
+pub(crate) fn session_with_frame_mapper<S, R, T>(
+    sink: S,
+    incoming: R,
+    environment: EnvironmentId,
+    grants: SessionGrants,
+    now_ms: u64,
+    mut map_frame: impl FnMut(Frame, SocketSendProgress) -> T + 'static,
+) -> (SessionEndpoint, SessionDriver<S, R, T>)
+where
+    S: Sink<T> + Unpin,
+    S::Error: Display,
+    R: Stream<Item = Result<Frame, S::Error>> + Unpin,
+{
     let (commands, receiver) = mpsc::unbounded();
     let inner = Rc::new(RefCell::new(Session {
         environment,
@@ -594,12 +636,25 @@ where
         config_clock: None,
         connect_approval: None,
     }));
+    let send_session = inner.clone();
+    let map_outgoing: SessionFrameMapper<T> = Box::new(move |frame, id| {
+        let progress = id
+            .and_then(|id| {
+                let session = send_session.borrow();
+                session
+                    .calls
+                    .get(id)
+                    .map(|mailbox| mailbox.borrow().send_progress.clone())
+            })
+            .unwrap_or_default();
+        map_frame(frame, progress)
+    });
     (
         SessionEndpoint {
             inner: inner.clone(),
         },
         SessionDriver {
-            client: AsyncClient::new(sink, incoming, now_ms),
+            client: AsyncClient::with_frame_mapper(sink, incoming, now_ms, map_outgoing),
             inner,
             commands: receiver,
             activity: None,
@@ -637,7 +692,7 @@ fn finish(mailbox: &Rc<RefCell<Mailbox>>, result: Result<Option<Value>, RpcCallE
         waker.wake();
     }
 }
-impl<S, R> Drop for SessionDriver<S, R> {
+impl<S, R, T> Drop for SessionDriver<S, R, T> {
     fn drop(&mut self) {
         let calls = {
             let mut inner = self.inner.borrow_mut();
@@ -652,13 +707,14 @@ impl<S, R> Drop for SessionDriver<S, R> {
             (RequestId::String(a), RequestId::String(b)) => a.cmp(b),
         });
         for (_, mailbox) in calls {
-            finish(&mailbox, Err(RpcCallError::Unknown));
+            let error = mailbox.borrow().disconnect();
+            finish(&mailbox, Err(error));
         }
     }
 }
-impl<S, R> SessionDriver<S, R>
+impl<S, R, T> SessionDriver<S, R, T>
 where
-    S: Sink<Frame> + Unpin,
+    S: Sink<T> + Unpin,
     S::Error: Display,
     R: Stream<Item = Result<Frame, S::Error>> + Unpin,
 {
@@ -678,9 +734,9 @@ where
         self
     }
 
-    pub async fn run<T: Stream<Item = u64> + Unpin>(
+    pub async fn run<Ticks: Stream<Item = u64> + Unpin>(
         mut self,
-        mut ticks: T,
+        mut ticks: Ticks,
         clock: impl Fn() -> u64,
     ) {
         loop {
@@ -832,6 +888,9 @@ where
                         ProtocolError::Defect(_) => RpcCallError::Defect,
                         ProtocolError::Interrupted => RpcCallError::Interrupted,
                         ProtocolError::Protocol(_) => RpcCallError::InvalidResponse,
+                        ProtocolError::Disconnected | ProtocolError::PingTimeout => {
+                            mailbox.borrow().disconnect()
+                        }
                         _ => RpcCallError::Unknown,
                     };
                     finish(&mailbox, Err(error));
@@ -995,14 +1054,36 @@ mod tests {
         });
     }
     #[test]
-    fn dropping_driver_completes_pending_calls_without_polling_it_again() {
+    fn dropping_driver_before_send_reports_not_sent() {
         let (wire, _) = mpsc::unbounded::<Frame>();
         let (_, incoming) = mpsc::unbounded::<Result<Frame, mpsc::SendError>>();
         let (endpoint, driver) = session(wire, incoming, env(), grants(), 0);
         let call = endpoint.command::<WsServerProbeRpc>(Empty {});
         drop(driver);
-        assert!(matches!(block_on(call), Err(RpcCallError::Unknown)));
+        assert!(matches!(
+            block_on(call),
+            Err(RpcCallError::NotSent(ClientError::Disconnected))
+        ));
     }
+    #[test]
+    fn dropping_driver_after_send_distinguishes_sent_and_queued_calls() {
+        let (wire, mut requests) = mpsc::unbounded::<Frame>();
+        let (_peer, incoming) = mpsc::unbounded::<Result<Frame, mpsc::SendError>>();
+        let (endpoint, driver) = session(wire, incoming, env(), grants(), 0);
+        let sent = endpoint.command::<WsServerProbeRpc>(Empty {});
+        let mut driver = Box::pin(driver.run(futures::stream::pending(), || 0));
+        assert!(driver.as_mut().now_or_never().is_none());
+        assert_eq!(decode_request(requests.try_recv().unwrap()).id, 0.into());
+        let queued = endpoint.command::<WsServerProbeRpc>(Empty {});
+        drop(driver);
+
+        assert!(matches!(block_on(sent), Err(RpcCallError::Unknown)));
+        assert!(matches!(
+            block_on(queued),
+            Err(RpcCallError::NotSent(ClientError::Disconnected))
+        ));
+    }
+
     #[test]
     fn stream_chunks_acknowledge_and_drop_interrupts_without_closing_other_calls() {
         block_on(async {

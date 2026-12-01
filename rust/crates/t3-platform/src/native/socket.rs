@@ -4,7 +4,9 @@ use super::Timeouts;
 use crate::socket_ingress::{self, BufferedReceiver, BufferedSender, Incoming, Item, Limits};
 use futures::{FutureExt, SinkExt, StreamExt, stream::SplitSink};
 use std::{sync::Arc, time::Duration};
-use t3_client::platform::{HostFuture, PlatformError, SocketClose, SocketRequest, WebSocket};
+use t3_client::platform::{
+    HostFuture, PlatformError, SocketClose, SocketRequest, SocketSendProgress, WebSocket,
+};
 use t3_rpc::Frame;
 use tokio::{
     net::TcpStream,
@@ -234,6 +236,14 @@ impl WebSocket for NativeSocket {
     }
 
     fn send(&mut self, frame: Frame) -> HostFuture<'_, ()> {
+        self.send_with_progress(frame, Default::default())
+    }
+
+    fn send_with_progress(
+        &mut self,
+        frame: Frame,
+        progress: SocketSendProgress,
+    ) -> HostFuture<'_, ()> {
         async move {
             if self.incoming.is_none() {
                 return Err(PlatformError::Closed);
@@ -242,12 +252,13 @@ impl WebSocket for NativeSocket {
                 Frame::Text(text) => Message::text(text),
                 Frame::Binary(bytes) => Message::binary(bytes),
             };
-            self.sink
-                .lock()
+            let mut sink = self.sink.lock().await;
+            futures::future::poll_fn(|cx| sink.poll_ready_unpin(cx))
                 .await
-                .send(message)
-                .await
-                .map_err(socket_error)
+                .map_err(socket_error)?;
+            progress.mark_maybe_sent();
+            sink.start_send_unpin(message).map_err(socket_error)?;
+            sink.flush().await.map_err(socket_error)
         }
         .boxed_local()
     }

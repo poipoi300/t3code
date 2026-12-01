@@ -717,12 +717,23 @@ struct Socket {
 
 impl WebSocket for Socket {
     fn send(&mut self, frame: Frame) -> HostFuture<'_, ()> {
+        self.send_with_progress(frame, Default::default())
+    }
+
+    fn send_with_progress(
+        &mut self,
+        frame: Frame,
+        progress: SocketSendProgress,
+    ) -> HostFuture<'_, ()> {
         async move {
             self.to_server
                 .as_ref()
                 .ok_or(PlatformError::Closed)?
                 .unbounded_send(frame)
-                .map_err(|_| PlatformError::Closed)
+                .map_err(|_| PlatformError::Closed)?;
+            // This channel accepts the entire frame synchronously or sends nothing.
+            progress.mark_maybe_sent();
+            Ok(())
         }
         .boxed_local()
     }

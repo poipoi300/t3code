@@ -9,8 +9,8 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use crate::{
-    CallEvent, Client, ClientError, Exit, Frame, Request, RequestId, Server, ServerAction,
-    ServerMessage,
+    CallEvent, Client, ClientError, ClientMessage, Exit, Frame, Request, RequestId, Server,
+    ServerAction, ServerMessage,
     codec::{self, CodecError},
     framing::Joiner,
 };
@@ -28,11 +28,19 @@ pub enum TransportError {
     Server(#[from] crate::ServerError),
 }
 
-pub struct AsyncClient<S, R, P = Value, A = Value, E = Value> {
+pub struct AsyncClient<
+    S,
+    R,
+    P = Value,
+    A = Value,
+    E = Value,
+    F = fn(Frame, Option<&RequestId>) -> Frame,
+> {
     pub state: Client<P, A, E>,
     sink: S,
     incoming: R,
     joiner: Joiner,
+    map_frame: F,
 }
 
 impl<S, R, P, A, E> AsyncClient<S, R, P, A, E>
@@ -45,11 +53,29 @@ where
     E: DeserializeOwned,
 {
     pub fn new(sink: S, incoming: R, now_ms: u64) -> Self {
+        Self::with_frame_mapper(sink, incoming, now_ms, |frame, _| frame)
+    }
+}
+
+impl<S, R, P, A, E, T, F> AsyncClient<S, R, P, A, E, F>
+where
+    S: Sink<T> + Unpin,
+    S::Error: Display,
+    R: Stream<Item = Result<Frame, S::Error>> + Unpin,
+    P: Serialize + DeserializeOwned,
+    A: DeserializeOwned,
+    E: DeserializeOwned,
+    F: FnMut(Frame, Option<&RequestId>) -> T,
+{
+    /// Attach transport metadata to each outgoing frame immediately before handing it to
+    /// the sink. The request ID is present only for the original request frame.
+    pub fn with_frame_mapper(sink: S, incoming: R, now_ms: u64, map_frame: F) -> Self {
         Self {
             state: Client::new(now_ms, Default::default()),
             sink,
             incoming,
             joiner: Joiner::default(),
+            map_frame,
         }
     }
 
@@ -63,7 +89,17 @@ where
                     return Err(error.into());
                 }
             };
-            if let Err(error) = self.sink.send(frame).await {
+            let request_id = match &message {
+                ClientMessage::Request(request) => Some(&request.id),
+                _ => None,
+            };
+            let send = async {
+                futures::future::poll_fn(|cx| self.sink.poll_ready_unpin(cx)).await?;
+                self.sink
+                    .start_send_unpin((self.map_frame)(frame, request_id))?;
+                self.sink.flush().await
+            };
+            if let Err(error) = send.await {
                 self.state.disconnect(ClientError::Disconnected);
                 return Err(TransportError::Io(error.to_string()));
             }
@@ -82,9 +118,9 @@ where
 
     /// The caller supplies monotonic millisecond ticks; a pending stream disables timers.
     /// Each returned chunk is accepted by the caller before it requests another event.
-    pub async fn next_event<T: Stream<Item = u64> + Unpin>(
+    pub async fn next_event<Ticks: Stream<Item = u64> + Unpin>(
         &mut self,
-        ticks: &mut T,
+        ticks: &mut Ticks,
         clock: impl Fn() -> u64,
     ) -> Result<Option<CallEvent<A, E, P>>, TransportError> {
         loop {

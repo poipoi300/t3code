@@ -10,7 +10,9 @@ use futures::{
     future::{Either, select},
 };
 use js_sys::{Array, ArrayBuffer, JsString, Uint8Array};
-use t3_client::platform::{HostFuture, PlatformError, SocketClose, SocketRequest, WebSocket};
+use t3_client::platform::{
+    HostFuture, PlatformError, SocketClose, SocketRequest, SocketSendProgress, WebSocket,
+};
 use t3_rpc::Frame;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{BinaryType, CloseEvent, MessageEvent};
@@ -157,10 +159,19 @@ impl WebSocket for BrowserSocket {
     }
 
     fn send(&mut self, frame: Frame) -> HostFuture<'_, ()> {
+        self.send_with_progress(frame, Default::default())
+    }
+
+    fn send_with_progress(
+        &mut self,
+        frame: Frame,
+        progress: SocketSendProgress,
+    ) -> HostFuture<'_, ()> {
         async move {
             if self.incoming.is_none() || self.socket.ready_state() != web_sys::WebSocket::OPEN {
                 return Err(PlatformError::Closed);
             }
+            progress.mark_maybe_sent();
             match frame {
                 Frame::Text(text) => self.socket.send_with_str(&text),
                 Frame::Binary(bytes) => self.socket.send_with_u8_array(&bytes),

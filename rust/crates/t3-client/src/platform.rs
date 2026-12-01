@@ -1,7 +1,7 @@
 use futures::{FutureExt, StreamExt};
 use futures::{future::LocalBoxFuture, stream::LocalBoxStream};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{cell::Cell, collections::BTreeMap, rc::Rc};
 use t3_contracts::base_schemas::EnvironmentId;
 pub type HostFuture<'a, T> = LocalBoxFuture<'a, Result<T, PlatformError>>;
 #[derive(Clone, PartialEq, Eq, thiserror::Error)]
@@ -202,6 +202,26 @@ impl SocketClose {
     };
 }
 
+#[derive(Clone, Default)]
+pub struct SocketSendProgress(Option<Rc<Cell<bool>>>);
+
+impl SocketSendProgress {
+    pub(crate) fn tracked() -> Self {
+        Self(Some(Rc::new(Cell::new(false))))
+    }
+
+    pub(crate) fn may_have_sent(&self) -> bool {
+        self.0.as_ref().is_some_and(|progress| progress.get())
+    }
+
+    /// Mark the frame before any operation that might make it visible to the peer.
+    pub fn mark_maybe_sent(&self) {
+        if let Some(progress) = &self.0 {
+            progress.set(true);
+        }
+    }
+}
+
 pub trait WebSocket {
     /// The peer's close status, available after receive returns EOF.
     fn close_info(&self) -> Option<&SocketClose> {
@@ -209,6 +229,18 @@ pub trait WebSocket {
     }
 
     fn send(&mut self, frame: t3_rpc::Frame) -> HostFuture<'_, ()>;
+
+    /// Hosts can leave progress unmarked while a frame is provably unwritten.
+    /// The default assumes delivery is possible as soon as the host takes the frame.
+    fn send_with_progress(
+        &mut self,
+        frame: t3_rpc::Frame,
+        progress: SocketSendProgress,
+    ) -> HostFuture<'_, ()> {
+        progress.mark_maybe_sent();
+        self.send(frame)
+    }
+
     /// The next frame, or `None` once the socket closed. Must be cancel-safe: the session
     /// races it against outgoing frames and timers, and a dropped `receive` future must not
     /// lose a frame it had already taken from the socket.
