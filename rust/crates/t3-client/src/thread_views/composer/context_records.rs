@@ -10,6 +10,7 @@ use crate::{
     platform::Platform,
     types::ThreadKey,
     view_logic::context_references::{collect_references, kind_scoped_id},
+    view_logic::session::questions::question_request_draft_prefix,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -276,7 +277,19 @@ pub(super) fn import_split_records(
             };
             if wanted {
                 held.insert(id.clone(), &payload(serde_json::to_value(record)?));
-                taken.insert(id);
+            }
+            taken.insert(id);
+        }
+    }
+    // Sibling answers can all move into the thread draft when the request ends.
+    if key != threads
+        && let Some(prefix) = question_request_draft_prefix(threads)
+        && let Some(drafts) = document["draftsByThreadKey"].as_object()
+    {
+        for (name, draft) in drafts {
+            if name != threads && name.starts_with(prefix) {
+                taken.extend(attachment_ids(draft));
+                taken.extend(draft_chip_records(draft)?.into_keys());
             }
         }
     }

@@ -526,6 +526,83 @@ fn a_paste_into_an_answer_checks_both_drafts_for_what_they_hold() {
 }
 
 #[test]
+fn a_displaced_answer_keeps_its_thread_even_when_the_thread_draft_holds_the_id() {
+    for live in [false, true] {
+        let (mut h, runtime, session) = asking(&["scope"]);
+        let drafts = runtime.composer_drafts();
+        let normal = drafts.thread_draft_key(&key());
+        drafts
+            .update(|document| {
+                document["draftsByThreadKey"][&normal] = json!({
+                    "prompt": link("thread", "thread_other"), "threadContexts": [thread()]
+                });
+                Ok(())
+            })
+            .unwrap();
+        if !live {
+            drafts.set_prompt_key(&normal, String::new(), 0).unwrap();
+            let flushing = drafts.clone();
+            h.run(async move { flushing.flush().await.unwrap() });
+            assert_eq!(count(&runtime, &normal, "threadContexts"), 1);
+        }
+        let mut pasted = thread();
+        pasted["threadId"] = json!("public-docs");
+        paste_records(&runtime, &[pasted]);
+        session.toggle_option(&request(), "scope", "a").unwrap();
+
+        let sent = sent_threads(&runtime, &normal);
+        let expected = if live {
+            vec!["other", "public-docs"]
+        } else {
+            vec!["public-docs"]
+        };
+        assert_eq!(sent, expected, "live thread chip: {live}");
+    }
+}
+
+#[test]
+fn interrupted_sibling_answers_keep_both_threads_with_colliding_clipboard_ids() {
+    let (_h, runtime, session) = asking(&["scope", "next"]);
+    paste_records(&runtime, &[thread()]);
+    session.advance(&request(), "scope").unwrap();
+    assert_eq!(session.view().unwrap().question_index, 1);
+    let mut pasted = thread();
+    pasted["threadId"] = json!("public-docs");
+    paste_records(&runtime, &[pasted]);
+    let store = runtime.store();
+    let generation = store.snapshot().environments[&key().environment].session;
+    store.update_thread(&key(), generation, |thread| {
+        Rc::make_mut(thread.projection.as_mut().unwrap())
+            .runtime_requests
+            .clear();
+        true
+    });
+    assert!(session.view().is_none());
+    let normal = runtime.composer_drafts().thread_draft_key(&key());
+    assert_eq!(sent_threads(&runtime, &normal), ["other", "public-docs"]);
+}
+
+fn sent_threads(runtime: &Runtime, normal: &str) -> Vec<String> {
+    use t3_client::thread_views::composer::context_records::outgoing_message_context;
+
+    let document = runtime.composer_drafts().document();
+    let document = document.borrow();
+    let draft = &document["draftsByThreadKey"][normal];
+    let sent = outgoing_message_context(draft, draft["prompt"].as_str().unwrap(), true, &[])
+        .unwrap()
+        .unwrap();
+    let raw = serde_json::to_value(sent).unwrap();
+    let mut threads: Vec<_> = raw["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["threadId"].as_str().unwrap().to_owned())
+        .collect();
+    threads.sort_unstable();
+    threads
+}
+
+#[test]
 fn an_answers_chips_resolve_nothing_its_send_would_leave_as_a_link() {
     let (mut h, runtime, session) = asking(&["scope"]);
     let drafts = runtime.composer_drafts();
