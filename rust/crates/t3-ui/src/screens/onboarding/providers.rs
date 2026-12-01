@@ -83,6 +83,7 @@ struct Agents<P: Platform + Clone + 'static> {
     client: ClientRuntime<P>,
     id: EnvironmentId,
     tasks: TaskOwner,
+    busy: Signal<bool>,
     terminal: Signal<Option<SetupTerminal>>,
     card: Signal<Option<ProviderInstanceId>>,
     signing_in: Signal<bool>,
@@ -104,6 +105,7 @@ pub(super) fn section<P: Platform + Clone + 'static>(
     id: EnvironmentId,
     config: Memo<Option<Shared<ServerConfig>>>,
     label: Memo<String>,
+    busy: Signal<bool>,
     refresh_scan: Rc<dyn Fn()>,
 ) -> AnyElement {
     let chatgpt = SignIn::here();
@@ -121,6 +123,7 @@ pub(super) fn section<P: Platform + Clone + 'static>(
         client: client.clone(),
         id: id.clone(),
         tasks: TaskOwner::here(),
+        busy,
         terminal: signal(None),
         card: signal(None),
         signing_in: signal(false),
@@ -489,7 +492,10 @@ fn codex_card<P: Platform + Clone + 'static>(
         *last = Some(p.clone());
     } else if !last.as_ref().is_some_and(|p| {
         Some(&p.instance_id) == card.as_ref()
-            && cfg.is_some_and(|cfg| cfg.settings.provider_instances.contains_key(&p.instance_id))
+            && cfg.is_some_and(|cfg| {
+                p.instance_id.0 == p.driver.0
+                    || cfg.settings.provider_instances.contains_key(&p.instance_id)
+            })
     }) {
         *last = None;
     }
@@ -631,6 +637,8 @@ fn codex_card<P: Platform + Clone + 'static>(
                     move || enable(state, id.clone(), true, true),
                 )),
         );
+    } else if listed.is_some() {
+        s.card.set(None);
     }
     body.into_element()
 }
@@ -819,7 +827,8 @@ fn agent_row<P: Platform + Clone + 'static>(
                     (label, false, Rc::new(settings))
                 };
             let instance = p.instance_id.clone();
-            let disabled = move || disabled || terminal_action && state.get().terminal.with(|term|
+            let busy = state.get().busy;
+            let disabled = move || busy.get() || disabled || terminal_action && state.get().terminal.with(|term|
                 term.as_ref().is_some_and(|term|term.instance == instance));
             button(ButtonContent::Custom{ label: format!("{}: {name}",t(label)), child: text(t(label)).into_element() },
                 ButtonVariant::Outline, ButtonSize::Xs, disabled, move || press()).into_element()

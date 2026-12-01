@@ -73,6 +73,7 @@ struct Dump {
     opened: Vec<String>,
     /// For each handoff subscription made, whether the client has dropped it.
     handoffs_dropped: Vec<bool>,
+    auth_follows_dropped: Vec<bool>,
 }
 
 static DUMPS: Mutex<BTreeMap<u32, Dump>> = Mutex::new(BTreeMap::new());
@@ -225,6 +226,9 @@ fn Handoff(props: Fixture) -> impl IntoElement {
         ));
     }
     managed_codex(&target, providers);
+    if props.scenario.contains("unseeded") {
+        target.edit_config(|config| config["settings"]["providerInstances"] = json!({}));
+    }
     if props.scenario.contains("existing") {
         target.edit_config(|config| {
             config["settings"]["providerInstances"]["codex"]["config"]["setupMode"] =
@@ -241,6 +245,15 @@ fn Handoff(props: Fixture) -> impl IntoElement {
             updates
                 .unbounded_send(json!({"version":1,"type":"snapshot","config":config}))
                 .expect("config snapshot");
+            let mut configured = config.clone();
+            configured["settings"]["providerInstances"]["codex"] =
+                json!({"driver":"codex","enabled":true,"config":{"setupMode":"managed"}});
+            let updates = updates.clone();
+            on_key("ctrl+alt+t", move |_| {
+                updates
+                    .unbounded_send(json!({"version":1,"type":"snapshot","config":configured}))
+                    .expect("managed settings and provider status");
+            });
         });
         let mut checking = provider("codex", "Fixture Codex", false, "unknown");
         checking["installed"] = json!(false);
@@ -264,9 +277,17 @@ fn Handoff(props: Fixture) -> impl IntoElement {
         ));
     }
     let methods = Value::Array(methods);
+    let auth_follows: Vec<_> = (0..4)
+        .map(|_| {
+            let updates = target.stream_updates(AUTH_FOLLOW);
+            updates
+                .unbounded_send(auth_state("idle", methods.clone()))
+                .expect("initial auth state");
+            updates
+        })
+        .collect();
     for server in [&target, &second] {
         for _ in 0..4 {
-            server.stream_snapshot(AUTH_FOLLOW, vec![auth_state("idle", methods.clone())]);
             server.reply(REFRESH, Ok(json!({"providers":[]})));
             server.reply(RECONNECT_PROFILE, Ok(Value::Null));
             server.reply(
@@ -279,6 +300,7 @@ fn Handoff(props: Fixture) -> impl IntoElement {
         }
     }
     for _ in 0..4 {
+        second.stream_snapshot(AUTH_FOLLOW, vec![auth_state("idle", methods.clone())]);
         second.stream_snapshot(INSTALL_FOLLOW, vec![install("idle", Some("2.0.0"))]);
     }
     let streams = Rc::new(RefCell::new(Streams {
@@ -486,6 +508,9 @@ fn Handoff(props: Fixture) -> impl IntoElement {
         ("ctrl+shift+q", "capability"),
         ("ctrl+shift+r", "permission"),
         ("ctrl+shift+v", "managed"),
+        ("ctrl+alt+x", "disable"),
+        ("ctrl+alt+w", "remove-custom"),
+        ("ctrl+alt+u", "restore-custom"),
     ] {
         let (store, client) = (store.clone(), client.clone());
         on_key(chord, move |_| {
@@ -497,15 +522,36 @@ fn Handoff(props: Fixture) -> impl IntoElement {
             match change {
                 "reset" => {
                     config.settings.provider_instances.remove(&codex);
-                    config.providers.0[0].setup = None;
+                    if let Some(provider) = config.providers.0.first_mut() {
+                        provider.setup = None;
+                    }
                 }
                 "existing" | "managed" => {
+                    let instance = serde_json::from_value(json!({
+                        "driver": "codex", "enabled": true, "config": {"setupMode": change}
+                    }))
+                    .expect("settings");
+                    config.settings.provider_instances.insert(codex, instance);
+                }
+                "disable" => {
                     config
                         .settings
                         .provider_instances
                         .get_mut(&codex)
                         .expect("codex")
-                        .config = Some(json!({"setupMode":change}));
+                        .enabled = Some(false);
+                }
+                "remove-custom" => {
+                    config.settings.provider_instances.remove(
+                        &t3_contracts::provider_instance::ProviderInstanceId("codex_work".into()),
+                    );
+                }
+                "restore-custom" => {
+                    let instance = config.settings.provider_instances[&codex].clone();
+                    config.settings.provider_instances.insert(
+                        t3_contracts::provider_instance::ProviderInstanceId("codex_work".into()),
+                        instance,
+                    );
                 }
                 "capability" => {
                     config.providers.0[0]
@@ -528,6 +574,29 @@ fn Handoff(props: Fixture) -> impl IntoElement {
                     config.providers.0[0].checked_at.0 = "2026-11-22T00:00:00.000Z".into();
                 }
             }
+            assert!(store.set_config(&id, environment.session, config));
+        });
+    }
+    {
+        let (store, client) = (store.clone(), client.clone());
+        on_key("ctrl+alt+v", move |_| {
+            let id = EnvironmentId(PRIMARY.into());
+            client
+                .client(&id)
+                .and_then(|client| client.session())
+                .expect("primary session")
+                .update_grants(t3_client::permissions::SessionGrants {
+                    scopes: ["orchestration:read".into(), "orchestration:operate".into()].into(),
+                    valid: true,
+                });
+            let snapshot = store.snapshot();
+            let environment = &snapshot.environments[&id];
+            let mut config = environment
+                .config
+                .as_deref()
+                .expect("primary config")
+                .clone();
+            config.environment.label.0.push_str(" (updated)");
             assert!(store.set_config(&id, environment.session, config));
         });
     }
@@ -585,6 +654,11 @@ fn Handoff(props: Fixture) -> impl IntoElement {
                     second: methods.map(|m| (m, second.calls(m))).into(),
                     opened: links.opened_urls(),
                     handoffs_dropped: dropped,
+                    auth_follows_dropped: auth_follows
+                        .iter()
+                        .take(target.calls(AUTH_FOLLOW).len())
+                        .map(mpsc::UnboundedSender::is_closed)
+                        .collect(),
                 },
             );
         });
@@ -1427,4 +1501,108 @@ fn an_empty_provider_status_frame_keeps_the_card_until_this_computer_loses_its_r
             .matches("role:button[Cancel]")
             .expect("sign-in ended")
     );
+}
+
+#[test]
+fn unseeded_welcome_codex_survives_an_empty_provider_status_frame() {
+    let mut app = App::welcome("welcome refresh unseeded");
+    app.press("role:button[Continue with ChatGPT]");
+    app.wait("role:button[Cancel]");
+    let dump = app.dump();
+    assert_eq!(dump.target[UPDATE_SETTINGS].len(), 1);
+    assert!(
+        dump.primary[HANDOFF].is_empty(),
+        "waiting for managed settings"
+    );
+    app.key("ctrl+alt+z");
+    assert!(app.app.screen().matches("role:button[Cancel]").unwrap());
+    app.key("ctrl+alt+t");
+    assert_eq!(app.dump().handoffs_dropped, [false]);
+}
+
+#[test]
+fn a_closed_welcome_card_stops_following_auth_and_does_not_reopen_during_checking() {
+    let mut app = App::welcome("welcome refresh");
+    assert_eq!(app.dump().auth_follows_dropped, [false]);
+    app.key("ctrl+shift+l");
+    app.wait("role:button[Start]");
+    assert_eq!(app.dump().auth_follows_dropped, [true]);
+    app.key("ctrl+alt+y");
+    app.wait("Checking Remote machine…");
+    assert!(
+        !app.app
+            .screen()
+            .matches("role:button[Use existing CLI]")
+            .unwrap()
+    );
+    assert_eq!(app.dump().auth_follows_dropped, [true]);
+}
+
+#[test]
+fn a_custom_card_disappears_when_its_instance_is_removed_during_an_empty_delta() {
+    let mut app = App::mount("welcome refresh two-instances");
+    app.press("role:button[Set up: Work Codex]");
+    app.wait("role:button[Use existing CLI]");
+    app.key("ctrl+alt+z");
+    assert!(
+        app.app
+            .screen()
+            .matches("role:button[Use existing CLI]")
+            .unwrap()
+    );
+    app.key("ctrl+alt+w");
+    assert!(
+        !app.app
+            .screen()
+            .matches("role:button[Use existing CLI]")
+            .unwrap()
+    );
+    // A settings-only update must not restore the deleted instance's old status.
+    app.key("ctrl+alt+u");
+    assert!(
+        !app.app
+            .screen()
+            .matches("role:button[Use existing CLI]")
+            .unwrap()
+    );
+}
+
+#[test]
+fn an_empty_provider_delta_still_ends_handoffs_and_pickers_when_access_changes() {
+    for (chord, ending) in [
+        ("ctrl+shift+s", "primary disconnected"),
+        ("ctrl+alt+v", "primary lost providers:manage"),
+        ("ctrl+shift+o", "switched to the existing CLI"),
+        ("ctrl+shift+p", "reset the provider"),
+        ("ctrl+alt+x", "disabled the provider"),
+    ] {
+        let mut app = App::welcome("welcome refresh");
+        app.press("role:button[Continue with ChatGPT]");
+        app.wait("role:button[Cancel]");
+        app.key("ctrl+alt+z");
+        assert_eq!(app.dump().handoffs_dropped, [false], "{ending}");
+        app.key(chord);
+        assert_eq!(app.dump().handoffs_dropped, [true], "{ending}");
+        assert!(
+            !app.app.screen().matches("role:button[Cancel]").unwrap(),
+            "{ending}"
+        );
+        app.key("ctrl+shift+a");
+        app.key("ctrl+shift+b");
+        let dump = app.dump();
+        assert!(dump.target[IMPORT].is_empty(), "{ending}");
+        assert!(dump.opened.is_empty(), "{ending}");
+
+        let mut app = App::mount("welcome refresh saved");
+        app.press("role:button[Set up: Fixture Codex]");
+        app.press("role:button[Reconnect account]");
+        app.wait(PICKER);
+        app.key("ctrl+alt+z");
+        assert!(app.shows(PICKER), "{ending}");
+        app.key(chord);
+        let dump = app.dump();
+        assert!(!app.shows(PICKER), "{ending}");
+        assert!(dump.primary[HANDOFF].is_empty(), "{ending}");
+        assert!(dump.target[IMPORT].is_empty(), "{ending}");
+    }
 }

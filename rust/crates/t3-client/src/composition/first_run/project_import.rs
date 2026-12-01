@@ -19,7 +19,11 @@ use crate::{
 };
 use futures::{StreamExt, future::Either, stream::LocalBoxStream};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 use t3_contracts::{
     agent_sessions::{
         AgentSessionImportInput, AgentSessionImportResult, AgentSessionProjectCandidate,
@@ -37,6 +41,7 @@ pub struct ProjectScans<P: Platform + Clone + 'static> {
     first_run: FirstRun<P>,
     environment: EnvironmentId,
     lease: QueryLease<AgentSessionScanResult>,
+    attempts: Rc<RefCell<BTreeMap<String, Attempt>>>,
 }
 
 pub struct OnboardingImport<P: Platform + Clone + 'static> {
@@ -44,6 +49,7 @@ pub struct OnboardingImport<P: Platform + Clone + 'static> {
     environment: EnvironmentId,
     binding: SessionBoundAction<EnvironmentId>,
     candidates: Vec<AgentSessionProjectCandidate>,
+    attempts: Rc<RefCell<BTreeMap<String, Attempt>>>,
 }
 
 #[derive(Default)]
@@ -54,7 +60,7 @@ pub struct ImportSummary {
     pub failed_projects: usize,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 enum Attempt {
     Pending,
     Created(ProjectId),
@@ -69,6 +75,7 @@ impl<P: Platform + Clone + 'static> FirstRun<P> {
                 AgentSessionScanInput {},
                 ResourcePolicy::default(),
             ),
+            attempts: Default::default(),
             first_run: self.clone(),
             environment,
         }
@@ -207,8 +214,8 @@ impl<P: Platform + Clone + 'static> ProjectScans<P> {
         let live = self
             .lease
             .resource()
-            .snapshot_for_session(Some(binding.generation()));
-        if !live.value.is_some_and(|value| Rc::ptr_eq(&value, scan)) {
+            .last_value_for_session(binding.generation());
+        if !live.is_some_and(|value| Rc::ptr_eq(&value, scan)) {
             return Err(ClientError::SessionChanged);
         }
         let candidates = scan
@@ -227,6 +234,7 @@ impl<P: Platform + Clone + 'static> ProjectScans<P> {
             environment: self.environment.clone(),
             binding,
             candidates,
+            attempts: self.attempts.clone(),
         })
     }
 }
@@ -272,22 +280,29 @@ impl<P: Platform + Clone + 'static> OnboardingImport<P> {
         candidate: &AgentSessionProjectCandidate,
     ) -> Result<(ProjectId, AgentSessionImportResult), ClientError> {
         self.endpoint()?;
+        let path = normalize_project_path_for_comparison(&candidate.path.0);
         let key = StorageKey::new(
             "welcome-import-attempt",
             Some(self.environment.clone()),
-            normalize_project_path_for_comparison(&candidate.path.0),
+            path.clone(),
         );
         let platform = &self.runtime.inner.platform;
         let previous = platform.get(StorageArea::Ordinary, key.clone()).await?;
-        let mut created = match previous
-            .as_deref()
-            .map(serde_json::from_slice)
-            .transpose()?
-        {
+        // Only uncertain delivery survives a Welcome page. Older versions also persisted
+        // confirmed outcomes, which can now be replaced by this page's claim.
+        if matches!(
+            previous
+                .as_deref()
+                .map(serde_json::from_slice)
+                .transpose()?,
+            Some(Attempt::Pending)
+        ) {
+            return Err(ClientError::DeliveryUnknown);
+        }
+        let mut created = match self.attempts.borrow().get(&path).cloned() {
             Some(Attempt::Complete(id, result)) => return Ok((id, result)),
-            Some(Attempt::Pending) => return Err(ClientError::DeliveryUnknown),
             Some(Attempt::Created(id)) => Some(id),
-            None => None,
+            _ => None,
         };
         let pending = serde_json::to_vec(&Attempt::Pending)?;
         // Claim before either mutation. A crash or a missing reply leaves the claim in place,
@@ -311,20 +326,25 @@ impl<P: Platform + Clone + 'static> OnboardingImport<P> {
         }
 
         let result = self.send_project(candidate, &mut created).await;
-        let value = match &result {
-            Ok((id, result)) => Some(serde_json::to_vec(&Attempt::Complete(
-                id.clone(),
-                result.clone(),
-            ))?),
+        let attempt = match &result {
+            Ok((id, result)) if result.skipped_count == 0 => {
+                Some(Attempt::Complete(id.clone(), result.clone()))
+            }
             Err(ClientError::DeliveryUnknown) => return result,
-            Err(_) => created
-                .map(|id| serde_json::to_vec(&Attempt::Created(id)))
-                .transpose()?,
+            Err(ClientError::Rejected { .. }) => None,
+            _ => created.map(Attempt::Created),
         };
-        // The request's outcome is already known. If updating the claim fails, it
-        // stays pending and still prevents a second write.
+        if let Some(attempt) = attempt {
+            self.attempts.borrow_mut().insert(path, attempt);
+        } else {
+            self.attempts.borrow_mut().remove(&path);
+        }
+        // If releasing the claim fails, it still prevents a second write.
         let _ = platform
-            .write(StorageArea::Ordinary, vec![StorageWrite { key, value }])
+            .write(
+                StorageArea::Ordinary,
+                vec![StorageWrite { key, value: None }],
+            )
             .await;
         result
     }
@@ -422,12 +442,13 @@ mod tests {
     use crate::{
         ClientStore,
         composition::Spawner,
+        platform::Storage,
         testing::{
             CallKind,
             environment::{EnvironmentPlatform, FakeEnvironment, shell},
         },
     };
-    use futures::{executor::LocalPool, task::LocalSpawnExt};
+    use futures::{FutureExt, executor::LocalPool, task::LocalSpawnExt};
     use serde_json::json;
     use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
 
@@ -539,6 +560,15 @@ mod tests {
             .expect("reconnect");
         f.pool.run_until_stalled();
         assert_eq!(f.server.calls(SCAN).len(), 2);
+        assert!(
+            matches!(
+                scans.bind(&scan, &f.keys()),
+                Err(ClientError::SessionChanged)
+            ),
+            "the old scan must still be refused after an identical new answer"
+        );
+        let current = scans.snapshot().value.expect("new scan");
+        assert!(scans.bind(&current, &f.keys()).is_ok());
         assert!(matches!(
             f.pool.run_until(plan.run(&mut ImportSummary::default())),
             Err(ClientError::SessionChanged)
@@ -562,6 +592,189 @@ mod tests {
             scans.bind(&cached, &f.keys()),
             Err(ClientError::SessionChanged)
         ));
+    }
+
+    #[test]
+    fn a_new_welcome_imports_history_again_after_a_confirmed_import() {
+        let mut f = Fixture::new(true);
+        let scans = f.scans();
+        let scan = scans.snapshot().value.expect("scan");
+        let plan = scans.bind(&scan, &f.keys()).expect("bind");
+        let key = StorageKey::new(
+            "welcome-import-attempt",
+            Some(f.environment.clone()),
+            "/existing/source",
+        );
+        let platform = f.server.platform();
+        f.pool.run_until(platform.write(
+            StorageArea::Ordinary,
+            vec![StorageWrite {
+                key: key.clone(),
+                value: Some(json!({"Complete":["saved-project",{"importedCount":9,"skippedCount":0}]}).to_string().into_bytes()),
+            }],
+        )).expect("seed completed record from an earlier version");
+        f.server
+            .reply(IMPORT, Ok(json!({"importedCount":2,"skippedCount":0})));
+        let mut first = ImportSummary::default();
+        f.pool
+            .run_until(plan.run(&mut first))
+            .expect("first import");
+        assert_eq!(first.imported_count, 2);
+        assert_eq!(
+            f.pool
+                .run_until(platform.get(StorageArea::Ordinary, key))
+                .expect("claim"),
+            None
+        );
+        let same_page = scans.bind(&scan, &f.keys()).expect("bind again");
+        f.pool
+            .run_until(same_page.run(&mut first))
+            .expect("confirmed result");
+        assert_eq!(
+            f.server.calls(IMPORT).len(),
+            1,
+            "same page reuses the result"
+        );
+        let service = f.client.first_run();
+        f.pool.run_until(service.complete()).expect("finish setup");
+
+        f.server
+            .reply(IMPORT, Ok(json!({"importedCount":5,"skippedCount":0})));
+        f.server.reply(SCAN, Ok(Fixture::scan(true)));
+        let fresh = f.plan();
+        let mut second = ImportSummary::default();
+        f.pool
+            .run_until(fresh.run(&mut second))
+            .expect("later import");
+        assert_eq!(f.server.calls(IMPORT).len(), 2);
+        assert_eq!(second.imported_count, 5);
+    }
+
+    #[test]
+    fn a_rejected_import_retries_with_a_new_project_id() {
+        let mut f = Fixture::new(false);
+        let scans = f.scans();
+        let scan = scans.snapshot().value.expect("scan");
+        let mut created = shell(&[])["projects"][0].clone();
+        created["deletedAt"] = json!(null);
+        f.server.reply(CREATE, Ok(created.clone()));
+        f.server.reply(
+            IMPORT,
+            Err(json!({
+                "_tag": "AgentSessionImportProjectNotFoundError", "projectId": "deleted"
+            })),
+        );
+        let mut first = ImportSummary::default();
+        let plan = scans.bind(&scan, &f.keys()).expect("bind");
+        f.pool
+            .run_until(plan.run(&mut first))
+            .expect("reported failure");
+        assert_eq!(first.failed_projects, 1);
+
+        f.server.reply(CREATE, Ok(created));
+        f.server
+            .reply(IMPORT, Ok(json!({"importedCount":1,"skippedCount":0})));
+        let retry = scans.bind(&scan, &f.keys()).expect("retry");
+        let mut second = ImportSummary::default();
+        f.pool.run_until(retry.run(&mut second)).expect("import");
+        let imports = f.server.calls(IMPORT);
+        assert_eq!(f.server.calls(CREATE).len(), 2);
+        assert_ne!(imports[0]["projectId"], imports[1]["projectId"]);
+        assert_eq!(second.imported_count, 1);
+    }
+
+    #[test]
+    fn a_visible_scan_binds_during_and_after_a_failed_rescan() {
+        let mut f = Fixture::new(true);
+        let scans = f.scans();
+        let visible = scans.snapshot().value.expect("first scan");
+        let rescan = f.server.defer_reply(SCAN);
+        scans.refresh();
+        f.pool.run_until_stalled();
+        assert_eq!(f.server.calls(SCAN).len(), 2);
+        let in_flight = scans.bind(&visible, &f.keys());
+
+        rescan.send(Err(json!({
+            "_tag": "AgentSessionScanError", "operation": "read-settings", "cause": "unavailable"
+        }))).expect("failed rescan");
+        f.pool.run_until_stalled();
+        assert!(scans.snapshot().error.is_some());
+        let retained = scans.bind(&visible, &f.keys());
+        assert!(in_flight.is_ok(), "initial scan binds during a rescan");
+        let plan = retained.expect("initial scan binds after a failed rescan");
+        f.server
+            .reply(IMPORT, Ok(json!({"importedCount":1,"skippedCount":0})));
+        f.pool
+            .run_until(plan.run(&mut ImportSummary::default()))
+            .expect("import");
+        assert_eq!(f.server.calls(IMPORT).len(), 1);
+    }
+
+    #[test]
+    fn waiting_to_open_an_imported_project_refuses_a_replaced_session() {
+        let mut f = Fixture::new(true);
+        let service = f.client.first_run();
+        let project = ProjectKey {
+            environment: f.environment.clone(),
+            project: ProjectId("not-yet-visible".into()),
+        };
+        let (tx, mut rx) = futures::channel::oneshot::channel();
+        f.pool
+            .spawner()
+            .spawn_local(async move {
+                let _ = tx.send(service.open_imported_project(project).await);
+            })
+            .expect("start landing wait");
+        f.pool.run_until_stalled();
+        assert!(rx.try_recv().expect("landing task").is_none());
+        f.client.store().begin_session(f.environment.clone());
+        f.pool.run_until_stalled();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Some(Err(ClientError::SessionChanged)))
+        ));
+    }
+
+    #[test]
+    fn an_import_endpoint_requires_operate_permission() {
+        let mut f = Fixture::new(true);
+        let plan = f.plan();
+        f.client
+            .client(&f.environment)
+            .expect("paired client")
+            .session()
+            .expect("session")
+            .update_grants(crate::permissions::SessionGrants {
+                scopes: ["orchestration:read".into()].into(),
+                valid: true,
+            });
+        assert!(matches!(plan.endpoint(), Err(ClientError::SessionChanged)));
+    }
+
+    #[test]
+    fn import_checks_the_binding_again_after_project_creation() {
+        let mut f = Fixture::new(false);
+        let plan = f.plan();
+        let creation = f.server.defer_reply(CREATE);
+        let mut summary = ImportSummary::default();
+        let import = plan.run(&mut summary);
+        futures::pin_mut!(import);
+        assert!(import.as_mut().now_or_never().is_none());
+        f.pool.run_until_stalled();
+        assert_eq!(f.server.calls(CREATE).len(), 1);
+
+        let mut project = shell(&[])["projects"][0].clone();
+        project["deletedAt"] = json!(null);
+        creation.send(Ok(project)).expect("creation reply");
+        f.pool.run_until_stalled();
+        // The old transport has buffered a reply while the store installs a new session.
+        f.client.store().begin_session(f.environment.clone());
+        let outcome = import.as_mut().now_or_never();
+        assert!(
+            matches!(outcome, Some(Err(ClientError::SessionChanged))),
+            "{outcome:?}"
+        );
+        assert!(f.server.calls(IMPORT).is_empty());
     }
 
     #[test]

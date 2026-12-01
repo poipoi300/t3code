@@ -232,7 +232,7 @@ fn page_for<P: Platform + Clone + 'static>(
     let step = ImportStep::mount(
         client.first_run().project_scans(id.clone()),
         id.clone(),
-        busy,
+        computed(move || busy.get() || landing.with(Option::is_some)),
         writer,
         writes,
     );
@@ -299,21 +299,11 @@ fn page_for<P: Platform + Clone + 'static>(
                             }
                         }
                     }
-                    if let Some((warning, notice)) = import::import_notice(&summary, lost) {
-                        manager.add(ToastOptions {
-                            variant: if warning {
-                                Variant::Warning
-                            } else {
-                                Variant::Success
-                            },
-                            title: crate::i18n::Text::content(notice),
-                            timeout: if warning {
-                                None
-                            } else {
-                                ToastOptions::default().timeout
-                            },
-                            ..Default::default()
-                        });
+                    if summary.failed_projects > 0 {
+                        projects.scans.refresh();
+                    }
+                    if let Some(notice) = import::import_notice(&summary, lost) {
+                        manager.add(notice);
                     }
                     let mut route = Route::Home;
                     if !lost
@@ -353,7 +343,7 @@ fn page_for<P: Platform + Clone + 'static>(
         let scans = step.get().scans.clone();
         Rc::new(move || scans.refresh())
     };
-    let section = providers::section(client, id, config, label, refresh_scan);
+    let section = providers::section(client, id, config, label, busy, refresh_scan);
     let main = view().app_class(tw("mx-auto flex min-h-full w-full max-w-3xl flex-col px-6 pt-12 pb-8 sm:pt-20"))
         .child(text(t("Welcome to T3 Code")).role(AccessibilityRole::Header).app_class(tw("text-2xl font-semibold tracking-tight text-foreground")))
         .child(text(move || SharedString::from(tr("Setting up {label}.",&[("label",Value::Text(label.get()))]))).app_class(tw("mt-1.5 text-sm text-muted-foreground")))

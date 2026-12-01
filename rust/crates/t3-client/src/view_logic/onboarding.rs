@@ -342,8 +342,8 @@ pub fn resolve_onboarding_project_id(
     environment: &EnvironmentId,
     candidate: &AgentSessionProjectCandidate,
 ) -> Option<ProjectId> {
-    if let Some(project) = &candidate.project_id {
-        return project.clone();
+    if let Some(Some(project)) = &candidate.project_id {
+        return Some(project.clone());
     }
     let in_environment: Vec<_> = projects
         .iter()
@@ -370,7 +370,7 @@ pub fn new_onboarding_project_filter(
         })
         .collect();
     move |environment, candidate| {
-        if candidate.project_id.is_some() {
+        if matches!(candidate.project_id, Some(Some(_))) {
             return false;
         }
         let path = normalize_project_path_for_comparison(&candidate.path.0);
@@ -630,6 +630,26 @@ mod tests {
         ));
         assert_eq!(
             resolve_onboarding_project_id(&projects, &environment, &candidate("/repo", json!({}))),
+            Some(id)
+        );
+    }
+
+    #[test]
+    fn a_null_project_id_falls_back_to_the_workspace_root() {
+        let id = ProjectId("p".into());
+        let environment = EnvironmentId("e".into());
+        let projects = [ImportProject {
+            id: &id,
+            environment: &environment,
+            workspace_root: "/repo",
+        }];
+        let known = candidate("/repo/", json!({"projectId": null}));
+        let new = candidate("/new", json!({"projectId": null}));
+        let is_new = new_onboarding_project_filter(&projects);
+        assert!(is_new(&environment, &new));
+        assert!(!is_new(&environment, &known));
+        assert_eq!(
+            resolve_onboarding_project_id(&projects, &environment, &known),
             Some(id)
         );
     }

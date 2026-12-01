@@ -194,6 +194,15 @@ impl<T> Resource<T> {
             revision: inner.state.revision,
         }
     }
+    /// The last successful answer from this session, including during or after revalidation.
+    pub(crate) fn last_value_for_session(&self, session: Generation) -> Option<Rc<T>> {
+        let inner = self.inner.borrow();
+        if inner.closed || inner.session != session || inner.value_session != Some(session) {
+            return None;
+        }
+        inner.state.value.clone()
+    }
+
     /// Reads a fresh answer from the active session. The normal snapshot may retain cached data
     /// for callers that can display it after a disconnect or invalidation.
     pub fn snapshot_for_session(&self, session: Option<Generation>) -> QueryState<Rc<T>> {
@@ -462,7 +471,9 @@ impl<T: PartialEq> Resource<T> {
             return false;
         }
         self.change(|inner| {
-            if inner.state.value.as_deref() != Some(&value) {
+            if inner.value_session != Some(token.session)
+                || inner.state.value.as_deref() != Some(&value)
+            {
                 inner.state.value = Some(Rc::new(value));
             }
             inner.value_session = Some(token.session);

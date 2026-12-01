@@ -24,7 +24,10 @@ use crate::{
     theme::tw,
     ui::{
         button::{ButtonContent, ButtonSize, ButtonVariant, button},
+        collapsible::{CollapsibleHandle, collapsible_panel, collapsible_trigger},
+        icon::{Icon, icon_with_class},
         switch::{CheckboxVariant, ControlState, checkbox},
+        toast::{ToastOptions, Variant},
     },
 };
 
@@ -36,7 +39,7 @@ pub(super) struct ImportStep<P: Platform + Clone + 'static> {
     selection: Signal<Option<ImportSelection>>,
     selected: Memo<BTreeSet<String>>,
     can_import: Memo<bool>,
-    busy: Signal<bool>,
+    busy: Memo<bool>,
     writer: TaskOwner,
     writes: Rc<Mutex<()>>,
 }
@@ -45,7 +48,7 @@ impl<P: Platform + Clone + 'static> ImportStep<P> {
     pub fn mount(
         scans: ProjectScans<P>,
         environment: EnvironmentId,
-        busy: Signal<bool>,
+        busy: Memo<bool>,
         writer: TaskOwner,
         writes: Rc<Mutex<()>>,
     ) -> Stored<Rc<Self>> {
@@ -232,11 +235,16 @@ pub(super) fn section<P: Platform + Clone + 'static>(
                 content = content.child(text(t("Scan limit reached. Some projects or conversations may be missing."))
                     .app_class(tw("py-2 text-xs text-muted-foreground")));
             }
-            if scan.error.is_some() {
+            if let Some(error) = scan.error {
+                let message = if available.is_empty() {
+                    "Could not check projects. {error}"
+                } else {
+                    "Could not check projects again. {error}"
+                };
                 content = content.child(view().app_class(tw("flex flex-row items-center justify-between gap-3"))
-                    .child(text(t("Could not check projects.")).role(AccessibilityRole::Alert)
+                    .child(text(tr(message, &[("error", Value::Text(error))])).role(AccessibilityRole::Alert)
                         .app_class(tw("text-sm text-muted-foreground")))
-                    .child(button(ButtonContent::Label(t("Retry project scan")), ButtonVariant::GhostMuted, ButtonSize::Sm,
+                    .child(button(ButtonContent::Label(t("Retry")), ButtonVariant::GhostMuted, ButtonSize::Sm,
                         move || step.get().busy.get(), move || step.get().scans.refresh())));
             }
             view().app_class(tw("grid gap-x-10 border-b border-border/60 py-4 sm:grid-cols-[6rem_minmax(0,1fr)]"))
@@ -255,9 +263,38 @@ fn selection_controls<P: Platform + Clone + 'static>(
 ) -> AnyElement {
     let candidates = stored(candidates.to_vec());
     let count = candidates.with(|candidates| candidates.len());
+    let defaults = computed(move || {
+        let step = step.get();
+        step.project_roots.with(|_| ());
+        candidates.with(|candidates| {
+            let mut choices = step.scans.recent(candidates);
+            if choices.is_empty() {
+                let is_new = step.scans.new_project_filter();
+                choices = candidates
+                    .iter()
+                    .filter(|candidate| is_new(candidate))
+                    .collect();
+            }
+            if choices.is_empty() {
+                choices = candidates.iter().collect();
+            }
+            choices
+                .into_iter()
+                .map(|candidate| step.key(candidate))
+                .collect::<BTreeSet<_>>()
+        })
+    });
     let state = ControlState {
         checked: Prop::bind(move || {
             can_import && step.get().selected.with(|keys| !keys.is_empty())
+        }),
+        mixed: Prop::bind(move || {
+            can_import
+                && step.get().selected.with(|keys| {
+                    !keys.is_empty()
+                        && keys.len() < count
+                        && defaults.with(|default| keys != default)
+                })
         }),
         disabled: Prop::bind(move || {
             !can_import || step.get().busy.get() || step.get().loading_selection()
@@ -271,27 +308,12 @@ fn selection_controls<P: Platform + Clone + 'static>(
             state,
             CheckboxVariant::Default,
             move |checked| {
-                let step = step.get();
-                let keys = candidates.with(|candidates| {
-                    let recent = step.scans.recent(candidates);
-                    let default = if recent.is_empty() {
-                        let is_new = step.scans.new_project_filter();
-                        let fresh: Vec<_> = candidates.iter().filter(|c| is_new(c)).collect();
-                        if fresh.is_empty() {
-                            candidates.iter().collect()
-                        } else {
-                            fresh
-                        }
-                    } else {
-                        recent
-                    };
-                    default
-                        .into_iter()
-                        .filter(|_| checked)
-                        .map(|candidate| step.key(candidate))
-                        .collect()
-                });
-                step.pick(keys, !checked);
+                let keys = if checked {
+                    defaults.get_untracked()
+                } else {
+                    BTreeSet::new()
+                };
+                step.get().pick(keys, !checked);
             },
         ))
         .child(
@@ -377,6 +399,7 @@ fn candidate_list<P: Platform + Clone + 'static>(
                 group.label,
                 group.candidates,
                 count_label("{count} threads", group.thread_count as usize),
+                true,
             ));
             continue;
         };
@@ -388,7 +411,13 @@ fn candidate_list<P: Platform + Clone + 'static>(
         } else {
             count_label("{count} folders", other.len())
         };
-        list = list.child(candidate_group(step, t("Other folders"), other, detail));
+        list = list.child(candidate_group(
+            step,
+            t("Other folders"),
+            other,
+            detail,
+            false,
+        ));
     }
     let disabled = move || step.get().busy.get() || step.get().loading_selection();
     view()
@@ -439,6 +468,7 @@ fn candidate_group<P: Platform + Clone + 'static>(
     label: String,
     candidates: Vec<&AgentSessionProjectCandidate>,
     detail: String,
+    default_open: bool,
 ) -> AnyElement {
     let keys = candidates
         .iter()
@@ -448,16 +478,37 @@ fn candidate_group<P: Platform + Clone + 'static>(
     for candidate in candidates {
         rows = rows.child(candidate_row(step, candidate, None));
     }
+    let disclosure = CollapsibleHandle::new(default_open);
+    let header = view()
+        .app_class(tw("flex flex-row items-center gap-1.5"))
+        .child(dynamic(move || {
+            icon_with_class(
+                if disclosure.is_open() {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                },
+                "size-3.5 shrink-0 text-muted-foreground",
+            )
+            .into_element()
+        }))
+        .child(text(label.clone()).app_class(tw("min-w-0 flex-1 truncate text-sm")))
+        .child(text(detail).app_class(tw("shrink-0 text-xs text-muted-foreground")));
     view()
-        .child(choice_row(
-            step,
-            keys,
-            label.clone(),
-            label,
-            String::new(),
-            detail,
-        ))
-        .child(rows)
+        .child(
+            view()
+                .app_class(tw(
+                    "flex flex-row items-center gap-2.5 rounded-md px-2 py-1.5",
+                ))
+                .child(choice_checkbox(step, keys, label.clone()))
+                .child(collapsible_trigger(
+                    disclosure,
+                    label.into(),
+                    header,
+                    "min-w-0 flex-1",
+                )),
+        )
+        .child(collapsible_panel(disclosure, false, rows))
         .into_element()
 }
 
@@ -493,32 +544,11 @@ fn choice_row<P: Platform + Clone + 'static>(
     path: String,
     detail: String,
 ) -> AnyElement {
-    let keys = stored(keys);
-    let selected_count = move || {
-        step.get().selected.with(|selected| {
-            keys.with(|keys| keys.iter().filter(|key| selected.contains(*key)).count())
-        })
-    };
     view()
         .app_class(tw(
             "flex flex-row items-center gap-2.5 rounded-md px-2 py-1.5",
         ))
-        .child(checkbox(
-            accessible,
-            ControlState {
-                checked: Prop::bind(move || selected_count() == keys.with(|keys| keys.len())),
-                mixed: Prop::bind(move || {
-                    let count = selected_count();
-                    count > 0 && count < keys.with(|keys| keys.len())
-                }),
-                disabled: Prop::bind(move || {
-                    step.get().busy.get() || step.get().loading_selection()
-                }),
-                ..Default::default()
-            },
-            CheckboxVariant::Default,
-            move |checked| step.get().toggle(&keys.get(), checked),
-        ))
+        .child(choice_checkbox(step, keys, accessible))
         .child(
             view()
                 .app_class(tw("flex min-w-0 flex-1 flex-col"))
@@ -531,21 +561,83 @@ fn choice_row<P: Platform + Clone + 'static>(
         .into_element()
 }
 
-pub(super) fn import_notice(summary: &ImportSummary, lost: bool) -> Option<(bool, String)> {
+fn choice_checkbox<P: Platform + Clone + 'static>(
+    step: Stored<Rc<ImportStep<P>>>,
+    keys: Vec<String>,
+    accessible: String,
+) -> AnyElement {
+    let keys = stored(keys);
+    let selected_count = move || {
+        step.get().selected.with(|selected| {
+            keys.with(|keys| keys.iter().filter(|key| selected.contains(*key)).count())
+        })
+    };
+    checkbox(
+        accessible,
+        ControlState {
+            checked: Prop::bind(move || selected_count() == keys.with(|keys| keys.len())),
+            mixed: Prop::bind(move || {
+                let count = selected_count();
+                count > 0 && count < keys.with(|keys| keys.len())
+            }),
+            disabled: Prop::bind(move || step.get().busy.get() || step.get().loading_selection()),
+            ..Default::default()
+        },
+        CheckboxVariant::Default,
+        move |checked| step.get().toggle(&keys.get(), checked),
+    )
+    .into_element()
+}
+
+pub(super) fn import_notice(summary: &ImportSummary, lost: bool) -> Option<ToastOptions> {
     if lost {
-        return Some((true, t("Connection lost. The change may not have applied.")));
+        return Some(ToastOptions {
+            variant: Variant::Warning,
+            title: "Connection lost. The change may not have applied.".into(),
+            timeout: None,
+            ..Default::default()
+        });
     }
-    if summary.failed_projects > 0 || summary.skipped_count > 0 {
-        return Some((true, t("Some thread history could not be imported.")));
-    }
-    match summary.imported_count {
+    let imported = match summary.imported_count {
         0 => None,
-        1 => Some((false, t("Imported 1 thread"))),
-        count => Some((
-            false,
-            count_label("Imported {count} threads", count as usize),
+        1 => Some(t("Imported 1 thread")),
+        count => Some(count_label("Imported {count} threads", count as usize)),
+    };
+    let warning = match summary.skipped_count {
+        0 if summary.failed_projects == 0 => None,
+        0 if imported.is_some() => Some(t("Some thread history could not be imported.")),
+        0 => Some(t("Could not import thread history.")),
+        1 => Some(t("1 thread could not be imported.")),
+        count => Some(count_label(
+            "{count} threads could not be imported.",
+            count as usize,
         )),
+    };
+    if let Some(warning) = warning {
+        let description = if let Some(imported) = imported {
+            tr(
+                "{imported}. {warning}",
+                &[
+                    ("imported", Value::Text(imported)),
+                    ("warning", Value::Text(warning)),
+                ],
+            )
+        } else {
+            warning
+        };
+        return Some(ToastOptions {
+            variant: Variant::Warning,
+            title: "Some history was not imported".into(),
+            description: Some(description.into()),
+            timeout: None,
+            ..Default::default()
+        });
     }
+    imported.map(|title| ToastOptions {
+        variant: Variant::Success,
+        title: title.into(),
+        ..Default::default()
+    })
 }
 
 fn count_label(key: &str, count: usize) -> String {

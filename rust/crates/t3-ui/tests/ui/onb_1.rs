@@ -35,6 +35,9 @@ enum Scenario {
     ConflictingCompletion,
     Import,
     ImportWithHistory,
+    ImportPendingScan,
+    ImportSingleScan,
+    ImportTruncatedEmptyScan,
 }
 
 pub(super) struct Probe {
@@ -43,6 +46,7 @@ pub(super) struct Probe {
     pub(super) client: ClientRuntime<t3_client::testing::environment::EnvironmentPlatform>,
     release_catalog: Cell<Option<futures::channel::oneshot::Sender<()>>>,
     stack_depth: Cell<usize>,
+    _scan: Option<futures::channel::oneshot::Sender<Result<serde_json::Value, serde_json::Value>>>,
     pub(super) location: Cell<Option<UrlState>>,
 }
 
@@ -144,15 +148,37 @@ fn Setup() -> impl IntoElement {
     });
     let store = ClientStore::default();
     let server = FakeEnvironment::new("env", spawner.clone());
-    let imports = matches!(scenario, Scenario::Import | Scenario::ImportWithHistory);
+    let imports = matches!(
+        scenario,
+        Scenario::Import
+            | Scenario::ImportWithHistory
+            | Scenario::ImportPendingScan
+            | Scenario::ImportSingleScan
+            | Scenario::ImportTruncatedEmptyScan
+    );
+    let scan =
+        (scenario == Scenario::ImportPendingScan).then(|| server.defer_reply("agentSessions.scan"));
+    if scenario == Scenario::ImportTruncatedEmptyScan {
+        server.reply(
+            "agentSessions.scan",
+            Ok(serde_json::json!({
+                "scannedAt":"2026-12-01T00:00:00.000Z","truncated":true,"candidates":[]
+            })),
+        );
+    }
     let remote = imports.then(|| {
         let remote =
             FakeEnvironment::at_origin("remote%machine", "https://remote.test", spawner.clone());
         server.set_label("This computer");
         remote.set_label("Other computer");
         server.platform().fake.advance(1_796_080_000_000);
-        super::onb_3::script_import(&server, false);
-        super::onb_3::script_import(&remote, true);
+        let local_replies = if scenario == Scenario::ImportSingleScan {
+            1
+        } else {
+            4
+        };
+        super::onb_3::script_import(&server, false, local_replies);
+        super::onb_3::script_import(&remote, true, 4);
         remote.set_shell(shell(&[]));
         remote
     });
@@ -219,6 +245,7 @@ fn Setup() -> impl IntoElement {
         client: client.clone(),
         release_catalog: Cell::new(None),
         stack_depth: Cell::new(0),
+        _scan: scan,
         location: Cell::new(None),
     });
     let inspected = probe.clone();
@@ -340,6 +367,18 @@ pub(super) fn launch_import_with_history() -> (Headless, Controls) {
     launch(Route::Welcome, Scenario::ImportWithHistory, true)
 }
 
+pub(super) fn launch_import_with_one_scan() -> (Headless, Controls) {
+    launch(Route::Welcome, Scenario::ImportSingleScan, true)
+}
+
+pub(super) fn launch_import_with_pending_scan() -> (Headless, Controls) {
+    launch(Route::Welcome, Scenario::ImportPendingScan, true)
+}
+
+pub(super) fn launch_import_with_truncated_empty_scan() -> Headless {
+    launch(Route::Welcome, Scenario::ImportTruncatedEmptyScan, true).0
+}
+
 fn launch(route: Route, scenario: Scenario, ready_agent: bool) -> (Headless, Controls) {
     let (send, receive) = futures::channel::mpsc::unbounded();
     let input = Mutex::new(Some(SetupInput {
@@ -439,13 +478,10 @@ fn failed_settings_recovery_on_welcome_disables_retry_until_the_read_finishes() 
     app.wait_for("Could not read settings")
         .expect("recovery on welcome");
     let read = host.inspect(|p| p.server.defer_read(settings_key()));
-    app.press("role:button[Retry]").expect("retry");
+    let retry = "id:first-run-gate >> role:button[Retry]";
+    app.press(retry).expect("retry");
     app.settle();
-    assert!(
-        !app.screen()
-            .enabled("role:button[Retry]")
-            .expect("retry control")
-    );
+    assert!(!app.screen().enabled(retry).expect("retry control"));
     read.send(None).expect("finish read");
     app.wait_for_gone("Could not read settings", std::time::Duration::from_secs(5))
         .expect("recovered");

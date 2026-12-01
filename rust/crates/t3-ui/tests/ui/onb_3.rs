@@ -1,5 +1,8 @@
 //! Project import on the real Welcome route against paired session RPCs.
-use super::onb_1::{launch_import, launch_import_with_history};
+use super::onb_1::{
+    launch_import, launch_import_with_history, launch_import_with_one_scan,
+    launch_import_with_pending_scan, launch_import_with_truncated_empty_scan,
+};
 use futures::FutureExt;
 use nsh_testing::Headless;
 use serde_json::json;
@@ -19,7 +22,7 @@ const LIMIT: &str = "Scan limit reached. Some projects or conversations may be m
 const KNOWN: &str = r"role:checkbox[/^\/workspace\/project$/]";
 const LOST: &str = "Connection lost. The change may not have applied.";
 
-pub(super) fn script_import(server: &FakeEnvironment, remote: bool) {
+pub(super) fn script_import(server: &FakeEnvironment, remote: bool, replies: usize) {
     for method in [SCAN, IMPORT] {
         server.register(method, CallKind::Unary);
     }
@@ -45,7 +48,7 @@ pub(super) fn script_import(server: &FakeEnvironment, remote: bool) {
             "alreadyImported":false,"git":null
         }));
     }
-    for _ in 0..4 {
+    for _ in 0..replies {
         server.reply(
             SCAN,
             Ok(json!({
@@ -77,6 +80,8 @@ fn select_existing(app: &mut Headless) {
     app.wait_for("2 of 3 selected").expect("default selection");
     app.press("role:button[Select none]")
         .expect("clear defaults");
+    app.press("role:button[Other folders]")
+        .expect("expand other folders");
     app.press(KNOWN).expect("select the existing project");
     app.wait_for("role:button[Import threads and start]")
         .expect("continue");
@@ -101,6 +106,11 @@ fn the_scan_groups_checkouts_by_repository() {
             .matches("role:checkbox[Other folders]")
             .expect("other folders")
     );
+    let checkout = r"role:checkbox[/^\/workspace\/one$/]";
+    app.wait_for(checkout).expect("repository starts expanded");
+    app.press("role:button[team/repo]")
+        .expect("collapse repository");
+    assert!(!app.screen().matches(checkout).unwrap());
     app.press("role:checkbox[team/repo]")
         .expect("toggle both checkouts");
     app.wait_for("0 of 3 selected")
@@ -217,8 +227,9 @@ fn continue_from_another_computer_creates_and_imports_only_there() {
     });
     app.press("role:button[Start without an agent]")
         .expect("continue on remote");
-    app.wait_for("Some thread history could not be imported.")
+    app.wait_for("Some history was not imported")
         .expect("remote history attempted");
+    assert!(app.screen().shows("1 thread could not be imported."));
     let (created, imported) = host.inspect(|p| {
         assert!(p.server.calls(IMPORT).is_empty());
         assert!(p.server.calls(CREATE).is_empty());
@@ -277,4 +288,254 @@ fn a_project_selected_on_a_disconnected_session_is_refused_before_sending() {
         .expect("session refusal");
     assert!(app.screen().shows("Welcome to T3 Code"));
     assert!(host.inspect(|p| p.server.calls(IMPORT).is_empty()));
+}
+
+#[test]
+fn a_scan_limit_is_visible_even_when_it_found_no_projects() {
+    let mut app = launch_import_with_truncated_empty_scan();
+    app.wait_for(LIMIT)
+        .expect("scan limit with zero candidates");
+    assert!(
+        !app.screen()
+            .matches("role:button[Review projects]")
+            .unwrap()
+    );
+}
+
+fn saved_picks(environment: &str) -> StorageKey {
+    StorageKey::new(
+        "welcome-import-selection",
+        Some(EnvironmentId(environment.into())),
+        "selection",
+    )
+}
+
+#[test]
+fn start_waits_for_saved_picks_when_a_scan_is_already_visible() {
+    let (mut app, host) = launch_import();
+    app.wait_for("role:button[Review projects]")
+        .expect("local scan");
+    let read = host.inspect(|p| p.server.defer_read(saved_picks("remote%machine")));
+    choose(&mut app, "Other computer");
+    review(&mut app);
+    app.wait_for("remote/repo").expect("remote scan arrived");
+    let start = "role:button[Start without an agent]";
+    assert_eq!(app.screen().enabled(start), Ok(false));
+    read.send(None).expect("picks loaded");
+    app.wait_for("1 of 1 selected").expect("default picks");
+    assert_eq!(app.screen().enabled(start), Ok(true));
+}
+
+#[test]
+fn starting_before_a_scan_arrives_preserves_saved_picks() {
+    let (mut app, host) = launch_import_with_pending_scan();
+    app.wait_for("Looking for projects in your Claude Code, Codex, and Pi history…")
+        .expect("scan is still pending");
+    let key = saved_picks("env");
+    let picks = br#"{"knownKeys":[],"keys":[],"optedOut":true}"#.to_vec();
+    host.inspect({
+        let (key, picks) = (key.clone(), picks.clone());
+        move |p| {
+            p.server
+                .platform()
+                .write(
+                    StorageArea::Ordinary,
+                    vec![t3_client::platform::StorageWrite {
+                        key,
+                        value: Some(picks),
+                    }],
+                )
+                .now_or_never()
+                .expect("ready write")
+                .expect("save choices");
+        }
+    });
+    app.wait_for("role:button[Start]").expect("ready agent");
+    app.press("role:button[Start]").expect("finish before scan");
+    app.wait_for_gone("Welcome to T3 Code", std::time::Duration::from_secs(5))
+        .expect("setup complete");
+    assert_eq!(
+        host.inspect(move |p| p
+            .server
+            .platform()
+            .get(StorageArea::Ordinary, key)
+            .now_or_never()
+            .expect("ready read")
+            .expect("read choices")),
+        Some(picks)
+    );
+}
+
+#[test]
+fn other_folders_can_be_opened_and_closed_without_changing_picks() {
+    let (mut app, _) = launch_import();
+    review(&mut app);
+    assert!(!app.screen().matches(KNOWN).unwrap());
+    app.press("role:button[Other folders]")
+        .expect("open folders");
+    app.wait_for(KNOWN).expect("folder row");
+    app.press(KNOWN).expect("pick folder");
+    app.wait_for("3 of 3 selected").expect("folder selected");
+    app.press("role:button[Other folders]")
+        .expect("close folders");
+    assert!(!app.screen().matches(KNOWN).unwrap());
+    assert!(app.screen().shows("3 of 3 selected"));
+}
+
+#[test]
+fn the_main_checkbox_is_mixed_for_a_custom_subset_only() {
+    let (mut app, _) = launch_import();
+    review(&mut app);
+    let main = "role:checkbox[Import projects and their threads]";
+    let mixed = |app: &mut Headless| {
+        app.screen()
+            .accessibility_state(main)
+            .expect("main checkbox")
+            .checked
+            == Some(nsh_core::Checked::Mixed)
+    };
+    assert!(!mixed(&mut app), "default subset");
+    app.press(r"role:checkbox[/^\/workspace\/one$/]")
+        .expect("remove one default");
+    app.wait_for("1 of 3 selected").expect("custom subset");
+    assert!(mixed(&mut app), "custom subset");
+    app.press("role:button[Select all]").expect("select all");
+    app.wait_for("3 of 3 selected").expect("all candidates");
+    assert!(!mixed(&mut app), "all");
+}
+
+#[test]
+fn a_failed_rescan_keeps_the_last_choices_importable() {
+    let (mut app, host) = launch_import_with_one_scan();
+    select_existing(&mut app);
+    host.inspect(|p| {
+        p.server.reply(
+            SCAN,
+            Err(json!({
+                "_tag":"AgentSessionScanError","operation":"read-settings","cause":"unavailable"
+            })),
+        );
+        p.client
+            .first_run()
+            .project_scans(EnvironmentId("env".into()))
+            .refresh();
+        p.server
+            .reply(IMPORT, Ok(json!({"importedCount":1,"skippedCount":0})));
+    });
+    app.wait_for("role:button[Retry]").expect("scan retry");
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|text| text.starts_with("Could not check projects again. ")
+                && text.len() > "Could not check projects again. ".len())
+    );
+    app.press("role:button[Import threads and start]")
+        .expect("use retained selection");
+    app.wait_for("Imported 1 thread").expect("import finished");
+    assert_eq!(host.inspect(|p| p.server.calls(IMPORT).len()), 1);
+}
+
+#[test]
+fn reopening_welcome_imports_new_history_for_the_same_project() {
+    let (mut app, host) = launch_import_with_history();
+    for count in [2, 5] {
+        if count == 5 {
+            host.inspect(|p| {
+                p.location
+                    .get()
+                    .expect("URL state")
+                    .request(t3_ui::state::url::UrlRequest::Replace("/welcome".into()))
+            });
+        }
+        select_existing(&mut app);
+        host.inspect(move |p| {
+            p.server.reply(
+                IMPORT,
+                Ok(json!({
+                    "importedCount":count,"skippedCount":0
+                })),
+            )
+        });
+        app.press("role:button[Import threads and start]")
+            .expect("continue");
+        app.wait_for(&format!("Imported {count} threads"))
+            .expect("new count");
+        app.wait_for_gone("Welcome to T3 Code", std::time::Duration::from_secs(5))
+            .expect("setup complete");
+    }
+    assert_eq!(host.inspect(|p| p.server.calls(IMPORT).len()), 2);
+}
+
+#[test]
+fn agent_settings_cannot_navigate_away_during_import() {
+    let (mut app, host) = launch_import();
+    select_existing(&mut app);
+    let reply =
+        host.inspect(|p| {
+            let id = EnvironmentId("env".into());
+            let store = p.client.store();
+            let snapshot = store.snapshot();
+            let env = &snapshot.environments[&id];
+            let mut config = env.config.as_deref().expect("config").clone();
+            let mut broken = config.providers.0[0].clone();
+            broken.instance_id.0 = "codex_old".into();
+            broken.display_name = Some(Some(t3_contracts::base_schemas::TrimmedNonEmptyString(
+                "Old Codex".into(),
+            )));
+            broken.compatibility_advisory = Some(serde_json::from_value(json!({
+            "status":"broken", "message":null,"recommendedVersion":null,"recommendedRange":null
+        })).expect("compatibility advisory"));
+            config.settings.provider_instances.insert(
+                broken.instance_id.clone(),
+                serde_json::from_value(json!({"driver":"codex","enabled":true}))
+                    .expect("enabled provider"),
+            );
+            config.providers.0.push(broken);
+            assert!(store.set_config(&id, env.session, config));
+            p.server.defer_reply(IMPORT)
+        });
+    let update = "role:button[Update: Old Codex]";
+    app.wait_for(update).expect("settings button");
+    assert_eq!(app.screen().enabled(update), Ok(true));
+    app.press("role:button[Import threads and start]")
+        .expect("start import");
+    app.wait_for("role:button[Importing…]")
+        .expect("import is pending");
+    assert_eq!(app.screen().enabled(update), Ok(false));
+    reply
+        .send(Ok(json!({"importedCount":1,"skippedCount":0})))
+        .expect("finish import");
+    app.wait_for("Imported 1 thread")
+        .expect("import stayed on Welcome");
+}
+
+#[test]
+fn retrying_a_failed_setup_save_keeps_the_import_picks_locked() {
+    let (mut app, host) = launch_import();
+    select_existing(&mut app);
+    let reply = host.inspect(|p| p.server.defer_reply(IMPORT));
+    app.press("role:button[Import threads and start]")
+        .expect("start import");
+    app.wait_for("role:button[Importing…]")
+        .expect("import pending");
+    host.inspect(|p| {
+        p.server
+            .defer_read(StorageKey::new(
+                "client-settings",
+                None,
+                "t3code:client-settings:v1",
+            ))
+            .send(Some(b"invalid settings record".to_vec()))
+            .expect("reject the next settings read");
+    });
+    reply
+        .send(Ok(json!({"importedCount":0,"skippedCount":1})))
+        .expect("finish import");
+    app.wait_for("Could not finish setup").expect("save failed");
+    assert_eq!(app.screen().enabled(KNOWN), Ok(false));
+    app.press("role:button[Finish setup]").expect("retry save");
+    app.wait_for_gone("Welcome to T3 Code", std::time::Duration::from_secs(5))
+        .expect("setup complete");
+    assert_eq!(host.inspect(|p| p.server.calls(IMPORT).len()), 1);
 }
