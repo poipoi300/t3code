@@ -2,7 +2,7 @@
 //! (`CodexSetupSection.tsx`, `ChatGptAccountPicker.tsx`). A screen owns one [`SignIn`], so a
 //! sign-in outlives the rows that redraw around it. It belongs to the (machine, provider) view
 //! that started it ([`SignIn::hold`]) and ends when that view goes, as unmounting the keyed
-//! `CodexSetupSection` does in TypeScript.
+//! `ManagedCodexSetup` does in TypeScript.
 
 use std::{
     cell::{Cell, RefCell},
@@ -32,7 +32,7 @@ use t3_contracts::{
 };
 
 use crate::{
-    i18n::{Value, t, tr},
+    i18n::{Text, Value, t, tr},
     runtime::{
         services::links::{LinkOpener, link_opener_here},
         tasks::TaskOwner,
@@ -41,6 +41,7 @@ use crate::{
     ui::{
         button::{ButtonContent, ButtonSize, ButtonVariant, button},
         switch::{ControlState, radio, radio_group},
+        toast::{ToastOptions, Variant, toast_manager},
     },
 };
 
@@ -58,6 +59,8 @@ pub(crate) trait Handoff {
     fn cancel_install(self: Rc<Self>, operation: TrimmedNonEmptyString) -> Outcome;
     /// Fails once a computer's session is no longer the one the sign-in started on.
     fn check(&self) -> Result<(), ClientError>;
+    /// Fails once the target's is not: all that a finished sign-in still needs.
+    fn check_target(&self) -> Result<(), ClientError>;
 }
 
 impl<P: Platform + Clone + 'static> Handoff for ChatGptHandoff<P> {
@@ -78,6 +81,9 @@ impl<P: Platform + Clone + 'static> Handoff for ChatGptHandoff<P> {
     }
     fn check(&self) -> Result<(), ClientError> {
         ChatGptHandoff::check(self)
+    }
+    fn check_target(&self) -> Result<(), ClientError> {
+        ChatGptHandoff::check_target(self)
     }
 }
 
@@ -168,9 +174,10 @@ impl SignIn {
         }
     }
 
-    /// Call where a view of `key`'s sign-in is built: a provider's settings details, an open
-    /// welcome card. The sign-in and account picker of `key` end when its last view goes,
-    /// whatever took it: another machine or provider, a closed card, a dropped connection.
+    /// Call where a view of `key`'s sign-in is built: a provider's managed account row, an
+    /// open welcome card. The sign-in and account picker of `key` end when its last view goes,
+    /// whatever took it: another machine, provider or setup mode, a closed card, a dropped
+    /// connection.
     pub(crate) fn hold(self: &Rc<Self>, key: Key) {
         self.views.borrow_mut().push(key.clone());
         let this = self.clone();
@@ -208,10 +215,15 @@ impl SignIn {
                 self.attempt.take();
             } else if let Some(attempt) = attempt
                 && !attempt.lost
-                && let Err(error) = attempt.handoff.check()
             {
+                let pending = match attempt.transfer {
+                    Some(_) => attempt.handoff.check_target(),
+                    None => attempt.handoff.check(),
+                };
                 // A machine that drops takes its view along: say why the sign-in ended.
-                notify(&error);
+                if let Err(error) = pending {
+                    notify(&error);
+                }
             }
         }
         self.reset();
@@ -309,9 +321,17 @@ impl SignIn {
         self.stage.set(Stage::Linking);
         let linked = handoff.link(transfer).await;
         if self.serial.get() != serial {
-            // The view left meanwhile: only the notices that need no row are left to give.
-            if let Err(error) = linked {
-                notify(&error);
+            // The view left meanwhile, so no row can say how it went.
+            if let Err(error) = linked
+                && !notify(&error)
+                && !matches!(error, ClientError::DeliveryUnknown)
+            {
+                toast_manager().add(ToastOptions {
+                    variant: Variant::Error,
+                    title: Text::client_key("Could not link the ChatGPT account"),
+                    description: Some(Text::content(error.to_string())),
+                    ..Default::default()
+                });
             }
             return;
         }

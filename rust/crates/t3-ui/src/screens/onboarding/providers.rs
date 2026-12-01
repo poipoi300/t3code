@@ -452,9 +452,14 @@ fn codex_card<P: Platform + Clone + 'static>(
     let can_manage = s.client.first_run().can_manage(&s.id);
     let can_operate = s.client.terminals().can_operate(&s.id);
     let mut body = view();
-    // The open card is the view of its provider's ChatGPT sign-in. As TS, a provider being
+    // The open card is the view of its provider's ChatGPT sign-in while it signs in through
+    // this computer: without that route it draws no controls for one. As TS, a provider being
     // checked keeps it open.
     if let (Some(cfg), Some(card)) = (cfg, &card)
+        && matches!(
+            s.chatgpt_route.get_untracked(),
+            ChatGptSignInRoute::Handoff(_)
+        )
         && logic::codex_card_provider(
             Some(&cfg.providers.0),
             Some(&card.0),

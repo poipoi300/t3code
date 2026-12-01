@@ -50,9 +50,20 @@ const INSTALL_CANCEL: &str = "provider.install.cancel";
 const AUTH_FOLLOW: &str = "provider.auth.subscribe";
 const AUTH_START: &str = "provider.auth.start";
 const REFRESH: &str = "server.refreshProviders";
+const UPDATE_SETTINGS: &str = "server.updateSettings";
 const STALE: &str = "Connection or selection changed. Review and try again.";
 const LOST: &str = "Connection lost. The change may not have applied.";
 const SIGN_IN_PAGE: &str = "https://auth.openai.test/authorize";
+const REFUSED: &str = "The destination refused this connection.";
+const NOT_LINKED_TOAST: &str = "Could not link the ChatGPT account";
+const NO_ROUTE: &str = "ChatGPT sign-in is unavailable on this remote connection.";
+/// What can take the managed account row from a provider that stays selected.
+const ROW_GOES: [(&str, &str); 4] = [
+    ("ctrl+shift+p", "provider reset"),
+    ("ctrl+shift+o", "switched to the existing CLI"),
+    ("ctrl+shift+q", "sign-in capability lost"),
+    ("ctrl+shift+r", "management permission lost"),
+];
 
 #[derive(Clone, Default)]
 struct Dump {
@@ -176,6 +187,7 @@ fn environment(id: &str, origin: &str, label: &str, spawner: &Spawner) -> FakeEn
         (INSTALL_CANCEL, TestCallKind::Unary),
         (AUTH_START, TestCallKind::Unary),
         (REFRESH, TestCallKind::Unary),
+        (UPDATE_SETTINGS, TestCallKind::Unary),
     ] {
         server.register(method, kind);
     }
@@ -231,6 +243,13 @@ fn Handoff(props: Fixture) -> impl IntoElement {
             server.stream_snapshot(AUTH_FOLLOW, vec![auth_state("idle", methods.clone())]);
             server.reply(REFRESH, Ok(json!({"providers":[]})));
             server.reply(RECONNECT_PROFILE, Ok(Value::Null));
+            server.reply(
+                UPDATE_SETTINGS,
+                Ok(
+                    serde_json::to_value(t3_contracts::settings::ServerSettings::default())
+                        .expect("settings"),
+                ),
+            );
         }
     }
     for _ in 0..4 {
@@ -434,6 +453,81 @@ fn Handoff(props: Fixture) -> impl IntoElement {
             })));
         }
     });
+    // The target's own config or session changes under the selected provider.
+    for (chord, change) in [
+        ("ctrl+shift+p", "reset"),
+        ("ctrl+shift+o", "existing"),
+        ("ctrl+shift+q", "capability"),
+        ("ctrl+shift+r", "permission"),
+    ] {
+        let (store, client) = (store.clone(), client.clone());
+        on_key(chord, move |_| {
+            let id = EnvironmentId(TARGET.into());
+            let snapshot = store.snapshot();
+            let environment = &snapshot.environments[&id];
+            let mut config = environment.config.as_deref().expect("config").clone();
+            let codex = t3_contracts::provider_instance::ProviderInstanceId("codex".into());
+            match change {
+                "reset" => {
+                    config.settings.provider_instances.remove(&codex);
+                    config.providers.0[0].setup = None;
+                }
+                "existing" => {
+                    config
+                        .settings
+                        .provider_instances
+                        .get_mut(&codex)
+                        .expect("codex")
+                        .config = Some(json!({"setupMode":"existing"}));
+                }
+                "capability" => {
+                    config.providers.0[0]
+                        .setup
+                        .as_mut()
+                        .and_then(Option::as_mut)
+                        .expect("setup")
+                        .can_authenticate = false;
+                }
+                _ => {
+                    client
+                        .client(&id)
+                        .and_then(|client| client.session())
+                        .expect("connected target")
+                        .update_grants(t3_client::permissions::SessionGrants {
+                            scopes: ["orchestration:read".into(), "settings:write".into()].into(),
+                            valid: true,
+                        });
+                    // Grants alone redraw nothing; a config frame follows them.
+                    config.providers.0[0].checked_at.0 = "2026-11-22T00:00:00.000Z".into();
+                }
+            }
+            assert!(store.set_config(&id, environment.session, config));
+        });
+    }
+    // This computer reconnects, and its new socket is held until the second chord.
+    let primary_back = Rc::new(RefCell::new(None));
+    {
+        let (primary, back) = (primary.clone(), primary_back.clone());
+        let (runtime, spawn) = (client.clone(), spawner.clone());
+        on_key("ctrl+shift+s", move |_| {
+            back.borrow_mut().replace(primary.defer_socket());
+            let runtime = runtime.clone();
+            spawn(
+                async move {
+                    runtime
+                        .reconnect(&EnvironmentId(PRIMARY.into()))
+                        .await
+                        .expect("reconnect");
+                }
+                .boxed_local(),
+            );
+        });
+    }
+    on_key("ctrl+shift+t", move |_| {
+        if let Some(back) = primary_back.borrow_mut().take() {
+            let _ = back.send(());
+        }
+    });
     let probe = props.probe;
     {
         let (primary, target, streams) = (primary.clone(), target.clone(), streams.clone());
@@ -447,6 +541,7 @@ fn Handoff(props: Fixture) -> impl IntoElement {
                 INSTALL_CANCEL,
                 AUTH_START,
                 REFRESH,
+                UPDATE_SETTINGS,
             ];
             let dropped = streams
                 .borrow()
@@ -1058,11 +1153,147 @@ fn an_old_import_reply_leaves_a_newer_sign_in_alone() {
     app.press("role:button[Select Work Codex]");
     app.waiting();
     app.key("ctrl+shift+h");
-    app.key("ctrl+shift+u");
+    app.wait(NOT_LINKED_TOAST);
     app.wait("role:button[Open sign-in page]");
-    assert!(!app.shows("The destination refused this connection."));
+    app.wait("Finish signing in in your browser.");
     assert_eq!(
         app.app.screen().count("role:button[Retry connection]"),
         Ok(0)
     );
+}
+
+#[test]
+fn an_import_refused_after_its_row_was_left_is_still_reported() {
+    let mut app = App::settings("two-instances");
+    app.waiting();
+    app.key("ctrl+shift+b");
+    app.wait("role:button[Finishing sign-in...]");
+    app.press("role:button[Select Work Codex]");
+    app.wait("role:button[Continue with ChatGPT]");
+    assert!(!app.shows(REFUSED));
+    app.key("ctrl+shift+h");
+    app.wait(NOT_LINKED_TOAST);
+    app.wait(REFUSED);
+    app.assert_no_secret();
+}
+
+#[test]
+fn a_reply_lost_after_its_row_was_left_gets_one_notice() {
+    let mut app = App::settings("two-instances");
+    app.waiting();
+    app.key("ctrl+shift+b");
+    app.wait("role:button[Finishing sign-in...]");
+    app.press("role:button[Select Work Codex]");
+    app.wait("role:button[Continue with ChatGPT]");
+    app.key("ctrl+shift+d");
+    app.wait("Target reconnected");
+    app.wait(LOST);
+    assert!(!app.shows(NOT_LINKED_TOAST), "one notice for one cause");
+}
+
+#[test]
+fn leaving_a_retry_after_this_computer_reconnected_is_no_stale_session() {
+    let mut app = App::settings("two-instances");
+    app.waiting();
+    app.key("ctrl+shift+b");
+    app.wait("role:button[Finishing sign-in...]");
+    app.key("ctrl+shift+h");
+    app.wait("role:button[Retry connection]");
+    app.key("ctrl+shift+e");
+    app.wait("Primary reconnected");
+    // This computer's part is over, so the retry is still on offer.
+    app.wait("role:button[Retry connection]");
+    app.press("role:button[Select Work Codex]");
+    app.wait("role:button[Continue with ChatGPT]");
+    let _ = app.dump();
+    assert!(!app.shows(STALE));
+}
+
+/// Applies a change that takes the account row, then lets this computer finish the sign-in.
+fn take_the_row(app: &mut App, chord: &str, why: &str) {
+    app.key(chord);
+    let dump = app.dump();
+    assert_eq!(dump.handoffs_dropped, [true], "{why}");
+    assert_eq!(
+        app.app.screen().count("role:button[Cancel]"),
+        Ok(0),
+        "{why}"
+    );
+    app.key("ctrl+shift+a");
+    app.key("ctrl+shift+b");
+    let dump = app.dump();
+    assert!(dump.opened.is_empty(), "{why}: {:?}", dump.opened);
+    assert!(dump.target[IMPORT].is_empty(), "{why}");
+    assert!(!app.shows(STALE), "{why}: nothing was replaced");
+}
+
+#[test]
+fn resetting_the_provider_ends_the_sign_in() {
+    let mut app = App::settings("");
+    app.press("role:button[Continue with ChatGPT]");
+    app.wait("role:button[Signing in...]");
+    assert_eq!(app.dump().handoffs_dropped, [false]);
+    app.press("role:button[Reset provider settings]");
+    app.press("role:button[Confirm]");
+    assert_eq!(app.dump().target[UPDATE_SETTINGS].len(), 1);
+    // The server's answer: Codex is back on its defaults.
+    take_the_row(&mut app, "ctrl+shift+p", "provider reset");
+}
+
+#[test]
+fn a_managed_row_that_goes_takes_its_sign_in_with_it() {
+    for (chord, why) in ROW_GOES {
+        let mut app = App::settings("");
+        app.press("role:button[Continue with ChatGPT]");
+        app.wait("role:button[Signing in...]");
+        assert_eq!(app.dump().handoffs_dropped, [false], "{why}");
+        take_the_row(&mut app, chord, why);
+    }
+}
+
+#[test]
+fn a_managed_row_that_goes_takes_its_account_picker_with_it() {
+    for (chord, why) in ROW_GOES {
+        let mut app = App::settings("saved");
+        app.press("role:button[Reconnect account]");
+        app.wait(PICKER);
+        app.key(chord);
+        let dump = app.dump();
+        assert!(!app.shows(PICKER), "{why}");
+        assert!(dump.primary[HANDOFF].is_empty(), "{why}");
+    }
+}
+
+#[test]
+fn onboarding_ends_the_sign_in_when_this_computer_is_no_longer_a_route() {
+    let mut app = App::welcome("welcome");
+    app.press("role:button[Continue with ChatGPT]");
+    app.wait("role:button[Cancel]");
+    app.key("ctrl+shift+b");
+    app.wait("role:button[Finishing sign-in...]");
+    app.key("ctrl+shift+h");
+    app.wait("role:button[Retry connection]");
+    app.key("ctrl+shift+s");
+    app.wait(NO_ROUTE);
+    let _ = app.dump();
+    assert!(!app.shows(STALE), "the transfer needs only the target");
+    app.key("ctrl+shift+t");
+    app.wait("role:button[/^(Continue with ChatGPT|Retry connection)$/]");
+    assert_eq!(
+        app.app.screen().count("role:button[Retry connection]"),
+        Ok(0),
+        "a sign-in that lost its card is over"
+    );
+    assert_eq!(app.dump().target[IMPORT].len(), 1);
+
+    // With a saved account the card offers no "Use existing CLI".
+    let mut app = App::mount("welcome saved");
+    app.press("role:button[Set up: Fixture Codex]");
+    app.press("role:button[Reconnect account]");
+    app.wait(PICKER);
+    app.key("ctrl+shift+s");
+    app.wait(NO_ROUTE);
+    let _ = app.dump();
+    assert!(!app.shows(PICKER));
+    assert!(app.dump().primary[HANDOFF].is_empty());
 }

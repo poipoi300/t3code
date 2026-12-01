@@ -581,10 +581,6 @@ fn environment_panel(
                         "No providers configured."
                     });
                 };
-                // These details are the view a ChatGPT sign-in of this provider belongs to.
-                page.services
-                    .chatgpt
-                    .hold((environment.id.clone(), id.clone()));
                 let row_id = id.clone();
                 let row = computed(move || {
                     rows.with(|rows| rows.iter().find(|row| row.id == row_id).cloned())
@@ -1634,6 +1630,17 @@ fn auth_row(
         })
     });
     let interaction = auth_interaction_view(account.clone());
+    // The managed account row is the view a ChatGPT sign-in of this provider belongs to, as
+    // TypeScript keys `ManagedCodexSetup` there: whatever takes the row ends the sign-in.
+    let hold = region(move || managed.get(), {
+        let (chatgpt, key) = (chatgpt.clone(), key.clone());
+        move |managed| {
+            if managed {
+                chatgpt.hold(key.clone());
+            }
+            None::<AnyElement>
+        }
+    });
     effect({
         let (chatgpt, key) = (chatgpt.clone(), key.clone());
         move || {
@@ -1790,7 +1797,11 @@ fn auth_row(
             settings_row(row).into_element()
         },
     );
-    view().child(account_row).child(interaction).into_element()
+    view()
+        .child(hold)
+        .child(account_row)
+        .child(interaction)
+        .into_element()
 }
 
 /// The idle controls of a ChatGPT account signed in through this computer.
