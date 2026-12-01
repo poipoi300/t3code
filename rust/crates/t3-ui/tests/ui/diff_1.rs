@@ -150,6 +150,8 @@ pub fn snapshot(inputs: &Inputs) -> DiffPanelSnapshot {
         can_refresh: inputs.git_preview,
         refreshing: inputs.git_preview && inputs.pending,
         comparison: None,
+        base_refs: None,
+        file_patches: None,
         resolved,
     }
 }
@@ -197,6 +199,26 @@ impl DiffPanelBackend for Fake {
         let _ = sink.unbounded_send(Rc::new(snapshot(&self.inputs.borrow())));
         self.sinks.borrow_mut().push(sink);
         stream.boxed_local()
+    }
+    fn watch_repository(&self, _: ThreadKey) -> LocalBoxStream<'static, bool> {
+        futures::stream::once(async { true }).boxed_local()
+    }
+    fn base_refs(
+        &self,
+        _: t3_client::workspace::diff_panel::BaseRefTarget,
+        _: String,
+    ) -> LocalBoxFuture<
+        'static,
+        Result<Vec<t3_client::workspace::diff_panel::BaseRefChoice>, t3_client::ClientError>,
+    > {
+        async { Ok(Vec::new()) }.boxed_local()
+    }
+    fn select_base_ref(
+        &self,
+        _: &t3_client::workspace::diff_panel::BaseRefTarget,
+        _: Option<&str>,
+    ) -> LocalBoxFuture<'static, Result<(), t3_client::ClientError>> {
+        self.done()
     }
     fn branch_commits(&self, _: &ThreadKey) -> LocalBoxStream<'static, BranchCommitsView> {
         futures::stream::empty().boxed_local()

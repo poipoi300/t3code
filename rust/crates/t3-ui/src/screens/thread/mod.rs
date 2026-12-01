@@ -26,5 +26,6 @@ pub fn screen(key: ThreadKey) -> AnyElement {
             crate::runtime::services::thread_ops::thread_header_navigation(&client, key.clone()),
         );
     }
+    crate::screens::panel::diff::restore_fresh_link(&key);
     crate::screens::panel::thread_workspace(key).into_element()
 }

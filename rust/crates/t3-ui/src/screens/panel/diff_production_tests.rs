@@ -31,6 +31,8 @@ use crate::{
 };
 
 const STATUS: &str = "subscribeVcsStatus";
+const PREVIEW: &str = "review.getDiffPreview";
+const REFS: &str = "vcs.listRefs";
 const CHECKPOINT: &str = "orchestration.getFullThreadDiff";
 const BASE: &str = "/env/thread?filter=one%20two#anchor";
 const DIFF: &str = "/env/thread?filter=one%20two&diff=true#anchor";
@@ -122,6 +124,7 @@ fn patch(added: &str) -> Value {
 struct FixtureProps {
     paths: Vec<String>,
     git_unavailable: bool,
+    git_features: bool,
 }
 
 #[component]
@@ -146,6 +149,10 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     );
     server.set_permissions(&["orchestration:read", "filesystem:read"]);
     server.register(STATUS, CallKind::Stream);
+    if props.git_features {
+        server.register(REFS, CallKind::Unary);
+        server.register(PREVIEW, CallKind::Unary);
+    }
     let git_preview = stored(None);
     let updates = if props.git_unavailable {
         for _ in 0..2 {
@@ -219,6 +226,11 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     );
     let settings = client.settings();
     let history = Rc::new(History::new(props.paths));
+    let git_refs = server.clone();
+    let ready_file = server.clone();
+    let lazy_test = server.clone();
+    let finish_file = stored(None);
+    let deep_link = history.clone();
     let entries = history.entries;
     let location = Location::parse(&history.snapshot().path);
     let route = location.route.clone();
@@ -245,6 +257,38 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                 assert_eq!(calls[0]["ignoreWhitespace"], false);
                 assert_eq!(calls[1]["ignoreWhitespace"], true);
                 assert!(server.calls(STATUS).iter().any(|call| call["cwd"] == "/workspace/worktree"));
+            }))
+            .child(control("p03-fresh-link", move || {
+                drop(deep_link.navigate(UrlRequest::Push(DIFF.into())));
+            }))
+            .child(control("p03-script-refs", move || {
+                git_refs.reply(REFS, Ok(refs(&[("worktree", None), ("release", None)])));
+                git_refs.reply(REFS, Ok(refs(&[("origin/release", Some("origin")), ("team/only", Some("team"))])));
+            }))
+            .child(control("p03-script-file-patches", move || {
+                let small = ["src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs"];
+                let files = small.into_iter().chain(["src/lazy.rs"]).map(|path| {
+                    json!({"path":path,"previousPath":null,"additions":1,"deletions":1})
+                }).collect::<Vec<_>>();
+                lazy_test.reply(PREVIEW, Ok(git_preview_answer("", true, json!(files))));
+                let patches: String = small.into_iter().map(|path| {
+                    format!("diff --git a/{path} b/{path}\n@@ -1 +1 @@\n-before_small\n+after_{path}\n")
+                }).collect();
+                for _ in small {
+                    lazy_test.reply(PREVIEW, Ok(git_preview_answer(&patches, false, Value::Null)));
+                }
+                finish_file.replace(Some(lazy_test.defer_reply(PREVIEW)));
+                lazy_test.reply(PREVIEW, Ok(git_preview_answer(
+                    "diff --git a/src/lazy.rs b/src/lazy.rs\n@@ -1 +1 @@\n-before_lazy\n+after_lazy_retry\n",
+                    false, Value::Null,
+                )));
+            }))
+            .child(control("p03-fail-file", move || {
+                let calls = ready_file.calls(PREVIEW);
+                assert_eq!(calls.last().expect("file read is in flight")["file"]["path"], "src/lazy.rs");
+                finish_file.replace(None).expect("deferred file read")
+                    .send(Ok(json!({"cwd":"/workspace/worktree","generatedAt":AT,"sources":[]})))
+                    .expect("live file read");
             }))
             .child(control("p03-back", move || { assert!(url.get().expect("mounted history").go(Direction::Back)); }))
             .child(control("p03-forward", move || { assert!(url.get().expect("mounted history").go(Direction::Forward)); }))
@@ -274,6 +318,7 @@ fn t3_app(
 
 fn control(id: &'static str, press: impl Fn() + 'static) -> impl IntoElement {
     nsh_base::button()
+        .accessibility_label(SharedString::from(id))
         .test_id(id)
         .on_press(press)
         .child(text(t("Diff")))
@@ -284,6 +329,10 @@ fn start(path: &str, git_unavailable: bool) -> Headless {
 }
 
 fn start_with_history(paths: &[&str], git_unavailable: bool) -> Headless {
+    start_with_features(paths, git_unavailable, false)
+}
+
+fn start_with_features(paths: &[&str], git_unavailable: bool, git_features: bool) -> Headless {
     let paths: Vec<_> = paths.iter().map(|path| (*path).to_owned()).collect();
     Headless::start(EngineConfig {
         ui_sets: crate::registries(),
@@ -291,6 +340,7 @@ fn start_with_history(paths: &[&str], git_unavailable: bool) -> Headless {
         ..EngineConfig::new(Root::new::<Fixture>(move || FixtureProps {
             paths: paths.clone(),
             git_unavailable,
+            git_features,
         }))
     })
     .expect("production Diff fixture")
@@ -380,7 +430,7 @@ fn open_diff() -> Headless {
 }
 
 #[test]
-fn p03_switching_threads_preserves_the_open_diff_on_a_plain_url() {
+fn p03_switching_threads_carries_the_open_diff_into_the_return_address() {
     let mut app = open_diff();
     app.wait_for("text:initial_source").expect("initial patch");
     app.press("text:Other thread").expect("switch away");
@@ -389,7 +439,141 @@ fn p03_switching_threads_preserves_the_open_diff_on_a_plain_url() {
     app.press("text:Diff history thread")
         .expect("return to the thread");
     app.wait_for(SCOPE)
-        .expect("the plain URL preserves the open Diff");
+        .expect("the thread round-trip preserves the open Diff");
+    assert_history(&mut app, 2, &[DIFF, OTHER, "/env/thread?diff=true"]);
+}
+
+#[test]
+fn p03_a_fresh_marked_link_activates_diff_over_existing_panel_state() {
+    let mut app = start(BASE, false);
+    app.wait_for("text:Diff history thread")
+        .expect("thread is available");
+    app.press("role:button[Toggle right panel]")
+        .expect("open the launcher");
+    app.press("role:button[Files]").expect("open Files");
+    app.wait_for("role:tab[Files]")
+        .expect("the thread has a Files tab");
+    app.press("text:Other thread").expect("switch away");
+    assert_history(&mut app, 1, &[BASE, OTHER]);
+    app.press("id:p03-fresh-link")
+        .expect("deliver a new marked link from the host");
+    app.wait_for(SCOPE).expect("fresh marked link selects Diff");
+    assert_history(&mut app, 2, &[BASE, OTHER, DIFF]);
+    assert_eq!(app.screen().matches("role:tab[Files]"), Ok(true));
+}
+
+#[test]
+fn p03_the_launcher_disables_diff_until_the_checkout_recovers() {
+    const DIFF_LAUNCHER: &str = "role:button[Diff]";
+    let mut app = start(BASE, false);
+    app.wait_for("text:Diff history thread")
+        .expect("thread is available");
+    app.press("role:button[Toggle right panel]")
+        .expect("open the launcher");
+    app.wait_for(DIFF_LAUNCHER)
+        .expect("the Diff launcher is registered");
+    app.press("id:p03-remove-repo")
+        .expect("the checkout becomes a regular directory");
+    app.wait_for("text:This project is not a git repository.")
+        .expect("explain the disabled launcher");
+    assert!(
+        app.screen()
+            .accessibility_state(DIFF_LAUNCHER)
+            .expect("Diff launcher")
+            .disabled
+    );
+    app.press_key("d").expect("try the launcher accelerator");
+    assert_eq!(app.screen().matches("role:tab[Diff]"), Ok(false));
+    app.press("id:p03-restore-repo")
+        .expect("restore the repository");
+    app.wait_for_gone("text:This project is not a git repository.", WAIT)
+        .expect("launcher availability updates");
+    app.press(DIFF_LAUNCHER)
+        .expect("open Diff through the recovered launcher");
+    app.wait_for(SCOPE).expect("the repository's Diff is open");
+}
+
+fn refs(rows: &[(&str, Option<&str>)]) -> Value {
+    let refs = rows.iter().map(|(name, remote)| {
+        json!({"name":name,"isRemote":remote.is_some(),"remoteName":remote,"current":*name == "worktree",
+            "isDefault":false,"worktreePath":null})
+    }).collect::<Vec<_>>();
+    json!({"totalCount":refs.len(),"refs":refs,"isRepo":true,"hasPrimaryRemote":true,"nextCursor":null})
+}
+
+fn git_preview_answer(diff: &str, truncated: bool, files: Value) -> Value {
+    let mut source = json!({"id":"branch-range","kind":"branch-range","title":"Git diff",
+        "baseRef":null,"headRef":"worktree","diff":diff,"diffHash":"hash","truncated":truncated});
+    if !files.is_null() {
+        source["files"] = files;
+    }
+    json!({"cwd":"/workspace/worktree","generatedAt":AT,"sources":[source]})
+}
+
+fn open_git_fixture() -> Headless {
+    let mut app = start_with_features(&[DIFF], false, true);
+    app.wait_for(SCOPE).expect("the checkpoint diff is open");
+    app
+}
+
+fn select_changes(app: &mut Headless) {
+    app.press(SCOPE).expect("open the diff scope menu");
+    app.press("role:menuitemradio[Changes]")
+        .expect("select Changes");
+    app.wait_for("role:button[Diff scope: Changes]")
+        .expect("the Git diff is selected");
+}
+
+#[test]
+fn p03_the_comparison_picker_selects_a_remote_ref_and_resets_to_automatic() {
+    let mut app = open_git_fixture();
+    select_changes(&mut app);
+    app.press("id:p03-script-refs")
+        .expect("script the local and remote ref results");
+    app.press("id:diff-base-ref")
+        .expect("open the comparison chooser");
+    app.wait_for("role:switch[Use remote version of release]")
+        .expect("local and origin refs form one row");
+    assert_eq!(app.screen().matches("role:button[worktree]"), Ok(false));
+    app.press("role:button[release]")
+        .expect("choose the local branch");
+    app.wait_for("role:button[Change comparison target. Currently release]")
+        .expect("local comparison is selected");
+    app.press("id:p03-script-refs")
+        .expect("script ref results for reopening");
+    app.press("id:diff-base-ref")
+        .expect("reopen the comparison chooser");
+    app.wait_for("role:switch[Use remote version of release]")
+        .expect("the remote version is available");
+    app.press("role:switch[Use remote version of release]")
+        .expect("compare with the remote branch");
+    app.wait_for("role:button[Change comparison target. Currently origin/release]")
+        .expect("remote comparison is selected");
+    app.press("role:button[Automatic]")
+        .expect("restore automatic comparison");
+    app.wait_for("role:button[Change comparison target. Currently Automatic]")
+        .expect("automatic comparison is selected");
+}
+
+#[test]
+fn p03_a_deferred_file_shows_a_loading_boundary_and_can_be_retried_in_place() {
+    let mut app = open_git_fixture();
+    app.press("id:p03-script-file-patches")
+        .expect("script a truncated repository preview");
+    select_changes(&mut app);
+    app.wait_for("text:after_src/a.rs")
+        .expect("the first batch settled");
+    app.wait_for("label:Loading diff…")
+        .expect("the file boundary is pending");
+    app.press("id:p03-fail-file").expect("fail the file read");
+    app.wait_for("role:button[Retry loading diff]")
+        .expect("the failed file offers retry");
+    app.press("role:button[Retry loading diff]")
+        .expect("retry just the failed file");
+    app.wait_for("text:after_lazy_retry")
+        .expect("the retry filled the file's patch");
+    app.wait_for_gone("role:button[Retry loading diff]", WAIT)
+        .expect("the file recovered");
 }
 
 #[test]

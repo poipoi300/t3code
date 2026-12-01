@@ -163,14 +163,19 @@ pub fn renderable_patch(patch: &Rc<str>) -> Option<RenderablePatch> {
 
 /// The displayable prefix of a server-truncated Git patch. NSH requires whole hunks.
 pub(super) fn complete_checkpoint_patch(patch: &str) -> Option<&str> {
-    let cut = patch.strip_suffix(CHECKPOINT_DIFF_TRUNCATED_MARKER)?;
+    Some(complete_patch_prefix(
+        patch.strip_suffix(CHECKPOINT_DIFF_TRUNCATED_MARKER)?,
+    ))
+}
+
+pub(super) fn complete_patch_prefix(cut: &str) -> &str {
     let line_end = cut.rfind('\n').map_or(0, |at| at + 1);
     let (lines, cut_line) = cut.split_at(line_end);
     let git_header = "diff --git ";
     if !cut_line.is_empty()
         && (git_header.starts_with(cut_line) || cut_line.starts_with(git_header))
     {
-        return Some(lines);
+        return lines;
     }
     let file_start = lines.rfind("\ndiff --git ").map_or(0, |at| at + 1);
     let file = &lines[file_start..];
@@ -181,23 +186,21 @@ pub(super) fn complete_checkpoint_patch(patch: &str) -> Option<&str> {
                 || line.starts_with("copy to ")
                 || (line.starts_with("Binary files ") && line.ends_with(" differ"))
         });
-        return Some(if metadata_only {
+        return if metadata_only {
             lines
         } else {
             &lines[..file_start]
-        });
+        };
     };
     if complete_hunk(&file[hunk_start..]) {
-        return Some(lines);
+        return lines;
     }
     let earlier_hunk = file[..hunk_start].contains("\n@@ ");
-    Some(
-        &lines[..if earlier_hunk {
-            file_start + hunk_start
-        } else {
-            file_start
-        }],
-    )
+    &lines[..if earlier_hunk {
+        file_start + hunk_start
+    } else {
+        file_start
+    }]
 }
 
 fn complete_hunk(hunk: &str) -> bool {

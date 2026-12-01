@@ -60,6 +60,11 @@ pub fn reveal_diff_file(
     else {
         return false;
     };
+    if let Some(patches) = &snapshot.file_patches
+        && patches.status(path) == Some(t3_client::workspace::diff_panel::FilePatchStatus::Waiting)
+    {
+        patches.request(path);
+    }
     runtime.0.unfold_file(snapshot, key);
     if file.collapsed {
         api.expand_file(path.to_owned());

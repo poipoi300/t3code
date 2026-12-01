@@ -9,14 +9,18 @@
 
 use std::{rc::Rc, time::Duration};
 
-use futures::{StreamExt, future::LocalBoxFuture, stream::LocalBoxStream};
+use futures::{
+    StreamExt,
+    future::{AbortHandle, Abortable, LocalBoxFuture},
+    stream::LocalBoxStream,
+};
 use nsh_base::{DiffFile, DiffInline, DiffView, DiffViewApi, DiffViewClasses};
 use nsh_core::prelude::*;
 use t3_client::{
     ClientError,
     types::ThreadKey,
     workspace::diff_panel::{
-        BranchCommitsView, DiffPanelSnapshot,
+        BaseRefChoice, BaseRefTarget, BranchCommitsView, DiffPanelSnapshot, FilePatchStatus,
         comments::{CommentAnnotation, Side},
         files::DiffLineStat,
         logic::{Banner, DiffBody, DiffLabel, LoadingLabel},
@@ -28,9 +32,10 @@ use t3_contracts::{
 };
 
 use super::{Action, PanelHost, PanelRegistration, SurfaceContext, SurfaceKind};
-use crate::i18n::{Value, t, tr};
+use crate::i18n::{Text, Value, t, tr};
 use crate::runtime::Shared;
 use crate::runtime::tasks::TaskOwner;
+use crate::state::nav::{Route, navigator};
 use crate::theme::{cn, tw};
 use crate::ui::button::{ButtonContent, ButtonSize, ButtonVariant, button};
 use crate::ui::icon::{Icon, icon_with_class};
@@ -39,9 +44,23 @@ use crate::ui::skeleton::{Shape, skeleton};
 use crate::ui::toggle::{self, GroupItem, GroupOptions};
 use crate::ui::tooltip::{TooltipOptions, tooltip, tooltip_create_handle};
 
+#[path = "diff_base_ref.rs"]
+mod base_ref;
+
 /// The client's diff panel service, bound in `runtime/services/diff.rs`.
 pub trait DiffPanelBackend {
     fn watch(&self, key: ThreadKey) -> LocalBoxStream<'static, Rc<DiffPanelSnapshot>>;
+    fn watch_repository(&self, key: ThreadKey) -> LocalBoxStream<'static, bool>;
+    fn base_refs(
+        &self,
+        target: BaseRefTarget,
+        query: String,
+    ) -> LocalBoxFuture<'static, Result<Vec<BaseRefChoice>, ClientError>>;
+    fn select_base_ref(
+        &self,
+        target: &BaseRefTarget,
+        base: Option<&str>,
+    ) -> LocalBoxFuture<'static, Result<(), ClientError>>;
     fn branch_commits(&self, key: &ThreadKey) -> LocalBoxStream<'static, BranchCommitsView>;
     fn select_scope(
         &self,
@@ -84,14 +103,81 @@ pub struct DiffPanelRuntime(pub Rc<dyn DiffPanelBackend>);
 
 /// The workspace's Diff tab (RightPanelSurfaceContent.tsx's `diff` surface).
 pub fn diff_panel_registration(runtime: DiffPanelRuntime, host: PanelHost) -> PanelRegistration {
+    let nav = navigator();
+    let target = computed(move || match nav.top() {
+        Route::Thread(key) => Some(key),
+        _ => None,
+    });
+    let repository = signal(None::<(ThreadKey, bool)>);
+    let backend = runtime.0.clone();
+    let owner = TaskOwner::here();
+    let previous = stored(None::<AbortHandle>);
+    effect(move || {
+        if let Some(previous) = previous.replace(None) {
+            previous.abort();
+        }
+        if let Some(key) = target.get() {
+            let backend = backend.clone();
+            let (abort, registration) = AbortHandle::new_pair();
+            previous.replace(Some(abort));
+            owner.spawn(async move {
+                let watch = async move {
+                    let mut status = backend.watch_repository(key.clone());
+                    while let Some(is_repo) = status.next().await {
+                        repository.set(Some((key.clone(), is_repo)));
+                    }
+                };
+                let _ = Abortable::new(watch, registration).await;
+            });
+        }
+    });
     PanelRegistration::new(
         SurfaceKind::Diff,
-        Prop::new(None),
-        move |key| host.apply(&key, Action::Open("diff".into())),
+        Prop::bind(move || {
+            repository.with(|status| {
+                status
+                    .as_ref()
+                    .filter(|(key, is_repo)| !*is_repo && target.get().as_ref() == Some(key))
+                    .map(|_| Text::from("This project is not a git repository."))
+            })
+        }),
+        move |key| {
+            if !repository.with_untracked(|status| status.as_ref() == Some(&(key.clone(), false))) {
+                host.apply(&key, Action::Open("diff".into()));
+            }
+        },
         move |context: SurfaceContext| {
             diff_panel(runtime.clone(), context.thread.clone(), context.visible).into_element()
         },
     )
+}
+
+/// Restore a newly delivered link after its target appears in the shell.
+pub(crate) fn restore_fresh_link(key: &ThreadKey) {
+    let Some(urls) = use_context::<crate::state::url::UrlState>() else {
+        return;
+    };
+    let host = super::workspace_panel_host();
+    let shell = crate::runtime::rt().store.shell(key.environment.clone());
+    let key = key.clone();
+    effect(move || {
+        if urls.fresh_diff.with(|target| target.as_ref() == Some(&key))
+            && shell.with(|shell| {
+                shell
+                    .as_ref()
+                    .is_some_and(|shell| shell.threads.iter().any(|thread| thread.id == key.thread))
+            })
+        {
+            urls.fresh_diff.set(None);
+            if !host.diff_open(&key) {
+                host.apply_panel(&key, Action::Open("diff".into()));
+            }
+        }
+    });
+}
+
+pub(crate) fn active_for_route(key: &ThreadKey, host: PanelHost) -> bool {
+    host.diff_open(key)
 }
 
 /// Saved preferences report their own failures through the client's error state; a failed
@@ -335,10 +421,7 @@ fn diff_panel_header(
                             .app_class(tw("shrink-0 font-mono text-xs text-muted-foreground"))
                     })
                 }))
-                .child(dynamic(move || {
-                    let comparison = snapshot.with(|s| s.as_ref().and_then(|s| s.comparison.clone()));
-                    comparison.map(|(head, base)| comparison_refs(head, base))
-                })),
+                .child(base_ref::comparison_refs(runtime, snapshot)),
         )
         .child(
             view()
@@ -571,31 +654,6 @@ fn diff_panel_header(
                     })
                 })),
         )
-}
-
-/// The comparison refs beside the scope menu. Changing the target (the TSX's Combobox over
-/// `vcs.listRefs`) is not built yet; the target shows as text.
-fn comparison_refs(head: String, base: Option<String>) -> impl IntoElement {
-    let base = base.unwrap_or_else(|| t("Automatic"));
-    view()
-        .accessible(true)
-        .label(SharedString::from(tr(
-            "Comparing {head} against {base}",
-            &[
-                ("head", Value::Text(head.clone())),
-                ("base", Value::Text(base.clone())),
-            ],
-        )))
-        .app_class(tw(
-            "flex flex-row min-w-0 max-w-full items-center gap-2 overflow-hidden text-xs text-muted-foreground",
-        ))
-        .child(
-            view()
-                .app_class(tw("flex flex-row min-w-12 items-center gap-2 overflow-hidden"))
-                .child(text(head).app_class(tw("min-w-0 max-w-48 truncate")))
-                .child(icon_with_class(Icon::ArrowRight, "size-3.5 shrink-0 opacity-70")),
-        )
-        .child(text(base).app_class(tw("min-w-0 max-w-48 truncate")))
 }
 
 fn diff_scope_menu(
@@ -1153,6 +1211,20 @@ fn diff_files(
         })
     });
     let shown = computed(move || snapshot.with(|s| s.as_ref().map(|s| s.shown_files.clone())));
+    let loading_boundary = computed(move || {
+        snapshot.with(|s| {
+            let s = s.as_ref()?;
+            let patches = s.file_patches.as_ref()?;
+            let next = patches.boundary()?;
+            // Hidden test files still count toward a batch. Place its boundary at the
+            // first visible pending header so filtering cannot stop further loads.
+            let (_, visible) = s
+                .shown_files
+                .iter()
+                .find(|(_, path)| patches.status(path) == Some(FilePatchStatus::Waiting))?;
+            Some((visible.clone(), next.to_owned()))
+        })
+    });
     let collapsed = computed(move || snapshot.with(|s| s.as_ref().map(|s| s.collapsed.clone())));
     let requested = computed(move || {
         snapshot.with(|s| {
@@ -1266,7 +1338,13 @@ fn diff_files(
                         )
                     })
                     .render_file_header(move |file: &DiffFile| {
-                        diff_file_header(header_runtime.clone(), snapshot, diff, file.clone())
+                        lazy_file_header(
+                            header_runtime.clone(),
+                            snapshot,
+                            diff,
+                            file.clone(),
+                            loading_boundary,
+                        )
                     })
                     .on_stats_change(move |_: &nsh_base::DiffStats| {
                         stats_changed.update(|n| *n += 1)
@@ -1280,6 +1358,84 @@ fn diff_files(
             open.then(|| {
                 super::diff_tree::diff_file_tree_pane(tree_runtime.clone(), snapshot, diff)
             })
+        }))
+}
+
+/// NSH only instantiates these headers for rows in and near the viewport.
+fn lazy_file_header(
+    runtime: DiffPanelRuntime,
+    snapshot: Signal<Option<Shared<DiffPanelSnapshot>>>,
+    diff: ComponentRef<DiffView>,
+    file: DiffFile,
+    boundary: Memo<Option<(String, String)>>,
+) -> impl IntoElement {
+    let path = stored(file.path.to_string());
+    let status =
+        computed(move || snapshot.with(|s| s.as_ref()?.file_patches.as_ref()?.status(&path.get())));
+    let next = computed(move || {
+        boundary.with(|boundary| {
+            boundary
+                .as_ref()
+                .filter(|(visible, _)| visible == &path.get())
+                .map(|(_, next)| next.clone())
+        })
+    });
+    effect(move || {
+        if let Some(next) = next.get()
+            && let Some(s) = snapshot.get_untracked()
+            && let Some(patches) = &s.file_patches
+        {
+            patches.load_next(&next);
+        }
+    });
+    view()
+        .size_full()
+        .flex_row()
+        .child(dynamic(move || {
+            if matches!(
+                status.get(),
+                Some(FilePatchStatus::Waiting | FilePatchStatus::Loading)
+            ) {
+                return view()
+                    .label(t("Loading diff…"))
+                    .accessible(true)
+                    .app_class(tw("flex size-full flex-row items-center gap-2 px-3"))
+                    .child(skeleton(Shape::Pill, relative(0.48), px(10.0)))
+                    .into_element();
+            }
+            diff_file_header(runtime.clone(), snapshot, diff, file.clone()).into_element()
+        }))
+        .child(dynamic(move || match status.get() {
+            Some(FilePatchStatus::Failed) => Some(
+                button(
+                    ButtonContent::Icon {
+                        icon: Icon::RefreshCw,
+                        label: t("Retry loading diff"),
+                    },
+                    ButtonVariant::GhostMuted,
+                    ButtonSize::IconXs,
+                    || false,
+                    move || {
+                        if let Some(s) = snapshot.get_untracked()
+                            && let Some(patches) = &s.file_patches
+                        {
+                            patches.retry(&path.get());
+                        }
+                    },
+                )
+                .into_element(),
+            ),
+            Some(FilePatchStatus::Truncated) => Some(
+                with_tooltip(
+                    || t("This file is too large to show in full. Counts include all changes."),
+                    view()
+                        .accessible(true)
+                        .label(t("Partial diff preview"))
+                        .child(icon_with_class(Icon::Info, "size-3 text-muted-foreground")),
+                )
+                .into_element(),
+            ),
+            _ => None,
         }))
 }
 
@@ -1301,6 +1457,21 @@ fn diff_file_header(
                 .map(|(k, _)| k.clone())
         })
     });
+    let stat = snapshot
+        .with_untracked(|s| {
+            let s = s.as_ref()?;
+            let shown = s.shown.as_ref()?;
+            let index = *shown.indices.get(file.index as usize)?;
+            let file = shown.files.files.get(index)?;
+            Some(DiffLineStat {
+                additions: file.additions,
+                deletions: file.deletions,
+            })
+        })
+        .unwrap_or(DiffLineStat {
+            additions: u64::from(file.added),
+            deletions: u64::from(file.deleted),
+        });
     let collapsed = file.collapsed;
     let toggle_key = key.clone();
     let toggle = move || {
@@ -1368,10 +1539,7 @@ fn diff_file_header(
             view()
                 .app_class(tw("ml-auto flex flex-row shrink-0"))
                 .child(diff_stat_label(
-                    DiffLineStat {
-                        additions: u64::from(file.added),
-                        deletions: u64::from(file.deleted),
-                    },
+                    stat,
                     "",
                 )),
         )

@@ -5,9 +5,9 @@
 mod support {
     pub mod fake_server;
 }
-use futures::{StreamExt, channel::mpsc, stream::LocalBoxStream};
+use futures::{FutureExt, StreamExt, channel::mpsc, stream::LocalBoxStream};
 use serde_json::json;
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 use support::fake_server::*;
 use t3_client::{
     ClientStore,
@@ -17,7 +17,7 @@ use t3_client::{
     types::ThreadKey,
     view_logic::shell::diff_state::Selection,
     workspace::diff_panel::{
-        DiffPanelSnapshot,
+        DiffPanelSnapshot, FilePatchStatus,
         comments::Side,
         logic::{DiffBody, DiffLabel},
     },
@@ -521,6 +521,405 @@ fn bounded_history_preserves_the_saved_selection_for_an_unloaded_turn() {
     assert_eq!(restored.selection(&key()), selection);
 }
 
+const PREVIEW: &str = "review.getDiffPreview";
+const REFS: &str = "vcs.listRefs";
+
+fn repository(h: &mut Harness) -> ClientRuntime<TestPlatform> {
+    h.server().state.borrow_mut().extra_methods.extend([
+        (PREVIEW, t3_rpc::CallKind::Unary),
+        (REFS, t3_rpc::CallKind::Unary),
+    ]);
+    let client = paired(h);
+    grant_repository_reads(&client);
+    client
+}
+
+fn grant_repository_reads(client: &ClientRuntime<TestPlatform>) {
+    client
+        .client(&key().environment)
+        .unwrap()
+        .session()
+        .unwrap()
+        .update_grants(SessionGrants {
+            valid: true,
+            scopes: ["orchestration:read".into(), "filesystem:read".into()].into(),
+        });
+}
+
+fn repo_preview(patch: &str) -> serde_json::Value {
+    json!({"cwd":"/workspace/root","generatedAt":NOW,"sources":[{
+        "id":"branch-range","kind":"branch-range","title":"Git diff","baseRef":"origin/main",
+        "headRef":"feature","diff":patch,"diffHash":"hash","truncated":false
+    }]})
+}
+
+fn wire_calls(h: &Harness, method: &str) -> Vec<serde_json::Value> {
+    h.server()
+        .state
+        .borrow()
+        .rpc_calls
+        .iter()
+        .filter(|(tag, _)| tag == method)
+        .map(|(_, payload)| payload.clone())
+        .collect()
+}
+
+fn ref_row(name: &str, remote: Option<&str>) -> serde_json::Value {
+    json!({"name":name,"isRemote":remote.is_some(),"remoteName":remote,"current":name == "feature",
+        "isDefault":name == "main","worktreePath":null})
+}
+
+fn ref_result(refs: Vec<serde_json::Value>) -> serde_json::Value {
+    json!({"totalCount":refs.len(),"refs":refs,"isRepo":true,"hasPrimaryRemote":true,"nextCursor":null})
+}
+
+#[test]
+fn comparison_refs_pair_origin_and_the_selected_base_survives_scope_and_reload() {
+    let mut h = Harness::new("env");
+    let client = repository(&mut h);
+    let service = client.diff_panel();
+    script(&h, PREVIEW, Ok(repo_preview(PATCH)));
+    let (snapshot, mut watch) = until(&mut h, service.watch(key()), |s| s.shown_patch.is_some());
+    let target = snapshot.base_refs.clone().unwrap();
+
+    script(
+        &h,
+        REFS,
+        Ok(ref_result(vec![
+            ref_row("feature", None),
+            ref_row("main", None),
+        ])),
+    );
+    script(
+        &h,
+        REFS,
+        Ok(ref_result(vec![
+            ref_row("team/main", Some("team")),
+            ref_row("origin/main", Some("origin")),
+            ref_row("origin/other", Some("origin")),
+        ])),
+    );
+    let choices = h
+        .run(service.base_refs(target.clone(), " MAIN ".into()))
+        .unwrap();
+    let calls = wire_calls(&h, REFS);
+    assert_eq!(
+        calls
+            .iter()
+            .map(|call| call["refKind"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["local", "remote"]
+    );
+    for call in &calls {
+        assert_eq!(call["query"], "MAIN");
+        assert_eq!(call["cwd"], "/workspace/root");
+        assert_eq!(call["limit"], 100);
+        assert_eq!(call["includeMatchingRemoteRefs"], true);
+    }
+    assert_eq!(choices.len(), 2);
+    assert_eq!(choices[0].local.as_deref(), Some("main"));
+    assert_eq!(choices[0].remote.as_deref(), Some("origin/main"));
+    assert_eq!(choices[1].local, None);
+    assert_eq!(choices[1].remote.as_deref(), Some("team/main"));
+
+    let remote = choices[0].remote.as_deref().unwrap();
+    h.run(service.select_comparison_base(&target, Some(remote)))
+        .unwrap();
+    script(&h, PREVIEW, Ok(repo_preview(PATCH)));
+    let (_, next) = until(&mut h, watch, |s| {
+        s.shown_patch.is_some() && s.resolved.base_ref.is_some()
+    });
+    watch = next;
+    let calls = wire_calls(&h, PREVIEW);
+    assert_eq!(calls.last().unwrap()["baseRef"], remote);
+    let restored = ClientRuntime::new(
+        h.platform.clone(),
+        ClientStore::default(),
+        OrchestrationV2CreationSource::Web,
+        h.spawner(),
+    )
+    .diff_panel();
+    let (_, _) = until(&mut h, restored.watch(key()), |_| true);
+    assert_eq!(
+        restored.selection(&key()),
+        Selection::Branch {
+            base_ref: Some(remote.into())
+        }
+    );
+    h.run(service.select_scope(&key(), "unstaged")).unwrap();
+    h.run(service.select_scope(&key(), "commit:123")).unwrap();
+    assert_eq!(
+        service.selection(&key()),
+        Selection::Commit {
+            sha: "123".into(),
+            base_ref: Some(remote.into())
+        }
+    );
+    h.run(service.select_scope(&key(), "branch")).unwrap();
+
+    assert_eq!(
+        service.selection(&key()),
+        Selection::Branch {
+            base_ref: Some(remote.into())
+        }
+    );
+    h.run(service.select_comparison_base(&target, None))
+        .unwrap();
+    assert_eq!(
+        service.selection(&key()),
+        Selection::Branch { base_ref: None }
+    );
+    drop(watch);
+}
+
+#[test]
+fn a_replaced_session_refuses_an_old_comparison_target() {
+    let mut h = Harness::new("env");
+    let client = repository(&mut h);
+    let service = client.diff_panel();
+    script(&h, PREVIEW, Ok(repo_preview(PATCH)));
+    let (snapshot, _watch) = until(&mut h, service.watch(key()), |s| s.shown_patch.is_some());
+    let target = snapshot.base_refs.clone().unwrap();
+    let read = service.base_refs(target.clone(), String::new());
+
+    h.server().hang_up();
+    h.settle();
+    h.advance(10_000);
+    grant_repository_reads(&client);
+
+    assert!(matches!(
+        h.run(read),
+        Err(t3_client::ClientError::Cancelled)
+    ));
+    assert!(matches!(
+        h.run(service.select_comparison_base(&target, Some("other"))),
+        Err(t3_client::ClientError::Cancelled)
+    ));
+    assert!(wire_calls(&h, REFS).is_empty());
+    assert_eq!(service.selection(&key()), Selection::default());
+}
+
+fn file_stat(path: &str, previous: Option<&str>) -> serde_json::Value {
+    json!({"path":path,"previousPath":previous,"additions":1,"deletions":1})
+}
+
+fn repository_file_preview() -> serde_json::Value {
+    let mut preview = repo_preview("");
+    preview["sources"][0]["truncated"] = json!(true);
+    preview["sources"][0]["files"] = json!([
+        file_stat("a.rs", None),
+        file_stat("b.rs", None),
+        file_stat("c.rs", None),
+        file_stat("d.rs", None),
+        file_stat("e.rs", Some("old.rs")),
+        file_stat("f.rs", None)
+    ]);
+    preview
+}
+
+fn file_patch(old: &str, new: &str, line: &str) -> serde_json::Value {
+    let metadata = if old != new {
+        format!("similarity index 80%\nrename from {old}\nrename to {new}\n")
+    } else {
+        String::new()
+    };
+    repo_preview(&format!(
+        "diff --git a/{old} b/{new}\n{metadata}--- a/{old}\n+++ b/{new}\n@@ -1 +1 @@\n-before\n+{line}\n"
+    ))
+}
+
+fn script_file_patches(
+    h: &Harness,
+    answers: impl IntoIterator<Item = (&'static str, serde_json::Value)>,
+) {
+    let answers = RefCell::new(answers.into_iter().collect::<BTreeMap<_, _>>());
+    let server = Rc::downgrade(&h.platform.server);
+    h.server().state.borrow_mut().extra_rpc = Some(Rc::new(move |request| {
+        if request.tag != PREVIEW {
+            return None;
+        }
+        let path = request.payload["file"]["path"].as_str()?;
+        let answer = answers.borrow_mut().remove(path)?;
+        server
+            .upgrade()?
+            .state
+            .borrow_mut()
+            .rpc_calls
+            .push((request.tag.clone(), request.payload.clone()));
+        Some(t3_rpc::HandlerOutput::Unary(
+            async move { t3_rpc::Exit::success(answer) }.boxed_local(),
+        ))
+    }));
+}
+
+#[test]
+fn truncated_repository_previews_read_four_patches_then_load_demanded_files_and_retry_errors() {
+    let mut h = Harness::new("env");
+    let client = repository(&mut h);
+    let service = client.diff_panel();
+    script(&h, PREVIEW, Ok(repository_file_preview()));
+    let mut truncated = file_patch("c.rs", "c.rs", "partial-file");
+    let source = &mut truncated["sources"][0];
+    source["truncated"] = json!(true);
+    source["diff"] = json!(format!(
+        "{}@@ -3 +3 @@\n-cut",
+        source["diff"].as_str().unwrap()
+    ));
+    script_file_patches(
+        &h,
+        [
+            ("a.rs", file_patch("a.rs", "a.rs", "first-file")),
+            (
+                "b.rs",
+                json!({"cwd":"/workspace/root","generatedAt":NOW,"sources":[]}),
+            ),
+            ("c.rs", truncated),
+            ("d.rs", file_patch("d.rs", "d.rs", "fourth-file")),
+        ],
+    );
+    let (snapshot, watch) = until(&mut h, service.watch(key()), |s| {
+        s.file_patches.as_ref().is_some_and(|files| {
+            ["a.rs", "b.rs", "c.rs", "d.rs"].iter().all(|path| {
+                matches!(
+                    files.status(path),
+                    Some(
+                        FilePatchStatus::Ready
+                            | FilePatchStatus::Truncated
+                            | FilePatchStatus::Failed
+                    )
+                )
+            })
+        })
+    });
+    let files = snapshot.file_patches.as_ref().unwrap();
+    assert_eq!(files.status("b.rs"), Some(FilePatchStatus::Failed));
+    assert_eq!(files.status("c.rs"), Some(FilePatchStatus::Truncated));
+    assert_eq!(files.status("e.rs"), Some(FilePatchStatus::Waiting));
+    assert_eq!(files.status("f.rs"), Some(FilePatchStatus::Waiting));
+    let patch = snapshot.shown_patch.as_deref().unwrap();
+    assert!(patch.contains("+first-file") && patch.contains("+partial-file"));
+    assert!(!patch.contains("-cut"));
+    assert_eq!(snapshot.view.stat.unwrap().additions, 6);
+    assert!(snapshot.view.banners.is_empty());
+    assert_eq!(wire_calls(&h, PREVIEW).len(), 5);
+
+    script(
+        &h,
+        PREVIEW,
+        Ok(file_patch("old.rs", "e.rs", "revealed-file")),
+    );
+    files.request("e.rs");
+    let (snapshot, watch) = until(&mut h, watch, |s| {
+        s.shown_patch
+            .as_deref()
+            .is_some_and(|patch| patch.contains("+revealed-file"))
+    });
+    let calls = wire_calls(&h, PREVIEW);
+    let request = &calls[5];
+    assert_eq!(
+        request["file"],
+        json!({"path":"e.rs","previousPath":"old.rs","sourceKind":"branch-range"})
+    );
+    assert_eq!(request["cwd"], "/workspace/root");
+    assert_eq!(request["baseRef"], "origin/main");
+
+    script(&h, PREVIEW, Ok(file_patch("b.rs", "b.rs", "retry-worked")));
+    snapshot.file_patches.as_ref().unwrap().retry("b.rs");
+    let (snapshot, watch) = until(&mut h, watch, |s| {
+        s.shown_patch
+            .as_deref()
+            .is_some_and(|patch| patch.contains("+retry-worked"))
+    });
+    assert_eq!(
+        snapshot.file_patches.as_ref().unwrap().status("b.rs"),
+        Some(FilePatchStatus::Ready)
+    );
+    assert_eq!(wire_calls(&h, PREVIEW).len(), 7);
+    let files = snapshot.file_patches.as_ref().unwrap();
+    assert_eq!(files.boundary(), Some("f.rs"));
+    script(&h, PREVIEW, Ok(file_patch("f.rs", "f.rs", "at-boundary")));
+    files.load_next("f.rs");
+    let (snapshot, _watch) = until(&mut h, watch, |s| {
+        s.shown_patch
+            .as_deref()
+            .is_some_and(|patch| patch.contains("+at-boundary"))
+    });
+    assert_eq!(snapshot.file_patches.as_ref().unwrap().boundary(), None);
+}
+
+#[test]
+fn deferred_working_tree_and_commit_files_use_the_preview_sources() {
+    for (scope, kind, base, commit) in [
+        ("unstaged", "working-tree", "HEAD", None),
+        ("commit:abc123", "commit", "topic", Some("abc123def456")),
+    ] {
+        let mut h = Harness::new("env");
+        let service = repository(&mut h).diff_panel();
+        h.run(service.select_base_ref(&key(), Some("topic")))
+            .unwrap();
+        h.run(service.select_scope(&key(), scope)).unwrap();
+        let mut preview = repo_preview("");
+        let source = &mut preview["sources"][0];
+        source["kind"] = json!(kind);
+        source["id"] = json!(commit.unwrap_or(kind));
+        source["baseRef"] = json!(if commit.is_some() { "parent" } else { base });
+        source["patchesDeferred"] = json!(true);
+        source["files"] = json!([file_stat("a.rs", None)]);
+        script(&h, PREVIEW, Ok(preview));
+        let mut patch = file_patch("a.rs", "a.rs", "file-from-source");
+        patch["sources"][0]["kind"] = json!(kind);
+        script(&h, PREVIEW, Ok(patch));
+
+        let (snapshot, _watch) = until(&mut h, service.watch(key()), |s| {
+            s.shown_patch
+                .as_deref()
+                .is_some_and(|p| p.contains("+file-from-source"))
+        });
+        assert!(snapshot.view.banners.is_empty());
+        let calls = wire_calls(&h, PREVIEW);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1]["file"]["sourceKind"], kind);
+        assert_eq!(calls[1]["commitSha"], json!(commit));
+        assert_eq!(calls[1]["baseRef"], base);
+    }
+}
+
+#[test]
+fn stale_file_demand_does_not_replay_on_the_replacement_connection() {
+    let mut h = Harness::new("env");
+    let client = repository(&mut h);
+    let service = client.diff_panel();
+    script(&h, PREVIEW, Ok(repository_file_preview()));
+    script_file_patches(
+        &h,
+        ["a.rs", "b.rs", "c.rs", "d.rs"].map(|path| (path, file_patch(path, path, "old-session"))),
+    );
+    let (snapshot, watch) = until(&mut h, service.watch(key()), |s| {
+        s.file_patches
+            .as_ref()
+            .is_some_and(|files| files.status("d.rs") == Some(FilePatchStatus::Ready))
+    });
+    let stale = snapshot.file_patches.clone().unwrap();
+    h.server().hang_up();
+    h.settle();
+    h.advance(10_000);
+    grant_repository_reads(&client);
+
+    assert!(!stale.request("f.rs"), "the old tree reveal is refused");
+    assert!(!stale.load_next("e.rs"), "the old viewport load is refused");
+    assert!(!stale.retry("a.rs"), "an old retry is refused");
+    script(&h, PREVIEW, Ok(repo_preview(PATCH)));
+    let (snapshot, _watch) = until(&mut h, watch, |s| {
+        s.shown_patch.as_deref().is_some_and(|p| p.contains("+new"))
+    });
+    assert!(snapshot.file_patches.is_none());
+    assert!(
+        !wire_calls(&h, PREVIEW)
+            .iter()
+            .any(|call| call["file"]["path"] == "f.rs")
+    );
+}
+
 #[test]
 fn changes_rereads_its_patch_after_a_new_checkpoint() {
     assert_git_patch_updates("branch", "branch-range");
@@ -532,7 +931,6 @@ fn uncommitted_rereads_its_patch_after_a_new_checkpoint() {
 }
 
 fn assert_git_patch_updates(scope: &str, source: &str) {
-    const PREVIEW: &str = "review.getDiffPreview";
     let mut h = Harness::new("env");
     let (updates, stream) = mpsc::unbounded();
     {
@@ -617,10 +1015,32 @@ fn assert_git_patch_updates(scope: &str, source: &str) {
         "a repeated checkpoint does not refetch the patch"
     );
 
+    script(
+        &h,
+        PREVIEW,
+        Err(json!({"_tag":"GitCommandError","operation":PREVIEW,
+        "command":"git diff","cwd":"/workspace/project","detail":"index.lock exists"})),
+    );
+    let mut failed_checkpoint = checkpoint("c4", "r4", 3);
+    failed_checkpoint["capturedAt"] = json!("2026-11-30T12:01:00.000Z");
+    send_checkpoint(4, failed_checkpoint);
+    h.settle();
+    assert_eq!(previews(&h).len(), 3);
+    assert!(
+        latest
+            .borrow()
+            .as_ref()
+            .is_some_and(|snapshot| !snapshot.refreshing && snapshot.view.error.is_none())
+    );
+    assert!(
+        shown().is_some_and(|p| p.contains("+after_checkpoint")),
+        "a failed automatic re-read keeps the visible patch"
+    );
+
     script(&h, PREVIEW, preview(PATCH));
     service.refresh(&key());
     h.settle();
-    assert_eq!(previews(&h).len(), 3);
+    assert_eq!(previews(&h).len(), 4);
     assert!(shown().is_some_and(|p| p.contains("+new")));
 }
 

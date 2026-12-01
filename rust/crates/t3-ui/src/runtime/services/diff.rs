@@ -9,7 +9,7 @@ use t3_client::{
     platform::Platform,
     types::ThreadKey,
     workspace::diff_panel::{
-        BranchCommitsView, DiffPanelService, DiffPanelSnapshot,
+        BaseRefChoice, BaseRefTarget, BranchCommitsView, DiffPanelService, DiffPanelSnapshot,
         comments::{CommentAnnotation, Side},
     },
 };
@@ -26,6 +26,23 @@ pub fn diff_panel_runtime<P: Platform + Clone + 'static>(
 impl<P: Platform + Clone + 'static> DiffPanelBackend for DiffBinding<P> {
     fn watch(&self, key: ThreadKey) -> LocalBoxStream<'static, Rc<DiffPanelSnapshot>> {
         self.0.watch(key)
+    }
+    fn watch_repository(&self, key: ThreadKey) -> LocalBoxStream<'static, bool> {
+        self.0.watch_repository(key)
+    }
+    fn base_refs(
+        &self,
+        target: BaseRefTarget,
+        query: String,
+    ) -> LocalBoxFuture<'static, Result<Vec<BaseRefChoice>, ClientError>> {
+        self.0.base_refs(target, query)
+    }
+    fn select_base_ref(
+        &self,
+        target: &BaseRefTarget,
+        base: Option<&str>,
+    ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
+        self.0.select_comparison_base(target, base)
     }
     fn branch_commits(&self, key: &ThreadKey) -> LocalBoxStream<'static, BranchCommitsView> {
         self.0.branch_commits(key)

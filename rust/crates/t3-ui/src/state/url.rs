@@ -1,6 +1,6 @@
 //! Port of apps/web/src/router.ts, threadRoutes.ts, navigationHistory.ts and sidebar/mainAppLocation.ts.
 
-use std::rc::Rc;
+use std::{collections::BTreeMap, rc::Rc};
 
 use futures::{StreamExt, channel::mpsc, future::LocalBoxFuture, stream::LocalBoxStream};
 use nsh_core::prelude::*;
@@ -72,6 +72,7 @@ pub struct UrlState {
     requests: Stored<mpsc::UnboundedSender<UrlRequest>>,
     navigator: Navigator,
     pending_diff_marker: Stored<Option<(Route, bool)>>,
+    pub(crate) fresh_diff: Signal<Option<t3_client::types::ThreadKey>>,
 }
 
 impl UrlState {
@@ -99,6 +100,7 @@ impl UrlState {
             requests: stored(requests),
             navigator,
             pending_diff_marker: stored(None),
+            fresh_diff: signal(None),
         };
         let observer = client.clone();
         crate::runtime::tasks::watch(async move {
@@ -121,6 +123,8 @@ impl UrlState {
             }
         });
         crate::runtime::tasks::watch(async move {
+            let mut visited = BTreeMap::new();
+            let mut previous: Option<UrlSnapshot> = None;
             while let Some(change) = changes.next().await {
                 let location = Location::resolve(&change.path, change.policy);
                 if location.href() != change.path {
@@ -130,13 +134,40 @@ impl UrlState {
                 state
                     .tracker
                     .with(|tracker| tracker.record(&location, change.history_index));
+                let identity = change.entry_identity();
+                let new_entry = previous.as_ref().is_some_and(|previous| {
+                    // An append from the tip is new. After going back, a push replaces
+                    // the forward entries and changes their identity.
+                    change.history_index > previous.history_index
+                        && !change.can_go_forward
+                        && (!previous.can_go_forward
+                            || visited
+                                .get(&change.history_index)
+                                .is_some_and(|old| old != &identity))
+                });
+                visited.insert(change.history_index, identity.clone());
+                let marked = match &location.route {
+                    Route::Thread(key) if new_entry && location.thread_diff_open() => {
+                        Some(key.clone())
+                    }
+                    _ => None,
+                };
                 batch(|| {
-                    state.history_entry.set(Some(change.entry_identity()));
+                    if new_entry
+                        || previous
+                            .as_ref()
+                            .is_some_and(|old| old.entry_identity() != identity)
+                        || !location.thread_diff_open()
+                    {
+                        state.fresh_diff.set(marked);
+                    }
+                    state.history_entry.set(Some(identity));
                     state.history_index.set(change.history_index);
                     state.can_go_back.set(change.can_go_back);
                     state.can_go_forward.set(change.can_go_forward);
                     state.accept(location, navigator);
                 });
+                previous = Some(change);
             }
             batch(|| {
                 if state.history_entry.get_untracked().is_none() {
@@ -157,6 +188,7 @@ impl UrlState {
                     })));
             });
         });
+        let panels = crate::screens::panel::workspace_panel_host();
         effect(move || {
             let route = navigator.top();
             let resolved = state.location.with(|location| location.route.clone());
@@ -165,6 +197,14 @@ impl UrlState {
                 && let Some(path) = path_for(&route)
             {
                 if available {
+                    let path = match &route {
+                        Route::Thread(key)
+                            if crate::screens::panel::diff::active_for_route(key, panels) =>
+                        {
+                            Location::parse(&path).thread_diff_href(true)
+                        }
+                        _ => path,
+                    };
                     state.request(UrlRequest::Push(path));
                 } else {
                     navigator.open(resolved);

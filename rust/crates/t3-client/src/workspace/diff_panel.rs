@@ -3,9 +3,12 @@
 pub mod changed_file_kind;
 pub mod comments;
 pub mod files;
+mod lazy;
 pub mod logic;
 mod service;
 pub mod tree;
+pub use lazy::{FilePatchStatus, FilePatchesView};
 pub use service::{
-    BranchCommitsView, DiffPanelService, DiffPanelSnapshot, DiffPanelState, ShownFiles,
+    BaseRefChoice, BaseRefTarget, BranchCommitsView, DiffPanelService, DiffPanelSnapshot,
+    DiffPanelState, ShownFiles,
 };
