@@ -1,8 +1,8 @@
 //! The scheduled tasks section shared by the inline and popup thread details cards.
 
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 
-use futures::{FutureExt, StreamExt};
+use futures::{FutureExt, StreamExt, future::LocalBoxFuture};
 use nsh_core::prelude::*;
 use t3_client::{
     ClientError,
@@ -23,15 +23,17 @@ use crate::{
         },
         shell::{region, scheduled_tasks_navigation},
     },
+    state::nav::{Route, navigator},
     theme::tw,
     ui::{
         button::{ButtonContent, ButtonSize, ButtonVariant, button},
         confirm::{
-            ConfirmDialogInitialFocus, ConfirmDialogOptions, ConfirmDialogVariant,
-            request_confirm_dialog,
+            CancelConfirmation, ConfirmDialogInitialFocus, ConfirmDialogOptions,
+            ConfirmDialogVariant, Confirmation, request_cancellable_confirm_dialog,
         },
         icon::{Icon, icon_with_class},
         switch::{ControlState, SwitchSize, switch},
+        tooltip::{TooltipOptions, tooltip, tooltip_create_handle},
     },
 };
 
@@ -45,6 +47,8 @@ pub(super) struct Automations {
     target: Memo<Option<Rc<ThreadTarget>>>,
     editor: Signal<Option<Editor>>,
     busy: Signal<bool>,
+    active: Memo<bool>,
+    pending: Stored<Rc<RefCell<Option<CancelConfirmation>>>>,
     owner: TaskOwner,
 }
 
@@ -72,6 +76,25 @@ impl Automations {
                 service.0.thread_target(&key).ok().map(Rc::new)
             })
         });
+        let nav = navigator();
+        let active = computed(
+            move || matches!(nav.top(), Route::Thread(thread) if key.with(|key| *key == thread)),
+        );
+        let pending = Rc::new(RefCell::new(None::<CancelConfirmation>));
+        let pending_on_navigation = pending.clone();
+        effect(move || {
+            if !active.get()
+                && let Some(cancel) = pending_on_navigation.borrow_mut().take()
+            {
+                cancel.cancel();
+            }
+        });
+        let pending_on_cleanup = pending.clone();
+        cleanup(move || {
+            if let Some(cancel) = pending_on_cleanup.borrow_mut().take() {
+                cancel.cancel();
+            }
+        });
         Self {
             service,
             key,
@@ -79,6 +102,8 @@ impl Automations {
             target,
             editor: signal(None),
             busy: signal(false),
+            active,
+            pending: stored(pending),
             owner: TaskOwner::here(),
         }
     }
@@ -184,14 +209,21 @@ impl Automations {
             .child(
                 view().app_class(tw("min-w-0 flex-1"))
                     .child(text(task.title.0.clone()).app_class(tw("truncate text-sm font-medium")))
-                    .child(text(status).app_class(tw("truncate text-xs text-muted-foreground"))),
+                    .child(text(status.clone()).app_class(tw("truncate text-xs text-muted-foreground")))
+                    .tooltip(tooltip(
+                        tooltip_create_handle(),
+                        TooltipOptions { side: Placement::Left, ..Default::default() },
+                        view()
+                            .child(text(task.title.0.clone()).app_class(tw("font-medium")))
+                            .child(text(status).app_class(tw("text-muted-foreground"))),
+                    )),
             )
             .child(action_button(
                 Icon::Pencil, label("Edit {title}"), move || self.disabled(),
                 move || self.open_editor(Some(row.get())),
             ))
             .child((!webhook).then(|| action_button(
-                Icon::Play, label("Run now {title}"),
+                Icon::Play, label("Run {title} now"),
                 move || self.disabled() || run_status == ScheduledTaskRunStatus::Running,
                 move || self.act(row.get(), ScheduledTaskAction::RunNow(row.with(|row| row.id.clone())), None),
             )))
@@ -216,7 +248,9 @@ impl Automations {
     }
 
     fn current(self, task: &ScheduledTask) -> bool {
-        let query = self.query.get_untracked();
+        let Some(query) = untracked(|| self.query.try_get()) else {
+            return false;
+        };
         query.error.is_none()
             && query.value.is_some_and(|data| {
                 let key = self.key.get();
@@ -248,7 +282,7 @@ impl Automations {
     }
 
     fn act(self, task: Rc<ScheduledTask>, action: ScheduledTaskAction, confirm: Option<String>) {
-        if self.busy.get_untracked() {
+        if self.busy.get_untracked() || !self.active.get_untracked() {
             return;
         }
         let key = self.key.get();
@@ -265,29 +299,21 @@ impl Automations {
             return;
         };
         let work = if let Some(message) = confirm {
-            let Some(answer) = request_confirm_dialog(
+            let Some((answer, cancel)) = request_cancellable_confirm_dialog(
                 message,
-                Some(ConfirmDialogOptions {
+                ConfirmDialogOptions {
                     variant: ConfirmDialogVariant::Destructive,
                     initial_focus: Some(ConfirmDialogInitialFocus::Cancel),
-                }),
+                },
             ) else {
                 return;
             };
-            let check_service = service.clone();
-            let confirmed = task.clone();
-            let confirmation = async move {
-                if !answer.await {
-                    return Err(ClientError::Cancelled);
-                }
-                if !target.is_current(&check_service) || !self.current(&confirmed) {
-                    return Err(ClientError::SessionChanged);
-                }
-                Ok(())
-            };
+            self.pending
+                .with(|pending| *pending.borrow_mut() = Some(cancel));
+            let confirmation = self.confirmation(answer, service.clone(), target, task.clone());
             service
                 .0
-                .task_action_after(key.environment, &task, action, confirmation.boxed_local())
+                .task_action_after(key.environment, &task, action, confirmation)
         } else {
             service.0.task_action(key.environment, action)
         };
@@ -298,7 +324,32 @@ impl Automations {
             action_error("Could not update automation", result);
         });
     }
+
+    fn confirmation(
+        self,
+        answer: Confirmation,
+        service: Services,
+        target: Rc<ThreadTarget>,
+        task: Rc<ScheduledTask>,
+    ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
+        let pending = self.pending.get();
+        async move {
+            let confirmed = answer.await;
+            pending.borrow_mut().take();
+            if !confirmed || self.active.try_get() != Some(true) {
+                return Err(ClientError::Cancelled);
+            }
+            if !target.is_current(&service) || !self.current(&task) {
+                return Err(ClientError::SessionChanged);
+            }
+            Ok(())
+        }
+        .boxed_local()
+    }
 }
+
+#[cfg(test)]
+mod tests;
 
 fn belongs(task: &ScheduledTask, key: &ThreadKey) -> bool {
     task.thread_id.as_ref() == Some(&key.thread)

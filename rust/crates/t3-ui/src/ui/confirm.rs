@@ -69,6 +69,31 @@ impl ConfirmDialogState {
 
 pub type Confirmation = LocalBoxFuture<'static, bool>;
 
+pub(crate) struct CancelConfirmation {
+    coordinator: ConfirmDialogCoordinator,
+    id: usize,
+}
+
+impl CancelConfirmation {
+    pub(crate) fn cancel(self) {
+        let mut inner = self.coordinator.0.borrow_mut();
+        if inner
+            .active
+            .as_ref()
+            .is_some_and(|pending| pending.id == self.id)
+        {
+            drop(inner);
+            self.coordinator.respond(AnswerChoice::Cancel);
+        } else if let Some(index) = inner
+            .queued
+            .iter()
+            .position(|pending| pending.id == self.id)
+        {
+            inner.queued.remove(index);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RevertChoice {
     KeepChanges,
@@ -84,6 +109,7 @@ enum AnswerChoice {
 }
 
 struct PendingConfirmation {
+    id: usize,
     request: ConfirmDialogRequest,
     resolve: oneshot::Sender<AnswerChoice>,
 }
@@ -95,6 +121,7 @@ struct CoordinatorState {
     queued: VecDeque<PendingConfirmation>,
     listeners: BTreeMap<usize, Rc<dyn Fn()>>,
     next_listener: usize,
+    next_request: usize,
 }
 
 /// An independent coordinator is useful for an independently mounted client root or tests.
@@ -125,30 +152,46 @@ impl ConfirmDialogCoordinator {
         message: impl Into<String>,
         options: Option<ConfirmDialogOptions>,
     ) -> Option<Confirmation> {
+        self.request_cancellable_confirm_dialog(message, options)
+            .map(|(answer, _)| answer)
+    }
+
+    fn request_cancellable_confirm_dialog(
+        &self,
+        message: impl Into<String>,
+        options: Option<ConfirmDialogOptions>,
+    ) -> Option<(Confirmation, CancelConfirmation)> {
         let options = options.unwrap_or_default();
-        let answer = self.request(ConfirmDialogRequest {
+        let (answer, cancel) = self.request(ConfirmDialogRequest {
             message: message.into(),
             variant: options.variant,
             initial_focus: options.initial_focus,
             revert_files: None,
         })?;
-        Some(
+        Some((
             answer
                 .map(|answer| answer == AnswerChoice::Confirm)
                 .boxed_local(),
-        )
+            cancel,
+        ))
     }
 
     fn request(
         &self,
         request: ConfirmDialogRequest,
-    ) -> Option<LocalBoxFuture<'static, AnswerChoice>> {
+    ) -> Option<(LocalBoxFuture<'static, AnswerChoice>, CancelConfirmation)> {
         let mut inner = self.0.borrow_mut();
         if inner.listeners.is_empty() {
             return None;
         }
         let (resolve, answer) = oneshot::channel();
-        let pending = PendingConfirmation { request, resolve };
+        let id = inner.next_request;
+        inner.next_request += 1;
+        let pending = PendingConfirmation {
+            id,
+            request,
+            resolve,
+        };
         let queued =
             inner.active.is_some() || matches!(inner.state, ConfirmDialogState::Closing(_));
         if queued {
@@ -161,7 +204,13 @@ impl ConfirmDialogCoordinator {
         if !queued {
             self.publish();
         }
-        Some(answer.map(Result::unwrap_or_default).boxed_local())
+        Some((
+            answer.map(Result::unwrap_or_default).boxed_local(),
+            CancelConfirmation {
+                coordinator: self.clone(),
+                id,
+            },
+        ))
     }
 
     pub fn is_confirm_dialog_active(&self) -> bool {
@@ -272,11 +321,20 @@ pub fn request_confirm_dialog(
     COORDINATOR.with(|coordinator| coordinator.request_confirm_dialog(message, options))
 }
 
+/// Lets the requesting screen cancel its own active or queued confirmation.
+pub(crate) fn request_cancellable_confirm_dialog(
+    message: impl Into<String>,
+    options: ConfirmDialogOptions,
+) -> Option<(Confirmation, CancelConfirmation)> {
+    COORDINATOR
+        .with(|coordinator| coordinator.request_cancellable_confirm_dialog(message, Some(options)))
+}
+
 /// Shares the application confirmation host and its FIFO with ordinary confirmations.
 pub fn request_revert_dialog(
     can_restore_files: bool,
 ) -> Option<LocalBoxFuture<'static, Option<RevertChoice>>> {
-    let answer = COORDINATOR.with(|coordinator| {
+    let (answer, _) = COORDINATOR.with(|coordinator| {
         coordinator.request(ConfirmDialogRequest {
             message: String::new(),
             variant: ConfirmDialogVariant::Default,
@@ -475,6 +533,36 @@ mod tests {
             initial_focus,
             revert_files: None,
         }
+    }
+
+    #[test]
+    fn cancellation_targets_only_its_own_active_or_queued_request() {
+        let coordinator = ConfirmDialogCoordinator::default();
+        let _host = coordinator.subscribe_confirm_dialog_host(|| {});
+        let (first, cancel_first) = coordinator
+            .request_cancellable_confirm_dialog("Delete task?", None)
+            .expect("active confirmation");
+        let (queued, cancel_queued) = coordinator
+            .request_cancellable_confirm_dialog("Delete task?", None)
+            .expect("queued confirmation with identical copy");
+        let last = coordinator
+            .request_confirm_dialog("Other action?", None)
+            .expect("other queued confirmation");
+        cancel_queued.cancel();
+        assert!(!block_on(queued));
+        assert_eq!(
+            coordinator.read_confirm_dialog_state(),
+            ConfirmDialogState::Confirming(request("Delete task?", None))
+        );
+        cancel_first.cancel();
+        assert!(!block_on(first));
+        coordinator.complete_confirm_dialog_close();
+        assert_eq!(
+            coordinator.read_confirm_dialog_state(),
+            ConfirmDialogState::Confirming(request("Other action?", None))
+        );
+        coordinator.respond_to_confirm_dialog(true);
+        assert!(block_on(last));
     }
 
     #[test]

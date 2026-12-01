@@ -113,6 +113,7 @@ enum Case {
     TaskReconnect,
     SaveReconnect,
     CreateLost,
+    CreateAcknowledged,
     RunLost,
     RotateLost,
     RotateReconnect,
@@ -140,8 +141,15 @@ enum Case {
     ThreadReadOnly,
     ThreadReconnect,
     ThreadCreateLost,
+    ThreadCreateAcknowledged,
+    ThreadEditLost,
+    ThreadPauseLost,
+    ThreadResumeLost,
     ThreadRunLost,
     ThreadDeleteLost,
+    ThreadTaskMoved,
+    ThreadCompactNavigation,
+    ThreadTooltip,
 }
 
 impl Case {
@@ -153,8 +161,15 @@ impl Case {
                 | Self::ThreadReadOnly
                 | Self::ThreadReconnect
                 | Self::ThreadCreateLost
+                | Self::ThreadCreateAcknowledged
+                | Self::ThreadEditLost
+                | Self::ThreadPauseLost
+                | Self::ThreadResumeLost
                 | Self::ThreadRunLost
                 | Self::ThreadDeleteLost
+                | Self::ThreadTaskMoved
+                | Self::ThreadCompactNavigation
+                | Self::ThreadTooltip
         )
     }
 }
@@ -376,8 +391,10 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                 config["managedPolicy"] = json!({"organization":"Fixture policy","lockedSettings":[],"limits":{"webhookTasks":false}});
             });
         }
-        if matches!(props.case, Case::DisabledProvider | Case::CreateLost)
-            || props.case.thread_panel()
+        if matches!(
+            props.case,
+            Case::DisabledProvider | Case::CreateLost | Case::CreateAcknowledged
+        ) || props.case.thread_panel()
         {
             server.edit_config(|config| {
                 let provider = |id, enabled, model| {
@@ -393,6 +410,11 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                     provider("codex", props.case.thread_panel(), "gpt-5.4"),
                     provider("backup", true, "backup-model"),
                 ]);
+            });
+        }
+        if props.case == Case::ThreadCreateEmpty {
+            server.edit_config(|config| {
+                config["environment"]["capabilities"]["scheduledTaskThreadModes"] = json!(true);
             });
         }
         if matches!(
@@ -420,7 +442,8 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             }
         }
         if let Some(method) = match props.case {
-            Case::CreateLost | Case::ThreadCreateLost => Some(UPSERT),
+            Case::CreateLost | Case::ThreadCreateLost | Case::ThreadEditLost => Some(UPSERT),
+            Case::ThreadPauseLost | Case::ThreadResumeLost => Some(ENABLE),
             Case::RunLost | Case::ThreadRunLost => Some(RUN),
             Case::ThreadDeleteLost => Some(DELETE),
             Case::RotateLost => Some(ROTATE),
@@ -439,6 +462,15 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                     let _ = reply.send(Ok(json!({"task":task()})));
                 }
             });
+        }
+        if matches!(
+            props.case,
+            Case::CreateAcknowledged | Case::ThreadCreateAcknowledged
+        ) {
+            let mut created = updated.clone();
+            created["id"] = json!("accepted-create");
+            created["title"] = json!("New thread task");
+            server.reply_then_disconnect(UPSERT, json!({"task":created}));
         }
         server.reply(UPSERT, Ok(json!({"task":updated})));
         server.reply(ROTATE, Ok(json!({"task":webhook_task(true)})));
@@ -497,6 +529,15 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             );
             nav.open(Route::Thread(thread_key("beta")));
         });
+        if props.case == Case::ThreadCompactNavigation {
+            on_key("ctrl+shift+k", move |_| {
+                nav.open(Route::ThreadPanel(
+                    thread_key("alpha"),
+                    t3_ui::state::nav::ThreadPanel::Diff,
+                ));
+            });
+            on_key("ctrl+shift+b", move |_| nav.back());
+        }
     }
     let bindings = (props.case == Case::EditableFocus).then(|| {
         use t3_ui::keys::bindings::{Keybindings, bindings_host};
@@ -664,7 +705,27 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                     .then(|| text(move || format!("Search calls {}", json!(search_queries.get())))),
             )
             .child(bindings)
-            .child(if props.case.thread_panel() {
+            .child(if props.case == Case::ThreadCompactNavigation {
+                nsh_base::nav_stack()
+                    .flex_1()
+                    .child(each(
+                        move || nav.stack.get(),
+                        |route: &Route| route.path(),
+                        move |route, _| {
+                            let page = match route.get_untracked() {
+                                Route::Thread(key) => {
+                                    t3_ui::screens::panel::thread_workspace(key).into_element()
+                                }
+                                Route::ThreadPanel(..) => {
+                                    text("Compact route above Alpha").into_element()
+                                }
+                                _ => view().into_element(),
+                            };
+                            nsh_base::nav_page().child(page).header_visible(false)
+                        },
+                    ))
+                    .into_element()
+            } else if props.case.thread_panel() {
                 dynamic(move || match nav.top() {
                     Route::Thread(key) => Some(untracked(|| {
                         t3_ui::screens::panel::thread_workspace(key).into_element()
@@ -709,6 +770,12 @@ fn publish_task(updates: &mpsc::UnboundedSender<Value>, step: usize, case: Case)
     };
     let mut row = rows.remove(0);
     match case {
+        Case::ThreadTaskMoved if step > 0 => {
+            row["threadId"] = json!("beta");
+        }
+        Case::ThreadResumeLost => {
+            row["enabled"] = json!(false);
+        }
         Case::BlockedWebhook | Case::Webhook => {
             row["schedule"] = json!({"type":"webhook","signature":null});
         }
@@ -732,7 +799,7 @@ fn publish_task(updates: &mpsc::UnboundedSender<Value>, step: usize, case: Case)
         }
         _ => {}
     }
-    if step >= 1 && case != Case::WebhookAddress {
+    if step >= 1 && !matches!(case, Case::WebhookAddress | Case::ThreadTaskMoved) {
         row["title"] = json!("Edited summary");
     }
     if step == 2 {
@@ -800,7 +867,7 @@ fn start_with_viewport(
             case,
         }))
     };
-    if archive {
+    if archive || case == Case::ThreadTooltip {
         config.environment.os = nsh_core::platform::Os::Linux;
         config.environment.idiom = nsh_core::platform::Idiom::Desktop;
     }
@@ -1359,6 +1426,16 @@ fn a_lost_create_reply_keeps_the_draft_without_replaying() {
 }
 
 #[test]
+fn a_create_reply_followed_by_disconnect_closes_the_settings_editor() {
+    let mut app = start_with(false, false, false, Case::CreateAcknowledged);
+    app.wait_for("Loading scheduled tasks")
+        .expect("open task stream");
+    app.press_key("ctrl+shift+y")
+        .expect("publish initial tasks");
+    assert_create_acknowledgement(&mut app);
+}
+
+#[test]
 fn a_lost_run_now_reply_reports_uncertain_delivery() {
     let mut app = start_with(false, false, false, Case::RunLost);
     app.wait_for("Loading scheduled tasks")
@@ -1494,7 +1571,7 @@ fn older_destination_search_limits_results_to_the_task_project() {
 }
 
 #[test]
-fn reconnect_during_save_keeps_draft_and_does_not_replay() {
+fn reconnect_during_sent_save_reports_uncertainty_without_replaying() {
     let mut app = edit_task(Case::SaveReconnect);
     replace_text(&mut app, "label:Title", "Keep my edit");
     app.press("role:button[Save task]")
@@ -1503,8 +1580,9 @@ fn reconnect_during_save_keeps_draft_and_does_not_replay() {
     assert_eq!(saves.len(), 1);
     app.press_key("ctrl+shift+r")
         .expect("reconnect during save");
-    app.wait_for("Connection or selection changed. Review and try again.")
-        .expect("explain session change");
+    app.wait_for(UNKNOWN_DELIVERY)
+        .expect("explain that the dispatched edit may have applied");
+    assert!(!app.screen().shows(SESSION_CHANGED));
     app.press_key("ctrl+shift+t")
         .expect("release the old response");
     app.wait_for("Reconnected summary")
@@ -1707,6 +1785,18 @@ fn editable_focus_scheduled_task_multiline_prompt() {
 }
 
 fn thread_panel(case: Case, window: (f32, f32)) -> Headless {
+    let mut app = loading_thread_panel(case, window);
+    app.press_key("ctrl+shift+y").expect("publish task frame");
+    app.wait_for(if case == Case::ThreadCreateEmpty {
+        "No automations for this thread"
+    } else {
+        "Daily summary"
+    })
+    .expect("thread automation list");
+    app
+}
+
+fn loading_thread_panel(case: Case, window: (f32, f32)) -> Headless {
     let mut app = start_with_viewport(false, false, false, case, window);
     app.wait_for("Alpha thread").expect("active thread loaded");
     if !app.screen().shows("Loading automations") {
@@ -1715,13 +1805,6 @@ fn thread_panel(case: Case, window: (f32, f32)) -> Headless {
     }
     app.wait_for("Loading automations")
         .expect("task stream opened");
-    app.press_key("ctrl+shift+y").expect("publish task frame");
-    app.wait_for(if case == Case::ThreadCreateEmpty {
-        "No automations for this thread"
-    } else {
-        "Daily summary"
-    })
-    .expect("thread automation list");
     app
 }
 
@@ -1733,15 +1816,19 @@ fn thread_automations_list_and_switch_scope() {
     assert!(app.screen().shows("Incoming webhook"));
     assert_eq!(
         app.screen()
-            .matches("role:button[Run now Incoming webhook]"),
+            .matches("role:button[Run Incoming webhook now]"),
         Ok(false)
     );
     assert_eq!(
         app.screen()
-            .enabled("role:button[Run now Running reminder]"),
+            .enabled("role:button[Run Running reminder now]"),
         Ok(false)
     );
 
+    switch_to_beta(&mut app);
+}
+
+fn switch_to_beta(app: &mut Headless) {
     app.press_key("ctrl+shift+j").expect("switch to beta");
     app.wait_for("Beta thread").expect("new thread header");
     assert!(!app.screen().shows("Daily summary"));
@@ -1760,9 +1847,65 @@ fn thread_automations_list_and_switch_scope() {
 }
 
 #[test]
+fn switching_threads_while_automations_load_shows_the_new_threads_list() {
+    let mut app = loading_thread_panel(Case::ThreadPanel, crate::support::DESKTOP);
+    switch_to_beta(&mut app);
+}
+
+#[test]
+fn thread_automations_show_the_full_schedule_on_hover() {
+    let mut app = thread_panel(Case::ThreadTooltip, crate::support::DESKTOP);
+    app.hover("text:Daily summary")
+        .expect("hover automation summary");
+    app.wait_until(
+        "full title and schedule in the tooltip",
+        nsh_testing::WAIT,
+        |screen| {
+            let texts = screen.texts();
+            texts
+                .iter()
+                .filter(|text| **text == "Daily summary")
+                .count()
+                == 2
+                && texts
+                    .iter()
+                    .filter(|text| **text == "Every 15 min · Not scheduled")
+                    .count()
+                    >= 2
+        },
+    )
+    .expect("show the untruncated summary");
+}
+
+#[test]
 fn thread_automations_create_from_compact_details_with_a_fixed_destination() {
     let mut app = thread_panel(Case::ThreadCreateEmpty, crate::support::PHONE);
-    create_thread_task(&mut app);
+    app.press("role:button[New task]").expect("open editor");
+    for label in ["Runs on", "Project"] {
+        assert_eq!(
+            app.screen().enabled(&format!("role:combobox[{label}]")),
+            Ok(false),
+            "{label} is locked to the thread"
+        );
+    }
+    assert!(
+        app.screen()
+            .shows("Each run uses this thread's workspace and model.")
+    );
+    assert_eq!(
+        app.screen().matches("role:combobox[Destination thread]"),
+        Ok(false)
+    );
+    assert_eq!(app.screen().matches("label:Search threads"), Ok(false));
+    app.press("role:combobox[Destination]")
+        .expect("open destination modes");
+    assert_eq!(
+        app.screen().matches("role:option[New thread each run]"),
+        Ok(false)
+    );
+    app.press("role:option[One thread, fresh session each run]")
+        .expect("choose fresh session in the fixed thread");
+    fill_and_save_new_task(&mut app);
     app.wait_for_gone("role:button[Save task]", nsh_testing::WAIT)
         .expect("new task saved");
     let [saves, _, _, _, _] = read_calls(&mut app);
@@ -1770,16 +1913,38 @@ fn thread_automations_create_from_compact_details_with_a_fixed_destination() {
     assert_eq!(saves[0]["title"], "New thread task");
     assert_eq!(saves[0]["projectId"], "project");
     assert_eq!(saves[0]["threadId"], "alpha");
+    assert_eq!(saves[0]["threadMode"], "fresh_session");
     assert!(saves[0].get("id").is_none());
 }
 
 fn create_thread_task(app: &mut Headless) {
     app.press("role:button[New task]").expect("open editor");
+    fill_and_save_new_task(app);
+}
+
+fn fill_and_save_new_task(app: &mut Headless) {
     app.type_text("label:Title", "New thread task")
         .expect("enter title");
     app.type_text("label:Prompt", "Summarize this thread")
         .expect("enter prompt");
     app.press("role:button[Save task]").expect("save new task");
+}
+
+fn assert_create_acknowledgement(app: &mut Headless) {
+    create_thread_task(app);
+    app.wait_for_gone("role:button[Save task]", nsh_testing::WAIT)
+        .expect("acknowledged create closes the draft even after the transport drops");
+    assert!(!app.screen().shows(SESSION_CHANGED));
+    assert!(!app.screen().shows(UNKNOWN_DELIVERY));
+    let [saves, _, _, _, _] = read_calls(app);
+    assert_eq!(saves.len(), 1);
+    assert!(saves[0].get("id").is_none());
+}
+
+#[test]
+fn thread_automations_create_reply_followed_by_disconnect_closes_the_editor() {
+    let mut app = thread_panel(Case::ThreadCreateAcknowledged, crate::support::DESKTOP);
+    assert_create_acknowledgement(&mut app);
 }
 
 #[test]
@@ -1804,7 +1969,7 @@ fn thread_automations_edit_toggle_run_and_delete() {
         .expect("resume");
     app.press_key("ctrl+shift+y").expect("publish resume");
 
-    app.press("role:button[Run now Edited summary]")
+    app.press("role:button[Run Edited summary now]")
         .expect("run");
     app.press_key("ctrl+shift+y").expect("publish run");
     app.wait_for("Every 15 min · Not scheduled · Succeeded")
@@ -1867,6 +2032,95 @@ fn thread_automations_refuse_a_draft_from_another_session() {
 }
 
 #[test]
+fn thread_automations_refuse_an_edit_from_another_session() {
+    let mut app = thread_panel(Case::ThreadReconnect, crate::support::DESKTOP);
+    app.press("role:button[Edit Daily summary]")
+        .expect("open editor");
+    replace_text(&mut app, "label:Title", "Keep my edit");
+    app.press_key("ctrl+shift+r").expect("reconnect");
+    app.wait_for("Replacement session")
+        .expect("replacement stream");
+    assert_eq!(app.screen().enabled("role:button[Save task]"), Ok(true));
+    app.press("role:button[Save task]")
+        .expect("attempt stale edit");
+    app.wait_for(SESSION_CHANGED).expect("session refusal");
+    assert_eq!(
+        app.screen().input_text("label:Title"),
+        Ok(Some("Keep my edit"))
+    );
+    assert!(read_calls(&mut app)[0].is_empty());
+}
+
+#[test]
+fn thread_automations_stop_editing_a_task_moved_to_another_thread() {
+    let mut app = thread_panel(Case::ThreadTaskMoved, crate::support::DESKTOP);
+    app.press("role:button[Edit Daily summary]")
+        .expect("open editor");
+    assert_eq!(app.screen().enabled("role:button[Save task]"), Ok(true));
+    app.press_key("ctrl+shift+y")
+        .expect("move task in the same session");
+    app.wait_for("This task is no longer available.")
+        .expect("editor reports the task moved");
+    assert_eq!(app.screen().enabled("role:button[Save task]"), Ok(false));
+    assert!(read_calls(&mut app)[0].is_empty());
+}
+
+fn open_thread_delete_confirmation(app: &mut Headless) {
+    app.press("role:button[Delete Daily summary]")
+        .expect("request deletion");
+    app.wait_for("role:button[Confirm]")
+        .expect("confirmation open");
+}
+
+#[test]
+fn thread_automations_refuse_to_delete_a_task_moved_to_another_thread() {
+    let mut app = thread_panel(Case::ThreadTaskMoved, crate::support::DESKTOP);
+    open_thread_delete_confirmation(&mut app);
+    app.press_key("ctrl+shift+y")
+        .expect("move task in the same session");
+    app.wait_for_gone("role:button[Edit Daily summary]", nsh_testing::WAIT)
+        .expect("moved task left the list");
+    app.press("role:button[Confirm]")
+        .expect("try to confirm deletion");
+    app.wait_for(SESSION_CHANGED).expect("refuse moved task");
+    assert!(read_calls(&mut app)[3].is_empty());
+}
+
+#[test]
+fn thread_automations_close_the_delete_confirmation_on_thread_switch() {
+    let mut app = thread_panel(Case::ThreadPanel, crate::support::DESKTOP);
+    open_thread_delete_confirmation(&mut app);
+    switch_to_beta(&mut app);
+    app.wait_for_gone("role:button[Confirm]", nsh_testing::WAIT)
+        .expect("Alpha confirmation closed");
+    assert!(read_calls(&mut app)[3].is_empty());
+}
+
+#[test]
+fn thread_automations_close_the_delete_confirmation_on_compact_navigation() {
+    let mut app = thread_panel(Case::ThreadCompactNavigation, crate::support::PHONE);
+    open_thread_delete_confirmation(&mut app);
+    app.press_key("ctrl+shift+k")
+        .expect("push a route over Alpha");
+    app.wait_for("Compact route above Alpha")
+        .expect("new route is active");
+    app.wait_for_gone("role:button[Confirm]", nsh_testing::WAIT)
+        .expect("covered thread's confirmation closed");
+    assert!(read_calls(&mut app)[3].is_empty());
+    app.press_key("ctrl+shift+b").expect("back to Alpha");
+    app.wait_for("Alpha thread").expect("Alpha is active again");
+    if !app
+        .screen()
+        .matches("role:button[Delete Daily summary]")
+        .expect("check details")
+    {
+        app.press("role:button[Toggle thread details panel]")
+            .expect("reopen details");
+    }
+    open_thread_delete_confirmation(&mut app);
+}
+
+#[test]
 fn thread_automations_lost_replies_report_uncertainty_without_replay() {
     for (case, index) in [
         (Case::ThreadCreateLost, 0),
@@ -1877,7 +2131,7 @@ fn thread_automations_lost_replies_report_uncertainty_without_replay() {
         match case {
             Case::ThreadCreateLost => create_thread_task(&mut app),
             Case::ThreadRunLost => app
-                .press("role:button[Run now Daily summary]")
+                .press("role:button[Run Daily summary now]")
                 .expect("run task"),
             Case::ThreadDeleteLost => {
                 app.press("role:button[Delete Daily summary]")
@@ -1886,10 +2140,44 @@ fn thread_automations_lost_replies_report_uncertainty_without_replay() {
             }
             _ => unreachable!(),
         }
-        assert_eq!(read_calls(&mut app)[index].len(), 1);
-        assert_lost_reply(&mut app);
-        assert_eq!(read_calls(&mut app)[index].len(), 1);
+        assert_thread_lost_reply(&mut app, index);
     }
+}
+
+fn assert_thread_lost_reply(app: &mut Headless, index: usize) {
+    assert_eq!(read_calls(app)[index].len(), 1);
+    assert_lost_reply(app);
+    assert_eq!(read_calls(app)[index].len(), 1);
+}
+
+#[test]
+fn thread_automations_a_lost_edit_reply_keeps_the_draft_and_reports_uncertainty() {
+    let mut app = thread_panel(Case::ThreadEditLost, crate::support::DESKTOP);
+    app.press("role:button[Edit Daily summary]")
+        .expect("open editor");
+    replace_text(&mut app, "label:Title", "Edited summary");
+    app.press("role:button[Save task]").expect("save the edit");
+    assert_thread_lost_reply(&mut app, 0);
+    assert_eq!(
+        app.screen().input_text("label:Title"),
+        Ok(Some("Edited summary"))
+    );
+}
+
+#[test]
+fn thread_automations_a_lost_pause_reply_reports_uncertainty() {
+    let mut app = thread_panel(Case::ThreadPauseLost, crate::support::DESKTOP);
+    app.press("role:switch[Pause Daily summary]")
+        .expect("pause");
+    assert_thread_lost_reply(&mut app, 1);
+}
+
+#[test]
+fn thread_automations_a_lost_resume_reply_reports_uncertainty() {
+    let mut app = thread_panel(Case::ThreadResumeLost, crate::support::DESKTOP);
+    app.press("role:switch[Resume Daily summary]")
+        .expect("resume");
+    assert_thread_lost_reply(&mut app, 1);
 }
 
 #[test]
@@ -1898,7 +2186,7 @@ fn thread_automations_read_scope_keeps_mutations_disabled() {
     for label in [
         "New task",
         "Edit Daily summary",
-        "Run now Daily summary",
+        "Run Daily summary now",
         "Delete Daily summary",
     ] {
         let selector = format!("role:button[{label}]");
