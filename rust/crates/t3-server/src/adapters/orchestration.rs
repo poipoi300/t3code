@@ -11,7 +11,7 @@ use t3_contracts::{
     orchestration_v2::*,
 };
 use t3_orchestration::{
-    api::{Clock, ShellQuery, SnapshotWindow},
+    api::{Clock, ProjectionReader, ShellQuery, SnapshotWindow},
     ports::transport::{
         http::OrchestrationHttpRead,
         live_stream_budget::LiveStreamLimits,
@@ -557,6 +557,14 @@ impl OrchestrationAdapter {
         command: OrchestrationV2Command,
     ) -> OrchestrationResult<OrchestrationV2DispatchCommandResult> {
         use t3_orchestration::ports::thread_project::thread_management_service::with_creation_provenance;
+        let draft_to_discard = match &command {
+            OrchestrationV2Command::ThreadDelete(delete)
+                if delete.only_if_unstarted_message_id.is_some() =>
+            {
+                Some(delete.thread_id.clone())
+            }
+            _ => None,
+        };
         let value = serde_json::to_value(&command)?;
         let source = match value.get("creationSource") {
             Some(source) => serde_json::from_value(source.clone())?,
@@ -586,9 +594,17 @@ impl OrchestrationAdapter {
         let receipt = intake
             .dispatch_command_with_resolver(command, resolver)
             .await?;
-        Ok(serde_json::from_value(
-            serde_json::json!({"sequence": receipt.result_sequence}),
-        )?)
+        let mut result = serde_json::json!({"sequence": receipt.result_sequence});
+        if let Some(thread) = draft_to_discard {
+            let retired = self
+                .runtime()?
+                .projections
+                .thread(thread)
+                .await?
+                .is_some_and(|thread| thread.deleted_at.is_some());
+            result["discardedUnstartedDraft"] = retired.into();
+        }
+        Ok(serde_json::from_value(result)?)
     }
 
     /// `orchestration.stopWorkflow`.

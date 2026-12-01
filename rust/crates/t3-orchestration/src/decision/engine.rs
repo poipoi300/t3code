@@ -508,16 +508,22 @@ pub fn required_records(
             RecordKind::ProviderTurns,
             RecordKind::Attempts,
         ],
-        "thread.delete" => vec![
-            RecordKind::Runs,
-            RecordKind::Attempts,
-            RecordKind::Nodes,
-            RecordKind::RuntimeRequests,
-            RecordKind::Subagents,
-            RecordKind::ProviderSessions,
-            RecordKind::Messages,
-            RecordKind::ContextTransfers,
-        ],
+        "thread.delete" => {
+            let mut records = vec![
+                RecordKind::Runs,
+                RecordKind::Attempts,
+                RecordKind::Nodes,
+                RecordKind::RuntimeRequests,
+                RecordKind::Subagents,
+                RecordKind::ProviderSessions,
+                RecordKind::Messages,
+                RecordKind::ContextTransfers,
+            ];
+            if !value["onlyIfUnstartedMessageId"].is_null() {
+                records.push(RecordKind::CheckpointScopes);
+            }
+            records
+        }
         "link_request.record" => vec![
             RecordKind::Runs,
             RecordKind::Nodes,
@@ -2390,7 +2396,31 @@ impl Plan<'_> {
     }
 
     fn delete(&mut self) -> Result<()> {
-        if self.command["onlyIfUnused"] == true
+        if let Some(message_id) = self.command["onlyIfUnstartedMessageId"].as_str() {
+            // The dispatch lane holds the thread and its side chats through this decision.
+            // Release creates a checkpoint scope before a provider can start.
+            let runs = self.records("runs");
+            let messages = self.records("messages");
+            let unstarted = matches!(runs, [run] if
+                run["userMessageId"] == message_id
+                    && run["workspacePreparation"]["type"] == "worktree"
+                    && matches!(run["status"].as_str(), Some("preparing" | "failed")));
+            let only_message = matches!(messages, [message] if
+                message["id"] == message_id && message["role"] == "user");
+            if self.command["onlyIfUnused"] != true
+                || !unstarted
+                || !only_message
+                || !self.records("checkpointScopes").is_empty()
+                || self
+                    .inputs
+                    .is_some_and(|inputs| !inputs.related_projections.is_empty())
+            {
+                return Err(rejection(
+                    &self.command,
+                    "The draft thread now has activity. Review it before retrying.",
+                ));
+            }
+        } else if self.command["onlyIfUnused"] == true
             && (!self.records("runs").is_empty() || !self.records("messages").is_empty())
         {
             return Ok(());

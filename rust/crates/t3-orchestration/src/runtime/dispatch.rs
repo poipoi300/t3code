@@ -3219,7 +3219,9 @@ fn allows_empty_decision(
             | "thread.stop"
             | "subagent.stop"
             | "thread.guest-share.close"
-    ) || (command_type == "thread.delete" && value["onlyIfUnused"] == true)
+    ) || (command_type == "thread.delete"
+        && value["onlyIfUnused"] == true
+        && value["onlyIfUnstartedMessageId"].is_null())
         || (command_type == "delegated_task.completion-delivery.acknowledge"
             && value["observedByRunId"].is_null()))
 }

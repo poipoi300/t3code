@@ -316,6 +316,14 @@ pub struct CommandThreadDelete {
         with = "crate::wire::double_option"
     )]
     pub only_if_unused: Option<Option<bool>>,
+    /// With `onlyIfUnused`, permits discarding a draft whose sole message is still
+    /// in a worktree preparation that never released its run.
+    #[serde(
+        rename = "onlyIfUnstartedMessageId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub only_if_unstarted_message_id: Option<crate::base_schemas::MessageId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2009,6 +2017,12 @@ impl crate::wire::TaggedUnion for OrchestrationV2InternalCommand {
 pub struct OrchestrationV2DispatchCommandResult {
     #[serde(rename = "sequence")]
     pub sequence: crate::base_schemas::NonNegativeInt,
+    #[serde(
+        rename = "discardedUnstartedDraft",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub discarded_unstarted_draft: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -2018,6 +2018,7 @@ struct WorktreeDraft {
     requests: Rc<RefCell<Vec<(String, Value)>>>,
     frames: futures::channel::mpsc::UnboundedSender<Value>,
     cancel_result: Option<futures::channel::oneshot::Sender<Value>>,
+    discard_ack: Rc<Cell<bool>>,
     result: Rc<RefCell<Option<DraftLaunchResult>>>,
 }
 
@@ -2035,6 +2036,13 @@ impl WorktreeDraft {
     }
 
     fn with_local_reply(local_reply: LocalLaunchReply) -> Self {
+        Self::with_replies(local_reply, None)
+    }
+
+    fn with_replies(
+        local_reply: LocalLaunchReply,
+        original_reply: Option<futures::channel::oneshot::Receiver<Value>>,
+    ) -> Self {
         use t3_client::operations::ComposerDispatchMode;
         let (mut host, client, _, _) = setup();
         let drafts = client.new_threads();
@@ -2071,18 +2079,19 @@ impl WorktreeDraft {
         let cancel_reply = RefCell::new(Some(cancel_reply));
         let requests = Rc::new(RefCell::new(Vec::new()));
         let recorded = requests.clone();
+        let original_reply = RefCell::new(original_reply);
+        let discard_ack = Rc::new(Cell::new(true));
+        let acknowledge_discard = discard_ack.clone();
         host.server().state.borrow_mut().extra_rpc = Some(Rc::new(move |request| {
             use t3_rpc::{Exit, HandlerOutput};
             let payload = &request.payload;
             let output = match request.tag.as_str() {
-                "subscribeWorktreeSetup" => HandlerOutput::Stream(
-                    updates
-                        .borrow_mut()
-                        .take()
-                        .unwrap()
-                        .map(|frame| Ok(vec![frame]))
-                        .boxed_local(),
-                ),
+                "subscribeWorktreeSetup" => {
+                    HandlerOutput::Stream(updates.borrow_mut().take().map_or_else(
+                        || futures::stream::pending().boxed_local(),
+                        |updates| updates.map(|frame| Ok(vec![frame])).boxed_local(),
+                    ))
+                }
                 "orchestration.launchThread" => {
                     let thread = payload["threadId"].as_str().unwrap();
                     let reply = if payload["workspaceStrategy"]["type"] == "root" {
@@ -2090,7 +2099,16 @@ impl WorktreeDraft {
                     } else {
                         LocalLaunchReply::Valid
                     };
+                    let original_reply = if payload["workspaceStrategy"]["type"] == "worktree" {
+                        original_reply.borrow_mut().take()
+                    } else {
+                        None
+                    };
                     let reply = match reply {
+                        LocalLaunchReply::Valid if original_reply.is_some() => {
+                            async move { Exit::success(original_reply.unwrap().await.unwrap()) }
+                                .boxed_local()
+                        }
                         LocalLaunchReply::Valid => {
                             let answer = json!({"threadId":thread,"projection":thread_snapshot(thread)["projection"],
                                 "resumed":false,"sequence":20});
@@ -2107,6 +2125,13 @@ impl WorktreeDraft {
                         LocalLaunchReply::Pending => futures::future::pending().boxed_local(),
                     };
                     HandlerOutput::Unary(reply)
+                }
+                "orchestration.dispatchCommand" if payload["type"] == "thread.delete" => {
+                    let mut reply = json!({"sequence":21});
+                    if acknowledge_discard.get() {
+                        reply["discardedUnstartedDraft"] = true.into();
+                    }
+                    HandlerOutput::Unary(futures::future::ready(Exit::success(reply)).boxed_local())
                 }
                 "worktreeSetup.cancel" => {
                     let reply = cancel_reply
@@ -2153,6 +2178,7 @@ impl WorktreeDraft {
             requests,
             frames,
             cancel_result: Some(cancel_result),
+            discard_ack,
             result,
         };
         this.frame("running", 2, false);
@@ -2176,6 +2202,10 @@ impl WorktreeDraft {
     }
 
     fn view(&mut self) -> Option<DraftSetupView> {
+        self.draft_view().setup.clone()
+    }
+
+    fn draft_view(&mut self) -> Rc<t3_client::navigation::new_thread::DraftView> {
         let drafts = self.drafts.clone();
         let target = Target::Draft(self.id.clone());
         match self
@@ -2183,7 +2213,7 @@ impl WorktreeDraft {
             .run(async move { drafts.resolve(&target).await })
             .unwrap()
         {
-            NewThreadView::Draft(view) => view.setup.clone(),
+            NewThreadView::Draft(view) => view,
             other => panic!("expected a draft, got {other:?}"),
         }
     }
@@ -2285,10 +2315,7 @@ fn work_locally_waits_for_confirmed_pre_handoff_cancellation_and_sends_once() {
     h.host.spawn(async move { action.await.unwrap() });
     h.host.settle();
     let duplicate = h.work_locally(&view);
-    assert!(matches!(
-        h.host.run(duplicate),
-        Err(ClientError::SessionChanged)
-    ));
+    h.host.run(duplicate).expect("a repeated press is ignored");
     assert_eq!(
         h.requests("worktreeSetup.cancel"),
         [json!({"threadId":h.key.thread})]
@@ -2302,6 +2329,25 @@ fn work_locally_waits_for_confirmed_pre_handoff_cancellation_and_sends_once() {
     h.reply_cancel(json!({"cancelled":true}));
     let launches = h.requests("orchestration.launchThread");
     assert_eq!(launches.len(), 2);
+    let calls = h.requests.borrow();
+    let discard = calls
+        .iter()
+        .position(|(tag, value)| {
+            tag == "orchestration.dispatchCommand"
+                && value["type"] == "thread.delete"
+                && value["threadId"] == h.key.thread.0
+                && value["onlyIfUnused"] == true
+                && value["onlyIfUnstartedMessageId"] == launches[0]["initialMessage"]["messageId"]
+        })
+        .unwrap();
+    let local = calls
+        .iter()
+        .position(|(tag, value)| {
+            tag == "orchestration.launchThread" && value["workspaceStrategy"]["type"] == "root"
+        })
+        .unwrap();
+    assert!(discard < local);
+    drop(calls);
     assert_eq!(launches[0]["workspaceStrategy"]["type"], "worktree");
     assert_eq!(launches[1]["workspaceStrategy"], json!({"type":"root"}));
     assert_eq!(launches[1]["initialMessage"]["text"], "run this once");
@@ -2555,6 +2601,16 @@ fn a_local_retry_in_the_outbox_cannot_dispatch_after_leaving_the_draft() {
         Some(Err(ClientError::SessionChanged))
     ));
     assert_eq!(h.requests("orchestration.launchThread").len(), 1);
+    h.selected.set(true);
+    let draft = h.draft_view();
+    assert!(
+        draft.editable && !draft.busy,
+        "an unsent retry can be sent again"
+    );
+    assert_eq!(draft.prompt, "run this once");
+    assert!(draft.setup.is_none());
+    assert!(h.client.composer_drafts().document().borrow()["draftThreadsByThreadKey"][&h.id]
+        ["rustWorktreeDraftSubmission"].is_null());
 }
 
 #[test]
@@ -2612,4 +2668,155 @@ fn draft_cancel_restores_the_composer_without_requesting_the_local_fallback() {
         h.client.composer_drafts().view_key(&h.id).prompt.as_ref(),
         "run this once"
     );
+}
+
+fn abandoned_setup_exit(exit: &str) {
+    let (send_reply, receive_reply) = futures::channel::oneshot::channel();
+    let mut h = WorktreeDraft::with_replies(
+        LocalLaunchReply::Valid,
+        matches!(exit, "unknown reply" | "eof before reply").then_some(receive_reply),
+    );
+    assert!(h.view().unwrap().can_cancel);
+    match exit {
+        "deselected" => {
+            h.selected.set(false);
+            h.frame("running", 3, false);
+            h.selected.set(true);
+            assert!(matches!(
+                &*h.result.borrow(),
+                Some(Err(ClientError::SessionChanged))
+            ));
+        }
+        "eof" | "eof before reply" => {
+            h.frames.close_channel();
+            h.host.settle();
+        }
+        "decode error" => {
+            h.frames.unbounded_send(json!({"invalid":true})).unwrap();
+            h.host.settle();
+        }
+        _ => {
+            send_reply.send(json!({"invalid":true})).unwrap();
+            h.host.settle();
+        }
+    }
+    if exit != "deselected" {
+        assert!(
+            matches!(&*h.result.borrow(), Some(Err(ClientError::DeliveryUnknown))),
+            "{exit}"
+        );
+    }
+    let launches = h.requests("orchestration.launchThread");
+    assert_eq!(
+        h.client.composer_drafts().document().borrow()["draftThreadsByThreadKey"][&h.id]["rustWorktreeDraftSubmission"]
+            ["message"],
+        launches[0]["initialMessage"]["messageId"],
+        "{exit} must keep the durable send fence"
+    );
+    h.publish_shell(&h.key.thread.0.clone());
+    let view = h.draft_view();
+    assert!(view.setup.is_none(), "{exit} must remove the running card");
+    assert!(
+        view.busy && !view.editable,
+        "{exit} must fence the possible send"
+    );
+    assert_eq!(view.prompt, "run this once", "{exit}");
+    assert_eq!(
+        view.banner.as_deref(),
+        Some(ClientError::DeliveryUnknown.to_string().as_str())
+    );
+    assert!(h.client.composer_drafts().document().borrow()["draftThreadsByThreadKey"][&h.id]
+            ["promotedTo"].is_null());
+    assert_eq!(launches.len(), 1);
+}
+#[test]
+fn deselected_setup_retires_its_card_without_promoting() {
+    abandoned_setup_exit("deselected");
+}
+
+#[test]
+fn ended_setup_stream_retires_its_card_without_promoting() {
+    abandoned_setup_exit("eof");
+}
+
+#[test]
+fn ended_setup_stream_still_fences_a_launch_waiting_for_its_reply() {
+    abandoned_setup_exit("eof before reply");
+}
+
+#[test]
+fn setup_stream_error_retires_its_card_without_promoting() {
+    abandoned_setup_exit("decode error");
+}
+
+#[test]
+fn uncertain_launch_retires_its_card_without_promoting() {
+    abandoned_setup_exit("unknown reply");
+}
+
+#[test]
+fn replacing_a_draft_requires_an_explicit_discard_acknowledgement() {
+    let mut h = WorktreeDraft::start();
+    h.discard_ack.set(false);
+    let view = h.view().unwrap();
+    let action = h.work_locally(&view);
+    h.host.spawn(async move { action.await.unwrap() });
+    h.host.settle();
+    h.reply_cancel(json!({"cancelled":true}));
+    h.frame("cancelled", 3, false);
+    assert!(matches!(
+        &*h.result.borrow(),
+        Some(Err(ClientError::DeliveryUnknown))
+    ));
+    assert_eq!(h.requests("orchestration.dispatchCommand").len(), 1);
+    assert_eq!(h.requests("orchestration.launchThread").len(), 1);
+    assert_eq!(h.drafts.draft_key(&h.id), Some(h.key.clone()));
+    assert_eq!(h.draft_view().prompt, "run this once");
+}
+
+#[test]
+fn retry_after_failed_setup_discards_the_original_before_launch() {
+    let mut h = WorktreeDraft::start();
+    h.frame("failed", 3, false);
+    let revision = h
+        .drafts
+        .set_prompt(&h.id, "edited retry".into(), 0)
+        .unwrap();
+    let drafts = h.drafts.clone();
+    let id = h.id.clone();
+    h.host.spawn(async move {
+        let _ = drafts
+            .submit(
+                id,
+                revision,
+                t3_client::operations::ComposerDispatchMode::Auto,
+            )
+            .await;
+    });
+    h.host.settle();
+    let launches = h.requests("orchestration.launchThread");
+    assert_eq!(launches.len(), 2);
+    let discards = h.requests("orchestration.dispatchCommand");
+    assert_eq!(discards.len(), 1);
+    assert_eq!(
+        discards[0]["onlyIfUnstartedMessageId"],
+        launches[0]["initialMessage"]["messageId"]
+    );
+    assert_eq!(launches[1]["initialMessage"]["text"], "edited retry");
+}
+
+#[test]
+fn repeated_work_locally_after_the_cancel_reply_is_silent() {
+    let mut h = WorktreeDraft::start();
+    let view = h.view().unwrap();
+    let action = h.work_locally(&view);
+    h.host.spawn(async move { action.await.unwrap() });
+    h.host.settle();
+    h.reply_cancel(json!({"cancelled":true}));
+    let repeated = h.work_locally(&view);
+    h.host
+        .run(repeated)
+        .expect("the tracker has not settled yet");
+    assert_eq!(h.requests("worktreeSetup.cancel").len(), 1);
+    assert_eq!(h.requests("orchestration.launchThread").len(), 1);
 }

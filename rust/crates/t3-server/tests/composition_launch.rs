@@ -1187,3 +1187,108 @@ async fn a_linked_project_can_launch_into_its_main_worktree() {
     first_turn_completes(&mut s, "thread:main").await;
     s.runtime.take().unwrap().shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn replacing_an_unstarted_draft_leaves_only_one_active_thread_and_prompt() {
+    for cancelled in [true, false] {
+        let mut server = Server::start().await;
+        let root = server.home().join("draft");
+        repository(&root);
+        let scripts = if cancelled {
+            blocking_script()
+        } else {
+            json!([{"id":"setup","name":"Setup","command":"exit 1","icon":"configure",
+                "runOnWorktreeCreate":true,"async":false}])
+            .to_string()
+        };
+        server.insert_project("draft-project", &root, &scripts);
+        let setup = server.subscribe("subscribeWorktreeSetup", json!({"threadId":"reserved"}));
+        let mut original = launch(
+            "reserved",
+            "draft-project",
+            json!({"type":"worktree","baseRef":"main","branch":"feature/draft"}),
+            "auto-accept-edits",
+        );
+        original["initialMessage"]["messageId"] = json!("prompt:reserved");
+        ok(server.call("orchestration.launchThread", original).await);
+        if cancelled {
+            server
+                .until(&setup, |value| {
+                    value["phase"] == "running" && value["setupScript"].is_object()
+                })
+                .await;
+            assert_eq!(
+                ok(server
+                    .call("worktreeSetup.cancel", json!({"threadId":"reserved"}))
+                    .await)["cancelled"],
+                true
+            );
+        }
+        let phase = if cancelled { "cancelled" } else { "failed" };
+        server.until(&setup, |value| value["phase"] == phase).await;
+        let discard = |command, thread, message| {
+            json!({
+                "type":"thread.delete", "commandId":command, "threadId":thread,
+                "onlyIfUnused":true, "onlyIfUnstartedMessageId":message
+            })
+        };
+        assert!(matches!(
+            server
+                .call(
+                    "orchestration.dispatchCommand",
+                    discard("wrong-message", "reserved", "unrelated")
+                )
+                .await,
+            Exit::Failure { .. }
+        ));
+        let retired = ok(server
+            .call(
+                "orchestration.dispatchCommand",
+                discard("retire-draft", "reserved", "prompt:reserved"),
+            )
+            .await);
+        assert_eq!(retired["discardedUnstartedDraft"], true);
+
+        let strategy = if cancelled {
+            json!({"type":"root"})
+        } else {
+            // The retry's project now has a successful setup.
+            server.database().execute("UPDATE projection_projects SET scripts_json = '[]' WHERE project_id = 'draft-project'", []).unwrap();
+            json!({"type":"worktree","baseRef":"main","branch":"feature/retry"})
+        };
+        let mut retry = launch(
+            "replacement",
+            "draft-project",
+            strategy,
+            "auto-accept-edits",
+        );
+        retry["initialMessage"]["messageId"] = json!("prompt:replacement");
+        ok(server.call("orchestration.launchThread", retry).await);
+        first_turn_completes(&mut server, "replacement").await;
+        assert!(matches!(
+            server
+                .call(
+                    "orchestration.dispatchCommand",
+                    discard("already-started", "replacement", "prompt:replacement")
+                )
+                .await,
+            Exit::Failure { .. }
+        ));
+
+        let database = server.database();
+        let mut statement = database.prepare(
+            "SELECT t.thread_id, json_extract(m.payload_json, '$.text')
+             FROM orchestration_v2_projection_threads t
+             LEFT JOIN orchestration_v2_projection_messages m ON t.thread_id = m.thread_id AND m.role = 'user'
+             WHERE t.deleted_at IS NULL ORDER BY t.thread_id, m.message_id"
+        ).unwrap();
+        let active = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(active, [("replacement".into(), Some("Hello".into()))]);
+    }
+}

@@ -6,11 +6,16 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
         let document = self.drafts.document();
         let doc = document.borrow().clone();
         let session = &doc["draftThreadsByThreadKey"][id];
+        let pending_submission = self
+            .draft_target(id)
+            .and_then(|target| self.draft_submission(&target))
+            .is_some_and(|submission| !submission.settled);
         let destination = session
             .get("promotedTo")
             .filter(|d| !d.is_null())
             .or_else(|| doc["promotedDraftRedirects"].get(id));
-        if !self.state.busy.borrow().contains(id)
+        if !pending_submission
+            && !self.state.busy.borrow().contains(id)
             && let Some(destination) = destination.and_then(policy::session_key)
             && self
                 .shell(&destination)
@@ -35,7 +40,9 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
         let unavailable = environment.is_none_or(|e| e.state.phase != Phase::Connected);
         let authority = self.drafts.view(id);
         let can_operate = self.can_operate(&key);
-        let busy = self.state.busy.borrow().contains(id)
+        let submitting = self.state.busy.borrow().contains(id);
+        let busy = submitting
+            || pending_submission
             || self.runtime.pending_messages(&key).iter().any(|m| {
                 !matches!(
                     m.state,
@@ -88,12 +95,15 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
             unavailable,
             disabled_reason: reason,
             setup: self.setup_view(id),
-            banner: self
-                .state
-                .errors
-                .borrow()
-                .get(&Target::Draft(id.into()))
-                .cloned(),
+            banner: if pending_submission && !submitting {
+                Some(ClientError::DeliveryUnknown.to_string())
+            } else {
+                self.state
+                    .errors
+                    .borrow()
+                    .get(&Target::Draft(id.into()))
+                    .cloned()
+            },
         };
         let mut cache = self.state.views.borrow_mut();
         let view = if let Some(current) = cache.get(id).filter(|current| current.as_ref() == &view)

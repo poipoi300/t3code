@@ -495,6 +495,8 @@ fn draft_chat_view(
         .attachments(&initial.id)
         .map(|session| ComposerAttachments::new(session, disabled));
     let busy = signal(false);
+    let submit_error = signal(None::<Text>);
+    let setup_busy = signal(false);
     let submit_owner = TaskOwner::here();
     let nav = navigator();
     let origin = nav.top();
@@ -522,6 +524,7 @@ fn draft_chat_view(
         }
         busy.set(true);
         error.set(None);
+        submit_error.set(None);
         let operation =
             client
                 .get()
@@ -533,7 +536,7 @@ fn draft_chat_view(
             match result {
                 Ok(key) if nav.top() == origin => nav.open(Route::Thread(key)),
                 Ok(_) => {}
-                Err(message) => error.set(Some(message)),
+                Err(message) => submit_error.set(Some(message)),
             }
         });
     });
@@ -629,14 +632,21 @@ fn draft_chat_view(
             let callback = |action| {
                 let snapshot = frame.snapshot.clone();
                 Rc::new(move || {
-                    error.set(None);
+                    if setup_busy.get_untracked() {
+                        return;
+                    }
+                    setup_busy.set(true);
                     let operation =
                         client
                             .get()
                             .act_on_draft_setup(id.get(), snapshot.clone(), action);
                     submit_owner.spawn(async move {
-                        if let Err(message) = operation.await {
-                            error.set(Some(message));
+                        let result = operation.await;
+                        setup_busy.set(false);
+                        if action == DraftSetupAction::WorkLocally
+                            && let Err(message) = result
+                        {
+                            submit_error.set(Some(message));
                         }
                     });
                 }) as Rc<dyn Fn()>
@@ -736,20 +746,47 @@ fn draft_chat_view(
                                 )
                                 .child(surface)
                                 .child(dynamic(move || {
-                                    let message = attachments
+                                    let message = |message: Text| {
+                                        let message = message.resolve();
+                                        (!setup.with(|frame| {
+                                            frame.as_ref().is_some_and(|frame| {
+                                                setup_reports_failure(
+                                                    &frame.snapshot,
+                                                    message.as_ref(),
+                                                )
+                                            })
+                                        }))
+                                        .then_some(message)
+                                    };
+                                    let reported = draft(current)
+                                        .and_then(|value| value.banner.clone())
+                                        .and_then(message)
+                                        .or_else(|| submit_error.get().and_then(message));
+                                    attachments
                                         .and_then(ComposerAttachments::error)
-                                        .or_else(|| {
-                                            draft(current).and_then(|value| value.banner.clone())
-                                        });
-                                    message.map(|message| {
-                                        text(message.resolve())
-                                            .app_class(tw("pt-4 text-sm text-muted-foreground"))
-                                    })
+                                        .map(|error| error.resolve())
+                                        .or(reported)
+                                        .map(|message| {
+                                            text(message)
+                                                .role(AccessibilityRole::Alert)
+                                                .app_class(tw("pt-4 text-sm text-muted-foreground"))
+                                        })
                                 })),
                         ),
                 ),
         )
         .into_element()
+}
+
+fn setup_reports_failure(snapshot: &WorktreeSetupSnapshot, message: &str) -> bool {
+    use t3_contracts::worktree_setup::WorktreeSetupPhase;
+    match snapshot.phase {
+        WorktreeSetupPhase::Failed => {
+            snapshot.error.as_deref() == Some(message) || message == t("Worktree setup failed")
+        }
+        WorktreeSetupPhase::Cancelled => message == t("Worktree setup cancelled"),
+        _ => false,
+    }
 }
 
 /// Port of chat/DraftHeroHeadline.tsx DraftHeroHeadline; the client owns draft retargeting.

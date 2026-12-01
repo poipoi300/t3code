@@ -5,6 +5,7 @@ use crate::{
     view_logic::chat_view::worktree_setup_agent_started,
 };
 use t3_contracts::{
+    base_schemas::MessageId,
     rpc::{WsSubscribeWorktreeSetupRpc, WsWorktreeSetupCancelRpc},
     worktree_setup::{
         WorktreeSetupCancelInput, WorktreeSetupPhase, WorktreeSetupSnapshot,
@@ -29,6 +30,23 @@ pub(super) struct DraftTarget {
     pub id: String,
     pub key: ThreadKey,
     pub project: ProjectKey,
+}
+
+pub(super) const DRAFT_SUBMISSION: &str = "rustWorktreeDraftSubmission";
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct DraftSubmission {
+    pub key: ThreadKey,
+    pub project: crate::types::ProjectId,
+    pub message: MessageId,
+    pub settled: bool,
+}
+
+impl DraftSubmission {
+    pub fn read(session: &Value, target: &DraftTarget) -> Option<Self> {
+        let saved: Self = serde_json::from_value(session[DRAFT_SUBMISSION].clone()).ok()?;
+        (saved.key == target.key && saved.project == target.project.project).then_some(saved)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -149,6 +167,9 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
             .cloned()
             .ok_or(ClientError::SessionChanged)?;
         let endpoint = self.setup_endpoint(&setup)?;
+        if setup.cancellation.get() != Cancellation::Idle {
+            return Ok(());
+        }
         let offered = self
             .setup_view(&id)
             .is_some_and(|view| view.can_cancel && Rc::ptr_eq(&snapshot, &view.snapshot));
@@ -175,7 +196,7 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
     }
 }
 
-fn setup_rpc_error(error: RpcCallError) -> ClientError {
+pub(super) fn setup_rpc_error(error: RpcCallError) -> ClientError {
     match error {
         RpcCallError::NotSent(_) => ClientError::SessionChanged,
         _ => ClientError::DeliveryUnknown,

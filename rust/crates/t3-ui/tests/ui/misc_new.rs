@@ -31,11 +31,16 @@ use t3_ui::{
 
 use crate::support::{DESKTOP, PHONE};
 
+static SETUP_REPLY: std::sync::Mutex<Option<futures::channel::oneshot::Sender<()>>> =
+    std::sync::Mutex::new(None);
+
 struct RejectedDraft {
     draft: RefCell<DraftView>,
     updates: mpsc::UnboundedSender<Rc<NewThreadView>>,
     receiver: RefCell<Option<mpsc::UnboundedReceiver<Rc<NewThreadView>>>>,
     calls: Signal<usize>,
+    setup_requests: Signal<usize>,
+    hold_setup: bool,
     files: Option<AttachmentSession>,
 }
 
@@ -76,10 +81,13 @@ impl NewThreadClient for RejectedDraft {
         _: ComposerDispatchMode,
     ) -> LocalBoxFuture<'static, Result<ThreadKey, Text>> {
         self.calls.update(|calls| *calls += 1);
-        futures::future::ready(Err(Text::client_key(
-            "This connection cannot add projects.",
-        )))
-        .boxed_local()
+        let error = Text::client_key("This connection cannot add projects.");
+        let mut draft = self.draft.borrow_mut();
+        draft.banner = Some(error.clone());
+        self.updates
+            .unbounded_send(Rc::new(NewThreadView::Draft(Rc::new(draft.clone()))))
+            .expect("mounted session");
+        futures::future::ready(Err(error)).boxed_local()
     }
     fn act_on_draft_setup(
         &self,
@@ -87,21 +95,46 @@ impl NewThreadClient for RejectedDraft {
         snapshot: Rc<t3_contracts::worktree_setup::WorktreeSetupSnapshot>,
         action: DraftSetupAction,
     ) -> LocalBoxFuture<'static, Result<(), Text>> {
+        self.setup_requests.update(|count| *count += 1);
+        if action == DraftSetupAction::Cancel {
+            return futures::future::ready(Err(Text::client_key(
+                t3_client::ClientError::DeliveryUnknown.to_string(),
+            )))
+            .boxed_local();
+        }
         let mut draft = self.draft.borrow_mut();
         assert_eq!(id, draft.id);
-        assert!(action == DraftSetupAction::WorkLocally);
         let setup = draft.setup.as_mut().expect("setup was offered");
-        assert!(Rc::ptr_eq(&snapshot, &setup.snapshot));
+        if !Rc::ptr_eq(&snapshot, &setup.snapshot) {
+            return futures::future::ready(Err(Text::client_key(
+                t3_client::ClientError::SessionChanged.to_string(),
+            )))
+            .boxed_local();
+        }
         let failed = Rc::make_mut(&mut setup.snapshot);
         failed.phase = t3_contracts::worktree_setup::WorktreeSetupPhase::Failed;
         failed.error = Some("Fetch authentication failed".into());
         setup.can_cancel = false;
-        self.updates
-            .unbounded_send(Rc::new(NewThreadView::Draft(Rc::new(draft.clone()))))
-            .expect("mounted session");
-        futures::future::ready(Err(Text::client_key(
-            t3_client::ClientError::DeliveryUnknown.to_string(),
-        )))
+        let gate = if self.hold_setup {
+            draft.banner = Some(Text::client_key("Fetch authentication failed"));
+            let (reply, gate) = futures::channel::oneshot::channel();
+            *SETUP_REPLY.lock().expect("setup reply lock is healthy") = Some(reply);
+            Some(gate)
+        } else {
+            None
+        };
+        let view = Rc::new(NewThreadView::Draft(Rc::new(draft.clone())));
+        let updates = self.updates.clone();
+        async move {
+            let failure = if let Some(gate) = gate {
+                gate.await.expect("release the setup reply");
+                Text::client_key("Fetch authentication failed")
+            } else {
+                Text::client_key(t3_client::ClientError::DeliveryUnknown.to_string())
+            };
+            updates.unbounded_send(view).expect("mounted session");
+            Err(failure)
+        }
         .boxed_local()
     }
     fn attachments(&self, _: &str) -> Option<AttachmentSession> {
@@ -118,6 +151,7 @@ struct HarnessProps {
     /// Whether the draft can take files.
     files: bool,
     worktree: bool,
+    hold_setup: bool,
 }
 
 /// A draft's attachment intake on an environment that stages large files.
@@ -146,6 +180,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     theme::install(&theme::ThemeChoice::default());
     provide_context(Navigator::new(Route::Draft("saved".into())));
     let calls = signal(0usize);
+    let setup_requests = signal(0usize);
     let (updates, receiver) = mpsc::unbounded();
     provide_context(NewThreadRuntime(Rc::new(RejectedDraft {
         draft: RefCell::new(DraftView {
@@ -178,6 +213,8 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         updates,
         receiver: RefCell::new(Some(receiver)),
         calls,
+        setup_requests,
+        hold_setup: props.hold_setup,
         files: props.files.then(staging),
     })));
     // The sized wrapper keeps the screen's full height; the provider itself is only a fragment.
@@ -189,7 +226,10 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                 .w_full()
                 .h_full()
                 .child(new_thread::screen(Some("saved")))
-                .child(text(move || format!("Submission calls: {}", calls.get()))),
+                .child(text(move || format!("Submission calls: {}", calls.get())))
+                .child(text(move || {
+                    format!("Setup requests: {}", setup_requests.get())
+                })),
             t3_ui::ui::toast::Position::TopRight,
         ))
 }
@@ -202,6 +242,7 @@ fn start(window: (f32, f32), denied: bool) -> Headless {
             denied,
             files: false,
             worktree: false,
+            hold_setup: false,
         }))
     })
     .expect("draft harness")
@@ -217,6 +258,7 @@ fn draft_shows_live_setup_and_keeps_the_action_result_after_the_card_updates() {
                 denied: false,
                 files: false,
                 worktree: true,
+                hold_setup: false,
             }))
         })
         .expect("draft setup harness");
@@ -244,6 +286,7 @@ fn a_large_copy_of_chips_pastes_into_a_draft_as_text() {
             denied: false,
             files: true,
             worktree: false,
+            hold_setup: false,
         }))
     })
     .expect("draft harness");
@@ -282,6 +325,11 @@ fn a_rejected_creation_preserves_the_composer_and_its_prompt_at_both_sizes() {
             .expect("submit through CMP-SEND");
         app.wait_for("This connection cannot add projects.")
             .expect("rejection shown");
+        assert_eq!(
+            app.screen()
+                .count("text:This connection cannot add projects."),
+            Ok(1)
+        );
         assert!(app.screen().shows("Retain this draft"));
         assert!(app.screen().shows("Submission calls: 1"));
         app.type_text("id:composer-editor", " and my edits")
@@ -765,4 +813,46 @@ fn starting_without_a_project_reports_its_answer_after_the_draft_changed() {
         app.wait_for("scratch answered")
             .unwrap_or_else(|error| panic!("answer lost at {window:?}: {error}"));
     }
+}
+
+#[test]
+fn draft_cancel_is_silent_and_a_double_press_reports_one_setup_failure() {
+    let mut app = Headless::start(EngineConfig {
+        ui_sets: t3_ui::registries(),
+        viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
+        ..EngineConfig::new(Root::new::<Harness>(|| HarnessProps {
+            denied: false,
+            files: false,
+            worktree: true,
+            hold_setup: true,
+        }))
+    })
+    .expect("draft setup harness");
+    app.wait_for("Fetch base branch").unwrap();
+    app.press("role:button[Cancel]").unwrap();
+    app.wait_for("Setup requests: 1").unwrap();
+    assert!(
+        !app.screen()
+            .shows(&t3_client::ClientError::DeliveryUnknown.to_string())
+    );
+    app.press("role:button[Work locally]").unwrap();
+    app.wait_for("Setup requests: 2").unwrap();
+    app.press("role:button[Work locally]").unwrap();
+    assert!(app.screen().shows("Setup requests: 2"));
+    assert!(
+        !app.screen()
+            .shows(&t3_client::ClientError::SessionChanged.to_string())
+    );
+    SETUP_REPLY
+        .lock()
+        .expect("setup reply lock is healthy")
+        .take()
+        .unwrap()
+        .send(())
+        .unwrap();
+    app.wait_for("Fetch authentication failed").unwrap();
+    assert_eq!(
+        app.screen().count("text:Fetch authentication failed"),
+        Ok(1)
+    );
 }

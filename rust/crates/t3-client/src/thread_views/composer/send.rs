@@ -45,7 +45,7 @@ pub(super) const SCOPED_DRAFT_SEND: &str = "sessionBoundDraftSend";
 enum SubmissionSource {
     Composer,
     App,
-    ScopedDraft(Rc<DraftSendGuard>),
+    ScopedDraft(MessageId, Rc<DraftSendGuard>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -300,14 +300,33 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
     pub fn state(&self, id: &MessageId) -> Option<SendState> {
         self.inner.states.borrow().get(id).cloned()
     }
+    fn draft_send_command_status(&self, id: &MessageId) -> Option<CommandStatus> {
+        self.inner
+            .outbox
+            .messages()
+            .iter()
+            .find(|message| &message.message_id == id)
+            .and_then(|message| self.inner.commands.status(&message.command_id))
+    }
+
+    pub(crate) fn draft_send_may_have_landed(&self, id: &MessageId) -> bool {
+        matches!(
+            self.state(id),
+            Some(SendState::Accepted { .. } | SendState::AwaitingConfirmation)
+        ) || matches!(
+            self.draft_send_command_status(id),
+            Some(
+                CommandStatus::UnknownDelivery
+                    | CommandStatus::Accepted { .. }
+                    | CommandStatus::AcceptedAwaitingEntity
+            )
+        )
+    }
+
     pub(crate) fn interrupted_draft_send(&self, id: &MessageId) -> ClientError {
-        let possibly_sent = self.state(id) == Some(SendState::AwaitingConfirmation)
-            || self.inner.outbox.messages().iter().any(|message| {
-                &message.message_id == id
-                    && self.inner.commands.status(&message.command_id)
-                        == Some(CommandStatus::UnknownDelivery)
-            });
-        if possibly_sent {
+        if self.state(id) == Some(SendState::AwaitingConfirmation)
+            || self.draft_send_command_status(id) == Some(CommandStatus::UnknownDelivery)
+        {
             ClientError::DeliveryUnknown
         } else {
             ClientError::SessionChanged
@@ -589,6 +608,7 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
         key: &ThreadKey,
         text: String,
         options: SendOptions,
+        message: MessageId,
         guard: Rc<DraftSendGuard>,
     ) -> Result<MessageId, ClientError> {
         self.enqueue_submission(
@@ -597,7 +617,7 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
             options,
             None,
             None,
-            SubmissionSource::ScopedDraft(guard),
+            SubmissionSource::ScopedDraft(message, guard),
         )
         .await
     }
@@ -784,10 +804,12 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
             }
             extra.insert("queuedRunId".into(), serde_json::to_value(run)?);
             message
+        } else if let SubmissionSource::ScopedDraft(id, _) = &source {
+            id.clone()
         } else {
             MessageId(crate::operations::allocate_command_id(self.inner.platform.as_ref(), None)?.0)
         };
-        if let SubmissionSource::ScopedDraft(guard) = &source {
+        if let SubmissionSource::ScopedDraft(_, guard) = &source {
             if !guard() {
                 return Err(ClientError::SessionChanged);
             }
@@ -826,7 +848,9 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
             self.inner.changes.notify();
             return Err(error);
         }
-        self.accept_web_draft(key, captured_draft).await?;
+        if !matches!(source, SubmissionSource::ScopedDraft(..)) {
+            self.accept_web_draft(key, captured_draft).await?;
+        }
         self.inner.changes.notify();
         Ok(message_id)
     }

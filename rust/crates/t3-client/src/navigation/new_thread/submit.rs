@@ -1,12 +1,17 @@
 use super::{
-    worktree::{Cancellation, DraftSetup, DraftTarget},
+    worktree::{
+        Cancellation, DRAFT_SUBMISSION, DraftSetup, DraftSubmission, DraftTarget, setup_rpc_error,
+    },
     *,
 };
 use crate::{
-    services::sessions::SessionBoundAction, view_logic::chat_view::worktree_setup_agent_started,
+    rpc::{RpcEndpoint, SessionEndpoint},
+    services::sessions::SessionBoundAction,
+    thread_views::composer::send::SendService,
+    view_logic::chat_view::worktree_setup_agent_started,
 };
 use futures::stream::FusedStream;
-use t3_contracts::worktree_setup::WorktreeSetupPhase;
+use t3_contracts::{base_schemas::MessageId, worktree_setup::WorktreeSetupPhase};
 
 type DraftBinding = SessionBoundAction<DraftTarget>;
 
@@ -22,6 +27,44 @@ impl Drop for Busy {
         self.0.changed.invalidate();
     }
 }
+struct ScopedSubmission<'a, P: Platform + Clone + 'static> {
+    service: NewThreadRuntime<P>,
+    send: &'a SendService<P, SessionEndpoint>,
+    target: DraftTarget,
+    message: MessageId,
+}
+
+impl<P: Platform + Clone + 'static> Drop for ScopedSubmission<'_, P> {
+    fn drop(&mut self) {
+        let service = &self.service;
+        let id = &self.target.id;
+        let submission = DraftSubmission::read(
+            &service.drafts.document().borrow()["draftThreadsByThreadKey"][id],
+            &self.target,
+        )
+        .filter(|submission| submission.message == self.message);
+        if submission
+            .as_ref()
+            .is_some_and(|submission| submission.settled)
+        {
+            return;
+        }
+        service.state.setups.borrow_mut().remove(id);
+        let maybe_sent = self.send.draft_send_may_have_landed(&self.message);
+        if submission.is_some() && !maybe_sent {
+            let id = id.clone();
+            if let Err(error) = service.drafts.update(Box::new(move |doc| {
+                doc["draftThreadsByThreadKey"][id]
+                    .as_object_mut()
+                    .map(|session| session.remove(DRAFT_SUBMISSION));
+                Ok(())
+            })) {
+                log::warn!("Could not clear an unsent draft submission: {error}");
+            }
+        }
+    }
+}
+
 impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
     fn ensure_submission_target(&self, id: &str, captured: &Value) -> Result<(), ClientError> {
         let document = self.drafts.document();
@@ -129,17 +172,12 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
                 }
             });
         }
-        let failed_setup = self.setup_view(id).is_some_and(|view| {
-            matches!(
-                view.snapshot.phase,
-                WorktreeSetupPhase::Failed | WorktreeSetupPhase::Cancelled
-            ) && !worktree_setup_agent_started(&view.snapshot)
-        });
-        if self
-            .runtime
-            .pending_messages(key)
-            .iter()
-            .any(|message| !failed_setup || !matches!(message.state, SendState::Accepted { .. }))
+        let prior = self.draft_submission(&target);
+        if prior.as_ref().is_some_and(|submission| !submission.settled)
+            || self.runtime.pending_messages(key).iter().any(|message| {
+                !matches!(message.state, SendState::Restored { .. })
+                    && (prior.is_none() || !matches!(message.state, SendState::Accepted { .. }))
+            })
             || !self.state.busy.borrow_mut().insert(id.into())
         {
             return Err(ClientError::InvalidPayload(
@@ -152,8 +190,18 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
             .errors
             .borrow_mut()
             .remove(&Target::Draft(id.into()));
-        if failed_setup {
+        if let Some(prior) = prior {
+            let binding = self
+                .runtime
+                .bind_action(&key.environment, target.clone())
+                .map_err(|_| ClientError::SessionChanged)?;
+            self.discard_unstarted_draft(&binding, &target, &prior.message, &*selected)
+                .await?;
+            let changed = self.drafts.view(id).revision != revision;
             self.reserve_retry(id, false)?;
+            if changed {
+                return Err(ClientError::SessionChanged);
+            }
             target = self.draft_target(id).ok_or(ClientError::SessionChanged)?;
             revision = self.drafts.view(id).revision;
         }
@@ -241,6 +289,18 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
         } else {
             local_binding
         };
+        let scoped = if binding.is_some() {
+            let message = MessageId(operations::allocate_command_id(&self.platform, None)?.0);
+            self.save_draft_submission(&target, message.clone(), false)?;
+            Some(ScopedSubmission {
+                service: self.clone(),
+                send: &send,
+                target: target.clone(),
+                message,
+            })
+        } else {
+            None
+        };
         let setup = binding.as_ref().filter(|_| preparing).map(|binding| {
             let setup = Rc::new(DraftSetup {
                 target: target.clone(),
@@ -288,23 +348,24 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
             ..Default::default()
         };
         let text = authority.prompt.to_string();
-        let message = match &send_guard {
-            Some(guard) => {
-                send.submit_scoped_draft(&key, text, options, guard.clone())
-                    .await?
+        let message = if let (Some(guard), Some(scoped)) = (&send_guard, &scoped) {
+            self.drafts.flush().await?;
+            if !self.composer_matches(id, &saved["draftsByThreadKey"][id]) {
+                return Err(ClientError::SessionChanged);
             }
-            None => send.submit(&key, text, options).await?,
+            send.submit_scoped_draft(&key, text, options, scoped.message.clone(), guard.clone())
+                .await?
+        } else {
+            let message = send.submit(&key, text, options).await?;
+            self.drafts.clear_revision(id, revision)?;
+            self.ensure_submission_target(id, session)?;
+            let id_owned = id.to_owned();
+            self.drafts.update(Box::new(move |doc| {
+                web_drafts::mark_promoting(doc, &id_owned, None);
+                Ok(())
+            }))?;
+            message
         };
-        if binding.is_some() && self.draft_target(id).as_ref() != Some(&target) {
-            return Err(send.interrupted_draft_send(&message));
-        }
-        self.drafts.clear_revision(id, revision)?;
-        self.ensure_submission_target(id, session)?;
-        let id_owned = id.to_owned();
-        self.drafts.update(Box::new(move |doc| {
-            web_drafts::mark_promoting(doc, &id_owned, None);
-            Ok(())
-        }))?;
         loop {
             if let Some(binding) = &binding {
                 let current = self.draft_target(id);
@@ -316,6 +377,17 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
             }
             let send_state = send.state(&message);
             if let Some(SendState::Restored { draft_key, reason }) = send_state {
+                if scoped.is_some() {
+                    send.dismiss_message(&message);
+                    return Err(if reason == ClientError::SessionChanged.to_string() {
+                        ClientError::SessionChanged
+                    } else {
+                        ClientError::Rejected {
+                            message: reason,
+                            detail: None,
+                        }
+                    });
+                }
                 let id = id.to_owned();
                 let session = session.clone();
                 let original = saved["draftsByThreadKey"][&id].clone();
@@ -335,9 +407,6 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
                 }))?;
                 self.drafts.flush().await?;
                 send.dismiss_message(&message);
-                if binding.is_some() && reason == ClientError::SessionChanged.to_string() {
-                    return Err(ClientError::SessionChanged);
-                }
                 return Err(ClientError::Rejected {
                     message: reason,
                     detail: None,
@@ -356,16 +425,27 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
                     ready = snapshot.phase == WorktreeSetupPhase::Done
                         || worktree_setup_agent_started(&snapshot);
                     if !ready && snapshot.phase != WorktreeSetupPhase::Running {
-                        let unchanged =
-                            self.restore_setup_draft(id, &saved["draftsByThreadKey"][id])?;
+                        self.save_draft_submission(&target, message.clone(), true)?;
                         if snapshot.phase == WorktreeSetupPhase::Cancelled
                             && setup.cancellation.get()
                                 == Cancellation::Cancelled(DraftSetupAction::WorkLocally)
                         {
+                            let saved_draft = &saved["draftsByThreadKey"][id];
+                            if !self.composer_matches(id, saved_draft) {
+                                return Err(ClientError::SessionChanged);
+                            }
+                            self.discard_unstarted_draft(
+                                &setup.binding,
+                                &target,
+                                &message,
+                                &*selected,
+                            )
+                            .await?;
+                            let unchanged = self.composer_matches(id, saved_draft);
+                            self.reserve_retry(id, true)?;
                             if !unchanged {
                                 return Err(ClientError::SessionChanged);
                             }
-                            self.reserve_retry(id, true)?;
                             self.state.setups.borrow_mut().remove(id);
                             let target =
                                 self.draft_target(id).ok_or(ClientError::SessionChanged)?;
@@ -400,8 +480,13 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
                     .is_some_and(|s| web_drafts::promotion_ready(Some(s), false))
             {
                 self.state.setups.borrow_mut().remove(id);
+                if scoped.is_some() && self.composer_matches(id, &saved["draftsByThreadKey"][id]) {
+                    self.drafts
+                        .clear_revision(id, self.drafts.view(id).revision)?;
+                }
                 let id = id.to_owned();
                 self.drafts.update(Box::new(move |doc| {
+                    web_drafts::mark_promoting(doc, &id, None);
                     web_drafts::finalize_promotion(doc, &id);
                     Ok(())
                 }))?;
@@ -425,19 +510,78 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
         }
     }
 
-    fn restore_setup_draft(&self, id: &str, saved: &Value) -> Result<bool, ClientError> {
-        let unchanged =
-            !web_has_user_content(&self.drafts.document().borrow()["draftsByThreadKey"][id]);
-        let id = id.to_owned();
-        let saved = saved.clone();
+    fn composer_matches(&self, id: &str, saved: &Value) -> bool {
+        self.drafts.document().borrow()["draftsByThreadKey"][id] == *saved
+    }
+
+    pub(super) fn draft_submission(&self, target: &DraftTarget) -> Option<DraftSubmission> {
+        let document = self.drafts.document();
+        let doc = document.borrow();
+        let submission =
+            DraftSubmission::read(&doc["draftThreadsByThreadKey"][&target.id], target)?;
+        let send = self.runtime.messages(&target.key.environment);
+        // An outbox recovery may confirm an unsent request after the screen has left.
+        if matches!(
+            send.as_ref()
+                .and_then(|send| send.state(&submission.message)),
+            Some(SendState::Restored { .. })
+        ) {
+            return None;
+        }
+        Some(submission)
+    }
+
+    fn save_draft_submission(
+        &self,
+        target: &DraftTarget,
+        message: MessageId,
+        settled: bool,
+    ) -> Result<(), ClientError> {
+        let marker = serde_json::to_value(DraftSubmission {
+            key: target.key.clone(),
+            project: target.project.project.clone(),
+            message,
+            settled,
+        })?;
+        let id = target.id.clone();
         self.drafts.update(Box::new(move |doc| {
             web_drafts::mark_promoting(doc, &id, Some(&Value::Null));
-            if unchanged {
-                doc["draftsByThreadKey"][&id] = saved;
-            }
+            doc["draftThreadsByThreadKey"][id][DRAFT_SUBMISSION] = marker;
             Ok(())
         }))?;
-        Ok(unchanged)
+        Ok(())
+    }
+
+    async fn discard_unstarted_draft(
+        &self,
+        binding: &DraftBinding,
+        target: &DraftTarget,
+        message: &MessageId,
+        selected: &dyn Fn() -> bool,
+    ) -> Result<(), ClientError> {
+        if !selected() {
+            return Err(ClientError::SessionChanged);
+        }
+        let endpoint = binding.endpoint(&self.runtime, self.draft_target(&target.id).as_ref())?;
+        let command = OrchestrationV2Command::ThreadDelete(Box::new(
+            t3_contracts::orchestration_v2::CommandThreadDelete {
+                command_id: crate::types::CommandId(format!("{}:discard-draft", message.0)),
+                thread_id: target.key.thread.clone(),
+                only_if_unused: Some(Some(true)),
+                only_if_unstarted_message_id: Some(message.clone()),
+            },
+        ));
+        let reply = endpoint
+            .command::<WsOrchestrationV2DispatchCommandRpc>(command)
+            .await
+            .map_err(setup_rpc_error)?;
+        if reply.discarded_unstarted_draft != Some(true) {
+            return Err(ClientError::DeliveryUnknown);
+        }
+        if !selected() {
+            return Err(ClientError::SessionChanged);
+        }
+        binding.check(&self.runtime, self.draft_target(&target.id).as_ref())
     }
 
     fn reserve_retry(&self, id: &str, local: bool) -> Result<(), ClientError> {
@@ -446,6 +590,9 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
         self.drafts.update(Box::new(move |doc| {
             let session = &mut doc["draftThreadsByThreadKey"][&id];
             session["threadId"] = json!(thread);
+            if let Some(session) = session.as_object_mut() {
+                session.remove(DRAFT_SUBMISSION);
+            }
             if local {
                 session["envMode"] = json!("local");
                 session["startFromOrigin"] = json!(false);
