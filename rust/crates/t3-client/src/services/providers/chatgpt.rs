@@ -155,6 +155,11 @@ impl<P: Platform + Clone + 'static> ChatGptHandoff<P> {
         self.sessions.check()
     }
 
+    /// Fails once the target's session is not: [`Self::link`] needs no other.
+    pub fn check_target(&self) -> Result<(), ClientError> {
+        self.endpoint(&self.environment).map(drop)
+    }
+
     /// Prepares the target, runs the sign-in on the primary server and returns the finished
     /// profile. Dropping the future ends the sign-in. `method` is the chosen auth method, and
     /// `enable` first turns on the managed Codex runtime.
@@ -406,12 +411,25 @@ mod tests {
                 .expect("finished sign-in");
             handoff.check().expect("both sessions are live");
 
+            // A finished sign-in no longer depends on this computer's session.
+            let prior = store.snapshot().environments[&this_computer].session;
+            let mut primary_changes = store.subscribe_environment(&this_computer);
+            client.reconnect(&this_computer).await.expect("reconnect");
+            while store.snapshot().environments[&this_computer].session == prior {
+                primary_changes.next().await.expect("a new session");
+            }
+            assert!(matches!(handoff.check(), Err(ClientError::SessionChanged)));
+            handoff.check_target().expect("the target is untouched");
+
             let prior = store.snapshot().environments[&remote].session;
             client.reconnect(&remote).await.expect("reconnect");
             while store.snapshot().environments[&remote].session == prior || !connected() {
                 changes.next().await.expect("a new session");
             }
-            assert!(matches!(handoff.check(), Err(ClientError::SessionChanged)));
+            assert!(matches!(
+                handoff.check_target(),
+                Err(ClientError::SessionChanged)
+            ));
             assert!(matches!(
                 handoff.link(&transfer).await,
                 Err(ClientError::SessionChanged)
