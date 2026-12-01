@@ -98,6 +98,46 @@ pub fn is_scratch_project(workspace_root: &str, scratch_workspace_root: Option<&
     })
 }
 impl<P: Platform + Clone + 'static> GitPanel<P> {
+    pub fn details_browser(&self, key: &ThreadKey) -> crate::preview::browser::BrowserPreview<P> {
+        self.runtime.browser_preview(key.clone())
+    }
+
+    /// Follow the same selected provider as the composer, including a pending model pick.
+    pub fn details_usage(
+        &self,
+        key: &ThreadKey,
+    ) -> LocalBoxStream<
+        'static,
+        Option<(
+            t3_contracts::provider_usage_limits::ServerProviderUsageLimits,
+            t3_contracts::settings::TimestampFormat,
+        )>,
+    > {
+        use futures::StreamExt;
+        let models = self.runtime.composer_models(key);
+        let store = self.runtime.store().clone();
+        let key = key.clone();
+        let settings = self.runtime.composer_preferences();
+        futures::stream::once(async {})
+            .chain(models.changes())
+            .map(move |()| {
+                // A model resolved before the projection arrives may be the environment default.
+                store.shared_thread(&key)?;
+                let view = models.snapshot();
+                let limits = view
+                    .providers
+                    .iter()
+                    .find(|provider| provider.snapshot.instance_id == view.selection.instance_id)?
+                    .snapshot
+                    .usage_limits
+                    .as_ref()?
+                    .as_ref()?
+                    .clone();
+                Some((limits, settings.snapshot().timestamp_format.clone()))
+            })
+            .boxed_local()
+    }
+
     /// ThreadDetailsPanel's `offersGit`: a checkout, a loaded config and a project that is not
     /// the scratch folder. Until the config loads, a No project thread looks like any folder.
     pub fn offers_git(&self, key: &ThreadKey) -> bool {

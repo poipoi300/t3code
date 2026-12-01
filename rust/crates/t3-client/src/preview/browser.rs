@@ -5,8 +5,9 @@ use crate::{
     composition::ClientRuntime,
     platform::Platform,
     rpc::{RpcCallError, RpcEndpoint, SessionEndpoint},
+    services::sessions::SessionBoundAction,
     types::{Generation, ThreadKey},
-    view_logic::shell::preview_state::bound_configured_urls,
+    view_logic::shell::preview_state::{bound_configured_urls, thread_discovered_ports},
 };
 use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::LocalBoxStream};
 use t3_contracts::{
@@ -16,10 +17,10 @@ use t3_contracts::{
     preview::{
         DiscoveredLocalServer, DiscoveredLocalServerList, PreviewCloseInput, PreviewEvent,
         PreviewListInput, PreviewListResult, PreviewOpenInput, PreviewRuntime,
-        PreviewSessionSnapshot, PreviewTabId,
+        PreviewSessionSnapshot, PreviewStopLocalServerInput, PreviewTabId,
     },
     rpc::{
-        Empty, WsPreviewCloseRpc, WsPreviewListRpc, WsPreviewOpenRpc,
+        Empty, WsPreviewCloseRpc, WsPreviewListRpc, WsPreviewOpenRpc, WsPreviewStopLocalServerRpc,
         WsSubscribeDiscoveredLocalServersPayload, WsSubscribeDiscoveredLocalServersRpc,
         WsSubscribePreviewEventsRpc,
     },
@@ -36,6 +37,14 @@ pub enum BrowserAccess {
     Disconnected,
     Restricted,
     Connected { serial: u64, generation: Generation },
+}
+
+/// Controls and session identity for a snapshot of a thread's discovered servers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadServerAccess {
+    binding: SessionBoundAction<ThreadKey>,
+    pub can_open: bool,
+    pub can_stop: bool,
 }
 
 #[derive(Clone)]
@@ -173,6 +182,114 @@ impl<P: Platform + Clone + 'static> BrowserPreview<P> {
             .boxed_local()
     }
 
+    pub fn thread_server_access(&self) -> Option<ThreadServerAccess> {
+        let binding = self
+            .runtime
+            .bind_action(&self.thread.environment, self.thread.clone())
+            .ok()?;
+        let endpoint = binding.endpoint(&self.runtime, Some(&self.thread)).ok()?;
+        Some(ThreadServerAccess {
+            binding,
+            can_open: endpoint.grants_scope(AuthEnvironmentScope::PreviewOperate) == Some(true),
+            can_stop: self.can_stop_local_server(&endpoint),
+        })
+    }
+
+    fn can_stop_local_server(&self, endpoint: &SessionEndpoint) -> bool {
+        let scope =
+            t3_contracts::client_rpc_permissions::ClientGuardedRpcTag::PreviewStopLocalServer
+                .scope();
+        endpoint.grants_scope(scope) == Some(true)
+            && crate::workspace::git_panel::details::environment_config(
+                self.runtime.store(),
+                &self.thread.environment,
+            )
+            .is_some_and(|config| config.environment.capabilities.local_server_stop == Some(true))
+    }
+
+    pub fn thread_servers(
+        &self,
+        access: &ThreadServerAccess,
+    ) -> LocalBoxStream<'static, Result<Vec<DiscoveredLocalServer>, ClientError>> {
+        let endpoint = match access.binding.endpoint(&self.runtime, Some(&self.thread)) {
+            Ok(endpoint) => endpoint,
+            Err(error) => return futures::stream::once(async { Err(error) }).boxed_local(),
+        };
+        let thread = self.thread.thread.clone();
+        endpoint
+            .subscribe::<WsSubscribeDiscoveredLocalServersRpc>(
+                WsSubscribeDiscoveredLocalServersPayload {
+                    configured_urls: None,
+                },
+            )
+            .map(move |result| {
+                result.map(|list| {
+                    thread_discovered_ports(&list.servers, Some(&thread))
+                        .into_iter()
+                        .cloned()
+                        .collect()
+                })
+            })
+            .boxed_local()
+    }
+
+    pub fn discovered_external_url(&self, raw: &str) -> String {
+        let route = self
+            .runtime
+            .client(&self.thread.environment)
+            .and_then(|client| client.active_route_id())
+            .and_then(|id| {
+                self.runtime
+                    .environments()
+                    .into_iter()
+                    .find(|entry| entry.id == self.thread.environment)?
+                    .routes
+                    .into_iter()
+                    .find(|route| route.id == id)
+            });
+        route
+            .as_ref()
+            .and_then(|route| external_port_url(raw, route))
+            .unwrap_or_else(|| raw.to_owned())
+    }
+
+    pub fn open_discovered_server(
+        &self,
+        access: ThreadServerAccess,
+        url: String,
+    ) -> LocalBoxFuture<'static, Result<PreviewSessionSnapshot, BrowserCommandError>> {
+        let browser = self.clone();
+        async move {
+            let endpoint = access
+                .binding
+                .endpoint(&browser.runtime, Some(&browser.thread))
+                .map_err(BrowserCommandError::Client)?;
+            browser.open_on(endpoint, url).await
+        }
+        .boxed_local()
+    }
+
+    pub fn stop_local_server(
+        &self,
+        access: ThreadServerAccess,
+        input: PreviewStopLocalServerInput,
+    ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
+        let browser = self.clone();
+        async move {
+            let endpoint = access
+                .binding
+                .endpoint(&browser.runtime, Some(&browser.thread))?;
+            if !access.can_stop || !browser.can_stop_local_server(&endpoint) {
+                return Err(ClientError::SessionChanged);
+            }
+            endpoint
+                .command::<WsPreviewStopLocalServerRpc>(input)
+                .await
+                .map_err(stop_error)
+        }
+        .boxed_local()
+    }
+
     /// A chat link falls back to the system when the in-app browser is unavailable.
     pub fn open_link_in_app(
         &self,
@@ -272,6 +389,38 @@ impl<P: Platform + Clone + 'static> BrowserPreview<P> {
     }
 }
 
+fn external_port_url(raw: &str, route: &crate::connection::Route) -> Option<String> {
+    use crate::connection::{ConnectionMode, RouteKind, route_kind};
+    if route.mode == ConnectionMode::Local {
+        return None;
+    }
+    let mut url = url::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !matches!(
+            url.host_str()?,
+            "localhost" | "127.0.0.1" | "0.0.0.0" | "[::1]" | "[::]"
+        )
+    {
+        return None;
+    }
+    let environment = url::Url::parse(&route.http_base).ok()?;
+    let host = match route_kind(route, false) {
+        RouteKind::Loopback => "localhost",
+        RouteKind::Lan | RouteKind::Tailnet | RouteKind::Vpn => environment.host_str()?,
+        RouteKind::Public | RouteKind::Relay | RouteKind::Ssh => return None,
+    };
+    url.set_host(Some(host)).ok()?;
+    Some(url.to_string())
+}
+
+fn stop_error(error: RpcCallError) -> ClientError {
+    match error {
+        RpcCallError::NotSent(_) => ClientError::SessionChanged,
+        RpcCallError::Unknown => ClientError::DeliveryUnknown,
+        error => error.into_client_error(),
+    }
+}
+
 fn discovered_servers(
     list: DiscoveredLocalServerList,
     configured: &[TrimmedNonEmptyString],
@@ -357,6 +506,40 @@ impl From<RpcCallError> for BrowserCommandError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_proven_unsent_reports_session_refusal() {
+        assert!(matches!(
+            stop_error(RpcCallError::NotSent(ClientError::Disconnected)),
+            ClientError::SessionChanged
+        ));
+    }
+
+    #[test]
+    fn external_discovered_server_urls_use_only_the_direct_private_route() {
+        use crate::connection::{ConnectionMode, Route};
+        let mut route = Route {
+            id: "direct".into(),
+            environment: crate::types::EnvironmentId("remote".into()),
+            mode: ConnectionMode::Remote,
+            http_base: "https://workstation.example.ts.net:3773".into(),
+            ws_base: "wss://workstation.example.ts.net:3773".into(),
+        };
+        let raw = "http://127.0.0.1:5173/app?view=home#start";
+        assert_eq!(
+            external_port_url(raw, &route).as_deref(),
+            Some("http://workstation.example.ts.net:5173/app?view=home#start")
+        );
+        assert_eq!(
+            external_port_url("https://site.example:5173/app", &route),
+            None
+        );
+        route.mode = ConnectionMode::Local;
+        assert_eq!(external_port_url(raw, &route), None);
+        route.mode = ConnectionMode::Remote;
+        route.http_base = "https://public.example".into();
+        assert_eq!(external_port_url(raw, &route), None);
+    }
 
     #[test]
     fn discovery_matches_hosts_and_ports_and_normalizes_loopback() {

@@ -134,6 +134,22 @@ pub fn derive_latest_context_window_snapshot(
         updated_at,
     })
 }
+/// The latest context reported for the thread, including a fork's inherited usage.
+pub fn thread_context_window(
+    projection: &OrchestrationV2ThreadProjection,
+) -> Option<ContextWindowSnapshot> {
+    let provider = projection.provider_threads.iter().find(|provider| {
+        Some(&provider.id) == projection.thread.active_provider_thread_id.as_ref()
+    });
+    let live = latest_provider_turn_token_usage(
+        &projection.provider_turns,
+        Some(projection),
+        provider,
+        crate::time::epoch_ms,
+    );
+    derive_latest_context_window_snapshot(&projection.visible_turn_items, live, provider)
+}
+
 fn is_resume_question(text: &str) -> bool {
     let Some(text) = text
         .strip_prefix("This session is ")
