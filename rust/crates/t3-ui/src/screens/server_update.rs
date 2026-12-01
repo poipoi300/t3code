@@ -259,8 +259,7 @@ pub(crate) fn progress(
         ServerUpdateState::Idle => return None,
         ServerUpdateState::Running { stage, .. } => (
             match stage {
-                ServerUpdateStage::Downloading => t("Downloading…"),
-                ServerUpdateStage::Installing => t("Installing…"),
+                ServerUpdateStage::Downloading | ServerUpdateStage::Installing => t("Downloading…"),
                 ServerUpdateStage::Resuming => t("Restarting…"),
             },
             false,
@@ -290,7 +289,12 @@ pub(crate) fn progress(
             .child(status)
             .child(settled.then(|| {
                 button(
-                    ButtonContent::Label(t("Dismiss server update result")),
+                    ButtonContent::Custom {
+                        label: t("Dismiss server update result"),
+                        child: text(t("Dismiss"))
+                            .app_class(tw("text-xs font-medium text-muted-foreground"))
+                            .into_element(),
+                    },
                     ButtonVariant::GhostMuted,
                     ButtonSize::Xs,
                     || false,

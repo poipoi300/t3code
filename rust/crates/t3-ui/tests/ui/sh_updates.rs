@@ -184,6 +184,11 @@ enum ManagedScenario {
     LostReply,
     Track,
     TrackBlocked,
+    UnknownDatabase,
+    UnknownReleaseDatabase,
+    Downgrade,
+    StableFromNightly,
+    Preview,
     Rollback,
 }
 
@@ -230,12 +235,29 @@ fn ManagedFixture(props: ManagedProps) -> impl IntoElement {
         ManagedScenario::LostReply,
         ManagedScenario::Track,
         ManagedScenario::TrackBlocked,
+        ManagedScenario::UnknownDatabase,
+        ManagedScenario::UnknownReleaseDatabase,
+        ManagedScenario::Downgrade,
+        ManagedScenario::StableFromNightly,
+        ManagedScenario::Preview,
         ManagedScenario::Rollback,
     ][props.scenario];
     let about = matches!(
         scenario,
-        ManagedScenario::Track | ManagedScenario::TrackBlocked
+        ManagedScenario::Track
+            | ManagedScenario::TrackBlocked
+            | ManagedScenario::UnknownDatabase
+            | ManagedScenario::UnknownReleaseDatabase
+            | ManagedScenario::Downgrade
+            | ManagedScenario::StableFromNightly
+            | ManagedScenario::Preview
     );
+    let current_version = match scenario {
+        ManagedScenario::Downgrade => "1.2.0-nightly.20261201.1",
+        ManagedScenario::StableFromNightly => NIGHTLY,
+        ManagedScenario::Preview => "1.0.0-preview.20261101.1",
+        _ => "1.0.0",
+    };
     let owner = Owner::current();
     let spawner: Spawner = Rc::new(move |future| {
         owner.run(|| {
@@ -249,8 +271,10 @@ fn ManagedFixture(props: ManagedProps) -> impl IntoElement {
         server.set_permissions(&["orchestration:read", "environment:maintain"]);
     }
     server.edit_config(|config| {
-        config["environment"]["serverVersion"] = json!("1.0.0");
-        config["environment"]["databaseMigration"] = json!(91);
+        config["environment"]["serverVersion"] = json!(current_version);
+        if scenario != ManagedScenario::UnknownDatabase {
+            config["environment"]["databaseMigration"] = json!(91);
+        }
         config["environment"]["capabilities"]["serverSelfUpdate"] = json!("boot-service");
         config["environment"]["capabilities"]["serverSelfUpdateProgress"] = json!(true);
         config["environment"]["capabilities"]["npmReleaseLookup"] = json!(true);
@@ -262,20 +286,25 @@ fn ManagedFixture(props: ManagedProps) -> impl IntoElement {
     server.register(LIFECYCLE, CallKind::Stream);
     server.register(RELEASE, CallKind::Unary);
     if scenario != ManagedScenario::ReconnectBeforeStart {
-        server.set_lifecycle_ready(ready("1.0.0", false, json!(null)));
+        server.set_lifecycle_ready(ready(current_version, false, json!(null)));
     }
-    let target = if about { NIGHTLY } else { "1.1.0" };
-    let stage = stored(Some(server.stream_results(MANAGED_UPDATE)));
-    for migration in [if scenario == ManagedScenario::TrackBlocked {
-        90
+    let stable_switch = matches!(
+        scenario,
+        ManagedScenario::Downgrade | ManagedScenario::StableFromNightly
+    );
+    let target = if about && !stable_switch {
+        NIGHTLY
     } else {
-        91
-    }; 2]
-    {
-        server.reply(
-            RELEASE,
-            Ok(json!({"version":NIGHTLY,"databaseMigration":migration})),
-        );
+        "1.1.0"
+    };
+    let stage = stored(Some(server.stream_results(MANAGED_UPDATE)));
+    let release = match scenario {
+        ManagedScenario::TrackBlocked => json!({"version":target,"databaseMigration":90}),
+        ManagedScenario::UnknownReleaseDatabase => json!({"version":target}),
+        _ => json!({"version":target,"databaseMigration":91}),
+    };
+    for _ in 0..2 {
+        server.reply(RELEASE, Ok(release.clone()));
     }
     let platform = server.platform();
     let clock = platform.fake.clone();
@@ -315,7 +344,14 @@ fn ManagedFixture(props: ManagedProps) -> impl IntoElement {
             "sent to a denied or replacement session"
         );
         if about {
-            assert_eq!(wire.calls(RELEASE), [json!({"spec":"nightly"})]);
+            let specs = match scenario {
+                ManagedScenario::Downgrade | ManagedScenario::StableFromNightly => {
+                    vec![json!({"spec":"latest"})]
+                }
+                ManagedScenario::Preview => vec![],
+                _ => vec![json!({"spec":"nightly"})],
+            };
+            assert_eq!(wire.calls(RELEASE), specs);
         }
         seen.set("No update sent");
     });
@@ -374,6 +410,50 @@ fn ManagedFixture(props: ManagedProps) -> impl IntoElement {
         reconnect.set_lifecycle_ready(ready(version, true, outcome));
         reconnect.disconnect_sockets();
     });
+    let restore = server.clone();
+    on_key("ctrl+shift+b", move |_| {
+        restore.edit_config(|config| config["environment"]["serverVersion"] = json!("0.9.0"));
+        restore.set_lifecycle_ready(ready("0.9.0", true, json!(null)));
+        restore.disconnect_sockets();
+    });
+    let dropper = server.clone();
+    on_key("ctrl+shift+d", move |_| dropper.disconnect_sockets());
+    if scenario == ManagedScenario::Preview {
+        let client = client.clone();
+        on_key("ctrl+shift+v", move |_| {
+            let review = client.prepare_server_track_switch(
+                &EnvironmentId("machine".into()),
+                t3_contracts::ipc::DesktopUpdateChannelSchema::Nightly,
+            );
+            spawn(async move {
+                let error = review
+                    .await
+                    .err()
+                    .expect("preview switch refused by client");
+                assert_eq!(error.to_string(), "This server runs a preview build.");
+                seen.set("Preview switch refused");
+            });
+        });
+    }
+    let update_stage = signal("");
+    let update_state = client
+        .server_updates()
+        .state(EnvironmentId("machine".into()));
+    let mut updates = update_state.observe(0);
+    spawn(async move {
+        use t3_client::services::updates::{ServerUpdateStage, ServerUpdateState};
+        while updates.next().await.is_some() {
+            if matches!(
+                update_state.snapshot().value.as_deref(),
+                Some(ServerUpdateState::Running {
+                    stage: ServerUpdateStage::Installing,
+                    ..
+                })
+            ) {
+                update_stage.set("Install progress received");
+            }
+        }
+    });
     let expiration = clock.clone();
     on_key("ctrl+shift+t", move |_| expiration.advance(33 * 60_000));
 
@@ -415,6 +495,7 @@ fn ManagedFixture(props: ManagedProps) -> impl IntoElement {
             .flex_1()
             .child(text(move || phase.get()))
             .child(text(move || seen.get()))
+            .child(text(move || update_stage.get()))
             .child(content),
         Position::TopRight,
     )
@@ -467,7 +548,11 @@ fn managed_update_progress_and_success_wait_for_the_reconnected_server() {
     assert_sent(&mut app);
     app.press_key("ctrl+shift+p")
         .expect("installer finishes staging");
-    app.wait_for("Installing…").expect("installing stage");
+    app.wait_for("Install progress received")
+        .expect("installing stage");
+    app.wait_for("Downloading…")
+        .expect("downloading label during installation");
+    assert!(!app.screen().shows("Installing…"));
     wait_for_outcome(&mut app, "Reconnected on t3@1.1.0.");
     assert!(!app.screen().shows("Fake host · 1.0.0 → 1.1.0"));
 }
@@ -522,12 +607,30 @@ fn managed_update_does_not_start_on_a_replaced_session() {
 }
 
 #[test]
-fn managed_update_lost_reply_uses_the_uncertain_result_copy_without_resending() {
+fn managed_update_lost_before_progress_reports_uncertainty_immediately() {
     let mut app = managed(ManagedScenario::LostReply);
     start_update(&mut app);
     assert_sent(&mut app);
     app.press_key("ctrl+shift+r")
-        .expect("connection lost without reply");
+        .expect("connection lost before progress");
+    app.wait_for("Connection lost. The change may not have applied.")
+        .expect("immediate uncertain result");
+    app.wait_for("role:button[Update server]")
+        .expect("retry available");
+    assert!(!app.screen().shows("Restarting…"));
+    assert_sent(&mut app);
+}
+
+#[test]
+fn managed_update_lost_after_progress_waits_for_readiness_without_resending() {
+    let mut app = managed(ManagedScenario::LostReply);
+    start_update(&mut app);
+    assert_sent(&mut app);
+    app.press_key("ctrl+shift+p").expect("install progress");
+    app.wait_for("Install progress received")
+        .expect("installing stage");
+    app.press_key("ctrl+shift+r")
+        .expect("connection lost after progress");
     app.wait_for("Restarting…")
         .expect("waiting for replacement");
     app.press_key("ctrl+shift+t")
@@ -561,13 +664,148 @@ fn about_switches_the_managed_track_after_registry_check_and_confirmation() {
     assert!(app.screen().shows("Nightly"));
 }
 
-#[test]
-fn about_refuses_a_track_with_an_incompatible_database() {
-    let mut app = managed(ManagedScenario::TrackBlocked);
+fn assert_database_refusal(scenario: ManagedScenario, reason: &str) {
+    let mut app = managed(scenario);
     select_nightly(&mut app);
-    app.wait_for(&format!(
-        "Cannot confirm this database works with t3@{NIGHTLY}."
-    ))
-    .expect("database refusal");
+    app.wait_for(reason)
+        .expect("database refusal with next step");
     assert_not_sent(&mut app);
+}
+
+#[test]
+fn about_explains_an_incompatible_database() {
+    assert_database_refusal(
+        ManagedScenario::TrackBlocked,
+        &format!(
+            "This database has changes t3@{NIGHTLY} does not support yet. Stay on Stable until Nightly has them."
+        ),
+    );
+}
+
+#[test]
+fn about_explains_a_server_missing_a_database_migration() {
+    assert_database_refusal(
+        ManagedScenario::UnknownDatabase,
+        "This server predates database checks. Update it on Stable first.",
+    );
+}
+
+#[test]
+fn about_explains_a_release_missing_a_database_migration() {
+    assert_database_refusal(
+        ManagedScenario::UnknownReleaseDatabase,
+        &format!("t3@{NIGHTLY} predates database checks. Wait for a newer Nightly release."),
+    );
+}
+
+fn select_stable(app: &mut Headless) {
+    app.wait_for("role:combobox[Update track]").expect("track");
+    app.press("role:combobox[Update track]")
+        .expect("open choices");
+    app.press("role:option[Stable]").expect("pick Stable");
+}
+
+#[test]
+fn about_refuses_an_older_release_on_a_boot_service() {
+    let mut app = managed(ManagedScenario::Downgrade);
+    select_stable(&mut app);
+    app.wait_for("Run `t3 update --channel stable --allow-downgrade` on this server.")
+        .expect("manual downgrade instruction");
+    assert!(
+        !app.screen()
+            .shows("Install t3@1.1.0 and restart the server?")
+    );
+    assert_not_sent(&mut app);
+}
+
+#[test]
+fn about_offers_stable_after_nightly_with_the_same_core_version() {
+    let mut app = managed(ManagedScenario::StableFromNightly);
+    select_stable(&mut app);
+    app.wait_for("Install t3@1.1.0 and restart the server?")
+        .expect("stable outranks the nightly prerelease");
+    assert_not_sent(&mut app);
+}
+
+#[test]
+fn about_identifies_preview_and_offers_no_switch() {
+    let mut app = managed(ManagedScenario::Preview);
+    app.wait_for("This server runs a preview build.")
+        .expect("preview label");
+    assert_eq!(
+        app.screen().count("role:combobox[Update track]").unwrap(),
+        0
+    );
+    assert_not_sent(&mut app);
+}
+
+#[test]
+fn client_refuses_track_switches_from_preview() {
+    let mut app = managed(ManagedScenario::Preview);
+    app.wait_for("Connection Connected")
+        .expect("preview connected");
+    app.press_key("ctrl+shift+v")
+        .expect("ask client to review preview");
+    app.wait_for("Preview switch refused")
+        .expect("client refuses preview");
+    assert_not_sent(&mut app);
+}
+
+#[test]
+fn about_reports_a_changed_session_after_an_earlier_failure() {
+    let mut app = managed(ManagedScenario::Track);
+    let review = format!("Install t3@{NIGHTLY} and restart the server?");
+    select_nightly(&mut app);
+    app.wait_for(&review).expect("review checked release");
+    app.press("role:button[Switch to Nightly]")
+        .expect("confirm");
+    app.wait_for("Downloading…").expect("started");
+    assert_sent(&mut app);
+    app.press_key("ctrl+shift+f").expect("fail first attempt");
+    app.wait_for("Archive checksum verification failed.")
+        .expect("first failure");
+
+    select_nightly(&mut app);
+    app.wait_for(&review).expect("review again");
+    app.press_key("ctrl+shift+d")
+        .expect("replace session before confirm");
+    app.wait_for("Connection Connected")
+        .expect("replacement session");
+    app.press("role:button[Switch to Nightly]")
+        .expect("confirm stale review");
+    app.wait_for("Connection or selection changed. Review and try again.")
+        .expect("session refusal for this attempt");
+    assert!(!app.screen().shows("Archive checksum verification failed."));
+    assert_sent(&mut app);
+}
+
+#[test]
+fn managed_update_success_disappears_when_the_version_changes() {
+    let mut app = managed(ManagedScenario::Success);
+    start_update(&mut app);
+    wait_for_outcome(&mut app, "Reconnected on t3@1.1.0.");
+    app.press_key("ctrl+shift+b")
+        .expect("host later runs an older version");
+    let version = "Fake host · 0.9.0 → 1.1.0";
+    if !app.screen().shows(version) {
+        app.wait_for("Connection Backoff")
+            .expect("old socket dropped");
+        app.press_key("ctrl+shift+t")
+            .expect("advance reconnect timer");
+    }
+    app.wait_for(version).expect("new version observed");
+    assert!(!app.screen().shows("Reconnected on t3@1.1.0."));
+}
+
+#[test]
+fn managed_update_result_has_a_short_visible_dismiss_label() {
+    let mut app = managed(ManagedScenario::Success);
+    start_update(&mut app);
+    wait_for_outcome(&mut app, "Reconnected on t3@1.1.0.");
+    app.wait_for("role:button[Dismiss server update result]")
+        .expect("accessible name");
+    app.wait_for("text:Dismiss").expect("short visible label");
+    app.press("role:button[Dismiss server update result]")
+        .expect("dismiss");
+    assert!(!app.screen().shows("Reconnected on t3@1.1.0."));
 }

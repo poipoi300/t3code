@@ -149,10 +149,10 @@ fn track_control<P: t3_client::platform::Platform + Clone + 'static>(
             }
             let busy = matches!(update, ServerUpdateState::Running { .. });
             let control = target.map(|target| {
-                let current = if cli_release_channel(&target.version) == "nightly" {
-                    "nightly"
-                } else {
-                    "latest"
+                let current = match cli_release_channel(&target.version) {
+                    "preview" => return text(t("This server runs a preview build.")).into_element(),
+                    "nightly" => "nightly",
+                    _ => "latest",
                 };
                 let mut props = SelectProps::new("Update track");
                 props.items = vec![
@@ -197,6 +197,7 @@ fn track_control<P: t3_client::platform::Platform + Clone + 'static>(
                         });
                     }))
                     .child(reason.map(text))
+                    .into_element()
             });
             Some(view()
                 .app_class(tw("flex flex-col gap-2"))
