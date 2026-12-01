@@ -2,17 +2,28 @@
 //! The guest media route allows exactly these, so everything doubtful names no image: code, comments,
 //! plain links, raw-text and inert elements, and sources TypeScript's sanitizer would drop.
 
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
+
 use html5ever::{
-    tendril::StrTendril,
+    Attribute, ExpandedName, LocalName, ParseOpts, QualName, local_name, namespace_url, ns,
+    parse_fragment,
+    tendril::{StrTendril, TendrilSink},
     tokenizer::{
-        BufferQueue, Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
+        BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
         states::RawKind,
     },
+    tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeBuilderOpts, TreeSink},
 };
-use t3_shared::markdown_destination::{image_destination_host_path, is_windows_absolute};
+use t3_shared::markdown_destination::{image_destination_host_path, safe_decode_uri_component};
 
 pub(super) fn image_paths(text: &str) -> Vec<String> {
-    // The same micromark rules as `remark-gfm`; raw HTML stays for the HTML tokenizer below.
+    if differs_from_typescript(text) {
+        return Vec::new();
+    }
+    // The same micromark rules as `remark-gfm`; raw HTML stays for the HTML parser below.
     let options = markdown::Options {
         parse: markdown::ParseOptions::gfm(),
         compile: markdown::CompileOptions {
@@ -25,35 +36,408 @@ pub(super) fn image_paths(text: &str) -> Vec<String> {
     let Ok(html) = markdown::to_html_with_options(text, &options) else {
         return Vec::new();
     };
-    let mut input = BufferQueue::default();
-    input.push_back(StrTendril::from(html));
-    let mut tokenizer = Tokenizer::new(Images::default(), TokenizerOpts::default());
-    let _ = tokenizer.feed(&mut input);
-    tokenizer.end();
-    tokenizer
-        .sink
-        .sources
+    // An HTML parser's own tree, set up as `rehype-raw` sets up parse5: a fragment in a
+    // `<template>` context with scripting off.
+    let options = ParseOpts {
+        tree_builder: TreeBuilderOpts {
+            scripting_enabled: false,
+            ..TreeBuilderOpts::default()
+        },
+        ..ParseOpts::default()
+    };
+    let context = QualName::new(None, ns!(html), local_name!("template"));
+    parse_fragment(Tree::new(), options, context, Vec::new())
+        .one(html)
+        .image_sources()
         .iter()
         .filter_map(|source| image_destination_host_path(source))
         .collect()
 }
 
-#[derive(Default)]
-struct Images {
-    sources: Vec<String>,
-    /// Open elements whose content shows no image: a template is never rendered, and an HTML
-    /// parser ignores an image inside a select.
-    inert: usize,
-    picture: usize,
-    /// The color-scheme variants of the open picture, which its image shows instead.
-    variants: Vec<String>,
+/// Whether one string of HTML cannot be trusted to show what TypeScript's tree shows, so the
+/// reply names no image:
+///
+/// - `rehype-raw` hands parse5 the reply node by node, resetting and stalling its tokenizer
+///   between them. Raw HTML that stops inside a comment, a tag or a raw-text element, or that
+///   writes a `<!` declaration, with more of the reply after it, cannot be copied.
+/// - A footnote only footnotes refer to is not rendered, but this markdown parser renders it.
+fn differs_from_typescript(text: &str) -> bool {
+    use markdown::mdast::Node;
+    if !text.contains('<') && !text.contains("[^") {
+        return false;
+    }
+    let Ok(tree) = markdown::to_mdast(text, &markdown::ParseOptions::gfm()) else {
+        return true;
+    };
+    // The leaves in order, and the footnotes each footnote (`None`: the reply itself) refers to.
+    let mut leaves = Vec::new();
+    let mut footnotes = HashSet::new();
+    let mut references: HashMap<Option<&str>, Vec<&str>> = HashMap::new();
+    let mut pending = vec![(&tree, None)];
+    while let Some((node, mut within)) = pending.pop() {
+        match node {
+            Node::FootnoteDefinition(definition) => {
+                within = Some(definition.identifier.as_str());
+                footnotes.insert(definition.identifier.as_str());
+            }
+            Node::FootnoteReference(reference) => {
+                references
+                    .entry(within)
+                    .or_default()
+                    .push(&reference.identifier);
+            }
+            _ => {}
+        }
+        match node.children() {
+            Some(children) => pending.extend(children.iter().rev().map(|child| (child, within))),
+            None => leaves.push(node),
+        }
+    }
+    let mut shown = HashSet::new();
+    let mut reached = vec![None];
+    while let Some(from) = reached.pop() {
+        for &to in references.get(&from).into_iter().flatten() {
+            if shown.insert(to) {
+                reached.push(Some(to));
+            }
+        }
+    }
+    if references
+        .values()
+        .flatten()
+        .any(|to| footnotes.contains(to) && !shown.contains(to))
+    {
+        return true;
+    }
+    // A footnote's content moves to the end, so any of the reply may follow.
+    let followed = if footnotes.is_empty() {
+        leaves.len().saturating_sub(1)
+    } else {
+        leaves.len()
+    };
+    leaves[..followed].iter().any(|leaf| match leaf {
+        // Read both ways: the tree builder does not switch to raw text everywhere.
+        Node::Html(html) => {
+            html.value.matches("<!").count() != html.value.matches("<!--").count()
+                || !closes(&html.value, true)
+                || !closes(&html.value, false)
+        }
+        _ => false,
+    })
 }
 
-fn attribute<'a>(tag: &'a Tag, name: &str) -> Option<&'a str> {
-    tag.attrs
-        .iter()
-        .find(|attribute| &*attribute.name.local == name)
-        .map(|attribute| &*attribute.value)
+/// Whether a tag written after `html` is still read as a tag.
+fn closes(html: &str, raw_text: bool) -> bool {
+    const MARK: &str = "t3-end";
+    struct Marks {
+        raw_text: bool,
+        seen: usize,
+    }
+    impl TokenSink for Marks {
+        type Handle = ();
+        fn process_token(&mut self, token: Token, _line: u64) -> TokenSinkResult<()> {
+            let Token::TagToken(tag) = token else {
+                return TokenSinkResult::Continue;
+            };
+            if tag.kind != TagKind::StartTag {
+                return TokenSinkResult::Continue;
+            }
+            self.seen += usize::from(&*tag.name == MARK);
+            match &*tag.name {
+                _ if !self.raw_text => TokenSinkResult::Continue,
+                "script" => TokenSinkResult::RawData(RawKind::ScriptData),
+                "style" | "iframe" | "xmp" | "noembed" | "noframes" => {
+                    TokenSinkResult::RawData(RawKind::Rawtext)
+                }
+                "textarea" | "title" => TokenSinkResult::RawData(RawKind::Rcdata),
+                "plaintext" => TokenSinkResult::Plaintext,
+                _ => TokenSinkResult::Continue,
+            }
+        }
+    }
+    let seen = |input: String| {
+        let mut queue = BufferQueue::default();
+        queue.push_back(StrTendril::from(input));
+        let marks = Marks { raw_text, seen: 0 };
+        let mut tokenizer = Tokenizer::new(marks, TokenizerOpts::default());
+        let _ = tokenizer.feed(&mut queue);
+        tokenizer.end();
+        tokenizer.sink.seen
+    };
+    // Counted against `html` alone, which may write the mark itself.
+    seen(format!("{html}<{MARK}>")) > seen(html.to_owned())
+}
+
+const DOCUMENT: usize = 0;
+
+/// A parsed node. Text is dropped: only elements decide which images show.
+#[derive(Default)]
+struct Node {
+    /// `None` for the document, a comment and a template's contents.
+    name: Option<QualName>,
+    attributes: Vec<Attribute>,
+    parent: Option<usize>,
+    children: Vec<usize>,
+    /// A template's contents hang here, not under it, so a walk of the tree never shows them.
+    template_contents: Option<usize>,
+    integration_point: bool,
+}
+
+struct Tree {
+    nodes: Vec<Node>,
+}
+
+impl Tree {
+    fn new() -> Self {
+        Self {
+            nodes: vec![Node::default()],
+        }
+    }
+
+    fn add(&mut self, node: Node) -> usize {
+        self.nodes.push(node);
+        self.nodes.len() - 1
+    }
+
+    fn is(&self, node: usize, name: &LocalName) -> bool {
+        self.nodes[node]
+            .name
+            .as_ref()
+            .is_some_and(|own| own.local == *name)
+    }
+
+    fn attribute(&self, node: usize, name: &str) -> Option<&str> {
+        self.nodes[node]
+            .attributes
+            .iter()
+            .find(|attribute| &*attribute.name.local == name)
+            .map(|attribute| &*attribute.value)
+    }
+
+    /// Where `node` sits among its parent's children.
+    fn position(&self, node: usize) -> Option<(usize, usize)> {
+        let parent = self.nodes[node].parent?;
+        let at = self.nodes[parent]
+            .children
+            .iter()
+            .rposition(|&child| child == node)?;
+        Some((parent, at))
+    }
+
+    fn detach(&mut self, node: usize) {
+        if let Some((parent, at)) = self.position(node) {
+            self.nodes[parent].children.remove(at);
+            self.nodes[node].parent = None;
+        }
+    }
+
+    /// `moveColorSchemeSourcesToImage`: the first source of the picture for each color scheme,
+    /// dark then light, wherever it stands beside the image.
+    fn color_schemes(&self, picture: usize, image: usize) -> [Option<String>; 2] {
+        // A variant the reply writes on the image itself holds its place and is not read.
+        let mut taken =
+            ["data-dark-src", "data-light-src"].map(|name| self.attribute(image, name).is_some());
+        let mut variants = [None, None];
+        for &source in &self.nodes[picture].children {
+            if !self.is(source, &local_name!("source")) {
+                continue;
+            }
+            let Some(scheme) = self.attribute(source, "media").and_then(color_scheme) else {
+                continue;
+            };
+            // A candidate's URL runs to the first space (a descriptor such as `2x` may follow).
+            let url = self
+                .attribute(source, "srcset")
+                .and_then(|set| set.split_whitespace().next())
+                .map(|url| url.trim_end_matches(','))
+                .filter(|url| !url.is_empty());
+            let Some(url) = url else {
+                continue;
+            };
+            if !taken[scheme] {
+                taken[scheme] = true;
+                variants[scheme] = Some(if is_drive_href(url) {
+                    format!("file:///{}", url.replace('\\', "/"))
+                } else {
+                    url.to_owned()
+                });
+            }
+        }
+        variants
+    }
+
+    /// The sources of every rendered image, in document order.
+    fn image_sources(&self) -> Vec<String> {
+        let mut sources = Vec::new();
+        let mut variants = HashMap::new();
+        // Not recursive: a reply can nest elements deeper than the stack allows.
+        let mut pending = vec![DOCUMENT];
+        while let Some(node) = pending.pop() {
+            let picture = self.is(node, &local_name!("picture"));
+            if picture {
+                let image = self.nodes[node]
+                    .children
+                    .iter()
+                    .copied()
+                    .find(|&child| self.is(child, &local_name!("img")));
+                if let Some(image) = image {
+                    variants.insert(image, self.color_schemes(node, image));
+                }
+            }
+            if self.is(node, &local_name!("img")) {
+                let shown = self.attribute(node, "src").map(str::to_owned);
+                sources.extend(
+                    std::iter::once(shown)
+                        .chain(variants.remove(&node).into_iter().flatten())
+                        .flatten()
+                        .filter(|source| kept(source)),
+                );
+            }
+            pending.extend(
+                self.nodes[node]
+                    .children
+                    .iter()
+                    .rev()
+                    .copied()
+                    // A picture's sources are dropped, with anything inside them.
+                    .filter(|&child| !(picture && self.is(child, &local_name!("source")))),
+            );
+        }
+        sources
+    }
+}
+
+impl TreeSink for Tree {
+    type Handle = usize;
+    type Output = Self;
+
+    fn finish(self) -> Self {
+        self
+    }
+
+    fn parse_error(&mut self, _message: Cow<'static, str>) {}
+
+    fn get_document(&mut self) -> usize {
+        DOCUMENT
+    }
+
+    fn elem_name<'a>(&'a self, target: &'a usize) -> ExpandedName<'a> {
+        const UNNAMED: &QualName = &QualName {
+            prefix: None,
+            ns: ns!(),
+            local: local_name!(""),
+        };
+        self.nodes[*target]
+            .name
+            .as_ref()
+            .unwrap_or(UNNAMED)
+            .expanded()
+    }
+
+    fn create_element(
+        &mut self,
+        name: QualName,
+        attributes: Vec<Attribute>,
+        flags: ElementFlags,
+    ) -> usize {
+        let template_contents = flags.template.then(|| self.add(Node::default()));
+        self.add(Node {
+            name: Some(name),
+            attributes,
+            template_contents,
+            integration_point: flags.mathml_annotation_xml_integration_point,
+            ..Node::default()
+        })
+    }
+
+    fn create_comment(&mut self, _text: StrTendril) -> usize {
+        self.add(Node::default())
+    }
+
+    fn create_pi(&mut self, _target: StrTendril, _data: StrTendril) -> usize {
+        self.add(Node::default())
+    }
+
+    fn append(&mut self, parent: &usize, child: NodeOrText<usize>) {
+        if let NodeOrText::AppendNode(child) = child {
+            self.nodes[child].parent = Some(*parent);
+            self.nodes[*parent].children.push(child);
+        }
+    }
+
+    fn append_based_on_parent_node(
+        &mut self,
+        element: &usize,
+        previous: &usize,
+        child: NodeOrText<usize>,
+    ) {
+        if self.nodes[*element].parent.is_some() {
+            self.append_before_sibling(element, child);
+        } else {
+            self.append(previous, child);
+        }
+    }
+
+    fn append_doctype_to_document(
+        &mut self,
+        _name: StrTendril,
+        _public_id: StrTendril,
+        _system_id: StrTendril,
+    ) {
+    }
+
+    fn get_template_contents(&mut self, target: &usize) -> usize {
+        self.nodes[*target].template_contents.unwrap_or(*target)
+    }
+
+    fn same_node(&self, x: &usize, y: &usize) -> bool {
+        x == y
+    }
+
+    fn set_quirks_mode(&mut self, _mode: QuirksMode) {}
+
+    fn append_before_sibling(&mut self, sibling: &usize, child: NodeOrText<usize>) {
+        if let NodeOrText::AppendNode(child) = child {
+            self.detach(child);
+            if let Some((parent, at)) = self.position(*sibling) {
+                self.nodes[parent].children.insert(at, child);
+                self.nodes[child].parent = Some(parent);
+            }
+        }
+    }
+
+    fn add_attrs_if_missing(&mut self, target: &usize, attributes: Vec<Attribute>) {
+        let own = &mut self.nodes[*target].attributes;
+        for attribute in attributes {
+            if own.iter().all(|other| other.name != attribute.name) {
+                own.push(attribute);
+            }
+        }
+    }
+
+    fn remove_from_parent(&mut self, target: &usize) {
+        self.detach(*target);
+    }
+
+    fn reparent_children(&mut self, node: &usize, new_parent: &usize) {
+        let children = std::mem::take(&mut self.nodes[*node].children);
+        for &child in &children {
+            self.nodes[child].parent = Some(*new_parent);
+        }
+        self.nodes[*new_parent].children.extend(children);
+    }
+
+    fn is_mathml_annotation_xml_integration_point(&self, node: &usize) -> bool {
+        self.nodes[*node].integration_point
+    }
+}
+
+/// `isWindowsDrivePathHref`.
+fn is_drive_href(source: &str) -> bool {
+    matches!(
+        safe_decode_uri_component(source).as_bytes(),
+        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic()
+    )
 }
 
 /// `hast-util-sanitize`'s protocol check over TypeScript's `src` list; a drive path is kept as
@@ -65,78 +449,23 @@ fn kept(source: &str) -> bool {
     let relative = ['/', '?', '#']
         .iter()
         .any(|&end| source.find(end).is_some_and(|at| colon > at));
-    let drive = colon == 1
-        && is_windows_absolute(&t3_shared::markdown_destination::safe_decode_uri_component(
-            source,
-        ));
-    relative || drive || ["http", "https", "file", "t3-context"].contains(&&source[..colon])
+    relative
+        || is_drive_href(source)
+        || ["http", "https", "file", "t3-context"].contains(&&source[..colon])
 }
 
-fn color_scheme(media: &str) -> bool {
-    let Some(query) = media
-        .strip_prefix('(')
-        .and_then(|query| query.strip_suffix(')'))
-    else {
-        return false;
-    };
-    query.split_once(':').is_some_and(|(feature, value)| {
-        feature.trim().eq_ignore_ascii_case("prefers-color-scheme")
-            && ["dark", "light"]
-                .iter()
-                .any(|scheme| value.trim().eq_ignore_ascii_case(scheme))
-    })
-}
-
-impl Images {
-    fn start(&mut self, tag: &Tag) -> TokenSinkResult<()> {
-        match &*tag.name {
-            "template" | "select" => self.inert += 1,
-            "picture" => self.picture += 1,
-            "source" if self.picture > 0 && attribute(tag, "media").is_some_and(color_scheme) => {
-                let candidate = attribute(tag, "srcset")
-                    .and_then(|set| set.split_whitespace().next())
-                    .map(|url| url.trim_end_matches(','))
-                    .filter(|url| !url.is_empty() && kept(url));
-                self.variants.extend(candidate.map(str::to_owned));
-            }
-            "img" if self.inert == 0 => {
-                if let Some(source) = attribute(tag, "src").filter(|source| kept(source)) {
-                    self.sources.push(source.to_owned());
-                }
-                self.sources.append(&mut self.variants);
-            }
-            // The tree builder's part of tokenizing: these elements hold text, not markup.
-            "script" => return TokenSinkResult::RawData(RawKind::ScriptData),
-            "style" | "iframe" | "xmp" | "noembed" | "noframes" | "noscript" => {
-                return TokenSinkResult::RawData(RawKind::Rawtext);
-            }
-            "textarea" | "title" => return TokenSinkResult::RawData(RawKind::Rcdata),
-            "plaintext" => return TokenSinkResult::Plaintext,
-            _ => {}
-        }
-        TokenSinkResult::Continue
+/// The slot of a `(prefers-color-scheme: ...)` query: dark, then light.
+fn color_scheme(media: &str) -> Option<usize> {
+    let (feature, value) = media
+        .strip_prefix('(')?
+        .strip_suffix(')')?
+        .split_once(':')?;
+    if !feature.trim().eq_ignore_ascii_case("prefers-color-scheme") {
+        return None;
     }
-}
-
-impl TokenSink for Images {
-    type Handle = ();
-    fn process_token(&mut self, token: Token, _line: u64) -> TokenSinkResult<()> {
-        let Token::TagToken(tag) = token else {
-            return TokenSinkResult::Continue;
-        };
-        match tag.kind {
-            TagKind::StartTag => return self.start(&tag),
-            TagKind::EndTag => match &*tag.name {
-                "template" | "select" => self.inert = self.inert.saturating_sub(1),
-                "picture" => {
-                    self.picture = self.picture.saturating_sub(1);
-                    self.variants.clear();
-                }
-                _ => {}
-            },
-        }
-        TokenSinkResult::Continue
-    }
+    ["dark", "light"]
+        .iter()
+        .position(|scheme| value.trim().eq_ignore_ascii_case(scheme))
 }
 
 #[cfg(test)]
@@ -202,8 +531,273 @@ mod tests {
             ("<img src=\"javascript:/work/protocol.png\">", vec![]),
             ("![d](data:image/png;base64,AAAA)", vec![]),
             ("plain /work/prose.png", vec![]),
+            // Where a flat reading of the tags and an HTML tree disagree.
+            (
+                "<template></select><img src=\"/work/a.png\"></template>",
+                vec![],
+            ),
+            (
+                "<select></template><img src=\"/work/a.png\"></select>",
+                vec![],
+            ),
+            (
+                "<template><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"/work/dark.png\"></template><img src=\"/work/shown.png\">",
+                vec!["/work/shown.png"],
+            ),
+            (
+                "<div><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"/work/dark.png\"></div><img src=\"/work/shown.png\">",
+                vec!["/work/shown.png"],
+            ),
+            (
+                "<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"/work/one.png\"><source media=\"(prefers-color-scheme: dark)\" srcset=\"/work/two.png\"><img src=\"/work/shown.png\"></picture>",
+                vec!["/work/shown.png", "/work/one.png"],
+            ),
+            (
+                "<picture><img src=\"/work/light.png\"><source media=\"(prefers-color-scheme: dark)\" srcset=\"/work/dark.png\"></picture>",
+                vec!["/work/light.png", "/work/dark.png"],
+            ),
+            (
+                "<select><input><img src=\"/work/after.png\"></select>",
+                vec!["/work/after.png"],
+            ),
+            // An authored variant takes the slot without being read.
+            (
+                "<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"/work/dark.png\"><img src=\"/work/light.png\" data-dark-src=\"/work/authored.png\"></picture>",
+                vec!["/work/light.png"],
+            ),
+            // Raw HTML left open where the next part of the reply begins.
+            (
+                "<div><!--\n\n<template>\n\n<div>--><img src=\"/work/a.png\">",
+                vec![],
+            ),
+            ("a <!x><img src=\"/work/a.png\">", vec![]),
+            ("[^n]: ![a](/work/a.png)[^n]", vec![]),
+            // Left open at the end of the reply, as while it streams, hides nothing earlier.
+            ("![a](/work/a.png)\n\n<!-- unfinished", vec!["/work/a.png"]),
         ] {
             assert_eq!(image_paths(markdown), paths, "{markdown}");
         }
     }
+
+    /// The review's cases: markup an HTML parser builds differently from a flat reading of tags.
+    const TREE_CASES: &[&str] = &[
+        "<template></select><img src=\"/work/a.png\"></template>",
+        "<select></template><img src=\"/work/a.png\"></select>",
+        "<template><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"/work/dark.png\"></template><img src=\"/work/shown.png\">",
+        "<div><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"/work/dark.png\"></div><img src=\"/work/shown.png\">",
+        "<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"/work/one.png\"><source media=\"(prefers-color-scheme: dark)\" srcset=\"/work/two.png\"><img src=\"/work/shown.png\"></picture>",
+        "<picture><img src=\"/work/light.png\"><source media=\"(prefers-color-scheme: dark)\" srcset=\"/work/dark.png\"></picture>",
+        "<picture><source media=\"(prefers-color-scheme: light)\" srcset=\"/work/day.png\"><img src=\"/work/first.png\"><img src=\"/work/second.png\"><source media=\"( PREFERS-COLOR-SCHEME : Dark )\" srcset=\" /work/night.png 2x, /work/other.png 3x\"></picture>",
+        "<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"javascript:x\"><source media=\"(prefers-color-scheme: dark)\" srcset=\"/work/later.png\"><img src=\"/work/shown.png\"></picture>",
+        "<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"C:\\work\\dark.png\"><img src=\"C:\\work\\light.png\"></picture>",
+        "<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"/work/dark.png\"><div><img src=\"/work/nested.png\"></div></picture>",
+        "<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\",/work/dark.png\"><img></picture>",
+        "<select><input><img src=\"/work/a.png\"></select>",
+        "<select><select><img src=\"/work/a.png\">",
+        "<template><template></template><img src=\"/work/a.png\"></template>",
+        "<noscript><img src=\"/work/a.png\"></noscript>",
+        "<image src=\"/work/a.png\">",
+        "<svg><img src=\"/work/a.png\"></svg>",
+        "<table><img src=\"/work/fostered.png\"><tr><td><img src=\"/work/cell.png\">",
+        "<table><select><tr><img src=\"/work/a.png\">",
+        "<frameset><img src=\"/work/a.png\">",
+        "<plaintext>\n\n![a](/work/a.png)",
+        "<textarea>\n\n![a](/work/a.png)",
+        "<template>\n\n![a](/work/a.png)\n\n</template>\n\n![b](/work/b.png)",
+        "<select>\n\n![a](/work/a.png)\n\n</select>\n\n![b](/work/b.png)",
+        "<div>\n\n![a](/work/a.png)",
+        "<b><p></b><img src=\"/work/adopted.png\">",
+        // Raw HTML left open where the next part begins. A later `<div>` keeps what would
+        // close it raw: text is escaped.
+        "<div><!--\n\n<template>\n\n<div>--><img src=\"/work/a.png\">",
+        "<div><a title=\"\n\n<template>\n\n<div>\"><img src=\"/work/a.png\">",
+        "> <div><!--\n\n<template>\n\n<div>--><img src=\"/work/a.png\">",
+        "<div><select><style><!--</style>\n\n<template>\n\n<div>--></select><img src=\"/work/a.png\">",
+        "<html><script><b></noscript>\n\n</script><img src=\"/work/a.png\">",
+        // A column group, which a fragment in a `<template>` can open on its own.
+        "<col><img src=\"/work/a.png\">",
+        "a <!x><img src=\"/work/a.png\">",
+        "[^n]: ![a](/work/a.png)[^n]",
+        "[^n]: ![a](/work/a.png)",
+        "x[^n]\n\n[^n]: ![a](/work/a.png)",
+        "x[^m]\n\n[^m]: [^n]\n\n[^n]: ![a](/work/a.png)",
+        "[^m]: [^n]\n\n[^n]: ![a](/work/a.png)",
+        // Footnotes render in the order they are referred to, after the reply.
+        "x[^n][^m]\n\n[^m]: <div><template>\n\n    <div>--><img src=\"/work/a.png\">\n\n[^n]: <div><!--",
+        // A picture's sources are dropped with their content.
+        "<svg><picture><source><foreignObject><img src=\"/work/a.png\">",
+    ];
+
+    /// Pieces a generated reply is made of; `#` is replaced by the piece's position, so each
+    /// image names its own file.
+    const PIECES: &[&str] = &[
+        "<template>",
+        "</template>",
+        "<select>",
+        "</select>",
+        "<option>",
+        "<input>",
+        "<picture>",
+        "<picture>",
+        "</picture>",
+        "<div>",
+        "</div>",
+        "<p>",
+        "</p>",
+        "<table>",
+        "</table>",
+        "<tr>",
+        "<td>",
+        "<caption>",
+        "<colgroup>",
+        "<svg>",
+        "</svg>",
+        "<math>",
+        "</math>",
+        "<a href=x>",
+        "</a>",
+        "<b>",
+        "</b>",
+        "<form>",
+        "<button>",
+        "<ul>",
+        "<li>",
+        "<h2>",
+        "<noscript>",
+        "</noscript>",
+        "<script>",
+        "</script>",
+        "<style>",
+        "</style>",
+        "<textarea>",
+        "</textarea>",
+        "<title>",
+        "</title>",
+        "<iframe>",
+        "</iframe>",
+        "<plaintext>",
+        "<frameset>",
+        "<body>",
+        "<head>",
+        "<html>",
+        "<video>",
+        "</br>",
+        "<img src=\"/g/#.png\">",
+        "<img src=\"/g/#.png\">",
+        "<image src=\"/g/#.png\">",
+        "<source media=\"(prefers-color-scheme: dark)\" srcset=\"/g/#.png\">",
+        "<source media=\"(prefers-color-scheme: light)\" srcset=\"/g/#.png 2x\">",
+        "![m](/g/#.png)",
+        " text ",
+        "\n",
+        "\n\n",
+        "\n\n",
+        "<!--",
+        "-->",
+        "<a title=\"",
+        "<div x='",
+        "\">",
+        "'>",
+        "<?",
+        "<![CDATA[",
+        "<!x",
+        "</",
+        "<t3-end>",
+        "\n> ",
+        "\n- ",
+        "\n    ",
+        "\n```\n",
+        "`",
+        "[^n]",
+        "\n\n[^n]: ",
+    ];
+
+    fn generated() -> Vec<String> {
+        // A fixed linear congruential generator: the same replies on every run.
+        let mut state = 0x2545_f491_u64;
+        let mut next = move |bound: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize % bound
+        };
+        (0..6000)
+            .map(|_| {
+                (0..2 + next(10))
+                    .map(|at| PIECES[next(PIECES.len())].replace('#', &at.to_string()))
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_reply_shows_the_images_typescript_says_it_shows() {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .expect("repository root");
+        let cases: Vec<String> = TREE_CASES
+            .iter()
+            .map(|case| (*case).to_owned())
+            .chain(generated())
+            .collect();
+        let mut node = std::process::Command::new("node")
+            .args(["--input-type=module", "-e", ORACLE])
+            .current_dir(repo)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("Node is required for current TypeScript parity");
+        let stdin = node.stdin.take().expect("stdin");
+        serde_json::to_writer(stdin, &cases).expect("corpus");
+        let output = node.wait_with_output().expect("oracle");
+        assert!(output.status.success());
+        let expected: Vec<Option<Vec<String>>> =
+            serde_json::from_slice(&output.stdout).expect("oracle JSON");
+        assert_eq!(expected.len(), cases.len());
+        // Never an image TypeScript does not show, and the same images wherever the reply can be
+        // read as one string of HTML.
+        let mut compared = 0;
+        let differences: Vec<_> = cases
+            .iter()
+            .zip(&expected)
+            .filter_map(|(case, expected)| Some((case, image_paths(case), expected.as_ref()?)))
+            .filter(|(case, actual, expected)| {
+                let refused = differs_from_typescript(case);
+                compared += usize::from(!refused);
+                if refused {
+                    !actual.is_empty()
+                } else {
+                    actual != *expected
+                }
+            })
+            .collect();
+        assert!(
+            differences.is_empty(),
+            "{} of {} differ (reply, Rust, TypeScript): {:#?}",
+            differences.len(),
+            cases.len(),
+            &differences[..differences.len().min(12)]
+        );
+        // The refusal is the exception, so most replies are compared image for image.
+        assert!(compared > cases.len() * 7 / 10, "{compared}");
+    }
+
+    const ORACLE: &str = r#"
+import { pathToFileURL } from "node:url";
+const load = (file) => import(pathToFileURL(`${process.cwd()}/packages/shared/src/${file}`).href);
+const { chatMarkdownImageSources } = await load("markdownPipeline.ts");
+const { markdownDestinationHostPath } = await load("markdownLinks.ts");
+const chunks = [];
+for await (const chunk of process.stdin) chunks.push(chunk);
+const cases = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+// parse5's tree conversion throws on a few shapes; TypeScript then authorizes nothing.
+console.log(JSON.stringify(cases.map((markdown) => {
+  try {
+    return chatMarkdownImageSources(markdown).map(markdownDestinationHostPath).filter((path) => path !== null);
+  } catch {
+    return null;
+  }
+})));
+"#;
 }
