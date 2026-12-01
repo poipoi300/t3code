@@ -257,6 +257,26 @@ pub fn use_settings() -> SettingsContext {
 }
 
 impl SettingsContext {
+    /// The task editor uses a fixed machine scope when opened from a thread.
+    pub(super) fn for_task_environment(
+        runtime: SettingsRuntime,
+        environment: &t3_client::types::EnvironmentId,
+    ) -> Self {
+        Self::new(
+            SettingsPage::ScheduledTasks,
+            Some(runtime),
+            SettingsLocation {
+                urls: None,
+                nav: navigator(),
+                local_search: signal(SettingsScopeSearch {
+                    machine: Some(environment.0.clone()),
+                    ..Default::default()
+                }),
+                local_hash: signal(String::new()),
+            },
+        )
+    }
+
     fn new(
         page: SettingsPage,
         runtime: Option<SettingsRuntime>,
@@ -595,6 +615,7 @@ pub fn screen_for<P: t3_client::platform::Platform + Clone + 'static>(
             provide_context(super::providers::Services::new(client));
         }
         if matches!(page, SettingsPage::ScheduledTasks | SettingsPage::Archived) {
+            crate::runtime::services::thread_ops::bind_confirmation(client);
             provide_context(super::scheduled_tasks::Services::new(client));
         }
         if page == SettingsPage::Projects {
@@ -629,6 +650,32 @@ pub(crate) fn open_settings_target(page: SettingsPage, anchor: &str) {
     } else {
         LOCAL_ADDRESS.with_borrow_mut(|address| address.1 = anchor.into());
         navigator().open(Route::Settings(page));
+    }
+}
+
+pub(crate) fn scheduled_tasks_navigation(
+    environment: t3_client::types::EnvironmentId,
+) -> impl Fn() + 'static {
+    let page = SettingsPage::ScheduledTasks;
+    let urls = use_context::<UrlState>();
+    let nav = navigator();
+    let search = SettingsScopeSearch {
+        machine: Some(environment.0),
+        ..Default::default()
+    };
+    move || {
+        if let Some(urls) = urls
+            && urls.available.get_untracked()
+        {
+            urls.request(UrlRequest::Push(format!(
+                "{}{}",
+                settings_path(page),
+                settings_scope_query(&search)
+            )));
+        } else {
+            LOCAL_ADDRESS.with_borrow_mut(|address| *address = (search.clone(), String::new()));
+            nav.open(Route::Settings(page));
+        }
     }
 }
 

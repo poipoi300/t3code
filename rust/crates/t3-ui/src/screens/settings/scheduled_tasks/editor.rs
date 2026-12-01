@@ -11,7 +11,6 @@ use nsh_core::prelude::*;
 use t3_client::{
     ClientError,
     composition::ScheduledTaskAction,
-    services::resources::Resource,
     services::settings::{
         scope::settings_scope_environment_label, scoped::resolve_project_settings,
     },
@@ -31,7 +30,7 @@ use t3_contracts::{
     server::{ServerConfig, ServerProviderAuthStatus, ServerProviderAvailability},
 };
 
-use super::{EditorTarget, Services, action_error, observe};
+use super::{EditorTarget, Services, ThreadTarget, action_error, observe, task_query};
 use crate::{
     i18n::{Text, t},
     screens::settings::shell::{SettingsContext, region},
@@ -561,6 +560,7 @@ fn catalog(
     service: Stored<Services>,
     environment: &EnvironmentId,
     current: Option<&ScheduledTask>,
+    bound_project: Option<&ProjectId>,
 ) -> Catalog {
     context.revision();
     let view = context.view();
@@ -588,7 +588,8 @@ fn catalog(
                         .and_then(Option::as_ref)
                         .is_none()
                         || view.scope.is_project_scope()
-                        || current.is_some_and(|task| task.project_id == project.id))
+                        || current.is_some_and(|task| task.project_id == project.id)
+                        || bound_project == Some(&project.id))
             })
         })
         .cloned()
@@ -639,6 +640,14 @@ pub(super) fn screen(
     let zone_name = locale_settings().time_zone;
     let zone = stored(TimeZone::get(zone_name.as_str()).unwrap_or(TimeZone::UTC));
     let draft = Draft::new(target.task.as_deref(), &zone.get());
+    let thread = stored(target.thread);
+    let thread_bound = thread.with(|thread| thread.is_some());
+    if let Some(thread) = thread.get() {
+        draft.project.set(thread.project.0.clone());
+        if draft.destination.with_untracked(|value| value == "new") {
+            draft.destination.set("continue".into());
+        }
+    }
     let task = stored(target.task);
     let environment = signal(target.environment);
     let editing = task.get().is_some();
@@ -647,14 +656,24 @@ pub(super) fn screen(
     let open = signal(true);
     let machine_context = computed(move || {
         let id = environment.get();
-        task.with(|task| catalog(context, service, &id, task.as_deref()))
+        let bound = thread.get();
+        task.with(|task| {
+            catalog(
+                context,
+                service,
+                &id,
+                task.as_deref(),
+                bound.as_ref().map(|thread| &thread.project),
+            )
+        })
     });
     let query = signal(None);
     let lease = region(
         move || environment.get(),
         move |id| {
-            let lease = service.with(|service| service.0.tasks(&id));
-            let data = observe(context, service, &id, lease, Resource::snapshot_for_session);
+            let data = task_query(service, &id, move || {
+                context.revision();
+            });
             effect(move || query.set(Some(data.get())));
             view()
         },
@@ -665,7 +684,16 @@ pub(super) fn screen(
         snapshot
             .tasks
             .iter()
-            .find(|row| row.id == editing.id)
+            .find(|row| {
+                row.id == editing.id
+                    && thread.with(|thread| {
+                        thread.as_ref().is_none_or(|thread| {
+                            row.thread_id.as_ref() == Some(&thread.key.thread)
+                                && row.project_id == thread.project
+                                && row.created_at == editing.created_at
+                        })
+                    })
+            })
             .cloned()
             .map(Rc::new)
     });
@@ -673,6 +701,7 @@ pub(super) fn screen(
         context,
         service,
         environment,
+        thread,
         live_task,
         rotated_from: signal(None),
         saving,
@@ -716,13 +745,8 @@ pub(super) fn screen(
             || query.with(|query| {
                 query.as_ref().is_none_or(|query| {
                     query.error.is_some()
-                        || query.value.as_ref().is_none_or(|value| {
-                            task.with(|task| {
-                                task.as_ref().is_some_and(|task| {
-                                    !value.tasks.iter().any(|current| current.id == task.id)
-                                })
-                            })
-                        })
+                        || query.value.is_none()
+                        || (editing && live_task.with(Option::is_none))
                 })
             })
     };
@@ -730,6 +754,14 @@ pub(super) fn screen(
         if disabled() {
             return;
         }
+        if !actions.target_is_current() {
+            action_error(
+                "Could not save scheduled task",
+                Err(ClientError::SessionChanged),
+            );
+            return;
+        }
+        let target = thread.get();
         let id = environment.get_untracked();
         let catalog = machine_context.get_untracked();
         let source = service.with(|service| service.0.source());
@@ -745,9 +777,13 @@ pub(super) fn screen(
                 "fresh" => ScheduledTaskThreadMode::FreshSession,
                 _ => ScheduledTaskThreadMode::NewThread,
             };
-            let thread_id = match thread_mode {
-                ScheduledTaskThreadMode::NewThread if offers_thread_modes(&catalog) => None,
-                _ => nonempty(&draft.thread.get_untracked()).map(|id| ThreadId(id.0)),
+            let thread_id = if let Some(thread) = target.as_ref() {
+                Some(thread.key.thread.clone())
+            } else {
+                match thread_mode {
+                    ScheduledTaskThreadMode::NewThread if offers_thread_modes(&catalog) => None,
+                    _ => nonempty(&draft.thread.get_untracked()).map(|id| ThreadId(id.0)),
+                }
             };
             let mode = task
                 .as_ref()
@@ -854,7 +890,7 @@ pub(super) fn screen(
                     "Runs on",
                     options,
                     move || environment.get().0,
-                    move || editing || saving.get(),
+                    move || thread_bound || editing || saving.get(),
                     move |next| {
                         draft.unbind();
                         draft.project.set(String::new());
@@ -882,7 +918,7 @@ pub(super) fn screen(
                     "Project",
                     options,
                     move || project.get().map_or_else(String::new, |p| p.0),
-                    move || saving.get(),
+                    move || thread_bound || saving.get(),
                     move |next| {
                         if draft.project.with_untracked(|old| old != &next) {
                             draft.unbind();
@@ -923,7 +959,11 @@ pub(super) fn screen(
             .child(connected)
             .child(project_picker)
             .child(schedule_fields(draft, task, machine_context, actions, zone))
-            .child(destination_fields(draft, machine_context, project, actions))
+            .child(if thread_bound {
+                bound_destination(draft, machine_context, saving)
+            } else {
+                destination_fields(draft, machine_context, project, actions).into_element()
+            })
             .child(workspace_fields(draft, saving))
             .child(model_picker)
             .child(setting_switch("Enabled", draft.enabled, saving))
@@ -938,18 +978,10 @@ pub(super) fn screen(
             ))
             .child(region(
                 move || {
-                    task.with(|task| {
-                        task.as_ref().is_some_and(|task| {
-                            query.with(|query| {
-                                query
-                                    .as_ref()
-                                    .and_then(|query| query.value.as_ref())
-                                    .is_some_and(|data| {
-                                        !data.tasks.iter().any(|current| current.id == task.id)
-                                    })
-                            })
-                        })
-                    })
+                    editing
+                        && query
+                            .with(|query| query.as_ref().is_some_and(|query| query.value.is_some()))
+                        && live_task.with(Option::is_none)
                 },
                 |missing| {
                     missing.then(|| {
@@ -1235,6 +1267,7 @@ struct EditorActions {
     context: SettingsContext,
     service: Stored<Services>,
     environment: Signal<EnvironmentId>,
+    thread: Stored<Option<Rc<ThreadTarget>>>,
     live_task: Memo<Option<Rc<ScheduledTask>>>,
     rotated_from: Signal<Option<ScheduledTaskWebhookEndpoint>>,
     saving: Signal<bool>,
@@ -1259,7 +1292,22 @@ impl EditorActions {
             .with(|service| service.0.webhook_address(&self.environment.get(), &task.id))
     }
 
+    fn target_is_current(self) -> bool {
+        self.thread.with(|thread| {
+            thread
+                .as_ref()
+                .is_none_or(|thread| self.service.with(|service| thread.is_current(service)))
+        })
+    }
+
     fn rotate(self) {
+        if !self.target_is_current() {
+            action_error(
+                "Could not rotate webhook URL",
+                Err(ClientError::SessionChanged),
+            );
+            return;
+        }
         let Some(task) = self.live_task.get_untracked() else {
             return;
         };
@@ -1285,9 +1333,14 @@ impl EditorActions {
             if !answer.await {
                 return Err(ClientError::Cancelled);
             }
-            if !self.context.view().is_some_and(|view| {
-                view.search == scope && view.scope.contains_project(&scoped_environment, &project)
-            }) {
+            if !self.target_is_current()
+                || (self.thread.with(|thread| thread.is_some())
+                    && self.live_task.with(Option::is_none))
+                || !self.context.view().is_some_and(|view| {
+                    view.search == scope
+                        && view.scope.contains_project(&scoped_environment, &project)
+                })
+            {
                 return Err(ClientError::SessionChanged);
             }
             Ok(())
@@ -1439,6 +1492,33 @@ fn webhook_fields(draft: WebhookDraft, actions: EditorActions, saved: bool) -> i
             saving,
             false,
         ))
+}
+
+fn bound_destination(draft: Draft, catalog: Memo<Catalog>, saving: Signal<bool>) -> AnyElement {
+    view()
+        .app_class(tw("flex flex-col gap-2"))
+        .child(region(
+            move || offers_thread_modes(&catalog.get()),
+            move |supported| {
+                supported.then(|| {
+                    picker(
+                        "Destination",
+                        options(&[
+                            ("continue", "One thread, continuing the conversation"),
+                            ("fresh", "One thread, fresh session each run"),
+                        ]),
+                        move || draft.destination.get(),
+                        move || saving.get(),
+                        move |mode| draft.destination.set(mode),
+                    )
+                })
+            },
+        ))
+        .child(
+            text(t("Each run uses this thread's workspace and model."))
+                .app_class(tw("text-xs text-muted-foreground")),
+        )
+        .into_element()
 }
 
 fn destination_fields(

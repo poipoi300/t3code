@@ -171,6 +171,7 @@ struct Show {
     scripts: bool,
     branch: bool,
     git: bool,
+    automations: bool,
 }
 
 impl Show {
@@ -178,7 +179,7 @@ impl Show {
         self.environment || self.open_in || self.scripts
     }
     fn any(self) -> bool {
-        self.workspace() || self.branch || self.git
+        self.workspace() || self.branch || self.git || self.automations
     }
 }
 
@@ -190,6 +191,7 @@ pub fn thread_details_panel(
 ) -> impl IntoElement {
     let runtime = rt();
     let details = use_context::<ThreadDetailsRuntime>();
+    let automations = use_context::<super::automations::Automations>();
     // The items menus close, and "Choose what to show" goes, as their choices apply.
     let owner = TaskOwner::here();
     debug_assert!(
@@ -292,6 +294,9 @@ pub fn thread_details_panel(
             // The branch row hides itself outside a git checkout that offers git.
             branch: has_branch && visible("branch") && located.get(),
             git: has_git && (visible("gitActions") || visible("changes")) && located.get(),
+            automations: automations.is_some()
+                && visible("automations")
+                && context.with(Option::is_some),
         }
     });
 
@@ -393,6 +398,16 @@ pub fn thread_details_panel(
         })
         .child(workspace)
         .child(version_control_section)
+        .child(automations.map(|automations| {
+            when(
+                move || show.with(|s| s.automations),
+                move || {
+                    automations.section(Prop::bind(move || {
+                        show.with(|s| s.workspace() || s.branch || s.git)
+                    }))
+                },
+            )
+        }))
         // Shown only when no section has content, so an emptied card can be refilled.
         .child(items_runtime.clone().map(|runtime| {
             when(

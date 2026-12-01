@@ -13,6 +13,8 @@ pub mod git_actions;
 pub mod review_comments;
 // End of declarations.
 
+mod automations;
+
 use std::{collections::BTreeMap, rc::Rc};
 
 use nsh_core::element::{
@@ -130,6 +132,11 @@ fn MountedThreadWorkspace(props: MountedThreadWorkspaceProps) -> impl IntoElemen
     let session = global::<WorkspaceSession>().get_untracked();
     let host = workspace_panel_host();
     provide_context(host);
+    let automations = use_context::<crate::screens::settings::scheduled_tasks::Services>()
+        .map(|services| automations::Automations::new(services, key.clone()));
+    if let Some(automations) = automations {
+        provide_context(automations);
+    }
     let selected = stored(key.clone());
     let row_width = signal(0.0);
     let canvas_size = signal((0.0, 0.0));
@@ -304,7 +311,8 @@ fn MountedThreadWorkspace(props: MountedThreadWorkspaceProps) -> impl IntoElemen
         .min_w(px(0.0))
         .bg(move || palette().background)
         .child(header)
-        .child(canvas);
+        .child(canvas)
+        .child(automations.map(automations::Automations::dialog));
     view()
         .flex_1()
         .min_h(px(0.0))

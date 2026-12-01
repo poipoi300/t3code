@@ -16,6 +16,7 @@ use t3_client::{
         CallKind,
         environment::{FakeEnvironment, shell as fixture_shell},
     },
+    types::{EnvironmentId, ThreadId, ThreadKey},
 };
 use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
 use t3_ui::{
@@ -134,6 +135,57 @@ enum Case {
     WebhookDeliveries,
     OlderDestinations,
     EditableFocus,
+    ThreadPanel,
+    ThreadCreateEmpty,
+    ThreadReadOnly,
+    ThreadReconnect,
+    ThreadCreateLost,
+    ThreadRunLost,
+    ThreadDeleteLost,
+}
+
+impl Case {
+    fn thread_panel(self) -> bool {
+        matches!(
+            self,
+            Self::ThreadPanel
+                | Self::ThreadCreateEmpty
+                | Self::ThreadReadOnly
+                | Self::ThreadReconnect
+                | Self::ThreadCreateLost
+                | Self::ThreadRunLost
+                | Self::ThreadDeleteLost
+        )
+    }
+}
+
+fn thread_key(id: &str) -> ThreadKey {
+    ThreadKey {
+        environment: EnvironmentId("env".into()),
+        thread: ThreadId(id.into()),
+    }
+}
+
+fn thread_tasks() -> Vec<Value> {
+    let mut bound = task();
+    bound["threadId"] = json!("alpha");
+    bound["threadMode"] = json!("continue");
+    let mut other = bound.clone();
+    other["id"] = json!("other");
+    other["threadId"] = json!("beta");
+    other["title"] = json!("Beta reminder");
+    let mut unbound = task();
+    unbound["id"] = json!("unbound");
+    unbound["title"] = json!("Project reminder");
+    let mut webhook = bound.clone();
+    webhook["id"] = json!("webhook");
+    webhook["title"] = json!("Incoming webhook");
+    webhook["schedule"] = json!({"type":"webhook","signature":null});
+    let mut running = bound.clone();
+    running["id"] = json!("running");
+    running["title"] = json!("Running reminder");
+    running["lastRunStatus"] = json!("running");
+    vec![bound, other, unbound, webhook, running]
 }
 
 #[derive(Clone, PartialEq, Props)]
@@ -168,7 +220,9 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     } else {
         SettingsPage::ScheduledTasks
     };
-    let route = if props.case == Case::StandaloneArchive {
+    let route = if props.case.thread_panel() {
+        Route::Thread(thread_key("alpha"))
+    } else if props.case == Case::StandaloneArchive {
         Route::Archived
     } else {
         Route::Settings(page)
@@ -196,7 +250,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         });
     });
     let server = FakeEnvironment::new("env", spawn.clone());
-    if props.case == Case::ReadOnly {
+    if matches!(props.case, Case::ReadOnly | Case::ThreadReadOnly) {
         server.set_permissions(&["orchestration:read"]);
     } else {
         server.set_permissions(&["orchestration:read", "orchestration:operate"]);
@@ -271,7 +325,11 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         }
         None
     } else {
-        let mut shell = fixture_shell(&[]);
+        let mut shell = if props.case.thread_panel() {
+            fixture_shell(&[("alpha", "Alpha thread"), ("beta", "Beta thread")])
+        } else {
+            fixture_shell(&[])
+        };
         if props.case == Case::OlderDestinations {
             shell["olderSettled"] =
                 json!({"before":"2026-11-20T00:00:00Z","asOfSequence":1,"counts":[]});
@@ -318,7 +376,9 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                 config["managedPolicy"] = json!({"organization":"Fixture policy","lockedSettings":[],"limits":{"webhookTasks":false}});
             });
         }
-        if matches!(props.case, Case::DisabledProvider | Case::CreateLost) {
+        if matches!(props.case, Case::DisabledProvider | Case::CreateLost)
+            || props.case.thread_panel()
+        {
             server.edit_config(|config| {
                 let provider = |id, enabled, model| {
                     json!({
@@ -330,7 +390,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                     })
                 };
                 config["providers"] = json!([
-                    provider("codex", false, "gpt-5.4"),
+                    provider("codex", props.case.thread_panel(), "gpt-5.4"),
                     provider("backup", true, "backup-model"),
                 ]);
             });
@@ -343,7 +403,11 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                 config["environment"]["capabilities"]["oneTimeSchedules"] = json!(true);
             });
         }
-        let mut updated = task();
+        let mut updated = if props.case.thread_panel() {
+            thread_tasks().remove(0)
+        } else {
+            task()
+        };
         updated["title"] = json!("Edited summary");
         if props.case == Case::WebhookErrors {
             let diagnostic = json!({
@@ -356,8 +420,9 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             }
         }
         if let Some(method) = match props.case {
-            Case::CreateLost => Some(UPSERT),
-            Case::RunLost => Some(RUN),
+            Case::CreateLost | Case::ThreadCreateLost => Some(UPSERT),
+            Case::RunLost | Case::ThreadRunLost => Some(RUN),
+            Case::ThreadDeleteLost => Some(DELETE),
             Case::RotateLost => Some(ROTATE),
             _ => None,
         } {
@@ -420,6 +485,19 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         spawn.clone(),
     );
     provide_context(Rt::new(store, Rc::new(client.clone()), Choice::Client));
+    if props.case.thread_panel() {
+        provide_context(t3_ui::theme::text_view_parts());
+        provide_context(t3_ui::state::panels::Panels::new());
+        t3_ui::app::provide_client_services(&client);
+        let server = server.clone();
+        on_key("ctrl+shift+j", move |_| {
+            server.stream_snapshot(
+                SUBSCRIBE,
+                vec![json!({"tasks": thread_tasks(), "timeZone":"UTC"})],
+            );
+            nav.open(Route::Thread(thread_key("beta")));
+        });
+    }
     let bindings = (props.case == Case::EditableFocus).then(|| {
         use t3_ui::keys::bindings::{Keybindings, bindings_host};
 
@@ -473,6 +551,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             | Case::TaskReconnect
             | Case::SaveReconnect
             | Case::RotateReconnect
+            | Case::ThreadReconnect
     ) {
         let server = server.clone();
         let client = client.clone();
@@ -500,6 +579,13 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                         vec![row]
                     }
                     Case::RotateReconnect => vec![webhook_task(false)],
+                    Case::ThreadReconnect => {
+                        let mut rows = thread_tasks();
+                        // A fresh session can own the exact same row. Keep it unchanged for the refusal.
+                        rows[1]["threadId"] = json!("alpha");
+                        rows[1]["title"] = json!("Replacement session");
+                        rows
+                    }
                     _ => vec![],
                 };
                 server.stream_snapshot(SUBSCRIBE, vec![json!({"tasks":tasks,"timeZone":"UTC"})]);
@@ -578,7 +664,22 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                     .then(|| text(move || format!("Search calls {}", json!(search_queries.get())))),
             )
             .child(bindings)
-            .child(if props.case == Case::StandaloneArchive {
+            .child(if props.case.thread_panel() {
+                dynamic(move || match nav.top() {
+                    Route::Thread(key) => Some(untracked(|| {
+                        t3_ui::screens::panel::thread_workspace(key).into_element()
+                    })),
+                    Route::Settings(SettingsPage::ScheduledTasks) => Some(untracked(|| {
+                        server.stream_snapshot(
+                            SUBSCRIBE,
+                            vec![json!({"tasks": thread_tasks(), "timeZone":"UTC"})],
+                        );
+                        shell::screen_for(SettingsPage::ScheduledTasks, &client)
+                    })),
+                    _ => None,
+                })
+                .into_element()
+            } else if props.case == Case::StandaloneArchive {
                 archived::screen_for(&client)
             } else {
                 shell::screen_for(page, &client)
@@ -601,7 +702,12 @@ pub fn read_calls(app: &mut Headless) -> [Vec<Value>; 5] {
 }
 
 fn publish_task(updates: &mpsc::UnboundedSender<Value>, step: usize, case: Case) {
-    let mut row = task();
+    let mut rows = if case.thread_panel() {
+        thread_tasks()
+    } else {
+        vec![task()]
+    };
+    let mut row = rows.remove(0);
     match case {
         Case::BlockedWebhook | Case::Webhook => {
             row["schedule"] = json!({"type":"webhook","signature":null});
@@ -635,9 +741,14 @@ fn publish_task(updates: &mpsc::UnboundedSender<Value>, step: usize, case: Case)
     if step >= 4 {
         row["lastRunStatus"] = json!("succeeded");
     }
-    let tasks = if step < 5 { vec![row] } else { vec![] };
+    if step < 5 {
+        rows.insert(0, row);
+    }
+    if case == Case::ThreadCreateEmpty {
+        rows.retain(|row| row["threadId"] != "alpha");
+    }
     updates
-        .unbounded_send(json!({"tasks":tasks,"timeZone":"Europe/London"}))
+        .unbounded_send(json!({"tasks":rows,"timeZone":"Europe/London"}))
         .expect("list stream is open");
 }
 
@@ -669,7 +780,16 @@ pub fn live_change_archive_fixture() -> Headless {
     start_with(true, false, false, Case::ArchiveLiveChange)
 }
 fn start_with(archive: bool, scoped: bool, error: bool, case: Case) -> Headless {
-    let (width, height) = crate::support::DESKTOP;
+    start_with_viewport(archive, scoped, error, case, crate::support::DESKTOP)
+}
+
+fn start_with_viewport(
+    archive: bool,
+    scoped: bool,
+    error: bool,
+    case: Case,
+    (width, height): (f32, f32),
+) -> Headless {
     let mut config = EngineConfig {
         ui_sets: t3_ui::registries(),
         viewport: size(px(width), px(height)),
@@ -1584,4 +1704,239 @@ fn editable_focus_scheduled_task_multiline_prompt() {
     app.press_key("enter").expect("insert a newline");
     app.press_keys(&["z", "x"]).expect("type the second line");
     assert_eq!(app.screen().input_text(prompt), Ok(Some("axz\nzx")));
+}
+
+fn thread_panel(case: Case, window: (f32, f32)) -> Headless {
+    let mut app = start_with_viewport(false, false, false, case, window);
+    app.wait_for("Alpha thread").expect("active thread loaded");
+    if !app.screen().shows("Loading automations") {
+        app.press("role:button[Toggle thread details panel]")
+            .expect("open details");
+    }
+    app.wait_for("Loading automations")
+        .expect("task stream opened");
+    app.press_key("ctrl+shift+y").expect("publish task frame");
+    app.wait_for(if case == Case::ThreadCreateEmpty {
+        "No automations for this thread"
+    } else {
+        "Daily summary"
+    })
+    .expect("thread automation list");
+    app
+}
+
+#[test]
+fn thread_automations_list_and_switch_scope() {
+    let mut app = thread_panel(Case::ThreadPanel, crate::support::DESKTOP);
+    assert!(!app.screen().shows("Beta reminder"));
+    assert!(!app.screen().shows("Project reminder"));
+    assert!(app.screen().shows("Incoming webhook"));
+    assert_eq!(
+        app.screen()
+            .matches("role:button[Run now Incoming webhook]"),
+        Ok(false)
+    );
+    assert_eq!(
+        app.screen()
+            .enabled("role:button[Run now Running reminder]"),
+        Ok(false)
+    );
+
+    app.press_key("ctrl+shift+j").expect("switch to beta");
+    app.wait_for("Beta thread").expect("new thread header");
+    assert!(!app.screen().shows("Daily summary"));
+    if !app
+        .screen()
+        .matches("id:thread-automations")
+        .expect("check details")
+    {
+        app.press("role:button[Toggle thread details panel]")
+            .expect("open beta details");
+    }
+    app.wait_for("Beta reminder")
+        .expect("new thread automation");
+    assert!(!app.screen().shows("Daily summary"));
+    assert!(!app.screen().shows("Project reminder"));
+}
+
+#[test]
+fn thread_automations_create_from_compact_details_with_a_fixed_destination() {
+    let mut app = thread_panel(Case::ThreadCreateEmpty, crate::support::PHONE);
+    create_thread_task(&mut app);
+    app.wait_for_gone("role:button[Save task]", nsh_testing::WAIT)
+        .expect("new task saved");
+    let [saves, _, _, _, _] = read_calls(&mut app);
+    assert_eq!(saves.len(), 1);
+    assert_eq!(saves[0]["title"], "New thread task");
+    assert_eq!(saves[0]["projectId"], "project");
+    assert_eq!(saves[0]["threadId"], "alpha");
+    assert!(saves[0].get("id").is_none());
+}
+
+fn create_thread_task(app: &mut Headless) {
+    app.press("role:button[New task]").expect("open editor");
+    app.type_text("label:Title", "New thread task")
+        .expect("enter title");
+    app.type_text("label:Prompt", "Summarize this thread")
+        .expect("enter prompt");
+    app.press("role:button[Save task]").expect("save new task");
+}
+
+#[test]
+fn thread_automations_edit_toggle_run_and_delete() {
+    let mut app = thread_panel(Case::ThreadPanel, crate::support::DESKTOP);
+    app.press("role:button[Edit Daily summary]")
+        .expect("open editor");
+    app.clear("label:Title").expect("clear title");
+    app.type_text("label:Title", "Edited summary")
+        .expect("edit title");
+    app.press("role:button[Save task]").expect("save edit");
+    app.wait_for_gone("role:button[Save task]", nsh_testing::WAIT)
+        .expect("editor closed");
+    app.press_key("ctrl+shift+y").expect("publish edit");
+    app.wait_for("Edited summary").expect("live edit");
+
+    app.press("role:switch[Pause Edited summary]")
+        .expect("pause");
+    app.press_key("ctrl+shift+y").expect("publish pause");
+    app.wait_for("Every 15 min · Paused").expect("paused state");
+    app.press("role:switch[Resume Edited summary]")
+        .expect("resume");
+    app.press_key("ctrl+shift+y").expect("publish resume");
+
+    app.press("role:button[Run now Edited summary]")
+        .expect("run");
+    app.press_key("ctrl+shift+y").expect("publish run");
+    app.wait_for("Every 15 min · Not scheduled · Succeeded")
+        .expect("run status");
+    app.press("role:button[Delete Edited summary]")
+        .expect("request deletion");
+    app.press("role:button[Confirm]").expect("confirm deletion");
+    app.press_key("ctrl+shift+y").expect("publish deletion");
+    app.wait_for_gone("Edited summary", nsh_testing::WAIT)
+        .expect("live deletion");
+
+    let [saves, enabled, runs, deletes, _] = read_calls(&mut app);
+    assert_eq!(saves.len(), 1);
+    assert_eq!(saves[0]["id"], "daily");
+    assert_eq!(saves[0]["requireExisting"], true);
+    assert_eq!(saves[0]["title"], "Edited summary");
+    assert_eq!(saves[0]["threadId"], "alpha");
+    assert_eq!(
+        enabled,
+        vec![
+            json!({"id":"daily","enabled":false}),
+            json!({"id":"daily","enabled":true})
+        ]
+    );
+    assert_eq!(runs, vec![json!({"id":"daily"})]);
+    assert_eq!(deletes, vec![json!({"id":"daily"})]);
+}
+
+#[test]
+fn thread_automations_refuse_stale_confirmation() {
+    let mut app = thread_panel(Case::ThreadReconnect, crate::support::DESKTOP);
+    app.press("role:button[Delete Daily summary]")
+        .expect("request deletion");
+    app.wait_for("role:button[Confirm]")
+        .expect("confirmation open");
+    app.press_key("ctrl+shift+r").expect("reconnect");
+    app.wait_for("Replacement session")
+        .expect("replacement stream");
+    app.press("role:button[Confirm]")
+        .expect("confirm stale deletion");
+    app.wait_for(SESSION_CHANGED).expect("session refusal");
+    assert!(read_calls(&mut app)[3].is_empty());
+}
+
+#[test]
+fn thread_automations_refuse_a_draft_from_another_session() {
+    let mut app = thread_panel(Case::ThreadReconnect, crate::support::DESKTOP);
+    app.press("role:button[New task]").expect("open editor");
+    app.type_text("label:Title", "Stale draft")
+        .expect("enter title");
+    app.type_text("label:Prompt", "Summarize this thread")
+        .expect("enter prompt");
+    app.press_key("ctrl+shift+r").expect("reconnect");
+    app.wait_for("Replacement session")
+        .expect("replacement stream");
+    app.press("role:button[Save task]")
+        .expect("attempt stale save");
+    app.wait_for(SESSION_CHANGED).expect("session refusal");
+    assert!(read_calls(&mut app)[0].is_empty());
+}
+
+#[test]
+fn thread_automations_lost_replies_report_uncertainty_without_replay() {
+    for (case, index) in [
+        (Case::ThreadCreateLost, 0),
+        (Case::ThreadRunLost, 2),
+        (Case::ThreadDeleteLost, 3),
+    ] {
+        let mut app = thread_panel(case, crate::support::DESKTOP);
+        match case {
+            Case::ThreadCreateLost => create_thread_task(&mut app),
+            Case::ThreadRunLost => app
+                .press("role:button[Run now Daily summary]")
+                .expect("run task"),
+            Case::ThreadDeleteLost => {
+                app.press("role:button[Delete Daily summary]")
+                    .expect("request deletion");
+                app.press("role:button[Confirm]").expect("confirm deletion");
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(read_calls(&mut app)[index].len(), 1);
+        assert_lost_reply(&mut app);
+        assert_eq!(read_calls(&mut app)[index].len(), 1);
+    }
+}
+
+#[test]
+fn thread_automations_read_scope_keeps_mutations_disabled() {
+    let mut app = thread_panel(Case::ThreadReadOnly, crate::support::DESKTOP);
+    for label in [
+        "New task",
+        "Edit Daily summary",
+        "Run now Daily summary",
+        "Delete Daily summary",
+    ] {
+        let selector = format!("role:button[{label}]");
+        assert_eq!(app.screen().enabled(&selector), Ok(false), "{label}");
+        let _ = app.press(&selector);
+    }
+    let toggle = "role:switch[Pause Daily summary]";
+    assert_eq!(app.screen().enabled(toggle), Ok(false));
+    let _ = app.press(toggle);
+    assert!(!app.screen().shows("Save task"));
+    assert!(!app.screen().shows("Confirm"));
+    assert!(read_calls(&mut app)[..4].iter().all(Vec::is_empty));
+}
+
+#[test]
+fn thread_automations_manage_opens_scheduled_tasks_settings() {
+    let mut app = thread_panel(Case::ThreadPanel, crate::support::DESKTOP);
+    app.press("role:button[Manage scheduled tasks]")
+        .expect("open settings");
+    app.wait_for("Scheduled tasks").expect("scheduler settings");
+    app.wait_for("Project reminder")
+        .expect("environment-wide list");
+}
+
+#[test]
+fn thread_automations_report_a_list_failure() {
+    let mut app = start_with(false, false, true, Case::ThreadPanel);
+    app.wait_for("Alpha thread").expect("active thread loaded");
+    if !app
+        .screen()
+        .matches("id:thread-automations")
+        .expect("check details")
+    {
+        app.press("role:button[Toggle thread details panel]")
+            .expect("open details");
+    }
+    app.wait_for("Could not load automations")
+        .expect("list failure");
+    assert!(app.screen().shows("Schedule read failed"));
+    assert!(!app.screen().shows("No automations for this thread"));
 }

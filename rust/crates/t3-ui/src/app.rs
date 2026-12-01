@@ -250,6 +250,9 @@ pub fn provide_client_services<P: Platform + Clone + 'static>(client: &ClientRun
     crate::screens::slow_rpc::mount(client.slow_rpc_requests());
     provide_context(crate::screens::pull_requests::list::bind(client));
     thread_ops::bind_confirmation(client);
+    provide_context(crate::screens::settings::scheduled_tasks::Services::new(
+        client,
+    ));
     {
         let creator = client.clone();
         provide_context(crate::screens::guest_share_dialog::GuestShareCreator(

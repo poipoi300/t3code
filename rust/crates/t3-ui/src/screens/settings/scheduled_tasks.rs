@@ -5,7 +5,7 @@ mod editor;
 
 use std::{collections::BTreeSet, rc::Rc};
 
-use futures::{FutureExt, StreamExt, future::LocalBoxFuture};
+use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::LocalBoxStream};
 use nsh_core::prelude::*;
 use t3_client::{
     ClientError, ClientStore,
@@ -19,7 +19,7 @@ use t3_client::{
         service::SettingsScopeView,
     },
     services::{resources::Resource, sessions::SessionBoundAction},
-    types::{EnvironmentId, Generation, QueryState, ThreadKey},
+    types::{EnvironmentId, Generation, ProjectId, QueryState, ThreadKey},
 };
 use t3_contracts::{
     base_schemas::ScheduledTaskId,
@@ -35,8 +35,8 @@ use t3_contracts::{
 };
 
 use super::shell::{
-    SettingsContext, SettingsRowProps, region, settings_page_container, settings_row,
-    settings_section, use_settings,
+    SettingsContext, SettingsRowProps, SettingsRuntime, region, settings_page_container,
+    settings_row, settings_section, use_settings,
 };
 use crate::{
     i18n::{Text, t, tr},
@@ -59,7 +59,9 @@ use crate::{
 
 type Call = LocalBoxFuture<'static, Result<(), ClientError>>;
 
-pub(super) trait Client {
+pub(crate) trait Client {
+    fn changes(&self) -> LocalBoxStream<'static, ()>;
+    fn thread_target(&self, key: &ThreadKey) -> Result<ThreadTarget, ClientError>;
     fn store(&self) -> ClientStore;
     fn source(&self) -> OrchestrationV2CreationSource;
     fn tasks(&self, id: &EnvironmentId) -> QueryLease<ScheduledTaskListResult>;
@@ -102,6 +104,23 @@ pub(super) trait Client {
 }
 
 impl<P: Platform + Clone + 'static> Client for ClientRuntime<P> {
+    fn changes(&self) -> LocalBoxStream<'static, ()> {
+        self.settings().changes()
+    }
+    fn thread_target(&self, key: &ThreadKey) -> Result<ThreadTarget, ClientError> {
+        let shell = self.store().shared_shell(&key.environment);
+        let project = shell
+            .as_ref()
+            .and_then(|shell| shell.threads.iter().find(|thread| thread.id == key.thread))
+            .map(|thread| thread.project_id.clone())
+            .ok_or(ClientError::SessionChanged)?;
+        let binding = self.bind_action(&key.environment, (key.clone(), project.clone()))?;
+        Ok(ThreadTarget {
+            key: key.clone(),
+            project,
+            binding,
+        })
+    }
     fn store(&self) -> ClientStore {
         self.store().clone()
     }
@@ -174,16 +193,36 @@ impl<P: Platform + Clone + 'static> Client for ClientRuntime<P> {
 }
 
 #[derive(Clone)]
-pub(super) struct Services(pub Rc<dyn Client>);
+pub(crate) struct Services(pub Rc<dyn Client>, SettingsRuntime);
 impl Services {
-    pub(super) fn new<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> Self {
-        crate::runtime::services::thread_ops::bind_confirmation(client);
-        Self(Rc::new(client.clone()))
+    pub(crate) fn new<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> Self {
+        Self(
+            Rc::new(client.clone()),
+            crate::runtime::services::settings::settings(client),
+        )
     }
 }
 
 pub(super) fn observe<T: PartialEq + 'static>(
     context: SettingsContext,
+    service: Stored<Services>,
+    id: &EnvironmentId,
+    lease: QueryLease<T>,
+    read: fn(&Resource<T>, Option<Generation>) -> QueryState<Rc<T>>,
+) -> Memo<QueryState<Rc<T>>> {
+    observe_resource(
+        move || {
+            context.revision();
+        },
+        service,
+        id,
+        lease,
+        read,
+    )
+}
+
+fn observe_resource<T: PartialEq + 'static>(
+    track_session: impl Fn() + 'static,
     service: Stored<Services>,
     id: &EnvironmentId,
     lease: QueryLease<T>,
@@ -200,7 +239,7 @@ pub(super) fn observe<T: PartialEq + 'static>(
     });
     computed(move || {
         revision.get();
-        context.revision();
+        track_session();
         read(
             &resource,
             service.with(|service| service.0.automation_session(&id)),
@@ -208,7 +247,22 @@ pub(super) fn observe<T: PartialEq + 'static>(
     })
 }
 
-pub(super) fn action_error(title: &'static str, outcome: Result<(), ClientError>) {
+pub(crate) fn task_query(
+    service: Stored<Services>,
+    id: &EnvironmentId,
+    track_session: impl Fn() + 'static,
+) -> Memo<QueryState<Rc<ScheduledTaskListResult>>> {
+    let lease = service.with(|service| service.0.tasks(id));
+    observe_resource(
+        track_session,
+        service,
+        id,
+        lease,
+        Resource::snapshot_for_session,
+    )
+}
+
+pub(crate) fn action_error(title: &'static str, outcome: Result<(), ClientError>) {
     if let Err(error) = outcome
         && !crate::ui::toast::report_session_refusal(&error)
     {
@@ -229,6 +283,47 @@ pub(super) fn action_error(title: &'static str, outcome: Result<(), ClientError>
 struct EditorTarget {
     environment: EnvironmentId,
     task: Option<Rc<ScheduledTask>>,
+    thread: Option<Rc<ThreadTarget>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ThreadTarget {
+    key: ThreadKey,
+    project: ProjectId,
+    binding: SessionBoundAction<(ThreadKey, ProjectId)>,
+}
+
+impl ThreadTarget {
+    pub(crate) fn is_current(&self, service: &Services) -> bool {
+        service.0.can_manage_tasks(&self.key.environment)
+            && service
+                .0
+                .thread_target(&self.key)
+                .is_ok_and(|target| &target == self)
+    }
+}
+
+pub(crate) fn thread_editor(
+    service: Stored<Services>,
+    thread: Rc<ThreadTarget>,
+    task: Option<Rc<ScheduledTask>>,
+    close: impl Fn() + Copy + 'static,
+) -> AnyElement {
+    let environment = thread.key.environment.clone();
+    let context = SettingsContext::for_task_environment(
+        service.with(|service| service.1.clone()),
+        &environment,
+    );
+    editor::screen(
+        context,
+        service,
+        EditorTarget {
+            environment,
+            task,
+            thread: Some(thread),
+        },
+        close,
+    )
 }
 
 type TaskQueries = Vec<(EnvironmentId, Memo<QueryState<Rc<ScheduledTaskListResult>>>)>;
@@ -301,6 +396,7 @@ pub fn screen() -> AnyElement {
             editor.set(Some(EditorTarget {
                 environment,
                 task: None,
+                thread: None,
             }));
         }
     };
@@ -322,9 +418,9 @@ pub fn screen() -> AnyElement {
                 environments
                     .into_iter()
                     .map(|id| {
-                        let query = service.with(|service| service.0.tasks(&id));
-                        let state =
-                            observe(context, service, &id, query, Resource::snapshot_for_session);
+                        let state = task_query(service, &id, move || {
+                            context.revision();
+                        });
                         (id, state)
                     })
                     .collect::<TaskQueries>(),
@@ -351,6 +447,7 @@ pub fn screen() -> AnyElement {
                         editor.set(Some(EditorTarget {
                             environment,
                             task: Some(Rc::new(task)),
+                            thread: None,
                         }));
                     }
                 }
@@ -593,6 +690,7 @@ fn task_row(
     let target = stored(EditorTarget {
         environment,
         task: Some(Rc::new(task.clone())),
+        thread: None,
     });
     let id = stored(task.id.clone());
     let disabled = move || {
@@ -790,7 +888,7 @@ fn task_row(
     settings_row(if first { row.first() } else { row })
 }
 
-fn schedule_status(task: &ScheduledTask, time_zone: Option<&str>) -> String {
+pub(crate) fn schedule_status(task: &ScheduledTask, time_zone: Option<&str>) -> String {
     let schedule = match &task.schedule {
         ScheduledTaskSchedule::Interval(interval) if interval.every_ms % 60_000 == 0 => {
             format!("Every {} min", interval.every_ms / 60_000)
