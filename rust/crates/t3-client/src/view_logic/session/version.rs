@@ -62,15 +62,19 @@ fn semver(value: &str) -> Option<Semver> {
             .collect(),
     })
 }
-fn compare(a: &Semver, b: &Semver, nightly: bool) -> Ordering {
+fn compare(a: &Semver, b: &Semver, include_prerelease: bool) -> Ordering {
     for (a, b) in a.core.iter().zip(&b.core) {
         let order = numeric_cmp(a, b);
         if !order.is_eq() {
             return order;
         }
     }
-    if !nightly {
+    if !include_prerelease {
         return Ordering::Equal;
+    }
+    let release_order = a.prerelease.is_empty().cmp(&b.prerelease.is_empty());
+    if !release_order.is_eq() {
+        return release_order;
     }
     for (a, b) in a.prerelease.iter().zip(&b.prerelease) {
         let numeric = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
@@ -86,6 +90,13 @@ fn compare(a: &Semver, b: &Semver, nightly: bool) -> Ordering {
     }
     a.prerelease.len().cmp(&b.prerelease.len())
 }
+pub(crate) fn compare_release_versions(left: &str, right: &str) -> Ordering {
+    match (semver(left), semver(right)) {
+        (Some(left), Some(right)) => compare(&left, &right, true),
+        _ => left.cmp(right),
+    }
+}
+
 pub fn resolve_version_mismatch(server: Option<&str>, client: &str) -> Option<VersionMismatch> {
     let server = server?.js_trim();
     let client = client.js_trim();

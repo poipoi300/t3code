@@ -67,12 +67,16 @@ pub fn update_state_for_server_version(
     state: ServerUpdateState,
     version: Option<&str>,
 ) -> ServerUpdateState {
-    if let ServerUpdateState::Failed { from_version, .. } = &state
-        && version.is_some_and(|version| version != from_version)
-    {
-        return ServerUpdateState::Idle;
+    let result_version = match &state {
+        ServerUpdateState::Failed { from_version, .. } => from_version,
+        ServerUpdateState::Succeeded { target_version } => target_version,
+        _ => return state,
+    };
+    if version.is_some_and(|version| version != result_version) {
+        ServerUpdateState::Idle
+    } else {
+        state
     }
-    state
 }
 pub fn matches_update_ready(
     result: &ServerSelfUpdateResult,
@@ -443,6 +447,7 @@ impl ServerUpdateService {
             let result = if session.progress {
                 let mut stream = host.progress(session.generation, input.clone());
                 let mut terminal = None;
+                let mut received_progress = false;
                 let mut error = None;
                 while let Some(event) = stream.next().await {
                     match event {
@@ -457,6 +462,8 @@ impl ServerUpdateService {
                             set_update_state(&state, next);
                             if let ServerSelfUpdateProgressEvent::Complete(event) = event {
                                 terminal = Some(event.result);
+                            } else {
+                                received_progress = true;
                             }
                         }
                         Err(failure) => {
@@ -470,11 +477,14 @@ impl ServerUpdateService {
                         return Err(failure);
                     }
                     lost_reply = terminal.is_none();
+                    if lost_reply && !received_progress {
+                        return Err(ClientError::DeliveryUnknown);
+                    }
                     UpdateStreamEnd::TransportHandoff
                 } else {
                     UpdateStreamEnd::Complete
                 };
-                let accepted = can_resume.then(|| ServerSelfUpdateResult {
+                let accepted = (can_resume && received_progress).then(|| ServerSelfUpdateResult {
                     target_version: input.target_version.clone(),
                     method: session.method.clone(),
                     update_id: None,

@@ -1,6 +1,9 @@
 //! Managed server updates from the sidebar and About.
 use super::*;
-use crate::services::{sessions::SessionBoundAction, updates::ServerUpdateService};
+use crate::{
+    services::{sessions::SessionBoundAction, updates::ServerUpdateService},
+    view_logic::session::version::compare_release_versions,
+};
 use t3_contracts::{
     auth::AuthEnvironmentScope,
     environment::{ServerSelfUpdateCapability, cli_release_channel},
@@ -133,6 +136,9 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
             if let Some(reason) = managed_update_denial(&config, Some(channel)) {
                 return Err(refusal(reason));
             }
+            if cli_release_channel(&config.environment.server_version.0) == "preview" {
+                return Err(refusal("This server runs a preview build."));
+            }
             if config.environment.capabilities.npm_release_lookup != Some(true) {
                 return Err(refusal("This server does not support registry lookups. Update it before switching tracks."));
             }
@@ -146,13 +152,35 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
             if current == &release.version {
                 return Err(refusal(format!("This server already runs the latest {label} release.")));
             }
-            if crosses_update_track(current, &release.version)
-                && !matches!((release.database_migration, config.environment.database_migration),
-                    (Some(target), Some(database)) if target >= database)
+            if crosses_update_track(current, &release.version) {
+                let from = if cli_release_channel(current) == "nightly" {
+                    "Nightly"
+                } else {
+                    "Stable"
+                };
+                match (config.environment.database_migration, release.database_migration) {
+                    (None, _) => return Err(refusal(format!(
+                        "This server predates database checks. Update it on {from} first."
+                    ))),
+                    (_, None) => return Err(refusal(format!(
+                        "t3@{} predates database checks. Wait for a newer {label} release.",
+                        release.version
+                    ))),
+                    (Some(database), Some(target)) if database > target => {
+                        return Err(refusal(format!(
+                            "This database has changes t3@{} does not support yet. Stay on {from} until {label} has them.",
+                            release.version
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+            if config.environment.capabilities.server_self_update
+                == Some(ServerSelfUpdateCapability::BootService)
+                && !compare_release_versions(&release.version, current).is_gt()
             {
                 return Err(refusal(format!(
-                    "Cannot confirm this database works with t3@{}.",
-                    release.version
+                    "Run `t3 update --channel {channel} --allow-downgrade` on this server."
                 )));
             }
             Ok(PreparedServerUpdate {
@@ -174,6 +202,7 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         &self,
         update: PreparedServerUpdate,
     ) -> LocalBoxFuture<'static, Result<ServerSelfUpdateResult, ClientError>> {
+        self.server_updates().dismiss_result(&update.environment);
         let runtime = self.clone();
         self.owned(
             async move { runtime.run_server_update(update).await }.boxed_local(),
