@@ -17,7 +17,8 @@ use t3_contracts::{
 
 use super::{SettingsSaveError, SettingsScopeView, SettingsService};
 use crate::{
-    platform::Platform, types::EnvironmentId, workspace::project_ops::source_control::SourceControl,
+    platform::Platform, services::settings::sessions::BoundSettingsSession, types::EnvironmentId,
+    workspace::project_ops::source_control::SourceControl,
 };
 
 const REDACTED: &str = "••••••";
@@ -304,9 +305,11 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
 
     /// Build the map from the current configuration inside the client. Literal siblings are
     /// represented by preservation markers, and no raw reply or error crosses this boundary.
+    /// `bound` is the session the edited panel was shown on.
     pub fn edit_forge_credentials(
         &self,
         environment: EnvironmentId,
+        bound: BoundSettingsSession,
         provider: SourceControlProviderKind,
         edit: ForgeCredentialEdit,
     ) -> LocalBoxFuture<'static, Result<(), ForgeEditFailure>> {
@@ -366,12 +369,9 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
             };
             let patch =
                 Map::from_iter([("sourceControlHosts".to_owned(), json!({provider.0:patch}))]);
-            let binding = settings
-                .runtime
-                .bind_action(&environment, ())
-                .map_err(|_| SessionChanged)?;
-            settings
-                .save(&environment, binding, patch)
+            let _permit = settings.write_lane(&environment).await;
+            let session = bound.session().map_err(|_| SessionChanged)?;
+            Self::send_settings_patch(&session, &patch, false)
                 .await
                 .map(|_| ())
                 .map_err(|error| match error {

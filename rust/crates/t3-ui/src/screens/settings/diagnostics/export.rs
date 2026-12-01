@@ -277,8 +277,9 @@ fn form(
                     if result.is_ok() && form_alive.try_get().is_some() {
                         // Copied out first: each write re-runs `modified`, which borrows the list.
                         for (_, saved, draft, clear) in drafts.with(|drafts| drafts.clone()) {
-                            if !draft.with_untracked(String::is_empty) {
-                                saved.set(draft.get_untracked());
+                            let next = draft.with_untracked(|text| text.trim().to_owned());
+                            if !next.is_empty() {
+                                saved.set(next);
                             } else if clear.get_untracked() {
                                 saved.set(String::new());
                             }

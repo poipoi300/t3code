@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
+use crate::services::settings::service::source_control::{ForgeCredentialEdit, ForgeEditFailure};
 use crate::{
     ClientStore,
     composition::{ClientRuntime, Spawner},
@@ -11,6 +12,7 @@ use t3_contracts::{
     orchestration_v2::OrchestrationV2CreationSource,
     rpc::{WsServerCheckSecretSourcePayload, WsServerCheckSecretSourceRpc},
     secret_reference::{SecretProviderId, SecretReference},
+    source_control::SourceControlProviderKind,
 };
 
 const UPDATE: &str = "server.updateSettings";
@@ -117,6 +119,39 @@ fn a_lost_reply_says_the_change_may_not_have_applied() {
         error.to_string(),
         "Connection lost. The change may not have applied."
     );
+}
+
+#[test]
+fn a_bound_call_queued_on_a_closing_socket_reports_session_changed() {
+    let mut fx = Fixture::new(MANAGE);
+    let bound = fx.bind();
+    fx.server.disconnect_sockets();
+    let saved = fx.pool.run_until(bound.update_settings(add_provider()));
+    assert!(
+        matches!(saved, Err(ClientError::SessionChanged)),
+        "expected SessionChanged, got {saved:?}"
+    );
+    assert!(fx.server.calls(UPDATE).is_empty());
+}
+
+#[test]
+fn a_credential_edit_is_refused_once_its_session_is_replaced() {
+    let mut fx = Fixture::new(MANAGE);
+    let bound = fx.bind();
+    fx.pool.run_until(fx.runtime.reconnect(&fx.id)).unwrap();
+    fx.pool.run_until_stalled();
+    let edit = fx.runtime.settings().edit_forge_credentials(
+        fx.id.clone(),
+        bound,
+        SourceControlProviderKind("gitlab".into()),
+        ForgeCredentialEdit::SignOut {
+            host: "gitlab.com".into(),
+        },
+    );
+    let outcome = fx.pool.run_until(edit);
+    assert!(matches!(outcome, Err(ForgeEditFailure::SessionChanged)));
+    fx.pool.run_until_stalled();
+    assert!(fx.server.calls(UPDATE).is_empty());
 }
 
 #[test]

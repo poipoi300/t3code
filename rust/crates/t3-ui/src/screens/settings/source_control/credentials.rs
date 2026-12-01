@@ -7,7 +7,7 @@ use t3_client::{
             credentials, group_host_accounts, normalize_forge_host, sign_in_target,
             token_management_url,
         },
-        sessions::SettingsSessions,
+        sessions::{BoundSettingsSession, SettingsSessions},
     },
     types::EnvironmentId,
 };
@@ -70,6 +70,7 @@ struct HostPanel {
     saved: Memo<HostCredentials>,
     saving: Signal<bool>,
     failure: Signal<bool>,
+    bound: Stored<Option<BoundSettingsSession>>,
 }
 
 impl HostPanel {
@@ -79,7 +80,14 @@ impl HostPanel {
         }
         self.saving.set(true);
         self.failure.set(false);
-        let pending = self.page.edit(self.id.get(), self.provider.get(), edit);
+        let Some(bound) = self.bound.get() else {
+            self.saving.set(false);
+            toast::show_session_refusal();
+            return;
+        };
+        let pending = self
+            .page
+            .edit(self.id.get(), bound, self.provider.get(), edit);
         self.page.tasks.spawn(async move {
             let result = pending.await;
             let _ = self.saving.try_set(false);
@@ -117,6 +125,9 @@ pub(super) fn host_settings(
                 provider.with(|provider| credentials(&view, &provider.0, definition.public_host))
             })
     });
+    // Every credential write goes to the session this panel was built on.
+    let bound =
+        stored(use_context::<SettingsSessions>().and_then(|sessions| sessions.bind(&id).ok()));
     let panel = HostPanel {
         page,
         id: stored(id),
@@ -126,6 +137,7 @@ pub(super) fn host_settings(
         saved,
         saving: signal(false),
         failure: signal(false),
+        bound,
     };
     let app_sign_in = item.kind.0 == "github" && item.app_sign_in == Some(true);
     view()

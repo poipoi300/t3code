@@ -43,6 +43,8 @@ struct FixtureProps {
     check_errors: bool,
     /// Serve the configuration from a stream that `ctrl+shift+p` and `ctrl+shift+x` update.
     live_config: bool,
+    /// Stream a snapshot whose native monitor is degraded.
+    degraded: bool,
 }
 
 #[component]
@@ -132,8 +134,16 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         if props.spaced_path {
             sample["processes"][0]["command"] = json!(SPACED_COMMAND);
         }
+        if props.degraded {
+            sample["health"]["native"]["status"] = json!("degraded");
+        }
         server.stream_snapshot("subscribeResourceTelemetry", vec![sample]);
     }
+    server.register("server.retryResourceTelemetry", CallKind::Unary);
+    server.reply(
+        "server.retryResourceTelemetry",
+        Ok(json!({"accepted":true,"snapshot":snapshot()})),
+    );
     server.register("server.signalProcess", CallKind::Unary);
     server.reply(
         "server.signalProcess",
@@ -206,6 +216,14 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                 .all(|method| wire.calls(method).is_empty()),
         );
     });
+    let written = signal(String::new());
+    let writes = server.clone();
+    on_key("ctrl+shift+m", move |_| {
+        written.set(format!(
+            "Writes {}",
+            json!(writes.calls("server.updateSettings"))
+        ));
+    });
     let asked = server.clone();
     let endpoint_checked = signal(false);
     on_key("ctrl+shift+e", move |_| {
@@ -271,6 +289,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     });
     let page_view = view()
         .flex_1()
+        .child(text(move || written.get()))
         .child(text(
             move || {
                 if reconnected.get() { "Reconnected" } else { "" }
@@ -338,6 +357,7 @@ fn start(page: SettingsPage, writable: bool) -> Headless {
         no_checks: false,
         check_errors: false,
         live_config: false,
+        degraded: false,
     })
 }
 
@@ -492,6 +512,7 @@ fn a_resolved_reference_reports_success() {
         no_checks: false,
         check_errors: false,
         live_config: false,
+        degraded: false,
     });
     app.press("role:button[Verify reference]")
         .expect("open verification");
@@ -518,6 +539,7 @@ fn controls_follow_the_environment_and_send_the_sampled_process_identity() {
             no_checks: false,
             check_errors: false,
             live_config: false,
+            degraded: false,
         });
         app.wait_for("T3 processes").expect("live sample");
         if unsupported_host {
@@ -551,6 +573,7 @@ fn diagnostics_props(writable: bool, maintain: bool, stream: bool, otlp: bool) -
         no_checks: false,
         check_errors: false,
         live_config: false,
+        degraded: false,
     }
 }
 
@@ -875,4 +898,114 @@ fn a_host_without_the_checks_offers_neither() {
     });
     open_export_form(&mut app);
     assert!(!app.screen().shows("Check endpoint"));
+}
+
+/// The `server.updateSettings` payloads the environment has received.
+fn writes(app: &mut Headless) -> Vec<serde_json::Value> {
+    app.settle();
+    app.press_key("ctrl+shift+m").expect("inspect fake wire");
+    app.settle();
+    let line = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find_map(|text| text.strip_prefix("Writes ").map(str::to_owned))
+        .expect("the recorded writes");
+    serde_json::from_str(&line).expect("payloads")
+}
+
+#[test]
+fn adding_a_provider_validates_then_sends_it() {
+    let mut app = start_fixture(secrets_props());
+    app.press("role:button[Add provider]").expect("open");
+    app.wait_for("Add a 1Password provider").expect("dialog");
+    // The trigger keeps its name; the dialog's own button matches first.
+    let submit = "role:dialog >> role:button[Add provider] >> nth=0";
+    app.press(submit).expect("submit empty");
+    app.wait_for("Enter a name.\nEnter the 1Password account.")
+        .expect("both issues");
+    assert!(writes(&mut app).is_empty());
+    app.type_text("label:Name", "Team Vault").expect("name");
+    app.type_text("label:Account", "team.1password.com")
+        .expect("account");
+    app.press(submit).expect("submit");
+    let sent = writes(&mut app);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(
+        sent[0]["patch"]["secretProviders"],
+        json!({"team-vault":{"kind":"one_password","label":"Team Vault",
+            "config":{"account":"team.1password.com"}}})
+    );
+}
+
+#[test]
+fn editing_a_provider_sends_it_under_its_own_id() {
+    let mut app = start_fixture(secrets_props());
+    app.press("role:button[Edit]").expect("open");
+    app.wait_for("Edit Personal").expect("dialog");
+    app.type_text("label:Name", " team").expect("rename");
+    app.press("role:button[Save changes]").expect("save");
+    let sent = writes(&mut app);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(
+        sent[0]["patch"]["secretProviders"],
+        json!({"personal":{"kind":"one_password","label":"Personal team",
+            "config":{"account":"private-account.1password.com"}}})
+    );
+}
+
+fn degraded_props(maintain: bool) -> FixtureProps {
+    FixtureProps {
+        degraded: true,
+        ..diagnostics_props(false, maintain, true, false)
+    }
+}
+
+const RETRY: &str = "role:button[Retry resource monitor]";
+
+#[test]
+fn a_degraded_monitor_offers_a_retry_only_with_maintain() {
+    let mut app = start_fixture(degraded_props(false));
+    app.wait_for("agent · PID 2").expect("live sample");
+    assert!(!app.screen().matches(RETRY).expect("selector"));
+
+    let mut app = start_fixture(degraded_props(true));
+    app.wait_for(RETRY).expect("offered");
+    app.press(RETRY).expect("retry");
+    // The reply carries a healthy snapshot.
+    app.settle();
+    assert!(!app.screen().matches(RETRY).expect("selector"));
+}
+
+#[test]
+fn a_lost_monitor_retry_says_it_may_not_have_applied() {
+    let mut app = holding(degraded_props(true), "server.retryResourceTelemetry");
+    app.wait_for(RETRY).expect("offered");
+    app.press(RETRY).expect("retry");
+    drop_connection(&mut app);
+    app.wait_for(LOST).expect("lost reply");
+}
+
+/// Until the new configuration rebuilds the form, the form itself holds what was saved.
+#[test]
+fn a_saved_endpoint_is_remembered_trimmed() {
+    let mut app = start_fixture(diagnostics_props(true, false, false, false));
+    open_export_form(&mut app);
+    app.type_text("label:Traces endpoint", &format!("  {TYPED_URL}  "))
+        .expect("enter endpoint");
+    app.press("role:button[Save export settings]")
+        .expect("save");
+    app.wait_for("Saved. Restart the server to apply.")
+        .expect("saved");
+    let sent = writes(&mut app);
+    assert_eq!(
+        sent[0]["patch"]["observability"]["otlpTracesUrl"],
+        json!(TYPED_URL)
+    );
+    // The same address again changes nothing, so there is nothing to save.
+    app.type_text("label:Traces endpoint", TYPED_URL)
+        .expect("enter the same endpoint");
+    app.settle();
+    let _ = app.press("role:button[Save export settings]");
+    assert_eq!(writes(&mut app).len(), 1);
 }

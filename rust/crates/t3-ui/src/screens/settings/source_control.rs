@@ -11,11 +11,14 @@ use t3_client::{
     composition::ClientRuntime,
     persistence::RoutingAccess,
     platform::Platform,
-    services::settings::service::{
-        SettingsService,
-        source_control::{
-            ForgeCredentialEdit, ForgeEditFailure, ForgeResult, RoutingChoice, SignInAction,
+    services::settings::{
+        service::{
+            SettingsService,
+            source_control::{
+                ForgeCredentialEdit, ForgeEditFailure, ForgeResult, RoutingChoice, SignInAction,
+            },
         },
+        sessions::{BoundSettingsSession, SettingsSessions},
     },
     types::EnvironmentId,
 };
@@ -48,6 +51,7 @@ trait ForgeClient {
     fn edit(
         &self,
         environment: EnvironmentId,
+        bound: BoundSettingsSession,
         provider: SourceControlProviderKind,
         edit: ForgeCredentialEdit,
     ) -> LocalBoxFuture<'static, Result<(), ForgeEditFailure>>;
@@ -92,11 +96,12 @@ impl<P: Platform + Clone + 'static> ForgeClient for Client<P> {
     fn edit(
         &self,
         environment: EnvironmentId,
+        bound: BoundSettingsSession,
         provider: SourceControlProviderKind,
         edit: ForgeCredentialEdit,
     ) -> LocalBoxFuture<'static, Result<(), ForgeEditFailure>> {
         self.settings
-            .edit_forge_credentials(environment, provider, edit)
+            .edit_forge_credentials(environment, bound, provider, edit)
     }
     fn can_write(&self, environment: &EnvironmentId) -> bool {
         self.settings.forge_settings_writable(environment)
@@ -177,6 +182,7 @@ impl Page {
     fn edit(
         self,
         environment: EnvironmentId,
+        bound: BoundSettingsSession,
         provider: SourceControlProviderKind,
         edit: ForgeCredentialEdit,
     ) -> LocalBoxFuture<'static, Result<(), ForgeEditFailure>> {
@@ -185,7 +191,7 @@ impl Page {
                 Box::pin(async { Err(ForgeEditFailure::Failed) })
                     as LocalBoxFuture<'static, Result<(), ForgeEditFailure>>
             },
-            |service| service.0.edit(environment, provider, edit),
+            |service| service.0.edit(environment, bound, provider, edit),
         )
     }
 }
@@ -197,17 +203,27 @@ pub fn screen() -> AnyElement {
         tasks: TaskOwner::here(),
         refresh: signal(0),
     };
+    let sessions = stored(use_context::<SettingsSessions>());
     settings_page_container(
         view().app_class(tw("flex flex-col gap-6"))
             .child(writing::repositories(page.context))
             .child(region(
-                move || page.context.view().and_then(|view| {
-                    view.selected.representative.as_ref()
-                        .filter(|environment| environment.phase == t3_client::connection::Phase::Connected)
-                        .map(|environment| environment.environment_id.clone())
-                }),
+                // Keyed on the session too: the panels write to the session they were built on.
+                move || {
+                    page.context.revision();
+                    page.context.view().and_then(|view| {
+                        view.selected.representative.as_ref()
+                            .filter(|environment| environment.phase == t3_client::connection::Phase::Connected)
+                            .map(|environment| {
+                                let session = sessions.get()
+                                    .and_then(|sessions| sessions.session(&environment.environment_id))
+                                    .map(|(serial, generation, _)| (serial, generation));
+                                (environment.environment_id.clone(), session)
+                            })
+                    })
+                },
                 move |environment| match environment {
-                    Some(environment) => source_control_discovery(page, environment).into_element(),
+                    Some((environment, _)) => source_control_discovery(page, environment).into_element(),
                     None => settings_section(
                         "source-control",
                         Text::from("Server environment"),
