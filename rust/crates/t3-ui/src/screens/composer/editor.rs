@@ -244,54 +244,8 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Whether `next` is text that the editor would join to `previous`.
-fn joins(previous: &Value, next: &Value) -> bool {
-    let marks = |node: &Value| {
-        node["marks"]
-            .as_array()
-            .is_some_and(|marks| !marks.is_empty())
-    };
-    previous["type"] == "text"
-        && next["type"] == "text"
-        && (previous["marks"] == next["marks"] || (!marks(previous) && !marks(next)))
-}
-
-fn has_joins(node: &Value) -> bool {
-    node["content"].as_array().is_some_and(|content| {
-        content.windows(2).any(|pair| joins(&pair[0], &pair[1])) || content.iter().any(has_joins)
-    })
-}
-
-/// Joins each run of text with the same marks at once. NSH joins them a pair at a time, copying
-/// everything before each, and masked formulas leave a run as long as the paste.
-fn join_text(node: &mut Value) {
-    let Some(content) = node.get_mut("content").and_then(Value::as_array_mut) else {
-        return;
-    };
-    let mut joined: Vec<Value> = Vec::with_capacity(content.len());
-    for mut next in std::mem::take(content) {
-        if let Some(previous) = joined.last_mut()
-            && joins(previous, &next)
-            && let Value::String(text) = &mut previous["text"]
-        {
-            text.push_str(next["text"].as_str().unwrap_or_default());
-            continue;
-        }
-        join_text(&mut next);
-        joined.push(next);
-    }
-    *content = joined;
-}
-
 fn tree(schema: &Schema, value: &Value) -> Result<Node, StateError> {
-    let node = if has_joins(value) {
-        let mut value = value.clone();
-        join_text(&mut value);
-        schema.node_from_json(&value)
-    } else {
-        schema.node_from_json(value)
-    }
-    .map_err(invalid)?;
+    let node = schema.node_from_json(value).map_err(invalid)?;
     node.check().map_err(invalid)?;
     Ok(node)
 }
@@ -1470,11 +1424,8 @@ impl PluginSpec for ComposerDocumentPlugin {
             }
             return true;
         }
-        // The web's capture-phase `onComposerPaste`: text too large to edit becomes a file before
-        // the editor reads it. A literal answer to a question is never folded. Paste-as-text is
-        // not told apart: the editor takes Ctrl/Cmd+Shift+V itself and pastes nothing, so every
-        // paste that arrives here is a plain one.
-        if let Some(fold) = fold.filter(|_| mode != EditorMode::Literal) {
+        // A literal answer or an explicit paste-as-text stays inline even above the fold limit.
+        if let Some(fold) = fold.filter(|_| !event.plain && mode != EditorMode::Literal) {
             let map = map_for(&self.0, state);
             let offset = |pos| map.flat_to_markdown(map.pm_to_flat(pos));
             let selection = (
@@ -1503,11 +1454,13 @@ impl PluginSpec for ComposerDocumentPlugin {
                     .any(|mark| mark.ty().name() == markdown_source::SOURCE_MARK)
                 && source::collect_atoms(&format!("{text}\n")).is_empty());
         let text = match context {
-            Some(import) if !verbatim && mode != EditorMode::Literal => import(&text, &event.html),
+            Some(import) if !event.plain && !verbatim && mode != EditorMode::Literal => {
+                import(&text, &event.html)
+            }
             _ => text,
         };
         let slice = self
-            .clipboard_text_parser(state, &text, state.selection().resolved_from(), false)
+            .clipboard_text_parser(state, &text, from, event.plain)
             .unwrap_or_else(Slice::empty);
         self.handle_paste(state, &slice, dispatch)
     }
@@ -2650,7 +2603,7 @@ mod tests {
     }
 
     #[test]
-    fn joining_text_runs_first_gives_the_tree_the_editor_would_have_joined() {
+    fn adjacent_text_runs_round_trip_through_the_native_tree() {
         let schema = composer_schema(EditorMode::Rich).expect("T3 schema");
         for source in [
             "a $x$ b $y$ c",
@@ -2663,15 +2616,20 @@ mod tests {
                 |_| None,
                 |_, _| false,
             );
-            assert!(has_joins(&value), "{source}");
-            let direct = schema.node_from_json(&value).expect("native document");
-            let joined = tree(&schema, &value).expect("joined document");
-            assert!(joined.eq(&direct), "{source}");
-            assert_eq!(
-                document::serialize_document(&joined.to_json()).value,
-                source
-            );
+            let doc = tree(&schema, &value).expect("native document");
+            assert_eq!(document::serialize_document(&doc.to_json()).value, source);
         }
+    }
+
+    #[test]
+    fn a_plain_text_paste_ignores_clipboard_context() {
+        let editor = editor("");
+        let imports = importing(&editor, "rewritten");
+        let mut event = copied("pasted words", "<p>clipboard context</p>");
+        event.plain = true;
+        assert_eq!(paste_event(&editor, &event), (true, 1));
+        assert!(lock(&imports).is_empty());
+        assert_eq!(editor.read_snapshot().value, "pasted words");
     }
 
     /// What the editor itself does with hostile text, native tree and transactions included.

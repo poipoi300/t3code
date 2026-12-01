@@ -706,15 +706,18 @@ fn a_paste_too_large_to_edit_becomes_a_text_file() {
     assert!(draft(&mut app).contains(&small), "a small paste is text");
 
     let mut app = start_staging(true, false, 1_000_000);
-    // Typing gives the editor the keyboard, as the shortcut needs.
-    app.type_text("id:composer-editor", "x").expect("type");
-    // The editor takes this shortcut and pastes nothing for it, so a paste that follows is a
-    // plain one.
-    app.press_key("ctrl+shift+v").expect("paste as text");
-    paste(&mut app, &large, "");
+    paste_event(&mut app, &nsh_core::PasteEvent::plain_text(&large));
+    assert!(shows_draft(&mut app, &large), "the paste stays inline");
+}
+
+#[test]
+fn a_key_without_a_paste_cannot_change_the_next_paste() {
+    let mut app = start_staging(true, false, 1_000_000);
+    app.type_text("id:composer-editor", "x").expect("focus");
+    app.press_key("ctrl+shift+v").expect("no clipboard paste");
+    paste(&mut app, &"a".repeat(40 * 1024), "");
     app.wait_for("pasted-text.txt")
-        .expect("the plain paste is still a file");
-    assert!(!draft(&mut app).contains(&large));
+        .expect("the ordinary paste folds");
 }
 
 const TOO_LARGE: &str = "Pasted text is too large for this message";
