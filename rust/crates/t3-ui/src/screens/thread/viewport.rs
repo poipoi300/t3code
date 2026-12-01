@@ -481,25 +481,19 @@ impl TimelineViewport {
     }
 
     fn scrolled(self, metrics: ScrollEvent) {
-        let resized = self.visit.with(|v| {
-            let resized = v.metrics.is_none_or(|before| {
-                before.content_size != metrics.content_size || before.size != metrics.size
-            });
-            v.metrics = Some(metrics);
+        let before = self.visit.with(|v| {
             v.serial += 1;
-            resized
+            v.metrics.replace(metrics)
         });
+        let resized = before.is_none_or(|before| scroll_extent_changed(before, metrics));
         if self.dragging.get_untracked() {
             self.navigate(TimelineNavigation::Touch);
         }
         if self.visit.with(|v| v.positioned && !v.restoring) {
-            self.follow.update(|follow| {
-                *follow = follow.transition(if is_at_end(metrics) {
-                    TimelineFollowEvent::ReachedEnd
-                } else {
-                    TimelineFollowEvent::LeftEnd
-                })
-            });
+            if let Some(event) = scroll_follow_event(before, metrics, resized) {
+                self.follow
+                    .update(|follow| *follow = follow.transition(event));
+            }
             self.sample_position();
         }
         if resized {
@@ -563,6 +557,23 @@ impl TimelineViewport {
             }
         });
     }
+}
+
+fn scroll_extent_changed(before: ScrollEvent, after: ScrollEvent) -> bool {
+    before.content_size != after.content_size || before.size != after.size
+}
+
+fn scroll_follow_event(
+    before: Option<ScrollEvent>,
+    after: ScrollEvent,
+    resized: bool,
+) -> Option<TimelineFollowEvent> {
+    if !is_at_end(after) {
+        return Some(TimelineFollowEvent::LeftEnd);
+    }
+    // Measuring estimated rows can bring the end band up to a stationary reader.
+    (!resized && before.is_some_and(|before| after.offset.y > before.offset.y))
+        .then_some(TimelineFollowEvent::ReachedEnd)
 }
 
 fn is_at_end(metrics: ScrollEvent) -> bool {
@@ -647,6 +658,33 @@ mod tests {
         assert_eq!(away.transition(E::FollowEnd), F::Following);
         assert_eq!(F::initial(false), away);
         assert_eq!(F::initial(true), F::Following);
+    }
+
+    #[test]
+    fn only_a_scroll_toward_the_end_rearms_follow() {
+        let report = |offset: f32, content: f32| ScrollEvent {
+            offset: point(px(0.0), px(offset)),
+            content_size: size(px(800.0), px(content)),
+            size: size(px(800.0), px(567.0)),
+            ..Default::default()
+        };
+        let test = |before, after| {
+            scroll_follow_event(Some(before), after, scroll_extent_changed(before, after))
+        };
+        let away = report(3585.0, 4272.0);
+        let remeasured = report(3585.0, 4178.0);
+        assert_eq!(test(away, remeasured), None);
+        assert_eq!(test(remeasured, remeasured), None);
+        assert_eq!(test(remeasured, report(3575.0, 4178.0)), None);
+        assert_eq!(test(remeasured, report(3595.0, 4190.0)), None);
+        assert_eq!(
+            test(remeasured, report(3611.0, 4178.0)),
+            Some(TimelineFollowEvent::ReachedEnd)
+        );
+        assert_eq!(
+            test(remeasured, report(3500.0, 4178.0)),
+            Some(TimelineFollowEvent::LeftEnd)
+        );
     }
 
     #[test]

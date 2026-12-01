@@ -84,6 +84,9 @@ fn ViewportFixture() -> impl IntoElement {
                 .flex()
                 .h(px(30.0))
                 .child(control("stream", move || grow(entries, ROWS - 1)))
+                .child(control("shrink-tail", move || {
+                    resize_entry(entries, ROWS - 1, -148);
+                }))
                 .child(control("grow-above", move || grow(entries, 1499)))
                 .child(control("grow-near-tail", move || grow(entries, ROWS - 3)))
                 .child(control("balance-heights", move || {
@@ -371,6 +374,29 @@ fn a_small_upward_wheel_releases_follow_until_the_reader_leaves_and_returns() {
         .expect("return to the end band");
     app.wait_for("following")
         .expect("leaving and returning rearms follow");
+    assert_at_end(&app);
+}
+
+#[test]
+fn shrinking_the_tail_does_not_rearm_follow_after_scrolling_up() {
+    let _fixture = super::sh_keys::NSH_FIXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut app = start(DESKTOP);
+    for _ in 0..4 {
+        app.press("id:stream").expect("grow the final row");
+    }
+    assert_at_end(&app);
+    app.scroll("id:viewport-list", px(-160.0))
+        .expect("scroll up");
+    app.wait_for("released").expect("follow released");
+    app.press("id:shrink-tail")
+        .expect("shrink the final row into the end band");
+    assert!(app.shows("released"));
+    app.scroll("id:viewport-list", px(80.0))
+        .expect("scroll back down");
+    app.wait_for("following")
+        .expect("user scroll rearms follow");
     assert_at_end(&app);
 }
 
