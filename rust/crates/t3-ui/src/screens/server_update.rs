@@ -18,7 +18,7 @@ use t3_client::{
         server_updates::{crosses_update_track, managed_server, managed_update_denial},
     },
     platform::Platform,
-    services::updates::{ServerUpdateStage, ServerUpdateState, update_state_for_server_version},
+    services::updates::{ServerUpdateStage, ServerUpdateState},
     types::EnvironmentId,
     view_logic::session::version::{
         VersionMismatch, manual_server_update_command, resolve_server_config_version_mismatch,
@@ -94,15 +94,9 @@ fn live_snapshot<P: Platform + Clone + 'static>(
             .get(&id)
             .and_then(|env| env.config.as_deref());
         let current_version = config.map(|config| config.environment.server_version.0.as_str());
-        let state = update_state_for_server_version(
-            resource
-                .snapshot()
-                .value
-                .as_deref()
-                .cloned()
-                .unwrap_or_default(),
-            current_version,
-        );
+        let state = runtime
+            .server_updates()
+            .sync_server_version(&id, current_version);
         let maintain = runtime.can_maintain_server(&id);
         let notice = config
             .zip(version)

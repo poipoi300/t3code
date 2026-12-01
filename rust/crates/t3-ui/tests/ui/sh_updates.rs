@@ -187,6 +187,7 @@ enum ManagedScenario {
     UnknownDatabase,
     UnknownReleaseDatabase,
     Downgrade,
+    RespawnDowngrade,
     StableFromNightly,
     Preview,
     Rollback,
@@ -238,6 +239,7 @@ fn ManagedFixture(props: ManagedProps) -> impl IntoElement {
         ManagedScenario::UnknownDatabase,
         ManagedScenario::UnknownReleaseDatabase,
         ManagedScenario::Downgrade,
+        ManagedScenario::RespawnDowngrade,
         ManagedScenario::StableFromNightly,
         ManagedScenario::Preview,
         ManagedScenario::Rollback,
@@ -249,11 +251,14 @@ fn ManagedFixture(props: ManagedProps) -> impl IntoElement {
             | ManagedScenario::UnknownDatabase
             | ManagedScenario::UnknownReleaseDatabase
             | ManagedScenario::Downgrade
+            | ManagedScenario::RespawnDowngrade
             | ManagedScenario::StableFromNightly
             | ManagedScenario::Preview
     );
     let current_version = match scenario {
-        ManagedScenario::Downgrade => "1.2.0-nightly.20261201.1",
+        ManagedScenario::Downgrade | ManagedScenario::RespawnDowngrade => {
+            "1.2.0-nightly.20261201.1"
+        }
         ManagedScenario::StableFromNightly => NIGHTLY,
         ManagedScenario::Preview => "1.0.0-preview.20261101.1",
         _ => "1.0.0",
@@ -275,7 +280,13 @@ fn ManagedFixture(props: ManagedProps) -> impl IntoElement {
         if scenario != ManagedScenario::UnknownDatabase {
             config["environment"]["databaseMigration"] = json!(91);
         }
-        config["environment"]["capabilities"]["serverSelfUpdate"] = json!("boot-service");
+        config["environment"]["capabilities"]["serverSelfUpdate"] = json!(
+            if scenario == ManagedScenario::RespawnDowngrade {
+                "respawn"
+            } else {
+                "boot-service"
+            }
+        );
         config["environment"]["capabilities"]["serverSelfUpdateProgress"] = json!(true);
         config["environment"]["capabilities"]["npmReleaseLookup"] = json!(true);
         if scenario == ManagedScenario::PolicyOff {
@@ -290,7 +301,9 @@ fn ManagedFixture(props: ManagedProps) -> impl IntoElement {
     }
     let stable_switch = matches!(
         scenario,
-        ManagedScenario::Downgrade | ManagedScenario::StableFromNightly
+        ManagedScenario::Downgrade
+            | ManagedScenario::RespawnDowngrade
+            | ManagedScenario::StableFromNightly
     );
     let target = if about && !stable_switch {
         NIGHTLY
@@ -345,7 +358,9 @@ fn ManagedFixture(props: ManagedProps) -> impl IntoElement {
         );
         if about {
             let specs = match scenario {
-                ManagedScenario::Downgrade | ManagedScenario::StableFromNightly => {
+                ManagedScenario::Downgrade
+                | ManagedScenario::RespawnDowngrade
+                | ManagedScenario::StableFromNightly => {
                     vec![json!({"spec":"latest"})]
                 }
                 ManagedScenario::Preview => vec![],
@@ -719,6 +734,19 @@ fn about_refuses_an_older_release_on_a_boot_service() {
 }
 
 #[test]
+fn about_allows_an_older_release_on_a_respawn_server() {
+    let mut app = managed(ManagedScenario::RespawnDowngrade);
+    select_stable(&mut app);
+    app.wait_for("Install t3@1.1.0 and restart the server?")
+        .expect("respawn servers never hit the boot-service downgrade block");
+    assert!(
+        !app.screen()
+            .shows("Run `t3 update --channel stable --allow-downgrade` on this server.")
+    );
+    assert_not_sent(&mut app);
+}
+
+#[test]
 fn about_offers_stable_after_nightly_with_the_same_core_version() {
     let mut app = managed(ManagedScenario::StableFromNightly);
     select_stable(&mut app);
@@ -795,6 +823,21 @@ fn managed_update_success_disappears_when_the_version_changes() {
     }
     app.wait_for(version).expect("new version observed");
     assert!(!app.screen().shows("Reconnected on t3@1.1.0."));
+
+    app.press_key("ctrl+shift+r")
+        .expect("host later returns to 1.1.0 without a new update");
+    if !app.screen().shows("Connection Connected") {
+        app.wait_for("Connection Backoff")
+            .expect("rollback socket dropped");
+        app.press_key("ctrl+shift+t")
+            .expect("advance reconnect timer");
+    }
+    app.wait_for("Connection Connected")
+        .expect("reconnected on 1.1.0");
+    assert!(!app.screen().shows(version));
+    assert_sent(&mut app);
+    assert!(!app.screen().shows("Reconnected on t3@1.1.0."));
+    assert!(!app.screen().shows("Dismiss"));
 }
 
 #[test]
