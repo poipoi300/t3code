@@ -110,6 +110,8 @@ enum Case {
     ArchiveReconnect,
     ArchiveErrorReconnect,
     StandaloneArchive,
+    ArchiveWithoutDeleteConfirmation,
+    StandaloneArchiveWithoutDeleteConfirmation,
     TaskReconnect,
     SaveReconnect,
     CreateLost,
@@ -235,9 +237,13 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     } else {
         SettingsPage::ScheduledTasks
     };
+    let standalone_archive = matches!(
+        props.case,
+        Case::StandaloneArchive | Case::StandaloneArchiveWithoutDeleteConfirmation
+    );
     let route = if props.case.thread_panel() {
         Route::Thread(thread_key("alpha"))
-    } else if props.case == Case::StandaloneArchive {
+    } else if standalone_archive {
         Route::Archived
     } else {
         Route::Settings(page)
@@ -547,7 +553,24 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         super::sh_keys::register_editable_focus_probe(keys);
         bindings_host(keys)
     });
-    let primary_pairing = client.pair(server.pairing());
+    let input = server.pairing();
+    let primary_pairing = if matches!(
+        props.case,
+        Case::ArchiveWithoutDeleteConfirmation | Case::StandaloneArchiveWithoutDeleteConfirmation
+    ) {
+        let client = client.clone();
+        async move {
+            client
+                .composer_preferences()
+                .update(|prefs| prefs.confirm_thread_delete = false)
+                .await
+                .expect("disable delete confirmation");
+            client.pair(input).await
+        }
+        .boxed_local()
+    } else {
+        client.pair(input)
+    };
     let pairing_client = client.clone();
     spawn(
         async move {
@@ -740,7 +763,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                     _ => None,
                 })
                 .into_element()
-            } else if props.case == Case::StandaloneArchive {
+            } else if standalone_archive {
                 archived::screen_for(&client)
             } else {
                 shell::screen_for(page, &client)
@@ -842,6 +865,18 @@ pub fn reconnect_archive_error_fixture() -> Headless {
 }
 pub fn standalone_archive_fixture() -> Headless {
     start_with(true, false, false, Case::StandaloneArchive)
+}
+pub fn archive_without_delete_confirmation(standalone: bool) -> Headless {
+    start_with(
+        true,
+        false,
+        false,
+        if standalone {
+            Case::StandaloneArchiveWithoutDeleteConfirmation
+        } else {
+            Case::ArchiveWithoutDeleteConfirmation
+        },
+    )
 }
 pub fn live_change_archive_fixture() -> Headless {
     start_with(true, false, false, Case::ArchiveLiveChange)

@@ -1107,7 +1107,7 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
             if matches!(confirmation, Confirmation::Preferences | Confirmation::ArchivePanel) {
                 let settings = service.runtime.composer_preferences().snapshot();
                 let request = match &action {
-                    Action::Delete if from_archive || settings.confirm_thread_delete => Some((format!("Delete thread \"{}\"?\nThis permanently clears conversation history for this thread.", row.title), true)),
+                    Action::Delete if settings.confirm_thread_delete => Some((format!("Delete thread \"{}\"?\nThis permanently clears conversation history for this thread.", row.title), true)),
                     Action::Archive if settings.confirm_thread_archive => Some((format!("Archive thread \"{}\"?", row.title), false)),
                     Action::Lifecycle(ThreadLifecycleAction::Unpin) if settings.confirm_thread_unpin => Some((format!("Unpin thread \"{}\"?\nThis will move the thread out of your pinned section.", row.title), false)),
                     _ => None,

@@ -1,9 +1,9 @@
 //! Archived thread settings interactions over the live client.
 
 use crate::set_scheduled_tasks::{
-    archive_background_fixture, error_fixture, lagging_archive_shell_fixture,
-    live_change_archive_fixture, mixed_archive_fixture, read_calls, reconnect_archive_fixture,
-    start,
+    archive_background_fixture, archive_without_delete_confirmation, error_fixture,
+    lagging_archive_shell_fixture, live_change_archive_fixture, mixed_archive_fixture, read_calls,
+    reconnect_archive_fixture, start,
 };
 
 #[test]
@@ -36,6 +36,43 @@ fn groups_archives_and_restores_or_deletes_with_confirmation() {
     };
     assert_eq!(restore["type"], "thread.unarchive");
     assert_eq!(restore["threadId"], "newer");
+    assert_eq!(delete["type"], "thread.delete");
+    assert_eq!(delete["threadId"], "older");
+}
+
+#[test]
+fn settings_archive_delete_respects_disabled_confirmation() {
+    delete_without_confirmation(false);
+}
+
+#[test]
+fn standalone_archive_delete_respects_disabled_confirmation() {
+    delete_without_confirmation(true);
+}
+
+fn delete_without_confirmation(standalone: bool) {
+    let mut app = archive_without_delete_confirmation(standalone);
+    app.wait_for("role:group[Older archive]")
+        .expect("archived thread");
+    if standalone {
+        app.right_click("role:group[Older archive]")
+            .expect("open archive row menu");
+        app.press("role:menuitem[Delete]")
+            .expect("delete from menu");
+    } else {
+        app.press("role:button[Delete Older archive]")
+            .expect("delete from settings");
+    }
+    assert!(
+        !app.screen()
+            .matches("role:button[Confirm]")
+            .expect("confirm selector"),
+        "delete confirmation is disabled"
+    );
+    let [_, _, _, _, actions] = read_calls(&mut app);
+    let [delete] = actions.as_slice() else {
+        panic!("expected one delete command: {actions:?}");
+    };
     assert_eq!(delete["type"], "thread.delete");
     assert_eq!(delete["threadId"], "older");
 }
