@@ -253,17 +253,16 @@ fn form(session: Stored<SessionEndpoint>, can_check: bool, endpoints: [Endpoint;
                     });
                     pending.set(false);
                     if result.is_ok() {
-                        drafts.with(|drafts| {
-                            for (_, saved, draft, clear) in drafts {
-                                if !draft.with_untracked(String::is_empty) {
-                                    saved.set(draft.get_untracked());
-                                } else if clear.get_untracked() {
-                                    saved.set(String::new());
-                                }
-                                draft.set(String::new());
-                                clear.set(false);
+                        // Copied out first: each write re-runs `modified`, which borrows the list.
+                        for (_, saved, draft, clear) in drafts.with(|drafts| drafts.clone()) {
+                            if !draft.with_untracked(String::is_empty) {
+                                saved.set(draft.get_untracked());
+                            } else if clear.get_untracked() {
+                                saved.set(String::new());
                             }
-                        });
+                            draft.set(String::new());
+                            clear.set(false);
+                        }
                     }
                 });
             },

@@ -84,6 +84,10 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             json!({"_tag":"Failed","detail":"must-never-echo-fixture-secret"})
         }),
     );
+    server.reply(
+        "server.updateSettings",
+        Ok(json!(t3_contracts::settings::ServerSettings::default())),
+    );
     server.register("subscribeResourceTelemetry", CallKind::Stream);
     if props.maintain || props.stream {
         let mut sample = snapshot();
@@ -501,4 +505,21 @@ fn process_names_come_from_the_executable_not_a_cut_command_line() {
             assert!(!screen.texts().iter().any(|text| text.contains(private)));
         }
     }
+}
+
+#[test]
+fn saving_export_settings_reports_success() {
+    let mut app = start_fixture(diagnostics_props(true, false, false, false));
+    app.wait_for("OpenTelemetry export").expect("section");
+    app.press("role:button[Environment scope: All environments]")
+        .expect("scope menu");
+    app.press("role:menuitemradio[Fake host]")
+        .expect("pick environment");
+    app.wait_for("Traces endpoint").expect("export section");
+    app.type_text("label:Traces endpoint", "http://localhost:4318/v1/traces")
+        .expect("enter endpoint");
+    app.press("role:button[Save export settings]")
+        .expect("save");
+    app.wait_for("Saved. Restart the server to apply.")
+        .expect("saved");
 }
