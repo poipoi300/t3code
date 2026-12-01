@@ -1,12 +1,12 @@
 use nsh_core::prelude::*;
 use serde_json::{Value, json};
 use t3_client::{
-    rpc::{RpcEndpoint, SessionEndpoint},
-    services::settings::scope::ScopeKindName,
+    ClientError,
+    services::settings::{scope::ScopeKindName, sessions::BoundSettingsSession},
 };
 use t3_contracts::{
     auth::AuthEnvironmentScope as Scope,
-    rpc::{WsServerCheckOtlpEndpointRpc, WsServerUpdateSettingsPayload, WsServerUpdateSettingsRpc},
+    rpc::WsServerCheckOtlpEndpointRpc,
     server::{OtlpEndpointCheckInput, OtlpEndpointCheckResult, OtlpEndpointSource, OtlpSignal},
 };
 
@@ -16,6 +16,7 @@ use crate::{
     runtime::tasks::TaskOwner,
     screens::settings::shell::{SettingsContext, region, settings_section},
     theme::tw,
+    ui::toast,
 };
 
 #[derive(Clone, PartialEq)]
@@ -27,10 +28,22 @@ struct Endpoint {
     source: Option<OtlpEndpointSource>,
 }
 
+/// Save state that outlives the form: a saved setting changes the configuration, which
+/// rebuilds the form below.
+#[derive(Clone, Copy)]
+struct Saving {
+    pending: Signal<bool>,
+    status: Signal<&'static str>,
+}
+
 pub(super) fn section(
     context: SettingsContext,
-    session: Stored<SessionEndpoint>,
+    bound: Stored<BoundSettingsSession>,
 ) -> impl IntoElement {
+    let saving = Saving {
+        pending: signal(false),
+        status: signal(""),
+    };
     settings_section(
         "telemetry-export",
         "OpenTelemetry export".into(),
@@ -72,7 +85,7 @@ pub(super) fn section(
                 ))
             },
             move |configuration| match configuration {
-                Some((can_check, endpoints)) => form(session, can_check, endpoints),
+                Some((can_check, endpoints)) => form(context, bound, saving, can_check, endpoints),
                 None => note("Choose one environment to configure its telemetry exports.")
                     .into_element(),
             },
@@ -80,11 +93,15 @@ pub(super) fn section(
     )
 }
 
-fn form(session: Stored<SessionEndpoint>, can_check: bool, endpoints: [Endpoint; 3]) -> AnyElement {
+fn form(
+    context: SettingsContext,
+    bound: Stored<BoundSettingsSession>,
+    Saving { pending, status }: Saving,
+    can_check: bool,
+    endpoints: [Endpoint; 3],
+) -> AnyElement {
     let tasks = TaskOwner::here();
-    let pending = signal(false);
-    let status = signal("");
-    let can_edit = move || session.with(|s| s.grants_scope(Scope::SettingsWrite) == Some(true));
+    let can_edit = move || bound.with(|bound| bound.offers(Scope::SettingsWrite));
     let mut drafts = Vec::new();
     let mut content = view().app_class(tw("flex flex-col gap-3 p-4")).child(
         note("Send traces, metrics, and logs to an OTLP HTTP receiver. Restart the server to apply. Environment variables override these settings.")
@@ -160,12 +177,12 @@ fn form(session: Stored<SessionEndpoint>, can_check: bool, endpoints: [Endpoint;
                     if !can_edit() || checking.get_untracked() || !valid_url(&url) {
                         return;
                     }
-                    let session = session.get();
+                    let bound = bound.get();
                     checking.set(true);
                     status.set("Checking endpoint…");
                     tasks.spawn(async move {
-                        let result = session
-                            .call::<WsServerCheckOtlpEndpointRpc>(OtlpEndpointCheckInput {
+                        let result = bound
+                            .send::<WsServerCheckOtlpEndpointRpc>(OtlpEndpointCheckInput {
                                 signal,
                                 url: url.into(),
                             })
@@ -177,6 +194,10 @@ fn form(session: Stored<SessionEndpoint>, can_check: bool, endpoints: [Endpoint;
                             }
                             Ok(OtlpEndpointCheckResult::Unreachable(_)) => {
                                 "Receiver is unreachable."
+                            }
+                            Err(ClientError::SessionChanged) => {
+                                toast::show_session_refusal();
+                                ""
                             }
                             Err(_) => "Could not check the endpoint.",
                         });
@@ -192,6 +213,7 @@ fn form(session: Stored<SessionEndpoint>, can_check: bool, endpoints: [Endpoint;
     }
 
     let drafts = stored(drafts);
+    let form_alive = signal(());
     let modified = move || {
         drafts.with(|drafts| {
             drafts.iter().all(|(_, _, draft, _)| {
@@ -233,26 +255,26 @@ fn form(session: Stored<SessionEndpoint>, can_check: bool, endpoints: [Endpoint;
                 if updates.is_empty() {
                     return;
                 }
-                let Ok(patch) = serde_json::from_value(json!({"observability": updates})) else {
-                    return;
-                };
+                let patch = json!({"observability": updates});
                 pending.set(true);
                 status.set("");
-                let session = session.get();
-                tasks.spawn(async move {
-                    let result = session
-                        .command::<WsServerUpdateSettingsRpc>(WsServerUpdateSettingsPayload {
-                            patch,
-                            provider_instance_mutation: None,
-                        })
-                        .await;
-                    status.set(if result.is_ok() {
-                        "Saved. Restart the server to apply."
-                    } else {
-                        "Could not save export settings."
+                let bound = bound.get();
+                context.spawn(async move {
+                    let result = bound.update_settings(patch).await;
+                    let interrupted = result
+                        .as_ref()
+                        .err()
+                        .is_some_and(toast::report_interrupted_write);
+                    if !pending.try_set(false) {
+                        return;
+                    }
+                    let _ = status.try_set(match &result {
+                        Ok(()) => "Saved. Restart the server to apply.",
+                        Err(_) if interrupted => "",
+                        Err(_) => "Could not save export settings.",
                     });
-                    pending.set(false);
-                    if result.is_ok() {
+                    // A rebuilt form already shows the saved values.
+                    if result.is_ok() && form_alive.try_get().is_some() {
                         // Copied out first: each write re-runs `modified`, which borrows the list.
                         for (_, saved, draft, clear) in drafts.with(|drafts| drafts.clone()) {
                             if !draft.with_untracked(String::is_empty) {

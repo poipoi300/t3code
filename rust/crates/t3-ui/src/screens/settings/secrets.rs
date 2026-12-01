@@ -6,29 +6,28 @@ use std::{collections::BTreeMap, rc::Rc};
 use nsh_core::prelude::*;
 use serde_json::{Value, json};
 use t3_client::{
-    rpc::{RpcEndpoint, SessionEndpoint},
-    services::settings::sessions::SettingsSessions,
+    services::settings::sessions::{BoundSettingsSession, SettingsSessions},
     types::EnvironmentId,
 };
 use t3_contracts::{
     auth::AuthEnvironmentScope as Scope,
-    rpc::{WsServerUpdateSettingsPayload, WsServerUpdateSettingsRpc},
     secret_reference::SecretProviderId,
     settings::{SecretProviderConfig, ServerSettings},
 };
 
 use super::shell::{
-    SettingsRowProps, region, settings_page_container, settings_row, settings_section, use_settings,
+    SettingsContext, SettingsRowProps, region, settings_page_container, settings_row,
+    settings_section, use_settings,
 };
 use crate::{
     i18n::{Text, t},
-    runtime::tasks::TaskOwner,
     theme::tw,
     ui::{
         button::{ButtonContent, ButtonSize, ButtonVariant, button},
         confirm::{ConfirmDialogOptions, ConfirmDialogVariant, request_confirm_dialog},
         dialog::{PopupOptions, dialog, dialog_popup, dialog_title},
         input::{InputSize, text_field},
+        toast,
     },
 };
 
@@ -125,16 +124,20 @@ pub fn screen() -> AnyElement {
                 if !target.supported {
                     return note(&format!("Update T3 Code on {} to manage its secret providers.", target.label)).into_element();
                 }
-                let Some((serial, generation, session)) = sessions.get().and_then(|s| s.session(&target.id)) else {
+                let Some((serial, generation, _)) = sessions.get().and_then(|s| s.session(&target.id)) else {
                     return view().into_element();
                 };
                 if (serial, generation) != target.generation {
                     return view().into_element();
                 }
+                // Every request from this page goes to the session it was built from.
+                let Some(Ok(bound)) = sessions.get().map(|s| s.bind(&target.id)) else {
+                    return view().into_element();
+                };
                 let providers = computed(move || context.server_settings().secret_providers.clone());
                 let page = Page {
-                    session: stored(session),
-                    tasks: TaskOwner::here(),
+                    context,
+                    bound: stored(bound),
                     providers,
                     saving: signal(false),
                     failed: signal(false),
@@ -163,8 +166,8 @@ pub fn screen() -> AnyElement {
 
 #[derive(Clone, Copy)]
 struct Page {
-    session: Stored<SessionEndpoint>,
-    tasks: TaskOwner,
+    context: SettingsContext,
+    bound: Stored<BoundSettingsSession>,
     providers: Memo<Providers>,
     saving: Signal<bool>,
     failed: Signal<bool>,
@@ -175,29 +178,20 @@ impl Page {
         if self.saving.get_untracked() {
             return;
         }
-        let Ok(patch) = serde_json::from_value(json!({"secretProviders": {id: config}})) else {
-            self.failed.set(true);
-            return;
-        };
-        let session = self.session.get();
-        // The server requires SettingsWrite as well when removal clears references.
-        if session.grants_scope(Scope::ProvidersManage) != Some(true)
-            || (config.is_none() && session.grants_scope(Scope::SettingsWrite) != Some(true))
-        {
-            self.failed.set(true);
-            return;
-        }
         self.saving.set(true);
         self.failed.set(false);
-        self.tasks.spawn(async move {
-            let result = session
-                .command::<WsServerUpdateSettingsRpc>(WsServerUpdateSettingsPayload {
-                    patch,
-                    provider_instance_mutation: None,
-                })
-                .await;
+        let bound = self.bound.get();
+        let patch = json!({"secretProviders": {id: config}});
+        // Under the settings screen, so a lost reply is still reported after a reconnect
+        // rebuilds this page.
+        self.context.spawn(async move {
+            let result = bound.update_settings(patch).await;
             let _ = self.saving.try_set(false);
-            let _ = self.failed.try_set(result.is_err());
+            if let Err(error) = result
+                && !toast::report_interrupted_write(&error)
+            {
+                let _ = self.failed.try_set(true);
+            }
         });
     }
 }
@@ -253,10 +247,17 @@ fn provider_rows(
                             }),
                         ) {
                             let provider = id.get();
-                            page.tasks.spawn(async move {
-                                if confirm.await {
-                                    page.update(&provider.0, None);
+                            page.context.spawn(async move {
+                                if !confirm.await {
+                                    return;
                                 }
+                                // A rebuilt page: the connection or what it shows changed
+                                // while the confirmation was open, so send nothing.
+                                if page.saving.try_get().is_none() {
+                                    toast::show_session_refusal();
+                                    return;
+                                }
+                                page.update(&provider.0, None);
                             });
                         }
                     })
@@ -424,7 +425,7 @@ fn verify_dialog(page: Page, sources: Vec<(String, String)>) -> AnyElement {
                         || false,
                         || {},
                     ))
-                    .child(source::verification(page.session.get(), current))
+                    .child(source::verification(page.bound.get(), current))
             }))
     })
     .into_element()

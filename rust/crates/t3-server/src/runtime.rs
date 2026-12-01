@@ -302,6 +302,11 @@ async fn start_configured(
             .filter(|served| *served);
         local
     };
+    let local = {
+        let mut local = local;
+        local.advertise_secret_features(&domains, &handlers);
+        local
+    };
     let unserved_methods: Vec<&'static str> = t3_contracts::rpc::WS_METHODS
         .iter()
         .filter(|method| handlers.disposition(method.tag) != Some(true))

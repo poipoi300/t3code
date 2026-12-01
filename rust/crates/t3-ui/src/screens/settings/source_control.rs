@@ -13,7 +13,9 @@ use t3_client::{
     platform::Platform,
     services::settings::service::{
         SettingsService,
-        source_control::{ForgeCredentialEdit, ForgeResult, RoutingChoice, SignInAction},
+        source_control::{
+            ForgeCredentialEdit, ForgeEditFailure, ForgeResult, RoutingChoice, SignInAction,
+        },
     },
     types::EnvironmentId,
 };
@@ -48,7 +50,7 @@ trait ForgeClient {
         environment: EnvironmentId,
         provider: SourceControlProviderKind,
         edit: ForgeCredentialEdit,
-    ) -> LocalBoxFuture<'static, ForgeResult<()>>;
+    ) -> LocalBoxFuture<'static, Result<(), ForgeEditFailure>>;
     fn can_write(&self, environment: &EnvironmentId) -> bool;
     fn set_offered(
         &self,
@@ -92,7 +94,7 @@ impl<P: Platform + Clone + 'static> ForgeClient for Client<P> {
         environment: EnvironmentId,
         provider: SourceControlProviderKind,
         edit: ForgeCredentialEdit,
-    ) -> LocalBoxFuture<'static, ForgeResult<()>> {
+    ) -> LocalBoxFuture<'static, Result<(), ForgeEditFailure>> {
         self.settings
             .edit_forge_credentials(environment, provider, edit)
     }
@@ -177,9 +179,12 @@ impl Page {
         environment: EnvironmentId,
         provider: SourceControlProviderKind,
         edit: ForgeCredentialEdit,
-    ) -> LocalBoxFuture<'static, ForgeResult<()>> {
+    ) -> LocalBoxFuture<'static, Result<(), ForgeEditFailure>> {
         self.services.get().map_or_else(
-            || Box::pin(async { Err(()) }) as LocalBoxFuture<'static, ForgeResult<()>>,
+            || {
+                Box::pin(async { Err(ForgeEditFailure::Failed) })
+                    as LocalBoxFuture<'static, Result<(), ForgeEditFailure>>
+            },
             |service| service.0.edit(environment, provider, edit),
         )
     }

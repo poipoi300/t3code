@@ -15,7 +15,7 @@ use t3_contracts::{
     wire::trim_js,
 };
 
-use super::{SettingsScopeView, SettingsService};
+use super::{SettingsSaveError, SettingsScopeView, SettingsService};
 use crate::{
     platform::Platform, types::EnvironmentId, workspace::project_ops::source_control::SourceControl,
 };
@@ -199,6 +199,16 @@ pub enum SignInAction {
 
 pub type ForgeResult<T> = Result<T, ()>;
 
+/// Why a credential edit did not complete. No server message crosses this boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForgeEditFailure {
+    /// The session was replaced; nothing was sent.
+    SessionChanged,
+    /// The write may have reached the server.
+    DeliveryUnknown,
+    Failed,
+}
+
 impl<P: Platform + Clone + 'static> SettingsService<P> {
     pub fn forge_settings_writable(&self, environment: &EnvironmentId) -> bool {
         self.can_write_settings(environment)
@@ -299,18 +309,19 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
         environment: EnvironmentId,
         provider: SourceControlProviderKind,
         edit: ForgeCredentialEdit,
-    ) -> LocalBoxFuture<'static, ForgeResult<()>> {
+    ) -> LocalBoxFuture<'static, Result<(), ForgeEditFailure>> {
         let settings = self.clone();
         async move {
+            use ForgeEditFailure::{DeliveryUnknown, Failed, SessionChanged};
             if !settings.can_write_settings(&environment) {
-                return Err(());
+                return Err(Failed);
             }
             let config = settings
                 .environments()
                 .into_iter()
                 .find(|entry| entry.environment_id == environment)
                 .and_then(|entry| entry.config)
-                .ok_or(())?;
+                .ok_or(Failed)?;
             let current = config.settings.source_control_hosts.get(&provider.0);
             let field = |key| {
                 current
@@ -320,7 +331,7 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
             let patch = match edit {
                 ForgeCredentialEdit::Token { host, value } => {
                     let mut tokens = preserve_secrets(field("tokens"));
-                    tokens.insert(host, serde_json::to_value(value).map_err(|_| ())?);
+                    tokens.insert(host, serde_json::to_value(value).map_err(|_| Failed)?);
                     json!({"tokens":tokens})
                 }
                 ForgeCredentialEdit::SignOut { host } => {
@@ -348,7 +359,7 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
                     if choice.enabled && choice.account.is_none() {
                         hosts.remove(&host);
                     } else {
-                        hosts.insert(host, serde_json::to_value(choice).map_err(|_| ())?);
+                        hosts.insert(host, serde_json::to_value(choice).map_err(|_| Failed)?);
                     }
                     json!({"hosts":hosts})
                 }
@@ -358,12 +369,16 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
             let binding = settings
                 .runtime
                 .bind_action(&environment, ())
-                .map_err(|_| ())?;
+                .map_err(|_| SessionChanged)?;
             settings
                 .save(&environment, binding, patch)
                 .await
                 .map(|_| ())
-                .map_err(|_| ())
+                .map_err(|error| match error {
+                    SettingsSaveError::SessionChanged => SessionChanged,
+                    SettingsSaveError::DeliveryUnknown => DeliveryUnknown,
+                    SettingsSaveError::Failed(_) => Failed,
+                })
         }
         .boxed_local()
     }

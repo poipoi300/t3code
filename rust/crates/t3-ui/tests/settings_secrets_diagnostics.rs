@@ -35,6 +35,14 @@ struct FixtureProps {
     otlp: bool,
     /// Put the executable under a directory whose name contains a space.
     spaced_path: bool,
+    /// Hold this method's first reply until the connection is dropped; empty holds none.
+    hold: String,
+    /// A host that advertises neither check.
+    no_checks: bool,
+    /// Both checks fail with a typed error carrying text that must not be shown.
+    check_errors: bool,
+    /// Serve the configuration from a stream that `ctrl+shift+p` and `ctrl+shift+x` update.
+    live_config: bool,
 }
 
 #[component]
@@ -63,7 +71,10 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     }
     server.set_permissions(&grants);
     let otlp = props.otlp;
-    server.edit_config(move |config| {
+    let (no_checks, check_errors, live_config) =
+        (props.no_checks, props.check_errors, props.live_config);
+    let mut configured = serde_json::Value::Null;
+    server.edit_config(|config| {
         if otlp {
             config["settings"]["observability"]["otlpTracesUrl"] = json!(OTLP_URL);
             config["environment"]["capabilities"]["otlpEndpointCheck"] = json!(true);
@@ -74,8 +85,39 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         config["environment"]["capabilities"]["secretSourceCheck"] = json!(true);
         config["settings"]["secretProviders"] =
             json!({"personal":{"kind":"one_password","label":"Personal","config":{"account":"private-account.1password.com"}}});
+        if no_checks {
+            config["environment"]["capabilities"]["secretSourceCheck"] = json!(false);
+            config["environment"]["capabilities"]["otlpEndpointCheck"] = json!(false);
+        }
+        // One editable endpoint row, so its buttons are unambiguous.
+        config["observability"]["otlpMetricsSource"] = json!("environment");
+        config["observability"]["otlpLogsSource"] = json!("environment");
+        configured = config.clone();
     });
+    let held = Rc::new((!props.hold.is_empty()).then(|| server.defer_reply(&props.hold)));
+    let updates = live_config.then(|| {
+        let updates = server.stream_updates("subscribeServerConfig");
+        updates
+            .unbounded_send(json!({"version":1,"type":"snapshot","config":configured}))
+            .expect("queue the snapshot");
+        updates
+    });
+    // After any held reply, which the first write takes.
+    server.reply("server.updateSettings", Ok(configured["settings"].clone()));
+    server.register("server.checkOtlpEndpoint", CallKind::Unary);
     server.register("server.checkSecretSource", CallKind::Unary);
+    if check_errors {
+        // A shape both methods declare, so the client keeps its message.
+        let error = json!({"_tag":"EnvironmentAuthorizationError",
+            "message":"must-never-echo-fixture-secret","requiredScope":"orchestration:read"});
+        server.reply("server.checkSecretSource", Err(error.clone()));
+        server.reply("server.checkOtlpEndpoint", Err(error));
+    } else {
+        server.reply(
+            "server.checkOtlpEndpoint",
+            Ok(json!({"_tag":"Accepted","latencyMs":3})),
+        );
+    }
     server.reply(
         "server.checkSecretSource",
         Ok(if props.resolves {
@@ -83,10 +125,6 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         } else {
             json!({"_tag":"Failed","detail":"must-never-echo-fixture-secret"})
         }),
-    );
-    server.reply(
-        "server.updateSettings",
-        Ok(json!(t3_contracts::settings::ServerSettings::default())),
     );
     server.register("subscribeResourceTelemetry", CallKind::Stream);
     if props.maintain || props.stream {
@@ -137,6 +175,68 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         }
         .boxed_local(),
     );
+    let reconnected = signal(false);
+    let nothing_sent = signal(false);
+    let dropped = server.clone();
+    on_key("ctrl+shift+d", move |_| {
+        // The held reply is never sent: the connection goes first.
+        let _held = &held;
+        dropped.disconnect_sockets();
+    });
+    let reconnecting = client.clone();
+    let reconnect_spawner = spawner.clone();
+    on_key("ctrl+shift+r", move |_| {
+        let client = reconnecting.clone();
+        reconnect_spawner(
+            async move {
+                client
+                    .reconnect(&t3_client::types::EnvironmentId("machine".into()))
+                    .await
+                    .expect("reconnect");
+                reconnected.set(true);
+            }
+            .boxed_local(),
+        );
+    });
+    let wire = server.clone();
+    on_key("ctrl+shift+w", move |_| {
+        nothing_sent.set(
+            ["server.updateSettings", "server.signalProcess"]
+                .iter()
+                .all(|method| wire.calls(method).is_empty()),
+        );
+    });
+    let asked = server.clone();
+    let endpoint_checked = signal(false);
+    on_key("ctrl+shift+e", move |_| {
+        endpoint_checked.set(
+            asked.calls("server.checkOtlpEndpoint")
+                == vec![json!({"signal":"traces","url":TYPED_URL})],
+        );
+    });
+    let rebuilt = updates.clone();
+    // Same session; what changed here rebuilds the settings pages.
+    let mut replaced = configured.clone();
+    replaced["environment"]["platform"]["os"] = json!("windows");
+    replaced["environment"]["capabilities"]["secretSourceCheck"] = json!(false);
+    on_key("ctrl+shift+x", move |_| {
+        if let Some(updates) = &rebuilt {
+            updates
+                .unbounded_send(json!({"version":1,"type":"snapshot","config":replaced}))
+                .expect("push the replaced configuration");
+        }
+    });
+    on_key("ctrl+shift+p", move |_| {
+        if let Some(updates) = &updates {
+            let mut settings = configured["settings"].clone();
+            settings["observability"]["otlpTracesUrl"] = json!(TYPED_URL);
+            updates
+                .unbounded_send(
+                    json!({"version":1,"type":"settingsUpdated","payload":{"settings":settings}}),
+                )
+                .expect("push the saved settings");
+        }
+    });
     let requested = signal(false);
     let signaled = signal(false);
     let process = server.clone();
@@ -169,8 +269,27 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                 ],
         );
     });
-    view()
+    let page_view = view()
         .flex_1()
+        .child(text(
+            move || {
+                if reconnected.get() { "Reconnected" } else { "" }
+            },
+        ))
+        .child(text(move || {
+            if nothing_sent.get() {
+                "Nothing sent"
+            } else {
+                ""
+            }
+        }))
+        .child(text(move || {
+            if endpoint_checked.get() {
+                "Endpoint checked"
+            } else {
+                ""
+            }
+        }))
         .child(text(move || {
             if signaled.get() {
                 "Process interrupted"
@@ -201,7 +320,8 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             move || untracked(|| shell::screen_for(page, &client)),
         ))
         // After the page, so the dialog is on top and receives the presses.
-        .child(t3_ui::ui::confirm::confirm_dialog_host())
+        .child(t3_ui::ui::confirm::confirm_dialog_host());
+    t3_ui::ui::toast::toast_provider(page_view, t3_ui::ui::toast::Position::BottomRight)
 }
 
 fn start(page: SettingsPage, writable: bool) -> Headless {
@@ -214,6 +334,10 @@ fn start(page: SettingsPage, writable: bool) -> Headless {
         stream: false,
         otlp: false,
         spaced_path: false,
+        hold: String::new(),
+        no_checks: false,
+        check_errors: false,
+        live_config: false,
     })
 }
 
@@ -364,6 +488,10 @@ fn a_resolved_reference_reports_success() {
         stream: false,
         otlp: false,
         spaced_path: false,
+        hold: String::new(),
+        no_checks: false,
+        check_errors: false,
+        live_config: false,
     });
     app.press("role:button[Verify reference]")
         .expect("open verification");
@@ -386,6 +514,10 @@ fn controls_follow_the_environment_and_send_the_sampled_process_identity() {
             stream: false,
             otlp: false,
             spaced_path: false,
+            hold: String::new(),
+            no_checks: false,
+            check_errors: false,
+            live_config: false,
         });
         app.wait_for("T3 processes").expect("live sample");
         if unsupported_host {
@@ -415,6 +547,10 @@ fn diagnostics_props(writable: bool, maintain: bool, stream: bool, otlp: bool) -
         stream,
         otlp,
         spaced_path: false,
+        hold: String::new(),
+        no_checks: false,
+        check_errors: false,
+        live_config: false,
     }
 }
 
@@ -507,19 +643,236 @@ fn process_names_come_from_the_executable_not_a_cut_command_line() {
     }
 }
 
-#[test]
-fn saving_export_settings_reports_success() {
-    let mut app = start_fixture(diagnostics_props(true, false, false, false));
+const TYPED_URL: &str = "http://localhost:4318/v1/traces";
+const LOST: &str = "Connection lost. The change may not have applied.";
+const REPLACED: &str = "Connection or selection changed. Review and try again.";
+
+fn holding(props: FixtureProps, method: &str) -> Headless {
+    start_fixture(FixtureProps {
+        hold: method.into(),
+        ..props
+    })
+}
+
+fn secrets_props() -> FixtureProps {
+    FixtureProps {
+        diagnostics: false,
+        ..diagnostics_props(true, false, false, false)
+    }
+}
+
+fn open_export_form(app: &mut Headless) {
     app.wait_for("OpenTelemetry export").expect("section");
     app.press("role:button[Environment scope: All environments]")
         .expect("scope menu");
     app.press("role:menuitemradio[Fake host]")
         .expect("pick environment");
     app.wait_for("Traces endpoint").expect("export section");
-    app.type_text("label:Traces endpoint", "http://localhost:4318/v1/traces")
+}
+
+fn drop_connection(app: &mut Headless) {
+    app.settle();
+    app.press_key("ctrl+shift+d").expect("drop the connection");
+}
+
+fn reconnect(app: &mut Headless) {
+    app.press_key("ctrl+shift+r").expect("reconnect");
+    app.wait_for("Reconnected").expect("replacement session");
+}
+
+#[test]
+fn a_lost_provider_removal_says_it_may_not_have_applied() {
+    let mut app = holding(secrets_props(), "server.updateSettings");
+    app.press("role:button[Remove]").expect("remove");
+    app.press("role:button[Confirm]").expect("confirm");
+    drop_connection(&mut app);
+    app.wait_for(LOST).expect("lost reply");
+}
+
+#[test]
+fn a_removal_confirmed_after_a_reconnect_sends_nothing() {
+    let mut app = start_fixture(secrets_props());
+    app.press("role:button[Remove]").expect("remove");
+    app.wait_for("role:button[Confirm]").expect("confirmation");
+    reconnect(&mut app);
+    app.press("role:button[Confirm]").expect("confirm");
+    app.wait_for(REPLACED).expect("refused");
+    app.press_key("ctrl+shift+w").expect("inspect fake wire");
+    app.wait_for("Nothing sent").expect("no write");
+}
+
+#[test]
+fn a_kill_confirmed_after_a_reconnect_signals_nothing() {
+    let mut app = start_fixture(diagnostics_props(false, true, false, false));
+    app.wait_for("T3 processes").expect("live sample");
+    app.press("role:button[Send SIGKILL]").expect("kill");
+    app.wait_for("role:button[Confirm]").expect("confirmation");
+    reconnect(&mut app);
+    app.press("role:button[Confirm]").expect("confirm");
+    app.wait_for(REPLACED).expect("refused");
+    app.press_key("ctrl+shift+w").expect("inspect fake wire");
+    app.wait_for("Nothing sent").expect("no signal");
+}
+
+#[test]
+fn a_confirmation_left_over_a_rebuilt_page_sends_nothing() {
+    let mut app = start_fixture(FixtureProps {
+        live_config: true,
+        ..secrets_props()
+    });
+    app.wait_for("role:button[Verify reference]")
+        .expect("the first page");
+    app.press("role:button[Remove]").expect("remove");
+    app.wait_for("role:button[Confirm]").expect("confirmation");
+    app.press_key("ctrl+shift+x")
+        .expect("replace the configuration");
+    app.settle();
+    assert!(!app.screen().shows("Verify reference"), "rebuilt");
+    app.press("role:button[Confirm]").expect("confirm");
+    app.wait_for(REPLACED).expect("refused");
+    app.press_key("ctrl+shift+w").expect("inspect fake wire");
+    app.wait_for("Nothing sent").expect("no write");
+
+    let mut app = start_fixture(FixtureProps {
+        live_config: true,
+        ..diagnostics_props(false, true, false, false)
+    });
+    app.wait_for("role:button[Send SIGINT]")
+        .expect("the first panel");
+    app.press("role:button[Send SIGKILL]").expect("kill");
+    app.wait_for("role:button[Confirm]").expect("confirmation");
+    app.press_key("ctrl+shift+x")
+        .expect("replace the configuration");
+    app.settle();
+    assert!(!app.screen().shows("Send SIGINT"), "rebuilt");
+    app.press("role:button[Confirm]").expect("confirm");
+    app.wait_for(REPLACED).expect("refused");
+    app.press_key("ctrl+shift+w").expect("inspect fake wire");
+    app.wait_for("Nothing sent").expect("no signal");
+}
+
+#[test]
+fn a_lost_signal_reply_says_it_may_not_have_applied() {
+    let mut app = holding(
+        diagnostics_props(false, true, false, false),
+        "server.signalProcess",
+    );
+    app.wait_for("T3 processes").expect("live sample");
+    app.press("role:button[Send SIGINT]").expect("interrupt");
+    drop_connection(&mut app);
+    app.wait_for(LOST).expect("lost reply");
+}
+
+#[test]
+fn a_lost_export_save_says_it_may_not_have_applied() {
+    let mut app = holding(
+        diagnostics_props(true, false, false, false),
+        "server.updateSettings",
+    );
+    open_export_form(&mut app);
+    app.type_text("label:Traces endpoint", TYPED_URL)
+        .expect("enter endpoint");
+    app.press("role:button[Save export settings]")
+        .expect("save");
+    drop_connection(&mut app);
+    app.wait_for(LOST).expect("lost reply");
+}
+
+#[test]
+fn saving_export_settings_reports_success() {
+    let mut app = start_fixture(diagnostics_props(true, false, false, false));
+    open_export_form(&mut app);
+    app.type_text("label:Traces endpoint", TYPED_URL)
         .expect("enter endpoint");
     app.press("role:button[Save export settings]")
         .expect("save");
     app.wait_for("Saved. Restart the server to apply.")
         .expect("saved");
+}
+
+#[test]
+fn the_saved_notice_outlives_the_form_the_new_configuration_rebuilds() {
+    let mut app = start_fixture(FixtureProps {
+        live_config: true,
+        ..diagnostics_props(true, false, false, false)
+    });
+    open_export_form(&mut app);
+    app.type_text("label:Traces endpoint", TYPED_URL)
+        .expect("enter endpoint");
+    app.press("role:button[Save export settings]")
+        .expect("save");
+    app.wait_for("Saved. Restart the server to apply.")
+        .expect("saved");
+    app.press_key("ctrl+shift+p")
+        .expect("push the new settings");
+    app.wait_for("role:button[Clear endpoint]")
+        .expect("the rebuilt form");
+    app.settle();
+    assert!(app.screen().shows("Saved. Restart the server to apply."));
+}
+
+#[test]
+fn the_endpoint_check_sends_the_typed_url_and_reports_acceptance() {
+    let mut app = start_fixture(diagnostics_props(true, false, false, true));
+    open_export_form(&mut app);
+    app.type_text("label:Traces endpoint", TYPED_URL)
+        .expect("enter endpoint");
+    app.press("role:button[Check endpoint]").expect("check");
+    app.wait_for("Connected.").expect("accepted");
+    app.press_key("ctrl+shift+e").expect("inspect fake wire");
+    app.wait_for("Endpoint checked").expect("one exact check");
+}
+
+#[test]
+fn check_errors_are_worded_by_the_client() {
+    let mut app = start_fixture(FixtureProps {
+        check_errors: true,
+        ..secrets_props()
+    });
+    app.press("role:button[Verify reference]")
+        .expect("open verification");
+    app.type_text("label:Secret reference", "op://vault/item/field")
+        .expect("enter reference");
+    app.press("role:button[Check secret]")
+        .expect("check reference");
+    app.wait_for("Could not reach the server.")
+        .expect("secret check error");
+    let echoed = |app: &Headless| {
+        app.screen()
+            .texts()
+            .iter()
+            .any(|text| text.contains("must-never-echo-fixture-secret"))
+    };
+    assert!(!echoed(&app));
+
+    let mut app = start_fixture(FixtureProps {
+        check_errors: true,
+        ..diagnostics_props(true, false, false, true)
+    });
+    open_export_form(&mut app);
+    app.type_text("label:Traces endpoint", TYPED_URL)
+        .expect("enter endpoint");
+    app.press("role:button[Check endpoint]").expect("check");
+    app.wait_for("Could not check the endpoint.")
+        .expect("endpoint check error");
+    assert!(!echoed(&app));
+    assert!(!LOGS.0.load(Ordering::Relaxed));
+}
+
+#[test]
+fn a_host_without_the_checks_offers_neither() {
+    let mut app = start_fixture(FixtureProps {
+        no_checks: true,
+        ..secrets_props()
+    });
+    app.wait_for("role:button[Add provider]")
+        .expect("providers stay manageable");
+    assert!(!app.screen().shows("Verify reference"));
+
+    let mut app = start_fixture(FixtureProps {
+        no_checks: true,
+        ..diagnostics_props(true, false, false, true)
+    });
+    open_export_form(&mut app);
+    assert!(!app.screen().shows("Check endpoint"));
 }

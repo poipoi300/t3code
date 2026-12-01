@@ -528,6 +528,48 @@ async fn a_secret_source_check_reads_fresh_and_never_returns_the_value() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Secret and endpoint permissions (`composition_secret_sources.rs` drives the flows)
+
+/// The server's own guard, whatever a client checked first (`rpc_scopes`).
+#[tokio::test]
+async fn the_server_refuses_endpoint_checks_and_provider_edits_without_their_permissions() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let server = start(home, Default::default(), StartOptions::default()).await;
+    server.served(&["server.checkOtlpEndpoint", "server.updateSettings"]);
+    let provider = json!({"patch": {"secretProviders": {"vault": {
+        "kind": "one_password", "label": "Team vault", "config": {"account": "acct"}
+    }}}});
+    let removal = json!({"patch": {"secretProviders": {"vault": null}}});
+    for (held, method, input, required) in [
+        (
+            "providers:manage",
+            "server.checkOtlpEndpoint",
+            json!({"signal": "traces", "url": "http://127.0.0.1:9/v1/traces"}),
+            "settings:write",
+        ),
+        (
+            "settings:write",
+            "server.updateSettings",
+            provider,
+            "providers:manage",
+        ),
+        (
+            "providers:manage",
+            "server.updateSettings",
+            removal,
+            "settings:write",
+        ),
+    ] {
+        let cookie = server.cookie(&["orchestration:read", held]).await;
+        let (mut socket, mut client) = server.socket(&cookie).await;
+        let exit = unary(&mut socket, &mut client, method, input).await;
+        missing_scope(exit, required);
+    }
+    server.runtime.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------
 // Cards: secrets.answerRequest and peerLinks.answerRequest
 
 fn sample(name: &str) -> Value {

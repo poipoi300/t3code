@@ -1,5 +1,5 @@
 use nsh_core::prelude::*;
-use t3_client::rpc::{RpcEndpoint, SessionEndpoint};
+use t3_client::{ClientError, services::settings::sessions::BoundSettingsSession};
 use t3_contracts::{
     rpc::{WsServerCheckSecretSourcePayload, WsServerCheckSecretSourceRpc},
     secret_reference::{SecretProviderId, SecretReference},
@@ -13,6 +13,7 @@ use crate::{
     ui::{
         button::{ButtonContent, ButtonSize, ButtonVariant, button},
         select::{SelectItem, SelectProps, Size, Value, select},
+        toast,
     },
 };
 
@@ -139,19 +140,21 @@ enum Check {
 }
 
 pub(in crate::screens::settings) fn verification(
-    session: SessionEndpoint,
+    bound: BoundSettingsSession,
     source: impl Fn() -> Option<SecretReference> + Copy + 'static,
 ) -> impl IntoElement {
     let check = signal(Check::Idle);
     let checked = signal(None::<SecretReference>);
     let tasks = TaskOwner::here();
-    let session = stored(session);
+    let bound = stored(bound);
     let check_available = move || {
         source().is_some_and(|source| {
-            session.with(|session| {
-                session.available::<WsServerCheckSecretSourceRpc>(
+            bound.with(|bound| match bound.session() {
+                Ok(session) => session.available::<WsServerCheckSecretSourceRpc>(
                     &WsServerCheckSecretSourcePayload { source },
-                )
+                ),
+                // Stays pressable: the press reports the replaced session.
+                Err(_) => true,
             })
         })
     };
@@ -176,16 +179,20 @@ pub(in crate::screens::settings) fn verification(
                 }
                 checked.set(Some(source.clone()));
                 check.set(Check::Checking);
-                let session = session.get();
+                let bound = bound.get();
                 tasks.spawn(async move {
-                    let outcome = session
-                        .call::<WsServerCheckSecretSourceRpc>(WsServerCheckSecretSourcePayload {
+                    let outcome = bound
+                        .send::<WsServerCheckSecretSourceRpc>(WsServerCheckSecretSourcePayload {
                             source,
                         })
                         .await;
                     let state = match outcome {
                         Ok(SecretSourceCheckResult::Resolved) => Check::Resolved,
                         Ok(SecretSourceCheckResult::Failed { .. }) => Check::Failed,
+                        Err(ClientError::SessionChanged) => {
+                            toast::show_session_refusal();
+                            Check::Idle
+                        }
                         Err(_) => Check::Unavailable,
                     };
                     let _ = check.try_set(state);

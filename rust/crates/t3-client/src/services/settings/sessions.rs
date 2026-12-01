@@ -3,13 +3,14 @@ use futures::{
     FutureExt,
     future::{LocalBoxFuture, join_all},
 };
+use serde_json::{Value, json};
 use t3_contracts::{
-    rpc::{WsServerRemoveKeybindingRpc, WsServerUpsertKeybindingRpc},
+    rpc::{WsServerRemoveKeybindingRpc, WsServerUpdateSettingsRpc, WsServerUpsertKeybindingRpc},
     server::{ServerRemoveKeybindingInput, ServerUpsertKeybindingInput},
 };
 
-use super::service::SettingsScopeView;
-use crate::rpc::{RpcCallError, RpcEndpoint};
+use super::{scoped::required_scopes_for_server_settings_patch, service::SettingsScopeView};
+use crate::rpc::{RpcCallError, RpcEndpoint, RpcMethod};
 use t3_contracts::auth::AuthEnvironmentScope;
 
 use crate::{
@@ -22,11 +23,70 @@ use crate::{
 use std::rc::Rc;
 
 type ResolveSession = dyn Fn(&EnvironmentId) -> Option<(u64, u64, SessionEndpoint)>;
+type BindSession = dyn Fn(&EnvironmentId) -> Result<BoundSettingsSession, ClientError>;
+
+/// A settings action on the session the user was looking at. Once that session is replaced,
+/// every request is refused with `SessionChanged` and nothing is sent.
+#[derive(Clone)]
+pub struct BoundSettingsSession(Rc<dyn Fn() -> Result<SessionEndpoint, ClientError>>);
+
+impl BoundSettingsSession {
+    pub fn session(&self) -> Result<SessionEndpoint, ClientError> {
+        (self.0)()
+    }
+
+    /// Whether to offer a control that needs `scope`. A replaced session still offers it, so
+    /// using it says why nothing was sent instead of doing nothing.
+    pub fn offers(&self, scope: AuthEnvironmentScope) -> bool {
+        match self.session() {
+            Ok(session) => session.grants_scope(scope) == Some(true),
+            Err(_) => true,
+        }
+    }
+
+    /// One request on the bound session. A request that may have reached the server without
+    /// an answer is `DeliveryUnknown`.
+    pub async fn send<M: RpcMethod>(&self, input: M::Input) -> Result<M::Output, ClientError>
+    where
+        M::Output: 'static,
+    {
+        let session = self.session()?;
+        session
+            .command::<M>(input)
+            .await
+            .map_err(|error| match error {
+                RpcCallError::Unknown => ClientError::DeliveryUnknown,
+                RpcCallError::NotSent(ClientError::Disconnected) => ClientError::SessionChanged,
+                error => error.into_client_error(),
+            })
+    }
+
+    /// `server.updateSettings`, refused before sending unless the session grants every scope
+    /// the patch needs: the contract leaves the method itself unguarded.
+    pub async fn update_settings(&self, patch: Value) -> Result<(), ClientError> {
+        let session = self.session()?;
+        let granted = patch.as_object().is_some_and(|patch| {
+            required_scopes_for_server_settings_patch(patch)
+                .into_iter()
+                .all(|scope| session.grants_scope(scope) == Some(true))
+        });
+        if !granted {
+            return Err(ClientError::PermissionDenied {
+                method: <WsServerUpdateSettingsRpc as RpcMethod>::NAME.into(),
+            });
+        }
+        let payload = serde_json::from_value(json!({ "patch": patch }))?;
+        self.send::<WsServerUpdateSettingsRpc>(payload)
+            .await
+            .map(drop)
+    }
+}
 
 /// Retains the typed RPC endpoint for the selected client's authenticated generation.
 #[derive(Clone)]
 pub struct SettingsSessions {
     resolve: Rc<ResolveSession>,
+    bind: Rc<BindSession>,
     storage: Rc<dyn Platform>,
     relay_configured: bool,
 }
@@ -37,9 +97,17 @@ impl SettingsSessions {
         storage: Rc<dyn Platform>,
     ) -> Self {
         let client = client.clone();
+        let binding_client = client.clone();
         Self {
             relay_configured: client.relay_environments().is_some(),
             storage,
+            bind: Rc::new(move |id| {
+                let binding = binding_client.bind_action(id, ())?;
+                let client = binding_client.clone();
+                Ok(BoundSettingsSession(Rc::new(move || {
+                    binding.endpoint(&client, Some(&()))
+                })))
+            }),
             resolve: Rc::new(move |id| {
                 let peer = client.client(id)?;
                 Some((peer.serial(), peer.state().generation.0, peer.session()?))
@@ -55,6 +123,10 @@ impl SettingsSessions {
     }
     pub fn session(&self, id: &EnvironmentId) -> Option<(u64, u64, SessionEndpoint)> {
         (self.resolve)(id)
+    }
+    /// Ties an action to `id`'s current session.
+    pub fn bind(&self, id: &EnvironmentId) -> Result<BoundSettingsSession, ClientError> {
+        (self.bind)(id)
     }
     pub async fn dismissed(&self) -> Result<Vec<String>, ClientError> {
         Ok(self
@@ -143,3 +215,6 @@ impl SettingsSessions {
         .boxed_local()
     }
 }
+
+#[cfg(test)]
+mod tests;

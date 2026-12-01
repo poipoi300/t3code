@@ -830,21 +830,25 @@ impl<P: Platform + Clone + 'static> PaletteService<P> {
         }
         use crate::services::settings::search as setting;
         let settings_service = self.runtime.settings();
+        let environments = settings_service.environments();
         let availability = setting::SettingsSearchAvailability::from_environments(
-            &settings_service.environments(),
+            &environments,
             settings_service.primary_environment().is_some(),
         );
         let available = setting::filter_available_settings_search_items(&availability);
-        let settings =
-            setting::settings_for_this_platform(&available, *self.settings_platform.borrow())
-                .into_iter()
-                .map(|setting| {
-                    let mut item = Item::action(format!("setting:{}", setting.id), setting.title);
-                    item.search_terms = setting.search_terms.iter().map(|s| (*s).into()).collect();
-                    item.secondary = setting.secondary;
-                    item
-                })
-                .collect();
+        let platform = setting::SettingsSearchPlatform {
+            secrets_feature: setting::secret_providers_offered(&environments),
+            ..*self.settings_platform.borrow()
+        };
+        let settings = setting::settings_for_this_platform(&available, platform)
+            .into_iter()
+            .map(|setting| {
+                let mut item = Item::action(format!("setting:{}", setting.id), setting.title);
+                item.search_terms = setting.search_terms.iter().map(|s| (*s).into()).collect();
+                item.secondary = setting.secondary;
+                item
+            })
+            .collect();
         Catalogue {
             groups: Rc::new(palette::root_groups(
                 actions,

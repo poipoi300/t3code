@@ -78,6 +78,16 @@ pub(crate) fn show_unknown_delivery() {
     });
 }
 
+/// The notices for a write refused because its session was replaced, or whose reply was lost.
+/// False for any other failure, which the caller words.
+pub(crate) fn report_interrupted_write(error: &t3_client::ClientError) -> bool {
+    if matches!(error, t3_client::ClientError::DeliveryUnknown) {
+        show_unknown_delivery();
+        return true;
+    }
+    report_session_refusal(error)
+}
+
 /// Handles expected interruption outcomes before callers report other errors.
 pub(crate) fn report_session_refusal(error: &t3_client::ClientError) -> bool {
     match error {

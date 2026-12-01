@@ -29,8 +29,8 @@ use t3_client::services::settings::{
     search::{
         SettingsSearchAvailability, SettingsSearchItem, SettingsSearchPlatform,
         filter_available_settings_search_items, is_device_only_settings_page, moved_settings_path,
-        page_of_path, settings_active_nav_page, settings_breadcrumb_label, settings_nav_groups,
-        settings_path,
+        page_of_path, secret_providers_offered, settings_active_nav_page,
+        settings_breadcrumb_label, settings_nav_groups, settings_path,
     },
     service::{SettingsScopeView, SettingsUpdateOutcome, SettingsWriteAccess},
 };
@@ -1104,14 +1104,9 @@ fn settings_breadcrumb(page: SettingsPage) -> impl IntoElement {
 }
 
 fn secret_provider_settings_available(context: SettingsContext) -> bool {
-    context.view().is_some_and(|view| {
-        view.all_environments.iter().any(|environment| {
-            environment
-                .config
-                .as_ref()
-                .is_some_and(|config| config.secret_provider_settings == Some(true))
-        })
-    })
+    context
+        .view()
+        .is_some_and(|view| secret_providers_offered(&view.all_environments))
 }
 
 /// `SettingsSidebarNav`.

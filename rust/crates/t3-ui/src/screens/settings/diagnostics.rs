@@ -11,7 +11,7 @@ use t3_client::{
     composition::ClientRuntime,
     platform::Platform,
     rpc::{RpcEndpoint, SessionEndpoint},
-    services::settings::sessions::SettingsSessions,
+    services::settings::sessions::{BoundSettingsSession, SettingsSessions},
     types::EnvironmentId,
 };
 use t3_contracts::{
@@ -39,6 +39,7 @@ use crate::{
     ui::{
         button::{ButtonContent, ButtonSize, ButtonVariant, button},
         confirm::{ConfirmDialogOptions, ConfirmDialogVariant, request_confirm_dialog},
+        toast,
     },
 };
 
@@ -104,7 +105,10 @@ impl<T> From<Result<T, ClientError>> for Read<T> {
 
 #[derive(Clone, Copy)]
 struct Live {
+    context: SettingsContext,
     session: Stored<SessionEndpoint>,
+    /// The same session, for requests that change the host.
+    bound: Stored<BoundSettingsSession>,
     tasks: TaskOwner,
     snapshot: Signal<Read<ResourceTelemetrySnapshot>>,
     history: Signal<Read<ResourceTelemetryHistory>>,
@@ -117,9 +121,15 @@ struct Live {
 }
 
 impl Live {
-    fn observe(endpoint: SessionEndpoint) -> Self {
+    fn observe(
+        context: SettingsContext,
+        endpoint: SessionEndpoint,
+        bound: BoundSettingsSession,
+    ) -> Self {
         let live = Self {
+            context,
             session: stored(endpoint.clone()),
+            bound: stored(bound),
             tasks: TaskOwner::here(),
             snapshot: signal(Read::Loading),
             history: signal(Read::Loading),
@@ -188,33 +198,43 @@ impl Live {
     }
 
     fn retry(self) {
-        let session = self.session.get();
-        if self.retrying.get_untracked()
-            || session.grants_scope(Scope::EnvironmentMaintain) != Some(true)
-        {
+        let bound = self.bound.get();
+        if self.retrying.get_untracked() || !bound.offers(Scope::EnvironmentMaintain) {
             return;
         }
         self.retrying.set(true);
         self.status.set("");
-        self.tasks.spawn(async move {
-            match session
-                .call::<WsServerRetryResourceTelemetryRpc>(Empty {})
-                .await
-            {
-                Ok(result) if result.accepted => self
-                    .snapshot
-                    .set(Read::Ready(Rc::new(scrub_snapshot(result.snapshot)))),
-                _ => self.status.set("Could not restart the resource monitor."),
+        // Under the settings screen: the reply can outlive this panel.
+        self.context.spawn(async move {
+            let result = bound
+                .send::<WsServerRetryResourceTelemetryRpc>(Empty {})
+                .await;
+            let interrupted = result
+                .as_ref()
+                .err()
+                .is_some_and(toast::report_interrupted_write);
+            if !self.retrying.try_set(false) {
+                return;
             }
-            self.retrying.set(false);
+            match result {
+                Ok(result) if result.accepted => {
+                    let _ = self
+                        .snapshot
+                        .try_set(Read::Ready(Rc::new(scrub_snapshot(result.snapshot))));
+                }
+                _ if interrupted => {}
+                _ => {
+                    let _ = self
+                        .status
+                        .try_set("Could not restart the resource monitor.");
+                }
+            }
         });
     }
 
     fn send_signal(self, input: ServerSignalProcessInput) {
-        let session = self.session.get();
-        if self.signaling.get_untracked()
-            || session.grants_scope(Scope::EnvironmentMaintain) != Some(true)
-        {
+        let bound = self.bound.get();
+        if self.signaling.get_untracked() || !bound.offers(Scope::EnvironmentMaintain) {
             return;
         }
         let confirmation = if input.signal == ServerProcessSignal::SIGKILL {
@@ -236,21 +256,38 @@ impl Live {
         };
         self.signaling.set(true);
         self.status.set("");
-        self.tasks.spawn(async move {
-            let allowed = match confirmation {
-                Some(confirm) => confirm.await,
-                None => true,
-            };
-            if allowed && session.grants_scope(Scope::EnvironmentMaintain) == Some(true) {
-                match session.call::<WsServerSignalProcessRpc>(input).await {
-                    Ok(result) if result.signaled => {
-                        self.status.set("Process signal sent.");
-                        self.refresh();
-                    }
-                    _ => self.status.set("Could not signal the process."),
+        // Under the settings screen: the confirmation and the reply can outlive this panel.
+        self.context.spawn(async move {
+            if let Some(confirm) = confirmation {
+                if !confirm.await {
+                    let _ = self.signaling.try_set(false);
+                    return;
+                }
+                // A rebuilt panel: the connection or what it shows changed while the
+                // confirmation was open, so signal nothing.
+                if self.signaling.try_get().is_none() {
+                    toast::show_session_refusal();
+                    return;
                 }
             }
-            self.signaling.set(false);
+            let result = bound.send::<WsServerSignalProcessRpc>(input).await;
+            let interrupted = result
+                .as_ref()
+                .err()
+                .is_some_and(toast::report_interrupted_write);
+            if !self.signaling.try_set(false) {
+                return;
+            }
+            match result {
+                Ok(result) if result.signaled => {
+                    let _ = self.status.try_set("Process signal sent.");
+                    self.refresh();
+                }
+                _ if interrupted => {}
+                _ => {
+                    let _ = self.status.try_set("Could not signal the process.");
+                }
+            }
         });
     }
 
@@ -311,7 +348,10 @@ pub fn screen() -> AnyElement {
             if (serial, generation) != target.generation {
                 return view().into_element();
             }
-            panel(context, target, session, downloader.get())
+            let Some(Ok(bound)) = sessions.get().map(|s| s.bind(&target.id)) else {
+                return view().into_element();
+            };
+            panel(context, target, session, bound, downloader.get())
         },
     ))
     .into_element()
@@ -321,9 +361,10 @@ fn panel(
     context: SettingsContext,
     target: Environment,
     session: SessionEndpoint,
+    bound: BoundSettingsSession,
     download: Option<DownloadReport>,
 ) -> AnyElement {
-    let live = Live::observe(session);
+    let live = Live::observe(context, session, bound);
     let top = view()
         .app_class(tw("flex flex-wrap gap-2 px-4 py-3"))
         .child(action(
@@ -501,7 +542,7 @@ fn panel(
             "Trace diagnostics".into(),
             view().child(traces),
         ))
-        .child(export::section(context, live.session))
+        .child(export::section(context, live.bound))
         .into_element()
 }
 

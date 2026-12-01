@@ -48,6 +48,8 @@ pub struct LocalServices {
     pub managed_policy: Option<t3_contracts::managed_policy::ManagedPolicyDocument>,
     update_policy: Arc<t3_host::policy::ManagedPolicy>,
     update_outcome: Option<t3_contracts::server::ServerSelfUpdateOutcome>,
+    /// The secret resolver started, so secret providers and references work here.
+    secret_providers: bool,
     pub keybindings: Arc<KeybindingsService>,
     pub lifecycle: LifecycleEvents,
     themes: Arc<t3_host::environment_theme::EnvironmentThemes>,
@@ -120,6 +122,7 @@ impl LocalServices {
             managed_policy: policy,
             update_policy,
             update_outcome: None,
+            secret_providers: false,
             settings,
             keybindings,
             themes,
@@ -166,6 +169,25 @@ impl LocalServices {
             host,
         )))
     }
+    /// Advertises the secret and endpoint features that have a service behind them. TypeScript
+    /// always composes all of them; here each follows its own service.
+    pub(crate) fn advertise_secret_features(
+        &mut self,
+        domains: &crate::services::Domains,
+        handlers: &crate::registry::HandlerRegistry,
+    ) {
+        let served = |method| handlers.disposition(method).filter(|served| *served);
+        self.environment.capabilities.secret_source_check = served("server.checkSecretSource");
+        self.environment.capabilities.otlp_endpoint_check = served("server.checkOtlpEndpoint");
+        #[cfg(feature = "providers")]
+        {
+            self.secret_providers = domains
+                .get::<t3_provider::secrets::SecretResolver>()
+                .is_some();
+        }
+        #[cfg(not(feature = "providers"))]
+        let _ = domains;
+    }
     pub async fn get_config(&self) -> crate::Result<ServerConfig> {
         self.get_config_for(false).await
     }
@@ -187,6 +209,10 @@ impl LocalServices {
             "serverTime": super::auth::now_iso()?,
             "observability":observability
         });
+        if self.secret_providers {
+            config["secretProviderSettings"] = json!(true);
+            config["secretReferences"] = json!(true);
+        }
         if let Some(policy) = self.update_policy.summary() {
             config["managedPolicy"] = json!(policy);
         }
@@ -393,6 +419,7 @@ impl LocalServices {
             managed_policy: _,
             update_policy: _,
             update_outcome: _,
+            secret_providers: _,
             keybindings,
             lifecycle: _,
             themes: _,
@@ -713,3 +740,6 @@ pub fn reachable_host(
         document.organization.0
     )))
 }
+
+#[cfg(all(test, feature = "providers"))]
+mod tests;

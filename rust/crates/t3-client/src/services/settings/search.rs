@@ -456,6 +456,16 @@ pub struct SettingsSearchPlatform {
     pub windows: bool,
 }
 
+/// The Secrets page and its search rows exist once any environment manages secret providers.
+pub fn secret_providers_offered(environments: &[ScopeEnvironment]) -> bool {
+    environments.iter().any(|environment| {
+        environment
+            .config
+            .as_ref()
+            .is_some_and(|config| config.secret_provider_settings == Some(true))
+    })
+}
+
 pub fn settings_for_this_platform<'a>(
     items: &[&'a SettingsSearchItem],
     platform: SettingsSearchPlatform,

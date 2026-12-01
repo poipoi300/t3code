@@ -141,6 +141,8 @@ fn SourceControlFixture(props: SourceControlFixtureProps) -> impl IntoElement {
         .boxed_local(),
     );
     let result = signal("");
+    let dropped = server.clone();
+    on_key("ctrl+shift+d", move |_| dropped.disconnect_sockets());
     on_key("ctrl+shift+u", move |_| {
         let _keep_replies_pending = (&pending, &held_save);
         let access = server.calls("sourceControl.appAccess");
@@ -185,13 +187,14 @@ fn SourceControlFixture(props: SourceControlFixtureProps) -> impl IntoElement {
         }
     });
     provide_context(Rt::new(store, Rc::new(client.clone()), Choice::Client));
-    view()
+    let page = view()
         .flex_1()
         .child(when(move || ready.get(), || text("Fixture paired")))
         .child(text(move || result.get()))
         .child(untracked(|| {
             shell::screen_for(SettingsPage::SourceControl, &client)
-        }))
+        }));
+    t3_ui::ui::toast::toast_provider(page, t3_ui::ui::toast::Position::BottomRight)
 }
 
 fn start(window: (f32, f32)) -> Headless {
@@ -305,6 +308,30 @@ fn the_token_field_is_cleared_at_submit_before_the_save_answers() {
         .expect("check the credential write");
     app.wait_for("Token request verified")
         .expect("the literal was sent before the field was cleared");
+}
+
+#[test]
+fn a_lost_token_save_says_it_may_not_have_applied() {
+    let mut app = start_configured_fixture(
+        DESKTOP,
+        SourceControlFixtureProps {
+            read_only: false,
+            multiple: false,
+            missing_cli: false,
+            hold_save: true,
+        },
+    );
+    expand_github(&mut app);
+    app.wait_for("label:GitHub token")
+        .expect("the masked replacement field");
+    app.type_text("label:GitHub token", FIXTURE_TOKEN)
+        .expect("enter a replacement");
+    app.press("role:button[Save]")
+        .expect("save the replacement");
+    app.settle();
+    app.press_key("ctrl+shift+d").expect("drop the connection");
+    app.wait_for("Connection lost. The change may not have applied.")
+        .expect("lost reply");
 }
 
 #[test]

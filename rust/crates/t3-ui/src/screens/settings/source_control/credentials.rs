@@ -3,8 +3,9 @@ use nsh_core::prelude::*;
 use t3_client::{
     services::settings::{
         service::source_control::{
-            ForgeCredentialEdit, HostCredentials, SavedToken, SignInAction, credentials,
-            group_host_accounts, normalize_forge_host, sign_in_target, token_management_url,
+            ForgeCredentialEdit, ForgeEditFailure, HostCredentials, SavedToken, SignInAction,
+            credentials, group_host_accounts, normalize_forge_host, sign_in_target,
+            token_management_url,
         },
         sessions::SettingsSessions,
     },
@@ -29,6 +30,7 @@ use crate::{
         icon::Icon,
         select::{SelectItem, SelectProps, Size as SelectSize, Value as SelectValue, select},
         switch::{ControlState, Size, switch},
+        toast,
     },
 };
 
@@ -81,11 +83,16 @@ impl HostPanel {
         self.page.tasks.spawn(async move {
             let result = pending.await;
             let _ = self.saving.try_set(false);
-            if result.is_ok() {
-                complete();
-                self.page.rescan();
-            } else {
-                let _ = self.failure.try_set(true);
+            match result {
+                Ok(()) => {
+                    complete();
+                    self.page.rescan();
+                }
+                Err(ForgeEditFailure::SessionChanged) => toast::show_session_refusal(),
+                Err(ForgeEditFailure::DeliveryUnknown) => toast::show_unknown_delivery(),
+                Err(ForgeEditFailure::Failed) => {
+                    let _ = self.failure.try_set(true);
+                }
             }
         });
     }
@@ -318,8 +325,10 @@ fn token_settings(panel: HostPanel) -> impl IntoElement {
                     committed_reference()?;
                     Some((serial, generation))
                 }, move |identity| {
-                    let (serial, generation, session) = sessions.get()?.session(&panel.id.get())?;
-                    (identity == Some((serial, generation))).then(|| source::verification(session, committed_reference))
+                    let sessions = sessions.get()?;
+                    let (serial, generation, _) = sessions.session(&panel.id.get())?;
+                    let bound = sessions.bind(&panel.id.get()).ok()?;
+                    (identity == Some((serial, generation))).then(|| source::verification(bound, committed_reference))
                 }))))
         .child(view().app_class(tw("flex flex-row flex-wrap items-center justify-between gap-3"))
             .child(text(move || {
