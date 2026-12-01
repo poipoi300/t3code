@@ -25,8 +25,8 @@ use crate::runtime::services::composer as bindings;
 use crate::runtime::tasks::TaskOwner;
 use crate::runtime::{Shared, rt};
 use crate::screens::composer::attachments::{
-    ComposerAttachments, composer_attach_button, composer_attachment_strip, left_out_files_toast,
-    left_out_text_toast,
+    ComposerAttachments, composer_active_attach_button, composer_attachment_strip,
+    left_out_files_toast, left_out_text_toast,
 };
 use crate::screens::composer::banners::{
     ComposerBannerGroup, ComposerBannerStackItem, NoticeContent, StackOptions,
@@ -775,7 +775,13 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
             }
             None => ts("Message"),
         }),
-        context_count: Prop::bind(move || chip_data.with(|data| data.records.len())),
+        context_count: Prop::bind(move || {
+            if drafts.view.with(|draft| draft.prompt.is_empty()) {
+                0
+            } else {
+                chip_data.with(|data| data.records.len())
+            }
+        }),
         on_submit: Prop::new(Some(on_submit)),
         // The paste's text and HTML arrive together: copied thread chips come back as chips.
         on_paste_context: Prop::new(Some(ComposerPasteContextCallback::new(
@@ -1009,21 +1015,8 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
 
     let attach = {
         let editor = editor.clone();
-        dynamic(move || {
-            let attachments = attachments
-                .get()
-                .filter(|attachments| attachments.picker_available());
-            attachments.map(|attachments| {
-                let editor = editor.clone();
-                untracked(|| {
-                    view().app_class(tw("me-2")).child(composer_attach_button(
-                        attachments,
-                        move || {
-                            let _ = editor.focus_at_end();
-                        },
-                    ))
-                })
-            })
+        composer_active_attach_button(attachments, move || {
+            let _ = editor.focus_at_end();
         })
     };
     let footer = view()

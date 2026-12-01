@@ -210,6 +210,7 @@ fn PasteFixture(props: FixtureProps) -> impl IntoElement {
         });
     }
     let configure = client.clone();
+    let transition = client.store().clone();
     let content = view()
         .w_full()
         .h_full()
@@ -242,6 +243,35 @@ fn PasteFixture(props: FixtureProps) -> impl IntoElement {
                     }
                 })
                 .child(text("Refuse answer files")),
+        )
+        .child(
+            nsh_base::button()
+                .test_id("toggle-questions")
+                .on_press(move || {
+                    let snapshot = transition.snapshot();
+                    let generation = snapshot.environments[&key().environment].session;
+                    transition.update_thread(&key(), generation, |thread| {
+                        let current = Rc::make_mut(thread.projection.as_mut().expect("thread"));
+                        if current.runtime_requests.is_empty() {
+                            let mut asking = projection(true, false);
+                            asking["turnItems"][0]["questions"]
+                                .as_array_mut()
+                                .expect("questions")
+                                .push(json!({"id":"next","header":"Next scope",
+                                    "question":"Which follow-up should change?","options":[]}));
+                            current.runtime_requests =
+                                serde_json::from_value(asking["runtimeRequests"].take())
+                                    .expect("request");
+                            current.turn_items =
+                                serde_json::from_value(asking["turnItems"].take()).expect("items");
+                        } else {
+                            current.runtime_requests.clear();
+                            current.turn_items.clear();
+                        }
+                        true
+                    });
+                })
+                .child(text("Toggle questions")),
         )
         .child(text(move || {
             if ready.get() {
@@ -411,6 +441,19 @@ fn the_palettes_copy_pastes_back_as_a_thread_chip_backed_by_a_draft_record() {
         "the record is in the draft, got {:?}",
         app.screen().texts()
     );
+}
+
+#[test]
+fn clearing_a_chip_for_undo_restores_the_empty_composer_placeholder() {
+    let mut app = start(true);
+    let fragment = thread_chip_fragment(&thread_b(), "Parser rewrite");
+    paste(&mut app, LINK_B, &clipboard_html(LINK_B, &fragment));
+    app.press_key("ctrl+a").expect("select all");
+    app.press_key("backspace").expect("clear the editor");
+    app.wait_for("Client draft \"\"").expect("empty draft");
+    assert!(app.screen().shows("Client records [\"thread_thread-b\"]"));
+    app.wait_for("\u{200b}Ask anything. @ files, $ skills, / commands")
+        .expect("the empty editor's placeholder returns");
 }
 
 #[test]
@@ -895,6 +938,86 @@ fn files_picked_for_an_answer_that_stopped_taking_them_are_refused() {
         "{:?}",
         app.screen().texts()
     );
+}
+
+fn delayed_picker(answer_files: bool) -> (Headless, oneshot::Sender<()>) {
+    let (release, held) = oneshot::channel();
+    let app = start_picking(
+        FixtureProps {
+            files: true,
+            question: false,
+            upload_limit: 1 << 20,
+            answer_files,
+            literal: false,
+        },
+        HeldPicker {
+            held: Mutex::new(Some(held)),
+        },
+    );
+    (app, release)
+}
+
+fn open_questions(app: &mut Headless) {
+    app.press("id:toggle-questions").expect("open questions");
+    app.wait_for("text:Which scope should change?")
+        .expect("question opens");
+}
+
+#[test]
+fn picker_files_follow_the_next_question() {
+    let (mut app, release) = delayed_picker(true);
+    open_questions(&mut app);
+    app.press("text:Parser only").expect("choose the option");
+    app.press("role:button[Attach files]").expect("picker");
+    app.press("role:button[Next question]")
+        .expect("next question");
+    app.wait_for("text:Which follow-up should change?")
+        .expect("next answer is active");
+    release.send(()).expect("the picker answers");
+    app.wait_for("Client files [\"editor:notes.txt\"]")
+        .expect("file in the second answer");
+    assert!(shows_draft(&mut app, ""));
+}
+
+#[test]
+fn picker_files_follow_a_question_that_opens_during_the_dialog() {
+    let (mut app, release) = delayed_picker(true);
+    app.press("role:button[Attach files]").expect("picker");
+    open_questions(&mut app);
+    release.send(()).expect("the picker answers");
+    app.wait_for("Client files [\"editor:notes.txt\"]")
+        .expect("file in the answer");
+    assert!(shows_draft(&mut app, ""));
+}
+
+#[test]
+fn picker_files_are_refused_when_the_new_question_accepts_no_files() {
+    let (mut app, release) = delayed_picker(false);
+    app.press("role:button[Attach files]").expect("picker");
+    open_questions(&mut app);
+    release.send(()).expect("the picker answers");
+    app.wait_for(NO_FILES).expect("the refusal");
+    assert!(app.screen().shows("Client files []"));
+}
+
+#[test]
+fn picker_files_return_to_the_thread_when_the_question_closes() {
+    let (mut app, release) = delayed_picker(true);
+    open_questions(&mut app);
+    app.press("role:button[Attach files]").expect("picker");
+    app.press("id:toggle-questions").expect("close questions");
+    app.settle();
+    assert!(!app.screen().shows("Which scope should change?"));
+    release.send(()).expect("the picker answers");
+    app.wait_for("Client files [\"editor:notes.txt\"]")
+        .expect("file in the thread draft");
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|text| text.starts_with("Client draft ") && text.contains("t3-context://v1/file/"))
+    );
+    assert!(!app.screen().shows(NO_FILES));
 }
 
 #[test]

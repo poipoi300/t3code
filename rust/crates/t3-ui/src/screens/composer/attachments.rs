@@ -90,7 +90,6 @@ pub struct ComposerAttachments {
     error: Signal<Option<UiText>>,
     preview: Signal<Option<AttachmentItem>>,
     preview_open: Signal<bool>,
-    picking: Signal<bool>,
     /// For a question's answer: whether it takes files.
     accepts: Option<Signal<bool>>,
     owner: TaskOwner,
@@ -123,7 +122,6 @@ impl ComposerAttachments {
             error: signal(None),
             preview: signal(None),
             preview_open: signal(false),
-            picking: signal(false),
             accepts: None,
             owner: TaskOwner::here(),
         }
@@ -171,45 +169,55 @@ impl ComposerAttachments {
         }
     }
 
-    pub fn pick(self, focus: Rc<dyn Fn()>) {
-        if self.disabled.get_untracked() || self.picking.get_untracked() || !self.picker_available()
-        {
+    fn pick(
+        self,
+        picking: Signal<bool>,
+        current: impl FnOnce() -> Option<Self> + 'static,
+        focus: Rc<dyn Fn()>,
+    ) {
+        if self.disabled.get_untracked() || picking.get_untracked() || !self.picker_available() {
             return;
         }
-        let client = self.client.get();
         self.error.set(None);
-        let file_limit = client.capabilities().staging_limit();
-        let picker_limit = file_limit
+        let picker_limit = self
+            .client
+            .with(|client| client.capabilities().staging_limit())
             .unwrap_or_default()
             .max(PROVIDER_SEND_TURN_MAX_IMAGE_BYTES);
-        self.picking.set(true);
+        picking.set(true);
         let answer = pick_files(
             FilePickRequest::new(true, PROVIDER_SEND_TURN_MAX_ATTACHMENTS as u32)
                 .max_size(picker_limit),
         );
         self.owner.spawn(async move {
             let picked = answer.await;
-            self.picking.set(false);
-            // The question can start sending, or stop taking files, while the dialog is open.
-            if self.refuses() {
+            picking.set(false);
+            // A dialog can outlive the answer that opened it.
+            let Some(target) = current() else {
+                return;
+            };
+            if target.refuses() {
                 if picked.is_ok_and(|picked| !picked.files.is_empty() || picked.truncated) {
                     refused_toast();
                 }
                 return;
             }
-            if self.disabled.get_untracked() {
+            if target.disabled.get_untracked() {
                 return;
             }
             let picked = match picked {
                 Ok(picked) => picked,
                 Err(error) => {
-                    self.error.set(Some(UiText::content(error.to_string())));
+                    target.error.set(Some(UiText::content(error.to_string())));
                     return;
                 }
             };
             if picked.files.is_empty() && !picked.truncated {
                 return;
             }
+            target.error.set(None);
+            let client = target.client.get();
+            let file_limit = client.capabilities().staging_limit();
             let mut files = Vec::new();
             let mut picker_error = picked.truncated.then(|| {
                 UiText::content(tr(
@@ -259,14 +267,14 @@ impl ComposerAttachments {
             let intake = client.intake_bytes(files).await;
             let has_picker_error = picker_error.is_some() || intake.is_err();
             if intake.is_err() {
-                self.report(intake);
+                target.report(intake);
             } else if let Some(error) = picker_error {
-                self.error.set(Some(error));
+                target.error.set(Some(error));
             }
             client.save_images().await;
             let upload = client.upload_pending().await;
             if !has_picker_error {
-                self.report(upload);
+                target.report(upload);
             }
             if client.draft()["prompt"] == before {
                 focus();
@@ -454,7 +462,35 @@ pub fn composer_attach_button(
     state: ComposerAttachments,
     focus: impl Fn() + 'static,
 ) -> impl IntoElement {
-    let focus = Rc::new(focus);
+    attach_button(state, signal(false), move || Some(state), Rc::new(focus))
+}
+
+pub(crate) fn composer_active_attach_button(
+    active: Signal<Option<ComposerAttachments>>,
+    focus: impl Fn() + 'static,
+) -> impl IntoElement {
+    let picking = signal(false);
+    let focus: Rc<dyn Fn()> = Rc::new(focus);
+    dynamic(move || {
+        let state = active.get().filter(|state| state.picker_available())?;
+        let focus = focus.clone();
+        Some(untracked(|| {
+            view().app_class(tw("me-2")).child(attach_button(
+                state,
+                picking,
+                move || active.get_untracked(),
+                focus,
+            ))
+        }))
+    })
+}
+
+fn attach_button(
+    state: ComposerAttachments,
+    picking: Signal<bool>,
+    current: impl Fn() -> Option<ComposerAttachments> + Copy + 'static,
+    focus: Rc<dyn Fn()>,
+) -> impl IntoElement {
     button_tooltip(
         button(
             ButtonContent::Icon {
@@ -463,8 +499,8 @@ pub fn composer_attach_button(
             },
             ButtonVariant::Ghost,
             ButtonSize::IconSm,
-            move || state.disabled.get() || state.picking.get(),
-            move || state.pick(focus.clone()),
+            move || state.disabled.get() || picking.get(),
+            move || state.pick(picking, current, focus.clone()),
         ),
         UiText::from("Attach files"),
     )
