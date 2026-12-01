@@ -1130,6 +1130,130 @@ mod migration_log_tests {
     }
 }
 
+#[cfg(all(test, feature = "providers"))]
+mod reset_credit_admission_tests {
+    use super::*;
+    use crate::adapters::config::{ConfigInputs, ServerFlags};
+    use crate::registry::{Context, Response};
+    use futures::StreamExt;
+    use serde_json::json;
+    use t3_contracts::{auth::AuthEnvironmentScope, base_schemas::AuthSessionId};
+
+    #[tokio::test]
+    async fn n12_consume_reset_credit_refuses_before_command_ready() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path();
+        std::fs::create_dir_all(home.join("userdata")).expect("userdata");
+        std::fs::write(
+            home.join("userdata/settings.json"),
+            json!({"enableProviderUpdateChecks": false}).to_string(),
+        )
+        .expect("settings");
+        let env = ["SystemRoot", "ComSpec", "WINDIR"]
+            .into_iter()
+            .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_owned(), v)))
+            .chain(std::iter::once((
+                "T3CODE_DEV_MANAGED_POLICY_PATH".into(),
+                home.join("no-policy.json").to_string_lossy().into_owned(),
+            )))
+            .collect();
+        let inputs = ConfigInputs {
+            flags: ServerFlags {
+                base_dir: Some(home.to_string_lossy().into_owned()),
+                host: Some("127.0.0.1".into()),
+                port: Some(0),
+                ..Default::default()
+            },
+            env,
+            home: home.into(),
+            process_cwd: home.into(),
+            bootstrap: None,
+            headless: true,
+            force_auto_bootstrap: Some(false),
+            service_managed: false,
+            cli_log_level: None,
+            automatic_port: None,
+            persisted_observability: Default::default(),
+            static_dir: None,
+        };
+        let config = resolve(&inputs).expect("config");
+        let mut local = LocalServices::open(config, 3773, None)
+            .await
+            .expect("local");
+        let shutdown = CancellationToken::new();
+        let mut domains = Domains::default();
+        let options = StartOptions::default();
+        local
+            .start_server_updates(&mut domains, &options)
+            .await
+            .expect("updates");
+        start_domains(
+            &mut local,
+            &shutdown,
+            &mut domains,
+            inputs.home,
+            inputs.env,
+            &options,
+            false,
+        )
+        .await
+        .expect("domains");
+        let handlers = crate::handlers::registry_with(&domains).expect("handlers");
+        // Lifecycle stays in Phase::Starting — admit_command() must refuse both instance and source.
+        let services = Arc::new(ServiceRegistry {
+            handlers,
+            local,
+            shutdown: shutdown.clone(),
+            connections: Default::default(),
+            lifecycle: Default::default(),
+            domains,
+        });
+        let ctx = Context {
+            services: services.clone(),
+            scopes: vec![AuthEnvironmentScope::ProvidersManage],
+            session_id: AuthSessionId("test-session".into()),
+            secret_references: false,
+            call: Default::default(),
+        };
+
+        for (payload, expected_tag) in [
+            (
+                json!({"instanceId": "claude-a", "creditId": "grant-a"}),
+                "ProviderSetupError",
+            ),
+            (
+                json!({"sourceId": "hub-1", "accountId": "acct-a", "creditId": "credit-a"}),
+                "UsageLimitSourceError",
+            ),
+        ] {
+            let response = services
+                .handlers
+                .dispatch(ctx.clone(), "provider.consumeResetCredit", payload)
+                .expect("dispatch")
+                .next()
+                .await
+                .expect("response");
+            match response {
+                Response::Exit(t3_rpc::Exit::Failure { cause }) => {
+                    let encoded = serde_json::to_value(&cause).expect("cause json");
+                    let err = &encoded[0]["error"];
+                    assert_eq!(err["_tag"], expected_tag, "cause={encoded}");
+                    assert_eq!(
+                        err["detail"],
+                        "The server is not accepting provider changes."
+                    );
+                }
+                _ => panic!("expected lifecycle admission refusal"),
+            }
+        }
+
+        drop(ctx);
+        shutdown.cancel();
+        let services = Arc::try_unwrap(services).ok().expect("unique services");
+        let _ = close(services).await;
+    }
+}
+
 #[cfg(all(
     test,
     target_os = "linux",

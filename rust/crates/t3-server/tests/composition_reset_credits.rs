@@ -92,7 +92,17 @@ impl RpcSession {
     }
 
     async fn call(&mut self, tag: &str, payload: Value) -> Exit {
+        let id = self.start_call(tag, payload).await;
+        self.wait_exit(id).await
+    }
+
+    async fn start_call(&mut self, tag: &str, payload: Value) -> t3_rpc::RequestId {
         let id = self.client.start(tag, payload, CallKind::Unary).unwrap();
+        self.flush().await;
+        id
+    }
+
+    async fn wait_exit(&mut self, id: t3_rpc::RequestId) -> Exit {
         loop {
             match self.event().await {
                 CallEvent::Exit { id: done, exit } if done == id => return exit,
@@ -133,6 +143,10 @@ struct TestServer {
 
 impl TestServer {
     async fn start() -> Self {
+        Self::start_with_options(None, false).await
+    }
+
+    async fn start_with_options(managed_policy: Option<Value>, claude_a_disabled: bool) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
         std::fs::create_dir_all(home.join("userdata")).unwrap();
@@ -169,7 +183,7 @@ impl TestServer {
                 "providerInstances": {
                     "claude-a": {
                         "driver": "claudeAgent",
-                        "enabled": true,
+                        "enabled": !claude_a_disabled,
                         "environment": [{"name": "CLAUDE_CONFIG_DIR", "value": claude_a_dir}],
                         "config": {"binaryPath": "fixture-claude-a"}
                     },
@@ -193,12 +207,16 @@ impl TestServer {
         )
         .unwrap();
 
+        let policy_path = home.join("managed-policy.json");
+        if let Some(policy) = managed_policy {
+            std::fs::write(&policy_path, policy.to_string()).unwrap();
+        }
         let env = ["SystemRoot", "ComSpec", "WINDIR"]
             .into_iter()
             .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_owned(), v)))
             .chain(std::iter::once((
                 "T3CODE_DEV_MANAGED_POLICY_PATH".into(),
-                home.join("no-policy.json").to_string_lossy().into_owned(),
+                policy_path.to_string_lossy().into_owned(),
             )))
             .collect();
 
@@ -313,18 +331,28 @@ fn failure_value(exit: Exit) -> Value {
 
 struct MockEffects {
     now: AtomicI64,
+    freeze_clock: AtomicBool,
     claude_a_redeemed: AtomicBool,
+    keep_grant: AtomicBool,
+    has_weekly_grant: AtomicBool,
     hub_a_redeemed: AtomicBool,
     claude_rate_limited: AtomicBool,
+    claude_status_override: std::sync::atomic::AtomicU16,
     claude_posts: AtomicUsize,
     hub_redeem_posts: AtomicUsize,
     hub_reset_quota_posts: AtomicUsize,
     gate_claude_post: AtomicBool,
     claude_post_started: Notify,
     claude_post_release: Notify,
+    gate_claude_refresh: AtomicBool,
+    claude_refresh_started: Notify,
+    claude_refresh_release: Notify,
     gate_hub_post: AtomicBool,
     hub_post_started: Notify,
     hub_post_release: Notify,
+    hang_reset_quota: AtomicBool,
+    claude_post_keys: Mutex<Vec<String>>,
+    claude_post_grants: Mutex<Vec<String>>,
     urls: Mutex<Vec<String>>,
 }
 
@@ -332,18 +360,28 @@ impl Default for MockEffects {
     fn default() -> Self {
         Self {
             now: AtomicI64::new(1_800_000_000_000),
+            freeze_clock: AtomicBool::new(false),
             claude_a_redeemed: AtomicBool::new(false),
+            keep_grant: AtomicBool::new(false),
+            has_weekly_grant: AtomicBool::new(false),
             hub_a_redeemed: AtomicBool::new(false),
             claude_rate_limited: AtomicBool::new(false),
+            claude_status_override: std::sync::atomic::AtomicU16::new(0),
             claude_posts: AtomicUsize::new(0),
             hub_redeem_posts: AtomicUsize::new(0),
             hub_reset_quota_posts: AtomicUsize::new(0),
             gate_claude_post: AtomicBool::new(false),
             claude_post_started: Notify::new(),
             claude_post_release: Notify::new(),
+            gate_claude_refresh: AtomicBool::new(false),
+            claude_refresh_started: Notify::new(),
+            claude_refresh_release: Notify::new(),
             gate_hub_post: AtomicBool::new(false),
             hub_post_started: Notify::new(),
             hub_post_release: Notify::new(),
+            hang_reset_quota: AtomicBool::new(false),
+            claude_post_keys: Mutex::new(Vec::new()),
+            claude_post_grants: Mutex::new(Vec::new()),
             urls: Mutex::new(Vec::new()),
         }
     }
@@ -402,18 +440,34 @@ impl HttpTransport for MockEffects {
             "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1" => {
                 let auth = request.headers["authorization"].expose().as_str();
                 if auth == format!("Bearer {CLAUDE_CANARY_A}") {
-                    if self.claude_a_redeemed.load(Ordering::SeqCst) {
+                    if self.claude_a_redeemed.load(Ordering::SeqCst)
+                        && !self.keep_grant.load(Ordering::SeqCst)
+                    {
                         (
                             200,
                             json!({"cedar_ember":{"eligible":true,"next_grant_id":null,"grants":[]}}),
                         )
                     } else {
+                        let mut grants = vec![json!({
+                            "id": "grant-a",
+                            "resets_left": 1,
+                            "usable_now": true,
+                            "clears": ["five_hour"]
+                        })];
+                        if self.has_weekly_grant.load(Ordering::SeqCst) {
+                            grants.push(json!({
+                                "id": "grant-a-weekly",
+                                "resets_left": 1,
+                                "usable_now": true,
+                                "clears": ["seven_day"]
+                            }));
+                        }
                         (
                             200,
                             json!({"cedar_ember":{
                                 "eligible":true,
                                 "next_grant_id":"grant-a",
-                                "grants":[{"id":"grant-a","resets_left":1,"usable_now":true,"clears":["five_hour"]}]
+                                "grants": grants
                             }}),
                         )
                     }
@@ -433,19 +487,40 @@ impl HttpTransport for MockEffects {
                     request.headers["authorization"].expose().as_str(),
                     format!("Bearer {CLAUDE_CANARY_A}")
                 );
+                if let Some(body) = &request.body
+                    && let Ok(parsed) = serde_json::from_str::<Value>(body.expose())
+                {
+                    if let Some(key) = parsed["request_id"].as_str() {
+                        self.claude_post_keys.lock().unwrap().push(key.to_owned());
+                    }
+                    if let Some(grant) = parsed["grant_id"].as_str() {
+                        self.claude_post_grants
+                            .lock()
+                            .unwrap()
+                            .push(grant.to_owned());
+                    }
+                }
                 self.claude_posts.fetch_add(1, Ordering::SeqCst);
                 if self.gate_claude_post.load(Ordering::SeqCst) {
                     self.claude_post_started.notify_one();
                     self.claude_post_release.notified().await;
                 }
-                if self.claude_rate_limited.load(Ordering::SeqCst) {
+                let override_status = self.claude_status_override.load(Ordering::SeqCst);
+                if override_status != 0 {
+                    (
+                        override_status,
+                        json!({"error": format!("status {override_status} {CLAUDE_CANARY_A}")}),
+                    )
+                } else if self.claude_rate_limited.load(Ordering::SeqCst) {
                     (
                         429,
                         json!({"error": format!("rate limited {CLAUDE_CANARY_A}")}),
                     )
                 } else {
                     self.claude_a_redeemed.store(true, Ordering::SeqCst);
-                    self.now.fetch_add(1_000, Ordering::SeqCst);
+                    if !self.freeze_clock.load(Ordering::SeqCst) {
+                        self.now.fetch_add(1_000, Ordering::SeqCst);
+                    }
                     (200, json!({"result": "reset"}))
                 }
             }
@@ -541,6 +616,9 @@ impl HttpTransport for MockEffects {
                     format!("Bearer {HUB_CANARY_KEY}")
                 );
                 self.hub_reset_quota_posts.fetch_add(1, Ordering::SeqCst);
+                if self.hang_reset_quota.load(Ordering::SeqCst) {
+                    std::future::pending::<()>().await;
+                }
                 (200, json!({"ok": true}))
             }
             other => panic!("unexpected outbound URL in loopback-only test: {other}"),
@@ -562,6 +640,13 @@ impl NativeProbe for MockEffects {
 
     async fn claude(&self, launch: ProbeLaunch) -> ServiceResult<Sensitive<Value>> {
         let is_a = launch.executable.contains("claude-a");
+        if is_a
+            && self.claude_a_redeemed.load(Ordering::SeqCst)
+            && self.gate_claude_refresh.load(Ordering::SeqCst)
+        {
+            self.claude_refresh_started.notify_one();
+            self.claude_refresh_release.notified().await;
+        }
         let used = if is_a && self.claude_a_redeemed.load(Ordering::SeqCst) {
             0
         } else {
@@ -1015,4 +1100,606 @@ async fn typed_errors_match_contract_and_never_leak_credential_canaries() {
 
     drop(admin);
     server.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_or_disconnected_leader_never_lets_waiter_or_reconnect_double_spend() {
+    use std::time::Duration;
+    const SEC5: Duration = Duration::from_secs(5);
+    const CLAUDE: &str = "provider.consumeResetCredit";
+    let claude_a_in = || json!({"instanceId": "claude-a", "creditId": "grant-a"});
+    let hub_in =
+        || json!({"sourceId": "fixture-hub", "accountId": "acct-a.json", "creditId": "credit-a"});
+
+    // P1: A disconnects mid-POST while B waits behind it -> 1 POST, B gets alreadyRedeemed.
+    {
+        let server = TestServer::start().await;
+        let mut admin = server.admin_session().await;
+        ok(admin
+            .call("server.refreshProviders", json!({"fresh": true}))
+            .await);
+        let mut a = server.admin_session().await;
+        let mut b = server.admin_session().await;
+        server
+            .effects
+            .gate_claude_post
+            .store(true, Ordering::SeqCst);
+        a.start_call(CLAUDE, claude_a_in()).await;
+        tokio::time::timeout(SEC5, server.effects.claude_post_started.notified())
+            .await
+            .unwrap();
+        let bid = b.start_call(CLAUDE, claude_a_in()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(server.effects.claude_posts.load(Ordering::SeqCst), 1);
+        drop(a);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            server.effects.claude_posts.load(Ordering::SeqCst),
+            1,
+            "P1: waiter must not send a second POST when leader disconnects"
+        );
+        server.effects.claude_post_release.notify_one();
+        let reply = ok(tokio::time::timeout(SEC5, b.wait_exit(bid)).await.unwrap());
+        assert_eq!(reply["outcome"], "alreadyRedeemed");
+        assert_eq!(server.effects.claude_posts.load(Ordering::SeqCst), 1);
+        drop((b, admin));
+        server.runtime.shutdown().await.unwrap();
+    }
+
+    // P2: A sends RPC Interrupt mid-POST while B waits -> 1 POST, B gets alreadyRedeemed.
+    {
+        let server = TestServer::start().await;
+        let mut admin = server.admin_session().await;
+        ok(admin
+            .call("server.refreshProviders", json!({"fresh": true}))
+            .await);
+        let mut a = server.admin_session().await;
+        let mut b = server.admin_session().await;
+        server
+            .effects
+            .gate_claude_post
+            .store(true, Ordering::SeqCst);
+        let aid = a.start_call(CLAUDE, claude_a_in()).await;
+        tokio::time::timeout(SEC5, server.effects.claude_post_started.notified())
+            .await
+            .unwrap();
+        let bid = b.start_call(CLAUDE, claude_a_in()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        a.client.interrupt(&aid);
+        a.flush().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            server.effects.claude_posts.load(Ordering::SeqCst),
+            1,
+            "P2: RPC Interrupt must not abort server-owned redemption or let waiter re-POST"
+        );
+        server.effects.claude_post_release.notify_one();
+        let reply = ok(tokio::time::timeout(SEC5, b.wait_exit(bid)).await.unwrap());
+        assert_eq!(reply["outcome"], "alreadyRedeemed");
+        assert_eq!(server.effects.claude_posts.load(Ordering::SeqCst), 1);
+        drop((a, b, admin));
+        server.runtime.shutdown().await.unwrap();
+    }
+
+    // P3: A disconnects mid-refresh (after POST succeeded) while B waits -> 1 POST, B gets alreadyRedeemed.
+    {
+        let server = TestServer::start().await;
+        let mut admin = server.admin_session().await;
+        ok(admin
+            .call("server.refreshProviders", json!({"fresh": true}))
+            .await);
+        let mut a = server.admin_session().await;
+        let mut b = server.admin_session().await;
+        server.effects.keep_grant.store(true, Ordering::SeqCst);
+        server
+            .effects
+            .gate_claude_refresh
+            .store(true, Ordering::SeqCst);
+        a.start_call(CLAUDE, claude_a_in()).await;
+        tokio::time::timeout(SEC5, server.effects.claude_refresh_started.notified())
+            .await
+            .unwrap();
+        let bid = b.start_call(CLAUDE, claude_a_in()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(a);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            server.effects.claude_posts.load(Ordering::SeqCst),
+            1,
+            "P3: disconnect during refresh must not trigger a second POST"
+        );
+        server
+            .effects
+            .gate_claude_refresh
+            .store(false, Ordering::SeqCst);
+        server.effects.claude_refresh_release.notify_one();
+        let reply = ok(tokio::time::timeout(SEC5, b.wait_exit(bid)).await.unwrap());
+        assert_eq!(reply["outcome"], "alreadyRedeemed");
+        assert_eq!(server.effects.claude_posts.load(Ordering::SeqCst), 1);
+        drop((b, admin));
+        server.runtime.shutdown().await.unwrap();
+    }
+
+    // P4: Hub leader disconnects mid-POST while B waits -> 1 hub POST, B gets alreadyRedeemed.
+    {
+        let server = TestServer::start().await;
+        let mut admin = server.admin_session().await;
+        ok(admin
+            .call("server.refreshProviders", json!({"fresh": true}))
+            .await);
+        let mut a = server.admin_session().await;
+        let mut b = server.admin_session().await;
+        server.effects.gate_hub_post.store(true, Ordering::SeqCst);
+        a.start_call(CLAUDE, hub_in()).await;
+        tokio::time::timeout(SEC5, server.effects.hub_post_started.notified())
+            .await
+            .unwrap();
+        let bid = b.start_call(CLAUDE, hub_in()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(a);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            server.effects.hub_redeem_posts.load(Ordering::SeqCst),
+            1,
+            "P4: hub waiter must not re-POST after leader disconnect"
+        );
+        server.effects.hub_post_release.notify_one();
+        let reply = ok(tokio::time::timeout(SEC5, b.wait_exit(bid)).await.unwrap());
+        assert_eq!(reply["outcome"], "alreadyRedeemed");
+        assert_eq!(server.effects.hub_redeem_posts.load(Ordering::SeqCst), 1);
+        drop((b, admin));
+        server.runtime.shutdown().await.unwrap();
+    }
+
+    // P5: Leader disconnects mid-POST, reconnects immediately and retries -> 1 POST total.
+    {
+        let server = TestServer::start().await;
+        let mut admin = server.admin_session().await;
+        ok(admin
+            .call("server.refreshProviders", json!({"fresh": true}))
+            .await);
+        let mut a = server.admin_session().await;
+        server
+            .effects
+            .gate_claude_post
+            .store(true, Ordering::SeqCst);
+        a.start_call(CLAUDE, claude_a_in()).await;
+        tokio::time::timeout(SEC5, server.effects.claude_post_started.notified())
+            .await
+            .unwrap();
+        drop(a);
+        let mut a2 = server.admin_session().await;
+        let a2id = a2.start_call(CLAUDE, claude_a_in()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(server.effects.claude_posts.load(Ordering::SeqCst), 1);
+        server.effects.claude_post_release.notify_one();
+        let reply = ok(tokio::time::timeout(SEC5, a2.wait_exit(a2id))
+            .await
+            .unwrap());
+        assert_eq!(reply["outcome"], "alreadyRedeemed");
+        assert_eq!(server.effects.claude_posts.load(Ordering::SeqCst), 1);
+        drop((a2, admin));
+        server.runtime.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn p6_p7_unconfirmed_refresh_publishes_snapshot_and_distinct_credits_queue() {
+    use std::time::Duration;
+    const SEC5: Duration = Duration::from_secs(5);
+    const CLAUDE: &str = "provider.consumeResetCredit";
+
+    // P6: Applied but refresh unconfirmed (frozen clock) still publishes the updated snapshot
+    // so stale windows and credits do not linger.
+    {
+        let server = TestServer::start().await;
+        let mut watch = server.admin_session().await;
+        watch.subscribe("subscribeServerConfig", json!({"usageLimitSources": true}));
+        let _snap = watch.chunk().await;
+        let _srcs = watch.chunk().await;
+
+        let mut admin = server.admin_session().await;
+        ok(admin
+            .call("server.refreshProviders", json!({"fresh": true}))
+            .await);
+        server.effects.freeze_clock.store(true, Ordering::SeqCst);
+        let err = failure_value(
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                admin.call(
+                    CLAUDE,
+                    json!({"instanceId": "claude-a", "creditId": "grant-a"}),
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(err["_tag"], "ProviderSetupError");
+        assert!(
+            err["detail"]
+                .as_str()
+                .unwrap()
+                .contains("could not confirm")
+        );
+
+        let mut saw_cleared = false;
+        while let Ok(event) = tokio::time::timeout(Duration::from_secs(2), watch.chunk()).await {
+            if event["type"] == "providerStatuses"
+                && let Some(p) = event["payload"]["providers"]
+                    .as_array()
+                    .and_then(|ps| ps.iter().find(|p| p["instanceId"] == "claude-a"))
+                && p["usageLimits"]["windows"][0]["usedPercent"] == 0
+                && (p["usageLimits"]["resetCredits"].is_null()
+                    || p["usageLimits"]["resetCredits"]["availableCount"] == 0)
+            {
+                saw_cleared = true;
+                break;
+            }
+        }
+        assert!(
+            saw_cleared,
+            "P6: unconfirmed refresh must still publish updated snapshot clearing stale limits/credits"
+        );
+        drop((watch, admin));
+        server.runtime.shutdown().await.unwrap();
+    }
+
+    // P7: Concurrent requests for two different credits on the same account queue and both apply.
+    {
+        let server = TestServer::start().await;
+        server
+            .effects
+            .has_weekly_grant
+            .store(true, Ordering::SeqCst);
+        let mut admin = server.admin_session().await;
+        ok(admin
+            .call("server.refreshProviders", json!({"fresh": true}))
+            .await);
+
+        let mut a = server.admin_session().await;
+        let mut b = server.admin_session().await;
+        server
+            .effects
+            .gate_claude_post
+            .store(true, Ordering::SeqCst);
+        let aid = a
+            .start_call(
+                CLAUDE,
+                json!({"instanceId": "claude-a", "creditId": "grant-a"}),
+            )
+            .await;
+        tokio::time::timeout(SEC5, server.effects.claude_post_started.notified())
+            .await
+            .unwrap();
+        let bid = b
+            .start_call(
+                CLAUDE,
+                json!({"instanceId": "claude-a", "creditId": "grant-a-weekly"}),
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        server
+            .effects
+            .gate_claude_post
+            .store(false, Ordering::SeqCst);
+        server.effects.claude_post_release.notify_one();
+
+        let ea = ok(tokio::time::timeout(SEC5, a.wait_exit(aid)).await.unwrap());
+        let eb = ok(tokio::time::timeout(SEC5, b.wait_exit(bid)).await.unwrap());
+        assert_eq!(ea["outcome"], "reset");
+        assert_eq!(eb["outcome"], "reset");
+        assert_eq!(server.effects.claude_posts.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *server.effects.claude_post_grants.lock().unwrap(),
+            vec!["grant-a".to_owned(), "grant-a-weekly".to_owned()]
+        );
+        drop((a, b, admin));
+        server.runtime.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn p8_hub_slow_reset_quota_still_returns_reset_with_warning_and_publishes_snapshot() {
+    use std::time::Duration;
+    let server = TestServer::start().await;
+    let mut watch = server.admin_session().await;
+    watch.subscribe("subscribeServerConfig", json!({"usageLimitSources": true}));
+    let _snap = watch.chunk().await;
+    let _srcs = watch.chunk().await;
+
+    let mut admin = server.admin_session().await;
+    ok(admin
+        .call("server.refreshProviders", json!({"fresh": true}))
+        .await);
+    server
+        .effects
+        .hang_reset_quota
+        .store(true, Ordering::SeqCst);
+
+    let reply = ok(tokio::time::timeout(
+        Duration::from_secs(30),
+        admin.call(
+            "provider.consumeResetCredit",
+            json!({"sourceId": "fixture-hub", "accountId": "acct-a.json", "creditId": "credit-a"}),
+        ),
+    )
+    .await
+    .unwrap());
+    assert_eq!(reply["outcome"], "reset");
+    assert!(
+        reply["warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("cooldown")),
+        "P8: expected cooldown warning, got {reply}"
+    );
+    assert_eq!(server.effects.hub_redeem_posts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        server.effects.hub_reset_quota_posts.load(Ordering::SeqCst),
+        1
+    );
+
+    let mut saw_hub_update = false;
+    while let Ok(event) = tokio::time::timeout(Duration::from_secs(2), watch.chunk()).await {
+        if event["type"] == "usageLimitSourcesUpdated"
+            && let Some(source) = event["payload"]["sources"]
+                .as_array()
+                .and_then(|ss| ss.iter().find(|s| s["id"] == "fixture-hub"))
+            && let Some(acct_a) = source["accounts"]
+                .as_array()
+                .and_then(|aa| aa.iter().find(|a| a["id"] == "acct-a.json"))
+            && acct_a["usageLimits"]["windows"][0]["usedPercent"] == 0
+        {
+            saw_hub_update = true;
+            break;
+        }
+    }
+    assert!(
+        saw_hub_update,
+        "P8: slow cooldown clear must still publish refreshed hub snapshot"
+    );
+    drop((watch, admin));
+    server.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn p9_p10_p11_revoked_session_hostile_ids_and_status_key_reuse() {
+    use std::time::Duration;
+    const SEC5: Duration = Duration::from_secs(5);
+    const CLAUDE: &str = "provider.consumeResetCredit";
+
+    let server = TestServer::start().await;
+    let mut admin = server.admin_session().await;
+    ok(admin
+        .call("server.refreshProviders", json!({"fresh": true}))
+        .await);
+
+    // P9: Revoked session cannot use existing socket, pre-revocation ticket, or mint new ticket.
+    {
+        let http = reqwest::Client::new();
+        let grant: Value = http
+            .post(format!("{}/api/auth/pairing-token", server.origin))
+            .header("cookie", &server.admin_cookie)
+            .json(&json!({"scopes": ["orchestration:read", "providers:manage"]}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let paired = http
+            .post(format!("{}/api/auth/browser-session", server.origin))
+            .json(&json!({"credential": grant["credential"]}))
+            .send()
+            .await
+            .unwrap();
+        let cookie = paired.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let mut open = RpcSession::connect(server.runtime.address, &cookie).await;
+        let spare: Value = http
+            .post(format!("{}/api/auth/websocket-ticket/rpc", server.origin))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let revoked = http
+            .post(format!("{}/api/auth/clients/revoke-others", server.origin))
+            .header("cookie", &server.admin_cookie)
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoked.status(), 200);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let _ = open.client.start(
+            CLAUDE,
+            json!({"instanceId": "claude-a", "creditId": "grant-a"}),
+            CallKind::Unary,
+        );
+        while let Some(m) = open.client.pop_outgoing() {
+            if let Frame::Text(t) = t3_rpc::codec::encode(&m).unwrap() {
+                let _ = open.socket.send(Message::Text(t.into())).await;
+            }
+        }
+        let next = tokio::time::timeout(SEC5, open.socket.next())
+            .await
+            .unwrap();
+        assert!(
+            matches!(next, None | Some(Ok(Message::Close(_))) | Some(Err(_))),
+            "P9: revoked socket must close, got {next:?}"
+        );
+        let old_ticket = tokio_tungstenite::connect_async(format!(
+            "ws://{}/ws?orchestrationProtocol=2&wsTicket={}",
+            server.runtime.address,
+            spare["ticket"].as_str().unwrap()
+        ))
+        .await;
+        assert!(old_ticket.is_err(), "P9: pre-revocation ticket must fail");
+        let fresh = http
+            .post(format!("{}/api/auth/websocket-ticket/rpc", server.origin))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fresh.status(), 401);
+        assert_eq!(server.effects.claude_posts.load(Ordering::SeqCst), 0);
+    }
+
+    // P10: Hostile / unknown Claude and hub credit IDs send 0 upstream POSTs, and same-socket
+    // double press sends only 1 POST.
+    {
+        for hostile in [
+            json!({"instanceId": "claude-a", "creditId": "../../x"}),
+            json!({"instanceId": "claude-a", "creditId": "not-a-real-grant"}),
+            json!({"sourceId": "fixture-hub", "accountId": "acct-a.json", "creditId": "../../x"}),
+            json!({"sourceId": "fixture-hub", "accountId": "acct-a.json", "creditId": "not-a-real-credit"}),
+        ] {
+            let _ = admin.call(CLAUDE, hostile).await;
+        }
+        assert_eq!(server.effects.claude_posts.load(Ordering::SeqCst), 0);
+        assert_eq!(server.effects.hub_redeem_posts.load(Ordering::SeqCst), 0);
+
+        server.effects.keep_grant.store(true, Ordering::SeqCst);
+        server
+            .effects
+            .gate_claude_post
+            .store(true, Ordering::SeqCst);
+        let first = admin
+            .start_call(
+                CLAUDE,
+                json!({"instanceId": "claude-a", "creditId": "grant-a"}),
+            )
+            .await;
+        tokio::time::timeout(SEC5, server.effects.claude_post_started.notified())
+            .await
+            .unwrap();
+        let second = admin
+            .start_call(
+                CLAUDE,
+                json!({"instanceId": "claude-a", "creditId": "grant-a"}),
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        server
+            .effects
+            .gate_claude_post
+            .store(false, Ordering::SeqCst);
+        server.effects.claude_post_release.notify_one();
+        let mut outcomes = vec![];
+        while outcomes.len() < 2 {
+            if let CallEvent::Exit { id, exit } = admin.event().await
+                && (id == first || id == second)
+            {
+                outcomes.push(ok(exit)["outcome"].as_str().unwrap().to_owned());
+            }
+        }
+        outcomes.sort();
+        assert_eq!(outcomes, vec!["alreadyRedeemed", "reset"]);
+        assert_eq!(server.effects.claude_posts.load(Ordering::SeqCst), 1);
+    }
+
+    // P11: Upstream status codes 500/302/307 retain idempotency key (unsettled), 401/403 clear it
+    // (settled), and never leak canaries.
+    {
+        server.effects.claude_post_keys.lock().unwrap().clear();
+        for status in [500u16, 302, 307, 401, 403] {
+            server
+                .effects
+                .claude_status_override
+                .store(status, Ordering::SeqCst);
+            let err = failure_value(
+                admin
+                    .call(
+                        CLAUDE,
+                        json!({"instanceId": "claude-a", "creditId": "grant-a"}),
+                    )
+                    .await,
+            );
+            assert_eq!(err["_tag"], "ProviderSetupError");
+            assert!(!err.to_string().contains(CLAUDE_CANARY_A));
+        }
+        server
+            .effects
+            .claude_status_override
+            .store(0, Ordering::SeqCst);
+        let final_ok = ok(admin
+            .call(
+                CLAUDE,
+                json!({"instanceId": "claude-a", "creditId": "grant-a"}),
+            )
+            .await);
+        assert_eq!(final_ok["outcome"], "reset");
+
+        let keys = server.effects.claude_post_keys.lock().unwrap();
+        assert_eq!(keys.len(), 6);
+        // 500, 302, 307, and 401 all saw the same unsettled key; 401 settled -> 403 got new key ->
+        // 403 settled -> 200 got new key.
+        assert_eq!(keys[0], keys[1], "500 must retain key");
+        assert_eq!(keys[1], keys[2], "302 must retain key");
+        assert_eq!(keys[2], keys[3], "307 must retain key");
+        assert_ne!(keys[3], keys[4], "401 is settled and must clear key");
+        assert_ne!(keys[4], keys[5], "403 is settled and must clear key");
+    }
+
+    drop(admin);
+    server.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn n11_n13_managed_policy_and_disabled_instance_refuse_redemption_with_zero_posts() {
+    // N11: Managed policy allowing only codex blocks claude-a redemption with 0 POSTs.
+    {
+        let policy = json!({
+            "schemaVersion": 1,
+            "organization": "Acme",
+            "limits": {
+                "providers": {
+                    "allowedDrivers": ["codex"]
+                }
+            }
+        });
+        let server = TestServer::start_with_options(Some(policy), false).await;
+        let mut admin = server.admin_session().await;
+        let err = failure_value(
+            admin
+                .call(
+                    "provider.consumeResetCredit",
+                    json!({"instanceId": "claude-a", "creditId": "grant-a"}),
+                )
+                .await,
+        );
+        assert_eq!(err["_tag"], "ProviderSetupError");
+        assert!(err["detail"].as_str().unwrap().contains("disabled"));
+        assert_eq!(server.effects.claude_posts.load(Ordering::SeqCst), 0);
+        drop(admin);
+        server.runtime.shutdown().await.unwrap();
+    }
+
+    // N13a/b: Disabled provider instance refuses redemption with 0 POSTs.
+    {
+        let server = TestServer::start_with_options(None, true).await;
+        let mut admin = server.admin_session().await;
+        let err = failure_value(
+            admin
+                .call(
+                    "provider.consumeResetCredit",
+                    json!({"instanceId": "claude-a", "creditId": "grant-a"}),
+                )
+                .await,
+        );
+        assert_eq!(err["_tag"], "ProviderSetupError");
+        assert!(err["detail"].as_str().unwrap().contains("disabled"));
+        assert_eq!(server.effects.claude_posts.load(Ordering::SeqCst), 0);
+        drop(admin);
+        server.runtime.shutdown().await.unwrap();
+    }
 }
