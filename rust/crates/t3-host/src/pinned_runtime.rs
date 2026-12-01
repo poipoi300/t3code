@@ -191,13 +191,18 @@ impl PinnedRuntimeInstaller {
                 .map_err(|_| update_error("Release checksums are invalid."))?;
             let expected = checksums
                 .lines()
-                .filter_map(|l| {
-                    let mut p = l.splitn(2, char::is_whitespace);
-                    Some((p.next()?, p.next()?.trim_start().trim_start_matches('*')))
+                .rev()
+                .filter_map(|line| {
+                    let (hash, name) = line.trim().split_once(char::is_whitespace)?;
+                    let name = name.trim_start();
+                    Some((hash, name.strip_prefix('*').unwrap_or(name)))
                 })
-                .find(|(_, name)| *name == archive_name)
-                .map(|(hash, _)| hash.to_ascii_lowercase())
-                .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+                .find(|(hash, name)| {
+                    *name == archive_name
+                        && hash.len() == 64
+                        && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+                .map(|(hash, _)| hash.to_ascii_lowercase());
             Some(expected.ok_or_else(|| unpublished(&request))?)
         } else {
             None

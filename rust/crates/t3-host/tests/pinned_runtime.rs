@@ -8,7 +8,7 @@ use t3_host::{pinned_runtime::*, self_update::*};
 use tokio::sync::Mutex;
 struct Host {
     archive: Vec<u8>,
-    checksum: bool,
+    checksum_document: Option<String>,
     preflight: serde_json::Value,
     urls: Mutex<Vec<String>>,
 }
@@ -17,15 +17,13 @@ impl RuntimeInstallHost for Host {
     async fn fetch(&self, url: &str, _: usize) -> UpdateResult<ReleaseResponse> {
         self.urls.lock().await.push(url.into());
         let body = if url.contains("SHA256SUMS") {
-            format!(
-                "{}  t3-1.1.0-win32-x64.zip\n",
-                if self.checksum {
-                    hex::encode(Sha256::digest(&self.archive))
-                } else {
-                    "0".repeat(64)
-                }
-            )
-            .into_bytes()
+            self.checksum_document
+                .clone()
+                .unwrap_or_else(|| {
+                    let hash = hex::encode(Sha256::digest(&self.archive));
+                    format!("{hash}  t3-1.1.0-win32-x64.zip\n")
+                })
+                .into_bytes()
         } else {
             self.archive.clone()
         };
@@ -85,7 +83,8 @@ async fn checksum_preflight_and_safe_paths_gate_atomic_publication_and_cached_re
             } else {
                 "stem/t3.exe"
             }),
-            checksum: case != "checksum",
+            checksum_document: (case == "checksum")
+                .then(|| format!("{}  t3-1.1.0-win32-x64.zip\n", "0".repeat(64))),
             preflight,
             urls: Mutex::new(vec![]),
         });
@@ -121,6 +120,49 @@ async fn checksum_preflight_and_safe_paths_gate_atomic_publication_and_cached_re
             );
         }
     }
+}
+
+async fn install_with_checksums(document: impl FnOnce(&str) -> String) -> UpdateResult<bool> {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = archive("stem/t3.exe");
+    let hash = hex::encode(Sha256::digest(&archive));
+    let host = Arc::new(Host {
+        archive,
+        checksum_document: Some(document(&hash)),
+        preflight: serde_json::json!({"status":"ready","version":"1.1.0","launcherProtocol":3}),
+        urls: Mutex::new(vec![]),
+    });
+    let installer = PinnedRuntimeInstaller::new(temp.path().into(), "win32-x64".into(), host);
+    installer.ensure(request()).await.map(|path| path.is_file())
+}
+
+#[tokio::test]
+async fn checksum_lines_trim_surrounding_whitespace() {
+    assert!(
+        install_with_checksums(|hash| { format!("  {hash}  *t3-1.1.0-win32-x64.zip \r\n") })
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn last_valid_checksum_entry_for_an_archive_wins() {
+    let name = "t3-1.1.0-win32-x64.zip";
+    assert!(
+        install_with_checksums(|hash| {
+            format!(
+                "{}  {name}\n{hash}  {name}\ninvalid  {name}\n",
+                "0".repeat(64)
+            )
+        })
+        .await
+        .unwrap()
+    );
+    let error =
+        install_with_checksums(|hash| format!("{hash}  {name}\n{}  {name}\n", "0".repeat(64)))
+            .await
+            .unwrap_err();
+    assert!(error.reason.0.contains("archive checksum"));
 }
 
 #[tokio::test]
@@ -251,7 +293,7 @@ async fn installing_never_deletes_a_runtime_published_by_another_process_during_
     let host = Arc::new(Race {
         delegate: Host {
             archive: archive("stem/t3.exe"),
-            checksum: true,
+            checksum_document: None,
             preflight: serde_json::json!({"status":"ready","version":"1.1.0","launcherProtocol":3}),
             urls: Mutex::new(vec![]),
         },
@@ -294,7 +336,7 @@ async fn download_retries_redact_private_urls_and_failed_installs_can_be_retried
     let h = Arc::new(Http {
         delegate: Host {
             archive: archive("stem/t3.exe"),
-            checksum: true,
+            checksum_document: None,
             preflight: serde_json::json!({"status":"ready","version":"1.1.0","launcherProtocol":3}),
             urls: Mutex::new(vec![]),
         },
@@ -348,7 +390,7 @@ async fn startup_prunes_only_owned_runtimes_and_preserves_the_installed_units_la
         "win32-x64".into(),
         Arc::new(Host {
             archive: vec![],
-            checksum: false,
+            checksum_document: None,
             preflight: serde_json::Value::Null,
             urls: Mutex::new(vec![]),
         }),
