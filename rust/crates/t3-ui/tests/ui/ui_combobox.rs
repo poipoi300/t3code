@@ -243,3 +243,25 @@ fn controlled_open_refusal_prevents_typed_and_keyboard_choices() {
     assert!(app.screen().shows("open false"));
     assert!(!app.screen().shows("value one"));
 }
+
+#[test]
+fn clear_leaves_keyboard_input_in_the_combobox() {
+    let _fixture = super::sh_keys::NSH_FIXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut app = start(DESKTOP, 4, false);
+    let field = "role:combobox[Choose number]";
+    app.type_text(field, "One").expect("enter query");
+    app.press_key("tab").expect("leave the combobox");
+    app.press_key("enter").expect("activate the next control");
+    assert_eq!(
+        app.screen().input_text(field),
+        Ok(Some("One")),
+        "Clear must not be a tab stop"
+    );
+    app.press("role:button[Clear]").expect("clear query");
+    assert_eq!(app.screen().input_text(field), Ok(Some("")));
+    app.press_key("x")
+        .expect("type without reselecting the field");
+    assert_eq!(app.screen().input_text(field), Ok(Some("x")));
+}

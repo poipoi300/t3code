@@ -238,6 +238,8 @@ fn raw_event_adapter_preserves_physical_identity_repeats_and_releases() {
     assert!(!t3_ui::keys::bindings::client_event(&raw, true, false).alt_graph);
 }
 
+pub(super) static NSH_FIXTURES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub(super) fn register_editable_focus_probe(keys: Keybindings) -> Signal<u32> {
     let count = signal(0);
     let rules = compile_config(&["2", "x", "z"].map(|key| {
@@ -422,14 +424,8 @@ fn editable_focus_raw_input_constructors_stay_at_the_focus_boundary() {
             }
             let file = path.strip_prefix(&root).expect("path below src");
             let source = fs::read_to_string(&path).expect("read Rust source");
-            let mut composer_picker_exception =
-                file == Path::new("screens/composer/model_picker.rs");
             for capture in raw.captures_iter(&source) {
                 let kind = &capture[1];
-                // The composer lane owns the existing model picker input.
-                if kind == "input" && std::mem::take(&mut composer_picker_exception) {
-                    continue;
-                }
                 if file != Path::new("ui/input.rs") {
                     let start = capture.get(0).expect("whole match").start();
                     let line = source[..start]

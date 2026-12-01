@@ -95,6 +95,13 @@ struct HarnessProps {
 #[component]
 fn Harness(harness: HarnessProps) -> impl IntoElement {
     theme::install(&theme::ThemeChoice::default());
+    let keys = t3_ui::keys::bindings::Keybindings::attach(
+        t3_client::ClientStore::default(),
+        signal(Vec::new()),
+        signal(None),
+    );
+    provide_context(keys);
+    let shortcuts = super::sh_keys::register_editable_focus_probe(keys);
     let mut initial = data();
     if harness.disabled_favorite {
         initial.favorites.insert(key("claudeAgent", "original"));
@@ -117,6 +124,7 @@ fn Harness(harness: HarnessProps) -> impl IntoElement {
     props.traits = options.into();
     props.docked = harness.docked;
     props.handle = Some(handle);
+    props.search = Some(Rc::new(|_, _| Vec::new()));
     props.on_refresh = Some(Rc::new(move || refreshes.update(|n| *n += 1)));
     props.trigger_label = Some("Choose model".into()).into();
     props.on_toggle_favorite = Some(Rc::new(move |model| {
@@ -160,6 +168,10 @@ fn Harness(harness: HarnessProps) -> impl IntoElement {
         .w_full()
         .h_full()
         .child(provider_model_picker(props))
+        .child(t3_ui::keys::bindings::bindings_host(keys))
+        .child(text(move || {
+            format!("Shortcut presses {}", shortcuts.get())
+        }))
         .child(text(move || format!("Picks: {}", picks.get())))
         .child(text(move || format!("Refreshes: {}", refreshes.get())))
         .child(text(move || {
@@ -335,4 +347,20 @@ fn external_open_refreshes_once_and_favorites_can_be_added_and_removed_without_p
     app.wait_for("No favorites yet").expect("empty favorites");
     assert!(app.screen().shows("Picks: 0"));
     assert!(app.screen().shows("Refreshes: 1"));
+}
+
+#[test]
+fn editable_focus_model_search() {
+    let _fixture = super::sh_keys::NSH_FIXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut app = start(DESKTOP, false, false);
+    app.press_key("x").expect("unfocused shortcut");
+    app.wait_for("Shortcut presses 1")
+        .expect("shortcut fired outside picker");
+    app.press("role:button[Choose model]").expect("open picker");
+    let search = "label:Search models...";
+    app.wait_for(search).expect("search input");
+    super::sh_keys::expect_editable_focus_text(&mut app, search);
+    assert!(app.shows("Shortcut presses 1"));
 }

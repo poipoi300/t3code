@@ -506,6 +506,13 @@ pub fn autocomplete_input(state: ComboboxState, options: InputOptions) -> impl I
     combobox_input(state, options)
 }
 
+fn end_control(state: ComboboxState, clear: bool) -> nsh_core::element::View {
+    view()
+        .role(AccessibilityRole::Button)
+        .focusable(!clear)
+        .disabled(state.disabled)
+}
+
 fn end_button(state: ComboboxState, small: bool, clear: bool) -> impl IntoElement {
     end_button_with_transition(state, small, clear, false)
 }
@@ -516,9 +523,7 @@ fn end_button_with_transition(
     clear: bool,
     standalone: bool,
 ) -> impl IntoElement {
-    // Styling a Slot to override Button focusability creates a zero-height containing block.
-    // Keep the native button as the positioned root; this NSH pin cannot remove its Tab stop.
-    nsh_base::button().disabled(state.disabled)
+    end_control(state, clear)
         .inline_style(move || {
             use nsh_core::{PropertyValue, StyleKey, TransitionProps};
             let style = nsh_core::element::Style::default();
@@ -527,7 +532,7 @@ fn end_button_with_transition(
                 if reduce_motion() { 0 } else { TransitionProps::COLORS | TransitionProps::SHADOW | TransitionProps::OPACITY }
             ))) } else { style }
         })
-        .accessibility_label(move || Some(if clear { t("Clear") } else { t("Show suggestions") }.into()))
+        .label(move || if clear { t("Clear") } else { t("Show suggestions") })
         .app_class(tw(&cn([Some("-translate-y-1/2 absolute top-1/2 inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md border border-transparent opacity-80 outline-none hover:opacity-100 sm:size-7"),
             Some(if state.options.mode == Mode::Autocomplete { "transition-colors" } else { "transition-opacity" }),
             Some(if small { "end-0" } else { "end-0.5" })])))
@@ -559,9 +564,8 @@ pub fn combobox_trigger(
 }
 
 pub fn combobox_clear(state: ComboboxState, children: impl IntoElement) -> impl IntoElement {
-    nsh_base::button()
-        .disabled(state.disabled)
-        .accessibility_label(move || Some(t("Clear").into()))
+    end_control(state, true)
+        .label(move || t("Clear"))
         .on_press(move || state.clear())
         .child(children)
 }

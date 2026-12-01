@@ -759,7 +759,7 @@ fn provider_status(provider: &PickerProvider) -> String {
 /// Port of ModelPickerContent.tsx ModelPickerList; NSH owns virtual row recycling.
 fn model_picker_list(props: Rc<PickerProps>, state: PickerState) -> impl IntoElement {
     let query_props = props.clone();
-    let search = nsh_base::input()
+    let search = crate::ui::input::editable_input()
         .label(t("Search models..."))
         .placeholder(t("Search models..."))
         .value(move || state.query.get())

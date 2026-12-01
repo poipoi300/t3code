@@ -217,21 +217,34 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         hold_setup: props.hold_setup,
         files: props.files.then(staging),
     })));
+    let keys = t3_ui::keys::bindings::Keybindings::attach(
+        t3_client::ClientStore::default(),
+        signal(Vec::new()),
+        signal(None),
+    );
+    provide_context(keys);
+    let shortcuts = super::sh_keys::register_editable_focus_probe(keys);
     // The sized wrapper keeps the screen's full height; the provider itself is only a fragment.
-    view()
-        .w_full()
-        .h_full()
-        .child(t3_ui::ui::toast::toast_provider(
-            view()
-                .w_full()
-                .h_full()
-                .child(new_thread::screen(Some("saved")))
-                .child(text(move || format!("Submission calls: {}", calls.get())))
-                .child(text(move || {
-                    format!("Setup requests: {}", setup_requests.get())
-                })),
-            t3_ui::ui::toast::Position::TopRight,
-        ))
+    t3_ui::keys::bindings::keyboard_events(
+        keys,
+        view()
+            .w_full()
+            .h_full()
+            .child(t3_ui::ui::toast::toast_provider(
+                view()
+                    .w_full()
+                    .h_full()
+                    .child(new_thread::screen(Some("saved")))
+                    .child(text(move || format!("Submission calls: {}", calls.get())))
+                    .child(text(move || {
+                        format!("Setup requests: {}", setup_requests.get())
+                    }))
+                    .child(text(move || {
+                        format!("Shortcut presses {}", shortcuts.get())
+                    })),
+                t3_ui::ui::toast::Position::TopRight,
+            )),
+    )
 }
 
 fn start(window: (f32, f32), denied: bool) -> Headless {
@@ -246,6 +259,26 @@ fn start(window: (f32, f32), denied: bool) -> Headless {
         }))
     })
     .expect("draft harness")
+}
+
+#[test]
+fn editable_focus_new_thread_prompt() {
+    let _fixture = super::sh_keys::NSH_FIXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut app = start(DESKTOP, false);
+    app.wait_for("Shortcut presses 0").expect("fixture");
+    app.press_key("x").expect("unfocused shortcut");
+    app.wait_for("Shortcut presses 1")
+        .expect("shortcut fired outside editor");
+    app.type_text("id:composer-editor", "")
+        .expect("focus prompt");
+    app.press_keys(&["x", "z", "2"]).expect("type into prompt");
+    assert!(app.shows("Shortcut presses 1"));
+    assert_eq!(
+        app.screen().input_text("id:composer-editor"),
+        Ok(Some("xz2"))
+    );
 }
 
 #[test]

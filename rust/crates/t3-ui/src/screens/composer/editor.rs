@@ -1767,6 +1767,7 @@ fn composer_prompt_editor_tiptap_inner(
         .on_paste_files(on_paste_files);
     // NSH owns scrolling/wrapping; flow-root has no native meaning. Font fallbacks use tokens.
     view()
+        .element_ref(&crate::ui::input::editable_input_boundary())
         .app_class(move || {
             tw(&theme::cn([
                 Some("relative"),

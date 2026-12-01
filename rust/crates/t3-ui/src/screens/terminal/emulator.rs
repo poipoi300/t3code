@@ -133,6 +133,7 @@ pub fn terminal_surface(surface: TerminalSurface, label: String) -> impl IntoEle
     surface.0.borrow_mut().terminal = Some(terminal);
     let (input, grid) = (surface.clone(), surface);
     view()
+        .element_ref(&crate::ui::input::editable_input_boundary())
         .app_class(tw(
             "relative h-full w-full overflow-hidden bg-(--terminal-background)",
         ))

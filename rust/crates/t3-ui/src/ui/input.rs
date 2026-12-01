@@ -107,7 +107,7 @@ pub(crate) fn time_input() -> nsh_base::TimeFieldElement {
 }
 
 // Composite fields own their native input. The component root contains its focus.
-fn editable_input_boundary() -> ElementRef {
+pub(crate) fn editable_input_boundary() -> ElementRef {
     let boundary = element_ref();
     if let Some(keys) = use_context::<Keybindings>() {
         keys.context.focus_within(boundary, "editableFocus");
