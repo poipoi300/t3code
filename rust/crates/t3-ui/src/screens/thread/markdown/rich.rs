@@ -414,29 +414,37 @@ pub fn markdown_table_block_with_state(
     source: Memo<Rc<str>>,
     state: MarkdownTableState,
 ) -> impl IntoElement {
-    let parsed = computed(move || {
-        source.with(|source| {
-            nsh_base::text_view::Parser::new()
-                .markdown(source)
-                .blocks
-                .into_iter()
-                .find_map(|block| {
-                    if let Block::Table(table) = block {
-                        Some(table)
-                    } else {
-                        None
-                    }
-                })
+    let doc =
+        computed(move || source.with(|source| nsh_base::text_view::Parser::new().markdown(source)));
+    let table = computed(move || {
+        doc.with(|doc| {
+            doc.blocks.iter().find_map(|block| {
+                if let Block::Table(table) = block {
+                    Some(table.clone())
+                } else {
+                    None
+                }
+            })
         })
     });
-    view().child(when(
-        move || parsed.with(Option::is_some),
-        move || {
-            untracked(|| {
-                markdown_table_with_state(computed(move || parsed.get().unwrap_or_default()), state)
-            })
-        },
-    ))
+    view().child(dynamic(move || {
+        if table.with(Option::is_some) {
+            Some(untracked(|| {
+                markdown_table_with_state(computed(move || table.get().unwrap_or_default()), state)
+                    .into_element()
+            }))
+        } else if doc.with(|doc| !doc.blocks.is_empty()) {
+            Some(untracked(|| {
+                nsh_base::text_view()
+                    .document(move || Some(doc.get()))
+                    .classes(super::base::chat_markdown_classes())
+                    .selectable(true)
+                    .into_element()
+            }))
+        } else {
+            None
+        }
+    }))
 }
 
 fn table_grid(table: &Table) -> AnyElement {

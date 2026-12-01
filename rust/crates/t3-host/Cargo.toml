@@ -38,7 +38,7 @@ markdown = "1.0"
 html5ever = "0.27"
 # The guest page's own markdown reader: the guest media route allows only what that page shows.
 # The revision must stay `t3-ui`'s pin (a test checks it).
-nsh-base = { git = "https://github.com/poipoi300/nsh", rev = "5bdee1c715f2322a978dbb2f922d541172a4f43c", default-features = false }
+nsh-base = { git = "https://github.com/poipoi300/nsh", rev = "7517ff9203fd59dd4e59467407a1ef6b7d846ba4", default-features = false }
 tar = "0.4"
 flate2 = "1"
 serde_yaml_ng = "0.10"

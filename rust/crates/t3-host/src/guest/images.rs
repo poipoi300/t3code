@@ -42,15 +42,21 @@ pub(super) fn image_paths(text: &str, streaming: bool) -> Vec<String> {
     })
 }
 
+/// Limits mirroring `nsh-base`'s table bounds so `markdown::to_html_with_options`'s phantom
+/// `<td></td>` padding and `html5ever` cannot exhaust server memory on wide/tall GFM tables.
+const MAX_GFM_TABLE_COLUMNS: usize = 256;
+const MAX_GFM_TABLE_ROWS: usize = 2_000;
+const MAX_DOCUMENT_GFM_TABLE_CELLS: usize = 32_768;
+
 fn shown_paths(text: &str, streaming: bool) -> Vec<String> {
-    let mut paths = typescript_paths(text).unwrap_or_default();
-    if paths.is_empty() {
-        return paths;
-    }
     let drawn: HashSet<String> = page::image_sources(text, streaming)
         .iter()
         .filter_map(|source| image_destination_host_path(source))
         .collect();
+    if drawn.is_empty() {
+        return Vec::new();
+    }
+    let mut paths = typescript_paths(text).unwrap_or_default();
     paths.retain(|path| drawn.contains(path));
     paths
 }
@@ -59,6 +65,9 @@ fn shown_paths(text: &str, streaming: bool) -> Vec<String> {
 fn typescript_paths(text: &str) -> Option<Vec<String>> {
     // The HTML parser reads every line ending as a line feed.
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    if has_oversized_gfm_table(&text) {
+        return None;
+    }
     let html = to_html(&text, true)?;
     if differs_from_typescript(&text, &html) {
         return None;
@@ -70,6 +79,96 @@ fn typescript_paths(text: &str) -> Option<Vec<String>> {
             .filter_map(|source| image_destination_host_path(source))
             .collect(),
     )
+}
+
+/// Whether `text` contains a GFM table shape whose `columns × rows` cell padding in
+/// `markdown::to_html_with_options` would exceed the server memory/CPU budget.
+fn has_oversized_gfm_table(text: &str) -> bool {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut total_cells = 0usize;
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let Some(cols) = gfm_delimiter_columns(lines[idx]) else {
+            idx += 1;
+            continue;
+        };
+        if cols > MAX_GFM_TABLE_COLUMNS {
+            return true;
+        }
+        let body_rows = lines[idx + 1..]
+            .iter()
+            .take_while(|next| {
+                !strip_container_prefix(next)
+                    .trim_matches([' ', '\t'])
+                    .is_empty()
+            })
+            .count();
+        let rows = body_rows.saturating_add(1);
+        if rows > MAX_GFM_TABLE_ROWS {
+            return true;
+        }
+        total_cells = total_cells.saturating_add(cols.saturating_mul(rows));
+        if total_cells > MAX_DOCUMENT_GFM_TABLE_CELLS {
+            return true;
+        }
+        idx += body_rows + 1;
+    }
+    false
+}
+
+fn strip_container_prefix(mut line: &str) -> &str {
+    loop {
+        line = line.trim_start_matches([' ', '\t']);
+        if let Some(rest) = line.strip_prefix('>') {
+            line = rest;
+            continue;
+        }
+        let bytes = line.as_bytes();
+        if bytes.len() >= 2
+            && matches!(bytes[0], b'-' | b'*' | b'+')
+            && matches!(bytes[1], b' ' | b'\t')
+        {
+            line = &line[2..];
+            continue;
+        }
+        let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0
+            && digits <= 9
+            && bytes.get(digits).is_some_and(|&b| b == b'.' || b == b')')
+            && bytes
+                .get(digits + 1)
+                .is_some_and(|&b| b == b' ' || b == b'\t')
+        {
+            line = &line[digits + 2..];
+            continue;
+        }
+        return line;
+    }
+}
+
+fn gfm_delimiter_columns(line: &str) -> Option<usize> {
+    let trimmed = strip_container_prefix(line).trim_matches([' ', '\t']);
+    if !trimmed.contains('|')
+        || !trimmed.contains('-')
+        || !trimmed
+            .bytes()
+            .all(|b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t'))
+    {
+        return None;
+    }
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    let mut cols = 0usize;
+    for cell in inner.split('|') {
+        let cell = cell.trim_matches([' ', '\t']);
+        let cell = cell.strip_prefix(':').unwrap_or(cell);
+        let cell = cell.strip_suffix(':').unwrap_or(cell);
+        if cell.is_empty() || !cell.bytes().all(|b| b == b'-') {
+            return None;
+        }
+        cols += 1;
+    }
+    (cols >= 1).then_some(cols)
 }
 
 /// The same micromark rules as `remark-gfm`; raw HTML stays as written for the HTML parser when
@@ -728,6 +827,32 @@ mod tests {
         // Too long to read.
         let long = format!("{image}{}", "word ".repeat(30_000));
         assert!(image_paths(&long, false).is_empty());
+    }
+
+    #[test]
+    fn oversized_tables_do_not_exhaust_memory_and_keep_outside_images() {
+        // 48 KB HTML table with colspan=64 and empty rows (previously OOM-killed at 6 GB).
+        let html = format!(
+            "![ok](/work/ok.png)\n\n<table>\n<tr>{}</tr>\n{}</table>",
+            "<td colspan=64>x</td>".repeat(1_300),
+            "<tr></tr>\n".repeat(3_900),
+        );
+        assert_eq!(image_paths(&html, false), ["/work/ok.png"]);
+
+        // 24 KB and 96 KB GFM tables with wide headers and short body rows: the guest page reader
+        // degrades the table without OOM and keeps the outside image, while `image_paths` refuses
+        // the reply fail-closed before crates.io `markdown::to_html_with_options` can pad phantom
+        // `<td>` cells into O(columns × rows) memory.
+        for n in [4_000usize, 16_000usize] {
+            let gfm = format!(
+                "![ok](/work/ok.png)\n\n{}\n{}\n{}",
+                "|a".repeat(n),
+                "|-".repeat(n),
+                "b\n".repeat(n),
+            );
+            assert_eq!(page::image_sources(&gfm, false), ["/work/ok.png"]);
+            assert!(image_paths(&gfm, false).is_empty());
+        }
     }
 
     #[test]

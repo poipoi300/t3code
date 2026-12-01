@@ -171,6 +171,53 @@ fn hostile_setext_heading_non_parent_renders_without_panicking() {
 }
 
 #[test]
+fn round2_hostile_parser_panics_render_without_panicking() {
+    let cases = [
+        "[x](u (- \n))\n\nzq-after",
+        "![](a (a@.a\n))\n\nzq-after",
+        "![](a (\na@.a))\n\nzq-after",
+        "zq-after\n\n<![C&#;",
+        "zq-after\n\n<![CDATA\u{5e3}aaa&;",
+    ];
+    for hostile in cases {
+        render_in_timeline(hostile, "zq-after");
+        render_in_chat_markdown(hostile, "zq-after");
+    }
+}
+
+#[test]
+fn container_continuation_deep_html_and_oversized_tables_render_cleanly() {
+    // Regression check: `a\n> ---` renders a thematic break, not literal `---` text.
+    let quote_rule = Parser::new().markdown("a\n> ---");
+    assert!(!quote_rule.plain_text().contains("---"));
+    render_in_timeline("a\n> ---\n\nafter-rule", "after-rule");
+
+    // Deep HTML nesting past MAX_DEPTH flattens to visible text instead of deleting it.
+    let deep_html = format!(
+        "{}<p>visible words</p>{}",
+        "<div>".repeat(70),
+        "</div>".repeat(70)
+    );
+    render_in_timeline(&deep_html, "visible words");
+    render_in_chat_markdown(&deep_html, "visible words");
+
+    // Oversized GFM and HTML tables degrade without exhausting memory.
+    let gfm_wide = format!(
+        "{}\n{}\n{}",
+        "|a".repeat(2_000),
+        "|-".repeat(2_000),
+        "b\n".repeat(2_000)
+    );
+    render_in_timeline(&gfm_wide, "text:/a/");
+    let html_wide = format!(
+        "<table>\n<tr>{}</tr>\n{}</table>\n\nafter-table",
+        "<td colspan=64>cell</td>".repeat(500),
+        "<tr></tr>\n".repeat(1_500)
+    );
+    render_in_chat_markdown(&html_wide, "after-table");
+}
+
+#[test]
 fn deep_nesting_near_and_past_bound_renders_without_stack_overflow() {
     for (depth, marker) in [
         (32usize, "near32"),
@@ -205,9 +252,21 @@ fn generated_hostile_markdown_corpus_flattens_and_parses_without_panicking() {
         .stack_size(1024 * 1024)
         .spawn(|| {
             const TOKENS: &[&str] = &[
-                "\n", " ", "\t", ">", "> ", "-", "--", "---", "-|", "|", "|-", "<", "</", ">",
-                "<b>", "</b>", "<div>", "</div>", "*", "_", "`", "```", "~", "[", "]", "(", ")",
-                "![a](b)", "#", "##", "1. ", "- ", "+ ", "a", "e", "i", "x", "\\", ":", "=",
+                "\n", " ", "\t", ">", "> ", "-", "--", "---", "-|", "|", "|-", "<", "</", "<b>",
+                "</b>", "<div>", "</div>", "<![C", "<![CDATA", "&#;", "&;", "\u{5e3}", "*", "_",
+                "`", "```", "~", "[", "]", "(", ")", "![a](b)", "![](a (", "[x](u (", "a@.a", "#",
+                "##", "1. ", "- ", "+ ", "a", "e", "i", "x", "\\", ":", "=",
+            ];
+            // Structured bug-class seeds mutated alongside random tokens so this corpus
+            // exercises the exact crash families that fail on unpatched markdown-rs 1.0.0.
+            const SEEDS: &[&str] = &[
+                "a\n-|\n- <",
+                "i\n-\n--\ne\n-",
+                "[x](u (- \n))",
+                "![](a (a@.a\n))",
+                "![](a (\na@.a))",
+                "<![C&#;",
+                "<![CDATA\u{5e3}aaa&;",
             ];
             let mut state: u64 = 0x517c_c1b7_2722_0a95;
             let mut next = || {
@@ -221,12 +280,21 @@ fn generated_hostile_markdown_corpus_flattens_and_parses_without_panicking() {
             for case in 0..3_000usize {
                 let len = (next() as usize % 64) + 1;
                 let mut doc = String::with_capacity(len * 3);
-                if case % 50 == 0 {
-                    doc.push_str(&">".repeat(80 + (case % 200)));
-                }
-                for _ in 0..len {
-                    let tok = TOKENS[(next() as usize) % TOKENS.len()];
-                    doc.push_str(tok);
+                if let Some(seed) = SEEDS.get(case) {
+                    doc.push_str(seed);
+                } else if case % 200 == 0 {
+                    // Exceeds a 1 MiB stack on unpatched markdown-rs.
+                    doc.push_str(&">".repeat(12_000));
+                    doc.push_str("<b>x</b>");
+                } else {
+                    if case % 25 == 0 {
+                        doc.push_str(SEEDS[(next() as usize) % SEEDS.len()]);
+                        doc.push('\n');
+                    }
+                    for _ in 0..len {
+                        let tok = TOKENS[(next() as usize) % TOKENS.len()];
+                        doc.push_str(tok);
+                    }
                 }
                 let mut flattener = MessageFlattener::new("fuzz");
                 let _ = flattener.replace("fuzz", &doc);

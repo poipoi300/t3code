@@ -889,11 +889,28 @@ fn hostile_assistant_replies_render_without_crashing_the_guest_page() {
     probe.push(view_frame(&[]));
 
     let deep = format!("{}<b>deep-end</b>", ">".repeat(40_000));
+    let deep_html = format!(
+        "{}<p>visible words</p>{}",
+        "<div>".repeat(70),
+        "</div>".repeat(70)
+    );
+    let wide_table = format!(
+        "<table>\n<tr>{}</tr>\n{}</table>",
+        "<td colspan=64>cell</td>".repeat(500),
+        "<tr></tr>\n".repeat(1_500)
+    );
     let rows = [
         assistant_row("thread:shared", "h1", 1, "a\n-|\n- <"),
         assistant_row("thread:shared", "h2", 2, "i\n-\n--\ne\n-"),
         assistant_row("thread:shared", "h3", 3, &deep),
-        assistant_row("thread:shared", "h4", 4, "Guest still alive"),
+        assistant_row("thread:shared", "h4", 4, "[x](u (- \n))"),
+        assistant_row("thread:shared", "h5", 5, "![](a (a@.a\n))"),
+        assistant_row("thread:shared", "h6", 6, "![](a (\na@.a))"),
+        assistant_row("thread:shared", "h7", 7, "<![C&#;"),
+        assistant_row("thread:shared", "h8", 8, "<![CDATA\u{5e3}aaa&;"),
+        assistant_row("thread:shared", "h9", 9, &deep_html),
+        assistant_row("thread:shared", "h10", 10, &wide_table),
+        assistant_row("thread:shared", "h11", 11, "Guest still alive"),
     ];
     let turn_items: Vec<_> = rows.iter().map(|row| row["item"].clone()).collect();
     probe.push(json!({
@@ -923,6 +940,8 @@ fn hostile_assistant_replies_render_without_crashing_the_guest_page() {
             }
         }
     }));
+    app.wait_for("visible words")
+        .expect("guest page keeps deep HTML text");
     app.wait_for("Guest still alive")
         .expect("guest page renders hostile replies without crashing");
 }
