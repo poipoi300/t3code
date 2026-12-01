@@ -621,3 +621,68 @@ async fn a_forked_thread_serves_only_the_files_it_inherited() {
     refused(response, "unavailable", "sent after the fork point").await;
     h.finish().await;
 }
+
+#[tokio::test]
+async fn a_guest_cannot_load_an_image_its_page_does_not_draw() {
+    let h = harness(Arc::new(t3_cloud::SystemClock)).await;
+    let cookie = redeem(&h).await;
+    let host = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(host.path()).unwrap();
+    // `{}` is the image: in each, it stands in a comment, a `<select>` or markup the page hides.
+    let cases = [
+        // Raw text begins in one kind of tree and not the other, and stays open into the next block.
+        "<div><svg><style><b><textarea></style>\n\n<!-- </textarea><img src=\"{}\"> -->",
+        "<div><math><style><b><textarea></style>\n\n<!-- </textarea><img src=\"{}\"> -->",
+        "<div><svg>\n\n<style><b><textarea></style>\n\n<!-- </textarea><img src=\"{}\"> -->",
+        "<div><math>\n\n<style><b><textarea></style>\n\n<!-- </textarea><img src=\"{}\"> -->",
+        "<div><svg><style><b><textarea></style>\n\n<select></textarea><img src=\"{}\"></select>",
+        "<div><math><style><b><textarea></style>\n\n<select></textarea><img src=\"{}\"></select>",
+        "<div><select><style></select><textarea></style>\n\n<!-- </textarea><img src=\"{}\"> -->",
+        // TypeScript shows these; the Rust guest page does not.
+        "<img hidden src=\"{}\">",
+        "<audio><img src=\"{}\"></audio>",
+        "[![notes.md]({})](/work/notes.md)",
+    ];
+    let mut events = Vec::new();
+    let mut paths = Vec::new();
+    for (index, case) in cases.iter().enumerate() {
+        let path = dir.join(format!("hidden{index}.png"));
+        std::fs::write(&path, PNG).unwrap();
+        let path = path.to_string_lossy().into_owned();
+        events.push(reply(
+            SHARED,
+            &format!("reply{index}"),
+            index as u64 + 1,
+            &case.replace("{}", &path),
+        ));
+        paths.push(path);
+    }
+    let shown = dir.join("shown.png");
+    std::fs::write(&shown, PNG).unwrap();
+    let shown = shown.to_string_lossy().into_owned();
+    events.push(reply(
+        SHARED,
+        "shown",
+        cases.len() as u64 + 1,
+        &format!("<div><svg></svg></div>\n\n![shown]({shown})"),
+    ));
+    commit(&h, events).await;
+    let _stream = open_stream(&h, &h.id, &cookie).await;
+
+    served(
+        read(&h, "media", &h.id, &cookie, &shown).await,
+        "image/png",
+        None,
+        PNG,
+    )
+    .await;
+    for (case, path) in cases.iter().zip(&paths) {
+        refused(
+            read(&h, "media", &h.id, &cookie, path).await,
+            "unavailable",
+            case,
+        )
+        .await;
+    }
+    h.finish().await;
+}

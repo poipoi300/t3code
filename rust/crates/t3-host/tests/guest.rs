@@ -211,7 +211,7 @@ impl GuestContent for Host {
     ) -> Result<Option<(RenderAttachment, PathBuf)>> {
         Ok(None)
     }
-    fn host_image_paths(&self, markdown: &str) -> Vec<String> {
+    fn host_image_paths(&self, markdown: &str, _streaming: bool) -> Vec<String> {
         self.parses.fetch_add(1, Ordering::SeqCst);
         markdown
             .strip_prefix("![image](")

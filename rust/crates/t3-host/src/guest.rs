@@ -129,9 +129,10 @@ pub trait GuestContent: Send + Sync {
     ) -> GuestResult<Option<(RenderAttachment, PathBuf)>> {
         Ok(None)
     }
-    /// The host paths of the images a reply shows, markdown and HTML.
-    fn host_image_paths(&self, markdown: &str) -> Vec<String> {
-        images::image_paths(markdown)
+    /// The host paths of the images a reply shows, markdown and HTML; `streaming` while the reply
+    /// is still arriving.
+    fn host_image_paths(&self, markdown: &str, streaming: bool) -> Vec<String> {
+        images::image_paths(markdown, streaming)
     }
 }
 struct Session {
@@ -142,6 +143,8 @@ struct Session {
 struct Reply {
     key: String,
     text: String,
+    /// Still arriving: the page reads its open end differently.
+    streaming: bool,
     sources: OnceLock<Vec<String>>,
 }
 struct Sent {
@@ -431,7 +434,9 @@ impl GuestShareContent {
         let (sent, content) = (self.sent.clone(), self.content.clone());
         let (share, asked) = (context.share.clone(), named.to_owned());
         let visible = tokio::task::spawn_blocking(move || {
-            visible_image(&sent, &share, &asked, |text| content.host_image_paths(text))
+            visible_image(&sent, &share, &asked, |text, streaming| {
+                content.host_image_paths(text, streaming)
+            })
         })
         .await
         .map_err(|_| unavailable())?;
@@ -465,13 +470,13 @@ fn visible_image(
     sent: &SentReplies,
     share: &GuestShareId,
     named: &str,
-    parse: impl Fn(&str) -> Vec<String>,
+    parse: impl Fn(&str, bool) -> Vec<String>,
 ) -> bool {
     // Parsing is the slow part, so it runs on the replies' own handles, outside the lock.
     let shows = |reply: &Reply| {
         reply
             .sources
-            .get_or_init(|| parse(&reply.text))
+            .get_or_init(|| parse(&reply.text, reply.streaming))
             .iter()
             .any(|source| source == named)
     };
@@ -563,7 +568,7 @@ fn remember(sent: &SentReplies, share: &GuestShareId, item: &OrchestrationV2Turn
             return;
         };
         let key = format!("{}\0{}", thread.0, id.0);
-        let text = &item.text;
+        let (text, streaming) = (&item.text, item.streaming);
         let images = text.contains("![") || text.to_ascii_lowercase().contains("<img");
         let mut records = sent
             .lock()
@@ -575,7 +580,7 @@ fn remember(sent: &SentReplies, share: &GuestShareId, item: &OrchestrationV2Turn
             if record
                 .replies
                 .iter()
-                .any(|r| r.key == key && r.text == *text)
+                .any(|r| r.key == key && r.text == *text && r.streaming == streaming)
             {
                 return;
             }
@@ -583,6 +588,7 @@ fn remember(sent: &SentReplies, share: &GuestShareId, item: &OrchestrationV2Turn
             record.replies.push(Arc::new(Reply {
                 key,
                 text: text.clone(),
+                streaming,
                 sources: OnceLock::new(),
             }));
         } else if let Some(record) = records.iter_mut().find(|r| &r.share == share) {
@@ -708,10 +714,11 @@ mod tests {
             replies: vec![Arc::new(Reply {
                 key: "item".into(),
                 text: "![x](/host.png)".into(),
+                streaming: false,
                 sources: OnceLock::new(),
             })],
         }])));
-        assert!(visible_image(&sent, &share, "/host.png", |_| {
+        assert!(visible_image(&sent, &share, "/host.png", |_, _| {
             assert!(
                 sent.try_lock().is_ok(),
                 "parsing must not block unrelated shares"
@@ -724,11 +731,12 @@ mod tests {
             replies: vec![Arc::new(Reply {
                 key: "item".into(),
                 text: "![x](/host.png)".into(),
+                streaming: false,
                 sources: OnceLock::new(),
             })],
         }])));
         assert!(
-            !visible_image(&edited, &share, "/host.png", |_| {
+            !visible_image(&edited, &share, "/host.png", |_, _| {
                 edited
                     .try_lock()
                     .expect("parser must run outside the cache lock")[0]
@@ -765,6 +773,14 @@ mod tests {
         assert_eq!(reply().text, "![x](/host.png) more");
         assert_eq!(reply().sources.get(), None);
         assert_eq!(sent.lock().unwrap()[0].replies.len(), 1);
+        // The same words are read differently while they arrive and once they are finished.
+        let before = reply();
+        let mut other = assistant("![x](/host.png) more");
+        if let OrchestrationV2TurnItem::AssistantMessage(item) = &mut other {
+            item.streaming = !before.streaming;
+        }
+        remember(&sent, &share, &other);
+        assert_eq!(reply().streaming, !before.streaming);
     }
 
     #[test]
@@ -779,7 +795,7 @@ mod tests {
             let sent: SentReplies = Arc::new(Mutex::new(VecDeque::new()));
             remember(&sent, &share, &assistant("![x](/host.png)"));
             let parses = std::cell::Cell::new(0);
-            let visible = visible_image(&sent, &share, "/host.png", |text| {
+            let visible = visible_image(&sent, &share, "/host.png", |text, _| {
                 // The delta lands during the first parse.
                 if parses.replace(parses.get() + 1) == 0 {
                     remember(&sent, &share, &assistant(next));

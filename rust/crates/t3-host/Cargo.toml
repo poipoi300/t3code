@@ -36,6 +36,9 @@ regex = "1"
 t3-shared = { path = "../t3-shared" }
 markdown = "1.0"
 html5ever = "0.27"
+# The guest page's own markdown reader: the guest media route allows only what that page shows.
+# The revision must stay `t3-ui`'s pin (a test checks it).
+nsh-base = { git = "https://github.com/poipoi300/nsh", rev = "4e84d215f0f3341dfe92958fd4dbf553d4bc6ad8", default-features = false }
 tar = "0.4"
 flate2 = "1"
 serde_yaml_ng = "0.10"

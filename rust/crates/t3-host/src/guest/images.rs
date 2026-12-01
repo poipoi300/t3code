@@ -1,6 +1,9 @@
-//! The images a reply's markdown shows (`chatMarkdownImageSources`), as the host paths they name.
-//! The guest media route allows exactly these, so everything doubtful names no image: code, comments,
-//! plain links, raw-text and inert elements, and sources TypeScript's sanitizer would drop.
+//! The images a reply's markdown shows, as the host paths they name. The guest media route allows
+//! exactly these: what TypeScript's `chatMarkdownImageSources` names and the Rust guest page also
+//! draws ([`page`]), so everything doubtful names no image: code, comments, plain links, hidden,
+//! raw-text and inert elements, and sources TypeScript's sanitizer would drop.
+
+mod page;
 
 use std::{
     borrow::Cow,
@@ -11,10 +14,6 @@ use html5ever::{
     Attribute, ExpandedName, LocalName, ParseOpts, QualName, local_name, namespace_url, ns,
     parse_fragment,
     tendril::{StrTendril, TendrilSink},
-    tokenizer::{
-        BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
-        states::RawKind,
-    },
     tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeBuilderOpts, TreeSink},
 };
 use t3_shared::markdown_destination::{image_destination_host_path, safe_decode_uri_component};
@@ -25,7 +24,9 @@ const MAX_REPLY_BYTES: usize = 128 * 1024;
 /// size is reserved; only what a reply uses is committed.
 const PARSE_STACK_BYTES: usize = 256 * 1024 * 1024;
 
-pub(super) fn image_paths(text: &str) -> Vec<String> {
+/// The host paths of the images the reply `text` shows; `streaming` while it is still arriving, as
+/// the page reads it then.
+pub(super) fn image_paths(text: &str, streaming: bool) -> Vec<String> {
     if text.len() > MAX_REPLY_BYTES {
         return Vec::new();
     }
@@ -34,32 +35,61 @@ pub(super) fn image_paths(text: &str) -> Vec<String> {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(PARSE_STACK_BYTES)
-            .spawn_scoped(scope, || shown_paths(text))
+            .spawn_scoped(scope, || shown_paths(text, streaming))
             .ok()
             .and_then(|reader| reader.join().ok())
             .unwrap_or_default()
     })
 }
 
-fn shown_paths(text: &str) -> Vec<String> {
-    if differs_from_typescript(text) {
-        return Vec::new();
+fn shown_paths(text: &str, streaming: bool) -> Vec<String> {
+    let mut paths = typescript_paths(text).unwrap_or_default();
+    if paths.is_empty() {
+        return paths;
     }
-    // The same micromark rules as `remark-gfm`; raw HTML stays for the HTML parser below.
+    let drawn: HashSet<String> = page::image_sources(text, streaming)
+        .iter()
+        .filter_map(|source| image_destination_host_path(source))
+        .collect();
+    paths.retain(|path| drawn.contains(path));
+    paths
+}
+
+/// `chatMarkdownImageSources`, as host paths; `None` where it cannot be copied.
+fn typescript_paths(text: &str) -> Option<Vec<String>> {
+    // The HTML parser reads every line ending as a line feed.
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let html = to_html(&text, true)?;
+    if differs_from_typescript(&text, &html) {
+        return None;
+    }
+    let sources = parse(html).image_sources();
+    Some(
+        sources
+            .iter()
+            .filter_map(|source| image_destination_host_path(source))
+            .collect(),
+    )
+}
+
+/// The same micromark rules as `remark-gfm`; raw HTML stays as written for the HTML parser when
+/// `raw`, and is escaped into text otherwise.
+fn to_html(text: &str, raw: bool) -> Option<String> {
     let options = markdown::Options {
         parse: markdown::ParseOptions::gfm(),
         compile: markdown::CompileOptions {
-            allow_dangerous_html: true,
+            allow_dangerous_html: raw,
             // The sanitizer's own protocol list is applied per source below.
             allow_dangerous_protocol: true,
             ..markdown::CompileOptions::default()
         },
     };
-    let Ok(html) = markdown::to_html_with_options(text, &options) else {
-        return Vec::new();
-    };
-    // An HTML parser's own tree, set up as `rehype-raw` sets up parse5: a fragment in a
-    // `<template>` context with scripting off.
+    markdown::to_html_with_options(text, &options).ok()
+}
+
+/// An HTML parser's own tree, set up as `rehype-raw` sets up parse5: a fragment in a `<template>`
+/// context with scripting off.
+fn parse(html: String) -> Tree {
     let options = ParseOpts {
         tree_builder: TreeBuilderOpts {
             scripting_enabled: false,
@@ -68,22 +98,18 @@ fn shown_paths(text: &str) -> Vec<String> {
         ..ParseOpts::default()
     };
     let context = QualName::new(None, ns!(html), local_name!("template"));
-    parse_fragment(Tree::new(), options, context, Vec::new())
-        .one(html)
-        .image_sources()
-        .iter()
-        .filter_map(|source| image_destination_host_path(source))
-        .collect()
+    parse_fragment(Tree::new(), options, context, Vec::new()).one(html)
 }
 
 /// Whether one string of HTML cannot be trusted to show what TypeScript's tree shows, so the
 /// reply names no image:
 ///
 /// - `rehype-raw` hands parse5 the reply node by node, resetting and stalling its tokenizer
-///   between them. Raw HTML that stops inside a comment, a tag or a raw-text element, or that
-///   writes a `<!` declaration, with more of the reply after it, cannot be copied.
+///   between them. Raw HTML that leaves the HTML parser inside a comment, a tag, a raw-text
+///   element or foreign content, or that writes a `<!` declaration, with more of the reply after
+///   it, cannot be copied.
 /// - A footnote only footnotes refer to is not rendered, but this markdown parser renders it.
-fn differs_from_typescript(text: &str) -> bool {
+fn differs_from_typescript(text: &str, html: &str) -> bool {
     use markdown::mdast::Node;
     if !text.contains('<') && !text.contains("[^") {
         return false;
@@ -131,63 +157,107 @@ fn differs_from_typescript(text: &str) -> bool {
     {
         return true;
     }
-    // A footnote's content moves to the end, so any of the reply may follow.
-    let followed = if footnotes.is_empty() {
-        leaves.len().saturating_sub(1)
-    } else {
-        leaves.len()
+    let chunks: Vec<&str> = leaves
+        .iter()
+        .filter_map(|leaf| match leaf {
+            Node::Html(html) => Some(html.value.trim_start()),
+            _ => None,
+        })
+        .collect();
+    // Left open at the very end of the reply, HTML hides nothing. A footnote's content moves to
+    // the end, so with one any of the reply may follow.
+    let ends_open = footnotes.is_empty() && matches!(leaves.last(), Some(Node::Html(_)));
+    let followed = &chunks[..chunks.len() - usize::from(ends_open)];
+    if followed.is_empty() {
+        return false;
+    }
+    if followed
+        .iter()
+        .any(|chunk| chunk.matches("<!").count() != chunk.matches("<!--").count())
+    {
+        return true;
+    }
+    let Some(mut ends) =
+        to_html(text, false).and_then(|escaped| chunk_ends(html, &escaped, &chunks))
+    else {
+        return true;
     };
-    leaves[..followed].iter().any(|leaf| match leaf {
-        // Read both ways: the tree builder does not switch to raw text everywhere.
-        Node::Html(html) => {
-            html.value.matches("<!").count() != html.value.matches("<!--").count()
-                || !closes(&html.value, true)
-                || !closes(&html.value, false)
-        }
-        _ => false,
-    })
+    if ends_open {
+        ends.pop();
+    }
+    !all_closed(text, html, &ends)
 }
 
-/// Whether a tag written after `html` is still read as a tag.
-fn closes(html: &str, raw_text: bool) -> bool {
-    const MARK: &str = "t3-end";
-    struct Marks {
-        raw_text: bool,
-        seen: usize,
+/// Where each raw HTML chunk of `html` ends, found against the same reply with its raw HTML
+/// escaped: the two differ only there. `None` if a difference is none of `chunks`, which are in
+/// the order the reply writes them.
+fn chunk_ends(html: &str, escaped: &str, chunks: &[&str]) -> Option<Vec<usize>> {
+    fn escape(chunk: &str) -> String {
+        chunk
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
     }
-    impl TokenSink for Marks {
-        type Handle = ();
-        fn process_token(&mut self, token: Token, _line: u64) -> TokenSinkResult<()> {
-            let Token::TagToken(tag) = token else {
-                return TokenSinkResult::Continue;
-            };
-            if tag.kind != TagKind::StartTag {
-                return TokenSinkResult::Continue;
-            }
-            self.seen += usize::from(&*tag.name == MARK);
-            match &*tag.name {
-                _ if !self.raw_text => TokenSinkResult::Continue,
-                "script" => TokenSinkResult::RawData(RawKind::ScriptData),
-                "style" | "iframe" | "xmp" | "noembed" | "noframes" => {
-                    TokenSinkResult::RawData(RawKind::Rawtext)
-                }
-                "textarea" | "title" => TokenSinkResult::RawData(RawKind::Rcdata),
-                "plaintext" => TokenSinkResult::Plaintext,
-                _ => TokenSinkResult::Continue,
-            }
+    let known: HashSet<&str> = chunks.iter().copied().filter(|c| !c.is_empty()).collect();
+    let mut lengths: Vec<usize> = known.iter().map(|chunk| chunk.len()).collect();
+    lengths.sort_unstable_by(|a, b| b.cmp(a));
+    lengths.dedup();
+    let (mut at, mut escaped_at, mut next) = (0, 0, 0);
+    let mut ends = Vec::new();
+    loop {
+        let same = html.as_bytes()[at..]
+            .iter()
+            .zip(&escaped.as_bytes()[escaped_at..])
+            .take_while(|(a, b)| a == b)
+            .count();
+        at += same;
+        escaped_at += same;
+        if at == html.len() && escaped_at == escaped.len() {
+            return Some(ends);
         }
+        let rest = html.as_bytes().get(at..)?;
+        let escaped_rest = escaped.as_bytes().get(escaped_at..)?;
+        let here = |chunk: &str| {
+            let written = escape(chunk);
+            (!chunk.is_empty()
+                && rest.starts_with(chunk.as_bytes())
+                && escaped_rest.starts_with(written.as_bytes()))
+            .then_some((chunk.len(), written.len()))
+        };
+        // The reply's next chunk, else any: footnotes are moved to the end.
+        let (length, written) = chunks.get(next).and_then(|chunk| here(chunk)).or_else(|| {
+            lengths.iter().find_map(|&length| {
+                let chunk = std::str::from_utf8(rest.get(..length)?).ok()?;
+                known.contains(chunk).then(|| here(chunk))?
+            })
+        })?;
+        at += length;
+        escaped_at += written;
+        next += 1;
+        ends.push(at);
     }
-    let seen = |input: String| {
-        let mut queue = BufferQueue::default();
-        queue.push_back(StrTendril::from(input));
-        let marks = Marks { raw_text, seen: 0 };
-        let mut tokenizer = Tokenizer::new(marks, TokenizerOpts::default());
-        let _ = tokenizer.feed(&mut queue);
-        tokenizer.end();
-        tokenizer.sink.seen
-    };
-    // Counted against `html` alone, which may write the mark itself.
-    seen(format!("{html}<{MARK}>")) > seen(html.to_owned())
+}
+
+/// Whether an element written at each of `ends` is read as an HTML element outside foreign
+/// content: the tree builder was then not left inside a comment, a tag, a raw-text element, a
+/// `<select>` or `<svg>`/`<math>` there.
+fn all_closed(text: &str, html: &str, ends: &[usize]) -> bool {
+    // A name the reply does not write, so that only the marks themselves are counted.
+    let lower = text.to_ascii_lowercase();
+    let mut name = String::from("t3-end");
+    while lower.contains(&name) {
+        name.push('x');
+    }
+    let mut marked = String::new();
+    let mut from = 0;
+    for (index, &end) in ends.iter().enumerate() {
+        marked.push_str(&html[from..end]);
+        marked.push_str(&format!("<{name}-{index}></{name}-{index}>"));
+        from = end;
+    }
+    marked.push_str(&html[from..]);
+    parse(marked).html_elements_named(&format!("{name}-")) == ends.len()
 }
 
 const DOCUMENT: usize = 0;
@@ -286,6 +356,27 @@ impl Tree {
             }
         }
         variants
+    }
+
+    /// How many names starting with `prefix` stand as HTML elements outside foreign content.
+    fn html_elements_named(&self, prefix: &str) -> usize {
+        let mut found = HashSet::new();
+        // Not recursive, as below.
+        let mut pending = vec![DOCUMENT];
+        while let Some(node) = pending.pop() {
+            let node = &self.nodes[node];
+            if let Some(name) = &node.name {
+                if name.ns != ns!(html) {
+                    continue;
+                }
+                if name.local.starts_with(prefix) {
+                    found.insert(&name.local);
+                }
+            }
+            pending.extend(node.template_contents);
+            pending.extend(&node.children);
+        }
+        found.len()
     }
 
     /// The sources of every rendered image, in document order.
@@ -494,22 +585,118 @@ fn color_scheme(media: &str) -> Option<usize> {
 mod tests {
     use super::*;
 
+    /// Replies whose raw HTML ends differently for each part's tags than for the whole: the
+    /// image stands in a comment or a `<select>`, and no page shows it.
+    const RAW_STATE_CASES: &[&str] = &[
+        "<div><svg><style><b><textarea></style>\n\n<!-- </textarea><img src=\"/work/a.png\"> -->",
+        "<div><math><style><b><textarea></style>\n\n<!-- </textarea><img src=\"/work/a.png\"> -->",
+        "<div><svg>\n\n<style><b><textarea></style>\n\n<!-- </textarea><img src=\"/work/a.png\"> -->",
+        "<div><math>\n\n<style><b><textarea></style>\n\n<!-- </textarea><img src=\"/work/a.png\"> -->",
+        "<div><svg><style><b><textarea></style>\n\n<select></textarea><img src=\"/work/a.png\"></select>",
+        "<div><math><style><b><textarea></style>\n\n<select></textarea><img src=\"/work/a.png\"></select>",
+        "<div><select><style></select><textarea></style>\n\n<!-- </textarea><img src=\"/work/a.png\"> -->",
+    ];
+
+    #[test]
+    fn raw_html_that_swallows_the_next_block_names_no_image() {
+        for case in RAW_STATE_CASES {
+            assert_eq!(typescript_paths(case), None, "{case}");
+            for streaming in [false, true] {
+                assert!(image_paths(case, streaming).is_empty(), "{case}");
+            }
+        }
+        // A reply may write a mark's name itself: it does not stand in for the one swallowed.
+        let faked = "<div><t3-end-1></t3-end-1></div>\n\n<div><textarea>\n\n</textarea><img src=\"/work/a.png\">";
+        assert_eq!(typescript_paths(faked), None);
+        // HTML again inside foreign content is still inside it.
+        let foreign = "<div><svg><foreignObject>\n\n![a](/work/a.png)";
+        assert_eq!(typescript_paths(foreign), None);
+        // Raw HTML closed again hides nothing.
+        for closed in [
+            "<div><svg><style></style></svg></div>\n\n![a](/work/a.png)",
+            "<div><select><option>x</option></select></div>\n\n![a](/work/a.png)",
+            "<textarea></textarea>\n\n<title></title>\n\n<script></script>\n\n![a](/work/a.png)",
+            "<details>\r\n<summary>s</summary>\r\n\r\n![a](/work/a.png)\r\n\r\n</details>",
+        ] {
+            assert_eq!(image_paths(closed, false), ["/work/a.png"], "{closed}");
+        }
+    }
+
+    /// TypeScript shows these; the Rust guest page does not, so no guest may read them.
+    #[test]
+    fn an_image_the_guest_page_does_not_draw_names_no_path() {
+        for case in [
+            "<img src=\"/work/a.png\" hidden>",
+            "<img src=\"/work/a.png\" aria-hidden=\"true\">",
+            "<img src=\"/work/a.png\" style=\"display: none\">",
+            "<div hidden><img src=\"/work/a.png\"></div>",
+            "<audio><img src=\"/work/a.png\"></audio>",
+            "<video><img src=\"/work/a.png\"></video>",
+            "<code><img src=\"/work/a.png\"></code>",
+            "<kbd><img src=\"/work/a.png\"></kbd>",
+            "x <code>![a](/work/a.png)</code>",
+            "<pre><img src=\"/work/a.png\"></pre>",
+            "<noscript><img src=\"/work/a.png\"></noscript>",
+            "[![notes.md](/work/a.png)](/work/notes.md)",
+            "[![a](/work/a.png)](t3-thread://v1/thread)",
+            "[![a](/work/a.png)](https://app.t3.codes/threads/env/thread)",
+        ] {
+            assert!(image_paths(case, false).is_empty(), "{case}");
+        }
+        // A dark or light source is never loaded by the page, only the image itself.
+        let picture = "<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"/work/dark.png\"><img src=\"/work/light.png\"></picture>";
+        assert_eq!(
+            typescript_paths(picture).unwrap(),
+            ["/work/light.png", "/work/dark.png"]
+        );
+        assert_eq!(image_paths(picture, false), ["/work/light.png"]);
+        // An image in a link to a web page is drawn.
+        assert_eq!(
+            image_paths("[![a](/work/a.png)](https://example.com/x)", false),
+            ["/work/a.png"]
+        );
+    }
+
+    #[test]
+    fn a_streaming_reply_is_read_as_the_page_reads_it_while_it_arrives() {
+        // The page closes the code span the reply leaves open, so the image is code until the
+        // reply ends.
+        let open = "`code ![a](/work/a.png)";
+        assert_eq!(image_paths(open, false), ["/work/a.png"]);
+        assert!(image_paths(open, true).is_empty());
+    }
+
+    #[test]
+    fn the_reader_is_the_guest_page_s_own_revision() {
+        let pin = |manifest: &str| {
+            let line = manifest
+                .lines()
+                .find(|line| line.starts_with("nsh-base ="))
+                .expect("nsh-base");
+            let rev = line.split("rev = \"").nth(1).expect("rev");
+            rev.split('"').next().expect("rev").to_owned()
+        };
+        assert_eq!(
+            pin(include_str!("../../Cargo.toml")),
+            pin(include_str!("../../../t3-ui/Cargo.toml")),
+            "move both pins together"
+        );
+    }
+
     #[test]
     fn a_reply_the_parser_cannot_survive_names_no_image() {
         let image = "![a](/work/a.png)\n\n";
         // `markdown-rs` panics on these.
         for shape in ["a\n-|\n- <", "i\n-\n--\ne\n-"] {
-            assert!(
-                image_paths(&format!("{image}{shape}")).is_empty(),
-                "{shape:?}"
-            );
+            let text = format!("{image}{shape}");
+            assert!(image_paths(&text, false).is_empty(), "{shape:?}");
         }
         // Deeper than a worker's stack holds: still read.
         let deep = format!("{image}{}<b>x</b>", ">".repeat(20_000));
-        assert_eq!(image_paths(&deep), ["/work/a.png"]);
+        assert_eq!(image_paths(&deep, false), ["/work/a.png"]);
         // Too long to read.
         let long = format!("{image}{}", "word ".repeat(30_000));
-        assert!(image_paths(&long).is_empty());
+        assert!(image_paths(&long, false).is_empty());
     }
 
     #[test]
@@ -538,7 +725,7 @@ mod tests {
             ("![w](C:\\work\\a.png)", vec!["C:/work/a.png"]),
             (
                 "<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"/work/dark.png 2x\"><img src=\"/work/light.png\"></picture>",
-                vec!["/work/light.png", "/work/dark.png"],
+                vec!["/work/light.png"],
             ),
             // Nothing below shows an image.
             ("[a link](/work/linked.png)", vec![]),
@@ -590,14 +777,20 @@ mod tests {
             ),
             (
                 "<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"/work/one.png\"><source media=\"(prefers-color-scheme: dark)\" srcset=\"/work/two.png\"><img src=\"/work/shown.png\"></picture>",
-                vec!["/work/shown.png", "/work/one.png"],
+                vec!["/work/shown.png"],
             ),
             (
                 "<picture><img src=\"/work/light.png\"><source media=\"(prefers-color-scheme: dark)\" srcset=\"/work/dark.png\"></picture>",
-                vec!["/work/light.png", "/work/dark.png"],
+                vec!["/work/light.png"],
             ),
+            // The page shows this one, but each tag here is a part of the reply, and the first
+            // leaves the parser inside a `<select>`.
             (
                 "<select><input><img src=\"/work/after.png\"></select>",
+                vec![],
+            ),
+            (
+                "<div><select><input><img src=\"/work/after.png\"></select></div>",
                 vec!["/work/after.png"],
             ),
             // An authored variant takes the slot without being read.
@@ -615,7 +808,7 @@ mod tests {
             // Left open at the end of the reply, as while it streams, hides nothing earlier.
             ("![a](/work/a.png)\n\n<!-- unfinished", vec!["/work/a.png"]),
         ] {
-            assert_eq!(image_paths(markdown), paths, "{markdown}");
+            assert_eq!(image_paths(markdown, false), paths, "{markdown}");
         }
     }
 
@@ -750,6 +943,48 @@ mod tests {
         "`",
         "[^n]",
         "\n\n[^n]: ",
+        // Foreign content, selects, raw text and what breaks out of them.
+        "<svg><style>",
+        "<math><style>",
+        "<select><style>",
+        "<b><textarea></style>",
+        "</select><textarea></style>",
+        "<!-- </textarea>",
+        "</textarea><img src=\"/g/#.png\"> -->",
+        "<select></textarea>",
+        "<font color=x>",
+        "<br>",
+        "<foreignObject>",
+        "<mi>",
+        "<desc>",
+        "<annotation-xml encoding=text/html>",
+        "<script><!--",
+        "</title>\n\n",
+        "<svg/>",
+        "<keygen>",
+        "<optgroup>",
+        // What the guest page itself hides.
+        "<img hidden src=\"/g/#.png\">",
+        "<span hidden>",
+        "</span>",
+        "<code>",
+        "</code>",
+        "<audio>",
+        "<details>",
+        "<summary>",
+        "</details>",
+        "[",
+        "](/g/notes.md)",
+        "](https://example.com)",
+        "| a |\n|---|\n| ",
+        "**",
+        "*",
+        "$",
+        "\n---\n",
+        "\n- [ ] ",
+        "\r\n",
+        "&lt;",
+        "&",
     ];
 
     fn generated() -> Vec<String> {
@@ -778,6 +1013,7 @@ mod tests {
             .expect("repository root");
         let cases: Vec<String> = TREE_CASES
             .iter()
+            .chain(RAW_STATE_CASES)
             .map(|case| (*case).to_owned())
             .chain(generated())
             .collect();
@@ -796,20 +1032,15 @@ mod tests {
             serde_json::from_slice(&output.stdout).expect("oracle JSON");
         assert_eq!(expected.len(), cases.len());
         // Never an image TypeScript does not show, and the same images wherever the reply can be
-        // read as one string of HTML.
+        // read as one string of HTML. The guest media route then keeps only some of them.
         let mut compared = 0;
         let differences: Vec<_> = cases
             .iter()
             .zip(&expected)
-            .filter_map(|(case, expected)| Some((case, image_paths(case), expected.as_ref()?)))
-            .filter(|(case, actual, expected)| {
-                let refused = differs_from_typescript(case);
-                compared += usize::from(!refused);
-                if refused {
-                    !actual.is_empty()
-                } else {
-                    actual != *expected
-                }
+            .filter_map(|(case, expected)| Some((case, typescript_paths(case), expected.as_ref()?)))
+            .filter(|(_, actual, expected)| {
+                compared += usize::from(actual.is_some());
+                actual.as_ref().is_some_and(|actual| actual != *expected)
             })
             .collect();
         assert!(
@@ -820,7 +1051,7 @@ mod tests {
             &differences[..differences.len().min(12)]
         );
         // The refusal is the exception, so most replies are compared image for image.
-        assert!(compared > cases.len() * 7 / 10, "{compared}");
+        assert!(compared > cases.len() / 2, "{compared} of {}", cases.len());
     }
 
     const ORACLE: &str = r#"
