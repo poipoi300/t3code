@@ -102,7 +102,6 @@ async fn session(origin: &str, credential: &Value) -> (String, Value) {
 /// with the measured counts and remaining blockers in `briefs/server-unserved.md`.
 const UNSERVED: &[&str] = &[
     "orchestration.getNativeChildWork",
-    "provider.consumeResetCredit",
     "server.commitDesktopUpdate",
     "server.getStorageCleanupReport",
     "server.runStorageCleanup",

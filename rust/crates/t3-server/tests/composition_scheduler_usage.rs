@@ -1097,7 +1097,7 @@ async fn usage_rates_refresh_over_the_shared_transport_within_its_bounds() {
     assert_eq!(effects.requests(), [t3_usage::service::RATES_URL]);
     assert!(!server.unserved_methods.contains(&"server.refreshProviders"));
     assert!(
-        server
+        !server
             .unserved_methods
             .contains(&"provider.consumeResetCredit")
     );

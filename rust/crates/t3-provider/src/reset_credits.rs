@@ -5,20 +5,69 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
+    any::Any,
     collections::BTreeMap,
     future::Future,
     path::Path,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Mutex as StdMutex},
     time::Duration,
 };
 use t3_contracts::provider_usage_limits::{
     ProviderConsumeResetCreditOutcome as Outcome, ServerProviderResetCredits,
 };
-use tokio::sync::Mutex;
-type Account = Arc<Mutex<Option<String>>>;
+use tokio::sync::{Mutex, watch};
+
+const MAX_RESET_RESPONSE_BYTES: usize = 1024 * 1024;
+const MAX_RESET_JSON_DEPTH: usize = 32;
+const MAX_RESET_JSON_NODES: usize = 50_000;
+const MAX_GRANTS: usize = 256;
+const MAX_CLEARS: usize = 64;
+const MAX_ORG_LEN: usize = 128;
+
+type FlightResult = Result<Outcome, Arc<dyn Any + Send + Sync>>;
+struct AccountSlot {
+    pending: Mutex<Option<String>>,
+    in_flight: StdMutex<Option<watch::Receiver<Option<FlightResult>>>>,
+}
+impl Default for AccountSlot {
+    fn default() -> Self {
+        Self {
+            pending: Mutex::new(None),
+            in_flight: StdMutex::new(None),
+        }
+    }
+}
+struct FlightGuard {
+    slot: Arc<AccountSlot>,
+    tx: Option<watch::Sender<Option<FlightResult>>>,
+}
+impl FlightGuard {
+    fn finish(mut self, result: FlightResult) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
+        *self
+            .slot
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        if self.tx.take().is_some() {
+            *self
+                .slot
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ResetCreditCoordinator {
-    accounts: Mutex<BTreeMap<String, Account>>,
+    accounts: Mutex<BTreeMap<String, Arc<AccountSlot>>>,
 }
 impl ResetCreditCoordinator {
     pub fn shared() -> Arc<Self> {
@@ -33,24 +82,93 @@ impl ResetCreditCoordinator {
         settled: impl Fn(&E) -> bool,
     ) -> Result<Outcome, E>
     where
+        E: Clone + Send + Sync + 'static,
         F: FnOnce(String) -> Fut,
         Fut: Future<Output = Result<Outcome, E>>,
     {
-        let state = self
+        self.redeem_with_refresh(
+            account,
+            consume,
+            settled,
+            |outcome| async move { Ok(outcome) },
+        )
+        .await
+    }
+    /// Serializes redemptions per account, reuses the idempotency key on unsettled failures or
+    /// disconnects, and coalesces concurrent callers so two simultaneous presses spend at most one
+    /// credit. `after` runs inside the in-flight window after the idempotency key has been cleared.
+    pub async fn redeem_with_refresh<E, F, Fut, A, AFut>(
+        &self,
+        account: &str,
+        consume: F,
+        settled: impl Fn(&E) -> bool,
+        after: A,
+    ) -> Result<Outcome, E>
+    where
+        E: Clone + Send + Sync + 'static,
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = Result<Outcome, E>>,
+        A: FnOnce(Outcome) -> AFut,
+        AFut: Future<Output = Result<Outcome, E>>,
+    {
+        let slot = self
             .accounts
             .lock()
             .await
             .entry(account.into())
-            .or_insert_with(|| Arc::new(Mutex::new(None)))
+            .or_default()
             .clone();
-        let mut pending = state.lock().await;
+        let guard = loop {
+            let existing = {
+                let mut active = slot
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(rx) = active.as_ref() {
+                    Some(rx.clone())
+                } else {
+                    let (tx, rx) = watch::channel(None);
+                    *active = Some(rx);
+                    drop(active);
+                    break FlightGuard {
+                        slot: slot.clone(),
+                        tx: Some(tx),
+                    };
+                }
+            };
+            if let Some(mut rx) = existing
+                && let Ok(value) = rx.wait_for(Option::is_some).await
+                && let Some(result) = value.clone()
+            {
+                match result {
+                    Ok(Outcome::Reset) => return Ok(Outcome::AlreadyRedeemed),
+                    Ok(other) => return Ok(other),
+                    Err(error) => {
+                        if let Some(typed) = error.downcast_ref::<E>() {
+                            return Err(typed.clone());
+                        }
+                    }
+                }
+            }
+        };
+        let mut pending = slot.pending.lock().await;
         let key = pending
             .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
             .clone();
-        let result = consume(key).await;
-        if result.as_ref().err().is_none_or(settled) {
+        let consumed = consume(key).await;
+        if consumed.as_ref().err().is_none_or(&settled) {
             *pending = None;
         }
+        drop(pending);
+        let result = match consumed {
+            Ok(outcome) => after(outcome).await,
+            Err(error) => Err(error),
+        };
+        let shared = match &result {
+            Ok(outcome) => Ok(outcome.clone()),
+            Err(error) => Err(Arc::new(error.clone()) as Arc<dyn Any + Send + Sync>),
+        };
+        guard.finish(shared);
         result
     }
 }
@@ -112,9 +230,54 @@ fn kind(grant: &Value) -> &'static str {
         _ => "full",
     }
 }
+fn bounded_json(bytes: &[u8]) -> Option<Value> {
+    if bytes.is_empty() || bytes.len() > MAX_RESET_RESPONSE_BYTES {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut nodes = 0usize;
+    let mut in_string = false;
+    let mut escape = false;
+    for &byte in bytes {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if byte == b'\\' {
+                escape = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth = depth.saturating_add(1);
+                nodes = nodes.saturating_add(1);
+                if depth > MAX_RESET_JSON_DEPTH || nodes > MAX_RESET_JSON_NODES {
+                    return None;
+                }
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            b',' | b':' => {
+                nodes = nodes.saturating_add(1);
+                if nodes > MAX_RESET_JSON_NODES {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    serde_json::from_slice(bytes).ok()
+}
+
 pub fn claude_credits(block: &Value, now: i64) -> Option<ServerProviderResetCredits> {
     if block["eligible"] != true
         || block.get("grants").is_some_and(|v| !v.is_array())
+        || block
+            .get("grants")
+            .and_then(Value::as_array)
+            .is_some_and(|grants| grants.len() > MAX_GRANTS)
         || block
             .get("next_grant_id")
             .is_some_and(|v| !v.is_null() && !v.is_string())
@@ -131,7 +294,8 @@ pub fn claude_credits(block: &Value, now: i64) -> Option<ServerProviderResetCred
                 && ["paused", "usable_now", "gives_back_weekly"]
                     .iter()
                     .all(|k| g.get(*k).is_none_or(Value::is_boolean))
-                && g.get("clears").is_none_or(Value::is_array)
+                && g.get("clears")
+                    .is_none_or(|v| v.as_array().is_some_and(|a| a.len() <= MAX_CLEARS))
                 && g["paused"] != true
                 && g["usable_now"] == true
                 && match g.get("ends_at") {
@@ -236,7 +400,7 @@ impl ClaudeResetClient {
             let token = self.token(config).ok()??;
             let response = self
                 .http
-                .send(HttpRequest {
+                .raw(HttpRequest {
                     method: "GET",
                     url: "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1"
                         .into(),
@@ -248,7 +412,8 @@ impl ClaudeResetClient {
             if !(200..300).contains(&response.status) {
                 return None;
             }
-            claude_credits(&response.body.expose()["cedar_ember"], self.clock.now_ms())
+            let body = Sensitive::new(bounded_json(response.body.expose())?);
+            claude_credits(&body.expose()["cedar_ember"], self.clock.now_ms())
         };
         tokio::time::timeout(Duration::from_secs(10), work)
             .await
@@ -263,6 +428,18 @@ impl ClaudeResetClient {
         grant: &str,
         request: &str,
     ) -> Result<Outcome, ClaudeResetError> {
+        self.consume_for_org(config, account, version, grant, request, None)
+            .await
+    }
+    pub async fn consume_for_org(
+        &self,
+        config: &Path,
+        account: &Path,
+        version: &str,
+        grant: &str,
+        request: &str,
+        expected_org: Option<&str>,
+    ) -> Result<Outcome, ClaudeResetError> {
         if !GRANT.is_match(grant) || !REQUEST.is_match(request) {
             return Err(ClaudeResetError::MalformedCredit);
         }
@@ -274,8 +451,11 @@ impl ClaudeResetClient {
         let org = account["oauthAccount"]["organizationUuid"]
             .as_str()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && s.len() <= MAX_ORG_LEN && !s.chars().any(char::is_control))
             .ok_or(ClaudeResetError::SignedOut)?;
+        if expected_org.is_some_and(|expected| expected.trim() != org) {
+            return Err(ClaudeResetError::SignedOut);
+        }
         let mut url = url::Url::parse("https://api.anthropic.com")
             .map_err(|_| ClaudeResetError::RequestFailed)?;
         url.path_segments_mut()
@@ -288,7 +468,7 @@ impl ClaudeResetClient {
         );
         let response = tokio::time::timeout(
             Duration::from_secs(25),
-            self.http.send(HttpRequest {
+            self.http.raw(HttpRequest {
                 method: "POST",
                 url: url.into(),
                 headers,
@@ -307,7 +487,15 @@ impl ClaudeResetClient {
             200..300 => {}
             _ => return Err(ClaudeResetError::RequestFailed),
         }
-        match response.body.expose()["result"].as_str() {
+        let body = Sensitive::new(
+            bounded_json(response.body.expose()).ok_or(ClaudeResetError::RequestFailed)?,
+        );
+        match body
+            .expose()
+            .as_object()
+            .and_then(|o| o.get("result"))
+            .and_then(Value::as_str)
+        {
             Some("reset") => Ok(Outcome::Reset),
             Some("not_limited") => Ok(Outcome::NothingToReset),
             Some("already_used") => Ok(Outcome::AlreadyRedeemed),

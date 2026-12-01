@@ -628,6 +628,9 @@ impl ProviderInstanceService for ManagedProvider {
     fn instance_id(&self) -> &ProviderInstanceId {
         self.core.source.instance_id()
     }
+    async fn current_snapshot(&self) -> Option<ServerProvider> {
+        Some(self.core.current().await)
+    }
     fn subscribe_snapshots(&self) -> Option<watch::Receiver<Option<ServerProvider>>> {
         Some(self.core.changes.subscribe())
     }
@@ -664,7 +667,18 @@ impl ProviderInstanceService for ManagedProvider {
     async fn consume_reset_credit(
         &self,
         credit: Option<&str>,
-    ) -> ServiceResult<t3_contracts::provider_usage_limits::ProviderConsumeResetCreditOutcome> {
-        self.core.source.consume_reset_credit(credit).await
+    ) -> Result<
+        t3_contracts::provider_usage_limits::ProviderConsumeResetCreditOutcome,
+        crate::service::ResetCreditFailure,
+    > {
+        let outcome = self.core.source.consume_reset_credit(credit).await?;
+        if let Some(snapshot) = self.core.source.current_snapshot().await {
+            let generation = self.core.generation().await;
+            let _ = self
+                .core
+                .publish_snapshot(generation, snapshot, false)
+                .await;
+        }
+        Ok(outcome)
     }
 }

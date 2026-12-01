@@ -710,6 +710,9 @@ impl ProviderInstanceService for NativeProvider {
     fn instance_id(&self) -> &ProviderInstanceId {
         &self.spec.instance_id
     }
+    async fn current_snapshot(&self) -> Option<ServerProvider> {
+        self.machine.lock().await.clone()
+    }
     fn catalogs_per_cwd(&self) -> bool {
         true
     }
@@ -795,10 +798,16 @@ impl ProviderInstanceService for NativeProvider {
     async fn consume_reset_credit(
         &self,
         credit: Option<&str>,
-    ) -> ServiceResult<t3_contracts::provider_usage_limits::ProviderConsumeResetCreditOutcome> {
-        use t3_contracts::provider_usage_limits::ProviderConsumeResetCreditOutcome as Outcome;
+    ) -> Result<
+        t3_contracts::provider_usage_limits::ProviderConsumeResetCreditOutcome,
+        crate::service::ResetCreditFailure,
+    > {
+        use crate::service::ResetCreditFailure;
+        use t3_contracts::provider_usage_limits::{
+            ProviderConsumeResetCreditOutcome as Outcome, ServerProviderUsageUnavailableReason,
+        };
         if !self.spec.enabled {
-            return Err(ServiceError::Disabled);
+            return Err(ResetCreditFailure::Disabled);
         }
         let mut environment = self.spec.environment(
             &self.context.environment,
@@ -806,10 +815,39 @@ impl ProviderInstanceService for NativeProvider {
             self.context.platform,
         );
         let configured = self.spec.config["homePath"].as_str().unwrap_or_default();
-        let outcome = match self.spec.driver.0.as_str() {
+        let refresh = |outcome: Outcome,
+                       before: Option<t3_contracts::base_schemas::IsoDateTime>,
+                       refresh_failure: ResetCreditFailure| async move {
+            for attempt in 0..4 {
+                self.probe_cache.invalidate().await;
+                let snapshot = self
+                    .snapshot(None, true)
+                    .await
+                    .map_err(|_| refresh_failure)?;
+                let usage = snapshot.usage_limits.as_ref().and_then(Option::as_ref);
+                if outcome != Outcome::Reset
+                    || usage.is_some_and(|u| {
+                        Some(&u.checked_at) != before.as_ref()
+                            && u.unavailable
+                                .as_ref()
+                                .and_then(Option::as_ref)
+                                .is_none_or(|e| {
+                                    e.reason != ServerProviderUsageUnavailableReason::ProbeFailed
+                                })
+                    })
+                {
+                    return Ok(outcome);
+                }
+                if attempt < 3 {
+                    tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                }
+            }
+            Err(refresh_failure)
+        };
+        match self.spec.driver.0.as_str() {
             "codex" => {
                 if self.spec.config["setupMode"] == "managed" {
-                    return Err(ServiceError::Unsupported);
+                    return Err(ResetCreditFailure::Unsupported);
                 }
                 let layout = crate::environment::codex_home_layout(
                     configured,
@@ -842,16 +880,42 @@ impl ProviderInstanceService for NativeProvider {
                     include_status: true,
                     gateway_discovery_grace: Duration::ZERO,
                 };
+                let before = self
+                    .machine
+                    .lock()
+                    .await
+                    .as_ref()
+                    .and_then(|p| p.usage_limits.as_ref())
+                    .and_then(Option::as_ref)
+                    .map(|u| u.checked_at.clone());
                 self.reset_coordinator
-                    .redeem(
+                    .redeem_with_refresh(
                         &account.to_string_lossy(),
-                        |key| self.protocols.consume_codex_reset(launch, key),
+                        |key| async move {
+                            self.protocols
+                                .consume_codex_reset(launch, key)
+                                .await
+                                .map_err(|_| ResetCreditFailure::CodexFailed)
+                        },
                         |_| false,
+                        |outcome| refresh(outcome, before, ResetCreditFailure::CodexRefreshFailed),
                     )
-                    .await?
+                    .await
             }
             "claudeAgent" => {
-                let current = self.snapshot(None, false).await?;
+                let current = match self.machine.lock().await.clone() {
+                    Some(snapshot) => snapshot,
+                    None => self.snapshot(None, false).await.map_err(|_| {
+                        ResetCreditFailure::Claude(
+                            crate::reset_credits::ClaudeResetError::RequestFailed,
+                        )
+                    })?,
+                };
+                let before = current
+                    .usage_limits
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .map(|u| u.checked_at.clone());
                 let credits = current
                     .usage_limits
                     .as_ref()
@@ -882,7 +946,7 @@ impl ProviderInstanceService for NativeProvider {
                 let client = self
                     .reset_client
                     .as_ref()
-                    .ok_or(ServiceError::Unsupported)?;
+                    .ok_or(ResetCreditFailure::Unsupported)?;
                 let config = crate::environment::claude_home(
                     configured,
                     &environment,
@@ -898,42 +962,40 @@ impl ProviderInstanceService for NativeProvider {
                 } else {
                     self.context.home.join(".claude.json")
                 };
+                let expected_org = current
+                    .auth
+                    .workspace_id
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .map(|id| id.0.clone());
                 let account_key = config.to_string_lossy().into_owned();
                 self.reset_coordinator
-                    .redeem(
+                    .redeem_with_refresh(
                         &account_key,
                         |key| async move {
                             client
-                                .consume(&config, &account, &version.0, grant, &key)
+                                .consume_for_org(
+                                    &config,
+                                    &account,
+                                    &version.0,
+                                    grant,
+                                    &key,
+                                    expected_org.as_deref(),
+                                )
                                 .await
+                                .map_err(ResetCreditFailure::Claude)
                         },
-                        |error| error.settled(),
+                        |error| {
+                            matches!(
+                                error,
+                                ResetCreditFailure::Claude(claude) if claude.settled()
+                            )
+                        },
+                        |outcome| refresh(outcome, before, ResetCreditFailure::ClaudeRefreshFailed),
                     )
                     .await
-                    .map_err(crate::diagnostics::mapped(
-                        concat!(module_path!(), "::error"),
-                        ServiceError::Response,
-                    ))?
             }
-            _ => return Err(ServiceError::Unsupported),
-        };
-        let before = self
-            .machine
-            .lock()
-            .await
-            .as_ref()
-            .and_then(|p| p.usage_limits.as_ref())
-            .and_then(Option::as_ref)
-            .map(|u| u.checked_at.clone());
-        for attempt in 0..4 {
-            self.probe_cache.invalidate().await;
-            let snapshot = self.snapshot(None, true).await?;
-            let usage = snapshot.usage_limits.as_ref().and_then(Option::as_ref);
-            if outcome!=Outcome::Reset || usage.is_some_and(|u|Some(&u.checked_at)!=before.as_ref() && u.unavailable.as_ref().and_then(Option::as_ref).is_none_or(|e|e.reason!=t3_contracts::provider_usage_limits::ServerProviderUsageUnavailableReason::ProbeFailed)){return Ok(outcome);}
-            if attempt < 3 {
-                tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
-            }
+            _ => Err(ResetCreditFailure::Unsupported),
         }
-        Err(ServiceError::Response)
     }
 }

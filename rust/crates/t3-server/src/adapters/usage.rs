@@ -331,6 +331,61 @@ pub(super) mod provider_sources {
     }
     #[async_trait::async_trait]
     impl GlobalProviderSources for Sources {
+        async fn consume_reset_credit(
+            &self,
+            input: t3_contracts::provider_usage_limits::UsageLimitSourceConsumeResetCreditInput,
+        ) -> Result<t3_contracts::provider_usage_limits::ProviderConsumeResetCreditResult, String>
+        {
+            let settings = self
+                .settings
+                .snapshot()
+                .await
+                .map_err(|_| "Could not read hub settings.".to_owned())?;
+            let Some(source) = settings
+                .usage_limit_sources
+                .get(&input.source_id)
+                .filter(|s| s.enabled)
+                .cloned()
+            else {
+                return Err("The usage limit source is missing or disabled.".into());
+            };
+            let (management_key, key_is_reference) = match source.management_key {
+                SettingsSecretValue::Reference(reference) => {
+                    let resolved = self
+                        .secrets
+                        .read(&settings.secret_providers, &[reference], false)
+                        .await
+                        .into_iter()
+                        .next()
+                        .flatten()
+                        .unwrap_or_default();
+                    (resolved, true)
+                }
+                SettingsSecretValue::Literal(key) => (key, false),
+            };
+            let config = SourceConfig {
+                id: input.source_id.0.clone(),
+                label: source.label.flatten().map(|s| s.0).unwrap_or_default(),
+                url: source.url.0,
+                management_key,
+                key_is_reference,
+                enabled: true,
+            };
+            let now = crate::adapters::orchestration::iso_from_unix_millis(self.clock.now_ms());
+            self.snapshots
+                .consume_reset_credit(
+                    &[config],
+                    &input.source_id.0,
+                    &input.account_id.0,
+                    &input.credit_id.0,
+                    &now.0,
+                )
+                .await
+                .map_err(|error| match error {
+                    t3_usage::Error::Probe(detail) => detail,
+                    _ => "The hub management request failed.".into(),
+                })
+        }
         async fn refresh_usage(&self) -> ServiceResult<()> {
             let _guard = self.refresh_lock.lock().await;
             let (sources, providers) = self

@@ -1,8 +1,11 @@
 use crate::{Error, limits::LimitSourceProbe};
 use serde_json::json;
-use std::sync::Arc;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex as StdMutex},
+};
 use t3_contracts::provider_usage_limits::{
-    ProviderConsumeResetCreditResult, UsageLimitSourceSnapshot,
+    ProviderConsumeResetCreditOutcome, ProviderConsumeResetCreditResult, UsageLimitSourceSnapshot,
 };
 use tokio::sync::{Mutex, watch};
 
@@ -38,9 +41,43 @@ fn detail(error: Error) -> String {
     }
 }
 
+type InFlightResult = Result<ProviderConsumeResetCreditResult, String>;
+type InFlightMap =
+    Arc<StdMutex<BTreeMap<(String, String), watch::Receiver<Option<InFlightResult>>>>>;
+
+struct InFlightGuard {
+    map: InFlightMap,
+    key: (String, String),
+    tx: Option<watch::Sender<Option<InFlightResult>>>,
+}
+impl InFlightGuard {
+    fn finish(mut self, result: InFlightResult) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
+        let mut map = self
+            .map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.remove(&self.key);
+    }
+}
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.tx.take().is_some() {
+            let mut map = self
+                .map
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.remove(&self.key);
+        }
+    }
+}
+
 pub struct UsageLimitSources {
     probe: Arc<dyn LimitSourceProbe>,
     lock: Mutex<()>,
+    in_flight: InFlightMap,
     snapshots: watch::Sender<Vec<UsageLimitSourceSnapshot>>,
 }
 pub fn hub_pool_reset_at(
@@ -108,6 +145,7 @@ impl UsageLimitSources {
         Self {
             probe,
             lock: Mutex::new(()),
+            in_flight: Arc::new(StdMutex::new(BTreeMap::new())),
             snapshots,
         }
     }
@@ -194,6 +232,58 @@ impl UsageLimitSources {
         credit_id: &str,
         checked_at: &str,
     ) -> Result<ProviderConsumeResetCreditResult, Error> {
+        let key = (source_id.to_owned(), account_id.to_owned());
+        let guard = loop {
+            let existing = {
+                let mut map = self
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(rx) = map.get(&key) {
+                    Some(rx.clone())
+                } else {
+                    let (tx, rx) = watch::channel(None);
+                    map.insert(key.clone(), rx);
+                    drop(map);
+                    break InFlightGuard {
+                        map: self.in_flight.clone(),
+                        key,
+                        tx: Some(tx),
+                    };
+                }
+            };
+            if let Some(mut rx) = existing
+                && let Ok(value) = rx.wait_for(Option::is_some).await
+                && let Some(result) = value.clone()
+            {
+                return match result {
+                    Ok(mut ok) => {
+                        if ok.outcome == ProviderConsumeResetCreditOutcome::Reset {
+                            ok.outcome = ProviderConsumeResetCreditOutcome::AlreadyRedeemed;
+                        }
+                        Ok(ok)
+                    }
+                    Err(detail) => Err(Error::Probe(detail)),
+                };
+            }
+        };
+        let result = self
+            .consume_reset_credit_leader(configs, source_id, account_id, credit_id, checked_at)
+            .await;
+        guard.finish(result.as_ref().cloned().map_err(|error| match error {
+            Error::Probe(detail) => detail.clone(),
+            _ => "The hub management request failed.".into(),
+        }));
+        result
+    }
+    async fn consume_reset_credit_leader(
+        &self,
+        configs: &[SourceConfig],
+        source_id: &str,
+        account_id: &str,
+        credit_id: &str,
+        checked_at: &str,
+    ) -> Result<ProviderConsumeResetCreditResult, Error> {
         let _guard = self.lock.lock().await;
         let config = configs
             .iter()
@@ -201,6 +291,23 @@ impl UsageLimitSources {
             .ok_or_else(|| Error::Probe("The usage limit source is missing or disabled.".into()))?;
         if config.management_key.is_empty() {
             return Err(Error::Probe(config.missing_key().into()));
+        }
+        // Refuse a credit id known to belong to another account or source.
+        let current_snapshots = self.current();
+        let owned_by_target = current_snapshots
+            .iter()
+            .filter(|s| s.id.0 == source_id)
+            .flat_map(|s| s.accounts.iter())
+            .any(|a| a.id.0 == account_id && account_has_credit(a, credit_id));
+        let owned_by_other = current_snapshots.iter().any(|s| {
+            s.accounts.iter().any(|a| {
+                (s.id.0 != source_id || a.id.0 != account_id) && account_has_credit(a, credit_id)
+            })
+        });
+        if owned_by_other && !owned_by_target {
+            return Err(Error::Probe(
+                "That reset credit does not belong to this account.".into(),
+            ));
         }
         let result = tokio::time::timeout(
             HUB_CEILING,
@@ -211,18 +318,47 @@ impl UsageLimitSources {
         .map_err(|_| Error::Probe(STALLED.into()))?
         .map_err(|error| Error::Probe(detail(error)))?;
         let snapshot = self.read_source(config, checked_at).await?;
-        let next = self
-            .current()
+        let current = self.current();
+        let mut replaced = false;
+        let mut next: Vec<_> = current
             .into_iter()
             .map(|s| {
                 if s.id.0 == source_id {
+                    replaced = true;
                     snapshot.clone()
                 } else {
                     s
                 }
             })
             .collect();
+        if !replaced {
+            next.push(snapshot);
+        }
         self.publish(next);
         Ok(result)
     }
+}
+
+fn account_has_credit(
+    account: &t3_contracts::provider_usage_limits::UsageLimitSourceAccount,
+    credit_id: &str,
+) -> bool {
+    let Some(credits) = account
+        .usage_limits
+        .reset_credits
+        .as_ref()
+        .and_then(Option::as_ref)
+    else {
+        return false;
+    };
+    credits
+        .next_credit_id
+        .as_ref()
+        .and_then(Option::as_ref)
+        .is_some_and(|id| id.0 == credit_id)
+        || credits
+            .options
+            .as_ref()
+            .and_then(Option::as_ref)
+            .is_some_and(|options| options.iter().any(|o| o.credit_id.0 == credit_id))
 }

@@ -35,8 +35,7 @@ pub fn register_with(registry: &mut HandlerRegistry, domains: &Domains) -> crate
     #[cfg(feature = "providers")]
     if let Some(adapter) = domains.get::<crate::adapters::providers::ProvidersAdapter>() {
         register_status(registry, adapter.clone())?;
-        register_mutations(registry, adapter)?;
-        return registry.unimplemented::<WsProviderConsumeResetCreditRpc>();
+        return register_mutations(registry, adapter);
     }
     let _ = domains;
     registry.unimplemented::<WsProviderAuthSubscribeRpc>()?;
@@ -251,6 +250,39 @@ fn register_mutations(
         "remove-install",
         |a, ctx, input| a.remove_install(input)
     );
+    let a = adapter.clone();
+    registry.register::<WsProviderConsumeResetCreditRpc, _, _>(move |ctx, input| {
+        let a = a.clone();
+        async move {
+            if ctx.services.lifecycle.admit_command().is_err() {
+                use t3_contracts::provider_usage_limits::{
+                    ProviderConsumeResetCreditInput, UsageLimitSourceError,
+                    UsageLimitSourceErrorTag,
+                };
+                let error = match input {
+                    ProviderConsumeResetCreditInput::ProviderInstanceConsumeResetCreditInput(i) => {
+                        WsProviderConsumeResetCreditError::ProviderSetupError(
+                            crate::adapters::providers::setup_error(
+                                &i.instance_id,
+                                "consume-reset-credit",
+                                "The server is not accepting provider changes.",
+                            ),
+                        )
+                    }
+                    ProviderConsumeResetCreditInput::UsageLimitSourceConsumeResetCreditInput(_) => {
+                        WsProviderConsumeResetCreditError::UsageLimitSourceError(Box::new(
+                            UsageLimitSourceError {
+                                _tag: UsageLimitSourceErrorTag::Error,
+                                detail: "The server is not accepting provider changes.".into(),
+                            },
+                        ))
+                    }
+                };
+                return Err(Failure::Typed(error));
+            }
+            a.consume_reset_credit(input).await.map_err(Failure::Typed)
+        }
+    })?;
     let a = adapter.clone();
     registry.register::<WsServerUpdateProviderRpc,_,_>(move |ctx,input|{
         let a=a.clone();async move {

@@ -19,6 +19,9 @@ use t3_contracts::provider_usage_limits::{
 pub const HUB_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// The JSON node ceiling applied to every hub and relayed upstream answer.
 const MAX_JSON_NODES: usize = 2_000_000;
+/// Maximum byte length accepted for a hub or relayed JSON payload.
+const MAX_HUB_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CREDIT_ID_LEN: usize = 128;
 const CODEX_BASE: &str = "https://chatgpt.com/backend-api/wham";
 const GROK_USAGE_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
 const GROK_CLI_VERSION: &str = "1.0.77";
@@ -128,7 +131,7 @@ fn management_url(hub: &str, path: &str) -> Outcome<String> {
 }
 
 fn parse_json(bytes: &[u8]) -> Option<Value> {
-    crate::safety::json_shape_ok(bytes, MAX_JSON_NODES)
+    (bytes.len() <= MAX_HUB_RESPONSE_BYTES && crate::safety::json_shape_ok(bytes, MAX_JSON_NODES))
         .then(|| serde_json::from_slice(bytes).ok())
         .flatten()
 }
@@ -734,6 +737,12 @@ impl CliproxyApi {
         account_id: &str,
         credit_id: &str,
     ) -> Outcome<ProviderConsumeResetCreditResult> {
+        if credit_id.trim().is_empty()
+            || credit_id.len() > MAX_CREDIT_ID_LEN
+            || credit_id.chars().any(char::is_control)
+        {
+            return Err(Failure::Schema);
+        }
         let account = self
             .auth_files(hub)
             .await?

@@ -167,3 +167,207 @@ async fn claude_reset_client_uses_recorded_responses_explicit_files_and_private_
     );
     assert!(!format!("{:?}", calls[1]).contains("secret-claude-oauth"));
 }
+
+struct RawHttp {
+    calls: Mutex<Vec<HttpRequest>>,
+    replies: Mutex<VecDeque<RawHttpResponse>>,
+}
+#[async_trait]
+impl HttpTransport for RawHttp {
+    async fn send(&self, _request: HttpRequest) -> ServiceResult<HttpResponse> {
+        unreachable!("ClaudeResetClient uses raw()")
+    }
+    async fn raw(&self, request: HttpRequest) -> ServiceResult<RawHttpResponse> {
+        self.calls.lock().await.push(request);
+        Ok(self.replies.lock().await.pop_front().unwrap())
+    }
+}
+
+#[tokio::test]
+async fn refuses_hostile_oversized_deeply_nested_and_wrong_org_upstream_responses() {
+    let canary = "canary-secret-token-9f8e7d6c";
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join(".credentials.json"),
+        json!({"claudeAiOauth":{"accessToken":canary}}).to_string(),
+    )
+    .unwrap();
+    let account = directory.path().join(".claude.json");
+    std::fs::write(
+        &account,
+        json!({"oauthAccount":{"organizationUuid":"org-actual"}}).to_string(),
+    )
+    .unwrap();
+
+    // 1. Oversized (> 1 MiB) valid JSON body on read and consume.
+    let huge_read = format!(
+        r#"{{"cedar_ember":{{"eligible":true,"next_grant_id":"g-0","grants":[{{"id":"g-0","resets_left":1,"usable_now":true}}]}},"pad":"{}"}}"#,
+        "a".repeat((1024 * 1024) + 16)
+    )
+    .into_bytes();
+    let huge_consume = format!(
+        r#"{{"result":"reset","pad":"{}"}}"#,
+        "a".repeat((1024 * 1024) + 16)
+    )
+    .into_bytes();
+    // 2. Deeply nested JSON (> 32 levels).
+    let deep = format!("{}{}", "[".repeat(40), "]".repeat(40)).into_bytes();
+    // 3. Hostile malformed result echoing the secret canary.
+    let hostile = json!({"result": format!("unexpected-{canary}")})
+        .to_string()
+        .into_bytes();
+    // 4. Too many grants (> 256).
+    let many_grants = json!({
+        "cedar_ember": {
+            "eligible": true,
+            "next_grant_id": "g-0",
+            "grants": (0..300).map(|i| json!({"id": format!("g-{i}"), "resets_left": 1, "usable_now": true})).collect::<Vec<_>>()
+        }
+    })
+    .to_string()
+    .into_bytes();
+
+    let http = Arc::new(RawHttp {
+        calls: Mutex::new(vec![]),
+        replies: Mutex::new(
+            vec![
+                RawHttpResponse {
+                    status: 200,
+                    content_type: None,
+                    body: Sensitive::new(huge_read),
+                },
+                RawHttpResponse {
+                    status: 200,
+                    content_type: None,
+                    body: Sensitive::new(deep),
+                },
+                RawHttpResponse {
+                    status: 200,
+                    content_type: None,
+                    body: Sensitive::new(many_grants),
+                },
+                RawHttpResponse {
+                    status: 200,
+                    content_type: None,
+                    body: Sensitive::new(huge_consume),
+                },
+                RawHttpResponse {
+                    status: 200,
+                    content_type: None,
+                    body: Sensitive::new(hostile),
+                },
+            ]
+            .into(),
+        ),
+    });
+    let client = ClaudeResetClient {
+        http: http.clone(),
+        clock: Arc::new(Clock),
+        platform: Platform::Windows,
+    };
+
+    // Wrong-org check refuses BEFORE any HTTP call.
+    let err = client
+        .consume_for_org(
+            directory.path(),
+            &account,
+            "2.1.301",
+            "grant",
+            "req-1",
+            Some("org-other"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, ClaudeResetError::SignedOut);
+    assert!(http.calls.lock().await.is_empty());
+
+    // Oversized, deeply nested, and >256 grants on read all return None (refused).
+    assert!(client.read(directory.path(), "2.1.301").await.is_none());
+    assert!(client.read(directory.path(), "2.1.301").await.is_none());
+    assert!(client.read(directory.path(), "2.1.301").await.is_none());
+
+    // Oversized and hostile consume bodies return Unexpected and never leak the canary.
+    for _ in 0..2 {
+        let err = client
+            .consume_for_org(
+                directory.path(),
+                &account,
+                "2.1.301",
+                "grant",
+                "req-2",
+                Some("org-actual"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, ClaudeResetError::RequestFailed);
+        assert!(!format!("{err:?} {err}").contains(canary));
+    }
+    let secret_token = Sensitive::new(canary.to_owned());
+    assert!(!format!("{secret_token:?} {secret_token}").contains(canary));
+    for call in http.calls.lock().await.iter() {
+        assert!(!format!("{call:?}").contains(canary));
+        assert!(!format!("{:?}", call.headers["authorization"]).contains(canary));
+    }
+}
+
+#[tokio::test]
+async fn concurrent_redeem_with_refresh_spends_at_most_one_credit() {
+    let coordinator = Arc::new(ResetCreditCoordinator::default());
+    let spends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+
+    let first = tokio::spawn({
+        let coordinator = coordinator.clone();
+        let spends = spends.clone();
+        let started = started.clone();
+        let release = release.clone();
+        async move {
+            coordinator
+                .redeem_with_refresh(
+                    "acct-1",
+                    |_key| {
+                        let spends = spends.clone();
+                        let started = started.clone();
+                        let release = release.clone();
+                        async move {
+                            spends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            started.notify_one();
+                            release.notified().await;
+                            Ok::<Outcome, ClaudeResetError>(Outcome::Reset)
+                        }
+                    },
+                    ClaudeResetError::settled,
+                    |outcome| async move { Ok::<Outcome, ClaudeResetError>(outcome) },
+                )
+                .await
+        }
+    });
+    started.notified().await;
+    let second = tokio::spawn({
+        let coordinator = coordinator.clone();
+        let spends = spends.clone();
+        async move {
+            coordinator
+                .redeem_with_refresh(
+                    "acct-1",
+                    |_key| {
+                        let spends = spends.clone();
+                        async move {
+                            spends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            Ok::<Outcome, ClaudeResetError>(Outcome::Reset)
+                        }
+                    },
+                    ClaudeResetError::settled,
+                    |outcome| async move { Ok::<Outcome, ClaudeResetError>(outcome) },
+                )
+                .await
+        }
+    });
+    tokio::task::yield_now().await;
+    release.notify_one();
+    let (r1, r2) = tokio::join!(first, second);
+    assert_eq!(r1.unwrap().unwrap(), Outcome::Reset);
+    assert_eq!(r2.unwrap().unwrap(), Outcome::AlreadyRedeemed);
+    assert_eq!(spends.load(std::sync::atomic::Ordering::Relaxed), 1);
+}

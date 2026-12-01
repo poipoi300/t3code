@@ -29,11 +29,45 @@ impl RefreshProvidersError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ResetCreditFailure {
+    #[error("This provider does not bank reset credits.")]
+    Unsupported,
+    #[error("This provider is disabled.")]
+    Disabled,
+    #[error("Provider instance not found.")]
+    NotFound,
+    #[error(transparent)]
+    Claude(#[from] crate::reset_credits::ClaudeResetError),
+    #[error("Codex could not redeem the reset credit.")]
+    CodexFailed,
+    #[error(
+        "The reset was applied, but Claude could not confirm the new limits. Refresh to check."
+    )]
+    ClaudeRefreshFailed,
+    #[error("The reset was applied, but Codex could not confirm the new limits. Refresh to check.")]
+    CodexRefreshFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConsumeResetCreditError {
+    #[error("{detail}")]
+    Instance {
+        instance_id: ProviderInstanceId,
+        detail: String,
+    },
+    #[error("{detail}")]
+    Source { detail: String },
+}
+
 #[async_trait]
 pub trait ProviderInstanceService: Send + Sync {
     fn instance_id(&self) -> &ProviderInstanceId;
     fn owns_usage_state(&self) -> bool {
         false
+    }
+    async fn current_snapshot(&self) -> Option<ServerProvider> {
+        None
     }
     async fn configure_update_checks(&self, _enabled: bool) -> ServiceResult<bool> {
         Ok(false)
@@ -81,8 +115,11 @@ pub trait ProviderInstanceService: Send + Sync {
     async fn consume_reset_credit(
         &self,
         _credit: Option<&str>,
-    ) -> ServiceResult<t3_contracts::provider_usage_limits::ProviderConsumeResetCreditOutcome> {
-        Err(ServiceError::Unsupported)
+    ) -> Result<
+        t3_contracts::provider_usage_limits::ProviderConsumeResetCreditOutcome,
+        ResetCreditFailure,
+    > {
+        Err(ResetCreditFailure::Unsupported)
     }
 }
 #[async_trait]
@@ -90,8 +127,8 @@ pub trait GlobalProviderSources: Send + Sync {
     async fn consume_reset_credit(
         &self,
         _input: t3_contracts::provider_usage_limits::UsageLimitSourceConsumeResetCreditInput,
-    ) -> ServiceResult<t3_contracts::provider_usage_limits::ProviderConsumeResetCreditResult> {
-        Err(ServiceError::Unsupported)
+    ) -> Result<t3_contracts::provider_usage_limits::ProviderConsumeResetCreditResult, String> {
+        Err("The usage limit source is missing or disabled.".into())
     }
     async fn refresh_usage(&self) -> ServiceResult<()>;
     async fn reload_secrets(&self) -> ServiceResult<()>;
@@ -229,19 +266,24 @@ impl ProviderService {
     pub async fn consume_reset_credit(
         &self,
         input: t3_contracts::provider_usage_limits::ProviderConsumeResetCreditInput,
-    ) -> ServiceResult<t3_contracts::provider_usage_limits::ProviderConsumeResetCreditResult> {
+    ) -> Result<
+        t3_contracts::provider_usage_limits::ProviderConsumeResetCreditResult,
+        ConsumeResetCreditError,
+    > {
         use t3_contracts::provider_usage_limits::{
             ProviderConsumeResetCreditInput as Input, ProviderConsumeResetCreditResult,
         };
         match input {
             Input::UsageLimitSourceConsumeResetCreditInput(input) => {
-                self.sources
-                    .read()
-                    .await
-                    .clone()
-                    .ok_or(ServiceError::Unavailable)?
+                let sources = self.sources.read().await.clone().ok_or_else(|| {
+                    ConsumeResetCreditError::Source {
+                        detail: "The usage limit source is missing or disabled.".into(),
+                    }
+                })?;
+                sources
                     .consume_reset_credit(input)
                     .await
+                    .map_err(|detail| ConsumeResetCreditError::Source { detail })
             }
             Input::ProviderInstanceConsumeResetCreditInput(input) => {
                 let instance = self
@@ -250,9 +292,19 @@ impl ProviderService {
                     .await
                     .get(&input.instance_id)
                     .cloned()
-                    .ok_or(ServiceError::Unavailable)?;
-                if !instance.snapshot(None, false).await?.enabled {
-                    return Err(ServiceError::Disabled);
+                    .ok_or_else(|| ConsumeResetCreditError::Instance {
+                        instance_id: input.instance_id.clone(),
+                        detail: ResetCreditFailure::NotFound.to_string(),
+                    })?;
+                let cached = match self.snapshots.read().await.get(&input.instance_id).cloned() {
+                    Some(snapshot) => Some(snapshot),
+                    None => instance.current_snapshot().await,
+                };
+                if cached.as_ref().is_some_and(|snapshot| !snapshot.enabled) {
+                    return Err(ConsumeResetCreditError::Instance {
+                        instance_id: input.instance_id,
+                        detail: ResetCreditFailure::Disabled.to_string(),
+                    });
                 }
                 let outcome = instance
                     .consume_reset_credit(
@@ -262,13 +314,16 @@ impl ProviderService {
                             .and_then(Option::as_ref)
                             .map(|s| s.0.as_str()),
                     )
-                    .await?;
-                let snapshot = instance.snapshot(None, false).await?;
-                self.snapshots
-                    .write()
                     .await
-                    .insert(input.instance_id, snapshot);
-                self.publish();
+                    .map_err(|error| ConsumeResetCreditError::Instance {
+                        instance_id: input.instance_id.clone(),
+                        detail: error.to_string(),
+                    })?;
+                if let Some(snapshot) = instance.current_snapshot().await
+                    && self.store_snapshot(&instance, snapshot).await
+                {
+                    self.publish();
+                }
                 Ok(ProviderConsumeResetCreditResult {
                     outcome,
                     warning: None,

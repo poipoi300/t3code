@@ -804,3 +804,35 @@ fn the_management_key_never_appears_in_a_requests_debug_output() {
     };
     assert!(!format!("{request:?}").contains(KEY));
 }
+
+struct OversizedHttp;
+impl HubHttp for OversizedHttp {
+    fn send(&self, _request: HubRequest) -> HubFuture<'_> {
+        Box::pin(async {
+            Ok(HubResponse {
+                status: 200,
+                body: format!(
+                    r#"{{"files":[],"pad":"{}"}}"#,
+                    "a".repeat((8 * 1024 * 1024) + 16)
+                )
+                .into_bytes(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn rejects_oversized_hub_response_and_hostile_credit_ids() {
+    let oversized = CliproxyApi::new(Arc::new(OversizedHttp), Arc::new(Clock), "linux", "x64");
+    assert!(oversized.accounts(URL, KEY).await.is_err());
+
+    let (fixture, api) = Fixture::new().api();
+    for bad in ["", "   ", "bad\nid", "bad\x00id", &"c".repeat(129)] {
+        let error = consume(&api, "first.json", bad).await.unwrap_err();
+        assert_eq!(
+            error,
+            "The hub returned an unexpected reset-credit response."
+        );
+    }
+    assert!(fixture.requests().is_empty());
+}

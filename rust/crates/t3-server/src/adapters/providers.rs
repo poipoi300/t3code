@@ -551,6 +551,56 @@ impl ProvidersAdapter {
             .await
             .map_err(|error| setup_error(&id, "remove-install", &error.to_string()))
     }
+    pub async fn consume_reset_credit(
+        &self,
+        input: t3_contracts::provider_usage_limits::ProviderConsumeResetCreditInput,
+    ) -> Result<
+        t3_contracts::provider_usage_limits::ProviderConsumeResetCreditResult,
+        t3_contracts::rpc::WsProviderConsumeResetCreditError,
+    > {
+        use t3_contracts::{
+            provider_usage_limits::{
+                ProviderConsumeResetCreditInput, UsageLimitSourceError, UsageLimitSourceErrorTag,
+            },
+            rpc::WsProviderConsumeResetCreditError,
+        };
+        if let ProviderConsumeResetCreditInput::ProviderInstanceConsumeResetCreditInput(
+            ref instance_input,
+        ) = input
+            && let Some(entry) = self.domain.instances.get(&instance_input.instance_id).await
+            && !self.domain.policy.is_driver_allowed(&entry.source.driver)
+        {
+            return Err(WsProviderConsumeResetCreditError::ProviderSetupError(
+                setup_error(
+                    &instance_input.instance_id,
+                    "consume-reset-credit",
+                    "This provider is disabled.",
+                ),
+            ));
+        }
+        self.domain
+            .providers
+            .consume_reset_credit(input)
+            .await
+            .map_err(|error| match error {
+                t3_provider::service::ConsumeResetCreditError::Instance {
+                    instance_id,
+                    detail,
+                } => WsProviderConsumeResetCreditError::ProviderSetupError(setup_error(
+                    &instance_id,
+                    "consume-reset-credit",
+                    &detail,
+                )),
+                t3_provider::service::ConsumeResetCreditError::Source { detail } => {
+                    WsProviderConsumeResetCreditError::UsageLimitSourceError(Box::new(
+                        UsageLimitSourceError {
+                            _tag: UsageLimitSourceErrorTag::Error,
+                            detail,
+                        },
+                    ))
+                }
+            })
+    }
     pub async fn update_provider(
         &self,
         input: ServerProviderUpdateInput,
