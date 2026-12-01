@@ -162,8 +162,11 @@ impl<P: Platform + Clone + 'static> ComposerActionsSession<P> {
         let document = document.borrow();
         let draft = &document["draftsByThreadKey"]
             [self.runtime.composer_drafts().editor_draft_key(&self.key)];
+        let prompt = draft["prompt"].as_str().unwrap_or_default();
+        // An empty editor can still hold context records for Undo.
         let contexts = draft["terminalContexts"]
             .as_array()
+            .filter(|_| !prompt.is_empty())
             .into_iter()
             .flatten()
             .filter_map(|c| {
@@ -177,12 +180,17 @@ impl<P: Platform + Clone + 'static> ComposerActionsSession<P> {
             })
             .collect::<Vec<_>>();
         let count = |field: &str| draft[field].as_array().map_or(0, Vec::len);
+        let review_contexts = if prompt.is_empty() {
+            0
+        } else {
+            count("previewAnnotations") + count("reviewComments")
+        };
         let content = crate::view_logic::chat_view::derive_composer_send_state(
-            draft["prompt"].as_str().unwrap_or_default(),
+            prompt,
             count("images"),
             count("files"),
             &contexts,
-            count("previewAnnotations") + count("reviewComments"),
+            review_contexts,
         );
         let follow_up = if facts.pending_approval {
             Some(FollowUpBehavior::Steer)

@@ -7,9 +7,11 @@ use super::web_context::Kind;
 use crate::view_logic::{
     context_references::collect_references, session::questions::is_question_attachment_draft_key,
 };
+use percent_encoding::percent_decode_str;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use t3_contracts::{
+    environment::ScopedThreadRef,
     model::{DEFAULT_MODEL, DEFAULT_MODEL_BY_PROVIDER, MODEL_SLUG_ALIASES_BY_PROVIDER},
     model_selection::ModelSelection,
 };
@@ -867,10 +869,25 @@ pub fn hydrate_image(attachment: &Value) -> Option<HydratedImage> {
         preview_url: data.into(),
     })
 }
+fn answer_thread_key(state: &Value, key: &str) -> Option<String> {
+    let (environment, suffix) = key.split_once(":question-")?;
+    let environment = percent_decode_str(environment).decode_utf8().ok()?;
+    let suffix = percent_decode_str(suffix).decode_utf8().ok()?;
+    let mut values = serde_json::Deserializer::from_str(&suffix).into_iter();
+    let thread_id = values.next()?.ok()?;
+    let question = suffix[values.byte_offset()..].strip_prefix('-')?;
+    serde_json::from_str::<[String; 2]>(question).ok()?;
+    let reference = ScopedThreadRef {
+        environment_id: serde_json::from_str(&environment).ok()?,
+        thread_id,
+    };
+    super::web_sessions::resolve(state, super::web_sessions::Target::Thread(&reference))
+}
+
 /// Leaves out of storage the records whose chips were deleted. The web drops them from the draft
 /// and keeps them aside for undo; here the draft keeps them for undo, and a stored one would have
 /// [`hydrate_draft`] append its chip again.
-fn drop_records_without_chips(drafts: &mut Map<String, Value>) {
+fn drop_records_without_chips(state: &Value, drafts: &mut Map<String, Value>) {
     let referenced = |draft: &Value| -> BTreeSet<String> {
         collect_references(draft["prompt"].as_str().unwrap_or_default())
             .iter()
@@ -878,13 +895,18 @@ fn drop_records_without_chips(drafts: &mut Map<String, Value>) {
             .collect()
     };
     // A question's answer, a draft of its own, may name its thread's review comments.
-    let answered: BTreeSet<String> = drafts
-        .iter()
-        .filter(|(key, _)| key.contains(":question-"))
-        .flat_map(|(_, draft)| referenced(draft))
-        .collect();
-    for draft in drafts.values_mut() {
+    let mut answered: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (key, draft) in drafts.iter() {
+        if let Some(thread) = answer_thread_key(state, key) {
+            answered
+                .entry(thread)
+                .or_default()
+                .extend(referenced(draft));
+        }
+    }
+    for (key, draft) in drafts {
         let chips = referenced(draft);
+        let answers = answered.get(key);
         for kind in [
             Kind::Terminal,
             Kind::Preview,
@@ -898,7 +920,8 @@ fn drop_records_without_chips(drafts: &mut Map<String, Value>) {
             records.retain(|record| {
                 let id = kind.id(record);
                 chips.contains(&id)
-                    || matches!(kind, Kind::Preview | Kind::Review) && answered.contains(&id)
+                    || matches!(kind, Kind::Preview | Kind::Review)
+                        && answers.is_some_and(|ids| ids.contains(&id))
             });
         }
     }
@@ -926,7 +949,7 @@ pub fn partialize_state(state: &Value, open_previews: &BTreeSet<String>) -> Valu
         sessions.remove(&key);
         drafts.remove(&key);
     }
-    drop_records_without_chips(&mut drafts);
+    drop_records_without_chips(state, &mut drafts);
     for value in drafts.values_mut() {
         if !value.is_object() {
             continue;

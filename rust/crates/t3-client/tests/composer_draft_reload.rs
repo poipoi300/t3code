@@ -13,6 +13,7 @@ use t3_client::{
     thread_views::composer::draft_service::ComposerDraftService,
     types::{EnvironmentId, ThreadId, ThreadKey},
     view_logic::context_references::collect_references,
+    view_logic::session::questions::question_attachment_draft_id,
 };
 
 fn key() -> ThreadKey {
@@ -121,15 +122,49 @@ fn a_record_a_question_answer_refers_to_is_kept() {
     drafts
         .set_prompt_key("env:thread", "plain".into(), 5)
         .unwrap();
-    drafts
-        .set_prompt_key("env:thread:question-1", answer.into(), 0)
-        .unwrap();
+    let question = question_attachment_draft_id(&key(), "request", "scope");
+    drafts.set_prompt_key(&question, answer.into(), 0).unwrap();
     drafts.document().borrow_mut()["draftsByThreadKey"]["env:thread"]["reviewComments"] =
         json!([comment]);
     flush(&mut harness, &drafts);
     let fresh = Rc::new(ComposerDraftService::new(Rc::new(harness.platform.clone())));
     load(&mut harness, &fresh);
     assert_eq!(count(&fresh, "env:thread", "reviewComments"), 1);
+}
+
+#[test]
+fn an_answer_only_keeps_its_own_threads_review_comment() {
+    let mut harness = Harness::new("env");
+    let drafts = Rc::new(ComposerDraftService::new(Rc::new(harness.platform.clone())));
+    load(&mut harness, &drafts);
+    let asking = ThreadKey {
+        environment: key().environment,
+        thread: ThreadId("thread-[\"x\",\"y\"]".into()),
+    };
+    let answer = question_attachment_draft_id(&asking, "request-[", "scope");
+    let comment = |file: &str| {
+        json!({"id":"r","sectionId":"s","sectionTitle":"S","filePath":file,
+            "startIndex":0,"endIndex":0,"rangeLabel":"+1","text":"why","diff":"+a"})
+    };
+    let normal = drafts.thread_draft_key(&key());
+    let asking_draft = drafts.thread_draft_key(&asking);
+    drafts
+        .update(|document| {
+            document["draftsByThreadKey"][&normal] =
+                json!({"prompt":"hello","reviewComments":[comment("elsewhere.rs")]});
+            document["draftsByThreadKey"][&asking_draft] =
+                json!({"prompt":"","reviewComments":[comment("here.rs")]});
+            document["draftsByThreadKey"][&answer] =
+                json!({"prompt":"see [R](t3-context://v1/review-comment/review-comment_r)"});
+            Ok(())
+        })
+        .unwrap();
+    flush(&mut harness, &drafts);
+    let fresh = Rc::new(ComposerDraftService::new(Rc::new(harness.platform.clone())));
+    load(&mut harness, &fresh);
+    assert_eq!(&*fresh.view(&key()).prompt, "hello");
+    assert_eq!(count(&fresh, &normal, "reviewComments"), 0);
+    assert_eq!(count(&fresh, &asking_draft, "reviewComments"), 1);
 }
 
 /// Undo puts the chips back after the prompt was cleared entirely, so storage leaving the whole
@@ -161,6 +196,12 @@ fn clearing_the_whole_prompt_keeps_the_records_for_undo() {
     flush(&mut harness, &drafts);
     // Select all, delete, and let the autosave run twice, with a reload in between.
     drafts.set_prompt(&key(), String::new(), 0).unwrap();
+    assert!(
+        !runtime
+            .composer_primary_actions(&key())
+            .snapshot()
+            .has_sendable_content
+    );
     for round in 0..2 {
         flush(&mut harness, &drafts);
         load(&mut harness, &drafts);
