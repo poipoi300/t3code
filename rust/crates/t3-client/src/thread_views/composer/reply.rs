@@ -329,6 +329,16 @@ mod tests {
     }
 
     #[test]
+    fn a_whitespace_only_quote_never_resolves() {
+        let citation: AssistantCitation = serde_json::from_value(serde_json::json!({
+            "version": 1, "environmentId": "env", "threadId": "thread", "messageId": "message",
+            "text": "  \t ", "start": 4, "end": 5, "prefix": "left", "suffix": "right"
+        }))
+        .unwrap();
+        assert_eq!(resolve_assistant_text("left right", &citation), None);
+    }
+
+    #[test]
     fn the_record_is_keyed_by_message_and_labelled_by_its_opening() {
         let citation = AssistantCitation {
             version: 1,
