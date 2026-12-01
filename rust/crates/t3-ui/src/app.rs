@@ -318,6 +318,7 @@ pub fn provide_client_services<P: Platform + Clone + 'static>(client: &ClientRun
     provide_context(diff_runtime.clone());
     provide_context(PanelRegistry::new(vec![
         crate::screens::preview::pane::registration(client, host),
+        crate::screens::preview::device::registration(client, host),
         crate::screens::pull_requests::detail::registration(client),
         panel::file_viewer::files_panel_registration(host),
         panel::diff::diff_panel_registration(diff_runtime, host),
