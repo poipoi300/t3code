@@ -16,9 +16,13 @@ use crate::{
     persistence::{Record, decode_record},
     platform::{Platform, StorageArea, StorageKey, StorageWrite},
     services::resources::ResourcePolicy,
-    thread_views::composer::send::Changes,
+    thread_views::composer::{send::Changes, web_context, web_drafts, web_models},
     types::{SyncStatus, ThreadKey},
-    view_logic::shell::diff_state::{DiffStore, STORAGE_KEY, Selection},
+    view_logic::{
+        context_references::remove_reference,
+        session::questions::question_attachment_draft_prefix,
+        shell::diff_state::{DiffStore, STORAGE_KEY, Selection},
+    },
     workspace::{
         git_panel::{Checkout, GitPanelState},
         vcs::CheckoutKey,
@@ -459,13 +463,15 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
         )
         .ok_or_else(|| ClientError::InvalidPayload("Those lines are not in one file.".into()))?;
         let drafts = self.runtime.composer_drafts();
-        let draft_key = drafts.editor_draft_key(key);
+        let draft_key = drafts.thread_draft_key(key);
+        let editor_key = drafts.editor_draft_key(key);
         let value = serde_json::to_value(&comment)?;
         drafts.update(|document| {
-            crate::thread_views::composer::web_context::add(
+            web_context::add_in(
                 document,
                 &draft_key,
-                crate::thread_views::composer::web_context::Kind::Review,
+                &editor_key,
+                web_context::Kind::Review,
                 &[value],
                 &key.thread.0,
                 Default::default(),
@@ -478,14 +484,26 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
     /// `removeReviewComment`.
     pub fn remove_review_comment(&self, key: &ThreadKey, id: &str) -> Result<(), ClientError> {
         let drafts = self.runtime.composer_drafts();
-        let draft_key = drafts.editor_draft_key(key);
+        let draft_key = drafts.thread_draft_key(key);
+        let prefix = question_attachment_draft_prefix(key);
+        let reference = web_drafts::kind_context_id("review-comment", id);
         drafts.update(|document| {
-            crate::thread_views::composer::web_context::remove(
-                document,
-                &draft_key,
-                crate::thread_views::composer::web_context::Kind::Review,
-                id,
-            );
+            if web_context::remove(document, &draft_key, web_context::Kind::Review, id) {
+                let answers = document["draftsByThreadKey"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter(|(key, _)| key.starts_with(&prefix))
+                    .filter_map(|(key, draft)| {
+                        let prompt = draft["prompt"].as_str()?;
+                        let updated = remove_reference(prompt, &reference);
+                        (updated != prompt).then(|| (key.clone(), updated))
+                    })
+                    .collect::<Vec<_>>();
+                for (key, prompt) in answers {
+                    web_models::set_prompt(document, &key, &prompt);
+                }
+            }
             Ok(())
         })?;
         Ok(())
@@ -496,7 +514,7 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
         key: &ThreadKey,
     ) -> Vec<crate::view_logic::session::review::ReviewCommentContext> {
         let drafts = self.runtime.composer_drafts();
-        let draft_key = drafts.editor_draft_key(key);
+        let draft_key = drafts.thread_draft_key(key);
         let document = drafts.document();
         let document = document.borrow();
         document["draftsByThreadKey"][&draft_key]["reviewComments"]
@@ -1246,7 +1264,7 @@ impl<P: Platform + Clone + 'static> Watch<P> {
             }
             Some(index) => {
                 let drafts = service.runtime.composer_drafts();
-                let revision = drafts.view_key(&drafts.editor_draft_key(&key)).revision;
+                let revision = drafts.view_key(&drafts.thread_draft_key(&key)).revision;
                 match &self.comments {
                     Some((cached, at, section, annotations))
                         if Rc::ptr_eq(cached, index)

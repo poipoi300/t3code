@@ -273,6 +273,144 @@ fn hiding_test_files_folds_and_review_comments_follow_the_client_state() {
 }
 
 #[test]
+fn review_comments_stay_in_the_diff_and_resolve_in_the_open_answer() {
+    use t3_client::thread_views::composer::target::ComposerTarget;
+    use t3_contracts::base_schemas::RuntimeRequestId;
+
+    let mut h = Harness::new("env");
+    let c = paired(&mut h);
+    script(
+        &h,
+        "orchestration.getTurnDiff",
+        Ok(json!({"fromTurnCount":1,"toTurnCount":2,"threadId":"t1","diff":PATCH})),
+    );
+    let service = c.diff_panel();
+    h.run(service.select_turn(&key(), RunId("r2".into()), None))
+        .unwrap();
+    let (snapshot, watch) = until(&mut h, service.watch(key()), |s| {
+        matches!(s.view.body, DiffBody::Files(_))
+    });
+    service
+        .add_review_comment(&key(), &snapshot, Side::New, (0, 0), "An earlier note")
+        .unwrap();
+    let (_, watch) = until(&mut h, watch, |s| s.annotations.len() == 1);
+
+    let store = c.store();
+    let generation = store.snapshot().environments[&key().environment].session;
+    store.update_thread(&key(), generation, |thread| {
+        let projection = Rc::make_mut(thread.projection.as_mut().unwrap());
+        projection.runtime_requests.push(
+            serde_json::from_value(json!({"id":"request","nodeId":"node","providerTurnId":null,
+                "nativeRequestRef":null,"kind":"user_input","status":"pending",
+                "responseCapability":{"type":"live","providerSessionId":"session"},
+                "createdAt":NOW,"resolvedAt":null}))
+            .unwrap(),
+        );
+        projection.turn_items.push(
+            serde_json::from_value(json!({"type":"user_input_request","id":"input-item",
+            "threadId":"t1","runId":null,"nodeId":"node","providerThreadId":null,
+            "providerTurnId":null,"nativeItemRef":null,"parentItemId":null,"ordinal":0,
+            "status":"running","title":null,"startedAt":null,"completedAt":null,
+            "updatedAt":NOW,"requestId":"request","questions":[
+                {"id":"scope","header":"Scope","question":"Which scope?","options":[]}
+            ]}))
+            .unwrap(),
+        );
+        true
+    });
+    let questions = c.pending_user_input(&key());
+    let question_draft = questions.view().unwrap().question_draft_key.clone();
+    let drafts = c.composer_drafts();
+    let normal = drafts.thread_draft_key(&key());
+    let normal_prompt = drafts.view_key(&normal).prompt.clone();
+    service
+        .add_review_comment(
+            &key(),
+            &snapshot,
+            Side::New,
+            (1, 1),
+            "A note for the answer",
+        )
+        .unwrap();
+    let document = drafts.document();
+    assert_eq!(
+        document.borrow()["draftsByThreadKey"][&normal]["reviewComments"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(drafts.view_key(&normal).prompt, normal_prompt);
+    let answer_prompt = drafts.view_key(&question_draft).prompt.clone();
+    let chips = c
+        .composer_chips(ComposerTarget::Draft {
+            draft_id: question_draft.clone(),
+            environment_id: Some(key().environment),
+        })
+        .answering(key())
+        .snapshot()
+        .unwrap();
+    assert_eq!(chips.records.len(), 2);
+    assert!(chips.records.keys().any(|id| answer_prompt.contains(id)));
+
+    let (commented, watch) = until(&mut h, watch, |s| s.annotations.len() == 2);
+    let added = commented
+        .annotations
+        .iter()
+        .find(|annotation| annotation.text == "A note for the answer")
+        .unwrap();
+    service.remove_review_comment(&key(), &added.id).unwrap();
+    assert!(drafts.view_key(&question_draft).prompt.trim().is_empty());
+    let (cleared, _) = until(&mut h, watch, |s| s.annotations.len() == 1);
+    assert_eq!(cleared.annotations[0].text, "An earlier note");
+
+    service
+        .add_review_comment(
+            &key(),
+            &snapshot,
+            Side::New,
+            (1, 1),
+            "A note for the answer",
+        )
+        .unwrap();
+    script(
+        &h,
+        "orchestration.dispatchCommand",
+        Ok(json!({"sequence":2})),
+    );
+    questions
+        .advance(&RuntimeRequestId("request".into()), "scope")
+        .unwrap();
+    h.settle();
+    let server = h.server();
+    let server = server.state.borrow();
+    let (_, command) = server
+        .rpc_calls
+        .iter()
+        .rev()
+        .find(|(method, _)| method == "orchestration.dispatchCommand")
+        .unwrap();
+    let answer = command["answers"]["scope"].as_str().unwrap();
+    assert!(answer.contains("A note for the answer"), "{answer}");
+    assert!(!answer.contains("t3-context://"), "{answer}");
+    drop(server);
+
+    store.update_thread(&key(), generation, |thread| {
+        Rc::make_mut(thread.projection.as_mut().unwrap())
+            .runtime_requests
+            .clear();
+        true
+    });
+    assert!(questions.view().is_none());
+    let document = document.borrow();
+    assert_eq!(
+        document["draftsByThreadKey"][&normal]["reviewComments"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+}
+
+#[test]
 fn a_comment_across_two_files_is_refused() {
     let mut h = Harness::new("env");
     let c = paired(&mut h);

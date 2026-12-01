@@ -4,7 +4,7 @@ use super::{
     web_drafts::{
         context_id, context_link, ensure_reference, kind_context_id, preview_label, review_label,
     },
-    web_models::{draft, save},
+    web_models::{draft, save, set_prompt},
     web_normalize,
 };
 use crate::{
@@ -216,6 +216,19 @@ pub fn add(
     thread: &str,
     placement: Placement<'_>,
 ) -> Option<usize> {
+    add_in(state, key, key, kind, values, thread, placement)
+}
+
+/// Put a record in one draft and its inline reference in the editor's draft.
+pub(crate) fn add_in(
+    state: &mut Value,
+    key: &str,
+    reference_key: &str,
+    kind: Kind,
+    values: &[Value],
+    thread: &str,
+    placement: Placement<'_>,
+) -> Option<usize> {
     if key.is_empty() || values.is_empty() {
         return None;
     }
@@ -253,7 +266,12 @@ pub fn add(
     if all == existing && accepted.is_empty() {
         return None;
     }
-    let mut prompt = string(&next, "prompt").to_owned();
+    let mut prompt = if reference_key == key {
+        string(&next, "prompt")
+    } else {
+        string(&state["draftsByThreadKey"][reference_key], "prompt")
+    }
+    .to_owned();
     let mut caret = None;
     if !accepted.is_empty() {
         let references = accepted
@@ -293,7 +311,11 @@ pub fn add(
             }
         }
     }
-    next["prompt"] = json!(prompt);
+    if reference_key == key {
+        next["prompt"] = json!(prompt);
+    } else if !accepted.is_empty() {
+        set_prompt(state, reference_key, &prompt);
+    }
     next[kind.field()] = json!(all);
     save(state, key, next);
     caret
