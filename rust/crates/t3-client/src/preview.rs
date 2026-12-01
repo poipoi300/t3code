@@ -1,6 +1,7 @@
-//! Browser preview protocol policy. The host owns JPEG decoding and presentation.
+//! Browser and device preview clients. The host owns JPEG decoding and presentation.
 pub mod annotation;
 pub mod browser;
+pub mod device;
 pub mod file_path;
 pub mod gesture;
 pub mod open;
