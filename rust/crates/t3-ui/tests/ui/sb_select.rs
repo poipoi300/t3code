@@ -435,8 +435,12 @@ fn live_sidebar_escape_cancels_rename_and_preserves_selection() {
     open_row_menu(&mut app, DESKTOP, "Beta thread");
     app.press("role:menuitem[Rename thread]")
         .expect("rename unselected Beta");
-    app.type_text("label:Thread title", " edited")
-        .expect("edit draft");
+    app.wait_for("label:Thread title").expect("rename input");
+    app.press_key("e").expect("type without refocusing");
+    assert_eq!(
+        app.screen().input_text("label:Thread title"),
+        Ok(Some("Beta threade"))
+    );
     app.press_key("escape").expect("cancel rename");
     app.wait_for_gone("label:Thread title", std::time::Duration::from_secs(5))
         .expect("Escape closed the rename input");

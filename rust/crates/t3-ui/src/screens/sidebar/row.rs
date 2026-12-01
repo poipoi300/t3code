@@ -1026,6 +1026,13 @@ pub fn sidebar_thread_row(
         )
     };
     let details = tooltip_create_handle();
+    let woke = move || {
+        presented.with(|row| {
+            row.as_ref()
+                .and_then(|row| row.top)
+                .is_some_and(|top| top.icon == TopStatusIcon::Woke)
+        })
+    };
     let card_body = move || {
         view()
         .app_class(move || Some(class(&cn([
@@ -1040,11 +1047,10 @@ pub fn sidebar_thread_row(
             .child(pin_indicator(thread))
             .child(text(move || SharedString::from(project_name())).app_class(class("min-w-0 flex-1 truncate font-normal text-secondary-label text-xs")))
             .child(view().app_class(class("group/sidebar-status-slot relative ml-auto flex h-5 min-w-8 shrink-0 items-stretch justify-end text-xs"))
-                // NSH has no focus-visible descendant selector; group hover swaps controls.
                 .child(view().app_class(move || Some(class(&cn([
-                    Some(if presented.get().is_some_and(|p| p.top.is_some_and(|top| top.icon == TopStatusIcon::Woke)) { "pointer-events-auto" } else { "pointer-events-none group-any-hover/sidebar-row:absolute group-any-hover/sidebar-row:right-0 group-any-hover/sidebar-row:opacity-0" }),
+                    Some(if woke() { "pointer-events-auto" } else { "pointer-events-none" }),
                     Some("flex items-center self-center justify-self-end tabular-nums text-secondary-label"),
-                    can_snooze.get().then_some("group-focus-within/sidebar-row:opacity-0"),
+                    (can_snooze.get() && !woke()).then_some("group-any-hover/sidebar-row:absolute group-any-hover/sidebar-row:right-0 group-any-hover/sidebar-row:opacity-0 group-focus-visible/sidebar-row:absolute group-focus-visible/sidebar-row:right-0 group-focus-visible/sidebar-row:opacity-0"),
                 ]))))
                     .child(dynamic(move || presented.get().and_then(|p| p.top).map(|top| {
                         if top.icon == TopStatusIcon::Woke { return woke_button(false).into_element(); }
@@ -1054,9 +1060,7 @@ pub fn sidebar_thread_row(
                             .into_element()
                     })))
                     .child(when(move || presented.get().is_none_or(|p| p.top.is_none()), age)))
-                .child(view()
-                    .app_class(class("absolute inset-y-0 right-0 flex items-center opacity-0 pointer-events-none group-any-hover/sidebar-row:opacity-100 group-any-hover/sidebar-row:pointer-events-auto group-focus-within/sidebar-row:opacity-100 group-focus-within/sidebar-row:pointer-events-auto"))
-                    .child(snooze_control())))
+                .child(snooze_control()))
 )
         .child(view().app_class(class("mt-1 flex min-w-0 items-center gap-1.5")).child(title_element())
             .child(when(meta_empty, move || sidebar_provider_stack(model, providers))))

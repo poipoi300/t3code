@@ -491,6 +491,7 @@ pub fn thread_rename_input_with_style(
     let composing = signal(false);
     let node = input_ref.unwrap_or_else(element_ref);
     let focused = signal(false);
+    let laid_out = stored(false);
     let cancel: Rc<dyn Fn()> = Rc::new(on_cancel);
     let commit: Rc<dyn Fn()> = Rc::new(on_commit);
     let submit = commit.clone();
@@ -516,6 +517,12 @@ pub fn thread_rename_input_with_style(
     crate::ui::input::editable_input()
         .element_ref(&node)
         .auto_focus(true)
+        // A native menu can restore focus after autofocus in the same mount batch.
+        .on_layout(move |_: &Bounds<Points>| {
+            if !laid_out.replace(true) {
+                node.focus();
+            }
+        })
         .value(move || title.get())
         .label(t("Thread title"))
         .on_change(move |value: &str| title.set(value.to_owned()))

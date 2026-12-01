@@ -246,7 +246,13 @@ pub(super) fn row_menu(
     menu::menu(
         nsh_base::button()
             .accessibility_label(t("Snooze thread"))
-            .app_class(tw("inline-flex h-6 items-center rounded-md px-1.5 text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"))
+            .app_class(move || tw(&crate::theme::cn([
+                Some("absolute inset-y-0 right-0 inline-flex h-6 items-center rounded-md px-1.5 text-muted-foreground opacity-0 pointer-events-none hover:text-foreground"),
+                Some("focus-visible:static focus-visible:opacity-100 focus-visible:pointer-events-auto focus-visible:ring-2 focus-visible:ring-ring"),
+                Some("group-any-hover/sidebar-row:static group-any-hover/sidebar-row:opacity-100 group-any-hover/sidebar-row:pointer-events-auto"),
+                Some("group-focus-visible/sidebar-row:static group-focus-visible/sidebar-row:opacity-100 group-focus-visible/sidebar-row:pointer-events-auto"),
+                open.get().then_some("static opacity-100 pointer-events-auto"),
+            ])))
             .child(icon_with_class(Icon::AlarmClock, "size-3.5")),
         MenuOptions { open: Some(open), ..Default::default() },
         actions::thread_action_menu_content(model, move |id| {

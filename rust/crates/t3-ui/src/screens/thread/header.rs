@@ -571,13 +571,7 @@ fn thread_title(
                 let editing = controller.renaming.with(Option::is_some);
                 untracked(|| {
                     if editing {
-                        let node = element_ref();
-                        let focused = stored(false);
-                        actions::thread_rename_input_with_style(controller.draft, move || controller.commit_rename(), move || controller.renaming.set(None), actions::ThreadRenameInputStyle::Header, Some(node))
-                            // Native menu focus return can follow autofocus in the same mount batch.
-                            .on_layout(move |_: &Bounds<Points>| {
-                                if !focused.get() { focused.replace(true); node.focus(); }
-                            })
+                        actions::thread_rename_input_with_style(controller.draft, move || controller.commit_rename(), move || controller.renaming.set(None), actions::ThreadRenameInputStyle::Header, None)
                             .into_element()
                     } else {
                         // ButtonEvent::Press erases click count/modifiers; the native button-role view retains them.

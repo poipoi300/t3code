@@ -262,3 +262,95 @@ fn editable_focus_snooze_time() {
         Some("12")
     );
 }
+
+#[test]
+fn woke_badge_and_snooze_control_are_side_by_side_on_hover() {
+    let _fixture = super::sh_keys::NSH_FIXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut app = super::sb_actions_1::start_woke_sidebar();
+    app.wait_for("text:Woke").expect("expired snooze badge");
+    let row = "role:button[Beta thread, Woke, Project]";
+    app.hover(row).expect("reveal inline Snooze");
+    let button = app
+        .screen()
+        .press_target(&format!("{row} >> role:button[Snooze thread]"))
+        .expect("inline Snooze selector")
+        .expect("inline Snooze");
+    let nodes = app.screen().layout_nodes();
+    let snooze = nodes
+        .iter()
+        .find(|node| node.id == button)
+        .expect("laid-out Snooze");
+    let woke = nodes
+        .iter()
+        .find(|node| {
+            node.text
+                .as_ref()
+                .is_some_and(|text| text.text.text == "Woke")
+        })
+        .expect("laid-out badge");
+    assert!(
+        woke.bounds.origin.x.0 + woke.bounds.size.width.0 <= snooze.bounds.origin.x.0,
+        "the badge must end before the Snooze control begins"
+    );
+}
+
+#[test]
+fn a_mouse_focused_row_does_not_keep_its_snooze_control_revealed() {
+    let _fixture = super::sh_keys::NSH_FIXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut app = super::sb_actions_1::start_live_sidebar(DESKTOP);
+    let row = "role:button[Alpha thread, Project]";
+    let snooze = format!("{row} >> role:button[Snooze thread]");
+    app.press(row).expect("focus and open the row with a mouse");
+    app.hover("role:button[Beta thread, Project]")
+        .expect("move the pointer away");
+    let _ = app.press(&snooze);
+    assert_eq!(
+        app.screen().matches("role:menuitem[In 17 minutes]"),
+        Ok(false)
+    );
+    app.hover(row).expect("reveal the control");
+    app.press(&snooze).expect("press the revealed control");
+    app.wait_for("role:menuitem[In 17 minutes]")
+        .expect("snooze menu opens on hover");
+}
+
+#[test]
+fn the_inline_snooze_control_stays_visible_when_tabbed_to() {
+    let _fixture = super::sh_keys::NSH_FIXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut app = super::sb_actions_1::start_live_sidebar(DESKTOP);
+    let row = "role:button[Alpha thread, Project]";
+    app.press(row).expect("focus the row");
+    app.hover("role:button[Beta thread, Project]")
+        .expect("take hover off the control");
+    let snooze = app
+        .screen()
+        .id(&format!("{row} >> role:button[Snooze thread]"))
+        .expect("inline Snooze");
+    let opacity = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let observed = opacity.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let nsh_core::MountItem::ViewStyle { id, style } = item
+                && *id == snooze
+            {
+                *observed.lock().expect("observed style") = Some(style.opacity);
+            }
+        }
+    });
+    app.press_key("tab").expect("focus the inline Snooze");
+    assert_eq!(
+        *opacity.lock().expect("observed style"),
+        Some(1.0),
+        "the renderer receives a visible Snooze control when it gains keyboard focus"
+    );
+    app.press_key("enter")
+        .expect("activate the keyboard-focused Snooze");
+    app.wait_for("role:menuitem[In 17 minutes]")
+        .expect("snooze menu opens");
+}

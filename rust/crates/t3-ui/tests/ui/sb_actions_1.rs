@@ -326,6 +326,7 @@ enum SidebarScenario {
     RejectedShelfDrop,
     ProviderUpdates,
     EditableFocus,
+    Woke,
 }
 
 #[component]
@@ -411,6 +412,9 @@ fn LiveSidebarFixture(props: LiveSidebarFixtureProps) -> impl IntoElement {
         });
     }
     let mut initial = shell(&[("alpha", "Alpha thread"), ("beta", "Beta thread")]);
+    if props.scenario == SidebarScenario::Woke as usize {
+        initial["threads"][1]["snoozedUntil"] = json!("1970-01-01T00:00:00.000Z");
+    }
     if props.scenario == SidebarScenario::ConfirmUnpin as usize {
         for thread in initial["threads"].as_array_mut().expect("thread rows") {
             thread["pinnedAt"] = json!("2026-11-21T00:00:00.000Z");
@@ -777,6 +781,15 @@ pub(super) fn start_editable_focus_sidebar() -> Headless {
         DESKTOP,
         Root::new::<LiveSidebarFixture>(|| LiveSidebarFixtureProps {
             scenario: SidebarScenario::EditableFocus as usize,
+        }),
+    )
+}
+
+pub(super) fn start_woke_sidebar() -> Headless {
+    start_sidebar(
+        DESKTOP,
+        Root::new::<LiveSidebarFixture>(|| LiveSidebarFixtureProps {
+            scenario: SidebarScenario::Woke as usize,
         }),
     )
 }
