@@ -1,4 +1,7 @@
 //! The Device tab, from discovering hosts to opening a thread's device session.
+#[cfg(test)]
+#[path = "device/panel_tests.rs"]
+mod device_panel;
 mod setup;
 
 use crate::{
@@ -124,6 +127,25 @@ impl<P: Platform + Clone + 'static> Clone for Panel<P> {
 }
 
 impl<P: Platform + Clone + 'static> Panel<P> {
+    fn new(service: DevicePreview<P>, context: SurfaceContext) -> Self {
+        Self {
+            connection: signal(Connection::read(&service)),
+            service: stored(service),
+            thread: stored(context.thread),
+            surface: context.surface,
+            visible: context.visible,
+            navigator: use_context::<Navigator>(),
+            host: context.host,
+            tasks: TaskOwner::here(),
+            frame: signal(None),
+            retries: signal(0),
+            load_error: signal(None),
+            pending: signal(None),
+            error: signal(None),
+            dismissed: signal(Vec::new()),
+        }
+    }
+
     fn selected(self) -> bool {
         self.visible.get()
             && self.navigator.is_none_or(|nav| {
@@ -146,10 +168,46 @@ impl<P: Platform + Clone + 'static> Panel<P> {
         })
     }
 
-    fn dismiss(self) {
+    fn dismiss(self, keep_open: bool) {
         if let Some(surface) = self.surface.get_untracked() {
-            self.host
-                .apply(&self.thread.get(), Action::CloseSurface(surface.id));
+            let thread = self.thread.get();
+            self.host.apply(&thread, Action::CloseSurface(surface.id));
+            if keep_open {
+                self.host.apply(&thread, Action::Show);
+            }
+        }
+    }
+
+    fn accepts_stream(self, access: &DeviceAccess) -> bool {
+        untracked(|| self.selected()) && self.service.with(|service| service.is_current(access))
+    }
+
+    fn receive_state(
+        self,
+        access: &DeviceAccess,
+        next: Result<DeviceServiceState, ClientError>,
+    ) -> bool {
+        if !self.accepts_stream(access) {
+            return false;
+        }
+        match next {
+            Ok(state) => {
+                self.dismissed.update(|dismissed| {
+                    dismissed.retain(|item| diagnostics(&state).any(|current| &current == item));
+                });
+                self.frame.set(Some(Frame {
+                    access: access.clone(),
+                    state: Rc::new(state),
+                }));
+                true
+            }
+            Err(error) => {
+                self.load_error.set(Some(match error {
+                    ClientError::Unsupported(_) => t("The environment request failed."),
+                    error => error.to_string(),
+                }));
+                false
+            }
         }
     }
 
@@ -214,7 +272,7 @@ impl<P: Platform + Clone + 'static> Panel<P> {
                     .await
                     .map(|()| {
                         if untracked(|| self.selected()) && service.is_current(&frame.access) {
-                            self.dismiss();
+                            self.dismiss(false);
                         }
                     }),
                 Command::Shutdown(device) => {
@@ -237,22 +295,7 @@ fn panel<P: Platform + Clone + 'static>(
     context: SurfaceContext,
 ) -> impl IntoElement {
     let mut changes = service.changes();
-    let panel = Panel {
-        connection: signal(Connection::read(&service)),
-        service: stored(service),
-        thread: stored(context.thread),
-        surface: context.surface,
-        visible: context.visible,
-        navigator: use_context::<Navigator>(),
-        host: context.host,
-        tasks: TaskOwner::here(),
-        frame: signal(None),
-        retries: signal(0),
-        load_error: signal(None),
-        pending: signal(None),
-        error: signal(None),
-        dismissed: signal(Vec::new()),
-    };
+    let panel = Panel::new(service, context);
     watch(async move {
         while changes.next().await.is_some() {
             panel
@@ -274,30 +317,14 @@ fn panel<P: Platform + Clone + 'static>(
         let mut states = panel.service.with(|service| service.state(&access));
         watch(async move {
             while let Some(next) = states.next().await {
-                if !untracked(|| panel.selected())
-                    || !panel.service.with(|service| service.is_current(&access))
-                {
+                if !panel.receive_state(&access, next) {
                     return;
                 }
-                match next {
-                    Ok(state) => {
-                        panel.dismissed.update(|dismissed| {
-                            dismissed
-                                .retain(|item| diagnostics(&state).any(|current| &current == item));
-                        });
-                        panel.frame.set(Some(Frame {
-                            access: access.clone(),
-                            state: Rc::new(state),
-                        }));
-                    }
-                    Err(error) => {
-                        panel.load_error.set(Some(match error {
-                            ClientError::Unsupported(_) => t("The environment request failed."),
-                            error => error.to_string(),
-                        }));
-                        return;
-                    }
-                }
+            }
+            if panel.frame.with_untracked(Option::is_none) && panel.accepts_stream(&access) {
+                panel
+                    .load_error
+                    .set(Some(t("The environment request failed.")));
             }
         });
     });
@@ -509,7 +536,7 @@ fn active_device<P: Platform + Clone + 'static>(
         Some(
             view()
                 .app_class(tw("flex flex-wrap justify-center gap-2"))
-                .child(action("Close device panel", move || panel.dismiss()))
+                .child(action("Close device panel", move || panel.dismiss(false)))
                 .child(button(
                     ButtonContent::Label(t(if simlock {
                         "Return device to the pool"

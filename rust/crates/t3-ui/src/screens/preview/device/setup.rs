@@ -39,7 +39,7 @@ pub(super) fn wizard<P: Platform + Clone + 'static>(panel: Panel<P>) -> impl Int
         dialog.on_open_change(move |next| {
             open.set(next);
             if !next && untracked(|| panel.selected()) {
-                panel.dismiss();
+                panel.dismiss(true);
             }
         });
         wizard_popup(

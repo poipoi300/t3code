@@ -12,12 +12,13 @@ use t3_client::{
         environment::{FakeEnvironment, NOW},
     },
     types::{EnvironmentId, ThreadId, ThreadKey},
+    view_logic::shell::panels::DeviceTarget,
 };
 use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
 use t3_ui::{
     app::provide_client_services,
     runtime::{Rt, host::Choice},
-    screens::panel::{PanelRegistry, SurfaceKind, panel_host, right_panel_tabs},
+    screens::panel::{Action, PanelRegistry, SurfaceKind, panel_host, right_panel_tabs},
     state::nav::{Navigator, Route},
     ui::toast::{Position, toast_provider},
 };
@@ -34,6 +35,29 @@ enum Scenario {
     SwitchThread,
     ReplaceSession,
     RetryHost,
+    CloseAfterSwitch,
+    ReadOnly,
+    ReadOnlyActive,
+    Restricted,
+    EmptyStream,
+}
+
+impl Scenario {
+    fn mounts_active_device(self) -> bool {
+        matches!(self, Self::CloseAfterSwitch | Self::ReadOnlyActive)
+    }
+
+    fn grants(self) -> &'static [&'static str] {
+        match self {
+            Self::Restricted => &["settings:write"],
+            Self::ReadOnly | Self::ReadOnlyActive => &["orchestration:read"],
+            _ => &[
+                "orchestration:read",
+                "orchestration:operate",
+                "settings:write",
+            ],
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Props)]
@@ -76,6 +100,11 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         3 => Scenario::SwitchThread,
         4 => Scenario::ReplaceSession,
         5 => Scenario::RetryHost,
+        6 => Scenario::CloseAfterSwitch,
+        7 => Scenario::ReadOnly,
+        8 => Scenario::ReadOnlyActive,
+        9 => Scenario::Restricted,
+        10 => Scenario::EmptyStream,
         _ => panic!("unknown fixture"),
     };
     t3_ui::theme::install(&Default::default());
@@ -86,11 +115,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         });
     });
     let host_server = FakeEnvironment::new("host", run.clone());
-    host_server.set_permissions(&[
-        "orchestration:read",
-        "orchestration:operate",
-        "settings:write",
-    ]);
+    host_server.set_permissions(scenario.grants());
     let ok = state(true, true, false);
     let verified = signal(false);
     let key = stored(ThreadKey {
@@ -174,7 +199,40 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                     .expect("host now advertises retry")
             });
         }
-        Scenario::OldHost => {}
+        Scenario::CloseAfterSwitch => {
+            host_server.stream_snapshot(STATE, vec![state(true, true, true)]);
+            let close = stored(Some(host_server.defer_reply("device.close")));
+            let started = host_server.clone();
+            on_key("f6", move |_| {
+                assert_eq!(started.calls("device.close").len(), 1);
+                navigator.open(Route::Thread(ThreadKey {
+                    thread: ThreadId("other".into()),
+                    ..key.get()
+                }));
+            });
+            on_key("f8", move |_| {
+                close
+                    .with(Option::take)
+                    .expect("pending close")
+                    .send(Ok(Value::Null))
+                    .expect("close response received");
+            });
+        }
+        Scenario::ReadOnly => {
+            let mut read_only = ok;
+            read_only["supportsHostRetry"] = json!(true);
+            read_only["hostStatuses"]["local"] =
+                json!({"status":"failed","detail":"Local device hub offline"});
+            host_server.stream_snapshot(STATE, vec![read_only]);
+        }
+        Scenario::ReadOnlyActive => {
+            host_server.stream_snapshot(STATE, vec![state(true, true, true)]);
+        }
+        Scenario::EmptyStream => {
+            drop(host_server.stream_updates(STATE));
+            host_server.stream_snapshot(STATE, vec![ok]);
+        }
+        Scenario::OldHost | Scenario::Restricted => {}
     }
     let client_store = ClientStore::default();
     if scenario == Scenario::ReplaceSession {
@@ -248,7 +306,18 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                     [json!({}), json!({"retryHostId":"mac"})]
                 );
             }
-            Scenario::OldHost => assert!(host_server.calls(LIST).is_empty()),
+            Scenario::OldHost | Scenario::Restricted => assert!(host_server.calls(LIST).is_empty()),
+            Scenario::CloseAfterSwitch => {
+                assert_eq!(host_server.calls("device.close").len(), 1);
+                assert!(
+                    host.panel(key.get()).with(|panel| panel
+                        .surfaces
+                        .iter()
+                        .any(|surface| surface.id == "device:mac:pixel")),
+                    "the late close dismissed the device tab"
+                );
+            }
+            Scenario::ReadOnly | Scenario::ReadOnlyActive | Scenario::EmptyStream => {}
             Scenario::SwitchThread | Scenario::ReplaceSession => {
                 assert_eq!(host_server.calls("device.open").len(), 1);
                 assert!(!host.panel(key.get()).with(|panel| {
@@ -261,6 +330,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         }
         verified.set(true);
     });
+    let panel = host.panel(key.get());
     toast_provider(
         view()
             .w_full()
@@ -268,11 +338,31 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             .child(when(paired, move || {
                 nsh_base::button()
                     .accessibility_label("Mount device panel")
-                    .on_press(move || registry.open(SurfaceKind::Device, &key.get()))
+                    .on_press(move || {
+                        if scenario.mounts_active_device() {
+                            host.apply(
+                                &key.get(),
+                                Action::OpenDevice {
+                                    target: DeviceTarget {
+                                        host_id: "mac".into(),
+                                        device_id: "pixel".into(),
+                                        platform: "android".into(),
+                                        name: "Pixel".into(),
+                                    },
+                                    automatic: false,
+                                },
+                            );
+                        } else {
+                            registry.open(SurfaceKind::Device, &key.get());
+                        }
+                    })
                     .child(text("Mount device panel"))
             }))
             .child(when(verified, || text("Verified device requests")))
-            .child(right_panel_tabs(host, key.get(), registry, view())),
+            .child(when(
+                move || panel.with(|p| p.is_open),
+                move || right_panel_tabs(host, key.get(), registry, view()),
+            )),
         Position::BottomRight,
     )
 }
@@ -419,6 +509,8 @@ fn escape_dismisses_device_setup() {
         .expect("dismiss setup from the keyboard");
     app.wait_for_gone("Set up devices", std::time::Duration::from_secs(3))
         .expect("device setup dismissed");
+    app.wait_for("id:panel-surface-launcher")
+        .expect("launcher remains open");
     assert!(
         !app.screen()
             .matches("role:switch[Enable device hub]")
@@ -442,5 +534,81 @@ fn failed_host_retry_only_appears_when_the_server_advertises_it() {
         .expect("host retry becomes available");
     app.press("role:button[Retry]")
         .expect("retry the failed host");
+    verify(&mut app);
+}
+
+#[test]
+fn dismissing_setup_with_cancel_leaves_the_launcher_open() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = app(Scenario::Setup);
+    app.wait_for("Set up devices").expect("setup wizard");
+    app.press("role:button[Cancel]").expect("cancel setup");
+    app.wait_for("id:panel-surface-launcher")
+        .expect("launcher remains open");
+}
+
+#[test]
+fn a_clean_eof_before_the_first_snapshot_offers_a_working_retry() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = app(Scenario::EmptyStream);
+    app.wait_for("The environment request failed.")
+        .expect("a completed stream without data is unavailable");
+    app.press("role:button[Retry]").expect("subscribe again");
+    app.wait_for("Android Emulators")
+        .expect("snapshot from the new subscription");
+}
+
+#[test]
+fn a_restricted_session_has_no_stream_retry_control() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = app(Scenario::Restricted);
+    app.wait_for("The environment request failed.")
+        .expect("read access required");
+    assert!(
+        !app.screen()
+            .matches("role:button[Retry]")
+            .expect("retry selector")
+    );
+    verify(&mut app);
+}
+
+fn refuses_press(app: &mut Headless, selector: &str) {
+    app.wait_for(selector).expect("operation is visible");
+    let error = app
+        .press(selector)
+        .expect_err("read-only control refuses input");
+    assert!(error.contains("disabled"), "{selector}: {error}");
+}
+
+#[test]
+fn a_read_only_device_list_disables_host_retry_open_and_shutdown() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = app(Scenario::ReadOnly);
+    app.wait_for("Local device hub offline")
+        .expect("failed host status");
+    refuses_press(&mut app, "role:button[Retry]");
+    refuses_press(&mut app, "role:button[Start Pixel]");
+    refuses_press(&mut app, "role:button[Power off iPhone]");
+}
+
+#[test]
+fn a_read_only_open_tab_disables_power_off() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = app(Scenario::ReadOnlyActive);
+    app.wait_for("Device is open.").expect("active device");
+    refuses_press(&mut app, "role:button[Power off device]");
+}
+
+#[test]
+fn a_late_power_off_does_not_dismiss_a_tab_after_switching_threads() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = app(Scenario::CloseAfterSwitch);
+    app.wait_for("Device is open.").expect("active device");
+    app.press("role:button[Power off device]")
+        .expect("power off the device");
+    app.press_key("f6")
+        .expect("switch threads with a pending close");
+    app.wait_for("Finding devices…").expect("old thread hidden");
+    app.press_key("f8").expect("deliver close response");
     verify(&mut app);
 }
