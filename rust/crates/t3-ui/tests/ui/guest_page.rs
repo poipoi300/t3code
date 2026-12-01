@@ -876,3 +876,53 @@ fn an_image_in_a_reply_link_follows_the_link_at_both_widths() {
     linked_images(DESKTOP, "guest_linked_d");
     linked_images(PHONE, "guest_linked_p");
 }
+
+#[test]
+fn hostile_assistant_replies_render_without_crashing_the_guest_page() {
+    let share = "guest_hostile_md";
+    let probe = install(share, true);
+    let mut app = start_on_web(
+        DESKTOP,
+        &format!("https://guest.example/guest?share={share}"),
+    );
+    stream_open(&mut app, &probe);
+    probe.push(view_frame(&[]));
+
+    let deep = format!("{}<b>deep-end</b>", ">".repeat(40_000));
+    let rows = [
+        assistant_row("thread:shared", "h1", 1, "a\n-|\n- <"),
+        assistant_row("thread:shared", "h2", 2, "i\n-\n--\ne\n-"),
+        assistant_row("thread:shared", "h3", 3, &deep),
+        assistant_row("thread:shared", "h4", 4, "Guest still alive"),
+    ];
+    let turn_items: Vec<_> = rows.iter().map(|row| row["item"].clone()).collect();
+    probe.push(json!({
+        "type": "thread",
+        "item": {
+            "kind": "snapshot",
+            "snapshotSequence": 1,
+            "projection": {
+                "thread": thread("thread:shared"),
+                "runs": [],
+                "attempts": [],
+                "nodes": [],
+                "subagents": [],
+                "providerSessions": [],
+                "providerThreads": [],
+                "providerTurns": [],
+                "runtimeRequests": [],
+                "messages": [],
+                "plans": [],
+                "turnItems": turn_items,
+                "checkpointScopes": [],
+                "checkpoints": [],
+                "contextHandoffs": [],
+                "contextTransfers": [],
+                "visibleTurnItems": rows,
+                "updatedAt": NOW,
+            }
+        }
+    }));
+    app.wait_for("Guest still alive")
+        .expect("guest page renders hostile replies without crashing");
+}

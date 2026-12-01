@@ -2918,15 +2918,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c41e0c4fef86961ac6d6f8a82609f55f31b05e4fce149ac5710e439df7619ba4"
 
 [[package]]
-name = "markdown"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5cab8f2cadc416a82d2e783a1946388b31654d391d1c7d92cc1f03e295b1deb"
-dependencies = [
- "unicode-id",
-]
-
-[[package]]
 name = "markup5ever"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3107,15 +3098,15 @@ dependencies = [
 [[package]]
 name = "nsh-base"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=4e84d215f0f3341dfe92958fd4dbf553d4bc6ad8#4e84d215f0f3341dfe92958fd4dbf553d4bc6ad8"
+source = "git+https://github.com/poipoi300/nsh?rev=5bdee1c715f2322a978dbb2f922d541172a4f43c#5bdee1c715f2322a978dbb2f922d541172a4f43c"
 dependencies = [
  "chrono",
  "html5ever",
  "imara-diff",
  "log",
- "markdown",
  "markup5ever_rcdom",
  "nsh-core",
+ "nsh-markdown",
  "regex",
  "ropey",
  "rustc-hash",
@@ -3131,7 +3122,7 @@ dependencies = [
 [[package]]
 name = "nsh-core"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=4e84d215f0f3341dfe92958fd4dbf553d4bc6ad8#4e84d215f0f3341dfe92958fd4dbf553d4bc6ad8"
+source = "git+https://github.com/poipoi300/nsh?rev=5bdee1c715f2322a978dbb2f922d541172a4f43c#5bdee1c715f2322a978dbb2f922d541172a4f43c"
 dependencies = [
  "cap-std",
  "crc32fast",
@@ -3164,7 +3155,7 @@ dependencies = [
 [[package]]
 name = "nsh-engine"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=4e84d215f0f3341dfe92958fd4dbf553d4bc6ad8#4e84d215f0f3341dfe92958fd4dbf553d4bc6ad8"
+source = "git+https://github.com/poipoi300/nsh?rev=5bdee1c715f2322a978dbb2f922d541172a4f43c#5bdee1c715f2322a978dbb2f922d541172a4f43c"
 dependencies = [
  "crossbeam-channel",
  "env_filter",
@@ -3182,7 +3173,7 @@ dependencies = [
 [[package]]
 name = "nsh-macros"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=4e84d215f0f3341dfe92958fd4dbf553d4bc6ad8#4e84d215f0f3341dfe92958fd4dbf553d4bc6ad8"
+source = "git+https://github.com/poipoi300/nsh?rev=5bdee1c715f2322a978dbb2f922d541172a4f43c#5bdee1c715f2322a978dbb2f922d541172a4f43c"
 dependencies = [
  "imagesize 0.15.0",
  "proc-macro2",
@@ -3193,9 +3184,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nsh-markdown"
+version = "1.0.0"
+source = "git+https://github.com/poipoi300/nsh?rev=5bdee1c715f2322a978dbb2f922d541172a4f43c#5bdee1c715f2322a978dbb2f922d541172a4f43c"
+dependencies = [
+ "unicode-id",
+]
+
+[[package]]
 name = "nsh-platform-android"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=4e84d215f0f3341dfe92958fd4dbf553d4bc6ad8#4e84d215f0f3341dfe92958fd4dbf553d4bc6ad8"
+source = "git+https://github.com/poipoi300/nsh?rev=5bdee1c715f2322a978dbb2f922d541172a4f43c#5bdee1c715f2322a978dbb2f922d541172a4f43c"
 dependencies = [
  "jni 0.21.1",
  "libc",
@@ -3212,7 +3211,7 @@ dependencies = [
 [[package]]
 name = "nsh-platform-apple"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=4e84d215f0f3341dfe92958fd4dbf553d4bc6ad8#4e84d215f0f3341dfe92958fd4dbf553d4bc6ad8"
+source = "git+https://github.com/poipoi300/nsh?rev=5bdee1c715f2322a978dbb2f922d541172a4f43c#5bdee1c715f2322a978dbb2f922d541172a4f43c"
 dependencies = [
  "block2",
  "cc",
@@ -3234,7 +3233,7 @@ dependencies = [
 [[package]]
 name = "nsh-platform-linux"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=4e84d215f0f3341dfe92958fd4dbf553d4bc6ad8#4e84d215f0f3341dfe92958fd4dbf553d4bc6ad8"
+source = "git+https://github.com/poipoi300/nsh?rev=5bdee1c715f2322a978dbb2f922d541172a4f43c#5bdee1c715f2322a978dbb2f922d541172a4f43c"
 dependencies = [
  "crossbeam-channel",
  "gtk4",
@@ -3254,7 +3253,7 @@ dependencies = [
 [[package]]
 name = "nsh-platform-macos"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=4e84d215f0f3341dfe92958fd4dbf553d4bc6ad8#4e84d215f0f3341dfe92958fd4dbf553d4bc6ad8"
+source = "git+https://github.com/poipoi300/nsh?rev=5bdee1c715f2322a978dbb2f922d541172a4f43c#5bdee1c715f2322a978dbb2f922d541172a4f43c"
 dependencies = [
  "block2",
  "crossbeam-channel",
@@ -3282,7 +3281,7 @@ dependencies = [
 [[package]]
 name = "nsh-platform-windows"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=4e84d215f0f3341dfe92958fd4dbf553d4bc6ad8#4e84d215f0f3341dfe92958fd4dbf553d4bc6ad8"
+source = "git+https://github.com/poipoi300/nsh?rev=5bdee1c715f2322a978dbb2f922d541172a4f43c#5bdee1c715f2322a978dbb2f922d541172a4f43c"
 dependencies = [
  "crossbeam-channel",
  "image",
@@ -3303,7 +3302,7 @@ dependencies = [
 [[package]]
 name = "nsh-updater"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=4e84d215f0f3341dfe92958fd4dbf553d4bc6ad8#4e84d215f0f3341dfe92958fd4dbf553d4bc6ad8"
+source = "git+https://github.com/poipoi300/nsh?rev=5bdee1c715f2322a978dbb2f922d541172a4f43c#5bdee1c715f2322a978dbb2f922d541172a4f43c"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",

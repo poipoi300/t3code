@@ -3616,14 +3616,14 @@ dependencies = [
 [[package]]
 name = "nsh-base"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=4e84d215f0f3341dfe92958fd4dbf553d4bc6ad8#4e84d215f0f3341dfe92958fd4dbf553d4bc6ad8"
+source = "git+https://github.com/poipoi300/nsh?rev=5bdee1c715f2322a978dbb2f922d541172a4f43c#5bdee1c715f2322a978dbb2f922d541172a4f43c"
 dependencies = [
  "chrono",
  "html5ever",
  "log",
- "markdown",
  "markup5ever_rcdom",
  "nsh-core",
+ "nsh-markdown",
  "regex",
  "rustc-hash",
  "serde",
@@ -3635,7 +3635,7 @@ dependencies = [
 [[package]]
 name = "nsh-core"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=4e84d215f0f3341dfe92958fd4dbf553d4bc6ad8#4e84d215f0f3341dfe92958fd4dbf553d4bc6ad8"
+source = "git+https://github.com/poipoi300/nsh?rev=5bdee1c715f2322a978dbb2f922d541172a4f43c#5bdee1c715f2322a978dbb2f922d541172a4f43c"
 dependencies = [
  "cap-std 4.0.3",
  "crc32fast",
@@ -3664,7 +3664,7 @@ dependencies = [
 [[package]]
 name = "nsh-macros"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=4e84d215f0f3341dfe92958fd4dbf553d4bc6ad8#4e84d215f0f3341dfe92958fd4dbf553d4bc6ad8"
+source = "git+https://github.com/poipoi300/nsh?rev=5bdee1c715f2322a978dbb2f922d541172a4f43c#5bdee1c715f2322a978dbb2f922d541172a4f43c"
 dependencies = [
  "imagesize",
  "proc-macro2",
@@ -3672,6 +3672,14 @@ dependencies = [
  "syn 2.0.119",
  "ttf-parser",
  "wuff",
+]
+
+[[package]]
+name = "nsh-markdown"
+version = "1.0.0"
+source = "git+https://github.com/poipoi300/nsh?rev=5bdee1c715f2322a978dbb2f922d541172a4f43c#5bdee1c715f2322a978dbb2f922d541172a4f43c"
+dependencies = [
+ "unicode-id",
 ]
 
 [[package]]
