@@ -1,6 +1,16 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
+use crate::{
+    ClientStore,
+    composition::{ClientRuntime, Spawner},
+    connection::Phase,
+    testing::environment::{EnvironmentPlatform, FakeEnvironment},
+};
+use futures::{executor::LocalPool, task::LocalSpawnExt};
+use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
+
+const UPDATE: &str = "server.updateSettings";
 
 fn patch(value: Value) -> SettingsPatch {
     value.as_object().unwrap().clone()
@@ -59,7 +69,12 @@ fn queued_plain_toggle_refuses_a_setting_locked_in_the_replacement_config() {
 fn assert_queued_toggle_refused(reconnect: ReconnectWith) {
     let (outcome, writes) = queued_toggle(reconnect);
     assert_eq!(writes, [json!({"autoResumeLimitedThreads": false})]);
+    assert_session_changed(outcome);
+}
+
+fn assert_session_changed(outcome: SettingsUpdateOutcome) {
     assert!(outcome.failed);
+    assert!(outcome.saved_environments.is_empty());
     let notice = outcome.toast.unwrap();
     assert!(!notice.error);
     assert_eq!(
@@ -77,18 +92,12 @@ enum ReconnectWith {
     Locked,
 }
 
-fn queued_toggle(reconnect: ReconnectWith) -> (SettingsUpdateOutcome, Vec<Value>) {
-    use crate::{
-        ClientStore,
-        composition::{ClientRuntime, Spawner},
-        connection::Phase,
-        testing::environment::FakeEnvironment,
-    };
-    use futures::{executor::LocalPool, task::LocalSpawnExt};
-    use std::cell::RefCell;
-    use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
-
-    const UPDATE: &str = "server.updateSettings";
+fn settings_fixture() -> (
+    LocalPool,
+    FakeEnvironment,
+    ClientRuntime<EnvironmentPlatform>,
+    Spawner,
+) {
     let mut pool = LocalPool::new();
     let spawner = pool.spawner();
     let spawn: Spawner = Rc::new(move |future| spawner.spawn_local(future).unwrap());
@@ -101,8 +110,64 @@ fn queued_toggle(reconnect: ReconnectWith) -> (SettingsUpdateOutcome, Vec<Value>
         OrchestrationV2CreationSource::Web,
         spawn.clone(),
     );
-    let id = pool.run_until(runtime.pair(server.pairing())).unwrap();
+    pool.run_until(runtime.pair(server.pairing())).unwrap();
     pool.run_until_stalled();
+    (pool, server, runtime, spawn)
+}
+
+#[test]
+fn a_scoped_settings_write_queued_at_disconnect_reports_session_changed() {
+    let (mut pool, server, runtime, _) = settings_fixture();
+    let settings = runtime.settings();
+    let view = settings.scope_view(SettingsPage::Threads, &SettingsScopeSearch::default());
+    server.disconnect_sockets();
+    let result =
+        pool.run_until(settings.update(&view, patch(json!({"autoResumeLimitedThreads": false}))));
+    assert!(server.calls(UPDATE).is_empty());
+    assert_session_changed(result);
+}
+
+#[test]
+fn a_scoped_settings_plan_that_can_no_longer_bind_reports_session_changed() {
+    let (mut pool, server, runtime, _) = settings_fixture();
+    let settings = runtime.settings();
+    let view = settings.scope_view(SettingsPage::Threads, &SettingsScopeSearch::default());
+    let plan = plan_scoped_settings_patch(
+        &view.scope,
+        &view.selected.environments,
+        &patch(json!({"autoResumeLimitedThreads": false})),
+        view.device_only,
+    );
+    assert_eq!(plan.server_writes.len(), 1);
+    server.disconnect_sockets();
+    pool.run_until_stalled();
+
+    let outcome = pool.run_until(settings.run(plan));
+    assert!(server.calls(UPDATE).is_empty());
+    assert_session_changed(outcome);
+}
+
+#[test]
+fn an_inactive_settings_endpoint_reports_session_changed_before_permission_checks() {
+    let (mut pool, server, runtime, _) = settings_fixture();
+    let session = runtime
+        .client(&EnvironmentId("env".into()))
+        .unwrap()
+        .session()
+        .unwrap();
+    session.invalidate();
+    let outcome = pool.run_until(SettingsService::<EnvironmentPlatform>::send_settings_patch(
+        &session,
+        &patch(json!({"autoResumeLimitedThreads": false})),
+        false,
+    ));
+    assert!(matches!(outcome, Err(SettingsSaveError::SessionChanged)));
+    assert!(server.calls(UPDATE).is_empty());
+}
+
+fn queued_toggle(reconnect: ReconnectWith) -> (SettingsUpdateOutcome, Vec<Value>) {
+    let (mut pool, server, runtime, spawn) = settings_fixture();
+    let id = EnvironmentId("env".into());
     let original = runtime.client(&id).unwrap().serial();
 
     let settings = runtime.settings();
@@ -173,8 +238,10 @@ fn queued_toggle(reconnect: ReconnectWith) -> (SettingsUpdateOutcome, Vec<Value>
     let first = pool.run_until(first_outcome).unwrap();
     assert!(first.failed);
     assert!(first.saved_environments.is_empty());
+    let first_toast = first.toast.unwrap();
+    assert!(!first_toast.error, "a lost reply is a warning");
     assert_eq!(
-        first.toast.unwrap().title.english(),
+        first_toast.title.english(),
         ClientError::DeliveryUnknown.to_string()
     );
 

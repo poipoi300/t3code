@@ -268,6 +268,7 @@ pub enum ReviewFixture {
     PublishedThemes,
     WorktreeCleanup,
     Keybindings,
+    ScopedSettingsLostReply,
 }
 
 #[derive(Clone, PartialEq, Props)]
@@ -345,6 +346,31 @@ fn Connected(props: ConnectedProps) -> impl IntoElement {
                 ));
             }
         });
+    }
+    let settings_lost_reply = props.review == ReviewFixture::ScopedSettingsLostReply as usize;
+    if settings_lost_reply {
+        let other = FakeEnvironment::at_origin("other", "https://laptop.test", spawner.clone());
+        for (machine, label) in [(&server, "Office"), (&other, "Laptop")] {
+            machine.set_label(label);
+            machine.set_permissions(&["orchestration:read", "settings:write"]);
+            machine.edit_config(|config| {
+                config["environment"]["label"] = serde_json::json!(label);
+                config["settings"]["autoResumeLimitedThreads"] = serde_json::json!(true);
+            });
+        }
+        let mut saved = serde_json::Value::Null;
+        other.edit_config(|config| saved = config["settings"].clone());
+        saved["autoResumeLimitedThreads"] = serde_json::json!(false);
+        other.reply("server.updateSettings", Ok(saved));
+        let lost = server.clone();
+        let held_reply = lost.defer_reply("server.updateSettings");
+        on_key("ctrl+shift+e", move |_| {
+            if !held_reply.is_canceled() {
+                lost.disconnect_sockets();
+            }
+        });
+        platform = platform.with_environment(&other);
+        extra = Some(other);
     }
     if props.review == ReviewFixture::SlowAppearance as usize {
         use t3_client::platform::StorageKey;
@@ -462,6 +488,12 @@ fn Connected(props: ConnectedProps) -> impl IntoElement {
                     client
                         .client(id)
                         .is_some_and(|client| client.session().is_some())
+                        && (!settings_lost_reply
+                            || store
+                                .snapshot()
+                                .environments
+                                .get(id)
+                                .is_some_and(|env| env.config.is_some()))
                 });
                 if session && config && other_ready {
                     ready.set(true);
@@ -524,7 +556,7 @@ fn Connected(props: ConnectedProps) -> impl IntoElement {
     on_key("ctrl+shift+u", move |_| {
         updates.set(observed.calls("server.updateSettings"))
     });
-    view()
+    let content = view()
         .flex_1()
         .child(text(move || {
             if ready.get() {
@@ -558,7 +590,13 @@ fn Connected(props: ConnectedProps) -> impl IntoElement {
                     format!("Palette presses {}", palette_presses.get())
                 }))
         }))
-        .child(untracked(|| shell::screen_for(page, &client)))
+        .child(untracked(|| shell::screen_for(page, &client)));
+    if settings_lost_reply {
+        t3_ui::ui::toast::toast_provider(content, t3_ui::ui::toast::Position::TopRight)
+            .into_element()
+    } else {
+        content.into_element()
+    }
 }
 
 pub fn start_connected(window: (f32, f32), page: SettingsPage, remote: Remote) -> Headless {

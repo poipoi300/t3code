@@ -2,7 +2,7 @@
 
 use t3_ui::state::nav::SettingsPage;
 
-use crate::set_shell::{Remote, start, start_connected};
+use crate::set_shell::{Remote, ReviewFixture, start, start_connected, start_connected_with};
 
 /// Tall enough for the whole page: `matches` sees only views inside the viewport.
 const TALL: (f32, f32) = (1280.0, 4000.0);
@@ -114,4 +114,24 @@ fn picking_an_option_in_a_select_sends_one_settings_write_after_it_closes() {
         .expect("one settings write after the select closed");
     app.wait_for("text:/\"defaultThreadEnvMode\":\"worktree\"/")
         .expect("the patch the environment received");
+}
+
+#[test]
+fn a_scoped_toggle_names_the_environment_that_lost_its_reply() {
+    let mut app = start_connected_with(
+        TALL,
+        SettingsPage::Threads,
+        Remote::default(),
+        ReviewFixture::ScopedSettingsLostReply,
+    );
+    app.press("role:switch[Resume after usage limits]")
+        .expect("toggle on both environments");
+    app.press("id:read-server").expect("read the pending write");
+    app.wait_for("Updates 1")
+        .expect("Office received the write");
+    app.press_key("ctrl+shift+e").expect("disconnect Office");
+    app.wait_for("Connection lost. The change may not have applied.")
+        .expect("uncertain result");
+    app.wait_for(r"text:/^The change may not have applied on Office\.\s+Saved on Laptop\.$/")
+        .expect("the toast identifies both outcomes");
 }
