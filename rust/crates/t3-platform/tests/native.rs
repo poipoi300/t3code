@@ -570,6 +570,120 @@ async fn websocket_carries_effect_rpc_to_a_real_t3_rpc_server() {
 }
 
 #[tokio::test]
+async fn a_native_rpc_write_without_a_reply_is_unknown_even_if_flush_is_cancelled() {
+    use t3_client::{
+        authorization::{AuthorizedEnvironment, HttpAuthorization, RemoteAuthorization, Sensitive},
+        connection::{SessionFactory, socket::PlatformSessionFactory},
+        environment::SessionIdentity,
+        rpc::{RpcCallError, RpcEndpoint},
+        types::{EnvironmentId, Generation},
+    };
+    use t3_contracts::rpc::WsOrchestrationV2DispatchCommandRpc;
+
+    let (platform, _dir, _) = platform().await;
+    let platform = Rc::new(platform);
+    let authorization = RemoteAuthorization::direct(platform.clone());
+    let identity = SessionIdentity {
+        environment: EnvironmentId("native-test".into()),
+        generation: Generation(1),
+        account: None,
+        dpop_thumbprint: None,
+    };
+    authorization.begin_session(&identity).await.unwrap();
+    let factory = PlatformSessionFactory::new(platform, authorization);
+    // The small request reaches the peer in full. The large one must still be flushing
+    // when the client invalidates the session: the peer's window is small and it reads only the header.
+    const LARGE: usize = 8 * 1024 * 1024;
+    for title_size in [1, LARGE] {
+        let listener = tokio::net::TcpSocket::new_v4().unwrap();
+        listener.set_recv_buffer_size(4096).unwrap();
+        listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = listener.listen(2).unwrap();
+        let address = listener.local_addr().unwrap();
+        let prepared = AuthorizedEnvironment {
+            session: identity.clone(),
+            http_base_url: format!("http://{address}"),
+            socket_url: Sensitive(format!("ws://{address}/ws")),
+            authorization: HttpAuthorization::Bearer(Sensitive("fixture".into())),
+            descriptor: None,
+        };
+        let (header_read, reading) = oneshot::channel();
+        let (client_finished, finished) = oneshot::channel();
+        let server = async {
+            let (mut http, _) = listener.accept().await.unwrap();
+            let (head, _) = read_request(&mut http).await;
+            assert!(head.starts_with("GET /api/auth/session "));
+            let body = json!({
+                "authenticated": true,
+                "auth": {"policy":"remote-reachable","bootstrapMethods":[],"sessionMethods":[],"sessionCookieName":"session"},
+                "permissions": ["orchestration:operate"]
+            });
+            let body = body.to_string();
+            http.write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            ).as_bytes()).await.unwrap();
+            drop(http);
+
+            let mut socket = accept(&listener, None).await;
+            if title_size == LARGE {
+                let mut stream = socket.into_inner();
+                let mut header = [0; 14];
+                stream.read_exact(&mut header).await.unwrap();
+                assert_eq!(header[0], 0x81, "final WebSocket text frame");
+                assert_eq!(header[1], 0xff, "masked frame with 64-bit length");
+                let len = u64::from_be_bytes(header[2..10].try_into().unwrap());
+                assert!(len > LARGE as u64, "large RPC frame");
+                header_read.send(()).unwrap();
+                finished.await.unwrap();
+            } else {
+                let message = socket.next().await.unwrap().unwrap().into_text().unwrap();
+                let requests: Vec<t3_rpc::ClientMessage> =
+                    t3_rpc::codec::decode(&t3_rpc::Frame::Text(message.to_string())).unwrap();
+                assert!(matches!(
+                    requests.as_slice(),
+                    [t3_rpc::ClientMessage::Request(request)]
+                        if request.tag == "orchestration.dispatchCommand"
+                ));
+            }
+        };
+        let client = async {
+            let session = factory.open(&prepared).await.unwrap();
+            let input = serde_json::from_value(json!({
+                "type": "thread.metadata.update",
+                "commandId": "command",
+                "threadId": "thread",
+                "title": "a".repeat(title_size),
+            }))
+            .unwrap();
+            let invalidate_after_header = async {
+                if title_size == LARGE {
+                    reading.await.unwrap();
+                    session.invalidate();
+                }
+            };
+            let (outcome, (), ()) = futures::join!(
+                session.command::<WsOrchestrationV2DispatchCommandRpc>(input),
+                session.run(),
+                invalidate_after_header,
+            );
+            assert!(
+                matches!(outcome, Err(RpcCallError::Unknown)),
+                "title size {title_size}: {outcome:?}"
+            );
+            if title_size == LARGE {
+                client_finished.send(()).unwrap();
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(client, server);
+        })
+        .await
+        .expect("loopback RPC and peer shutdown");
+    }
+}
+
+#[tokio::test]
 async fn a_dropped_receive_loses_no_frame_and_peer_close_ends_the_stream() {
     let (platform, _dir, _) = platform().await;
     let (listener, address) = bind().await;
