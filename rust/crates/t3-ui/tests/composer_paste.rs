@@ -5,8 +5,9 @@
 //! `thread_chip_fragment` and `clipboard_html`), so a round trip is the real producer's output.
 
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
-use futures::{FutureExt, StreamExt};
+use futures::{FutureExt, StreamExt, channel::oneshot};
 use nsh_core::prelude::*;
 use nsh_engine::{EngineConfig, Root};
 use nsh_testing::Headless;
@@ -195,6 +196,20 @@ fn PasteFixture(props: FixtureProps) -> impl IntoElement {
         });
     }
     let dispatched = signal(String::new());
+    // The options the open question's answer has chosen.
+    let selected = signal(String::new());
+    {
+        let session = client.pending_user_input(&key());
+        let mut changes = session.changes();
+        spawn(async move {
+            while changes.next().await.is_some() {
+                if let Some(view) = session.view() {
+                    selected.set(format!("{:?}", view.selected_option_values));
+                }
+            }
+        });
+    }
+    let configure = client.clone();
     let content = view()
         .w_full()
         .h_full()
@@ -208,6 +223,26 @@ fn PasteFixture(props: FixtureProps) -> impl IntoElement {
                 .child(text("Read server")),
         )
         .child(text(move || format!("Last dispatch {}", dispatched.get())))
+        .child(text(move || format!("Selected {}", selected.get())))
+        .child(
+            nsh_base::button()
+                .test_id("refuse-answer-files")
+                .on_press(move || {
+                    let environment = key().environment;
+                    let snapshot = configure.store().snapshot();
+                    let Some(entry) = snapshot.environments.get(&environment) else {
+                        return;
+                    };
+                    if let Some(config) = entry.config.as_deref() {
+                        let mut config = config.clone();
+                        config.environment.capabilities.question_attachments = Some(false);
+                        configure
+                            .store()
+                            .set_config(&environment, entry.session, config);
+                    }
+                })
+                .child(text("Refuse answer files")),
+        )
         .child(text(move || {
             if ready.get() {
                 "Session ready"
@@ -258,8 +293,40 @@ fn start_question(answer_files: bool, literal: bool) -> Headless {
 }
 
 fn start_fixture(props: FixtureProps) -> Headless {
+    start_picking(props, HeldPicker::default())
+}
+
+/// A file picker that answers with `notes.txt`, once `held` is released.
+#[derive(Default)]
+struct HeldPicker {
+    held: Mutex<Option<oneshot::Receiver<()>>>,
+}
+
+impl nsh_core::picker::PickerBackend for HeldPicker {
+    fn pick_images(&self, _: nsh_core::picker::PickRequest) -> nsh_core::picker::PickFuture {
+        unreachable!("Attach files uses the file picker");
+    }
+    fn pick_files(&self, _: nsh_core::picker::FilePickRequest) -> nsh_core::picker::FilePickFuture {
+        let held = self.held.lock().ok().and_then(|mut held| held.take());
+        Box::pin(async move {
+            if let Some(held) = held {
+                let _ = held.await;
+            }
+            Ok(nsh_core::picker::FilePickSelection::new(vec![
+                nsh_core::picker::PickedFile::new(
+                    "notes.txt",
+                    "text/plain",
+                    nsh_core::ImageData::new(b"hello".to_vec()),
+                ),
+            ]))
+        })
+    }
+}
+
+fn start_picking(props: FixtureProps, picker: HeldPicker) -> Headless {
     let mut config = EngineConfig {
         ui_sets: t3_ui::registries(),
+        picker: Some(Arc::new(picker)),
         viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
         ..EngineConfig::new(Root::new::<PasteFixture>(move || props.clone()))
     };
@@ -653,12 +720,41 @@ fn a_paste_too_large_to_edit_becomes_a_text_file() {
 const TOO_LARGE: &str = "Pasted text is too large for this message";
 const NO_FILES: &str = "This question cannot accept attachments.";
 
+/// How many times `name` is on screen on its own, as a file's row or chip shows it.
+fn shown_times(app: &mut Headless, name: &str) -> usize {
+    app.screen()
+        .texts()
+        .iter()
+        .filter(|text| &text[..] == name)
+        .count()
+}
+
+/// The answer's own text is as it was and its chosen option is still chosen.
+fn assert_answer_untouched(app: &mut Headless) {
+    assert!(shows_draft(app, ""), "{:?}", app.screen().texts());
+    assert!(
+        app.screen().shows("Selected [\"parser\"]"),
+        "{:?}",
+        app.screen().texts()
+    );
+}
+
+/// An open question with its option chosen.
+fn start_chosen() -> Headless {
+    let mut app = start_question(true, false);
+    app.press("text:Parser only").expect("choose the option");
+    app.wait_for("Selected [\"parser\"]").expect("chosen");
+    app
+}
+
 #[test]
 fn a_large_paste_into_an_answer_joins_the_answers_files() {
-    let mut app = start_question(true, false);
+    let mut app = start_chosen();
     paste(&mut app, &"word ".repeat(8_000), "");
     app.wait_for("text:pasted-text.txt")
         .expect("the strip shows the answer's file");
+    assert_answer_untouched(&mut app);
+    assert_eq!(shown_times(&mut app, "pasted-text.txt"), 1, "once, beside");
     assert!(
         app.screen()
             .shows("Client files [\"editor:pasted-text.txt\"]"),
@@ -733,4 +829,95 @@ fn a_large_copy_of_chips_stays_text_in_an_answer() {
         "copied chips are not a file"
     );
     assert!(shows_draft(&mut app, &text));
+}
+
+const PNG: &[u8] = &[
+    0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0,
+    1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89, 0, 0, 0, 10, b'I', b'D', b'A', b'T',
+    0x78, 0x9c, 0x63, 0, 1, 0, 0, 5, 0, 1, 0x0d, 0x0a, 0x2d, 0xb4, 0, 0, 0, 0, b'I', b'E', b'N',
+    b'D', 0xae, 0x42, 0x60, 0x82,
+];
+
+#[test]
+fn files_and_images_pasted_or_picked_into_an_answer_stay_beside_it() {
+    let mut app = start_chosen();
+    let mut event = nsh_core::PasteEvent::default();
+    event.files = vec![
+        nsh_core::PastedFile::new("spec.pdf", "application/pdf", b"%PDF".to_vec()),
+        nsh_core::PastedFile::new("shot.png", "image/png", PNG.to_vec()),
+    ];
+    paste_event(&mut app, &event);
+    app.wait_for("text:spec.pdf").expect("the pasted file");
+    app.wait_for("label:Preview shot.png").expect("the image");
+    app.press("role:button[Attach files]").expect("picker");
+    app.wait_for("text:notes.txt").expect("the picked file");
+    app.settle();
+    assert_answer_untouched(&mut app);
+    assert_eq!(shown_times(&mut app, "spec.pdf"), 1);
+    assert_eq!(shown_times(&mut app, "notes.txt"), 1);
+    assert!(
+        app.screen()
+            .shows("Client files [\"editor:spec.pdf\", \"editor:notes.txt\"]"),
+        "{:?}",
+        app.screen().texts()
+    );
+}
+
+/// The picker stays open while the question changes under it.
+#[test]
+fn files_picked_for_an_answer_that_stopped_taking_them_are_refused() {
+    let (release, held) = oneshot::channel();
+    let mut app = start_picking(
+        FixtureProps {
+            files: true,
+            question: true,
+            upload_limit: 1 << 20,
+            answer_files: true,
+            literal: false,
+        },
+        HeldPicker {
+            held: Mutex::new(Some(held)),
+        },
+    );
+    app.wait_for("text:Which scope should change?")
+        .expect("the question owns the composer");
+    app.press("role:button[Attach files]").expect("picker");
+    app.press("id:refuse-answer-files")
+        .expect("the answer stops taking files");
+    app.settle();
+    release.send(()).expect("the picker answers");
+    app.wait_for(NO_FILES).expect("the refusal");
+    assert!(
+        app.screen().shows("Client files []"),
+        "{:?}",
+        app.screen().texts()
+    );
+}
+
+#[test]
+fn context_copied_into_an_answer_resolves_only_what_the_answer_sends() {
+    let review = json!({"version":1,"kind":"review-comment","contextId":"review-comment_r",
+        "label":"a.rs L1","sectionId":"s","sectionTitle":"Changes","filePath":"a.rs",
+        "startIndex":0,"endIndex":0,"rangeLabel":"L1","text":"Fix off-by-one","diff":"+x"});
+    let terminal = json!({"version":1,"kind":"terminal","contextId":"terminal_t",
+        "label":"Shell line 1","terminalId":"t","terminalLabel":"Shell","lineStart":1,
+        "lineEnd":1,"text":"ls"});
+    let text = "[a.rs L1](t3-context://v1/review-comment/review-comment_r) \
+        [Shell line 1](t3-context://v1/terminal/terminal_t) ";
+    let mut app = start_question(true, false);
+    paste(
+        &mut app,
+        text,
+        &html_of(text, &fragment(vec![review, terminal])),
+    );
+    app.wait_for("label:Unavailable context, Shell line 1")
+        .expect("an answer sends no terminal output");
+    assert_eq!(
+        app.screen().matches("label:Unavailable context, a.rs L1"),
+        Ok(false),
+        "the review comment is sent, so its chip resolves"
+    );
+    let sent = send(&mut app, "answers");
+    assert!(!sent.contains("t3-context://v1/review-comment/"), "{sent}");
+    assert!(sent.contains("Fix off-by-one"), "{sent}");
 }

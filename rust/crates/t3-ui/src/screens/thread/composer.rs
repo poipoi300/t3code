@@ -452,11 +452,12 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
     let answer_chips = signal(None::<Signal<Shared<ChipData>>>);
     {
         let client = client.clone();
+        let thread = key.clone();
         effect(move || {
             let target = question_target.get();
             untracked(|| {
                 answer_chips.set(target.map(|target| {
-                    let session = client.composer_chips(target);
+                    let session = client.composer_chips(target).answering(thread.clone());
                     let source = session.clone();
                     owner.run(|| {
                         watch(session.changes(), move || {
@@ -472,12 +473,10 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
             });
         });
     }
-    let chip_data = computed(move || {
-        let mut data = chip_view.with(|data| ChipData::clone(data));
-        if let Some(answer) = answer_chips.get() {
-            answer.with(|answer| data.include(answer));
-        }
-        data
+    // The editor shows an open question's answer, whose chips resolve only what it sends.
+    let chip_data = computed(move || match answer_chips.get() {
+        Some(answer) => answer.with(|data| ChipData::clone(data)),
+        None => chip_view.with(|data| ChipData::clone(data)),
     });
     let chips = ChipContext::for_thread(chip_data, key.clone());
 

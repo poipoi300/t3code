@@ -190,6 +190,13 @@ impl ComposerAttachments {
         self.owner.spawn(async move {
             let picked = answer.await;
             self.picking.set(false);
+            // The question can start sending, or stop taking files, while the dialog is open.
+            if self.refuses() {
+                if picked.is_ok_and(|picked| !picked.files.is_empty() || picked.truncated) {
+                    refused_toast();
+                }
+                return;
+            }
             if self.disabled.get_untracked() {
                 return;
             }
