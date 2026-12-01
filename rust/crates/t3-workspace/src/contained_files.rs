@@ -155,6 +155,12 @@ fn identity(file: &File) -> io::Result<FileIdentity> {
 }
 
 impl ContainedFile {
+    /// The opened handle, for a caller that streams the very file it checked. Reads through
+    /// [`Self::read_at`] leave its position at the start.
+    pub fn into_file(self) -> File {
+        self.file
+    }
+
     pub fn stat(&self) -> io::Result<FileStat> {
         use cap_fs_ext::MetadataExt;
         let metadata = cap_std::fs::Metadata::from_file(&self.file)?;

@@ -21,10 +21,19 @@ use t3_contracts::{
         GuestSubmitRequest,
     },
 };
+#[cfg(feature = "workspace")]
+use t3_contracts::{
+    chat_attachment::{ChatAttachment, PROVIDER_SEND_TURN_SUPPORTED_IMAGE_MIME_TYPES},
+    guest_share::{GUEST_ATTACHMENT_ROUTE, GUEST_MEDIA_ROUTE},
+};
 
 use crate::{adapters::guest::GuestAdapter, services::ServiceRegistry};
 
 pub fn routes(router: Router<Arc<ServiceRegistry>>) -> Router<Arc<ServiceRegistry>> {
+    #[cfg(feature = "workspace")]
+    let router = router
+        .route(GUEST_ATTACHMENT_ROUTE, get(attachment))
+        .route(GUEST_MEDIA_ROUTE, get(media));
     router
         .route("/api/guest/redeem", post(redeem))
         .route("/api/guest/session", get(session))
@@ -195,7 +204,7 @@ async fn stream(State(services): State<Arc<ServiceRegistry>>, request: Request) 
         Ok(value) => value,
         Err(error) => return error_response(error),
     };
-    let events = match adapter.sharing.stream(&token).await {
+    let events = match adapter.content.stream(&token).await {
         Ok(events) => events,
         Err(error) => return error_response(error),
     };
@@ -249,11 +258,11 @@ async fn history(State(services): State<Arc<ServiceRegistry>>, request: Request)
     let Some(cursor) = param(&request, "cursor").filter(|cursor| !cursor.is_empty()) else {
         return bad_request();
     };
-    let (adapter, _, thread) = match authorize(&services, credential(&request)).await {
+    let (adapter, token, _) = match authorize(&services, credential(&request)).await {
         Ok(value) => value,
         Err(error) => return error_response(error),
     };
-    match adapter.history(thread, cursor).await {
+    match adapter.content.history(&token, &cursor).await {
         Ok(page) => uncached(Json(page).into_response()),
         Err(error) => error_response(error),
     }
@@ -326,4 +335,114 @@ async fn command_output(
         }
     };
     sse(events.take_until(revoked), &services)
+}
+
+/// A file in the shared thread. Images of the four checked types load inline; anything else
+/// downloads as bytes, so a shared HTML or SVG file never renders as a page on this origin.
+#[cfg(feature = "workspace")]
+async fn attachment(State(services): State<Arc<ServiceRegistry>>, request: Request) -> Response {
+    let Some(id) = param(&request, "id").filter(|id| !id.is_empty()) else {
+        return bad_request();
+    };
+    let (adapter, token, _) = match authorize(&services, credential(&request)).await {
+        Ok(value) => value,
+        Err(error) => return error_response(error),
+    };
+    let found = match adapter.content.attachment(&token, &id).await {
+        Ok(found) => found,
+        Err(error) => return error_response(error),
+    };
+    let Some((file, size)) = adapter.open_attachment(&found.path) else {
+        return error_response(denied(GuestFailure::Unavailable));
+    };
+    let (name, image) = match &found.attachment {
+        ChatAttachment::Image(image) => (
+            &image.name,
+            PROVIDER_SEND_TURN_SUPPORTED_IMAGE_MIME_TYPES
+                .iter()
+                .find(|mime| **mime == image.mime_type),
+        ),
+        ChatAttachment::File(file) => (&file.name, None),
+        ChatAttachment::Unknown(_) => return error_response(denied(GuestFailure::Unavailable)),
+    };
+    match image {
+        Some(mime) => file_response(file, size, mime, None),
+        None => file_response(
+            file,
+            size,
+            "application/octet-stream",
+            Some(crate::handlers::workspace_terminal::download_disposition(
+                Some(name),
+            )),
+        ),
+    }
+}
+
+/// Only an image an agent reply shows loads; anything else on the host is refused.
+#[cfg(feature = "workspace")]
+async fn media(State(services): State<Arc<ServiceRegistry>>, request: Request) -> Response {
+    let Some(path) = param(&request, "path").filter(|path| !path.is_empty()) else {
+        return bad_request();
+    };
+    let (adapter, token, _) = match authorize(&services, credential(&request)).await {
+        Ok(value) => value,
+        Err(error) => return error_response(error),
+    };
+    match adapter
+        .content
+        .media(&token, std::path::Path::new(&path))
+        .await
+    {
+        Ok(media) => file_response(media.file, media.size, media.mime_type, None),
+        Err(error) => error_response(error),
+    }
+}
+
+/// The checked file, streamed from its open handle and no longer than it was when checked, with
+/// TypeScript's `FILE_HEADERS`: never cached, never sniffed, and sandboxed with no sources, so
+/// a file never runs as a page on this origin whatever its bytes.
+#[cfg(feature = "workspace")]
+fn file_response(
+    file: std::fs::File,
+    size: u64,
+    content_type: &'static str,
+    disposition: Option<String>,
+) -> Response {
+    use tokio::io::AsyncReadExt;
+    let failed = || uncached(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    let Ok(modified) = file.metadata().and_then(|metadata| metadata.modified()) else {
+        return failed();
+    };
+    let millis = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis());
+    let mut response = Response::new(body::Body::from_stream(tokio_util::io::ReaderStream::new(
+        tokio::fs::File::from_std(file).take(size),
+    )));
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    for (name, value) in [
+        (header::ETAG, Some(format!("W/\"{size:x}-{millis:x}\""))),
+        (
+            header::LAST_MODIFIED,
+            Some(httpdate::fmt_http_date(modified)),
+        ),
+        (header::CONTENT_DISPOSITION, disposition),
+    ] {
+        let Some(value) = value else { continue };
+        let Ok(value) = HeaderValue::from_str(&value) else {
+            return failed();
+        };
+        headers.insert(name, value);
+    }
+    uncached(response)
 }

@@ -6,6 +6,7 @@ use futures::StreamExt;
 use serde_json::Value;
 use t3_contracts::{
     base_schemas::ThreadId,
+    chat_attachment::ChatAttachment,
     guest_share::{
         GUEST_MESSAGE_MAX_LENGTH, GUEST_NAME_MAX_LENGTH, GUEST_PENDING_MESSAGE_LIMIT,
         ThreadGuestMessageStatus,
@@ -16,8 +17,12 @@ use t3_contracts::{
     },
     orchestration_v2_id_table::IdOrIndex,
 };
+use t3_shared::markdown_destination::{image_destination_host_path, is_windows_absolute};
 
-use super::transport::{GuestError, GuestFailure, GuestStreamHandle, GuestTransport};
+use super::{
+    http::requests,
+    transport::{GuestError, GuestFailure, GuestStreamHandle, GuestTransport},
+};
 use crate::{
     ClientError,
     composition::Spawner,
@@ -34,12 +39,42 @@ pub enum TranscriptRole {
     Command,
 }
 
+/// A message's file as the guest page draws it: a picture, or a row that downloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestAttachment {
+    pub id: String,
+    pub name: String,
+    pub size_bytes: u64,
+    pub image: bool,
+}
+
+/// The files of one message, as `GuestMessageAttachments` picks them; unknown kinds are left out.
+pub fn guest_attachments(attachments: &[ChatAttachment]) -> Vec<GuestAttachment> {
+    attachments
+        .iter()
+        .filter_map(|attachment| {
+            let (id, name, size, image) = match attachment {
+                ChatAttachment::Image(v) => (&v.id, &v.name, &v.size_bytes, true),
+                ChatAttachment::File(v) => (&v.id, &v.name, &v.size_bytes, false),
+                ChatAttachment::Unknown(_) => return None,
+            };
+            Some(GuestAttachment {
+                id: id.as_str().to_owned(),
+                name: name.clone(),
+                size_bytes: *size,
+                image,
+            })
+        })
+        .collect()
+}
+
 /// One readable row of the shared conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptRow {
     pub id: String,
     pub role: TranscriptRole,
     pub text: String,
+    pub attachments: Vec<GuestAttachment>,
     pub exit_code: Option<i64>,
     pub running: bool,
 }
@@ -166,6 +201,7 @@ impl GuestSession {
                     id,
                     role: TranscriptRole::Person,
                     text: v.text.clone(),
+                    attachments: guest_attachments(&v.attachments),
                     exit_code: None,
                     running: false,
                 }),
@@ -173,6 +209,7 @@ impl GuestSession {
                     id,
                     role: TranscriptRole::Assistant,
                     text: v.text.clone(),
+                    attachments: Vec::new(),
                     exit_code: None,
                     running: v.streaming,
                 }),
@@ -180,6 +217,7 @@ impl GuestSession {
                     id,
                     role: TranscriptRole::Command,
                     text: v.input.clone(),
+                    attachments: Vec::new(),
                     exit_code: v.exit_code.flatten(),
                     running: items::active(item),
                 }),
@@ -363,6 +401,33 @@ impl GuestClient {
 
     pub fn snapshot<R>(&self, read: impl FnOnce(&GuestSession) -> R) -> R {
         read(&self.state.borrow())
+    }
+
+    /// Where the platform loads an attachment of the shared thread.
+    pub fn attachment_url(&self, id: &str) -> Option<String> {
+        self.transport
+            .resource_url(&requests::attachment(&self.share, id).path)
+    }
+
+    /// Where an image a reply shows loads: a web image from where it is, a file on the owner's
+    /// machine through the share (`HostImageUrlContext`), which serves it only if the reply shows
+    /// it. `None` for anything else, a relative or network path included.
+    pub fn image_url(&self, source: &str) -> Option<String> {
+        let web = ["http://", "https://", "data:image/"].iter().any(|scheme| {
+            source
+                .get(..scheme.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+        });
+        if web {
+            return Some(source.to_owned());
+        }
+        let path = image_destination_host_path(source)?;
+        let network = path.starts_with("//") || path.starts_with("\\");
+        if network || !(path.starts_with('/') || is_windows_absolute(&path)) {
+            return None;
+        }
+        self.transport
+            .resource_url(&requests::media(&self.share, &path).path)
     }
 
     fn update(&self, change: impl FnOnce(&mut GuestSession)) {

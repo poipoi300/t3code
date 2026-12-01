@@ -211,6 +211,9 @@ impl GuestHttp for Backend {
         self.slept.borrow_mut().push(millis);
         Box::pin(async {})
     }
+    fn origin(&self) -> Option<String> {
+        Some("https://guest.example".into())
+    }
 }
 
 fn transport(replies: Vec<Reply>) -> (HttpGuestTransport<Rc<Backend>>, Rc<Backend>) {
@@ -472,4 +475,44 @@ fn command_output_streams_frames_through_open_and_releases_on_drop() {
         backend.seen.borrow()[0].path,
         "/api/guest/command-output?share=s1&item=cmd-1"
     );
+}
+
+#[test]
+fn files_and_reply_images_resolve_to_the_shares_own_routes() {
+    use t3_client::guest::session::GuestClient;
+    let (transport, backend) = transport(Vec::new());
+    let client = GuestClient::new(Rc::new(transport), "s1", None, |_| {});
+    assert_eq!(
+        client.attachment_url("a/../b&share=x").as_deref(),
+        Some("https://guest.example/api/guest/attachment?share=s1&id=a%2F..%2Fb%26share%3Dx")
+    );
+    for (source, path) in [
+        ("/work/shot.png", "%2Fwork%2Fshot.png"),
+        ("/work/my%20shot.png?v=1", "%2Fwork%2Fmy+shot.png"),
+        ("file:///work/a%26b.png", "%2Fwork%2Fa%26b.png"),
+        ("C:\\work\\a.png", "C%3A%2Fwork%2Fa.png"),
+    ] {
+        assert_eq!(
+            client.image_url(source),
+            Some(format!(
+                "https://guest.example/api/guest/media?share=s1&path={path}"
+            )),
+            "{source}"
+        );
+    }
+    for web in ["https://example.com/a.png", "data:image/png;base64,AAAA"] {
+        assert_eq!(client.image_url(web).as_deref(), Some(web));
+    }
+    for nothing in [
+        "shot.png",
+        "../shot.png",
+        "~/shot.png",
+        "//server/share/a.png",
+        "\\\\server\\share\\a.png",
+        "javascript:alert(1)",
+        "data:text/html,<script>",
+    ] {
+        assert_eq!(client.image_url(nothing), None, "{nothing}");
+    }
+    assert!(backend.seen.borrow().is_empty(), "the platform loads them");
 }

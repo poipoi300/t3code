@@ -15,6 +15,7 @@ regex = "1"
 unicode-normalization = "0.1"
 unicode-general-category = "1"
 pulldown-cmark = { version = "0.13", default-features = false }
+url = "2"
 t3-contracts = { path = "../t3-contracts" }
 
 [lints]

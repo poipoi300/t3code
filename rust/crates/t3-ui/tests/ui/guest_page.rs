@@ -191,6 +191,9 @@ impl GuestTransport for Wire {
     fn sleep(&self, _millis: u64) -> LocalBoxFuture<'_, ()> {
         Box::pin(std::future::pending())
     }
+    fn resource_url(&self, path: &str) -> Option<String> {
+        Some(format!("https://guest.example{path}"))
+    }
 }
 
 fn install(share: &str, session_ok: bool) -> Probe {
@@ -689,4 +692,119 @@ fn ending_with_buffered_command_output(window: (f32, f32), share: &str) {
 fn ending_the_share_with_buffered_command_output_releases_and_does_not_panic() {
     ending_with_buffered_command_output(DESKTOP, "guest_end_cmd_d");
     ending_with_buffered_command_output(PHONE, "guest_end_cmd_p");
+}
+
+/// Thumbnails, file rows and reply images load from the share's own routes and open there; a
+/// dismissed message keeps names only, and a reply's relative path loads nothing.
+fn attachments_and_media(window: (f32, f32), share: &str) {
+    let probe = install(share, true);
+    let mut app = start_on_web(
+        window,
+        &format!("https://guest.example/guest?share={share}"),
+    );
+    stream_open(&mut app, &probe);
+    let attachment = |kind: &str, id: &str, name: &str| json!({"type":kind,"id":id,"name":name,"mimeType":if kind == "image" {"image/png"} else {"text/plain"},"sizeBytes":2048});
+    probe.push(json!({"type":"view","view":{"shareId":share,"title":"Shared plan","guestName":"Sam",
+        "expiresAt":"2026-06-21T00:00:00.000Z","model":{"driver":"codex","name":"GPT"},
+        "messages":[
+            {"id":"waiting","text":"","status":"pending","submittedAt":NOW,
+             "attachments":[attachment("file", "pending-1", "mine.txt")]},
+            {"id":"declined","text":"Never mind","status":"dismissed","submittedAt":NOW,
+             "attachments":[attachment("image", "gone-1", "old.png"), attachment("file", "gone-2", "old.txt")]},
+        ]}}));
+    // A user row is an assistant row's shape with a user message's fields.
+    let mut asked = assistant_row("thread:shared", "u1", 1, "Here are the files");
+    asked["item"]["type"] = json!("user_message");
+    asked["item"]["createdBy"] = json!("user");
+    asked["item"]["creationSource"] = json!("web");
+    asked["item"]["inputIntent"] = json!("turn_start");
+    asked["item"]["attachments"] = json!([
+        attachment("image", "img-1", "shot.png"),
+        attachment("file", "doc-1", "notes.txt"),
+    ]);
+    let reply = assistant_row(
+        "thread:shared",
+        "a1",
+        2,
+        // The harness never loads an image: an authored size gives one a box to press.
+        "<img src=\"/work/my%20chart.png\" alt=\"the chart\" width=\"200\" height=\"100\">\n\n![plot](/work/plot.png)\n\n![remote](https://example.com/r.png)\n\n![relative](chart.png)",
+    );
+    probe.push(
+        json!({"type":"thread","item":{"kind":"snapshot","snapshotSequence":1,"projection":{
+        "thread":thread("thread:shared"),"runs":[],"attempts":[],"nodes":[],"subagents":[],
+        "providerSessions":[],"providerThreads":[],"providerTurns":[],"runtimeRequests":[],
+        "messages":[],"plans":[],"turnItems":[asked["item"], reply["item"]],"checkpointScopes":[],
+        "checkpoints":[],"contextHandoffs":[],"contextTransfers":[],
+        "visibleTurnItems":[asked, reply],"updatedAt":NOW}}}),
+    );
+    app.wait_for("Here are the files").expect("the transcript");
+    let file =
+        |id: &str| format!("https://guest.example/api/guest/attachment?share={share}&id={id}");
+
+    for (link, url) in [
+        ("role:link[Preview shot.png]", file("img-1")),
+        ("role:link[notes.txt]", file("doc-1")),
+        ("role:link[mine.txt]", file("pending-1")),
+        (
+            "role:link[Preview the chart]",
+            format!(
+                "https://guest.example/api/guest/media?share={share}&path=%2Fwork%2Fmy+chart.png"
+            ),
+        ),
+    ] {
+        app.press(link).expect(link);
+        assert_eq!(app.screen().opened_urls().last(), Some(&url), "{link}");
+    }
+    assert!(app.screen().shows("2 KB"));
+    // A dismissed message's files were deleted: names, and nothing to open.
+    assert!(app.screen().shows("old.png") && app.screen().shows("old.txt"));
+    for link in [
+        "role:link[Preview old.png]",
+        "role:link[old.txt]",
+        "role:link[Preview relative]",
+        "role:link[Preview remote]",
+    ] {
+        assert!(!app.screen().matches(link).expect(link), "{link}");
+    }
+
+    // A later row leaves the earlier rows' elements, and so their loaded images, in place.
+    let thumbnail = app
+        .screen()
+        .id("role:link[Preview shot.png]")
+        .expect("thumbnail");
+    probe.push(
+        json!({"type":"thread","item":{"kind":"event","sequence":2,"event":{
+        "type":"turn-item.updated","id":"event-2","threadId":"thread:shared","occurredAt":NOW,
+        "payload":assistant_row("thread:shared", "a2", 3, "One more thing")["item"]}}}),
+    );
+    app.wait_for("One more thing").expect("the later reply");
+    assert_eq!(
+        app.screen()
+            .id("role:link[Preview shot.png]")
+            .expect("thumbnail"),
+        thumbnail
+    );
+
+    // Each image element loads the very address its link opens.
+    assert!(!app.screen().shows("shot.png"));
+    app.fail_images(&file("img-1"))
+        .expect("the thumbnail fails");
+    app.wait_for("shot.png")
+        .expect("a failed thumbnail shows its name");
+    app.fail_images(&format!(
+        "https://guest.example/api/guest/media?share={share}&path=%2Fwork%2Fplot.png"
+    ))
+    .expect("the reply image fails");
+    app.wait_for("text:/Image unavailable.*plot/")
+        .expect("the reply image loads through the media route");
+
+    probe.push(json!({"type":"ended"}));
+    app.wait_for("This link has ended").expect("revoked");
+    assert!(!app.screen().matches("role:link[notes.txt]").expect("gone"));
+}
+
+#[test]
+fn guest_attachments_and_reply_images_load_from_the_share_at_both_widths() {
+    attachments_and_media(DESKTOP, "guest_files_d");
+    attachments_and_media(PHONE, "guest_files_p");
 }

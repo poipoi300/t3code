@@ -744,6 +744,12 @@ async fn start_domains(
     // After the providers: the price table is fetched over their shared HTTP transport.
     #[cfg(feature = "usage")]
     domains.insert(crate::adapters::usage::UsageAdapter::start_for(&context, domains).await?)?;
+    // After the providers, whose models label a share. One adapter for the server's life: it
+    // remembers which replies each guest was sent.
+    #[cfg(all(feature = "cloud", feature = "orchestration"))]
+    if let Some(guest) = crate::adapters::guest::GuestAdapter::from_domains(domains) {
+        domains.insert(guest)?;
+    }
     // The orchestration runtime offers each thread the modes its provider instance lists.
     #[cfg(all(feature = "providers", feature = "orchestration"))]
     if let (Some(orchestration), Some(providers)) = (

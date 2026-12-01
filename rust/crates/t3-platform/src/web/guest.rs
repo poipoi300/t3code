@@ -186,6 +186,10 @@ impl GuestHttp for BrowserGuestHttp {
         })
     }
 
+    fn origin(&self) -> Option<String> {
+        self.window.as_ref()?.location().origin().ok()
+    }
+
     fn random(&self) -> f64 {
         js_sys::Math::random()
     }

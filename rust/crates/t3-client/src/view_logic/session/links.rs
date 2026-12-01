@@ -1,6 +1,10 @@
 //! Host file links use the destination environment's paths, never this machine's filesystem.
 use crate::view_logic::JsTrim;
 use serde::{Deserialize, Serialize};
+use t3_shared::markdown_destination::strip_slash_drive as strip_drive;
+pub use t3_shared::markdown_destination::{
+    is_windows_absolute, parse_file_url_href, safe_decode_uri_component,
+};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -13,23 +17,8 @@ pub struct FilePathPosition {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end_line: Option<u64>,
 }
-pub fn is_windows_absolute(path: &str) -> bool {
-    let b = path.as_bytes();
-    path.starts_with("\\\\")
-        || (b.len() >= 3
-            && b[0].is_ascii_alphabetic()
-            && b[1] == b':'
-            && matches!(b[2], b'/' | b'\\'))
-}
 pub fn is_absolute(path: &str) -> bool {
     path.starts_with('/') || is_windows_absolute(path)
-}
-fn strip_drive(path: &str) -> &str {
-    if path.starts_with('/') && is_windows_absolute(&path[1..]) {
-        &path[1..]
-    } else {
-        path
-    }
 }
 fn basename(path: &str) -> &str {
     let p = path.trim_end_matches(['/', '\\']);
@@ -102,47 +91,6 @@ pub fn format_file_path_position(p: &FilePathPosition) -> String {
             )
         },
     )
-}
-pub fn safe_decode_uri_component(s: &str) -> String {
-    let mut bytes = Vec::with_capacity(s.len());
-    let mut i = 0;
-    let raw = s.as_bytes();
-    while i < raw.len() {
-        if raw[i] == b'%' {
-            if i + 2 >= raw.len() {
-                return s.into();
-            }
-            let hex = |b: u8| (b as char).to_digit(16).map(|v| v as u8);
-            let (Some(a), Some(b)) = (hex(raw[i + 1]), hex(raw[i + 2])) else {
-                return s.into();
-            };
-            bytes.push(a * 16 + b);
-            i += 3;
-        } else {
-            bytes.push(raw[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(bytes).unwrap_or_else(|_| s.into())
-}
-pub fn parse_file_url_href(href: &str) -> Option<(String, String)> {
-    let url = url::Url::parse(href).ok()?;
-    if url.scheme() != "file" {
-        return None;
-    }
-    let host = url
-        .host_str()
-        .filter(|h| !h.eq_ignore_ascii_case("localhost"))
-        .unwrap_or_default();
-    let path = if host.is_empty() {
-        strip_drive(url.path()).into()
-    } else {
-        format!("\\\\{host}{}", url.path().replace('/', "\\"))
-    };
-    Some((
-        path,
-        url.fragment().map_or_else(String::new, |h| format!("#{h}")),
-    ))
 }
 pub fn resolve_path_link_target(raw: &str, cwd: &str) -> String {
     let mut p = split_file_path_position(raw, "");

@@ -490,7 +490,7 @@ mod claims {
         }
     }
 
-    fn checked_stat(
+    pub(crate) fn checked_stat(
         files: &ContainedFiles,
         path: &Path,
         source: &t3_workspace::contained_files::ContainedFile,

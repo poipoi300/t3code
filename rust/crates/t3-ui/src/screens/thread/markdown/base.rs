@@ -108,6 +108,17 @@ pub struct ChatMarkdownSettings {
 /// `classifyMarkdownImageSource` and the asset binding, not ported; they show the unavailable
 /// fallback.
 fn markdown_image(image: &Image) -> AnyElement {
+    let direct = ["http://", "https://", "data:image/"].iter().any(|scheme| {
+        image
+            .src
+            .get(..scheme.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+    });
+    markdown_image_at(image, direct.then(|| image.src.clone()))
+}
+
+/// ChatMarkdownImage for `image` loading from `src`, or its unavailable fallback without one.
+pub(crate) fn markdown_image_at(image: &Image, src: Option<String>) -> AnyElement {
     use super::rich::{
         MarkdownImageState, MarkdownMediaProps, MediaKind, authored_image_size_style,
         chat_markdown_image, chat_markdown_image_fallback, markdown_image_copy,
@@ -117,14 +128,9 @@ fn markdown_image(image: &Image) -> AnyElement {
         _ => None,
     };
     let (width, height) = (length(image.width.as_ref()), length(image.height.as_ref()));
-    let direct = ["http://", "https://", "data:image/"].iter().any(|scheme| {
-        image
-            .src
-            .get(..scheme.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
-    });
+    let found = src.is_some();
     let props = MarkdownMediaProps {
-        src: direct.then(|| image.src.clone()),
+        src,
         alt: image.alt.clone(),
         copy_markdown: Some(markdown_image_copy(
             &image.alt,
@@ -132,11 +138,11 @@ fn markdown_image(image: &Image) -> AnyElement {
             image.title.as_deref(),
         )),
         size: authored_image_size_style(width.as_deref(), height.as_deref(), 30.0),
-        source_failed: !direct,
+        source_failed: !found,
         ..Default::default()
     };
     let props = computed(move || props.clone());
-    if direct {
+    if found {
         chat_markdown_image(props, MarkdownImageState::default(), false).into_element()
     } else {
         chat_markdown_image_fallback(props, MediaKind::Image).into_element()

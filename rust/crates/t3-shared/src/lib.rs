@@ -4,6 +4,7 @@
 pub mod background_activity;
 pub mod composer_context_references;
 pub mod find_text;
+pub mod markdown_destination;
 pub mod palette_search;
 pub mod project_settings;
 pub mod search_policy;

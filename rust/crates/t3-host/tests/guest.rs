@@ -301,7 +301,7 @@ async fn media_requires_a_delivered_reply_exact_path_and_image_signature_and_dro
     f.service.history(&f.token, "cursor").await.unwrap();
     assert_eq!(f.host.parses.load(Ordering::SeqCst), 0);
     assert_eq!(
-        f.service.media(&f.token, &path).await.unwrap().1,
+        f.service.media(&f.token, &path).await.unwrap().mime_type,
         "image/png"
     );
     f.service.media(&f.token, &path).await.unwrap();

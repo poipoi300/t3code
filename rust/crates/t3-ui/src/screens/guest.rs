@@ -5,20 +5,27 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt as _;
+use nsh_base::text_view::Image;
 use nsh_core::AccessibilityState;
+use nsh_core::element::{ImageSrc, image};
 use nsh_core::prelude::*;
 use t3_client::composition::{CommandOutputLease, Spawner};
 use t3_client::guest::session::{
-    GuestClient, GuestCredential, GuestEnd, GuestHistoryState, GuestPhase, SubmitRefusal,
-    TranscriptRole, TranscriptRow, plain_command_output,
+    GuestAttachment, GuestClient, GuestCredential, GuestEnd, GuestHistoryState, GuestPhase,
+    SubmitRefusal, TranscriptRole, TranscriptRow, guest_attachments, plain_command_output,
 };
 use t3_client::guest::transport::{GuestFailure, GuestTransport};
+use t3_client::services::assets::format_attachment_size;
 use t3_contracts::guest_share::{
     GUEST_PENDING_MESSAGE_LIMIT, ThreadGuestMessage, ThreadGuestMessageStatus,
 };
 
 use crate::i18n::{self, t, tr};
+use crate::runtime::services::links::external_link;
 use crate::runtime::tasks::{TaskOwner, watch};
+use crate::screens::thread::markdown::base::{
+    MarkdownImageRenderer, chat_markdown, markdown_image_at,
+};
 use crate::theme::{self, tw};
 use crate::ui::button::{ButtonContent, ButtonSize, ButtonVariant, button};
 use crate::ui::icon::{Icon, icon_with_class};
@@ -373,6 +380,8 @@ fn thread_view(
                 >= GUEST_PENDING_MESSAGE_LIMIT
         })
     };
+    let history_client = client.clone();
+    let rows_client = client.clone();
     view()
         .app_class(tw("flex h-full min-h-0 flex-1 flex-col"))
         .child(
@@ -387,76 +396,62 @@ fn thread_view(
                     || text(t("Reconnecting...")).app_class(tw("text-xs text-muted-foreground")),
                 )),
         )
-        .child(view().app_class(tw("min-h-0 flex-1")).child(scroll_area(
-            false,
-            dynamic(move || {
-                let mut column = view().app_class(tw("flex flex-col gap-3 p-4"));
-                let current_history = history.get();
-                if current_history.has_more || current_history.error.is_some() {
-                    let history_client = client.clone();
-                    let label = if current_history.loading {
-                        t("Loading earlier turns…")
-                    } else {
-                        t("Load earlier turns")
-                    };
-                    let mut history_box = view()
-                        .app_class(tw("flex flex-col items-center gap-1"))
-                        .child(button(
-                            ButtonContent::Label(label),
-                            ButtonVariant::Outline,
-                            ButtonSize::Sm,
-                            move || history.with(|state| state.loading),
-                            move || {
-                                let history_client = history_client.clone();
-                                owner.spawn(async move {
-                                    history_client.load_earlier().await;
-                                });
-                            },
-                        ));
-                    if let Some(error) = current_history.error {
-                        history_box = history_box
-                            .child(text(error).app_class(tw("text-xs text-destructive")));
-                    }
-                    column = column.child(history_box);
-                }
-                for row in rows.get() {
-                    if row.role == TranscriptRole::Command {
-                        column = column.child(command_row_view(
-                            &row,
-                            expanded_commands,
-                            command_leases,
-                            toggle_command.clone(),
-                        ));
-                        continue;
-                    }
-                    let mine = row.role == TranscriptRole::Person;
-                    column = column.child(
-                        view()
-                            .app_class(tw(if mine {
-                                "flex flex-col items-end gap-1"
-                            } else {
-                                "flex flex-col items-start gap-1"
-                            }))
-                            .child(text(row.text).app_class(tw("max-w-prose text-sm"))),
-                    );
-                }
-                for message in messages.get() {
-                    if message.status == ThreadGuestMessageStatus::Sent {
-                        continue;
-                    }
-                    column = column.child(
-                        view()
-                            .app_class(tw("flex flex-col items-end gap-1"))
-                            .child(text(message.text.clone()).app_class(tw("max-w-prose text-sm")))
-                            .child(
-                                text(t(status_label(&message.status)))
-                                    .app_class(tw("text-2xs text-muted-foreground")),
-                            ),
-                    );
-                }
-                column
-            }),
-        )))
+        .child(
+            view().app_class(tw("min-h-0 flex-1")).child(scroll_area(
+                false,
+                view()
+                    .app_class(tw("flex flex-col gap-3 p-4"))
+                    .child(when(
+                        move || history.with(|state| state.has_more || state.error.is_some()),
+                        move || history_box(history_client.clone(), owner, history),
+                    ))
+                    // Keyed rows: a streamed delta rebuilds only its own row, so the images of the
+                    // others are not fetched again.
+                    .child(each(
+                        move || rows.get(),
+                        |row| row.id.clone(),
+                        move |row, _| {
+                            let row = computed(move || row.get());
+                            match row.with_untracked(|row| row.role) {
+                                TranscriptRole::Assistant => {
+                                    assistant_row(row, rows_client.clone())
+                                }
+                                TranscriptRole::Person => person_row(row, rows_client.clone()),
+                                TranscriptRole::Command => {
+                                    let toggle = toggle_command.clone();
+                                    dynamic(move || {
+                                        command_row_view(
+                                            &row.get(),
+                                            expanded_commands,
+                                            command_leases,
+                                            toggle.clone(),
+                                        )
+                                    })
+                                    .into_element()
+                                }
+                            }
+                        },
+                    ))
+                    .child(each(
+                        move || {
+                            messages.with(|all| {
+                                all.iter()
+                                    .filter(|message| {
+                                        message.status != ThreadGuestMessageStatus::Sent
+                                    })
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                            })
+                        },
+                        |message| message.id.0.clone(),
+                        move |message, _| {
+                            let message = computed(move || message.get());
+                            let client = client.clone();
+                            dynamic(move || unsent_message(&message.get(), &client)).into_element()
+                        },
+                    )),
+            )),
+        )
         .child(
             view()
                 .app_class(tw("flex flex-col gap-2 border-t p-3"))
@@ -489,6 +484,196 @@ fn thread_view(
                         )),
                 ),
         )
+        .into_element()
+}
+
+fn history_box(
+    client: GuestClient,
+    owner: TaskOwner,
+    history: Signal<GuestHistoryState>,
+) -> AnyElement {
+    dynamic(move || {
+        let current = history.get();
+        let client = client.clone();
+        let label = if current.loading {
+            t("Loading earlier turns…")
+        } else {
+            t("Load earlier turns")
+        };
+        let mut shown = view()
+            .app_class(tw("flex flex-col items-center gap-1"))
+            .child(button(
+                ButtonContent::Label(label),
+                ButtonVariant::Outline,
+                ButtonSize::Sm,
+                move || history.with(|state| state.loading),
+                move || {
+                    let client = client.clone();
+                    owner.spawn(async move {
+                        client.load_earlier().await;
+                    });
+                },
+            ));
+        if let Some(error) = current.error {
+            shown = shown.child(text(error).app_class(tw("text-xs text-destructive")));
+        }
+        shown
+    })
+    .into_element()
+}
+
+/// An agent reply as markdown; an image it shows on the owner's machine loads through the share.
+fn assistant_row(row: Memo<TranscriptRow>, client: GuestClient) -> AnyElement {
+    dynamic(move || {
+        let client = client.clone();
+        untracked(|| {
+            provide_context(MarkdownImageRenderer(Rc::new(move |image: &Image| {
+                reply_image(&client, image)
+            })));
+            view()
+                .app_class(tw(
+                    "flex w-full min-w-0 max-w-prose flex-col items-start gap-1",
+                ))
+                .child(chat_markdown(
+                    move || row.with(|row| row.text.clone()),
+                    move || row.with(|row| row.running),
+                ))
+        })
+    })
+    .into_element()
+}
+
+/// `onImageExpand`: a guest has no image viewer, so a host image opens in its own tab.
+fn reply_image(client: &GuestClient, source: &Image) -> AnyElement {
+    let url = client.image_url(&source.src);
+    let shown = markdown_image_at(source, url.clone());
+    // A web image is the page it comes from; only a share file is offered to open.
+    match url.filter(|url| url != &source.src) {
+        Some(url) => external_link(move || Some(url.clone()), |_| {})
+            .accessibility_label(Some(SharedString::from(preview_label(&source.alt))))
+            .app_class(tw("max-w-full cursor-zoom-in"))
+            .child(shown)
+            .into_element(),
+        None => shown,
+    }
+}
+
+fn preview_label(name: &str) -> String {
+    tr(
+        "Preview {name}",
+        &[("name", i18n::Value::Text(name.to_owned()))],
+    )
+}
+
+fn person_row(row: Memo<TranscriptRow>, client: GuestClient) -> AnyElement {
+    dynamic(move || {
+        let row = row.get();
+        let mut shown = view().app_class(tw("flex flex-col items-end gap-1"));
+        if !row.attachments.is_empty() {
+            shown = shown.child(message_attachments(&row.attachments, Some(&client)));
+        }
+        if !row.text.is_empty() {
+            shown = shown.child(text(row.text).app_class(tw("max-w-prose text-sm")));
+        }
+        shown
+    })
+    .into_element()
+}
+
+/// A message waiting for the owner, or one the owner chose not to send.
+fn unsent_message(message: &ThreadGuestMessage, client: &GuestClient) -> AnyElement {
+    let files = message
+        .attachments
+        .as_ref()
+        .and_then(Option::as_ref)
+        .map(|attachments| guest_attachments(attachments))
+        .unwrap_or_default();
+    // A dismissed message's files are deleted, so only their names remain.
+    let served = message.status != ThreadGuestMessageStatus::Dismissed;
+    let mut shown = view().app_class(tw("flex flex-col items-end gap-1"));
+    if !files.is_empty() {
+        shown = shown.child(message_attachments(&files, served.then_some(client)));
+    }
+    if !message.text.is_empty() {
+        shown = shown.child(text(message.text.clone()).app_class(tw("max-w-prose text-sm")));
+    }
+    shown
+        .child(
+            text(t(status_label(&message.status))).app_class(tw("text-2xs text-muted-foreground")),
+        )
+        .into_element()
+}
+
+/// `GuestMessageAttachments`: image thumbnails, then file rows. Without a client nothing loads.
+fn message_attachments(files: &[GuestAttachment], client: Option<&GuestClient>) -> AnyElement {
+    let url = |file: &GuestAttachment| client.and_then(|client| client.attachment_url(&file.id));
+    let mut column = view().app_class(tw("flex flex-col items-end gap-2"));
+    if files.iter().any(|file| file.image) {
+        let mut grid = view().app_class(tw("grid w-[210px] grid-cols-2 gap-2"));
+        for file in files.iter().filter(|file| file.image) {
+            let frame = view().app_class(tw(
+                "aspect-[4/3] overflow-hidden rounded-lg border border-border/80 bg-background/70",
+            ));
+            grid = grid.child(match url(file) {
+                Some(url) => frame.child(thumbnail(url, file.name.clone())),
+                None => frame.child(image_name(file.name.clone())),
+            });
+        }
+        column = column.child(grid);
+    }
+    for file in files.iter().filter(|file| !file.image) {
+        let identity = [
+            icon_with_class(Icon::File, "size-4 shrink-0").into_element(),
+            text(file.name.clone())
+                .app_class(tw("min-w-0 truncate"))
+                .into_element(),
+            text(format_attachment_size(file.size_bytes))
+                .app_class(tw("shrink-0 text-xs text-muted-foreground"))
+                .into_element(),
+        ];
+        column = column.child(match url(file) {
+            Some(url) => external_link(move || Some(url.clone()), |_| {})
+                .accessibility_label(Some(SharedString::from(file.name.clone())))
+                .app_class(tw(
+                    "flex min-w-0 cursor-pointer items-center gap-2 py-1 text-sm hover:underline",
+                ))
+                .child(identity)
+                .into_element(),
+            None => view()
+                .app_class(tw("flex min-w-0 items-center gap-2 py-1 text-sm"))
+                .child(identity)
+                .into_element(),
+        });
+    }
+    column.into_element()
+}
+
+fn thumbnail(url: String, name: String) -> AnyElement {
+    let failed = signal(false);
+    let label = SharedString::from(preview_label(&name));
+    let opens = url.clone();
+    external_link(move || Some(opens.clone()), |_| {})
+        .accessibility_label(Some(label))
+        .app_class(tw("block size-full cursor-zoom-in"))
+        .child(dynamic(move || {
+            if failed.get() {
+                return image_name(name.clone());
+            }
+            image(ImageSrc::from(url.clone()))
+                .label(SharedString::from(name.clone()))
+                .on_error(move |_: &str| failed.set(true))
+                .app_class(tw("block size-full object-cover"))
+                .into_element()
+        }))
+        .into_element()
+}
+
+fn image_name(name: String) -> AnyElement {
+    view()
+        .app_class(tw(
+            "flex size-full items-center justify-center px-2 text-center text-2xs text-muted-foreground/70",
+        ))
+        .child(text(name))
         .into_element()
 }
 

@@ -71,6 +71,10 @@ pub trait GuestHttp {
     fn now_epoch_ms(&self) -> Option<u64> {
         None
     }
+    /// The origin requests go to, without a trailing slash.
+    fn origin(&self) -> Option<String> {
+        None
+    }
 }
 
 impl<T: GuestHttp + ?Sized> GuestHttp for std::rc::Rc<T> {
@@ -89,13 +93,16 @@ impl<T: GuestHttp + ?Sized> GuestHttp for std::rc::Rc<T> {
     fn now_epoch_ms(&self) -> Option<u64> {
         (**self).now_epoch_ms()
     }
+    fn origin(&self) -> Option<String> {
+        (**self).origin()
+    }
 }
 
 pub mod requests {
     use serde_json::json;
     use t3_contracts::guest_share::{
-        GUEST_COMMAND_OUTPUT_ROUTE, GUEST_HISTORY_ROUTE, GUEST_ITEM_ROUTE, GUEST_ROUTE_PREFIX,
-        GUEST_SHARE_PARAM,
+        GUEST_ATTACHMENT_ROUTE, GUEST_COMMAND_OUTPUT_ROUTE, GUEST_HISTORY_ROUTE, GUEST_ITEM_ROUTE,
+        GUEST_MEDIA_ROUTE, GUEST_ROUTE_PREFIX, GUEST_SHARE_PARAM,
     };
 
     use super::{GuestMethod, GuestRequest};
@@ -151,6 +158,16 @@ pub mod requests {
 
     pub fn command_output(share: &str, item: &str) -> GuestRequest {
         get(GUEST_COMMAND_OUTPUT_ROUTE, share, &[("item", item)])
+    }
+
+    /// A file of the shared thread, which the platform loads by its address.
+    pub fn attachment(share: &str, id: &str) -> GuestRequest {
+        get(GUEST_ATTACHMENT_ROUTE, share, &[("id", id)])
+    }
+
+    /// A host image an agent reply shows, by the path the reply names.
+    pub fn media(share: &str, path: &str) -> GuestRequest {
+        get(GUEST_MEDIA_ROUTE, share, &[("path", path)])
     }
 }
 
@@ -516,5 +533,9 @@ impl<H: GuestHttp> GuestTransport for HttpGuestTransport<H> {
 
     fn random(&self) -> f64 {
         self.host.random()
+    }
+
+    fn resource_url(&self, path: &str) -> Option<String> {
+        Some(format!("{}{path}", self.host.origin()?))
     }
 }

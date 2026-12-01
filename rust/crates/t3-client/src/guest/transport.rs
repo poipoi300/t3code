@@ -95,6 +95,12 @@ pub trait GuestTransport {
     ) -> GuestFuture<'_, Box<dyn GuestStreamHandle>>;
     /// `POST /api/guest/messages?share=` with `{shareId, text}`.
     fn submit(&self, share: &str, text: &str) -> GuestFuture<'_, ()>;
+    /// The absolute address of `path` (from [`super::http::requests`]) on the page's origin, for
+    /// an image or a link the platform loads itself with the share's cookie. `None` when the
+    /// transport has no address to give.
+    fn resource_url(&self, _path: &str) -> Option<String> {
+        None
+    }
     /// Reconnect backoff, supplied by the host so tests control time.
     fn sleep(&self, millis: u64) -> LocalBoxFuture<'_, ()>;
     /// Unit-interval sample `[0.0, 1.0)` for reconnect jitter; fakes keep the default.

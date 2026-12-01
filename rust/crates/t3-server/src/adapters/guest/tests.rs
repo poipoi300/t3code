@@ -1,6 +1,8 @@
 //! Real HTTP over a test tunnel identity and the actual database, dispatcher and event stream.
 #![allow(clippy::unwrap_used)]
 
+mod media;
+
 use super::*;
 use crate::adapters::config::{ConfigInputs, LocalServices, ServerFlags};
 use crate::services::{Domains, Phase, ServiceRegistry};
@@ -109,6 +111,8 @@ struct Harness {
     id: String,
     credential: String,
     runtime: Arc<OrchestrationRuntime>,
+    guest: Arc<GuestAdapter>,
+    attachments: std::path::PathBuf,
     server: tokio::task::JoinHandle<()>,
     _root: tempfile::TempDir,
 }
@@ -175,10 +179,11 @@ async fn harness(clock: t3_cloud::SharedClock) -> Harness {
     let secrets = t3_auth::ServerSecretStore::open(local.config.paths.secrets())
         .await
         .unwrap();
-    let guest = Arc::new(GuestAdapter {
-        sharing: GuestSharing::new(threads, Arc::new(secrets), clock),
-        runtime: runtime.clone(),
-    });
+    let guest = Arc::new(GuestAdapter::new(
+        GuestSharing::new(threads, Arc::new(secrets), clock),
+        runtime.clone(),
+        Some(local.config.paths.attachments()),
+    ));
     let share = guest
         .sharing
         .create(t3_contracts::guest_share::GuestShareCreateInput {
@@ -189,8 +194,9 @@ async fn harness(clock: t3_cloud::SharedClock) -> Harness {
         .into_inner();
     let (url, id) = (share.url.0, share.share.id.0);
     let credential = url.split_once('#').unwrap().1.to_owned();
+    let attachments = local.config.paths.attachments();
     let mut domains = Domains::default();
-    domains.insert(guest).unwrap();
+    domains.insert(guest.clone()).unwrap();
     let shutdown = CancellationToken::new();
     let services = Arc::new(ServiceRegistry {
         handlers: crate::handlers::registry_with(&domains).unwrap(),
@@ -219,6 +225,8 @@ async fn harness(clock: t3_cloud::SharedClock) -> Harness {
         id,
         credential,
         runtime,
+        guest,
+        attachments,
         server,
         _root: root,
     }
@@ -234,6 +242,7 @@ async fn guest_cookie_binds_to_one_share_and_revocation_ends_the_live_thread() {
         runtime,
         server,
         _root,
+        ..
     } = harness(Arc::new(t3_cloud::SystemClock)).await;
     let credential = credential.as_str();
     let response = http
@@ -499,6 +508,7 @@ async fn the_guest_client_joins_reads_and_submits_over_the_real_routes() {
         runtime,
         server,
         _root,
+        ..
     } = harness(Arc::new(t3_cloud::SystemClock)).await;
     let origin: url::Url = base.parse().unwrap();
     let browser = |origin: &url::Url| {
@@ -607,6 +617,7 @@ async fn the_guest_client_pages_history_and_reads_command_output_over_the_real_r
         runtime,
         server,
         _root,
+        ..
     } = harness(Arc::new(t3_cloud::SystemClock)).await;
 
     let now = "2026-11-21T00:00:00.000Z";

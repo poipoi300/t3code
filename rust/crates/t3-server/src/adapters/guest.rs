@@ -1,6 +1,6 @@
 //! Bind guest capabilities to the orchestration runtime without giving them an owner session.
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use async_trait::async_trait;
 use t3_cloud::{
@@ -10,22 +10,30 @@ use t3_cloud::{
 };
 use t3_contracts::{
     base_schemas::{CommandId, GuestShareId, ThreadId, TrimmedNonEmptyString},
+    chat_attachment::ChatAttachment,
     guest_share::{GuestSubmitRequest, ThreadGuestShare},
     guest_stream::GuestStreamEvent,
     orchestration_v2::*,
 };
-use t3_host::guest::{guest_share_view, guest_thread_model};
+use t3_host::guest::{GuestContent, GuestShareContent, guest_share_view, guest_thread_model};
 use t3_orchestration::{
     api::{ProjectionReader, SnapshotWindow},
     composition::OrchestrationRuntime,
-    ports::transport::thread_stream::{SnapshotOptions, build_bounded_thread_stream_snapshot},
+    ports::{
+        runs_ingestion::attachment_claims::{attachment_id, attachment_path},
+        transport::thread_stream::{SnapshotOptions, build_bounded_thread_stream_snapshot},
+    },
 };
 
 use super::orchestration::OrchestrationAdapter;
 
 pub(crate) struct GuestAdapter {
-    pub sharing: GuestSharing,
+    pub sharing: Arc<GuestSharing>,
+    /// The reads of a guest session. It remembers the image replies each share was sent, so the
+    /// server holds one adapter for its whole life.
+    pub content: GuestShareContent,
     runtime: Arc<OrchestrationRuntime>,
+    attachments: Option<PathBuf>,
 }
 
 struct Threads {
@@ -55,10 +63,45 @@ impl GuestAdapter {
                 .get::<super::providers::ProvidersAdapter>()
                 .map(|adapter| adapter.domain.providers.clone()),
         });
-        Some(Arc::new(Self {
-            sharing: GuestSharing::new(threads, cloud.secrets.clone(), cloud.clock.clone()),
+        #[cfg(feature = "workspace")]
+        let attachments = domains
+            .get::<super::workspace::WorkspaceAdapter>()
+            .map(|workspace| workspace.attachments.base.clone());
+        #[cfg(not(feature = "workspace"))]
+        let attachments = None;
+        let sharing = GuestSharing::new(threads, cloud.secrets.clone(), cloud.clock.clone());
+        Some(Arc::new(Self::new(sharing, runtime, attachments)))
+    }
+
+    fn new(
+        sharing: GuestSharing,
+        runtime: Arc<OrchestrationRuntime>,
+        attachments: Option<PathBuf>,
+    ) -> Self {
+        let sharing = Arc::new(sharing);
+        let content = GuestShareContent::new(
+            sharing.clone(),
+            Arc::new(Content {
+                runtime: runtime.clone(),
+                attachments: attachments.clone(),
+            }),
+        );
+        Self {
+            sharing,
+            content,
             runtime,
-        }))
+            attachments,
+        }
+    }
+
+    /// The attachment's file, opened once under the attachments directory: a linked or
+    /// hard-linked file, or one outside the directory, is refused.
+    #[cfg(feature = "workspace")]
+    pub fn open_attachment(&self, path: &std::path::Path) -> Option<(std::fs::File, u64)> {
+        let files = t3_workspace::contained_files::ContainedFiles::new(self.attachments.clone()?);
+        let opened = files.open(&files.realpath(path).ok()?).ok()?;
+        let stat = super::attachments::checked_stat(&files, path, &opened).ok()?;
+        Some((opened.into_file(), stat.size))
     }
 
     pub async fn item(
@@ -106,18 +149,37 @@ impl GuestAdapter {
             .await
             .map_err(unavailable)
     }
+}
 
-    pub async fn history(
+/// What the guest content reads from the runtime. Item, command output and submit keep their own
+/// paths above and in the routes.
+struct Content {
+    runtime: Arc<OrchestrationRuntime>,
+    attachments: Option<PathBuf>,
+}
+
+#[async_trait]
+impl GuestContent for Content {
+    async fn thread(&self, thread: &ThreadId) -> Result<OrchestrationV2AppThread> {
+        self.runtime
+            .projections
+            .thread(thread.clone())
+            .await
+            .map_err(unavailable)?
+            .ok_or(Error::Guest(GuestFailure::Unavailable))
+    }
+
+    async fn history(
         &self,
-        thread_id: ThreadId,
-        cursor: String,
+        thread: &ThreadId,
+        cursor: &str,
     ) -> Result<OrchestrationV2ThreadHistoryPage> {
         self.runtime
             .transport
             .history_page(
                 t3_orchestration::api::HistoryQuery {
-                    thread_id,
-                    cursor,
+                    thread_id: thread.clone(),
+                    cursor: cursor.to_owned(),
                     through_entry_id: None,
                     conversation_only: false,
                     work_mode: None,
@@ -126,6 +188,65 @@ impl GuestAdapter {
             )
             .await
             .map_err(unavailable)
+    }
+
+    async fn message_attachment(
+        &self,
+        thread: &ThreadId,
+        id: &str,
+        include_fork: bool,
+    ) -> Result<Option<ChatAttachment>> {
+        use t3_orchestration::api::*;
+        let owns = |attachment: &ChatAttachment| attachment_id(attachment) == id;
+        let records = self
+            .runtime
+            .projections
+            .query_records(ProjectionRecordQuery {
+                thread_id: thread.clone(),
+                fields: vec![RecordKind::Messages],
+                filter: RecordFilter::default(),
+                messages: MessageFilter::default(),
+                run_statuses: None,
+                include_latest_run: false,
+            })
+            .await
+            .map_err(unavailable)?;
+        let found = records.records.into_iter().find_map(|set| match set {
+            ProjectionRecordSet::Messages(messages) => messages
+                .into_iter()
+                .flat_map(|message| message.attachments)
+                .find(owns),
+            _ => None,
+        });
+        if found.is_some() || !include_fork {
+            return Ok(found);
+        }
+        // A fork shows its source's earlier messages, which stay in the source thread.
+        let page = self
+            .runtime
+            .projections
+            .timeline(TimelineQuery {
+                thread_id: thread.clone(),
+                before_position: None,
+                after_position: None,
+                limit: 1,
+                item_id: None,
+                attachment_id: Some(id.to_owned()),
+                view: None,
+            })
+            .await
+            .map_err(unavailable)?;
+        Ok(page.items.into_iter().find_map(|row| match row.item {
+            OrchestrationV2TurnItem::UserMessage(item) => item.attachments.into_iter().find(owns),
+            _ => None,
+        }))
+    }
+
+    fn attachment_path(&self, attachment: &ChatAttachment) -> Result<PathBuf> {
+        self.attachments
+            .as_deref()
+            .and_then(|directory| attachment_path(directory, attachment))
+            .ok_or(Error::Guest(GuestFailure::Unavailable))
     }
 }
 

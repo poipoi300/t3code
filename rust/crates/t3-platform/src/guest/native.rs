@@ -187,6 +187,10 @@ impl GuestHttp for NativeGuestHttp {
         })
     }
 
+    fn origin(&self) -> Option<String> {
+        Some(self.origin.origin().ascii_serialization())
+    }
+
     fn sleep(&self, millis: u64) -> LocalBoxFuture<'_, ()> {
         Box::pin(tokio::time::sleep(std::time::Duration::from_millis(millis)))
     }

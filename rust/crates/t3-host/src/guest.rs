@@ -1,5 +1,7 @@
 //! Guest token issuance/authorization belongs to t3-cloud::guest::GuestSharing.
 //! These are the unowned, transport-neutral guest view projections.
+mod images;
+
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::Stream;
@@ -34,6 +36,7 @@ use t3_contracts::{
     orchestration_v2::OrchestrationV2AppThread,
     server::ServerProvider,
 };
+use t3_workspace::contained_files::ContainedFiles;
 
 pub type CommandOutput =
     Pin<Box<dyn Stream<Item = GuestResult<OrchestrationV2CommandOutputFrame>> + Send>>;
@@ -51,6 +54,13 @@ pub struct GuestFile {
 pub struct GuestRender {
     pub path: PathBuf,
     pub title: String,
+}
+/// An image an agent reply shows, already open: the handle whose bytes were checked.
+#[derive(Debug)]
+pub struct GuestMedia {
+    pub file: File,
+    pub size: u64,
+    pub mime_type: &'static str,
 }
 #[derive(Debug, Clone)]
 pub struct GuestUpload {
@@ -73,18 +83,25 @@ pub trait GuestUploadStore: Send + Sync {
 #[async_trait]
 pub trait GuestContent: Send + Sync {
     /// Dispatch atomically: recheck enabled/host/expiry/share identity and pending file/message limits.
+    /// This and every other method with a body refuses until the host serves it.
     async fn submit(
         &self,
-        command: t3_contracts::orchestration_v2::InternalCommandThreadGuestMessageSubmit,
-    ) -> GuestResult<()>;
+        _command: t3_contracts::orchestration_v2::InternalCommandThreadGuestMessageSubmit,
+    ) -> GuestResult<()> {
+        Err(unavailable())
+    }
     async fn thread(&self, thread: &ThreadId) -> GuestResult<OrchestrationV2AppThread>;
     async fn item(
         &self,
-        thread: &ThreadId,
-        item: &TurnItemId,
-    ) -> GuestResult<Option<OrchestrationV2TurnItem>>;
+        _thread: &ThreadId,
+        _item: &TurnItemId,
+    ) -> GuestResult<Option<OrchestrationV2TurnItem>> {
+        Err(unavailable())
+    }
     /// Apply the existing orchestration wire/detail projector; file diffs stay omitted.
-    fn project_item(&self, item: &mut OrchestrationV2TurnItem, detail: bool) -> GuestResult<()>;
+    fn project_item(&self, _item: &mut OrchestrationV2TurnItem, _detail: bool) -> GuestResult<()> {
+        Err(unavailable())
+    }
     async fn history(
         &self,
         thread: &ThreadId,
@@ -92,9 +109,11 @@ pub trait GuestContent: Send + Sync {
     ) -> GuestResult<OrchestrationV2ThreadHistoryPage>;
     async fn command_output(
         &self,
-        thread: &ThreadId,
-        item: &TurnItemId,
-    ) -> GuestResult<CommandOutput>;
+        _thread: &ThreadId,
+        _item: &TurnItemId,
+    ) -> GuestResult<CommandOutput> {
+        Err(unavailable())
+    }
     async fn message_attachment(
         &self,
         thread: &ThreadId,
@@ -105,11 +124,15 @@ pub trait GuestContent: Send + Sync {
     fn attachment_path(&self, attachment: &ChatAttachment) -> GuestResult<PathBuf>;
     fn render_attachment(
         &self,
-        thread: &ThreadId,
-        item: &OrchestrationV2TurnItem,
-    ) -> GuestResult<Option<(RenderAttachment, PathBuf)>>;
-    /// Use the shared Markdown parser and host-destination decoder, including HTML images.
-    fn host_image_paths(&self, markdown: &str) -> Vec<String>;
+        _thread: &ThreadId,
+        _item: &OrchestrationV2TurnItem,
+    ) -> GuestResult<Option<(RenderAttachment, PathBuf)>> {
+        Ok(None)
+    }
+    /// The host paths of the images a reply shows, markdown and HTML.
+    fn host_image_paths(&self, markdown: &str) -> Vec<String> {
+        images::image_paths(markdown)
+    }
 }
 struct Session {
     id: ThreadId,
@@ -398,28 +421,40 @@ impl GuestShareContent {
             finished: false,
         }))
     }
-    pub async fn media(&self, session: &GuestToken, path: &Path) -> GuestResult<(PathBuf, String)> {
+    pub async fn media(&self, session: &GuestToken, path: &Path) -> GuestResult<GuestMedia> {
         let context = self.authorize(session).await?;
-        let mime = guest_host_image_type(path).ok_or_else(unavailable)?;
+        let mime_type = guest_host_image_type(path).ok_or_else(unavailable)?;
         let named = path.to_str().ok_or_else(unavailable)?;
+        // The name is checked before the disk is touched, so an answer says nothing about a
+        // file no reply shows.
         let visible = visible_image(&self.sent, &context.share, named, |text| {
             self.content.host_image_paths(text)
         });
         if !visible {
             return Err(unavailable());
         }
-        let metadata = std::fs::symlink_metadata(path).map_err(|_| unavailable())?;
-        if !metadata.is_file() {
-            return Err(unavailable());
-        }
-        let mut header = [0_u8; 12];
-        let mut file = File::open(path).map_err(|_| unavailable())?;
-        let read = file.read(&mut header).map_err(|_| unavailable())?;
-        if !t3_cloud::guest::image_signature(mime, &header[..read]) {
-            return Err(unavailable());
-        }
-        Ok((path.to_owned(), mime.into()))
+        let (file, size) = open_image(path, mime_type).ok_or_else(unavailable)?;
+        Ok(GuestMedia {
+            file,
+            size,
+            mime_type,
+        })
     }
+}
+/// The file `path` names, opened once: the handle whose first bytes are the image its name says
+/// is the one served, so a file swapped after the check is never read. A linked or hard-linked
+/// leaf and anything but a regular file are refused.
+fn open_image(path: &Path, mime_type: &str) -> Option<(File, u64)> {
+    let parent = t3_workspace::paths::canonicalize(path.parent()?).ok()?;
+    let opened = ContainedFiles::new(&parent)
+        .open(&parent.join(path.file_name()?))
+        .ok()?;
+    let stat = opened.stat().ok()?;
+    if !stat.regular {
+        return None;
+    }
+    let header = opened.read_at(0, 12).ok()?;
+    t3_cloud::guest::image_signature(mime_type, &header).then(|| (opened.into_file(), stat.size))
 }
 fn visible_image(
     sent: &SentReplies,
