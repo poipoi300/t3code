@@ -21,10 +21,11 @@ use t3_client::{ClientError, composition::ClientRuntime};
 use t3_contracts::preview::PreviewSessionSnapshot;
 
 use crate::{
+    i18n::Text,
     keys::bindings::Keybindings,
     runtime::tasks::TaskOwner,
     screens::panel::{Action, PanelHost},
-    ui::toast::show_unknown_delivery,
+    ui::toast::{ToastOptions, Variant, show_unknown_delivery, toast_manager},
 };
 
 type Check = dyn Fn(&str) -> Option<String>;
@@ -190,13 +191,18 @@ pub(crate) fn prefers_system_browser(event: &EventPayload, keys: Option<Keybindi
 type PreviewOpen = LocalBoxFuture<'static, Result<PreviewSessionSnapshot, BrowserCommandError>>;
 
 impl LinkOpener {
+    /// Opens the preview, or `url` outside the app when there is none or it fails. With no
+    /// address to fall back to, a failed preview is reported instead.
     pub(crate) fn open_preview_or_external(
         &self,
-        url: String,
+        url: impl Into<Option<String>>,
         preview: Option<(ThreadKey, PanelHost, PreviewOpen)>,
     ) {
+        let url = url.into();
         let Some((thread, panel, open)) = preview else {
-            self.open(url);
+            if let Some(url) = url {
+                self.open(url);
+            }
             return;
         };
         let opener = self.clone();
@@ -204,13 +210,23 @@ impl LinkOpener {
             match open.await {
                 Ok(snapshot) => panel.apply(&thread, Action::OpenBrowser(Some(snapshot.tab_id.0))),
                 Err(error) => {
-                    if matches!(
+                    let unknown = matches!(
                         error,
                         BrowserCommandError::Client(ClientError::DeliveryUnknown)
-                    ) {
+                    );
+                    if unknown {
                         show_unknown_delivery();
                     }
-                    opener.open(url);
+                    if let Some(url) = url {
+                        opener.open(url);
+                    } else if !unknown {
+                        toast_manager().add(ToastOptions {
+                            variant: Variant::Error,
+                            title: Text::from("Unable to open preview"),
+                            description: Some(Text::content(error.to_string())),
+                            ..Default::default()
+                        });
+                    }
                 }
             };
         });

@@ -344,6 +344,17 @@ pub fn tab_wait<O>(state: &ThreadPreview<O>, id: &str, deadline: u64, now: u64) 
         TabWait::Waiting
     }
 }
+/// `raw` as a local web server's address: `http` or `https` on a loopback host. Server
+/// discovery and configured URLs name nothing else, so nothing else is opened for them.
+pub fn local_server_url(raw: &str) -> Option<url::Url> {
+    let url = url::Url::parse(raw).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && matches!(
+            url.host_str(),
+            Some("localhost" | "127.0.0.1" | "0.0.0.0" | "::1" | "[::1]")
+        ))
+    .then_some(url)
+}
 pub fn bound_configured_urls(urls: &[String]) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut bounded = vec![];
@@ -354,16 +365,10 @@ pub fn bound_configured_urls(urls: &[String]) -> Vec<String> {
         {
             continue;
         }
-        let Ok(url) = url::Url::parse(raw) else {
+        let Some(url) = local_server_url(raw) else {
             continue;
         };
-        if !matches!(url.scheme(), "http" | "https")
-            || !matches!(
-                url.host_str(),
-                Some("localhost" | "127.0.0.1" | "0.0.0.0" | "::1" | "[::1]")
-            )
-            || url.as_str().encode_utf16().count() > PREVIEW_URL_MAX_LENGTH
-        {
+        if url.as_str().encode_utf16().count() > PREVIEW_URL_MAX_LENGTH {
             continue;
         }
         let mut resource = url.clone();

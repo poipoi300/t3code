@@ -336,7 +336,7 @@ impl<P: Platform + Clone + 'static> ThreadServersBackend for BrowserPreview<P> {
     ) -> LocalBoxFuture<'static, Result<PreviewSessionSnapshot, BrowserCommandError>> {
         self.open_discovered_server(access, url)
     }
-    fn external_url(&self, url: &str) -> String {
+    fn external_url(&self, url: &str) -> Option<String> {
         self.discovered_external_url(url)
     }
     fn stop(

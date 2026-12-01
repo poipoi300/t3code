@@ -60,7 +60,14 @@ pub(super) fn limits_section(
         })
         .or_else(|| limits.windows.is_empty().then(|| t("No limits reported.")));
     let rows = if let Some(notice) = notice {
-        vec![row(t("Limits"), t("Unavailable"), notice, None, Vec::new())]
+        vec![row(
+            t("Limits"),
+            t("Unavailable"),
+            t("Limits: Unavailable"),
+            notice,
+            None,
+            Vec::new(),
+        )]
     } else {
         limits
             .windows
@@ -138,6 +145,7 @@ fn limit_row(window: &ServerProviderUsageWindow, format: &TimestampFormat, now: 
     row(
         label,
         value,
+        description.clone(),
         description,
         Some(Meter {
             fill: remaining,
@@ -263,7 +271,14 @@ pub(super) fn context_section(
     thread_details_section(
         Text::from("Context window"),
         separated,
-        row(t("Context"), value, description, meter, details),
+        row(
+            t("Context"),
+            value,
+            description.clone(),
+            description,
+            meter,
+            details,
+        ),
     )
 }
 
@@ -289,10 +304,12 @@ fn context_tokens(tokens: u64) -> String {
     format!("{scaled}{suffix}")
 }
 
+/// `accessible` names the row; its tooltip reads `heading`, then `details`.
 fn row(
     label: String,
     value: String,
-    description: String,
+    accessible: String,
+    heading: String,
     meter: Option<Meter>,
     details: Vec<String>,
 ) -> AnyElement {
@@ -309,11 +326,11 @@ fn row(
     view()
         .app_class(tw("flex h-6 items-center gap-2.5 rounded-lg px-2.5 text-xs hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"))
         .focusable(true)
-        .label(description.clone())
+        .label(accessible)
         .tooltip(tooltip(
             tooltip_create_handle(),
             TooltipOptions { side: Placement::Left, ..Default::default() },
-            view().app_class(tw("flex flex-col")).child(text(description)).child(detail_rows),
+            view().app_class(tw("flex flex-col")).child(text(heading)).child(detail_rows),
         ))
         .child(text(label).app_class(tw("w-20 shrink-0 truncate text-muted-foreground")))
         .child(meter.map(bar))
@@ -353,4 +370,32 @@ fn tick(percent: f64, id: &str) -> impl IntoElement {
         .test_id(id)
         .app_class(tw("absolute -top-[3px] h-[9px] w-px bg-foreground/60"))
         .left(percentage((percent / 100.0) as f32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pace_allows_five_points_either_side_of_even() {
+        // Three of five hours have passed: an even pace has used 60%.
+        let now = t3_client::time::epoch_ms("2026-06-20T00:00:00.000Z").expect("instant");
+        for (used, label) in [
+            (66, "Ahead of pace"),
+            (65, "On pace"),
+            (55, "On pace"),
+            (54, "Under pace"),
+        ] {
+            let window: ServerProviderUsageWindow = serde_json::from_value(serde_json::json!({
+                "id":"session","kind":"session","label":"Session","usedPercent":used,
+                "resetsAt":"2026-06-20T02:00:00.000Z","windowDurationMins":300,
+            }))
+            .expect("window");
+            assert_eq!(
+                limit_meter(&window, now).pace,
+                Some((40.0, label)),
+                "{used}"
+            );
+        }
+    }
 }

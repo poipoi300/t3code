@@ -8,6 +8,7 @@ use t3_client::{
     ClientError,
     preview::browser::{BrowserCommandError, ThreadServerAccess},
     types::ThreadKey,
+    view_logic::shell::preview_state::local_server_url,
 };
 use t3_contracts::preview::{
     DiscoveredLocalServer, PreviewSessionSnapshot, PreviewStopLocalServerInput,
@@ -50,7 +51,8 @@ pub trait ThreadServersBackend {
         access: ThreadServerAccess,
         url: String,
     ) -> LocalBoxFuture<'static, Result<PreviewSessionSnapshot, BrowserCommandError>>;
-    fn external_url(&self, url: &str) -> String;
+    /// `None` when the server cannot be opened outside the app from this client.
+    fn external_url(&self, url: &str) -> Option<String>;
     fn stop(
         &self,
         access: ThreadServerAccess,
@@ -195,7 +197,8 @@ impl RowControls {
         let thread = self.key.clone();
         let opener = self.opener.clone();
         let (panel, keys) = (self.panel, self.keys);
-        let can_open = access.can_open;
+        // A row naming anything but a local web server is shown, and opens nothing.
+        let can_open = access.can_open && local_server_url(&url).is_some();
         let control = nsh_base::button()
             .accessibility_label(tr("Open {url}", &[("url", Value::Text(address.clone()))]))
             .disabled(!can_open)
@@ -204,10 +207,16 @@ impl RowControls {
                 if !can_open {
                     return;
                 }
-                let preview = (!prefers_system_browser(event, keys)).then(|| {
-                    (thread.clone(), panel, open.open(access.clone(), url.clone()))
-                });
-                opener.open_preview_or_external(open.external_url(&url), preview);
+                let external = open.external_url(&url);
+                if prefers_system_browser(event, keys) {
+                    match external {
+                        Some(external) => opener.open(external),
+                        None => report_no_external_address(),
+                    }
+                    return;
+                }
+                let preview = open.open(access.clone(), url.clone());
+                opener.open_preview_or_external(external, Some((thread.clone(), panel, preview)));
             }).into())
             .child(icon_with_class(Icon::Globe, "size-4 shrink-0 text-muted-foreground"))
             .child(view()
@@ -269,6 +278,17 @@ impl RowControls {
                 text(t("Stop server")),
             ))
     }
+}
+
+fn report_no_external_address() {
+    toast_manager().add(ToastOptions {
+        variant: Variant::Error,
+        title: Text::from("Unable to open in browser"),
+        description: Some(Text::from(
+            "This server is not directly reachable from this device.",
+        )),
+        ..Default::default()
+    });
 }
 
 pub(super) fn report_stop_result(result: Result<(), ClientError>) {

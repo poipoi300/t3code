@@ -7,7 +7,9 @@ use crate::{
     rpc::{RpcCallError, RpcEndpoint, SessionEndpoint},
     services::sessions::SessionBoundAction,
     types::{Generation, ThreadKey},
-    view_logic::shell::preview_state::{bound_configured_urls, thread_discovered_ports},
+    view_logic::shell::preview_state::{
+        bound_configured_urls, local_server_url, thread_discovered_ports,
+    },
 };
 use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::LocalBoxStream};
 use t3_contracts::{
@@ -233,7 +235,11 @@ impl<P: Platform + Clone + 'static> BrowserPreview<P> {
             .boxed_local()
     }
 
-    pub fn discovered_external_url(&self, raw: &str) -> String {
+    /// Where a discovered server opens outside the app: its address on this machine, or on
+    /// the host of a direct private route. `None` for anything but a local web server's
+    /// address, and when this client has no direct route to the environment.
+    pub fn discovered_external_url(&self, raw: &str) -> Option<String> {
+        let url = local_server_url(raw)?;
         let route = self
             .runtime
             .client(&self.thread.environment)
@@ -246,11 +252,8 @@ impl<P: Platform + Clone + 'static> BrowserPreview<P> {
                     .routes
                     .into_iter()
                     .find(|route| route.id == id)
-            });
-        route
-            .as_ref()
-            .and_then(|route| external_port_url(raw, route))
-            .unwrap_or_else(|| raw.to_owned())
+            })?;
+        external_port_url(url, &route)
     }
 
     pub fn open_discovered_server(
@@ -260,11 +263,14 @@ impl<P: Platform + Clone + 'static> BrowserPreview<P> {
     ) -> LocalBoxFuture<'static, Result<PreviewSessionSnapshot, BrowserCommandError>> {
         let browser = self.clone();
         async move {
+            // The server names this address, so it is checked before it is opened. What was
+            // checked (the parsed form) is what is sent.
+            let url = local_server_url(&url).ok_or(BrowserCommandError::InvalidUrl)?;
             let endpoint = access
                 .binding
                 .endpoint(&browser.runtime, Some(&browser.thread))
                 .map_err(BrowserCommandError::Client)?;
-            browser.open_on(endpoint, url).await
+            browser.open_on(endpoint, url.into()).await
         }
         .boxed_local()
     }
@@ -389,19 +395,11 @@ impl<P: Platform + Clone + 'static> BrowserPreview<P> {
     }
 }
 
-fn external_port_url(raw: &str, route: &crate::connection::Route) -> Option<String> {
+/// `url` (a [`local_server_url`]) as this client reaches it over `route`.
+fn external_port_url(mut url: url::Url, route: &crate::connection::Route) -> Option<String> {
     use crate::connection::{ConnectionMode, RouteKind, route_kind};
     if route.mode == ConnectionMode::Local {
-        return None;
-    }
-    let mut url = url::Url::parse(raw).ok()?;
-    if !matches!(url.scheme(), "http" | "https")
-        || !matches!(
-            url.host_str()?,
-            "localhost" | "127.0.0.1" | "0.0.0.0" | "[::1]" | "[::]"
-        )
-    {
-        return None;
+        return Some(url.into());
     }
     let environment = url::Url::parse(&route.http_base).ok()?;
     let host = match route_kind(route, false) {
@@ -526,19 +524,62 @@ mod tests {
             ws_base: "wss://workstation.example.ts.net:3773".into(),
         };
         let raw = "http://127.0.0.1:5173/app?view=home#start";
+        let external = |route: &Route| {
+            external_port_url(local_server_url(raw).expect("local server URL"), route)
+        };
         assert_eq!(
-            external_port_url(raw, &route).as_deref(),
+            external(&route).as_deref(),
             Some("http://workstation.example.ts.net:5173/app?view=home#start")
         );
+        route.http_base = "http://192.168.1.4:3773".into();
         assert_eq!(
-            external_port_url("https://site.example:5173/app", &route),
-            None
+            external(&route).as_deref(),
+            Some("http://192.168.1.4:5173/app?view=home#start")
         );
+        route.http_base = "http://127.0.0.1:3773".into();
+        assert_eq!(
+            external(&route).as_deref(),
+            Some("http://localhost:5173/app?view=home#start")
+        );
+        // On the environment's own machine the address is already right.
         route.mode = ConnectionMode::Local;
-        assert_eq!(external_port_url(raw, &route), None);
+        assert_eq!(external(&route).as_deref(), Some(raw));
+        // No direct route reaches the server's port.
         route.mode = ConnectionMode::Remote;
         route.http_base = "https://public.example".into();
-        assert_eq!(external_port_url(raw, &route), None);
+        assert_eq!(external(&route), None);
+        route.http_base = "https://workstation.example.ts.net:3773".into();
+        for mode in [ConnectionMode::Relay, ConnectionMode::Ssh] {
+            route.mode = mode;
+            assert_eq!(external(&route), None, "{:?}", route.mode);
+        }
+    }
+
+    #[test]
+    fn only_http_loopback_addresses_are_local_servers() {
+        for raw in [
+            "http://localhost:5173/",
+            "https://127.0.0.1:5173/app",
+            "http://0.0.0.0:5173",
+            "http://[::1]:5173/",
+        ] {
+            assert!(local_server_url(raw).is_some(), "{raw}");
+        }
+        for raw in [
+            "https://evil.example:4100/steal",
+            "http://192.168.1.5:4100/",
+            "http://localhost.evil.example/",
+            "http://localhost@evil.example/",
+            "http://[::2]:4100/",
+            "grokbot://app/v1/prompt?text=pwn",
+            "vscode://file/C:/Users/me/a.rs:3",
+            "ws://localhost:4100/",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "localhost:4100",
+        ] {
+            assert!(local_server_url(raw).is_none(), "{raw}");
+        }
     }
 
     #[test]

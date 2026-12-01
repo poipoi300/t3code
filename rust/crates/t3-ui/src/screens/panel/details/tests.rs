@@ -33,6 +33,28 @@ const STOP: &str = "preview.stopLocalServer";
 const OPEN: &str = "preview.open";
 const STOP_FIRST: &str = "role:button[Stop localhost:4100]";
 const OPEN_FIRST: &str = "role:button[Open localhost:4100]";
+const STOP_THIRD: &str = "role:button[Stop localhost:4102]";
+const THREAD_STREAM: &str = "orchestration.subscribeThread";
+/// A direct private route: servers open on this host from the client.
+const TAILNET: &str = "https://workstation.example.ts.net";
+const UNTOUCHED: &str = "Stopped [] · Preview [] · External []";
+/// What a server could name in place of a local web address.
+const UNSAFE: [&str; 7] = [
+    "https://evil.example:4100/steal",
+    "grokbot://app/v1/prompt?text=pwn",
+    "vscode://file/C:/Users/me/a.rs:3",
+    "file:///etc/passwd",
+    "javascript:alert(1)",
+    "http://192.168.1.5:4105/",
+    "vscode://localhost/Users/me/a.rs",
+];
+/// Texts in the value colors the usage rows take, to compare theirs against.
+const REFERENCE_TONES: [(&str, &str); 4] = [
+    ("ref error", "text-error-foreground"),
+    ("ref warning", "text-warning-foreground"),
+    ("ref normal", "text-foreground/80"),
+    ("ref muted", "text-muted-foreground"),
+];
 const REFUSED: &str = "Connection or selection changed. Review and try again.";
 const UNCERTAIN: &str = "Connection lost. The change may not have applied.";
 
@@ -65,6 +87,37 @@ fn ports() -> Json {
         "processName":null, "pid":null, "terminal":null,
     }));
     json!({"servers":servers,"scannedAt":NOW})
+}
+
+/// One row per unsafe address, then a local one, all Alpha's.
+fn unsafe_ports() -> Json {
+    let servers = UNSAFE
+        .iter()
+        .copied()
+        .chain(["http://127.0.0.1:4107/"])
+        .zip(4100..)
+        .map(|(url, port)| {
+            json!({
+                "host":"127.0.0.1", "port":port, "url":url, "processName":"Vite",
+                "pid":null, "terminal":null, "agent":{"threadId":"alpha"},
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({"servers":servers,"scannedAt":NOW})
+}
+
+/// Windows two hours from their reset, so 60% of each has passed.
+fn windows(rows: &[(&str, u32)]) -> Json {
+    let now = crate::state::clock::now_ms().div_euclid(60_000) * 60_000;
+    let reset = t3_client::time::iso_from_epoch_ms((now + 120 * 60_000) as u64);
+    rows.iter()
+        .map(|(label, used)| {
+            json!({
+                "id":label,"kind":"session","label":label,"usedPercent":used,
+                "resetsAt":reset,"windowDurationMins":300,
+            })
+        })
+        .collect()
 }
 
 fn provider(instance: &str, quota: Option<(&str, u32)>) -> Json {
@@ -108,6 +161,15 @@ enum Case {
     LostStop,
     RejectedPreview,
     NoQuota,
+    NoPreviewScope,
+    UnsafeServers,
+    PublicRoute,
+    PublicRouteRejectedPreview,
+    Tones,
+    UnsupportedLimits,
+    FailedLimits,
+    NoWindows,
+    NoMaxTokens,
 }
 
 #[derive(Clone, PartialEq, Props)]
@@ -130,19 +192,36 @@ fn DetailsFixture(props: FixtureProps) -> impl IntoElement {
         environment: environment.clone(),
         thread: ThreadId("beta".into()),
     };
-    let server = FakeEnvironment::new("local", spawn.clone());
-    let mut scopes = vec![
-        "orchestration:read",
-        "orchestration:operate",
-        "preview:operate",
-    ];
+    let is = |case: Case| props.case == case as usize;
+    let public = is(Case::PublicRoute) || is(Case::PublicRouteRejectedPreview);
+    let server = if public {
+        FakeEnvironment::new("local", spawn.clone())
+    } else {
+        FakeEnvironment::at_origin("local", TAILNET, spawn.clone())
+    };
+    let mut scopes = vec!["orchestration:read", "orchestration:operate"];
+    if !is(Case::NoPreviewScope) {
+        scopes.push("preview:operate");
+    }
     if props.case != Case::NoScope as usize {
         scopes.push("terminal:operate");
     }
     server.set_permissions(&scopes);
     server.set_shell(shell(&[("alpha", "Alpha"), ("beta", "Beta")]));
-    server.set_thread("alpha", thread("alpha", "alpha-provider", 12_000));
-    server.set_thread("beta", thread("beta", "beta-provider", 92_000));
+    let (alpha_used, beta_used) = if is(Case::Tones) {
+        (170_000, 190_000)
+    } else {
+        (12_000, 92_000)
+    };
+    let mut alpha_thread = thread("alpha", "alpha-provider", alpha_used);
+    if is(Case::NoMaxTokens) {
+        alpha_thread["providerTurns"][0]["tokenUsage"]
+            .as_object_mut()
+            .expect("token usage")
+            .remove("maxTokens");
+    }
+    server.set_thread("alpha", alpha_thread);
+    server.set_thread("beta", thread("beta", "beta-provider", beta_used));
     server.edit_config(|config| {
         config["environment"]["capabilities"]["localServerStop"] =
             json!(props.case != Case::NoCapability as usize);
@@ -157,18 +236,39 @@ fn DetailsFixture(props: FixtureProps) -> impl IntoElement {
             ),
             provider("beta-provider", Some(("Beta quota", 65))),
         ]);
+        let limits = &mut config["providers"][0]["usageLimits"];
+        if is(Case::Tones) {
+            limits["windows"] = windows(&[
+                ("Spent", 90),
+                ("Nearly spent", 89),
+                ("Low", 80),
+                ("Not low", 79),
+                ("Even", 60),
+            ]);
+        } else if is(Case::UnsupportedLimits) {
+            limits["unavailable"] = json!({"reason":"unsupported"});
+        } else if is(Case::FailedLimits) {
+            limits["unavailable"] = json!({"reason":"probeFailed","message":"Token expired"});
+        } else if is(Case::NoWindows) {
+            limits["windows"] = json!([]);
+        }
     });
     server.register(DISCOVER, CallKind::Stream);
     server.register(STOP, CallKind::Unary);
     server.register(OPEN, CallKind::Unary);
     for _ in 0..6 {
-        server.stream_snapshot(DISCOVER, vec![ports()]);
+        let list = if is(Case::UnsafeServers) {
+            unsafe_ports()
+        } else {
+            ports()
+        };
+        server.stream_snapshot(DISCOVER, vec![list]);
     }
     let stop_reply = (props.case == Case::LostStop as usize).then(|| server.defer_reply(STOP));
     if stop_reply.is_none() {
         server.reply(STOP, Ok(Json::Null));
     }
-    if props.case == Case::RejectedPreview as usize {
+    if is(Case::RejectedPreview) || is(Case::PublicRouteRejectedPreview) {
         server.reply(
             OPEN,
             Err(json!({"_tag":"PreviewError","reason":"unavailable"})),
@@ -263,6 +363,59 @@ fn DetailsFixture(props: FixtureProps) -> impl IntoElement {
             json!(outside),
         ));
     });
+    let held_thread = Rc::new(std::cell::RefCell::new(None));
+    let holding = server.clone();
+    let hold = held_thread.clone();
+    on_key("ctrl+shift+h", move |_| {
+        *hold.borrow_mut() = Some(holding.stream_updates(THREAD_STREAM));
+    });
+    on_key("ctrl+shift+g", move |_| {
+        let held = held_thread.borrow();
+        let updates = held.as_ref().expect("a held subscription");
+        for frame in [
+            json!({
+                "kind":"snapshot","snapshotSequence":1,
+                "projection":thread("beta", "beta-provider", 92_000),
+            }),
+            json!({"kind":"synchronized"}),
+        ] {
+            updates.unbounded_send(frame).expect("subscribed");
+        }
+    });
+    let revoking = client.store().clone();
+    let revoked = environment.clone();
+    on_key("ctrl+shift+v", move |_| {
+        let state = revoking.snapshot().environments[&revoked].clone();
+        let mut config = (**state.config.as_ref().expect("config")).clone();
+        config.environment.capabilities.local_server_stop = Some(false);
+        assert!(revoking.set_config(&revoked, state.session, config));
+    });
+    let direct = client.browser_preview(alpha.clone());
+    let refusals = signal(String::new());
+    on_key("ctrl+shift+u", move |_| {
+        let access = direct.thread_server_access().expect("session");
+        let opens = UNSAFE.map(|url| direct.open_discovered_server(access.clone(), url.into()));
+        let hidden = UNSAFE
+            .iter()
+            .filter(|url| direct.discovered_external_url(url).is_none())
+            .count();
+        let local = direct.discovered_external_url("http://127.0.0.1:4107/");
+        owner.spawn(async move {
+            let refused = futures::future::join_all(opens)
+                .await
+                .into_iter()
+                .filter(|result| {
+                    matches!(
+                        result,
+                        Err(t3_client::preview::browser::BrowserCommandError::InvalidUrl)
+                    )
+                })
+                .count();
+            refusals.set(format!(
+                "Refused {refused} · no external {hidden} · local {local:?}"
+            ));
+        });
+    });
     on_key("f9", move |_| {
         let _hold_reply = &stop_reply;
         server.disconnect_sockets();
@@ -310,6 +463,13 @@ fn DetailsFixture(props: FixtureProps) -> impl IntoElement {
     toast_provider(
         view()
             .child(text(move || reading.get()))
+            .child(text(move || refusals.get()))
+            .child(
+                REFERENCE_TONES
+                    .map(|(name, class)| text(name).app_class(tw(class)))
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+            )
             .child(text(move || {
                 if replacement.get() {
                     "Replacement server session"
@@ -544,8 +704,10 @@ fn opens_in_preview_and_modified_presses_open_only_the_system_browser() {
         app.press(OPEN_FIRST).expect("open system browser");
         app.hold_keys(modifier, false).expect("release modifier");
         app.press_key("f8").expect("inspect open");
-        app.wait_for(r#"Stopped [] · Preview [] · External ["http://127.0.0.1:4100/"]"#)
-            .expect("modified press bypasses preview");
+        app.wait_for(
+            r#"Stopped [] · Preview [] · External ["http://workstation.example.ts.net:4100/"]"#,
+        )
+        .expect("modified press bypasses preview");
     }
 }
 
@@ -555,8 +717,222 @@ fn a_failed_preview_open_falls_back_to_the_system_browser() {
     app.press(OPEN_FIRST).expect("try preview");
     app.press_key("f8").expect("inspect fallback");
     app.wait_for(
-        r#"Stopped [] · Preview [["alpha","http://127.0.0.1:4100/"]] · External ["http://127.0.0.1:4100/"]"#,
+        r#"Stopped [] · Preview [["alpha","http://127.0.0.1:4100/"]] · External ["http://workstation.example.ts.net:4100/"]"#,
     )
-    .expect("same address opened externally");
+    .expect("the server's address on the direct route opened externally");
     assert!(!app.screen().shows("Preview tab opened"));
+}
+
+/// Presses `row` plainly, then with the system-browser modifier. A disabled row may refuse the
+/// press itself; either way the caller checks that nothing opened.
+fn press_both_ways(app: &mut Headless, row: &str) {
+    let _ = app.press(row);
+    app.hold_keys("ctrl", true).expect("hold modifier");
+    let _ = app.press(row);
+    app.hold_keys("ctrl", false).expect("release modifier");
+}
+
+#[test]
+fn a_server_naming_anything_but_a_local_web_address_opens_nothing() {
+    let mut app = start(Case::UnsafeServers);
+    app.press("role:button[Show 4 more]").expect("every row");
+    app.wait_for("text:localhost:4107").expect("local row");
+    for port in 4100..4107 {
+        let row = format!("role:button[Open localhost:{port}]");
+        assert!(!app.screen().enabled(&row).expect("one row"), "{port}");
+        press_both_ways(&mut app, &row);
+    }
+    app.press_key("f8").expect("inspect");
+    app.wait_for(UNTOUCHED).expect("nothing opened");
+    assert!(
+        app.screen()
+            .enabled("role:button[Open localhost:4107]")
+            .expect("one row")
+    );
+
+    // The client refuses the same addresses from any caller.
+    app.press_key("ctrl+shift+u").expect("ask the client");
+    app.wait_for(
+        r#"Refused 7 · no external 7 · local Some("http://workstation.example.ts.net:4107/")"#,
+    )
+    .expect("refused before any send");
+    app.press_key("f8").expect("inspect");
+    app.wait_for(UNTOUCHED).expect("nothing sent");
+}
+
+#[test]
+fn without_a_direct_route_only_the_preview_can_open_a_server() {
+    let mut app = start(Case::PublicRoute);
+    app.hold_keys("ctrl", true).expect("hold modifier");
+    app.press(OPEN_FIRST).expect("ask for the system browser");
+    app.hold_keys("ctrl", false).expect("release modifier");
+    app.wait_for("Unable to open in browser")
+        .expect("explain the refusal");
+    app.press_key("f8").expect("inspect");
+    app.wait_for(UNTOUCHED).expect("nothing opened");
+    app.press(OPEN_FIRST).expect("open preview");
+    app.wait_for("Preview tab opened")
+        .expect("the server's browser reaches its own loopback");
+    app.press_key("f8").expect("inspect");
+    app.wait_for(r#"Stopped [] · Preview [["alpha","http://127.0.0.1:4100/"]] · External []"#)
+        .expect("preview only");
+
+    let mut app = start(Case::PublicRouteRejectedPreview);
+    app.press(OPEN_FIRST).expect("try preview");
+    app.wait_for("Unable to open preview")
+        .expect("report the failure with no address to fall back to");
+    app.press_key("f8").expect("inspect");
+    app.wait_for(r#"Stopped [] · Preview [["alpha","http://127.0.0.1:4100/"]] · External []"#)
+        .expect("no fallback");
+}
+
+#[test]
+fn rows_are_disabled_without_preview_permission() {
+    let mut app = start(Case::NoPreviewScope);
+    assert!(!app.screen().enabled(OPEN_FIRST).expect("one row"));
+    press_both_ways(&mut app, OPEN_FIRST);
+    app.press_key("f8").expect("inspect");
+    app.wait_for(UNTOUCHED).expect("nothing opened");
+}
+
+#[test]
+fn one_stop_runs_at_a_time() {
+    let mut app = start(Case::LostStop);
+    assert!(app.screen().enabled(STOP_THIRD).expect("one control"));
+    app.press(STOP_FIRST).expect("stop server");
+    for control in [STOP_FIRST, STOP_THIRD] {
+        assert!(!app.screen().enabled(control).expect("one control"));
+        let _ = app.press(control);
+    }
+    app.press_key("f8").expect("inspect writes");
+    app.wait_for(r#"Stopped [{"pid":4110,"port":4100}] · Preview [] · External []"#)
+        .expect("one stop in flight");
+}
+
+#[test]
+fn a_stop_capability_revoked_in_place_refuses_an_earlier_control() {
+    let mut app = start(Case::Ready);
+    app.press_key("f10").expect("capture the row's access");
+    app.press_key("ctrl+shift+v")
+        .expect("revoke the capability");
+    app.wait_for_gone(STOP_FIRST, WAIT)
+        .expect("the session applied the change");
+    app.press_key("f12").expect("use the earlier control");
+    app.wait_for(REFUSED).expect("explain the refusal");
+    app.press_key("f8").expect("inspect write");
+    app.wait_for(UNTOUCHED).expect("no revoked RPC");
+}
+
+#[test]
+fn hiding_servers_returns_the_list_to_its_first_page() {
+    let mut app = start(Case::Ready);
+    app.press("role:button[Show 4 more]").expect("expand");
+    app.wait_for("text:localhost:4107").expect("eighth row");
+    app.press_key("f2").expect("hide servers");
+    app.wait_for_gone("text:localhost:4100", WAIT)
+        .expect("hidden");
+    app.press_key("f2").expect("show servers");
+    app.wait_for("text:localhost:4100").expect("shown again");
+    assert!(!app.screen().shows("localhost:4104"));
+    assert!(
+        app.screen()
+            .matches("role:button[Show 4 more]")
+            .expect("valid selector")
+    );
+}
+
+#[test]
+fn a_thread_still_loading_shows_no_borrowed_quota() {
+    let mut app = start(Case::Ready);
+    app.wait_for("Alpha quota").expect("selected quota");
+    app.press_key("ctrl+shift+h")
+        .expect("hold Beta's projection");
+    app.press_key("f6").expect("switch to Beta");
+    app.wait_for("text:localhost:4200").expect("Beta's card");
+    for quota in ["Alpha quota", "Beta quota"] {
+        assert!(!app.screen().shows(quota), "{quota}");
+    }
+    app.press_key("ctrl+shift+g").expect("deliver Beta");
+    app.wait_for("Beta quota").expect("Beta's own quota");
+    assert!(!app.screen().shows("Alpha quota"));
+}
+
+#[test]
+fn rows_take_the_warning_and_error_tones_and_name_their_pace() {
+    let mut app = start(Case::Tones);
+    app.wait_for("Even").expect("quota loaded");
+    app.wait_for("170k / 200k").expect("context loaded");
+    let color = |app: &Headless, text: &str| {
+        app.screen()
+            .span_style(&format!("text:{text}"))
+            .expect("one text")
+            .color
+    };
+    let error = color(&app, "ref error");
+    let warning = color(&app, "ref warning");
+    let normal = color(&app, "ref normal");
+    assert!(error != warning && warning != normal && error != normal);
+    for (value, tone) in [
+        ("10%", &error),
+        ("11%", &warning),
+        ("20%", &warning),
+        ("21%", &normal),
+        ("40%", &normal),
+        ("170k / 200k", &warning),
+    ] {
+        assert_eq!(&color(&app, value), tone, "{value}");
+    }
+    app.hover("label:Spent: 10% left").expect("hover");
+    app.wait_for("Ahead of pace").expect("used faster");
+    app.hover("label:Even: 40% left").expect("hover");
+    app.wait_for("On pace").expect("on pace");
+
+    app.press_key("f6").expect("switch to Beta");
+    app.wait_for("190k / 200k").expect("Beta context");
+    assert_eq!(color(&app, "190k / 200k"), error);
+}
+
+#[test]
+fn unavailable_limits_name_the_row_and_keep_the_reason_in_the_tooltip() {
+    for (case, reason) in [
+        (
+            Case::UnsupportedLimits,
+            "This account has no subscription limits.",
+        ),
+        (Case::FailedLimits, "Token expired"),
+        (Case::NoWindows, "No limits reported."),
+    ] {
+        let mut app = start(case);
+        app.wait_for("label:Limits: Unavailable").expect("row name");
+        assert!(app.screen().shows("Limits"));
+        assert!(app.screen().shows("Unavailable"));
+        assert!(!app.screen().shows(reason));
+        assert!(!app.screen().shows("Alpha quota"));
+        app.hover("label:Limits: Unavailable").expect("hover");
+        app.wait_for(reason).expect("reason");
+    }
+}
+
+#[test]
+fn context_without_a_window_size_reads_tokens_used() {
+    let mut app = start(Case::NoMaxTokens);
+    app.wait_for("label:Context: 12k tokens used")
+        .expect("row name");
+    let style = |text: &str| {
+        app.screen()
+            .span_style(&format!("text:{text}"))
+            .expect("one text")
+            .color
+    };
+    // The muted value is the row without a bar.
+    assert_eq!(style("12k"), style("ref muted"));
+    assert!(
+        !app.screen()
+            .matches("id:thread-context-compaction")
+            .expect("valid selector")
+    );
+    app.hover("label:Context: 12k tokens used").expect("hover");
+    app.wait_for("Compacts automatically at about 160,000 tokens.")
+        .expect("threshold");
+    assert!(!app.screen().shows("12,000 of 200,000 tokens"));
 }
