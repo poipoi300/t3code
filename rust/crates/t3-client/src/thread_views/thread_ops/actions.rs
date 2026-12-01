@@ -265,7 +265,7 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
             .entry(environment.clone())
             .or_insert_with(|| {
                 Rc::new(Queue {
-                    queue: OperationQueue::new(environment.clone()),
+                    queue: OperationQueue::single_attempt(environment.clone()),
                     progress: RefCell::default(),
                 })
             })
@@ -1219,8 +1219,6 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
                 let recorded = RecordedEndpoint { endpoint: endpoint.clone(), failure: failure.clone(), still_valid };
                 let result = queue.queue.dispatch(&service.platform, &recorded, &id).await;
                 service.state.actions.notify();
-                // Only the recorded pre-send guard can refuse a stale session. A failed
-                // queue operation or an unknown delivery keeps its own error.
                 let report = result.map_err(operation_error)?;
                 if let Some(error) = failure.borrow_mut().take() { service.remember_unsupported(&key.environment,"orchestration.dispatchCommand",session,&error); return Err(error); }
                 match report.outcome {
@@ -1242,7 +1240,8 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
                         Ok(())
                     },
                     CommandOutcome::Rejected { reason } => Err(report.persistence_error.unwrap_or(ClientError::Rejected {message:reason,detail:None})),
-                    CommandOutcome::NotSent | CommandOutcome::UnknownAfterDisconnect => Err(report.persistence_error.unwrap_or(ClientError::Disconnected)),
+                    CommandOutcome::NotSent => Err(ClientError::SessionChanged),
+                    CommandOutcome::UnknownAfterDisconnect => Err(report.persistence_error.unwrap_or(ClientError::Disconnected)),
                 }
             };
             if let Some(runtime) = runtime {
@@ -1465,5 +1464,158 @@ mod sidebar_drop_tests {
                 valid: true,
             });
         assert!(!service.can_drag_thread(&key("first")));
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+    use crate::{
+        ClientStore,
+        composition::{ClientRuntime, Spawner},
+        platform::{Storage, StorageArea},
+        testing::environment::{FakeEnvironment, shell},
+        types::ThreadId,
+    };
+    use futures::{executor::LocalPool, task::LocalSpawnExt};
+
+    fn check_unsent(action: Action, expected_command: &str, removal_fails: bool) {
+        const DISPATCH: &str = "orchestration.dispatchCommand";
+        const OUTBOX: &str = "operation-outbox";
+        let mut pool = LocalPool::new();
+        let spawner = pool.spawner();
+        let spawn: Spawner =
+            Rc::new(move |task| spawner.spawn_local(task).expect("spawn test task"));
+        let server = FakeEnvironment::new("thread-delivery", spawn.clone());
+        server.set_shell(shell(&[("t1", "Original")]));
+        server.edit_config(|config| {
+            config["environment"]["capabilities"]["threadSettlement"] = json!(true);
+        });
+        let platform = server.platform();
+        let client = ClientRuntime::new(
+            platform.clone(),
+            ClientStore::default(),
+            OrchestrationV2CreationSource::Web,
+            spawn,
+        );
+        let environment = pool.run_until(client.pair(server.pairing())).expect("pair");
+        pool.run_until_stalled();
+
+        let key = ThreadKey {
+            environment: environment.clone(),
+            thread: ThreadId("t1".into()),
+        };
+        let actions = client.thread_actions();
+        actions.bind_confirmation(Rc::new(|_, _| async { Ok(true) }.boxed_local()));
+        if removal_fails {
+            platform.fake.fail_next_removal(OUTBOX);
+        }
+
+        server.disconnect_sockets();
+        let result = pool.run_until(actions.perform(key.clone(), action.clone()));
+        assert!(server.calls(DISPATCH).is_empty());
+        let assert_original_row = |phase: &str| {
+            let row = actions
+                .thread_shell(&key)
+                .expect("thread is still available");
+            assert_eq!(row.title, "Original", "{action:?} {phase}");
+            assert!(row.archived_at.is_none(), "{action:?} {phase}");
+            assert_ne!(
+                row.settled_override,
+                Some(AppThreadSettledOverride::Settled),
+                "{action:?} {phase}"
+            );
+        };
+        assert_original_row("after disconnect");
+        assert!(
+            matches!(result, Err(ClientError::SessionChanged)),
+            "{action:?}: {result:?}"
+        );
+        assert!(actions.queue(&environment).queue.records().is_empty());
+
+        let records = pool
+            .run_until(platform.list(StorageArea::Ordinary, OUTBOX.into()))
+            .expect("list outbox");
+        if removal_fails {
+            let [record] = records.as_slice() else {
+                panic!("expected the fenced record")
+            };
+            let saved = pool
+                .run_until(platform.get(StorageArea::Ordinary, record.clone()))
+                .expect("read fenced record")
+                .expect("fence remains");
+            let saved: crate::persistence::Record<crate::operations::StoredOperation<Intent>> =
+                serde_json::from_slice(&saved).expect("operation record");
+            assert_eq!(
+                saved.payload.status,
+                crate::operations::CommandStatus::UnknownDelivery
+            );
+        } else {
+            assert!(records.is_empty());
+        }
+
+        pool.run_until(client.reconnect(&environment))
+            .expect("reconnect");
+        pool.run_until_stalled();
+        assert_original_row("after reconnect");
+        assert!(
+            server.calls(DISPATCH).is_empty(),
+            "reconnect must not replay an action"
+        );
+        let menu = actions.thread_action_menu(&key);
+        assert!(menu.unavailable_reason.is_none());
+        for (original, opposite) in [("archive", "unarchive"), ("settle", "unsettle")] {
+            assert!(
+                menu.items.iter().any(|item| item.id == original),
+                "{action:?}: missing {original}"
+            );
+            assert!(
+                !menu.items.iter().any(|item| item.id == opposite),
+                "{action:?}: unexpected {opposite}"
+            );
+        }
+
+        pool.run_until(actions.perform(key, action.clone()))
+            .expect("retry succeeds");
+        let calls = server.calls(DISPATCH);
+        assert_eq!(calls.len(), 1, "{action:?}");
+        assert_eq!(calls[0]["type"], expected_command);
+    }
+
+    #[test]
+    fn unsent_thread_rename_can_be_retried() {
+        check_unsent(
+            Action::Rename("Renamed".into()),
+            "thread.metadata.update",
+            false,
+        );
+    }
+
+    #[test]
+    fn unsent_thread_delete_can_be_retried() {
+        check_unsent(Action::Delete, "thread.delete", false);
+    }
+
+    #[test]
+    fn unsent_thread_archive_can_be_retried() {
+        check_unsent(Action::Archive, "thread.archive", false);
+    }
+
+    #[test]
+    fn unsent_thread_settle_can_be_retried() {
+        check_unsent(
+            Action::Lifecycle(ThreadLifecycleAction::Settle),
+            "thread.settle",
+            false,
+        );
+    }
+
+    #[test]
+    fn unsent_thread_action_rolls_back_even_when_storage_removal_fails() {
+        check_unsent(
+            Action::Rename("Renamed".into()),
+            "thread.metadata.update",
+            true,
+        );
     }
 }

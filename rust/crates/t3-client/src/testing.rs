@@ -49,6 +49,7 @@ struct FakeInner {
     sleepers: RefCell<Sleepers>,
     timer_id: Cell<u64>,
     write_count: Cell<u64>,
+    fail_removal_in: RefCell<Option<String>>,
     http: RefCell<VecDeque<Result<HttpResponse, PlatformError>>>,
     http_requests: RefCell<Vec<HttpRequest>>,
     sockets: RefCell<VecDeque<ScriptedSocket>>,
@@ -58,6 +59,11 @@ struct FakeInner {
     route_policies: RefCell<Vec<crate::navigation::RoutePolicy>>,
 }
 impl FakePlatform {
+    /// Fail the next transaction that removes a record in this namespace.
+    pub fn fail_next_removal(&self, namespace: &str) {
+        self.inner.fail_removal_in.replace(Some(namespace.into()));
+    }
+
     /// Every route policy the client published, in order.
     pub fn route_policies(&self) -> Vec<crate::navigation::RoutePolicy> {
         self.inner.route_policies.borrow().clone()
@@ -138,6 +144,16 @@ impl Drop for FakeTimer {
 impl Storage for FakePlatform {
     fn transaction(&self, transaction: StorageTransaction) -> HostFuture<'_, bool> {
         async move {
+            let mut fail_removal_in = self.inner.fail_removal_in.borrow_mut();
+            if fail_removal_in.as_ref().is_some_and(|namespace| {
+                transaction
+                    .ordinary
+                    .iter()
+                    .any(|write| &write.key.namespace == namespace && write.value.is_none())
+            }) {
+                fail_removal_in.take();
+                return Err(PlatformError::Storage("fixture removal failed".into()));
+            }
             let mut ordinary = self.inner.ordinary.borrow_mut();
             let mut secure = self.inner.secure.borrow_mut();
             for condition in transaction.conditions {

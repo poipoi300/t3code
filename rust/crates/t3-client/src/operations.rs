@@ -47,7 +47,7 @@ pub enum CommandOutcome<T> {
         reason: String,
     },
     UnknownAfterDisconnect,
-    /// The session ended before the request left; the command is pending again.
+    /// The session ended before the request left.
     NotSent,
 }
 #[derive(Debug)]
@@ -103,6 +103,7 @@ pub struct StoreProgress {
 #[derive(Clone)]
 pub struct OperationQueue<I> {
     environment: EnvironmentId,
+    retry_unsent: bool,
     inner: Rc<RefCell<Operations<I>>>,
 }
 const OUTBOX_NAMESPACE: &str = "operation-outbox";
@@ -128,6 +129,7 @@ impl<I: Clone + Serialize + DeserializeOwned> OperationQueue<I> {
     pub fn new(environment: EnvironmentId) -> Self {
         Self {
             environment,
+            retry_unsent: true,
             inner: Rc::new(RefCell::new(Operations {
                 optimistic: OptimisticState::default(),
                 records: BTreeMap::new(),
@@ -138,6 +140,14 @@ impl<I: Clone + Serialize + DeserializeOwned> OperationQueue<I> {
             })),
         }
     }
+    /// A queue whose caller requires a fresh action after a disconnect.
+    pub(crate) fn single_attempt(environment: EnvironmentId) -> Self {
+        Self {
+            retry_unsent: false,
+            ..Self::new(environment)
+        }
+    }
+
     fn key(&self, command: &CommandId) -> StorageKey {
         StorageKey {
             namespace: OUTBOX_NAMESPACE.into(),
@@ -367,11 +377,32 @@ impl<I: Clone + Serialize + DeserializeOwned> OperationQueue<I> {
                 self.inner.borrow_mut().optimistic.reject(command);
                 CommandOutcome::Rejected { reason }
             }
-            // The session ended before the request left: nothing ran, so the command is pending
-            // again, with its overlay, for the next session.
-            Err(RpcCallError::NotSent(ClientError::Disconnected)) => {
+            Err(RpcCallError::NotSent(ClientError::Disconnected)) if self.retry_unsent => {
                 record.status = CommandStatus::Pending;
                 CommandOutcome::NotSent
+            }
+            Err(RpcCallError::NotSent(ClientError::Disconnected)) => {
+                // A failed deletion leaves the durable attempt fenced against replay.
+                {
+                    let mut inner = self.inner.borrow_mut();
+                    inner.records.remove(command);
+                    inner.optimistic.reject(command);
+                }
+                let persistence_error = self
+                    .remove_persisted(storage, command, attempt_bytes)
+                    .await
+                    .and_then(|removed| {
+                        removed.then_some(()).ok_or_else(|| {
+                            ClientError::InvalidPayload(
+                                "operation changed in storage; cannot discard it".into(),
+                            )
+                        })
+                    })
+                    .err();
+                return Ok(DeliveryReport {
+                    outcome: CommandOutcome::NotSent,
+                    persistence_error,
+                });
             }
             Err(RpcCallError::NotSent(_)) => {
                 let reason = "RPC request was not sent".to_owned();
@@ -647,22 +678,10 @@ impl<I: Clone + Serialize + DeserializeOwned> OperationQueue<I> {
             }
             record
         };
-        let removed = storage
-            .transaction(StorageTransaction {
-                conditions: vec![StorageCondition {
-                    area: StorageArea::Ordinary,
-                    key: self.key(command),
-                    expected: Some(self.bytes(&record)?),
-                }],
-                ordinary: vec![StorageWrite {
-                    key: self.key(command),
-                    value: None,
-                }],
-                secure: Vec::new(),
-            })
-            .await
-            .map_err(ClientError::from)?;
-        if !removed {
+        if !self
+            .remove_persisted(storage, command, self.bytes(&record)?)
+            .await?
+        {
             return Err(OperationError::Ambiguous);
         }
         let mut inner = self.inner.borrow_mut();
@@ -670,6 +689,28 @@ impl<I: Clone + Serialize + DeserializeOwned> OperationQueue<I> {
         inner.optimistic.reject(command);
         Ok(())
     }
+
+    async fn remove_persisted(
+        &self,
+        storage: &impl Storage,
+        command: &CommandId,
+        expected: Vec<u8>,
+    ) -> Result<bool, ClientError> {
+        let key = self.key(command);
+        storage
+            .transaction(StorageTransaction {
+                conditions: vec![StorageCondition {
+                    area: StorageArea::Ordinary,
+                    key: key.clone(),
+                    expected: Some(expected),
+                }],
+                ordinary: vec![StorageWrite { key, value: None }],
+                secure: Vec::new(),
+            })
+            .await
+            .map_err(ClientError::from)
+    }
+
     /// Retries storage of known outcomes, without delivering any request again.
     pub async fn flush_outcomes(&self, storage: &impl Storage) -> Result<usize, OperationError> {
         let records: Vec<_> = self
