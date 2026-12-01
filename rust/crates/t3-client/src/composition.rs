@@ -1967,8 +1967,19 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         let delivery = send.run();
         let mut message_changes = send.changes();
         let message_listeners = self.inner.message_listeners.clone();
+        let (recovery_platform, recovery_environment) = (self.inner.platform.clone(), id.clone());
         let tasks = vec![
             self.follow_welcome(&id),
+            self.spawn(
+                async move {
+                    crate::thread_views::thread_ops::actions::recover_saved_actions(
+                        &recovery_platform,
+                        &recovery_environment,
+                    )
+                    .await;
+                }
+                .boxed_local(),
+            ),
             self.spawn(crate::preview::settings::follow_profile_reports(
                 client.clone(),
                 self.composer_preferences(),

@@ -1,9 +1,15 @@
 use super::{ThreadOperations, menu};
 use crate::{
     ClientError,
-    operations::{CommandOutcome, OperationQueue, StoreProgress},
+    operations::{
+        CommandOutcome, CommandStatus, OUTBOX_NAMESPACE, OperationQueue, StoreProgress,
+        THREAD_OUTBOX_NAMESPACE, decode_stored_operation,
+    },
     optimistic::{ProjectionKey, ThreadLifecycleAction, ThreadLifecycleIntent, ViewChange},
-    platform::Platform,
+    platform::{
+        Platform, Storage, StorageArea, StorageCondition, StorageKey, StorageTransaction,
+        StorageWrite,
+    },
     rpc::{RpcCallError, RpcEndpoint, RpcMethod, SessionEndpoint},
     services::sessions::SessionBoundAction,
     thread_views::threads::archived::current_live_shell,
@@ -49,6 +55,75 @@ pub struct Intent {
     now: WireDateTime,
     now_ms: u64,
 }
+
+pub(crate) fn is_legacy_thread_action(key: &StorageKey, bytes: &[u8]) -> bool {
+    key.namespace == OUTBOX_NAMESPACE && decode_stored_operation::<Intent>(key, bytes).is_ok()
+}
+
+/// Single-attempt actions are never sent again or applied as optimistic changes after a restart.
+pub(crate) async fn recover_saved_actions(storage: &impl Storage, environment: &EnvironmentId) {
+    let area = StorageArea::Ordinary;
+    for namespace in [OUTBOX_NAMESPACE, THREAD_OUTBOX_NAMESPACE] {
+        let Ok(keys) = storage.list(area, namespace.into()).await else {
+            log::warn!("Could not list saved records for thread action outbox recovery");
+            continue;
+        };
+        for key in keys
+            .into_iter()
+            .filter(|key| key.environment.as_ref() == Some(environment))
+        {
+            let bytes = match storage.get(area, key.clone()).await {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => continue,
+                Err(_) => {
+                    log::warn!("Could not read a saved record for thread action outbox recovery");
+                    continue;
+                }
+            };
+            let Ok(record) = decode_stored_operation::<Intent>(&key, &bytes) else {
+                continue;
+            };
+            let accepted = matches!(
+                record.status,
+                CommandStatus::Accepted { .. } | CommandStatus::AcceptedAwaitingEntity
+            );
+            if !accepted && namespace == THREAD_OUTBOX_NAMESPACE {
+                continue;
+            }
+            let mut transaction = StorageTransaction {
+                conditions: vec![StorageCondition {
+                    area,
+                    key: key.clone(),
+                    expected: Some(bytes.clone()),
+                }],
+                ordinary: vec![StorageWrite {
+                    key: key.clone(),
+                    value: None,
+                }],
+                secure: vec![],
+            };
+            if !accepted {
+                let target = StorageKey {
+                    namespace: THREAD_OUTBOX_NAMESPACE.into(),
+                    ..key
+                };
+                transaction.conditions.push(StorageCondition {
+                    area,
+                    key: target.clone(),
+                    expected: None,
+                });
+                transaction.ordinary.push(StorageWrite {
+                    key: target,
+                    value: Some(bytes),
+                });
+            }
+            if !matches!(storage.transaction(transaction).await, Ok(true)) {
+                log::warn!("Could not recover a saved thread action in the outbox");
+            }
+        }
+    }
+}
+
 struct Queue {
     queue: OperationQueue<Intent>,
     progress: RefCell<StoreProgress>,
@@ -265,7 +340,7 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
             .entry(environment.clone())
             .or_insert_with(|| {
                 Rc::new(Queue {
-                    queue: OperationQueue::single_attempt(environment.clone()),
+                    queue: OperationQueue::for_thread_actions(environment.clone()),
                     progress: RefCell::default(),
                 })
             })
@@ -1473,15 +1548,360 @@ mod delivery_tests {
     use crate::{
         ClientStore,
         composition::{ClientRuntime, Spawner},
-        platform::{Storage, StorageArea},
-        testing::environment::{FakeEnvironment, shell},
+        operations::StoredOperation,
+        persistence::Record,
+        testing::environment::{EnvironmentPlatform, FakeEnvironment, shell},
+        thread_views::composer::send::SendService,
         types::ThreadId,
     };
     use futures::{executor::LocalPool, task::LocalSpawnExt};
 
+    const DISPATCH: &str = "orchestration.dispatchCommand";
+
+    struct RestartFixture {
+        pool: LocalPool,
+        server: FakeEnvironment,
+        platform: EnvironmentPlatform,
+        client: ClientRuntime<EnvironmentPlatform>,
+        spawn: Spawner,
+        environment: EnvironmentId,
+    }
+
+    impl RestartFixture {
+        fn new() -> Self {
+            let mut pool = LocalPool::new();
+            let executor = pool.spawner();
+            let spawn: Spawner =
+                Rc::new(move |future| executor.spawn_local(future).expect("spawn test task"));
+            let server = FakeEnvironment::new("outbox-restart", spawn.clone());
+            server.set_shell(shell(&[("t1", "Original"), ("t2", "Second")]));
+            let platform = server.platform();
+            let client = ClientRuntime::new(
+                platform.clone(),
+                ClientStore::default(),
+                OrchestrationV2CreationSource::Web,
+                spawn.clone(),
+            );
+            let environment = pool.run_until(client.pair(server.pairing())).expect("pair");
+            pool.run_until_stalled();
+            Self {
+                pool,
+                server,
+                platform,
+                client,
+                spawn,
+                environment,
+            }
+        }
+
+        fn key(&self, thread: &str) -> ThreadKey {
+            ThreadKey {
+                environment: self.environment.clone(),
+                thread: ThreadId(thread.into()),
+            }
+        }
+
+        fn rename(&mut self) -> Result<(), ClientError> {
+            self.pool.run_until(
+                self.client
+                    .thread_actions()
+                    .rename_thread(self.key("t1"), "Renamed".into()),
+            )
+        }
+
+        fn restart(&mut self) {
+            self.server.disconnect_sockets();
+            self.client = ClientRuntime::new(
+                self.platform.clone(),
+                ClientStore::default(),
+                OrchestrationV2CreationSource::Web,
+                self.spawn.clone(),
+            );
+            self.pool.run_until(self.client.restore()).expect("restore");
+            self.pool.run_until_stalled();
+        }
+
+        fn keys(&mut self, namespace: &str) -> Vec<StorageKey> {
+            self.pool
+                .run_until(self.platform.list(StorageArea::Ordinary, namespace.into()))
+                .expect("list outbox")
+        }
+
+        fn stored(&mut self, key: &StorageKey) -> Option<Vec<u8>> {
+            self.pool
+                .run_until(self.platform.get(StorageArea::Ordinary, key.clone()))
+                .expect("read outbox record")
+        }
+
+        fn seed_legacy_action(&mut self, id: &str, status: CommandStatus) -> StorageKey {
+            let key = StorageKey::new(OUTBOX_NAMESPACE, Some(self.environment.clone()), id);
+            let intent = Intent {
+                key: self.key("t1"),
+                action: Action::Rename("Earlier rename".into()),
+                now: WireDateTime("2026-01-01T00:00:00.000Z".into()),
+                now_ms: 0,
+            };
+            let record = Record {
+                format_version: 1,
+                kind: OUTBOX_NAMESPACE.into(),
+                environment_id: key.environment.clone(),
+                record_id: id.into(),
+                payload_version: 1,
+                payload: StoredOperation {
+                    ordinal: 0,
+                    command: crate::types::CommandId(id.into()),
+                    projection: ProjectionKey::shell(self.environment.clone()),
+                    generation: 0,
+                    method: DISPATCH.into(),
+                    input: json!({
+                        "type": "thread.metadata.update",
+                        "threadId": "t1",
+                        "commandId": id,
+                        "title": "Earlier rename",
+                    }),
+                    change: ViewChange {
+                        apply: intent.clone(),
+                        revert: intent,
+                    },
+                    status,
+                },
+            };
+            self.pool
+                .run_until(self.platform.write(
+                    StorageArea::Ordinary,
+                    vec![StorageWrite {
+                        key: key.clone(),
+                        value: Some(serde_json::to_vec(&record).expect("serialize legacy action")),
+                    }],
+                ))
+                .expect("seed previous version's outbox");
+            key
+        }
+
+        fn seed_pending_message(&mut self) -> StorageKey {
+            let key = self.key("t2");
+            let detached_composer = SendService::<_, SessionEndpoint>::new(
+                self.environment.clone(),
+                Rc::new(self.platform.clone()),
+                self.client.store().clone(),
+                OrchestrationV2CreationSource::Web,
+            );
+            self.pool
+                .run_until(detached_composer.send_message(&key, "Still pending".into()))
+                .expect("queue the message without connecting");
+            let pending = detached_composer.pending_messages(&key);
+            let [pending] = pending.as_slice() else {
+                panic!("expected one pending message");
+            };
+            let message = &pending.message;
+            let command = serde_json::from_value(json!({
+                "type": "message.dispatch",
+                "commandId": message.command_id,
+                "threadId": key.thread,
+                "messageId": message.message_id,
+                "text": message.text,
+                "attachments": [],
+                "modelSelection": message.model_selection,
+                "createdBy": "user",
+                "creationSource": "web",
+                "dispatchMode": {"type":"start_immediately"},
+            }))
+            .expect("build command");
+            let queue = OperationQueue::new(self.environment.clone());
+            self.pool
+                .run_until(queue.enqueue::<WsOrchestrationV2DispatchCommandRpc>(
+                    &self.platform,
+                    &command,
+                    ProjectionKey::thread(key.environment, key.thread),
+                    0,
+                    ViewChange {
+                        apply: serde_json::to_value(message).expect("serialize pending message"),
+                        revert: serde_json::Value::Null,
+                    },
+                ))
+                .expect("persist the composer operation before dispatch");
+            StorageKey::new(
+                OUTBOX_NAMESPACE,
+                Some(self.environment.clone()),
+                &message.command_id.0,
+            )
+        }
+
+        fn send(&mut self) {
+            let before = self.server.calls(DISPATCH).len();
+            self.pool
+                .run_until(self.client.send_message(&self.key("t2"), "hello".into()))
+                .expect("composer accepts a message");
+            self.pool.run_until_stalled();
+            let calls = self.server.calls(DISPATCH);
+            let [message] = &calls[before..] else {
+                panic!("expected one new dispatch, got {}", calls.len() - before);
+            };
+            assert_eq!(message["type"], "message.dispatch");
+            assert_eq!(message["threadId"], "t2");
+        }
+    }
+
+    #[test]
+    fn composer_sends_after_restart_following_an_accepted_rename() {
+        let mut fixture = RestartFixture::new();
+        fixture.server.reply(DISPATCH, Ok(json!({"sequence": 2})));
+        fixture.rename().expect("rename accepted");
+        assert_eq!(
+            fixture.server.calls(DISPATCH)[0]["type"],
+            "thread.metadata.update"
+        );
+        fixture.send();
+        fixture.restart();
+        fixture.send();
+    }
+
+    #[test]
+    fn mixed_legacy_outbox_recovers_actions_even_after_a_failed_move() {
+        let mut fixture = RestartFixture::new();
+        let legacy = fixture.seed_legacy_action("ambiguous", CommandStatus::UnknownDelivery);
+        let bytes = fixture.stored(&legacy).expect("legacy bytes");
+        let accepted =
+            fixture.seed_legacy_action("received", CommandStatus::Accepted { sequence: 2 });
+        fixture.seed_pending_message();
+        fixture.platform.fake.fail_next_removal(OUTBOX_NAMESPACE);
+
+        fixture.restart();
+        assert_eq!(fixture.stored(&legacy), Some(bytes.clone()));
+        assert_eq!(fixture.stored(&accepted), None);
+        assert_eq!(fixture.server.calls(DISPATCH)[0]["text"], "Still pending");
+        fixture.send();
+
+        fixture.restart();
+        assert_eq!(fixture.stored(&legacy), None);
+        let destination = StorageKey {
+            namespace: THREAD_OUTBOX_NAMESPACE.into(),
+            ..legacy
+        };
+        assert_eq!(fixture.stored(&destination), Some(bytes));
+        fixture.send();
+    }
+
+    #[test]
+    fn pending_composer_operation_survives_legacy_migration() {
+        let mut fixture = RestartFixture::new();
+        let pending = fixture.seed_pending_message();
+        let bytes = fixture.stored(&pending).expect("pending bytes");
+        let legacy = fixture.seed_legacy_action("old-rename", CommandStatus::UnknownDelivery);
+        let connects = fixture.server.defer_socket();
+
+        fixture.restart();
+        assert_eq!(fixture.stored(&legacy), None, "legacy actions migrated");
+        assert_eq!(fixture.stored(&pending), Some(bytes));
+        assert!(fixture.server.calls(DISPATCH).is_empty());
+
+        connects.send(()).expect("release WebSocket handshake");
+        fixture.pool.run_until_stalled();
+        let calls = fixture.server.calls(DISPATCH);
+        let [message] = calls.as_slice() else {
+            panic!("expected exactly one pending dispatch, got {}", calls.len());
+        };
+        assert_eq!(message["commandId"], pending.record);
+        assert_eq!(message["text"], "Still pending");
+    }
+
+    #[test]
+    fn accepted_thread_action_is_pruned_before_its_projection_catches_up() {
+        let mut fixture = RestartFixture::new();
+        fixture.server.reply(DISPATCH, Ok(json!({"sequence": 2})));
+        fixture.rename().expect("rename accepted");
+        assert!(fixture.keys(OUTBOX_NAMESPACE).is_empty());
+        assert!(fixture.keys(THREAD_OUTBOX_NAMESPACE).is_empty());
+        let row = fixture
+            .client
+            .thread_actions()
+            .thread_shell(&fixture.key("t1"))
+            .expect("thread");
+        assert_eq!(row.title, "Renamed");
+    }
+
+    #[test]
+    fn accepted_cleanup_failure_leaves_a_receipt_that_restart_prunes() {
+        let mut fixture = RestartFixture::new();
+        fixture
+            .platform
+            .fake
+            .fail_next_removal(THREAD_OUTBOX_NAMESPACE);
+        fixture.rename().expect("server accepted the rename");
+        let keys = fixture.keys(THREAD_OUTBOX_NAMESPACE);
+        let [key] = keys.as_slice() else {
+            panic!("expected one leftover accepted record");
+        };
+        let bytes = fixture.stored(key).expect("accepted record");
+        let record = decode_stored_operation::<Intent>(key, &bytes).expect("valid action");
+        assert!(matches!(record.status, CommandStatus::Accepted { .. }));
+
+        fixture.restart();
+        assert!(fixture.keys(THREAD_OUTBOX_NAMESPACE).is_empty());
+        assert_eq!(fixture.server.calls(DISPATCH).len(), 1);
+        fixture.send();
+    }
+
+    #[test]
+    fn a_dispatched_action_with_a_lost_reply_is_never_replayed_on_restart() {
+        let mut fixture = RestartFixture::new();
+        let _held_reply = fixture.server.defer_reply(DISPATCH);
+        let actions = fixture.client.thread_actions();
+        let rename = actions.rename_thread(fixture.key("t1"), "Lost reply".into());
+        (fixture.spawn)(rename.map(|_| ()).boxed_local());
+        drop(actions);
+        fixture.pool.run_until_stalled();
+        assert_eq!(fixture.server.calls(DISPATCH).len(), 1);
+        let keys = fixture.keys(THREAD_OUTBOX_NAMESPACE);
+        let [key] = keys.as_slice() else {
+            panic!("expected one fenced action");
+        };
+        let bytes = fixture.stored(key).expect("attempt fence");
+        let record = decode_stored_operation::<Intent>(key, &bytes).expect("valid action");
+        assert_eq!(record.status, CommandStatus::UnknownDelivery);
+        let legacy = StorageKey {
+            namespace: OUTBOX_NAMESPACE.into(),
+            ..key.clone()
+        };
+        fixture
+            .pool
+            .run_until(fixture.platform.write(
+                StorageArea::Ordinary,
+                vec![
+                    StorageWrite {
+                        key: key.clone(),
+                        value: None,
+                    },
+                    StorageWrite {
+                        key: legacy.clone(),
+                        value: Some(bytes.clone()),
+                    },
+                ],
+            ))
+            .expect("simulate the previous version's storage key");
+
+        for _ in 0..2 {
+            fixture.restart();
+            assert_eq!(fixture.server.calls(DISPATCH).len(), 1);
+            assert_eq!(fixture.stored(&legacy), None);
+            assert_eq!(fixture.stored(key).as_ref(), Some(&bytes));
+            let row = fixture
+                .client
+                .thread_actions()
+                .thread_shell(&fixture.key("t1"))
+                .expect("thread");
+            assert_eq!(row.title, "Original");
+        }
+        fixture.send();
+        fixture
+            .pool
+            .run_until(fixture.client.remove(&fixture.environment))
+            .expect("forget environment");
+        assert!(fixture.keys(THREAD_OUTBOX_NAMESPACE).is_empty());
+    }
+
     fn check_unsent(action: Action, expected_command: &str, removal_fails: bool) {
-        const DISPATCH: &str = "orchestration.dispatchCommand";
-        const OUTBOX: &str = "operation-outbox";
+        const OUTBOX: &str = THREAD_OUTBOX_NAMESPACE;
         let mut pool = LocalPool::new();
         let spawner = pool.spawner();
         let spawn: Spawner =
@@ -1611,11 +2031,35 @@ mod delivery_tests {
     }
 
     #[test]
-    fn unsent_thread_action_rolls_back_even_when_storage_removal_fails() {
+    fn unsent_thread_action_rolls_back_and_logs_failed_storage_removal() {
+        thread_local! {
+            static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+        struct WarningCollector;
+        impl log::Log for WarningCollector {
+            fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+                metadata.level() == log::Level::Warn && metadata.target() == "t3_client::operations"
+            }
+
+            fn log(&self, record: &log::Record<'_>) {
+                if self.enabled(record.metadata()) {
+                    WARNINGS.with_borrow_mut(|warnings| warnings.push(record.args().to_string()));
+                }
+            }
+
+            fn flush(&self) {}
+        }
+        log::set_logger(&WarningCollector).expect("install test logger");
+        log::set_max_level(log::LevelFilter::Warn);
+
         check_unsent(
             Action::Rename("Renamed".into()),
             "thread.metadata.update",
             true,
         );
+        WARNINGS.with_borrow(|warnings| {
+            assert_eq!(warnings.len(), 1);
+            assert!(!warnings[0].contains("Renamed"));
+        });
     }
 }

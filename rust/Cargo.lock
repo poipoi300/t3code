@@ -5478,6 +5478,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "futures",
+ "log",
  "p256",
  "percent-encoding",
  "serde",

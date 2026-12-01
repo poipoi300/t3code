@@ -103,25 +103,44 @@ pub struct StoreProgress {
 #[derive(Clone)]
 pub struct OperationQueue<I> {
     environment: EnvironmentId,
-    retry_unsent: bool,
+    thread_actions: bool,
     inner: Rc<RefCell<Operations<I>>>,
 }
-const OUTBOX_NAMESPACE: &str = "operation-outbox";
+pub(crate) const OUTBOX_NAMESPACE: &str = "operation-outbox";
+pub(crate) const THREAD_OUTBOX_NAMESPACE: &str = "thread-operation-outbox";
 
 /// Deletes every saved delivery record of `environment`, for a removed environment.
 pub async fn forget_environment(
     storage: &impl Storage,
     environment: &EnvironmentId,
 ) -> Result<(), ClientError> {
-    let writes: Vec<_> = storage
-        .list(StorageArea::Ordinary, OUTBOX_NAMESPACE.into())
-        .await?
-        .into_iter()
-        .filter(|key| key.environment.as_ref() == Some(environment))
-        .map(|key| StorageWrite { key, value: None })
-        .collect();
-    if !writes.is_empty() {
-        storage.write(StorageArea::Ordinary, writes).await?;
+    let mut keys = BTreeSet::new();
+    for namespace in [OUTBOX_NAMESPACE, THREAD_OUTBOX_NAMESPACE] {
+        for key in storage
+            .list(StorageArea::Ordinary, namespace.into())
+            .await?
+            .into_iter()
+            .filter(|key| key.environment.as_ref() == Some(environment))
+        {
+            if namespace == OUTBOX_NAMESPACE {
+                // Recovery may move a legacy action after either listing.
+                keys.insert(StorageKey {
+                    namespace: THREAD_OUTBOX_NAMESPACE.into(),
+                    ..key.clone()
+                });
+            }
+            keys.insert(key);
+        }
+    }
+    if !keys.is_empty() {
+        storage
+            .write(
+                StorageArea::Ordinary,
+                keys.into_iter()
+                    .map(|key| StorageWrite { key, value: None })
+                    .collect(),
+            )
+            .await?;
     }
     Ok(())
 }
@@ -129,7 +148,7 @@ impl<I: Clone + Serialize + DeserializeOwned> OperationQueue<I> {
     pub fn new(environment: EnvironmentId) -> Self {
         Self {
             environment,
-            retry_unsent: true,
+            thread_actions: false,
             inner: Rc::new(RefCell::new(Operations {
                 optimistic: OptimisticState::default(),
                 records: BTreeMap::new(),
@@ -140,20 +159,23 @@ impl<I: Clone + Serialize + DeserializeOwned> OperationQueue<I> {
             })),
         }
     }
-    /// A queue whose caller requires a fresh action after a disconnect.
-    pub(crate) fn single_attempt(environment: EnvironmentId) -> Self {
+    /// Thread actions require a fresh action after a disconnect.
+    pub(crate) fn for_thread_actions(environment: EnvironmentId) -> Self {
         Self {
-            retry_unsent: false,
+            thread_actions: true,
             ..Self::new(environment)
         }
     }
 
-    fn key(&self, command: &CommandId) -> StorageKey {
-        StorageKey {
-            namespace: OUTBOX_NAMESPACE.into(),
-            environment: Some(self.environment.clone()),
-            record: command.0.clone(),
+    fn namespace(&self) -> &'static str {
+        if self.thread_actions {
+            THREAD_OUTBOX_NAMESPACE
+        } else {
+            OUTBOX_NAMESPACE
         }
+    }
+    fn key(&self, command: &CommandId) -> StorageKey {
+        StorageKey::new(self.namespace(), Some(self.environment.clone()), &command.0)
     }
     fn bytes(&self, operation: &StoredOperation<I>) -> Result<Vec<u8>, ClientError> {
         Ok(serde_json::to_vec(&Record {
@@ -350,7 +372,9 @@ impl<I: Clone + Serialize + DeserializeOwned> OperationQueue<I> {
                             receipt: Some(receipt),
                         }
                     } else {
-                        record.status = CommandStatus::UnknownDelivery;
+                        if !self.thread_actions {
+                            record.status = CommandStatus::UnknownDelivery;
+                        }
                         CommandOutcome::UnknownAfterDisconnect
                     }
                 }
@@ -377,7 +401,7 @@ impl<I: Clone + Serialize + DeserializeOwned> OperationQueue<I> {
                 self.inner.borrow_mut().optimistic.reject(command);
                 CommandOutcome::Rejected { reason }
             }
-            Err(RpcCallError::NotSent(ClientError::Disconnected)) if self.retry_unsent => {
+            Err(RpcCallError::NotSent(ClientError::Disconnected)) if !self.thread_actions => {
                 record.status = CommandStatus::Pending;
                 CommandOutcome::NotSent
             }
@@ -399,6 +423,9 @@ impl<I: Clone + Serialize + DeserializeOwned> OperationQueue<I> {
                         })
                     })
                     .err();
+                if persistence_error.is_some() {
+                    log::warn!("Could not remove an unsent thread action from the outbox");
+                }
                 return Ok(DeliveryReport {
                     outcome: CommandOutcome::NotSent,
                     persistence_error,
@@ -423,6 +450,22 @@ impl<I: Clone + Serialize + DeserializeOwned> OperationQueue<I> {
             .persist(storage, &record, Some(attempt_bytes))
             .await
             .err();
+        if self.thread_actions
+            && matches!(
+                record.status,
+                CommandStatus::Accepted { .. } | CommandStatus::AcceptedAwaitingEntity
+            )
+        {
+            if persistence_error.is_some() {
+                log::warn!("Could not save the accepted thread action for outbox cleanup");
+            } else if !matches!(
+                self.remove_persisted(storage, command, self.bytes(&record)?)
+                    .await,
+                Ok(true)
+            ) {
+                log::warn!("Could not remove an accepted thread action from the outbox");
+            }
+        }
         Ok(DeliveryReport {
             outcome,
             persistence_error,
@@ -824,8 +867,15 @@ impl<I: Clone + Serialize + DeserializeOwned> OperationQueue<I> {
         &self,
         storage: &impl Storage,
     ) -> Result<RestoreReport, OperationError> {
+        self.restore_available_skipping(storage, |_, _| false).await
+    }
+    pub(crate) async fn restore_available_skipping(
+        &self,
+        storage: &impl Storage,
+        skip: impl Fn(&StorageKey, &[u8]) -> bool,
+    ) -> Result<RestoreReport, OperationError> {
         let keys = storage
-            .list(StorageArea::Ordinary, OUTBOX_NAMESPACE.into())
+            .list(StorageArea::Ordinary, self.namespace().into())
             .await
             .map_err(ClientError::from)?;
         let mut restored = Vec::new();
@@ -842,21 +892,11 @@ impl<I: Clone + Serialize + DeserializeOwned> OperationQueue<I> {
                 else {
                     return Ok(None);
                 };
-                let envelope: Record<StoredOperation<I>> =
-                    serde_json::from_slice(&bytes).map_err(ClientError::from)?;
-                let record = envelope.payload;
-                if envelope.format_version != 1
-                    || envelope.payload_version != 1
-                    || envelope.kind != OUTBOX_NAMESPACE
-                    || envelope.environment_id.as_ref() != Some(&self.environment)
-                    || envelope.record_id != key.record
-                    || record.command.0 != key.record
-                    || record.projection.environment != self.environment
-                    || command_identity(&record.input)? != record.command
-                {
-                    return Err(OperationError::Identity);
+                match decode_stored_operation::<I>(&key, &bytes) {
+                    Ok(record) => Ok(Some(record)),
+                    Err(_) if skip(&key, &bytes) => Ok(None),
+                    Err(error) => Err(error),
                 }
-                Ok(Some(record))
             }
             .await;
             match result {
@@ -894,6 +934,28 @@ impl<I: Clone + Serialize + DeserializeOwned> OperationQueue<I> {
         })
     }
 }
+
+pub(crate) fn decode_stored_operation<I: DeserializeOwned>(
+    key: &StorageKey,
+    bytes: &[u8],
+) -> Result<StoredOperation<I>, OperationError> {
+    let envelope: Record<StoredOperation<I>> =
+        serde_json::from_slice(bytes).map_err(ClientError::from)?;
+    let record = envelope.payload;
+    if envelope.format_version != 1
+        || envelope.payload_version != 1
+        || envelope.kind != OUTBOX_NAMESPACE
+        || envelope.environment_id != key.environment
+        || envelope.record_id != key.record
+        || record.command.0 != key.record
+        || Some(&record.projection.environment) != key.environment.as_ref()
+        || command_identity(&record.input)? != record.command
+    {
+        return Err(OperationError::Identity);
+    }
+    Ok(record)
+}
+
 struct BusyGuard<I> {
     inner: Rc<RefCell<Operations<I>>>,
     command: CommandId,

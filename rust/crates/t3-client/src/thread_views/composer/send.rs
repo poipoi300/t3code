@@ -518,7 +518,10 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
         let report = self
             .inner
             .commands
-            .restore_available(self.inner.platform.as_ref())
+            .restore_available_skipping(
+                self.inner.platform.as_ref(),
+                crate::thread_views::thread_ops::actions::is_legacy_thread_action,
+            )
             .await
             .map_err(super::send_transport::operation_error)?;
         if !report.errors.is_empty() {

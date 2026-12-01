@@ -1999,7 +1999,7 @@ fn queue_storage_error_survives_session_loss_before_dispatch() {
         let platform = platform.clone();
         async move {
             platform
-                .list(StorageArea::Ordinary, "operation-outbox".into())
+                .list(StorageArea::Ordinary, "thread-operation-outbox".into())
                 .await
                 .unwrap()
         }
