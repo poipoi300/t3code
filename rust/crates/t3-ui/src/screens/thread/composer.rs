@@ -562,11 +562,21 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
         })
     };
     let recovery_saving = signal(false);
-    let recovery_redeeming = signal(false);
+    let recovery_redeeming = signal(client.is_reset_credit_busy());
+    {
+        let mut reset_changes = client.reset_credit_changes();
+        let runtime = client.clone();
+        crate::runtime::tasks::watch(async move {
+            while reset_changes.next().await.is_some() {
+                recovery_redeeming.set(runtime.is_reset_credit_busy());
+            }
+        });
+    }
     let recovery_redeem_status = signal(None::<(bool, String)>);
     let pending_reset = signal(None::<PendingResetCredit>);
     let on_confirm_reset: Rc<dyn Fn(PendingResetCredit)> = {
         let session = banner_session.clone();
+        let runtime = client.clone();
         Rc::new(move |item: PendingResetCredit| {
             if recovery_redeeming.get_untracked() {
                 return;
@@ -574,9 +584,10 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
             recovery_redeeming.set(true);
             recovery_redeem_status.set(None);
             let operation = session.consume_reset_credit(&item.binding, &item.target);
+            let status_runtime = runtime.clone();
             tasks.spawn(async move {
                 let result = operation.await;
-                recovery_redeeming.set(false);
+                recovery_redeeming.set(status_runtime.is_reset_credit_busy());
                 match result {
                     Ok(reply) => {
                         let text = reply

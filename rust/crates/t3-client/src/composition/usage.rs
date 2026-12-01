@@ -27,9 +27,75 @@ pub struct ResetCreditTarget {
     pub input: ProviderConsumeResetCreditInput,
 }
 
+type ResetCreditFlightKey = (EnvironmentId, String);
+type ResetCreditWaiter =
+    futures::channel::oneshot::Sender<Result<ProviderConsumeResetCreditResult, ClientError>>;
+
+#[derive(Default)]
+pub(super) struct ResetCreditState {
+    in_flight: RefCell<BTreeMap<ResetCreditFlightKey, Vec<ResetCreditWaiter>>>,
+    listeners: RefCell<Vec<mpsc::UnboundedSender<()>>>,
+}
+
+impl ResetCreditState {
+    fn notify(&self) {
+        self.listeners
+            .borrow_mut()
+            .retain(|tx| tx.unbounded_send(()).is_ok());
+    }
+}
+
+fn reset_credit_flight_key(target: &ResetCreditTarget) -> ResetCreditFlightKey {
+    let detail = match &target.input {
+        t3_contracts::provider_usage_limits::ProviderConsumeResetCreditInput::ProviderInstanceConsumeResetCreditInput(instance) => {
+            format!(
+                "instance:{}:{}",
+                instance.instance_id.0,
+                instance
+                    .credit_id
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .map_or("", |s| s.0.as_str())
+            )
+        }
+        t3_contracts::provider_usage_limits::ProviderConsumeResetCreditInput::UsageLimitSourceConsumeResetCreditInput(source) => {
+            format!(
+                "source:{}:{}:{}",
+                source.source_id.0, source.account_id.0, source.credit_id.0
+            )
+        }
+    };
+    (target.environment_id.clone(), detail)
+}
+
+fn clone_reset_credit_error(error: &ClientError) -> ClientError {
+    match error {
+        ClientError::Disconnected => ClientError::Disconnected,
+        ClientError::DeliveryUnknown => ClientError::DeliveryUnknown,
+        ClientError::PermissionDenied { method } => ClientError::PermissionDenied {
+            method: method.clone(),
+        },
+        ClientError::ServerPermissionDenied(message) => {
+            ClientError::ServerPermissionDenied(message.clone())
+        }
+        ClientError::EnvironmentMismatch => ClientError::EnvironmentMismatch,
+        ClientError::InvalidPayload(message) => ClientError::InvalidPayload(message.clone()),
+        ClientError::ScriptMismatch(message) => ClientError::ScriptMismatch(message.clone()),
+        ClientError::Cancelled => ClientError::Cancelled,
+        ClientError::SessionChanged => ClientError::SessionChanged,
+        ClientError::Unsupported(op) => ClientError::Unsupported(op),
+        ClientError::Rejected { message, detail } => ClientError::Rejected {
+            message: message.clone(),
+            detail: detail.clone(),
+        },
+        ClientError::Platform(_) | ClientError::Codec(_) => ClientError::DeliveryUnknown,
+    }
+}
+
 fn reset_credit_command_error(error: crate::rpc::RpcCallError) -> ClientError {
     match error {
-        crate::rpc::RpcCallError::NotSent(_) => ClientError::SessionChanged,
+        crate::rpc::RpcCallError::NotSent(ClientError::Disconnected) => ClientError::SessionChanged,
+        crate::rpc::RpcCallError::NotSent(error) => error,
         crate::rpc::RpcCallError::Rejected(errors) => {
             match crate::rpc::RpcCallError::Rejected(errors).into_client_error() {
                 ClientError::Rejected {
@@ -104,22 +170,70 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
     ) -> bool {
         binding.is_current(self, current)
     }
+    /// Returns true while any reset-credit redemption is in flight on this client runtime.
+    pub fn is_reset_credit_busy(&self) -> bool {
+        !self.inner.reset_credits.in_flight.borrow().is_empty()
+    }
+    /// Emits whenever the set of in-flight reset-credit redemptions changes.
+    pub fn reset_credit_changes(&self) -> LocalBoxStream<'static, ()> {
+        let (tx, rx) = mpsc::unbounded();
+        self.inner.reset_credits.listeners.borrow_mut().push(tx);
+        rx.boxed_local()
+    }
     /// Redeems a reset credit on the bound session without automatic retries.
+    ///
+    /// Runs inside a runtime-owned task (with single-flight coalescing per target) so unmounting
+    /// the Usage or Composer screen never cancels the underlying RPC.
     pub fn consume_reset_credit(
         &self,
         binding: &crate::services::sessions::SessionBoundAction<ResetCreditTarget>,
         current: &ResetCreditTarget,
     ) -> LocalBoxFuture<'static, Result<ProviderConsumeResetCreditResult, ClientError>> {
-        let endpoint = binding.endpoint(self, Some(current));
-        let input = current.input.clone();
-        async move {
-            let endpoint = endpoint?;
-            endpoint
-                .command::<WsProviderConsumeResetCreditRpc>(input)
-                .await
-                .map_err(reset_credit_command_error)
+        let endpoint = match binding.endpoint(self, Some(current)) {
+            Ok(endpoint) => endpoint,
+            Err(error) => return futures::future::ready(Err(error)).boxed_local(),
+        };
+        let key = reset_credit_flight_key(current);
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let should_spawn = {
+            let mut in_flight = self.inner.reset_credits.in_flight.borrow_mut();
+            if let Some(waiters) = in_flight.get_mut(&key) {
+                waiters.push(tx);
+                false
+            } else {
+                in_flight.insert(key.clone(), vec![tx]);
+                true
+            }
+        };
+        if should_spawn {
+            self.inner.reset_credits.notify();
+            let state = self.inner.reset_credits.clone();
+            let input = current.input.clone();
+            (self.inner.spawn)(
+                async move {
+                    let result = endpoint
+                        .command::<WsProviderConsumeResetCreditRpc>(input)
+                        .await
+                        .map_err(reset_credit_command_error);
+                    let waiters = state.in_flight.borrow_mut().remove(&key);
+                    state.notify();
+                    if let Some(mut waiters) = waiters
+                        && let Some(last) = waiters.pop()
+                    {
+                        for waiter in waiters {
+                            let cloned = match &result {
+                                Ok(ok) => Ok(ok.clone()),
+                                Err(err) => Err(clone_reset_credit_error(err)),
+                            };
+                            let _ = waiter.send(cloned);
+                        }
+                        let _ = last.send(result);
+                    }
+                }
+                .boxed_local(),
+            );
         }
-        .boxed_local()
+        async move { rx.await.unwrap_or(Err(ClientError::DeliveryUnknown)) }.boxed_local()
     }
     pub fn refresh_usage_limits(
         &self,
@@ -483,5 +597,57 @@ mod tests {
             t3_contracts::provider_usage_limits::ProviderConsumeResetCreditOutcome::Reset
         );
         assert_eq!(server.calls("provider.consumeResetCredit").len(), 3);
+
+        // Finding 9a: NotSent(PermissionDenied) preserves PermissionDenied instead of SessionChanged.
+        assert!(matches!(
+            reset_credit_command_error(crate::rpc::RpcCallError::NotSent(
+                ClientError::PermissionDenied {
+                    method: "provider.consumeResetCredit".into(),
+                }
+            )),
+            ClientError::PermissionDenied { .. }
+        ));
+        assert!(matches!(
+            reset_credit_command_error(crate::rpc::RpcCallError::NotSent(
+                ClientError::Disconnected
+            )),
+            ClientError::SessionChanged
+        ));
+
+        // Finding 2: dropping the caller's future (e.g. closing Usage/Composer screen) does NOT
+        // cancel the runtime-owned RPC, and a second call for the same target coalesces via
+        // single-flight while is_reset_credit_busy() stays true until completion.
+        let binding = runtime
+            .bind_reset_credit(&env_id, target.input.clone())
+            .expect("bind detached");
+        let deferred = server.defer_reply("provider.consumeResetCredit");
+        let first_future = runtime.consume_reset_credit(&binding, &target);
+        assert!(runtime.is_reset_credit_busy());
+        pool.run_until_stalled();
+        assert_eq!(server.calls("provider.consumeResetCredit").len(), 4);
+
+        // Drop the first caller's future mid-flight (simulates unmounting the screen).
+        drop(first_future);
+        pool.run_until_stalled();
+        assert!(
+            runtime.is_reset_credit_busy(),
+            "runtime-owned redemption must survive caller drop"
+        );
+
+        // Second call for the same target coalesces onto the still-running RPC (no second RPC).
+        let second_future = runtime.consume_reset_credit(&binding, &target);
+        pool.run_until_stalled();
+        assert_eq!(server.calls("provider.consumeResetCredit").len(), 4);
+
+        // Complete the deferred server reply; waiter gets Reset and busy clears.
+        deferred
+            .send(Ok(json!({"outcome": "reset"})))
+            .expect("send deferred reply");
+        let coalesced = pool.run_until(second_future).expect("coalesced outcome");
+        assert_eq!(
+            coalesced.outcome,
+            t3_contracts::provider_usage_limits::ProviderConsumeResetCreditOutcome::Reset
+        );
+        assert!(!runtime.is_reset_credit_busy());
     }
 }

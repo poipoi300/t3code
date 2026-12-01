@@ -220,6 +220,71 @@ fn identity(
         .or_else(|| field(&limits?.credential_fingerprint).map(|s| format!("credential:{s}")))?;
     Some((driver.into(), id))
 }
+
+/// Resolves an account report to a canonical `(driver, identity, workspace)` key matching
+/// TypeScript `accountKeyResolver` (`packages/shared/src/usageLimits.ts`).
+///
+/// Identity uses normalized email first and falls back to credential fingerprint only when email
+/// is absent. If an identity spans more than one known workspace and a report carries no
+/// `workspace_id`, resolution returns `None` so callers never guess across workspaces.
+pub(crate) struct AccountKeyResolver<'a> {
+    workspaces: BTreeMap<(String, String), BTreeSet<&'a str>>,
+}
+
+impl<'a> AccountKeyResolver<'a> {
+    pub(crate) fn from_config(config: &'a t3_contracts::server::ServerConfig) -> Self {
+        let mut workspaces = BTreeMap::<(String, String), BTreeSet<&'a str>>::new();
+        for p in &config.providers.0 {
+            if p.enabled
+                && let Some(workspace) = field(&p.auth.workspace_id)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                && let Some(id) = identity(
+                    &p.driver.0,
+                    field(&p.auth.email),
+                    p.usage_limits.as_ref().and_then(Option::as_ref),
+                )
+            {
+                workspaces.entry(id).or_default().insert(workspace);
+            }
+        }
+        if let Some(Some(sources)) = &config.usage_limit_sources {
+            for source in &sources.0 {
+                for a in &source.accounts {
+                    if let (Some(id), Some(ws)) = (
+                        identity(&a.driver.0, field(&a.email), Some(&a.usage_limits)),
+                        field(&a.workspace_id)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty()),
+                    ) {
+                        workspaces.entry(id).or_default().insert(ws);
+                    }
+                }
+            }
+        }
+        Self { workspaces }
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        driver: &str,
+        email: Option<&str>,
+        limits: Option<&ServerProviderUsageLimits>,
+        workspace: Option<&'a str>,
+    ) -> Option<(String, String, Option<&'a str>)> {
+        let id = identity(driver, email, limits)?;
+        let ws = workspace.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(ws) = ws {
+            return Some((id.0, id.1, Some(ws)));
+        }
+        let known = self.workspaces.get(&id);
+        match known.map_or(0, BTreeSet::len) {
+            0 => Some((id.0, id.1, None)),
+            1 => Some((id.0, id.1, known.and_then(|w| w.first().copied()))),
+            _ => None,
+        }
+    }
+}
 impl Account<'_> {
     fn identity(&self) -> Option<(String, String)> {
         identity(self.driver, self.email, Some(self.limits))

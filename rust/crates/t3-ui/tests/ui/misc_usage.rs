@@ -1419,3 +1419,245 @@ fn reset_credit_button_is_disabled_without_providers_manage() {
             .disabled
     );
 }
+
+#[component]
+fn UnmountResetCreditUsageFixture() -> impl IntoElement {
+    theme::install(&theme::ThemeChoice::default());
+    let nav = Navigator::new(Route::Home);
+    provide_context(nav);
+    nav.open(Route::Usage);
+    let spawner = usage_spawner();
+    let server = FakeEnvironment::new("credits-env", spawner.clone());
+    server.platform().fake.advance(1_781_913_600_000);
+    server.set_permissions(&["orchestration:read", "diagnostics:read", "providers:manage"]);
+    server.edit_config(|config| {
+        config["providers"] = claude_provider_with_reset_credit();
+    });
+    server.register("provider.consumeResetCredit", CallKind::Unary);
+    let deferred = stored(Some(server.defer_reply("provider.consumeResetCredit")));
+
+    let client = ClientRuntime::new(
+        server.platform(),
+        ClientStore::default(),
+        OrchestrationV2CreationSource::Web,
+        spawner.clone(),
+    );
+    let pairing = client.pair(server.pairing());
+    spawner(
+        async move {
+            pairing.await.expect("pair unmount credits server");
+        }
+        .boxed_local(),
+    );
+
+    let status = signal(String::new());
+    let inspect_client = client.clone();
+    let inspect_server = server.clone();
+    on_key("ctrl+shift+i", move |_| {
+        let canceled = deferred.with(|slot| slot.as_ref().is_none_or(|tx| tx.is_canceled()));
+        let busy = inspect_client.is_reset_credit_busy();
+        let calls = inspect_server.calls("provider.consumeResetCredit").len();
+        status.set(format!("canceled={canceled} busy={busy} calls={calls}"));
+    });
+    on_key("ctrl+shift+r", move |_| {
+        if let Some(tx) = deferred.replace(None) {
+            let _ = tx.send(Ok(json!({"outcome": "reset"})));
+            status.set("Resolved".into());
+        }
+    });
+    on_key("ctrl+shift+o", move |_| {
+        nav.open(Route::Usage);
+    });
+
+    t3_ui::ui::toast::toast_provider(
+        view()
+            .flex_1()
+            .child(text(move || status.get()))
+            .child(when(
+                move || nav.top() == Route::Usage,
+                move || usage::screen_for(&client),
+            )),
+        t3_ui::ui::toast::Position::TopRight,
+    )
+}
+
+#[test]
+fn leaving_usage_screen_during_redemption_does_not_cancel_in_flight_rpc() {
+    let mut sets = t3_ui::registries();
+    let mut fixtures = Registry::new();
+    fixtures.register::<UnmountResetCreditUsageFixture>();
+    sets.push(fixtures);
+    let config = EngineConfig {
+        ui_sets: sets,
+        clock: nsh_engine::Clock::manual(std::time::UNIX_EPOCH),
+        viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
+        ..EngineConfig::new(Root::of::<UnmountResetCreditUsageFixture>())
+    };
+    let mut app = Headless::start(config).expect("start unmount reset fixture");
+    app.wait_for("Session").expect("session limits");
+    app.press("role:button[Account AE]")
+        .expect("expand claude account");
+    app.wait_for("role:button[Use]").expect("use reset button");
+    app.press("role:button[Use]").expect("open confirm");
+    app.wait_for("Use a reset credit?").expect("confirm title");
+    app.press("role:button[Use credit]").expect("start redeem");
+    app.wait_for("Using…").expect("busy label");
+
+    // Leave the Usage modal mid-redemption (unmounts Usage screen and drops its TaskOwner).
+    app.press("role:button[Close]").expect("close usage modal");
+    app.press_key("ctrl+shift+i").expect("inspect after close");
+    app.wait_for("canceled=false busy=true calls=1")
+        .expect("U1: closing Usage screen must NOT cancel the in-flight RPC");
+
+    // Re-opening Usage while still in flight still reflects busy state.
+    app.press_key("ctrl+shift+o").expect("reopen usage");
+    app.wait_for("Session").expect("session limits reopened");
+    app.press("role:button[Account AE]")
+        .expect("expand claude account reopened");
+    app.wait_for("Using…").expect("still busy after reopen");
+
+    // Completing the RPC clears busy without sending any duplicate call.
+    app.press_key("ctrl+shift+r").expect("resolve deferred");
+    app.wait_for("Resolved").expect("resolved");
+    app.press_key("ctrl+shift+i")
+        .expect("inspect after resolve");
+    app.wait_for("canceled=true busy=false calls=1")
+        .expect("completed cleanly with 1 total RPC");
+}
+
+#[test]
+fn usage_confirm_refuses_when_metric_switches_away_from_limits() {
+    let mut sets = t3_ui::registries();
+    let mut fixtures = Registry::new();
+    fixtures.register::<ResetCreditUsageFixture>();
+    sets.push(fixtures);
+    let config = EngineConfig {
+        ui_sets: sets,
+        clock: nsh_engine::Clock::manual(std::time::UNIX_EPOCH),
+        viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
+        ..EngineConfig::new(Root::of::<ResetCreditUsageFixture>())
+    };
+    let mut app = Headless::start(config).expect("start usage metric switch test");
+    app.wait_for("Session").expect("session limits");
+    app.press("role:button[Account AE]")
+        .expect("expand claude account");
+    app.wait_for("role:button[Use]").expect("use reset button");
+    app.press("role:button[Use]").expect("open confirm");
+    app.wait_for("Use a reset credit?").expect("confirm title");
+
+    // Switch metric away from Limits while confirm dialog is open (N18).
+    app.press("role:button[Cost]").expect("switch to cost tab");
+    app.press("role:button[Use credit]")
+        .expect("confirm after switching tab");
+    app.wait_for("Connection or selection changed. Review and try again.")
+        .expect("N18: still-selected refusal toast");
+    app.press_key("ctrl+shift+q").expect("check calls");
+    app.wait_for("Redeem calls: 0")
+        .expect("N18: zero rpcs sent when no longer on limits");
+}
+
+#[component]
+fn BusyConfirmDialogFixture() -> impl IntoElement {
+    use futures::StreamExt;
+    use t3_client::{
+        composition::usage::ResetCreditTarget, services::usage::limits::ResetCreditChoice,
+        types::EnvironmentId,
+    };
+    use t3_contracts::{
+        base_schemas::TrimmedNonEmptyString,
+        provider_instance::ProviderInstanceId,
+        provider_usage_limits::{
+            ProviderConsumeResetCreditInput, ProviderInstanceConsumeResetCreditInput,
+        },
+    };
+    use t3_ui::screens::composer::banners::{PendingResetCredit, reset_credit_confirm_dialog};
+
+    theme::install(&theme::ThemeChoice::default());
+    let spawner = usage_spawner();
+    let server = FakeEnvironment::new("busy-env", spawner.clone());
+    server.set_permissions(&["orchestration:read", "providers:manage"]);
+    server.register("provider.consumeResetCredit", CallKind::Unary);
+    let client = ClientRuntime::new(
+        server.platform(),
+        ClientStore::default(),
+        OrchestrationV2CreationSource::Web,
+        spawner.clone(),
+    );
+    let pending = signal(None::<PendingResetCredit>);
+    let busy = signal(true);
+    let confirms = signal(0usize);
+    let pairing = client.pair(server.pairing());
+    let bind_client = client.clone();
+    spawner(
+        async move {
+            let mut changes = bind_client.changes();
+            pairing.await.expect("pair busy dialog server");
+            let env = EnvironmentId("busy-env".into());
+            let input = ProviderConsumeResetCreditInput::ProviderInstanceConsumeResetCreditInput(
+                ProviderInstanceConsumeResetCreditInput {
+                    instance_id: ProviderInstanceId("claude-a".into()),
+                    credit_id: Some(Some(TrimmedNonEmptyString("grant-a".into()))),
+                },
+            );
+            let binding = loop {
+                if let Ok(binding) = bind_client.bind_reset_credit(&env, input.clone()) {
+                    break binding;
+                }
+                if changes.next().await.is_none() {
+                    panic!("client changes ended before busy dialog connected");
+                }
+            };
+            let target = ResetCreditTarget {
+                environment_id: env.clone(),
+                input: input.clone(),
+            };
+            pending.set(Some(PendingResetCredit {
+                choice: ResetCreditChoice {
+                    key: "grant-a".into(),
+                    summary: "Session reset".into(),
+                    action_label: "Use".into(),
+                    confirm_description: "Confirm busy guard".into(),
+                    available_count: 1,
+                    environment_id: env,
+                    input,
+                },
+                target,
+                binding,
+            }));
+        }
+        .boxed_local(),
+    );
+    let on_confirm: Rc<dyn Fn(PendingResetCredit)> = Rc::new(move |_| {
+        confirms.update(|n| *n += 1);
+    });
+    view()
+        .flex_1()
+        .child(text(move || format!("Confirms: {}", confirms.get())))
+        .child(reset_credit_confirm_dialog(pending, busy, on_confirm))
+}
+
+#[test]
+fn confirm_dialog_blocks_use_credit_when_busy() {
+    let mut sets = t3_ui::registries();
+    let mut fixtures = Registry::new();
+    fixtures.register::<BusyConfirmDialogFixture>();
+    sets.push(fixtures);
+    let config = EngineConfig {
+        ui_sets: sets,
+        clock: nsh_engine::Clock::manual(std::time::UNIX_EPOCH),
+        viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
+        ..EngineConfig::new(Root::of::<BusyConfirmDialogFixture>())
+    };
+    let mut app = Headless::start(config).expect("start busy confirm fixture");
+    app.wait_for("Use a reset credit?").expect("confirm title");
+    assert!(
+        app.screen()
+            .accessibility_state("role:button[Use credit]")
+            .expect("confirm button state")
+            .disabled,
+        "N19: Use credit button must be disabled while busy"
+    );
+    let _ = app.press("role:button[Use credit]");
+    app.wait_for("Confirms: 0")
+        .expect("N19: pressing Use credit while busy must not fire on_confirm");
+}

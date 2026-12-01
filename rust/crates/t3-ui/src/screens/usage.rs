@@ -316,7 +316,16 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
     let prices = signal(false);
     let pending_reset = signal(None::<PendingResetCredit>);
     let pending_member = signal(None::<String>);
-    let redeem_busy = signal(false);
+    let redeem_busy = signal(client.is_reset_credit_busy());
+    {
+        let mut reset_changes = client.reset_credit_changes();
+        let runtime = client.clone();
+        watch(async move {
+            while reset_changes.next().await.is_some() {
+                redeem_busy.set(runtime.is_reset_credit_busy());
+            }
+        });
+    }
     let redeem_status = signal(BTreeMap::<String, (bool, String)>::new());
     let reset_tasks = TaskOwner::here();
     let nav = navigator();
@@ -557,9 +566,10 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
                 statuses.remove(&member_key);
             });
             let operation = runtime.consume_reset_credit(&item.binding, &item.target);
+            let status_runtime = runtime.clone();
             reset_tasks.spawn(async move {
                 let result = operation.await;
-                redeem_busy.set(false);
+                redeem_busy.set(status_runtime.is_reset_credit_busy());
                 match result {
                     Ok(reply) => {
                         let text = reply

@@ -235,6 +235,9 @@ struct Inner<P: Platform + Clone + 'static> {
     new_threads: Rc<crate::navigation::new_thread::NewThreadState>,
     /// This build's hosted app origin (`VITE_HOSTED_APP_URL`); unset means the default.
     hosted_app_url: RefCell<Option<String>>,
+    /// Screen-independent reset-credit redemptions owned by the runtime so leaving a screen never
+    /// cancels an in-flight RPC.
+    reset_credits: Rc<usage::ResetCreditState>,
 }
 
 impl<P: Platform + Clone + 'static> Drop for Inner<P> {
@@ -468,6 +471,7 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                 restored: std::cell::Cell::default(),
                 first_run_gate: Default::default(),
                 hosted_app_url: RefCell::default(),
+                reset_credits: Rc::default(),
             }),
         };
         runtime.timeline_rewind().bind_rewind_attachments(Rc::new(

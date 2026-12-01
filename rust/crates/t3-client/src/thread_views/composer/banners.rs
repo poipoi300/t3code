@@ -702,50 +702,60 @@ fn thread_reset_credit_choices(
     else {
         return Vec::new();
     };
-    let provider_email = trimmed(&provider.auth.email);
-    let provider_workspace = trimmed(&provider.auth.workspace_id);
     let provider_limits = provider.usage_limits.as_ref().and_then(Option::as_ref);
-    let provider_fp = provider_limits.and_then(|l| trimmed(&l.credential_fingerprint));
-    if let Some(Some(sources)) = &config.usage_limit_sources {
+    let resolver = crate::services::usage::limits::AccountKeyResolver::from_config(config);
+    let provider_key = resolver.resolve(
+        &provider.driver.0,
+        trimmed(&provider.auth.email),
+        provider_limits,
+        trimmed(&provider.auth.workspace_id),
+    );
+    if let (Some(provider_key), Some(Some(sources))) = (provider_key, &config.usage_limit_sources) {
+        let mut best_hub: Option<(
+            Option<i64>,
+            &t3_contracts::provider_usage_limits::ServerProviderResetCredits,
+            ProviderConsumeResetCreditInput,
+        )> = None;
         for source in &sources.0 {
             for account in &source.accounts {
-                if account.driver != provider.driver {
+                let Some(account_key) = resolver.resolve(
+                    &account.driver.0,
+                    trimmed(&account.email),
+                    Some(&account.usage_limits),
+                    trimmed(&account.workspace_id),
+                ) else {
                     continue;
-                }
-                let email_match = provider_email
-                    .zip(trimmed(&account.email))
-                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
-                let fp_match = provider_fp
-                    .zip(trimmed(&account.usage_limits.credential_fingerprint))
-                    .is_some_and(|(a, b)| a == b);
-                if !email_match && !fp_match {
-                    continue;
-                }
-                let account_workspace = trimmed(&account.workspace_id);
-                if provider_workspace.is_some()
-                    && account_workspace.is_some()
-                    && provider_workspace != account_workspace
-                {
+                };
+                if account_key != provider_key {
                     continue;
                 }
                 if let Some(Some(credits)) = &account.usage_limits.reset_credits
                     && let Some(Some(credit_id)) = &credits.next_credit_id
                     && credits.available_count > 0
                 {
-                    let input =
-                        ProviderConsumeResetCreditInput::UsageLimitSourceConsumeResetCreditInput(
-                            UsageLimitSourceConsumeResetCreditInput {
-                                source_id: source.id.clone(),
-                                account_id: account.id.clone(),
-                                credit_id: credit_id.clone(),
-                            },
-                        );
-                    return reset_credit_choices(credits, environment_id, &input, now_ms, true)
-                        .into_iter()
-                        .filter(|choice| choice.available_count > 0)
-                        .collect();
+                    let checked_at = crate::time::epoch_ms(&account.usage_limits.checked_at.0);
+                    let replace = best_hub
+                        .as_ref()
+                        .is_none_or(|(prev_at, _, _)| checked_at > *prev_at);
+                    if replace {
+                        let input =
+                            ProviderConsumeResetCreditInput::UsageLimitSourceConsumeResetCreditInput(
+                                UsageLimitSourceConsumeResetCreditInput {
+                                    source_id: source.id.clone(),
+                                    account_id: account.id.clone(),
+                                    credit_id: credit_id.clone(),
+                                },
+                            );
+                        best_hub = Some((checked_at, credits, input));
+                    }
                 }
             }
+        }
+        if let Some((_, credits, input)) = best_hub {
+            return reset_credit_choices(credits, environment_id, &input, now_ms, true)
+                .into_iter()
+                .filter(|choice| choice.available_count > 0)
+                .collect();
         }
     }
     let Some(credits) = provider_limits.and_then(|l| l.reset_credits.as_ref()?.as_ref()) else {
@@ -844,6 +854,17 @@ mod tests {
         let spawner = pool.spawner();
         let spawn: Spawner = Rc::new(move |task| spawner.spawn_local(task).expect("test task"));
         let server = FakeEnvironment::new("env-a", spawn.clone());
+        let server_b = FakeEnvironment::at_origin("env-b", "https://other.test", spawn.clone());
+        server_b.set_permissions(&[
+            "orchestration:read",
+            "orchestration:operate",
+            "providers:manage",
+        ]);
+        server_b.register("provider.consumeResetCredit", t3_rpc::CallKind::Unary);
+        server_b.reply(
+            "provider.consumeResetCredit",
+            Ok(json!({"outcome": "reset"})),
+        );
         server.platform().fake.advance(1_781_913_600_000); // 2026-06-20T00:00:00Z
         server.set_permissions(&[
             "orchestration:read",
@@ -911,7 +932,7 @@ mod tests {
             ]);
         });
 
-        let platform = server.platform();
+        let platform = server.platform().with_environment(&server_b);
         let runtime = ClientRuntime::new(
             platform.clone(),
             ClientStore::default(),
@@ -919,6 +940,7 @@ mod tests {
             spawn,
         );
         pool.run_until(runtime.pair(server.pairing())).unwrap();
+        pool.run_until(runtime.pair(server_b.pairing())).unwrap();
         pool.run_until_stalled();
 
         let environment = EnvironmentId("env-a".into());
@@ -1006,19 +1028,24 @@ mod tests {
                     && inst.credit_id.as_ref().and_then(Option::as_ref).map(|s| s.0.as_str()) == Some("grant-a")
         ));
 
-        // Cross-environment redemption target is refused without making any RPC.
-        let binding = banners
-            .bind_reset_credit(state.reset_credits[0].input.clone())
-            .expect("bind");
+        // Cross-environment redemption target is refused without making any RPC, even when the
+        // binding itself was validly minted on the other live environment (N20).
+        let foreign_binding = runtime
+            .bind_reset_credit(
+                &EnvironmentId("env-b".into()),
+                state.reset_credits[0].input.clone(),
+            )
+            .expect("bind on env-b");
         let foreign = ResetCreditTarget {
             environment_id: EnvironmentId("env-b".into()),
             input: state.reset_credits[0].input.clone(),
         };
         let err = pool
-            .run_until(banners.consume_reset_credit(&binding, &foreign))
+            .run_until(banners.consume_reset_credit(&foreign_binding, &foreign))
             .unwrap_err();
         assert!(matches!(err, ClientError::SessionChanged));
         assert!(server.calls("provider.consumeResetCredit").is_empty());
+        assert!(server_b.calls("provider.consumeResetCredit").is_empty());
 
         // Auto-resume dispatches thread.metadata.update with limitRecovery.
         pool.run_until(
@@ -1034,5 +1061,241 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0]["type"], "thread.metadata.update");
         assert_eq!(calls[0]["limitRecovery"]["autoResume"], true);
+    }
+
+    #[test]
+    fn thread_reset_credit_choices_follows_strict_account_key_resolution() {
+        let pool = LocalPool::new();
+        let spawner = pool.spawner();
+        let spawn: Spawner = Rc::new(move |task| spawner.spawn_local(task).expect("test task"));
+        let server = FakeEnvironment::new("env-a", spawn);
+        let mut base = serde_json::Value::Null;
+        server.edit_config(|c| {
+            base = c.clone();
+        });
+        let env = EnvironmentId("env-a".into());
+        let now_ms = 1_800_000_000_000_i64;
+        let hub_account = |id: &str,
+                           email: Option<&str>,
+                           ws: Option<&str>,
+                           fp: Option<&str>,
+                           credit: Option<&str>| {
+            json!({
+                "id": id,
+                "driver": "codex",
+                "email": email,
+                "workspaceId": ws,
+                "usageLimits": {
+                    "checkedAt": "2026-06-20T00:00:00Z",
+                    "credentialFingerprint": fp,
+                    "windows": [],
+                    "resetCredits": credit.map(|c| json!({
+                        "availableCount": 1,
+                        "nextCreditId": c,
+                    })),
+                }
+            })
+        };
+        let provider_json = |id: &str,
+                             email: Option<&str>,
+                             ws: Option<&str>,
+                             fp: Option<&str>,
+                             credit: Option<&str>| {
+            json!({
+                "instanceId": id,
+                "driver": "codex",
+                "displayName": id,
+                "enabled": true,
+                "installed": true,
+                "version": "1.0.0",
+                "status": "ready",
+                "auth": {
+                    "status": "authenticated",
+                    "email": email,
+                    "workspaceId": ws,
+                },
+                "checkedAt": "2026-06-20T00:00:00Z",
+                "models": [],
+                "skills": [],
+                "slashCommands": [],
+                "usageLimits": {
+                    "checkedAt": "2026-06-20T00:00:00Z",
+                    "credentialFingerprint": fp,
+                    "windows": [],
+                    "resetCredits": credit.map(|c| json!({
+                        "availableCount": 1,
+                        "nextCreditId": c,
+                    })),
+                }
+            })
+        };
+
+        // 1. Finding 3: provider without workspace_id when same email spans 2 workspaces on hub
+        //    must NOT match a hub workspace — falls back to provider's own instance credit.
+        let mut cfg = base.clone();
+        cfg["providers"] = json!([
+            provider_json(
+                "codex-a",
+                Some("me@example.com"),
+                None,
+                Some("fp-shared"),
+                Some("inst-credit")
+            ),
+            provider_json(
+                "codex-b",
+                Some("other@example.com"),
+                Some("ws-b"),
+                None,
+                Some("inst-b")
+            ),
+        ]);
+        cfg["usageLimitSources"] = json!([{
+            "id": "hub-1",
+            "kind": "cliproxy",
+            "label": "Hub",
+            "checkedAt": "2026-06-20T00:00:00Z",
+            "accounts": [
+                hub_account("personal.json", Some("me@example.com"), Some("ws-personal"), None, Some("personal-credit")),
+                hub_account("team.json", Some("me@example.com"), Some("ws-team"), None, Some("team-credit")),
+            ]
+        }]);
+        let config: t3_contracts::server::ServerConfig = serde_json::from_value(cfg).unwrap();
+        let choices = thread_reset_credit_choices(
+            &config,
+            &env,
+            &t3_contracts::provider_instance::ProviderInstanceId("codex-a".into()),
+            now_ms,
+        );
+        assert_eq!(choices.len(), 1);
+        assert!(
+            matches!(
+                &choices[0].input,
+                ProviderConsumeResetCreditInput::ProviderInstanceConsumeResetCreditInput(inst)
+                    if inst.instance_id.0 == "codex-a"
+            ),
+            "ambiguous multi-workspace hub match must fall back to instance, got {:?}",
+            choices[0].input
+        );
+
+        // 2. N21: requesting a non-first instance ("codex-b") selects codex-b, not codex-a.
+        let choices_b = thread_reset_credit_choices(
+            &config,
+            &env,
+            &t3_contracts::provider_instance::ProviderInstanceId("codex-b".into()),
+            now_ms,
+        );
+        assert_eq!(choices_b.len(), 1);
+        assert!(matches!(
+            &choices_b[0].input,
+            ProviderConsumeResetCreditInput::ProviderInstanceConsumeResetCreditInput(inst)
+                if inst.instance_id.0 == "codex-b"
+        ));
+
+        // 3. Different emails sharing credentialFingerprint must NOT match hub (email takes priority).
+        let mut diff_email = base.clone();
+        diff_email["providers"] = json!([provider_json(
+            "codex-a",
+            Some("alice@example.com"),
+            None,
+            Some("fp-same"),
+            None,
+        )]);
+        diff_email["usageLimitSources"] = json!([{
+            "id": "hub-1",
+            "kind": "cliproxy",
+            "label": "Hub",
+            "checkedAt": "2026-06-20T00:00:00Z",
+            "accounts": [hub_account(
+                "bob.json",
+                Some("bob@example.com"),
+                None,
+                Some("fp-same"),
+                Some("bob-credit"),
+            )]
+        }]);
+        let config_diff: t3_contracts::server::ServerConfig =
+            serde_json::from_value(diff_email).unwrap();
+        assert!(
+            thread_reset_credit_choices(
+                &config_diff,
+                &env,
+                &t3_contracts::provider_instance::ProviderInstanceId("codex-a".into()),
+                now_ms,
+            )
+            .is_empty(),
+            "N23 / Finding 3: mismatched emails must not match via fingerprint"
+        );
+
+        // 4. N22: explicit workspace mismatch must NOT match hub.
+        let mut ws_mismatch = base.clone();
+        ws_mismatch["providers"] = json!([provider_json(
+            "codex-a",
+            Some("me@example.com"),
+            Some("ws-personal"),
+            None,
+            None,
+        )]);
+        ws_mismatch["usageLimitSources"] = json!([{
+            "id": "hub-1",
+            "kind": "cliproxy",
+            "label": "Hub",
+            "checkedAt": "2026-06-20T00:00:00Z",
+            "accounts": [hub_account(
+                "team.json",
+                Some("me@example.com"),
+                Some("ws-team"),
+                None,
+                Some("team-credit"),
+            )]
+        }]);
+        let config_ws: t3_contracts::server::ServerConfig =
+            serde_json::from_value(ws_mismatch).unwrap();
+        assert!(
+            thread_reset_credit_choices(
+                &config_ws,
+                &env,
+                &t3_contracts::provider_instance::ProviderInstanceId("codex-a".into()),
+                now_ms,
+            )
+            .is_empty(),
+            "N22: different workspace IDs must not match"
+        );
+
+        // 5. Unambiguous single-workspace hub + provider without workspace_id DOES match hub.
+        let mut single_ws = base;
+        single_ws["providers"] = json!([provider_json(
+            "codex-a",
+            Some("me@example.com"),
+            None,
+            None,
+            None,
+        )]);
+        single_ws["usageLimitSources"] = json!([{
+            "id": "hub-1",
+            "kind": "cliproxy",
+            "label": "Hub",
+            "checkedAt": "2026-06-20T00:00:00Z",
+            "accounts": [hub_account(
+                "only.json",
+                Some("me@example.com"),
+                Some("ws-only"),
+                None,
+                Some("only-credit"),
+            )]
+        }]);
+        let config_single: t3_contracts::server::ServerConfig =
+            serde_json::from_value(single_ws).unwrap();
+        let matched = thread_reset_credit_choices(
+            &config_single,
+            &env,
+            &t3_contracts::provider_instance::ProviderInstanceId("codex-a".into()),
+            now_ms,
+        );
+        assert_eq!(matched.len(), 1);
+        assert!(matches!(
+            &matched[0].input,
+            ProviderConsumeResetCreditInput::UsageLimitSourceConsumeResetCreditInput(src)
+                if src.account_id.0 == "only.json" && src.credit_id.0 == "only-credit"
+        ));
     }
 }
