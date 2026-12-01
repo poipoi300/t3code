@@ -6,7 +6,7 @@ use crate::{
     persistence::{Record, decode_record},
     platform::{Platform, PlatformEvent, StorageArea, StorageKey},
 };
-use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::LocalBoxStream};
+use futures::{FutureExt, StreamExt, future::LocalBoxFuture, lock::Mutex, stream::LocalBoxStream};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -31,6 +31,7 @@ pub struct ComposerPreferences<P: Platform> {
     error: RefCell<Option<Rc<ClientError>>>,
     hydration: Cell<SettingsHydration>,
     changes: Changes,
+    storage: Mutex<()>,
 }
 fn key() -> StorageKey {
     StorageKey::new("client-settings", None, "t3code:client-settings:v1")
@@ -43,6 +44,7 @@ impl<P: Platform + 'static> ComposerPreferences<P> {
             error: RefCell::new(None),
             hydration: Cell::new(SettingsHydration::Pending),
             changes: Changes::default(),
+            storage: Mutex::new(()),
         }
     }
     /// Whether [`Self::snapshot`] is the stored settings yet; [`Self::changes`] fires when it moves.
@@ -98,6 +100,7 @@ impl<P: Platform + 'static> ComposerPreferences<P> {
         edit: impl FnOnce(&mut ClientSettingsSchema) -> Result<(), ClientError>,
     ) -> Result<(), ClientError> {
         use crate::platform::{StorageCondition, StorageTransaction, StorageWrite};
+        let _lease = self.storage.lock().await;
         let prior_bytes = self.platform.get(StorageArea::Ordinary, key()).await?;
         let prior = self.snapshot();
         // Before the first read the snapshot is the defaults: edit the stored record instead, so an
@@ -153,6 +156,7 @@ impl<P: Platform + 'static> ComposerPreferences<P> {
         }
     }
     pub async fn load(&self) -> Result<(), ClientError> {
+        let _lease = self.storage.lock().await;
         let settings = match self.platform.get(StorageArea::Ordinary, key()).await? {
             None => ClientSettingsSchema::default(),
             Some(bytes) => {

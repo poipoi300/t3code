@@ -428,6 +428,15 @@ pub fn filter_available_settings_search_items(
             item.to != "/settings/about"
                 || matches!(item.id, "app-version" | "open-source-licenses")
         })
+        // The recordings section is part of the browser media port.
+        .filter(|item| {
+            !matches!(
+                item.id,
+                "browser-recording-frame-rate"
+                    | "browser-recording-key-presses"
+                    | "browser-recording-mouse-presses"
+            )
+        })
         .filter(|item| {
             (!item.cloud_only || a.has_cloud_public_config)
                 && (!item.environment_only || a.has_environment)
@@ -875,6 +884,22 @@ mod tests {
             .collect();
         about.sort_unstable();
         assert_eq!(about, ["app-version", "open-source-licenses"]);
+    }
+
+    #[test]
+    fn search_hides_browser_recording_settings_until_the_rows_exist() {
+        let items =
+            filter_available_settings_search_items(&SettingsSearchAvailability::everything());
+        assert!(
+            !items
+                .iter()
+                .any(|item| item.id.starts_with("browser-recording-"))
+        );
+        assert!(
+            items
+                .iter()
+                .any(|item| item.id == "browser-default-viewport")
+        );
     }
 
     #[test]

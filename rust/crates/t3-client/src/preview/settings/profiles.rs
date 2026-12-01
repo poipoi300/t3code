@@ -8,6 +8,7 @@ use t3_contracts::{
 use super::{BrowserCompatibility, BrowserSettings, profile_write_error, require_profile};
 use crate::{
     ClientError,
+    connection::Phase,
     platform::Platform,
     rpc::{RpcEndpoint, SessionEndpoint},
     services::sessions::SessionBoundAction,
@@ -28,29 +29,38 @@ pub struct ProfileDataAction {
 }
 
 impl<P: Platform + Clone + 'static> BrowserSettings<P> {
-    fn profile_data_environments(&self) -> Vec<EnvironmentId> {
-        self.runtime
-            .settings()
-            .environments()
-            .into_iter()
-            .filter(|environment| {
-                environment.config.as_ref().is_some_and(|config| {
-                    config.environment.capabilities.server_browser == Some(true)
-                })
-            })
-            .map(|environment| environment.environment_id)
-            .collect()
+    fn profile_data_environments(&self) -> Result<Vec<EnvironmentId>, ClientError> {
+        let snapshot = self.runtime.store().snapshot();
+        let mut destinations = Vec::new();
+        for entry in self.runtime.environments() {
+            // Connections presents an idle, undesired registration as switched off.
+            if !entry.state.desired && entry.state.phase == Phase::Available {
+                continue;
+            }
+            // Unlike the web, this runtime may have no cached capability on restart.
+            // Treat an enabled, unconfirmed destination as potentially holding data.
+            let config = snapshot
+                .environments
+                .get(&entry.id)
+                .and_then(|state| state.config.as_ref())
+                .ok_or(ClientError::SessionChanged)?;
+            if config.environment.capabilities.server_browser == Some(true) {
+                destinations.push(entry.id);
+            }
+        }
+        Ok(destinations)
     }
 
     pub fn can_clear_profiles(&self) -> bool {
-        let environments = self.profile_data_environments();
-        !environments.is_empty()
-            && environments.iter().all(|environment| {
-                matches!(
-                    self.compatibility(environment),
-                    BrowserCompatibility::Available(_)
-                )
-            })
+        self.profile_data_environments().is_ok_and(|environments| {
+            !environments.is_empty()
+                && environments.iter().all(|environment| {
+                    matches!(
+                        self.compatibility(environment),
+                        BrowserCompatibility::Available(_)
+                    )
+                })
+        })
     }
 
     pub fn bind_profile_data(
@@ -64,7 +74,7 @@ impl<P: Platform + Clone + 'static> BrowserSettings<P> {
             operation == ProfileDataOperation::Clear,
         )?;
         let destinations = self
-            .profile_data_environments()
+            .profile_data_environments()?
             .into_iter()
             .map(|environment| {
                 let binding = self.runtime.bind_action(&environment, profile_id.clone())?;
@@ -85,7 +95,7 @@ impl<P: Platform + Clone + 'static> BrowserSettings<P> {
         &self,
         action: &ProfileDataAction,
     ) -> Result<Vec<SessionEndpoint>, ClientError> {
-        let environments = self.profile_data_environments();
+        let environments = self.profile_data_environments()?;
         if !action
             .destinations
             .iter()
@@ -135,16 +145,14 @@ impl<P: Platform + Clone + 'static> BrowserSettings<P> {
                 }
             }))
             .await;
-            let cleared = results.iter().any(Result::is_ok);
-            let unknown = results
+            if results
                 .iter()
-                .any(|result| matches!(result, Err(ClientError::DeliveryUnknown)));
+                .any(|result| matches!(result, Err(ClientError::DeliveryUnknown)))
+            {
+                return Err(ClientError::DeliveryUnknown);
+            }
             if let Some(error) = results.into_iter().find_map(Result::err) {
-                return Err(if cleared || unknown {
-                    ClientError::DeliveryUnknown
-                } else {
-                    error
-                });
+                return Err(error);
             }
             if action.operation == ProfileDataOperation::Remove {
                 preferences

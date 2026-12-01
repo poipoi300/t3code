@@ -328,3 +328,22 @@ fn settings_summary_names_failed_and_refused_environments_in_one_toast() {
         ],
     );
 }
+
+#[test]
+fn browser_access_error_mapping_does_not_change_other_settings_saves() {
+    let unsupported = || RpcCallError::<Value>::NotSent(ClientError::Unsupported("fixture"));
+    assert!(
+        matches!(settings_call_error(unsupported(), false), SettingsSaveError::Failed(message) if message == MISSING_PERMISSION)
+    );
+    assert!(matches!(
+        settings_call_error(unsupported(), true),
+        SettingsSaveError::SessionChanged
+    ));
+    assert!(
+        matches!(settings_call_error(RpcCallError::<Value>::InvalidResponse, false), SettingsSaveError::Failed(message) if message == SAVE_FAILED)
+    );
+    assert!(matches!(
+        settings_call_error(RpcCallError::<Value>::InvalidResponse, true),
+        SettingsSaveError::DeliveryUnknown
+    ));
+}

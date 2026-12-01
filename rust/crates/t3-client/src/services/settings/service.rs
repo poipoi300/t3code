@@ -682,7 +682,7 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
         } else {
             None
         };
-        self.run_with_toggle(plan, toggle)
+        self.run_with_toggle(plan, toggle, false)
     }
 
     /// Apply the captured scope using the sessions that were live when the user acted.
@@ -691,12 +691,16 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
         view: &SettingsScopeView,
         patch: SettingsPatch,
     ) -> LocalBoxFuture<'static, SettingsUpdateOutcome> {
-        self.run(plan_scoped_settings_patch(
-            &view.scope,
-            &view.selected.environments,
-            &patch,
-            view.device_only,
-        ))
+        self.run_with_toggle(
+            plan_scoped_settings_patch(
+                &view.scope,
+                &view.selected.environments,
+                &patch,
+                view.device_only,
+            ),
+            None,
+            true,
+        )
     }
 
     /// `useClearScopedSettings()(keys)`.
@@ -737,13 +741,14 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
 
     /// `useRunScopedPlan`.
     fn run(&self, plan: ScopedSettingsPlan) -> LocalBoxFuture<'static, SettingsUpdateOutcome> {
-        self.run_with_toggle(plan, None)
+        self.run_with_toggle(plan, None, false)
     }
 
     fn run_with_toggle(
         &self,
         plan: ScopedSettingsPlan,
         toggle: Option<(String, bool)>,
+        strict: bool,
     ) -> LocalBoxFuture<'static, SettingsUpdateOutcome> {
         let bindings = plan
             .server_writes
@@ -779,7 +784,9 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
                         async move {
                             let label = write.label.clone();
                             let result = match binding {
-                                Ok(binding) => this.save_scoped(write, binding, toggle).await,
+                                Ok(binding) => {
+                                    this.save_scoped(write, binding, toggle, strict).await
+                                }
                                 Err(_) => Err(SettingsSaveError::SessionChanged),
                             };
                             (label, result)
@@ -819,6 +826,7 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
         mut write: ScopedServerWrite,
         binding: SessionBoundAction<()>,
         toggle: Option<&(String, bool)>,
+        strict: bool,
     ) -> Result<(), SettingsSaveError> {
         let mut lane = self.write_lane(&write.environment_id);
         let original = binding
@@ -865,7 +873,9 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
                 (session, true)
             }
         };
-        let saved = Self::send_settings_patch(&session, &write.patch, reconnected).await?;
+        let saved =
+            Self::send_settings_patch_with_policy(&session, &write.patch, reconnected, strict)
+                .await?;
         if !dropped_setting_keys(&write, &saved).is_empty() {
             return Err(SettingsSaveError::Failed(DROPPED.into()));
         }
@@ -876,6 +886,15 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
         session: &SessionEndpoint,
         patch: &SettingsPatch,
         reconnected: bool,
+    ) -> Result<Value, SettingsSaveError> {
+        Self::send_settings_patch_with_policy(session, patch, reconnected, false).await
+    }
+
+    async fn send_settings_patch_with_policy(
+        session: &SessionEndpoint,
+        patch: &SettingsPatch,
+        reconnected: bool,
+        strict: bool,
     ) -> Result<Value, SettingsSaveError> {
         let input = serde_json::from_value(json!({ "patch": patch })).map_err(|error| {
             if reconnected {
@@ -902,14 +921,29 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
         let saved = session
             .command::<WsServerUpdateSettingsRpc>(input)
             .await
-            .map_err(|error| match error {
-                RpcCallError::NotSent(_) => SettingsSaveError::SessionChanged,
-                RpcCallError::Rejected(_) => {
-                    SettingsSaveError::Failed(error.into_client_error().to_string())
-                }
-                _ => SettingsSaveError::DeliveryUnknown,
-            })?;
+            .map_err(|error| settings_call_error(error, strict))?;
         serde_json::to_value(saved).map_err(|_| SettingsSaveError::Failed(SAVE_FAILED.into()))
+    }
+}
+
+fn settings_call_error<E: serde::Serialize>(
+    error: RpcCallError<E>,
+    strict: bool,
+) -> SettingsSaveError {
+    match error {
+        RpcCallError::Unknown => SettingsSaveError::DeliveryUnknown,
+        RpcCallError::NotSent(ClientError::Disconnected) => SettingsSaveError::SessionChanged,
+        RpcCallError::NotSent(_) if strict => SettingsSaveError::SessionChanged,
+        RpcCallError::Rejected(_) => {
+            SettingsSaveError::Failed(error.into_client_error().to_string())
+        }
+        _ if strict => SettingsSaveError::DeliveryUnknown,
+        error => SettingsSaveError::Failed(match error.into_client_error() {
+            ClientError::Unsupported(_) | ClientError::PermissionDenied { .. } => {
+                MISSING_PERMISSION.to_owned()
+            }
+            _ => SAVE_FAILED.to_owned(),
+        }),
     }
 }
 

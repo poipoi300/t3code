@@ -800,9 +800,225 @@ fn clearing_one_of_multiple_servers_never_removes_the_profile() {
         .expect("bind remove");
     assert!(matches!(
         fixture.pool.run_until(service.run_profile_data(action)),
-        Err(ClientError::DeliveryUnknown)
+        Err(ClientError::Rejected { .. })
     ));
     assert_eq!(fixture.host.calls(CLEAR).len(), 1);
     assert_eq!(fixture.peer.calls(CLEAR).len(), 1);
     assert_eq!(fixture.stored_settings().browser_profiles[0].id, "work");
+}
+
+#[test]
+fn disabled_registrations_are_not_profile_data_destinations() {
+    let mut fixture = Fixture::new("work");
+    fixture
+        .pool
+        .run_until(fixture.client.pair(fixture.peer.pairing()))
+        .expect("pair peer");
+    let peer = EnvironmentId("peer".into());
+    fixture
+        .pool
+        .run_until(fixture.client.set_saved_environment_enabled(&peer, false))
+        .expect("disable peer");
+    fixture.pool.run_until_stalled();
+    assert!(
+        fixture.client.store().snapshot().environments[&peer]
+            .config
+            .is_some()
+    );
+    let service = fixture.client.browser_settings();
+    assert!(service.can_clear_profiles());
+    for operation in [ProfileDataOperation::Clear, ProfileDataOperation::Remove] {
+        fixture.host.reply(CLEAR, Ok(Value::Null));
+        let action = service
+            .bind_profile_data(operation, "work".into())
+            .expect("bind only enabled host");
+        fixture
+            .pool
+            .run_until(service.run_profile_data(action))
+            .expect("operate on enabled host");
+    }
+    assert_eq!(fixture.host.calls(CLEAR).len(), 2);
+    assert!(fixture.peer.calls(CLEAR).is_empty());
+    assert!(fixture.stored_settings().browser_profiles.is_empty());
+}
+
+#[test]
+fn restored_enabled_host_without_config_blocks_profile_removal() {
+    let mut fixture = Fixture::new("work");
+    fixture
+        .pool
+        .run_until(fixture.client.pair(fixture.peer.pairing()))
+        .expect("pair peer");
+    fixture.pool.run_until_stalled();
+    let _held = fixture.peer.defer_socket();
+    let spawner = fixture.pool.spawner();
+    let restarted = ClientRuntime::new(
+        fixture.host.platform().with_environment(&fixture.peer),
+        ClientStore::default(),
+        OrchestrationV2CreationSource::Web,
+        Rc::new(move |future| spawner.spawn_local(future).expect("spawn")),
+    );
+    fixture
+        .pool
+        .run_until(restarted.restore())
+        .expect("restore");
+    fixture.pool.run_until_stalled();
+    let peer = EnvironmentId("peer".into());
+    let entries = restarted.environments();
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.id == peer && entry.state.desired)
+    );
+    assert!(
+        restarted
+            .store()
+            .snapshot()
+            .environments
+            .get(&peer)
+            .is_none_or(|state| state.config.is_none())
+    );
+    let service = restarted.browser_settings();
+    assert!(!service.can_clear_profiles());
+    assert!(matches!(
+        service.bind_profile_data(ProfileDataOperation::Remove, "work".into()),
+        Err(ClientError::SessionChanged)
+    ));
+    assert!(fixture.host.calls(CLEAR).is_empty());
+    assert_eq!(fixture.stored_settings().browser_profiles[0].id, "work");
+}
+
+#[test]
+fn a_lost_clear_reply_takes_precedence_over_an_earlier_refusal() {
+    let mut fixture = Fixture::new("work");
+    fixture
+        .pool
+        .run_until(fixture.client.pair(fixture.peer.pairing()))
+        .expect("pair peer");
+    fixture.pool.run_until_stalled();
+    fixture.host.reply(CLEAR, Err(json!({
+        "_tag":"EnvironmentAuthorizationError", "message":"denied", "requiredScope":"preview:operate"
+    })));
+    let _held = fixture.peer.defer_reply(CLEAR);
+    let service = fixture.client.browser_settings();
+    let action = service
+        .bind_profile_data(ProfileDataOperation::Remove, "work".into())
+        .expect("bind");
+    let save = service.run_profile_data(action);
+    fixture.pool.run_until_stalled();
+    assert_eq!(fixture.peer.calls(CLEAR).len(), 1);
+    let _reconnect = fixture.peer.defer_socket();
+    fixture.peer.disconnect_sockets();
+    assert!(matches!(
+        fixture.pool.run_until(save),
+        Err(ClientError::DeliveryUnknown)
+    ));
+    assert_eq!(fixture.stored_settings().browser_profiles[0].id, "work");
+}
+
+#[test]
+fn setting_default_refuses_a_removed_profile() {
+    let mut fixture = Fixture::new("default");
+    let service = fixture.client.browser_settings();
+    let preferences = fixture.client.composer_preferences();
+    fixture
+        .pool
+        .run_until(preferences.update(|settings| settings.browser_profiles.clear()))
+        .expect("remove profile in another view");
+    assert!(matches!(
+        fixture
+            .pool
+            .run_until(service.save(None, BrowserPreference::Profile("work".into()))),
+        Err(ClientError::SessionChanged)
+    ));
+    assert_eq!(
+        fixture.stored_settings().browser_default_profile_id,
+        "default"
+    );
+}
+
+#[test]
+fn removal_rechecks_the_catalog_after_the_clear_reply() {
+    let mut fixture = Fixture::new("work");
+    let service = fixture.client.browser_settings();
+    let action = service
+        .bind_profile_data(ProfileDataOperation::Remove, "work".into())
+        .expect("bind");
+    let held = fixture.host.defer_reply(CLEAR);
+    let save = service.run_profile_data(action);
+    fixture.pool.run_until_stalled();
+    let preferences = fixture.client.composer_preferences();
+    fixture
+        .pool
+        .run_until(preferences.update(|settings| settings.browser_profiles.clear()))
+        .expect("remove profile in another view");
+    held.send(Ok(Value::Null)).expect("release clear");
+    assert!(matches!(
+        fixture.pool.run_until(save),
+        Err(ClientError::DeliveryUnknown)
+    ));
+    assert_eq!(fixture.stored_settings().browser_default_profile_id, "work");
+}
+
+#[test]
+fn concurrent_device_edits_both_persist_when_storage_yields() {
+    let mut fixture = Fixture::new("default");
+    let platform = fixture.host.platform();
+    let prior = fixture
+        .pool
+        .run_until(platform.get(StorageArea::Ordinary, fixture.key.clone()))
+        .expect("read fixture settings");
+    let held = fixture.host.defer_read(fixture.key.clone());
+    let preferences = fixture.client.composer_preferences();
+    let mut rename = Box::pin(preferences.update(|settings| {
+        settings.browser_profiles[0].name = "Research".into();
+    }));
+    fixture
+        .pool
+        .run_until(async { assert!(futures::poll!(&mut rename).is_pending()) });
+    let mut floating = Box::pin(preferences.update(|settings| {
+        settings.browser_auto_show_floating_preview = false;
+    }));
+    let floating_now = fixture
+        .pool
+        .run_until(async { futures::poll!(&mut floating) });
+    held.send(prior).expect("release the first storage read");
+    fixture.pool.run_until(rename).expect("save rename");
+    match floating_now {
+        std::task::Poll::Ready(result) => result,
+        std::task::Poll::Pending => fixture.pool.run_until(floating),
+    }
+    .expect("save floating preference");
+    let settings = fixture.stored_settings();
+    assert_eq!(settings.browser_profiles[0].name, "Research");
+    assert!(!settings.browser_auto_show_floating_preview);
+}
+
+#[test]
+fn a_yielding_reload_does_not_publish_a_snapshot_older_than_a_save() {
+    let mut fixture = Fixture::new("default");
+    let platform = fixture.host.platform();
+    let prior = fixture
+        .pool
+        .run_until(platform.get(StorageArea::Ordinary, fixture.key.clone()))
+        .expect("read fixture settings");
+    let held = fixture.host.defer_read(fixture.key.clone());
+    let preferences = fixture.client.composer_preferences();
+    let mut reload = Box::pin(preferences.load());
+    fixture
+        .pool
+        .run_until(async { assert!(futures::poll!(&mut reload).is_pending()) });
+    let mut save = Box::pin(
+        preferences.update(|settings| settings.browser_auto_show_floating_preview = false),
+    );
+    let save_now = fixture.pool.run_until(async { futures::poll!(&mut save) });
+    held.send(prior).expect("release the settings reload");
+    fixture.pool.run_until(reload).expect("reload settings");
+    match save_now {
+        std::task::Poll::Ready(result) => result,
+        std::task::Poll::Pending => fixture.pool.run_until(save),
+    }
+    .expect("save settings");
+    assert!(!preferences.snapshot().browser_auto_show_floating_preview);
+    assert!(!fixture.stored_settings().browser_auto_show_floating_preview);
 }
