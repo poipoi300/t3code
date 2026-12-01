@@ -23,22 +23,29 @@ const MAX_RESET_JSON_NODES: usize = 50_000;
 const MAX_GRANTS: usize = 256;
 const MAX_CLEARS: usize = 64;
 const MAX_ORG_LEN: usize = 128;
+const DEFAULT_REDEEM_TIMEOUT: Duration = Duration::from_secs(90);
 
 type FlightResult = Result<Outcome, Arc<dyn Any + Send + Sync>>;
 struct AccountSlot {
-    pending: Mutex<Option<String>>,
-    in_flight: StdMutex<Option<watch::Receiver<Option<FlightResult>>>>,
+    /// Serializes distinct credit redemptions for the same account so they never interleave.
+    serial: Arc<Mutex<()>>,
+    /// Per-credit idempotency key retained across unsettled failures, timeouts, and panics.
+    pending: Arc<Mutex<BTreeMap<String, String>>>,
+    /// Active server-owned redemptions keyed by credit identifier.
+    in_flight: StdMutex<BTreeMap<String, watch::Receiver<Option<FlightResult>>>>,
 }
 impl Default for AccountSlot {
     fn default() -> Self {
         Self {
-            pending: Mutex::new(None),
-            in_flight: StdMutex::new(None),
+            serial: Arc::new(Mutex::new(())),
+            pending: Arc::new(Mutex::new(BTreeMap::new())),
+            in_flight: StdMutex::new(BTreeMap::new()),
         }
     }
 }
 struct FlightGuard {
     slot: Arc<AccountSlot>,
+    credit_key: String,
     tx: Option<watch::Sender<Option<FlightResult>>>,
 }
 impl FlightGuard {
@@ -46,21 +53,21 @@ impl FlightGuard {
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(Some(result));
         }
-        *self
-            .slot
+        self.slot
             .in_flight
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.credit_key);
     }
 }
 impl Drop for FlightGuard {
     fn drop(&mut self) {
         if self.tx.take().is_some() {
-            *self
-                .slot
+            self.slot
                 .in_flight
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.credit_key);
         }
     }
 }
@@ -78,38 +85,77 @@ impl ResetCreditCoordinator {
     pub async fn redeem<E, F, Fut>(
         &self,
         account: &str,
+        credit_key: &str,
         consume: F,
-        settled: impl Fn(&E) -> bool,
+        settled: impl Fn(&E) -> bool + Send + Sync + 'static,
+        aborted_error: E,
     ) -> Result<Outcome, E>
     where
         E: Clone + Send + Sync + 'static,
-        F: FnOnce(String) -> Fut,
-        Fut: Future<Output = Result<Outcome, E>>,
+        F: FnOnce(String) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Outcome, E>> + Send + 'static,
     {
-        self.redeem_with_refresh(
+        self.redeem_with_timeout(
             account,
+            credit_key,
+            DEFAULT_REDEEM_TIMEOUT,
             consume,
             settled,
             |outcome| async move { Ok(outcome) },
+            aborted_error,
         )
         .await
     }
-    /// Serializes redemptions per account, reuses the idempotency key on unsettled failures or
-    /// disconnects, and coalesces concurrent callers so two simultaneous presses spend at most one
-    /// credit. `after` runs inside the in-flight window after the idempotency key has been cleared.
+    /// Runs a server-owned redemption in a detached task that dropping or cancelling the caller
+    /// cannot abort.
+    ///
+    /// Concurrent callers for the same `(account, credit_key)` await the running task and never
+    /// take over or send a second upstream request. Callers for a different `credit_key` on the
+    /// same account queue behind the account's serialization lock and run sequentially.
     pub async fn redeem_with_refresh<E, F, Fut, A, AFut>(
         &self,
         account: &str,
+        credit_key: &str,
         consume: F,
-        settled: impl Fn(&E) -> bool,
+        settled: impl Fn(&E) -> bool + Send + Sync + 'static,
         after: A,
+        aborted_error: E,
     ) -> Result<Outcome, E>
     where
         E: Clone + Send + Sync + 'static,
-        F: FnOnce(String) -> Fut,
-        Fut: Future<Output = Result<Outcome, E>>,
-        A: FnOnce(Outcome) -> AFut,
-        AFut: Future<Output = Result<Outcome, E>>,
+        F: FnOnce(String) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Outcome, E>> + Send + 'static,
+        A: FnOnce(Outcome) -> AFut + Send + 'static,
+        AFut: Future<Output = Result<Outcome, E>> + Send + 'static,
+    {
+        self.redeem_with_timeout(
+            account,
+            credit_key,
+            DEFAULT_REDEEM_TIMEOUT,
+            consume,
+            settled,
+            after,
+            aborted_error,
+        )
+        .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn redeem_with_timeout<E, F, Fut, A, AFut>(
+        &self,
+        account: &str,
+        credit_key: &str,
+        timeout: Duration,
+        consume: F,
+        settled: impl Fn(&E) -> bool + Send + Sync + 'static,
+        after: A,
+        aborted_error: E,
+    ) -> Result<Outcome, E>
+    where
+        E: Clone + Send + Sync + 'static,
+        F: FnOnce(String) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Outcome, E>> + Send + 'static,
+        A: FnOnce(Outcome) -> AFut + Send + 'static,
+        AFut: Future<Output = Result<Outcome, E>> + Send + 'static,
     {
         let slot = self
             .accounts
@@ -118,58 +164,70 @@ impl ResetCreditCoordinator {
             .entry(account.into())
             .or_default()
             .clone();
-        let guard = loop {
-            let existing = {
-                let mut active = slot
-                    .in_flight
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(rx) = active.as_ref() {
-                    Some(rx.clone())
-                } else {
-                    let (tx, rx) = watch::channel(None);
-                    *active = Some(rx);
-                    drop(active);
-                    break FlightGuard {
-                        slot: slot.clone(),
-                        tx: Some(tx),
+        let credit_key_owned = credit_key.to_owned();
+        let (is_leader, mut rx) = {
+            let mut active = slot
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(rx) = active.get(&credit_key_owned) {
+                (false, rx.clone())
+            } else {
+                let (tx, rx) = watch::channel(None);
+                active.insert(credit_key_owned.clone(), rx.clone());
+                let guard = FlightGuard {
+                    slot: slot.clone(),
+                    credit_key: credit_key_owned.clone(),
+                    tx: Some(tx),
+                };
+                let task_slot = slot.clone();
+                let task_credit_key = credit_key_owned.clone();
+                let task_aborted = aborted_error.clone();
+                tokio::spawn(async move {
+                    let _serial = task_slot.serial.lock().await;
+                    let key = {
+                        let mut pending = task_slot.pending.lock().await;
+                        pending
+                            .entry(task_credit_key.clone())
+                            .or_insert_with(|| uuid::Uuid::new_v4().to_string())
+                            .clone()
                     };
-                }
-            };
-            if let Some(mut rx) = existing
-                && let Ok(value) = rx.wait_for(Option::is_some).await
-                && let Some(result) = value.clone()
-            {
-                match result {
-                    Ok(Outcome::Reset) => return Ok(Outcome::AlreadyRedeemed),
-                    Ok(other) => return Ok(other),
-                    Err(error) => {
-                        if let Some(typed) = error.downcast_ref::<E>() {
-                            return Err(typed.clone());
+                    let result = match tokio::time::timeout(timeout, async {
+                        let consumed = consume(key).await;
+                        if consumed.as_ref().err().is_none_or(&settled) {
+                            task_slot.pending.lock().await.remove(&task_credit_key);
                         }
-                    }
-                }
+                        match consumed {
+                            Ok(outcome) => after(outcome).await,
+                            Err(error) => Err(error),
+                        }
+                    })
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => Err(task_aborted),
+                    };
+                    let shared = match &result {
+                        Ok(outcome) => Ok(outcome.clone()),
+                        Err(error) => Err(Arc::new(error.clone()) as Arc<dyn Any + Send + Sync>),
+                    };
+                    guard.finish(shared);
+                });
+                (true, rx)
             }
         };
-        let mut pending = slot.pending.lock().await;
-        let key = pending
-            .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
-            .clone();
-        let consumed = consume(key).await;
-        if consumed.as_ref().err().is_none_or(&settled) {
-            *pending = None;
+        let Ok(value) = rx.wait_for(Option::is_some).await else {
+            return Err(aborted_error);
+        };
+        match value.clone() {
+            Some(Ok(Outcome::Reset)) if !is_leader => Ok(Outcome::AlreadyRedeemed),
+            Some(Ok(outcome)) => Ok(outcome),
+            Some(Err(error)) => error
+                .downcast_ref::<E>()
+                .cloned()
+                .map_or(Err(aborted_error), Err),
+            None => Err(aborted_error),
         }
-        drop(pending);
-        let result = match consumed {
-            Ok(outcome) => after(outcome).await,
-            Err(error) => Err(error),
-        };
-        let shared = match &result {
-            Ok(outcome) => Ok(outcome.clone()),
-            Err(error) => Err(Arc::new(error.clone()) as Arc<dyn Any + Send + Sync>),
-        };
-        guard.finish(shared);
-        result
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

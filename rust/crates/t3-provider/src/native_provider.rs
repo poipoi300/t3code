@@ -61,6 +61,7 @@ pub struct NativeProviderContext {
     pub managed_mcp: bool,
     pub server_version: String,
 }
+#[derive(Clone)]
 pub struct NativeProvider {
     spec: Arc<InstanceSpec>,
     context: NativeProviderContext,
@@ -68,12 +69,16 @@ pub struct NativeProvider {
     executables: Arc<dyn ExecutableProbe>,
     clock: Arc<dyn ProviderClock>,
     manifest: ManifestSource,
-    machine: Mutex<Option<ServerProvider>>,
+    machine: Arc<Mutex<Option<ServerProvider>>>,
+    /// Non-blocking read mirror of `machine` so concurrent `consume_reset_credit` callers can
+    /// read cached grant metadata and coalesce in `reset_coordinator` without blocking behind an
+    /// in-flight `snapshot()` refresh.
+    latest_machine: Arc<std::sync::RwLock<Option<ServerProvider>>>,
     probe_cache: Arc<crate::claude_probe_cache::ClaudeProbeCache>,
     reset_client: Option<Arc<crate::reset_credits::ClaudeResetClient>>,
     reset_coordinator: Arc<crate::reset_credits::ResetCreditCoordinator>,
     maintenance: Option<Arc<crate::maintenance_resolution::NativeMaintenance>>,
-    update_checks: std::sync::atomic::AtomicBool,
+    update_checks: Arc<std::sync::atomic::AtomicBool>,
 }
 impl NativeProvider {
     pub fn new(
@@ -110,11 +115,12 @@ impl NativeProvider {
             executables,
             clock,
             manifest: manifest.into(),
-            machine: Mutex::new(None),
+            machine: Arc::new(Mutex::new(None)),
+            latest_machine: Arc::new(std::sync::RwLock::new(None)),
             reset_client: None,
             reset_coordinator: crate::reset_credits::ResetCreditCoordinator::shared(),
             maintenance: None,
-            update_checks: std::sync::atomic::AtomicBool::new(false),
+            update_checks: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
     pub fn with_reset_client(
@@ -130,6 +136,18 @@ impl NativeProvider {
     ) -> Self {
         self.reset_coordinator = coordinator;
         self
+    }
+    fn publish_machine(&self, snapshot: Option<ServerProvider>) {
+        *self
+            .latest_machine
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+    }
+    fn cached_machine(&self) -> Option<ServerProvider> {
+        self.latest_machine
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
     pub fn with_maintenance(
         mut self,
@@ -686,8 +704,10 @@ impl ProviderInstanceService for NativeProvider {
     }
     async fn invalidate_caches(&self) -> ServiceResult<()> {
         self.probe_cache.invalidate().await;
-        if let Some(machine) = self.machine.lock().await.as_mut() {
+        let mut guard = self.machine.lock().await;
+        if let Some(machine) = guard.as_mut() {
             machine.workspace_snapshots = None;
+            self.publish_machine(Some(machine.clone()));
         }
         Ok(())
     }
@@ -711,7 +731,7 @@ impl ProviderInstanceService for NativeProvider {
         &self.spec.instance_id
     }
     async fn current_snapshot(&self) -> Option<ServerProvider> {
-        self.machine.lock().await.clone()
+        self.cached_machine()
     }
     fn catalogs_per_cwd(&self) -> bool {
         true
@@ -720,7 +740,9 @@ impl ProviderInstanceService for NativeProvider {
         let mut machine = self.machine.lock().await;
         if let Some(cwd) = cwd {
             if machine.is_none() {
-                *machine = Some(self.check(None, None).await?.0);
+                let initial = self.check(None, None).await?.0;
+                *machine = Some(initial.clone());
+                self.publish_machine(Some(initial));
             }
             let base = machine.as_mut().ok_or(ServiceError::Unavailable)?;
             if base.enabled {
@@ -760,6 +782,7 @@ impl ProviderInstanceService for NativeProvider {
                     snapshots.remove(0);
                 }
             }
+            self.publish_machine(Some(base.clone()));
             return Ok(base.clone());
         }
         let mut next = self.check(None, None).await?.0;
@@ -783,6 +806,7 @@ impl ProviderInstanceService for NativeProvider {
             }
         }
         *machine = Some(next.clone());
+        self.publish_machine(Some(next.clone()));
         Ok(next)
     }
     async fn invalidate_models(&self, _: Option<&str>, fresh: bool) -> ServiceResult<()> {
@@ -815,31 +839,42 @@ impl ProviderInstanceService for NativeProvider {
             self.context.platform,
         );
         let configured = self.spec.config["homePath"].as_str().unwrap_or_default();
-        let refresh = |outcome: Outcome,
+        let refresh = |provider: NativeProvider,
+                       outcome: Outcome,
                        before: Option<t3_contracts::base_schemas::IsoDateTime>,
                        refresh_failure: ResetCreditFailure| async move {
+            let mut last_snapshot = None;
             for attempt in 0..4 {
-                self.probe_cache.invalidate().await;
-                let snapshot = self
-                    .snapshot(None, true)
-                    .await
-                    .map_err(|_| refresh_failure)?;
-                let usage = snapshot.usage_limits.as_ref().and_then(Option::as_ref);
-                if outcome != Outcome::Reset
-                    || usage.is_some_and(|u| {
-                        Some(&u.checked_at) != before.as_ref()
-                            && u.unavailable
-                                .as_ref()
-                                .and_then(Option::as_ref)
-                                .is_none_or(|e| {
-                                    e.reason != ServerProviderUsageUnavailableReason::ProbeFailed
-                                })
-                    })
-                {
-                    return Ok(outcome);
+                provider.probe_cache.invalidate().await;
+                if let Ok(snapshot) = provider.snapshot(None, true).await {
+                    let usage = snapshot.usage_limits.as_ref().and_then(Option::as_ref);
+                    let confirmed = outcome != Outcome::Reset
+                        || usage.is_some_and(|u| {
+                            Some(&u.checked_at) != before.as_ref()
+                                && u.unavailable
+                                    .as_ref()
+                                    .and_then(Option::as_ref)
+                                    .is_none_or(|e| {
+                                        e.reason
+                                            != ServerProviderUsageUnavailableReason::ProbeFailed
+                                    })
+                        });
+                    last_snapshot = Some(snapshot);
+                    if confirmed {
+                        return Ok(outcome);
+                    }
                 }
                 if attempt < 3 {
                     tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                }
+            }
+            if outcome == Outcome::Reset && last_snapshot.is_none() {
+                let mut guard = provider.machine.lock().await;
+                if let Some(snapshot) = guard.as_mut()
+                    && let Some(Some(limits)) = snapshot.usage_limits.as_mut()
+                {
+                    limits.reset_credits = Some(None);
+                    provider.publish_machine(Some(snapshot.clone()));
                 }
             }
             Err(refresh_failure)
@@ -881,35 +916,54 @@ impl ProviderInstanceService for NativeProvider {
                     gateway_discovery_grace: Duration::ZERO,
                 };
                 let before = self
-                    .machine
-                    .lock()
-                    .await
+                    .cached_machine()
                     .as_ref()
                     .and_then(|p| p.usage_limits.as_ref())
                     .and_then(Option::as_ref)
                     .map(|u| u.checked_at.clone());
+                let protocols = self.protocols.clone();
+                let provider = self.clone();
                 self.reset_coordinator
                     .redeem_with_refresh(
                         &account.to_string_lossy(),
-                        |key| async move {
-                            self.protocols
+                        "",
+                        move |key| async move {
+                            protocols
                                 .consume_codex_reset(launch, key)
                                 .await
                                 .map_err(|_| ResetCreditFailure::CodexFailed)
                         },
                         |_| false,
-                        |outcome| refresh(outcome, before, ResetCreditFailure::CodexRefreshFailed),
+                        move |outcome| {
+                            refresh(
+                                provider,
+                                outcome,
+                                before,
+                                ResetCreditFailure::CodexRefreshFailed,
+                            )
+                        },
+                        ResetCreditFailure::CodexFailed,
                     )
                     .await
             }
             "claudeAgent" => {
-                let current = match self.machine.lock().await.clone() {
+                let cached = self.cached_machine();
+                let current = match cached {
                     Some(snapshot) => snapshot,
-                    None => self.snapshot(None, false).await.map_err(|_| {
-                        ResetCreditFailure::Claude(
-                            crate::reset_credits::ClaudeResetError::RequestFailed,
-                        )
-                    })?,
+                    None => {
+                        tokio::time::timeout(Duration::from_secs(30), self.snapshot(None, false))
+                            .await
+                            .map_err(|_| {
+                                ResetCreditFailure::Claude(
+                                    crate::reset_credits::ClaudeResetError::RequestFailed,
+                                )
+                            })?
+                            .map_err(|_| {
+                                ResetCreditFailure::Claude(
+                                    crate::reset_credits::ClaudeResetError::RequestFailed,
+                                )
+                            })?
+                    }
                 };
                 let before = current
                     .usage_limits
@@ -946,7 +1000,8 @@ impl ProviderInstanceService for NativeProvider {
                 let client = self
                     .reset_client
                     .as_ref()
-                    .ok_or(ResetCreditFailure::Unsupported)?;
+                    .ok_or(ResetCreditFailure::Unsupported)?
+                    .clone();
                 let config = crate::environment::claude_home(
                     configured,
                     &environment,
@@ -969,16 +1024,21 @@ impl ProviderInstanceService for NativeProvider {
                     .and_then(Option::as_ref)
                     .map(|id| id.0.clone());
                 let account_key = config.to_string_lossy().into_owned();
+                let grant_owned = grant.to_owned();
+                let grant_for_consume = grant_owned.clone();
+                let version_owned = version.0.clone();
+                let provider = self.clone();
                 self.reset_coordinator
                     .redeem_with_refresh(
                         &account_key,
-                        |key| async move {
+                        &grant_owned,
+                        move |key| async move {
                             client
                                 .consume_for_org(
                                     &config,
                                     &account,
-                                    &version.0,
-                                    grant,
+                                    &version_owned,
+                                    &grant_for_consume,
                                     &key,
                                     expected_org.as_deref(),
                                 )
@@ -991,7 +1051,17 @@ impl ProviderInstanceService for NativeProvider {
                                 ResetCreditFailure::Claude(claude) if claude.settled()
                             )
                         },
-                        |outcome| refresh(outcome, before, ResetCreditFailure::ClaudeRefreshFailed),
+                        move |outcome| {
+                            refresh(
+                                provider,
+                                outcome,
+                                before,
+                                ResetCreditFailure::ClaudeRefreshFailed,
+                            )
+                        },
+                        ResetCreditFailure::Claude(
+                            crate::reset_credits::ClaudeResetError::Unconfirmed,
+                        ),
                     )
                     .await
             }

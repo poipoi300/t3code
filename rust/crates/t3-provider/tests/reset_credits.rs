@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::{collections::VecDeque, sync::Arc};
 use t3_contracts::provider_usage_limits::ProviderConsumeResetCreditOutcome as Outcome;
 use t3_provider::{environment::Platform, reset_credits::*, sensitive::*, transport::*};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::Mutex;
 struct Clock;
 impl ProviderClock for Clock {
     fn now_ms(&self) -> i64 {
@@ -29,76 +29,128 @@ fn usable_claude_grants_keep_native_grouping_order_expiries_and_next_grant_eligi
     assert!(claude_credits(&json!({"eligible":false}), 0).is_none());
 }
 #[tokio::test]
-async fn unsettled_redemptions_and_disconnected_clients_reuse_the_same_account_idempotency_key() {
+async fn unsettled_redemptions_and_timeouts_reuse_the_same_account_idempotency_key() {
     let coordinator = Arc::new(ResetCreditCoordinator::default());
-    let mut keys = vec![];
+    let keys = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    // Unconfirmed (unsettled) retains the idempotency key.
     let result = coordinator
         .redeem(
             "account",
-            |key| {
-                keys.push(key);
-                async { Err::<Outcome, _>(ClaudeResetError::Unconfirmed) }
+            "grant-1",
+            {
+                let keys = keys.clone();
+                move |key| async move {
+                    keys.lock().await.push(key);
+                    Err::<Outcome, _>(ClaudeResetError::Unconfirmed)
+                }
             },
             ClaudeResetError::settled,
+            ClaudeResetError::Unconfirmed,
         )
         .await;
     assert_eq!(result.unwrap_err(), ClaudeResetError::Unconfirmed);
-    let (sent, mut received) = mpsc::unbounded_channel();
-    let request = tokio::spawn({
-        let coordinator = coordinator.clone();
-        async move {
-            coordinator
-                .redeem(
-                    "account",
-                    |key| async move {
-                        sent.send(key).unwrap();
-                        std::future::pending::<Result<Outcome, ClaudeResetError>>().await
-                    },
-                    ClaudeResetError::settled,
-                )
-                .await
-        }
-    });
-    let admitted = received.recv().await.unwrap();
-    assert_eq!(admitted, keys[0]);
-    request.abort();
-    assert!(request.await.unwrap_err().is_cancelled());
+
+    // RequestFailed (unsettled — N05) also retains the idempotency key.
+    let result = coordinator
+        .redeem(
+            "account",
+            "grant-1",
+            {
+                let keys = keys.clone();
+                move |key| async move {
+                    keys.lock().await.push(key);
+                    Err::<Outcome, _>(ClaudeResetError::RequestFailed)
+                }
+            },
+            ClaudeResetError::settled,
+            ClaudeResetError::Unconfirmed,
+        )
+        .await;
+    assert_eq!(result.unwrap_err(), ClaudeResetError::RequestFailed);
+
+    // Bounded timeout on the detached task also retains the idempotency key.
+    let result = coordinator
+        .redeem_with_timeout(
+            "account",
+            "grant-1",
+            std::time::Duration::from_millis(25),
+            {
+                let keys = keys.clone();
+                move |key| async move {
+                    keys.lock().await.push(key);
+                    std::future::pending::<Result<Outcome, ClaudeResetError>>().await
+                }
+            },
+            ClaudeResetError::settled,
+            |outcome| async move { Ok::<Outcome, ClaudeResetError>(outcome) },
+            ClaudeResetError::Unconfirmed,
+        )
+        .await;
+    assert_eq!(result.unwrap_err(), ClaudeResetError::Unconfirmed);
+
+    // Succeeding clears the key; subsequent settled failure gets a fresh key and clears it too.
     coordinator
         .redeem(
             "account",
-            |key| {
-                keys.push(key);
-                async { Ok::<_, ClaudeResetError>(Outcome::Reset) }
+            "grant-1",
+            {
+                let keys = keys.clone();
+                move |key| async move {
+                    keys.lock().await.push(key);
+                    Ok::<_, ClaudeResetError>(Outcome::Reset)
+                }
             },
             ClaudeResetError::settled,
+            ClaudeResetError::Unconfirmed,
         )
         .await
         .unwrap();
-    assert_eq!(keys[0], keys[1]);
+
     coordinator
         .redeem(
             "account",
-            |key| {
-                keys.push(key);
-                async { Err::<Outcome, _>(ClaudeResetError::CoolingDown) }
+            "grant-1",
+            {
+                let keys = keys.clone();
+                move |key| async move {
+                    keys.lock().await.push(key);
+                    Err::<Outcome, _>(ClaudeResetError::CoolingDown)
+                }
             },
             ClaudeResetError::settled,
+            ClaudeResetError::Unconfirmed,
         )
         .await
         .unwrap_err();
-    assert_ne!(keys[1], keys[2]);
+
     coordinator
         .redeem(
             "account",
-            |key| {
-                keys.push(key);
-                async { Ok::<_, ClaudeResetError>(Outcome::NoCredit) }
+            "grant-1",
+            {
+                let keys = keys.clone();
+                move |key| async move {
+                    keys.lock().await.push(key);
+                    Ok::<_, ClaudeResetError>(Outcome::NoCredit)
+                }
             },
             ClaudeResetError::settled,
+            ClaudeResetError::Unconfirmed,
         )
         .await
         .unwrap();
-    assert_ne!(keys[2], keys[3]);
+
+    let recorded = keys.lock().await;
+    assert_eq!(recorded.len(), 6);
+    assert_eq!(recorded[0], recorded[1], "RequestFailed must reuse key");
+    assert_eq!(recorded[1], recorded[2], "timeout must reuse key");
+    assert_eq!(
+        recorded[2], recorded[3],
+        "retry after timeout must reuse key"
+    );
+    assert_ne!(recorded[3], recorded[4], "Ok must clear key");
+    assert_ne!(recorded[4], recorded[5], "settled error must clear key");
 }
 struct Http {
     calls: Mutex<Vec<HttpRequest>>,
@@ -331,19 +383,16 @@ async fn concurrent_redeem_with_refresh_spends_at_most_one_credit() {
             coordinator
                 .redeem_with_refresh(
                     "acct-1",
-                    |_key| {
-                        let spends = spends.clone();
-                        let started = started.clone();
-                        let release = release.clone();
-                        async move {
-                            spends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            started.notify_one();
-                            release.notified().await;
-                            Ok::<Outcome, ClaudeResetError>(Outcome::Reset)
-                        }
+                    "grant-1",
+                    move |_key| async move {
+                        spends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        started.notify_one();
+                        release.notified().await;
+                        Ok::<Outcome, ClaudeResetError>(Outcome::Reset)
                     },
                     ClaudeResetError::settled,
                     |outcome| async move { Ok::<Outcome, ClaudeResetError>(outcome) },
+                    ClaudeResetError::Unconfirmed,
                 )
                 .await
         }
@@ -356,15 +405,14 @@ async fn concurrent_redeem_with_refresh_spends_at_most_one_credit() {
             coordinator
                 .redeem_with_refresh(
                     "acct-1",
-                    |_key| {
-                        let spends = spends.clone();
-                        async move {
-                            spends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            Ok::<Outcome, ClaudeResetError>(Outcome::Reset)
-                        }
+                    "grant-1",
+                    move |_key| async move {
+                        spends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        Ok::<Outcome, ClaudeResetError>(Outcome::Reset)
                     },
                     ClaudeResetError::settled,
                     |outcome| async move { Ok::<Outcome, ClaudeResetError>(outcome) },
+                    ClaudeResetError::Unconfirmed,
                 )
                 .await
         }
@@ -375,4 +423,881 @@ async fn concurrent_redeem_with_refresh_spends_at_most_one_credit() {
     assert_eq!(r1.unwrap().unwrap(), Outcome::Reset);
     assert_eq!(r2.unwrap().unwrap(), Outcome::AlreadyRedeemed);
     assert_eq!(spends.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn cancelled_first_caller_keeps_detached_task_and_waiter_never_sends_second_request() {
+    let coordinator = Arc::new(ResetCreditCoordinator::default());
+    let spends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+
+    let first = tokio::spawn({
+        let coordinator = coordinator.clone();
+        let spends = spends.clone();
+        let started = started.clone();
+        let release = release.clone();
+        async move {
+            coordinator
+                .redeem_with_refresh(
+                    "acct-detach",
+                    "grant-1",
+                    move |_key| async move {
+                        spends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        started.notify_one();
+                        release.notified().await;
+                        Ok::<Outcome, ClaudeResetError>(Outcome::Reset)
+                    },
+                    ClaudeResetError::settled,
+                    |outcome| async move { Ok::<Outcome, ClaudeResetError>(outcome) },
+                    ClaudeResetError::Unconfirmed,
+                )
+                .await
+        }
+    });
+    started.notified().await;
+
+    let second = tokio::spawn({
+        let coordinator = coordinator.clone();
+        let spends = spends.clone();
+        async move {
+            coordinator
+                .redeem_with_refresh(
+                    "acct-detach",
+                    "grant-1",
+                    move |_key| async move {
+                        spends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok::<Outcome, ClaudeResetError>(Outcome::Reset)
+                    },
+                    ClaudeResetError::settled,
+                    |outcome| async move { Ok::<Outcome, ClaudeResetError>(outcome) },
+                    ClaudeResetError::Unconfirmed,
+                )
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    // Abort the first caller mid-flight; the server-owned detached task must keep running.
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert_eq!(spends.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    release.notify_one();
+    assert_eq!(second.await.unwrap().unwrap(), Outcome::AlreadyRedeemed);
+    assert_eq!(spends.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn panicked_detached_task_fails_waiter_without_retrying_and_retains_key() {
+    let coordinator = Arc::new(ResetCreditCoordinator::default());
+    let spends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let keys = Arc::new(Mutex::new(Vec::<String>::new()));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+
+    let first = tokio::spawn({
+        let coordinator = coordinator.clone();
+        let spends = spends.clone();
+        let keys = keys.clone();
+        let started = started.clone();
+        let release = release.clone();
+        async move {
+            coordinator
+                .redeem(
+                    "acct-panic",
+                    "grant-1",
+                    move |key| async move {
+                        keys.lock().await.push(key);
+                        spends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        started.notify_one();
+                        release.notified().await;
+                        panic!("simulated upstream task panic");
+                    },
+                    ClaudeResetError::settled,
+                    ClaudeResetError::Unconfirmed,
+                )
+                .await
+        }
+    });
+    started.notified().await;
+
+    let second = tokio::spawn({
+        let coordinator = coordinator.clone();
+        let spends = spends.clone();
+        async move {
+            coordinator
+                .redeem(
+                    "acct-panic",
+                    "grant-1",
+                    move |_key| async move {
+                        spends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok::<Outcome, ClaudeResetError>(Outcome::Reset)
+                    },
+                    ClaudeResetError::settled,
+                    ClaudeResetError::Unconfirmed,
+                )
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    release.notify_one();
+
+    let (r1, r2) = tokio::join!(first, second);
+    assert_eq!(r1.unwrap().unwrap_err(), ClaudeResetError::Unconfirmed);
+    assert_eq!(r2.unwrap().unwrap_err(), ClaudeResetError::Unconfirmed);
+    assert_eq!(spends.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Later explicit retry reuses the same idempotency key because the panicked task never settled.
+    let retry = coordinator
+        .redeem(
+            "acct-panic",
+            "grant-1",
+            {
+                let keys = keys.clone();
+                move |key| async move {
+                    keys.lock().await.push(key);
+                    Ok::<Outcome, ClaudeResetError>(Outcome::Reset)
+                }
+            },
+            ClaudeResetError::settled,
+            ClaudeResetError::Unconfirmed,
+        )
+        .await;
+    assert_eq!(retry.unwrap(), Outcome::Reset);
+    let recorded = keys.lock().await;
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0], recorded[1]);
+}
+
+#[tokio::test]
+async fn different_credits_on_same_account_queue_sequentially_instead_of_coalescing() {
+    let coordinator = Arc::new(ResetCreditCoordinator::default());
+    let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+
+    let first = tokio::spawn({
+        let coordinator = coordinator.clone();
+        let order = order.clone();
+        let started = started.clone();
+        let release = release.clone();
+        async move {
+            coordinator
+                .redeem(
+                    "acct-seq",
+                    "grant-session",
+                    move |_key| async move {
+                        order.lock().await.push("session:start");
+                        started.notify_one();
+                        release.notified().await;
+                        order.lock().await.push("session:end");
+                        Ok::<Outcome, ClaudeResetError>(Outcome::Reset)
+                    },
+                    ClaudeResetError::settled,
+                    ClaudeResetError::Unconfirmed,
+                )
+                .await
+        }
+    });
+    started.notified().await;
+
+    let second = tokio::spawn({
+        let coordinator = coordinator.clone();
+        let order = order.clone();
+        async move {
+            coordinator
+                .redeem(
+                    "acct-seq",
+                    "grant-weekly",
+                    move |_key| async move {
+                        order.lock().await.push("weekly:start");
+                        Ok::<Outcome, ClaudeResetError>(Outcome::Reset)
+                    },
+                    ClaudeResetError::settled,
+                    ClaudeResetError::Unconfirmed,
+                )
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    // Weekly must not have started while session is still in flight.
+    assert_eq!(*order.lock().await, vec!["session:start"]);
+    release.notify_one();
+
+    let (r1, r2) = tokio::join!(first, second);
+    assert_eq!(r1.unwrap().unwrap(), Outcome::Reset);
+    assert_eq!(r2.unwrap().unwrap(), Outcome::Reset);
+    assert_eq!(
+        *order.lock().await,
+        vec!["session:start", "session:end", "weekly:start"]
+    );
+}
+
+#[tokio::test]
+async fn refuses_oversized_org_control_chars_clears_cap_node_cap_and_bad_grant_ids() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join(".credentials.json"),
+        json!({"claudeAiOauth":{"accessToken":"secret-token"}}).to_string(),
+    )
+    .unwrap();
+    let account = directory.path().join(".claude.json");
+
+    // N07: clears array exceeding 64 entries is ignored by claude_credits.
+    let too_many_clears = json!({
+        "eligible": true,
+        "next_grant_id": "g-clears",
+        "grants": [{
+            "id": "g-clears",
+            "resets_left": 1,
+            "usable_now": true,
+            "clears": (0..65).map(|i| format!("limit_{i}")).collect::<Vec<_>>()
+        }]
+    });
+    let parsed_clears = claude_credits(&too_many_clears, 1_800_000_000_000).unwrap();
+    assert_eq!(parsed_clears.available_count, 0);
+
+    // N09: invalid grant IDs in listing are filtered out.
+    for bad_id in ["../traversal", "UPPERCASE", &"a".repeat(41)] {
+        let block = json!({
+            "eligible": true,
+            "next_grant_id": bad_id,
+            "grants": [{"id": bad_id, "resets_left": 1, "usable_now": true}]
+        });
+        let parsed = claude_credits(&block, 1_800_000_000_000).unwrap();
+        assert_eq!(parsed.available_count, 0, "bad grant id {bad_id} leaked");
+    }
+
+    // N08: response exceeding 50,000 JSON nodes (under 1 MiB) is rejected by bounded_json.
+    let many_nodes = format!(
+        r#"{{"cedar_ember":{{"eligible":true,"next_grant_id":"g-0","grants":[{{"id":"g-0","resets_left":1,"usable_now":true}}]}},"pad":[{}]}}"#,
+        "0,".repeat(50_005) + "0"
+    )
+    .into_bytes();
+    assert!(many_nodes.len() < 1024 * 1024);
+    let http = Arc::new(RawHttp {
+        calls: Mutex::new(vec![]),
+        replies: Mutex::new(
+            vec![RawHttpResponse {
+                status: 200,
+                content_type: None,
+                body: Sensitive::new(many_nodes),
+            }]
+            .into(),
+        ),
+    });
+    let client = ClaudeResetClient {
+        http: http.clone(),
+        clock: Arc::new(Clock),
+        platform: Platform::Linux,
+    };
+    assert!(client.read(directory.path(), "2.1.301").await.is_none());
+    http.calls.lock().await.clear();
+
+    // N10: consume rejects malformed grant IDs before any HTTP call.
+    std::fs::write(
+        &account,
+        json!({"oauthAccount":{"organizationUuid":"org-ok"}}).to_string(),
+    )
+    .unwrap();
+    for bad_grant in ["../x", "BAD", &"g".repeat(41)] {
+        let err = client
+            .consume(directory.path(), &account, "2.1.301", bad_grant, "req-1")
+            .await
+            .unwrap_err();
+        assert_eq!(err, ClaudeResetError::MalformedCredit);
+    }
+    assert!(http.calls.lock().await.is_empty());
+
+    // N06: consume rejects org UUID > 128 chars or containing control chars before any HTTP call.
+    for bad_org in [
+        "o".repeat(129),
+        "org\r\ninjected".into(),
+        "org\0null".into(),
+    ] {
+        std::fs::write(
+            &account,
+            json!({"oauthAccount":{"organizationUuid": bad_org}}).to_string(),
+        )
+        .unwrap();
+        let err = client
+            .consume(directory.path(), &account, "2.1.301", "grant-ok", "req-1")
+            .await
+            .unwrap_err();
+        assert_eq!(err, ClaudeResetError::SignedOut);
+    }
+    assert!(http.calls.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn reqwest_transport_raw_refuses_redirects_and_disallowed_methods() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target.local_addr().unwrap();
+    let target_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let target_task = tokio::spawn({
+        let target_hits = target_hits.clone();
+        async move {
+            if let Ok((mut stream, _)) = target.accept().await {
+                target_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .await;
+            }
+        }
+    });
+
+    let redirector = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirector_addr = redirector.local_addr().unwrap();
+    let redirector_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = redirector.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let transport = ReqwestTransport::new().unwrap();
+    let response = transport
+        .raw(HttpRequest {
+            method: "POST",
+            url: format!("http://{redirector_addr}/reset"),
+            headers: std::collections::BTreeMap::from([(
+                "authorization".into(),
+                Sensitive::new("Bearer secret-canary".into()),
+            )]),
+            body: Some(Sensitive::new("{}".into())),
+        })
+        .await
+        .unwrap();
+    assert_eq!(response.status, 307);
+    assert_eq!(
+        target_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "redirect target must never be contacted"
+    );
+
+    // Invalid HTTP method is refused before sending.
+    let err = transport
+        .raw(HttpRequest {
+            method: "BAD METHOD",
+            url: format!("http://{redirector_addr}/reset"),
+            headers: std::collections::BTreeMap::new(),
+            body: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ServiceError::Response));
+
+    redirector_task.abort();
+    target_task.abort();
+}
+
+#[tokio::test]
+async fn native_provider_cold_start_does_not_deadlock_and_guards_disabled_settled_and_refresh() {
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+    use t3_provider::{
+        catalog::Manifest,
+        discovery::{Driver, VersionProbe},
+        environment::Environment,
+        instances::InstanceSpec,
+        native_probe::{NativeProbe, ProbeLaunch},
+        native_provider::{ExecutableProbe, NativeProvider, NativeProviderContext},
+        service::{ProviderInstanceService, ResetCreditFailure},
+    };
+
+    struct TickClock(AtomicI64, AtomicBool);
+    impl ProviderClock for TickClock {
+        fn now_ms(&self) -> i64 {
+            if self.1.load(Ordering::SeqCst) {
+                self.0.load(Ordering::SeqCst)
+            } else {
+                self.0.fetch_add(1_000, Ordering::SeqCst)
+            }
+        }
+    }
+    struct StubExec;
+    #[async_trait]
+    impl ExecutableProbe for StubExec {
+        async fn version(
+            &self,
+            _: Driver,
+            binary: &str,
+            _: &Environment,
+            _: &std::path::Path,
+        ) -> ServiceResult<VersionProbe> {
+            Ok(VersionProbe {
+                installed: true,
+                version: Some("2.1.301".into()),
+                status: t3_contracts::server::ServerProviderState::Ready,
+                message: None,
+                resolved_executable: Some(binary.into()),
+            })
+        }
+    }
+    struct StubProbe {
+        codex_keys: Mutex<Vec<String>>,
+        fail_codex: AtomicBool,
+    }
+    #[async_trait]
+    impl NativeProbe for StubProbe {
+        async fn codex(&self, _: ProbeLaunch) -> ServiceResult<Sensitive<Value>> {
+            Ok(Sensitive::new(json!({
+                "account": {"type": "chatgpt", "email": "me@example.com", "planType": "plus"},
+                "rateLimits": {
+                    "rateLimits": {
+                        "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": 1_893_456_000}
+                    }
+                },
+                "models": []
+            })))
+        }
+        async fn claude(&self, _: ProbeLaunch) -> ServiceResult<Sensitive<Value>> {
+            Ok(Sensitive::new(json!({
+                "initialize": {
+                    "models": [],
+                    "commands": [],
+                    "account": {
+                        "email": "me@example.com",
+                        "organizationUuid": "org-1",
+                        "subscriptionType": "max"
+                    }
+                },
+                "workspaceId": "org-1",
+                "usage": {
+                    "rate_limits_available": true,
+                    "rate_limits": {
+                        "five_hour": {"utilization": 100, "resets_at": "2028-01-01T05:00:00.000Z"}
+                    }
+                }
+            })))
+        }
+        async fn consume_codex_reset(&self, _: ProbeLaunch, key: String) -> ServiceResult<Outcome> {
+            self.codex_keys.lock().await.push(key);
+            if self.fail_codex.load(Ordering::SeqCst) {
+                Err(ServiceError::Response)
+            } else {
+                Ok(Outcome::Reset)
+            }
+        }
+    }
+    struct ScriptedHttp {
+        post_keys: Mutex<Vec<String>>,
+        post_replies: Mutex<VecDeque<Value>>,
+        get_count: AtomicUsize,
+    }
+    #[async_trait]
+    impl HttpTransport for ScriptedHttp {
+        async fn send(&self, _: HttpRequest) -> ServiceResult<HttpResponse> {
+            unreachable!()
+        }
+        async fn raw(&self, request: HttpRequest) -> ServiceResult<RawHttpResponse> {
+            if request.method == "GET" {
+                self.get_count.fetch_add(1, Ordering::SeqCst);
+                let body = json!({
+                    "cedar_ember": {
+                        "eligible": true,
+                        "next_grant_id": "grant-1",
+                        "grants": [{"id":"grant-1","resets_left":2,"usable_now":true,"type":"session"}]
+                    }
+                })
+                .to_string()
+                .into_bytes();
+                return Ok(RawHttpResponse {
+                    status: 200,
+                    content_type: Some("application/json".into()),
+                    body: Sensitive::new(body),
+                });
+            }
+            let body: Value =
+                serde_json::from_str(request.body.as_ref().unwrap().expose()).unwrap();
+            self.post_keys
+                .lock()
+                .await
+                .push(body["request_id"].as_str().unwrap().to_owned());
+            let reply = self
+                .post_replies
+                .lock()
+                .await
+                .pop_front()
+                .unwrap_or_else(|| json!({"result":"reset"}));
+            Ok(RawHttpResponse {
+                status: 200,
+                content_type: Some("application/json".into()),
+                body: Sensitive::new(reply.to_string().into_bytes()),
+            })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let claude_home = tmp.path().join(".claude");
+    std::fs::create_dir_all(&claude_home).unwrap();
+    std::fs::write(
+        claude_home.join(".credentials.json"),
+        json!({"claudeAiOauth":{"accessToken":"tok"}}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join(".claude.json"),
+        json!({"oauthAccount":{"organizationUuid":"org-1","emailAddress":"me@example.com"}})
+            .to_string(),
+    )
+    .unwrap();
+
+    let clock = Arc::new(TickClock(
+        AtomicI64::new(1_800_000_000_000),
+        AtomicBool::new(false),
+    ));
+    let probe = Arc::new(StubProbe {
+        codex_keys: Mutex::new(vec![]),
+        fail_codex: AtomicBool::new(true),
+    });
+    let http = Arc::new(ScriptedHttp {
+        post_keys: Mutex::new(vec![]),
+        post_replies: Mutex::new(
+            vec![
+                json!({"result":"reset"}),
+                json!({"result":"cooldown"}),
+                json!({"result":"unavailable"}),
+                json!({"result":"reset"}),
+            ]
+            .into(),
+        ),
+        get_count: AtomicUsize::new(0),
+    });
+    let manifest = Arc::new(Manifest::bundled().unwrap());
+    let ctx = NativeProviderContext {
+        environment: Environment::default(),
+        home: tmp.path().to_path_buf(),
+        cwd: tmp.path().to_path_buf(),
+        platform: Platform::Linux,
+        managed_mcp: false,
+        server_version: "0.0.1".into(),
+    };
+
+    // 1. Finding 6 (cold-start deadlock): calling consume_reset_credit with machine == None
+    //    must complete promptly without self-deadlocking.
+    let claude_spec = Arc::new(InstanceSpec {
+        instance_id: "claude-cold".into(),
+        driver: "claudeAgent".into(),
+        display_name: Some("Claude".into()),
+        accent_color: None,
+        enabled: true,
+        config: json!({}),
+        variables: vec![],
+    });
+    let coordinator = Arc::new(ResetCreditCoordinator::default());
+    let claude = NativeProvider::new(
+        claude_spec,
+        ctx.clone(),
+        probe.clone(),
+        Arc::new(StubExec),
+        clock.clone(),
+        manifest.clone(),
+    )
+    .with_reset_client(Arc::new(ClaudeResetClient {
+        http: http.clone(),
+        clock: clock.clone(),
+        platform: Platform::Linux,
+    }))
+    .with_reset_coordinator(coordinator);
+
+    let cold = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        claude.consume_reset_credit(None),
+    )
+    .await
+    .expect("cold-start Claude redemption must not deadlock")
+    .unwrap();
+    assert_eq!(cold, Outcome::Reset);
+
+    // 2. N03 (Claude settled vs unsettled wiring):
+    //    - CoolingDown is settled -> next request gets a NEW request_id.
+    //    - Unconfirmed is unsettled -> next request reuses the SAME request_id.
+    let err_cool = claude
+        .consume_reset_credit(Some("grant-1"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err_cool,
+        ResetCreditFailure::Claude(ClaudeResetError::CoolingDown)
+    );
+    let err_unconf = claude
+        .consume_reset_credit(Some("grant-1"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err_unconf,
+        ResetCreditFailure::Claude(ClaudeResetError::Unconfirmed)
+    );
+
+    // 3. N24 (fresh-read confirmation): freeze clock and take a baseline snapshot so checked_at
+    //    does not advance on the post-reset refresh -> must return ClaudeRefreshFailed.
+    clock.1.store(true, Ordering::SeqCst);
+    claude.invalidate_usage_cache().await.unwrap();
+    claude.snapshot(None, true).await.unwrap();
+    let err_refresh = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        claude.consume_reset_credit(Some("grant-1")),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(err_refresh, ResetCreditFailure::ClaudeRefreshFailed);
+
+    let keys = http.post_keys.lock().await;
+    assert_eq!(keys.len(), 4);
+    assert_ne!(keys[0], keys[1], "Ok must clear key");
+    assert_ne!(keys[1], keys[2], "settled CoolingDown must clear key (N03)");
+    assert_eq!(keys[2], keys[3], "unsettled Unconfirmed must reuse key");
+
+    // 4. N13b (disabled NativeProvider refuses without HTTP calls).
+    let disabled_spec = Arc::new(InstanceSpec {
+        instance_id: "claude-off".into(),
+        driver: "claudeAgent".into(),
+        display_name: Some("Claude Off".into()),
+        accent_color: None,
+        enabled: false,
+        config: json!({}),
+        variables: vec![],
+    });
+    let disabled = NativeProvider::new(
+        disabled_spec,
+        ctx.clone(),
+        probe.clone(),
+        Arc::new(StubExec),
+        clock.clone(),
+        manifest.clone(),
+    )
+    .with_reset_client(Arc::new(ClaudeResetClient {
+        http: http.clone(),
+        clock: clock.clone(),
+        platform: Platform::Linux,
+    }))
+    .with_reset_coordinator(Arc::new(ResetCreditCoordinator::default()));
+    assert_eq!(
+        disabled.consume_reset_credit(None).await.unwrap_err(),
+        ResetCreditFailure::Disabled
+    );
+
+    // 5. N04 (Codex unsettled failure retains idempotency key across retries).
+    clock.1.store(false, Ordering::SeqCst);
+    let codex_spec = Arc::new(InstanceSpec {
+        instance_id: "codex-a".into(),
+        driver: "codex".into(),
+        display_name: Some("Codex".into()),
+        accent_color: None,
+        enabled: true,
+        config: json!({}),
+        variables: vec![],
+    });
+    let codex = NativeProvider::new(
+        codex_spec,
+        ctx,
+        probe.clone(),
+        Arc::new(StubExec),
+        clock,
+        manifest,
+    )
+    .with_reset_coordinator(Arc::new(ResetCreditCoordinator::default()));
+    assert_eq!(
+        codex.consume_reset_credit(None).await.unwrap_err(),
+        ResetCreditFailure::CodexFailed
+    );
+    probe.fail_codex.store(false, Ordering::SeqCst);
+    assert_eq!(
+        codex.consume_reset_credit(None).await.unwrap(),
+        Outcome::Reset
+    );
+    let codex_keys = probe.codex_keys.lock().await;
+    assert_eq!(codex_keys.len(), 2);
+    assert_eq!(
+        codex_keys[0], codex_keys[1],
+        "Codex failure must retain idempotency key (N04)"
+    );
+}
+
+#[tokio::test]
+async fn provider_service_refuses_disabled_cached_instance_and_publishes_on_ok_and_refresh_failure()
+{
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use t3_contracts::{
+        provider_instance::ProviderInstanceId,
+        provider_usage_limits::{
+            ProviderConsumeResetCreditInput, ProviderInstanceConsumeResetCreditInput,
+        },
+        server::ServerProvider,
+    };
+    use t3_provider::{
+        auth::AuthService,
+        catalog::Manifest,
+        maintenance::MaintenanceAction,
+        service::{
+            CatalogRefresh, MaintenanceExecutor, ProviderInstanceService, ProviderService,
+            ResetCreditFailure,
+        },
+    };
+
+    struct NoopCatalog;
+    #[async_trait]
+    impl CatalogRefresh for NoopCatalog {
+        async fn refresh(&self) -> ServiceResult<()> {
+            Ok(())
+        }
+    }
+    struct NoopExecutor;
+    #[async_trait]
+    impl MaintenanceExecutor for NoopExecutor {
+        async fn execute(&self, _: MaintenanceAction) -> ServiceResult<()> {
+            Ok(())
+        }
+    }
+
+    struct MockInstance {
+        id: ProviderInstanceId,
+        snapshot: Mutex<ServerProvider>,
+        consume_calls: AtomicUsize,
+        fail_refresh: AtomicBool,
+    }
+    #[async_trait]
+    impl ProviderInstanceService for MockInstance {
+        fn instance_id(&self) -> &ProviderInstanceId {
+            &self.id
+        }
+        async fn current_snapshot(&self) -> Option<ServerProvider> {
+            Some(self.snapshot.lock().await.clone())
+        }
+        async fn snapshot(&self, _: Option<&str>, _: bool) -> ServiceResult<ServerProvider> {
+            Ok(self.snapshot.lock().await.clone())
+        }
+        async fn consume_reset_credit(
+            &self,
+            _: Option<&str>,
+        ) -> Result<Outcome, ResetCreditFailure> {
+            self.consume_calls.fetch_add(1, Ordering::SeqCst);
+            let mut snap = self.snapshot.lock().await;
+            snap.usage_limits = Some(Some(
+                serde_json::from_value(json!({
+                    "checkedAt": format!("2026-06-20T00:00:0{}Z", self.consume_calls.load(Ordering::SeqCst)),
+                    "windows": [{"id":"five_hour","kind":"session","label":"Session","usedPercent":0}],
+                    "resetCredits": null
+                }))
+                .unwrap(),
+            ));
+            if self.fail_refresh.load(Ordering::SeqCst) {
+                Err(ResetCreditFailure::ClaudeRefreshFailed)
+            } else {
+                Ok(Outcome::Reset)
+            }
+        }
+    }
+
+    let make_snapshot = |id: &str, enabled: bool| -> ServerProvider {
+        serde_json::from_value(json!({
+            "instanceId": id,
+            "driver": "claudeAgent",
+            "enabled": enabled,
+            "installed": true,
+            "version": "2.1.301",
+            "status": "ready",
+            "auth": {"status": "authenticated"},
+            "checkedAt": "2026-06-20T00:00:00Z",
+            "models": [],
+            "skills": [],
+            "slashCommands": [],
+            "usageLimits": {
+                "checkedAt": "2026-06-20T00:00:00Z",
+                "windows": [{"id":"five_hour","kind":"session","label":"Session","usedPercent":100}],
+                "resetCredits": {"availableCount": 1, "nextCreditId": "grant-1"}
+            }
+        }))
+        .unwrap()
+    };
+
+    let service = ProviderService::new(
+        Arc::new(AuthService::default()),
+        Arc::new(NoopExecutor),
+        Arc::new(NoopCatalog),
+        Arc::new(Clock),
+        Arc::new(Manifest::bundled().unwrap()),
+        "0.1.0".into(),
+    );
+    let mut updates = service.subscribe();
+
+    // N13a: disabled cached instance is refused by ProviderService without invoking instance.
+    let disabled = Arc::new(MockInstance {
+        id: ProviderInstanceId("claude-disabled".into()),
+        snapshot: Mutex::new(make_snapshot("claude-disabled", false)),
+        consume_calls: AtomicUsize::new(0),
+        fail_refresh: AtomicBool::new(false),
+    });
+    service.register(disabled.clone()).await;
+    let err = service
+        .consume_reset_credit(
+            ProviderConsumeResetCreditInput::ProviderInstanceConsumeResetCreditInput(
+                ProviderInstanceConsumeResetCreditInput {
+                    instance_id: ProviderInstanceId("claude-disabled".into()),
+                    credit_id: None,
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("disabled"));
+    assert_eq!(disabled.consume_calls.load(Ordering::SeqCst), 0);
+
+    // N16b + Finding 4: non-ManagedProvider instance (subscribe_snapshots() == None) publishes
+    // via ProviderService on BOTH Ok(Reset) and Err(ClaudeRefreshFailed).
+    let live = Arc::new(MockInstance {
+        id: ProviderInstanceId("claude-live".into()),
+        snapshot: Mutex::new(make_snapshot("claude-live", true)),
+        consume_calls: AtomicUsize::new(0),
+        fail_refresh: AtomicBool::new(false),
+    });
+    service.register(live.clone()).await;
+    let _ = updates.borrow_and_update();
+
+    let res = service
+        .consume_reset_credit(
+            ProviderConsumeResetCreditInput::ProviderInstanceConsumeResetCreditInput(
+                ProviderInstanceConsumeResetCreditInput {
+                    instance_id: ProviderInstanceId("claude-live".into()),
+                    credit_id: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.outcome, Outcome::Reset);
+    assert!(
+        updates.has_changed().unwrap(),
+        "ProviderService must publish updated snapshot on Ok (N16b)"
+    );
+    let _ = updates.borrow_and_update();
+
+    live.fail_refresh.store(true, Ordering::SeqCst);
+    let err = service
+        .consume_reset_credit(
+            ProviderConsumeResetCreditInput::ProviderInstanceConsumeResetCreditInput(
+                ProviderInstanceConsumeResetCreditInput {
+                    instance_id: ProviderInstanceId("claude-live".into()),
+                    credit_id: None,
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("could not confirm"));
+    assert!(
+        updates.has_changed().unwrap(),
+        "ProviderService must also publish updated snapshot on ClaudeRefreshFailed (Finding 4)"
+    );
 }

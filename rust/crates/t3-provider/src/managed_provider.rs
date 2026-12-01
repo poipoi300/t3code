@@ -671,14 +671,26 @@ impl ProviderInstanceService for ManagedProvider {
         t3_contracts::provider_usage_limits::ProviderConsumeResetCreditOutcome,
         crate::service::ResetCreditFailure,
     > {
-        let outcome = self.core.source.consume_reset_credit(credit).await?;
-        if let Some(snapshot) = self.core.source.current_snapshot().await {
-            let generation = self.core.generation().await;
-            let _ = self
-                .core
-                .publish_snapshot(generation, snapshot, false)
-                .await;
-        }
-        Ok(outcome)
+        let core = self.core.clone();
+        let credit = credit.map(str::to_owned);
+        // Spawn a detached task so cancelling or dropping the caller RPC never interrupts
+        // snapshot publication once the redemption completes.
+        let handle = tokio::spawn(async move {
+            let result = core.source.consume_reset_credit(credit.as_deref()).await;
+            let should_publish = matches!(
+                result,
+                Ok(_)
+                    | Err(crate::service::ResetCreditFailure::ClaudeRefreshFailed
+                        | crate::service::ResetCreditFailure::CodexRefreshFailed)
+            );
+            if should_publish && let Some(snapshot) = core.source.current_snapshot().await {
+                let generation = core.generation().await;
+                let _ = core.publish_snapshot(generation, snapshot, false).await;
+            }
+            result
+        });
+        handle
+            .await
+            .unwrap_or(Err(crate::service::ResetCreditFailure::Aborted))
     }
 }

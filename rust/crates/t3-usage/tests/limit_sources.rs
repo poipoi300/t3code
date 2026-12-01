@@ -241,7 +241,19 @@ impl LimitSourceProbe for Probe {
             if url.contains("fail") {
                 return Err(Error::Probe("The hub answered with HTTP 502.".into()));
             }
-            Ok(vec![serde_json::from_value(json!({"id":"account-1","driver":"codex","email":"test@example.invalid","usageLimits":{"checkedAt":AT,"windows":[]}})).unwrap()])
+            Ok(vec![
+                serde_json::from_value(json!({
+                    "id": "account-1",
+                    "driver": "codex",
+                    "email": "test@example.invalid",
+                    "usageLimits": {
+                        "checkedAt": AT,
+                        "windows": [],
+                        "resetCredits": { "availableCount": 1, "nextCreditId": "credit-1" }
+                    }
+                }))
+                .unwrap(),
+            ])
         })
     }
     fn consume<'a>(
@@ -480,7 +492,11 @@ async fn concurrent_redemptions_for_same_account_spend_at_most_one_credit() {
                     serde_json::from_value(json!({
                         "id": "acct-a",
                         "driver": "codex",
-                        "usageLimits": { "checkedAt": AT, "windows": [] }
+                        "usageLimits": {
+                            "checkedAt": AT,
+                            "windows": [],
+                            "resetCredits": { "availableCount": 1, "nextCreditId": "credit-1" }
+                        }
                     }))
                     .unwrap(),
                 ])
@@ -533,4 +549,279 @@ async fn concurrent_redemptions_for_same_account_spend_at_most_one_credit() {
     assert_eq!(json!(r1.unwrap().unwrap())["outcome"], "reset");
     assert_eq!(json!(r2.unwrap().unwrap())["outcome"], "alreadyRedeemed");
     assert_eq!(probe.consumes.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn cancelled_hub_leader_keeps_detached_task_and_waiter_never_redeems_twice() {
+    struct GatedProbe {
+        consumes: AtomicUsize,
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+    impl LimitSourceProbe for GatedProbe {
+        fn accounts<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+        ) -> ProbeFuture<'a, Vec<UsageLimitSourceAccount>> {
+            Box::pin(async {
+                Ok(vec![
+                    serde_json::from_value(json!({
+                        "id": "acct-a",
+                        "driver": "codex",
+                        "usageLimits": {
+                            "checkedAt": AT,
+                            "windows": [],
+                            "resetCredits": { "availableCount": 1, "nextCreditId": "credit-1" }
+                        }
+                    }))
+                    .unwrap(),
+                ])
+            })
+        }
+        fn consume<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+        ) -> ProbeFuture<'a, ProviderConsumeResetCreditResult> {
+            Box::pin(async {
+                self.consumes.fetch_add(1, Ordering::SeqCst);
+                self.started.notify_one();
+                self.release.notified().await;
+                Ok(serde_json::from_value(json!({"outcome":"reset"})).unwrap())
+            })
+        }
+    }
+    let probe = Arc::new(GatedProbe {
+        consumes: AtomicUsize::new(0),
+        started: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let sources = Arc::new(UsageLimitSources::new(probe.clone()));
+    let cfg = config("hub-a", "https://hub-a.invalid");
+    sources
+        .refresh(std::slice::from_ref(&cfg), AT)
+        .await
+        .unwrap();
+
+    let first = tokio::spawn({
+        let sources = sources.clone();
+        let cfg = cfg.clone();
+        async move {
+            sources
+                .consume_reset_credit(&[cfg], "hub-a", "acct-a", "credit-1", AT)
+                .await
+        }
+    });
+    probe.started.notified().await;
+
+    let second = tokio::spawn({
+        let sources = sources.clone();
+        let cfg = cfg.clone();
+        async move {
+            sources
+                .consume_reset_credit(&[cfg], "hub-a", "acct-a", "credit-1", AT)
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert_eq!(probe.consumes.load(Ordering::SeqCst), 1);
+
+    probe.release.notify_one();
+    assert_eq!(
+        json!(second.await.unwrap().unwrap())["outcome"],
+        "alreadyRedeemed"
+    );
+    assert_eq!(probe.consumes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn refuses_unknown_credit_id_and_queues_distinct_credits_sequentially() {
+    struct MultiCreditProbe {
+        consumed: std::sync::Mutex<Vec<String>>,
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+    impl LimitSourceProbe for MultiCreditProbe {
+        fn accounts<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+        ) -> ProbeFuture<'a, Vec<UsageLimitSourceAccount>> {
+            Box::pin(async {
+                Ok(vec![
+                    serde_json::from_value(json!({
+                        "id": "acct-a",
+                        "driver": "claudeAgent",
+                        "usageLimits": {
+                            "checkedAt": AT,
+                            "windows": [],
+                            "resetCredits": {
+                                "availableCount": 2,
+                                "nextCreditId": "credit-session",
+                                "options": [
+                                    {"creditId": "credit-session", "label": "5-hour", "description": "d", "availableCount": 1},
+                                    {"creditId": "credit-weekly", "label": "Weekly", "description": "d", "availableCount": 1}
+                                ]
+                            }
+                        }
+                    }))
+                    .unwrap(),
+                ])
+            })
+        }
+        fn consume<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+            credit_id: &'a str,
+        ) -> ProbeFuture<'a, ProviderConsumeResetCreditResult> {
+            let credit = credit_id.to_owned();
+            Box::pin(async move {
+                self.consumed.lock().unwrap().push(credit.clone());
+                if credit == "credit-session" {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(serde_json::from_value(json!({"outcome":"reset"})).unwrap())
+            })
+        }
+    }
+    let probe = Arc::new(MultiCreditProbe {
+        consumed: std::sync::Mutex::new(vec![]),
+        started: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let sources = Arc::new(UsageLimitSources::new(probe.clone()));
+    let cfg = config("hub-a", "https://hub-a.invalid");
+    sources
+        .refresh(std::slice::from_ref(&cfg), AT)
+        .await
+        .unwrap();
+
+    // Unknown/hostile credit IDs are refused without calling probe.consume.
+    for bogus in ["not-a-real-credit", "../../x"] {
+        let err = sources
+            .consume_reset_credit(std::slice::from_ref(&cfg), "hub-a", "acct-a", bogus, AT)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Probe(ref msg) if msg.contains("not available")));
+    }
+    assert!(probe.consumed.lock().unwrap().is_empty());
+
+    // Two distinct valid credit IDs on the same account run sequentially and both succeed.
+    let first = tokio::spawn({
+        let sources = sources.clone();
+        let cfg = cfg.clone();
+        async move {
+            sources
+                .consume_reset_credit(&[cfg], "hub-a", "acct-a", "credit-session", AT)
+                .await
+        }
+    });
+    probe.started.notified().await;
+    let second = tokio::spawn({
+        let sources = sources.clone();
+        let cfg = cfg.clone();
+        async move {
+            sources
+                .consume_reset_credit(&[cfg], "hub-a", "acct-a", "credit-weekly", AT)
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert_eq!(*probe.consumed.lock().unwrap(), vec!["credit-session"]);
+    probe.release.notify_one();
+
+    let (r1, r2) = tokio::join!(first, second);
+    assert_eq!(json!(r1.unwrap().unwrap())["outcome"], "reset");
+    assert_eq!(json!(r2.unwrap().unwrap())["outcome"], "reset");
+    assert_eq!(
+        *probe.consumed.lock().unwrap(),
+        vec!["credit-session", "credit-weekly"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_cooldown_clear_past_15s_still_reports_reset_and_publishes_snapshot() {
+    struct SlowCooldownProbe {
+        reads: AtomicUsize,
+    }
+    impl LimitSourceProbe for SlowCooldownProbe {
+        fn accounts<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+        ) -> ProbeFuture<'a, Vec<UsageLimitSourceAccount>> {
+            Box::pin(async {
+                let n = self.reads.fetch_add(1, Ordering::SeqCst);
+                let credits = if n == 0 {
+                    json!({ "availableCount": 1, "nextCreditId": "credit-slow" })
+                } else {
+                    json!(null)
+                };
+                Ok(vec![
+                    serde_json::from_value(json!({
+                        "id": "acct-a",
+                        "driver": "claudeAgent",
+                        "usageLimits": {
+                            "checkedAt": AT,
+                            "windows": [],
+                            "resetCredits": credits
+                        }
+                    }))
+                    .unwrap(),
+                ])
+            })
+        }
+        fn consume<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+        ) -> ProbeFuture<'a, ProviderConsumeResetCreditResult> {
+            Box::pin(async {
+                // Simulates auth-files + redeem + a reset-quota call hitting hub.rs's 15s timeout.
+                tokio::time::sleep(std::time::Duration::from_secs(18)).await;
+                Ok(serde_json::from_value(json!({
+                    "outcome": "reset",
+                    "warning": "Reset applied, but the hub cooldown could not be cleared."
+                }))
+                .unwrap())
+            })
+        }
+    }
+    let probe = Arc::new(SlowCooldownProbe {
+        reads: AtomicUsize::new(0),
+    });
+    let sources = UsageLimitSources::new(probe.clone());
+    let cfg = config("hub-a", "https://hub-a.invalid");
+    sources
+        .refresh(std::slice::from_ref(&cfg), AT)
+        .await
+        .unwrap();
+    let result = sources
+        .consume_reset_credit(&[cfg], "hub-a", "acct-a", "credit-slow", AT)
+        .await
+        .unwrap();
+    let v = json!(result);
+    assert_eq!(v["outcome"], "reset");
+    assert!(v["warning"].as_str().is_some());
+    // Snapshot was refreshed and published after the slow cooldown clear.
+    assert_eq!(probe.reads.load(Ordering::SeqCst), 2);
+    assert!(
+        sources.current()[0].accounts[0]
+            .usage_limits
+            .reset_credits
+            .as_ref()
+            .and_then(Option::as_ref)
+            .is_none()
+    );
 }

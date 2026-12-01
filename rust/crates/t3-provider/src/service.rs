@@ -47,6 +47,8 @@ pub enum ResetCreditFailure {
     ClaudeRefreshFailed,
     #[error("The reset was applied, but Codex could not confirm the new limits. Refresh to check.")]
     CodexRefreshFailed,
+    #[error("Could not confirm the reset. Refresh to check.")]
+    Aborted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -306,7 +308,7 @@ impl ProviderService {
                         detail: ResetCreditFailure::Disabled.to_string(),
                     });
                 }
-                let outcome = instance
+                let result = instance
                     .consume_reset_credit(
                         input
                             .credit_id
@@ -314,16 +316,21 @@ impl ProviderService {
                             .and_then(Option::as_ref)
                             .map(|s| s.0.as_str()),
                     )
-                    .await
-                    .map_err(|error| ConsumeResetCreditError::Instance {
-                        instance_id: input.instance_id.clone(),
-                        detail: error.to_string(),
-                    })?;
-                if let Some(snapshot) = instance.current_snapshot().await
+                    .await;
+                if matches!(
+                    result,
+                    Ok(_)
+                        | Err(ResetCreditFailure::ClaudeRefreshFailed
+                            | ResetCreditFailure::CodexRefreshFailed)
+                ) && let Some(snapshot) = instance.current_snapshot().await
                     && self.store_snapshot(&instance, snapshot).await
                 {
                     self.publish();
                 }
+                let outcome = result.map_err(|error| ConsumeResetCreditError::Instance {
+                    instance_id: input.instance_id.clone(),
+                    detail: error.to_string(),
+                })?;
                 Ok(ProviderConsumeResetCreditResult {
                     outcome,
                     warning: None,

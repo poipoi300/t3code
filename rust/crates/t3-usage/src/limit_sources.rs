@@ -31,7 +31,14 @@ impl SourceConfig {
     }
 }
 const HUB_CEILING: std::time::Duration = std::time::Duration::from_secs(15);
+/// Hub redemption runs up to three bounded management calls (`auth-files`, `api-call`, and the
+/// best-effort `reset-quota` cooldown clear, each bounded to 15s by the hub client). Give the
+/// outer safety ceiling room for all three so a stalled `reset-quota` hits its own 15s timeout
+/// and still reports `reset` with its cooldown warning instead of failing the redemption.
+const HUB_CONSUME_CEILING: std::time::Duration = std::time::Duration::from_secs(60);
 const STALLED: &str = "The hub did not answer within 15 seconds.";
+const CONSUME_STALLED: &str = "The hub did not answer in time to confirm the reset.";
+const ABORTED: &str = "Could not confirm the hub reset. Refresh to check.";
 /// The `UsageLimitSourceError` detail a probe failure carries. A probe's `Error::Probe` text is
 /// published to clients, so it must be client-safe (the hub client's fixed texts are).
 fn detail(error: Error) -> String {
@@ -41,13 +48,13 @@ fn detail(error: Error) -> String {
     }
 }
 
+type InFlightKey = (String, String, String);
 type InFlightResult = Result<ProviderConsumeResetCreditResult, String>;
-type InFlightMap =
-    Arc<StdMutex<BTreeMap<(String, String), watch::Receiver<Option<InFlightResult>>>>>;
+type InFlightMap = Arc<StdMutex<BTreeMap<InFlightKey, watch::Receiver<Option<InFlightResult>>>>>;
 
 struct InFlightGuard {
     map: InFlightMap,
-    key: (String, String),
+    key: InFlightKey,
     tx: Option<watch::Sender<Option<InFlightResult>>>,
 }
 impl InFlightGuard {
@@ -74,11 +81,12 @@ impl Drop for InFlightGuard {
     }
 }
 
+#[derive(Clone)]
 pub struct UsageLimitSources {
     probe: Arc<dyn LimitSourceProbe>,
-    lock: Mutex<()>,
+    lock: Arc<Mutex<()>>,
     in_flight: InFlightMap,
-    snapshots: watch::Sender<Vec<UsageLimitSourceSnapshot>>,
+    snapshots: Arc<watch::Sender<Vec<UsageLimitSourceSnapshot>>>,
 }
 pub fn hub_pool_reset_at(
     sources: &[UsageLimitSourceSnapshot],
@@ -144,9 +152,9 @@ impl UsageLimitSources {
         let (snapshots, _) = watch::channel(vec![]);
         Self {
             probe,
-            lock: Mutex::new(()),
+            lock: Arc::new(Mutex::new(())),
             in_flight: Arc::new(StdMutex::new(BTreeMap::new())),
-            snapshots,
+            snapshots: Arc::new(snapshots),
         }
     }
     pub fn current(&self) -> Vec<UsageLimitSourceSnapshot> {
@@ -224,100 +232,7 @@ impl UsageLimitSources {
         self.publish(snapshots);
         Ok(())
     }
-    pub async fn consume_reset_credit(
-        &self,
-        configs: &[SourceConfig],
-        source_id: &str,
-        account_id: &str,
-        credit_id: &str,
-        checked_at: &str,
-    ) -> Result<ProviderConsumeResetCreditResult, Error> {
-        let key = (source_id.to_owned(), account_id.to_owned());
-        let guard = loop {
-            let existing = {
-                let mut map = self
-                    .in_flight
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(rx) = map.get(&key) {
-                    Some(rx.clone())
-                } else {
-                    let (tx, rx) = watch::channel(None);
-                    map.insert(key.clone(), rx);
-                    drop(map);
-                    break InFlightGuard {
-                        map: self.in_flight.clone(),
-                        key,
-                        tx: Some(tx),
-                    };
-                }
-            };
-            if let Some(mut rx) = existing
-                && let Ok(value) = rx.wait_for(Option::is_some).await
-                && let Some(result) = value.clone()
-            {
-                return match result {
-                    Ok(mut ok) => {
-                        if ok.outcome == ProviderConsumeResetCreditOutcome::Reset {
-                            ok.outcome = ProviderConsumeResetCreditOutcome::AlreadyRedeemed;
-                        }
-                        Ok(ok)
-                    }
-                    Err(detail) => Err(Error::Probe(detail)),
-                };
-            }
-        };
-        let result = self
-            .consume_reset_credit_leader(configs, source_id, account_id, credit_id, checked_at)
-            .await;
-        guard.finish(result.as_ref().cloned().map_err(|error| match error {
-            Error::Probe(detail) => detail.clone(),
-            _ => "The hub management request failed.".into(),
-        }));
-        result
-    }
-    async fn consume_reset_credit_leader(
-        &self,
-        configs: &[SourceConfig],
-        source_id: &str,
-        account_id: &str,
-        credit_id: &str,
-        checked_at: &str,
-    ) -> Result<ProviderConsumeResetCreditResult, Error> {
-        let _guard = self.lock.lock().await;
-        let config = configs
-            .iter()
-            .find(|c| c.id == source_id && c.enabled)
-            .ok_or_else(|| Error::Probe("The usage limit source is missing or disabled.".into()))?;
-        if config.management_key.is_empty() {
-            return Err(Error::Probe(config.missing_key().into()));
-        }
-        // Refuse a credit id known to belong to another account or source.
-        let current_snapshots = self.current();
-        let owned_by_target = current_snapshots
-            .iter()
-            .filter(|s| s.id.0 == source_id)
-            .flat_map(|s| s.accounts.iter())
-            .any(|a| a.id.0 == account_id && account_has_credit(a, credit_id));
-        let owned_by_other = current_snapshots.iter().any(|s| {
-            s.accounts.iter().any(|a| {
-                (s.id.0 != source_id || a.id.0 != account_id) && account_has_credit(a, credit_id)
-            })
-        });
-        if owned_by_other && !owned_by_target {
-            return Err(Error::Probe(
-                "That reset credit does not belong to this account.".into(),
-            ));
-        }
-        let result = tokio::time::timeout(
-            HUB_CEILING,
-            self.probe
-                .consume(&config.url, &config.management_key, account_id, credit_id),
-        )
-        .await
-        .map_err(|_| Error::Probe(STALLED.into()))?
-        .map_err(|error| Error::Probe(detail(error)))?;
-        let snapshot = self.read_source(config, checked_at).await?;
+    fn publish_source(&self, source_id: &str, snapshot: UsageLimitSourceSnapshot) {
         let current = self.current();
         let mut replaced = false;
         let mut next: Vec<_> = current
@@ -335,6 +250,139 @@ impl UsageLimitSources {
             next.push(snapshot);
         }
         self.publish(next);
+    }
+    pub async fn consume_reset_credit(
+        &self,
+        configs: &[SourceConfig],
+        source_id: &str,
+        account_id: &str,
+        credit_id: &str,
+        checked_at: &str,
+    ) -> Result<ProviderConsumeResetCreditResult, Error> {
+        let key = (
+            source_id.to_owned(),
+            account_id.to_owned(),
+            credit_id.to_owned(),
+        );
+        let (is_leader, mut rx) = {
+            let mut map = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(rx) = map.get(&key) {
+                (false, rx.clone())
+            } else {
+                let (tx, rx) = watch::channel(None);
+                map.insert(key.clone(), rx.clone());
+                let guard = InFlightGuard {
+                    map: self.in_flight.clone(),
+                    key,
+                    tx: Some(tx),
+                };
+                let task_self = self.clone();
+                let task_configs = configs.to_vec();
+                let task_source_id = source_id.to_owned();
+                let task_account_id = account_id.to_owned();
+                let task_credit_id = credit_id.to_owned();
+                let task_checked_at = checked_at.to_owned();
+                // Spawn a detached server-owned task so dropping or cancelling the caller future
+                // never aborts an in-flight hub redemption or lets a waiter send a duplicate POST.
+                tokio::spawn(async move {
+                    let result = task_self
+                        .consume_reset_credit_leader(
+                            &task_configs,
+                            &task_source_id,
+                            &task_account_id,
+                            &task_credit_id,
+                            &task_checked_at,
+                        )
+                        .await;
+                    guard.finish(result.as_ref().cloned().map_err(|error| match error {
+                        Error::Probe(detail) => detail.clone(),
+                        _ => "The hub management request failed.".into(),
+                    }));
+                });
+                (true, rx)
+            }
+        };
+        let Ok(value) = rx.wait_for(Option::is_some).await else {
+            return Err(Error::Probe(ABORTED.into()));
+        };
+        match value.clone() {
+            Some(Ok(mut ok)) => {
+                if !is_leader && ok.outcome == ProviderConsumeResetCreditOutcome::Reset {
+                    ok.outcome = ProviderConsumeResetCreditOutcome::AlreadyRedeemed;
+                }
+                Ok(ok)
+            }
+            Some(Err(detail)) => Err(Error::Probe(detail)),
+            None => Err(Error::Probe(ABORTED.into())),
+        }
+    }
+    async fn consume_reset_credit_leader(
+        &self,
+        configs: &[SourceConfig],
+        source_id: &str,
+        account_id: &str,
+        credit_id: &str,
+        checked_at: &str,
+    ) -> Result<ProviderConsumeResetCreditResult, Error> {
+        let _guard = self.lock.lock().await;
+        let config = configs
+            .iter()
+            .find(|c| c.id == source_id && c.enabled)
+            .ok_or_else(|| Error::Probe("The usage limit source is missing or disabled.".into()))?;
+        if config.management_key.is_empty() {
+            return Err(Error::Probe(config.missing_key().into()));
+        }
+        // Verify that the requested credit is actually advertised on this source and account
+        // before sending any upstream redemption request.
+        let mut current_snapshots = self.current();
+        let has_clean_source = current_snapshots
+            .iter()
+            .any(|s| s.id.0 == source_id && s.error.as_ref().and_then(Option::as_ref).is_none());
+        if !has_clean_source {
+            let fetched = self.read_source(config, checked_at).await?;
+            let fetch_error = fetched
+                .error
+                .as_ref()
+                .and_then(Option::as_ref)
+                .map(|e| e.0.clone());
+            self.publish_source(source_id, fetched);
+            if let Some(error) = fetch_error {
+                return Err(Error::Probe(error));
+            }
+            current_snapshots = self.current();
+        }
+        let owned_by_target = current_snapshots
+            .iter()
+            .filter(|s| s.id.0 == source_id)
+            .flat_map(|s| s.accounts.iter())
+            .any(|a| a.id.0 == account_id && account_has_credit(a, credit_id));
+        if !owned_by_target {
+            let owned_by_other = current_snapshots.iter().any(|s| {
+                s.accounts.iter().any(|a| {
+                    (s.id.0 != source_id || a.id.0 != account_id)
+                        && account_has_credit(a, credit_id)
+                })
+            });
+            let message = if owned_by_other {
+                "That reset credit does not belong to this account."
+            } else {
+                "That reset credit is not available on this account."
+            };
+            return Err(Error::Probe(message.into()));
+        }
+        let result = tokio::time::timeout(
+            HUB_CONSUME_CEILING,
+            self.probe
+                .consume(&config.url, &config.management_key, account_id, credit_id),
+        )
+        .await
+        .map_err(|_| Error::Probe(CONSUME_STALLED.into()))?
+        .map_err(|error| Error::Probe(detail(error)))?;
+        let snapshot = self.read_source(config, checked_at).await?;
+        self.publish_source(source_id, snapshot);
         Ok(result)
     }
 }
