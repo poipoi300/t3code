@@ -112,6 +112,7 @@ struct Harness {
     credential: String,
     runtime: Arc<OrchestrationRuntime>,
     guest: Arc<GuestAdapter>,
+    threads: Arc<Threads>,
     attachments: std::path::PathBuf,
     server: tokio::task::JoinHandle<()>,
     _root: tempfile::TempDir,
@@ -180,7 +181,7 @@ async fn harness(clock: t3_cloud::SharedClock) -> Harness {
         .await
         .unwrap();
     let guest = Arc::new(GuestAdapter::new(
-        GuestSharing::new(threads, Arc::new(secrets), clock),
+        GuestSharing::new(threads.clone(), Arc::new(secrets), clock),
         runtime.clone(),
         Some(local.config.paths.attachments()),
     ));
@@ -226,6 +227,7 @@ async fn harness(clock: t3_cloud::SharedClock) -> Harness {
         credential,
         runtime,
         guest,
+        threads,
         attachments,
         server,
         _root: root,
@@ -353,6 +355,27 @@ async fn redeem(h: &Harness) -> String {
         .next()
         .unwrap()
         .to_owned()
+}
+
+#[tokio::test]
+async fn a_thread_deleted_after_the_session_check_streams_nothing() {
+    let h = harness(Arc::new(t3_cloud::SystemClock)).await;
+    redeem(&h).await;
+    let thread = ThreadId("thread:shared".into());
+    let share = t3_contracts::base_schemas::GuestShareId(h.id.clone());
+    command(
+        &h.runtime,
+        json!({"type":"thread.delete","commandId":"delete","threadId":thread}),
+    )
+    .await;
+    // Deleting keeps the share on the record.
+    assert!(h.threads.read(&thread).await.unwrap().share.is_some());
+    // The stream's own read, as when the delete lands after `authorize`.
+    assert!(matches!(
+        h.threads.stream(&thread, &share).await.err(),
+        Some(Error::Guest(GuestFailure::Inactive))
+    ));
+    h.finish().await;
 }
 
 #[tokio::test]

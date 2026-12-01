@@ -462,33 +462,36 @@ fn visible_image(
     named: &str,
     parse: impl Fn(&str) -> Vec<String>,
 ) -> bool {
-    let replies = sent
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .find(|r| r.share == *share)
-        .map(|r| r.replies.clone())
-        .unwrap_or_default();
-    for reply in replies {
-        if reply
+    // Parsing is the slow part, so it runs on the replies' own handles, outside the lock.
+    let shows = |reply: &Reply| {
+        reply
             .sources
             .get_or_init(|| parse(&reply.text))
             .iter()
             .any(|source| source == named)
-        {
-            let records = sent
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if records
-                .iter()
-                .find(|r| r.share == *share)
-                .is_some_and(|r| r.replies.iter().any(|current| Arc::ptr_eq(current, &reply)))
-            {
-                return true;
-            }
-        }
-    }
-    false
+    };
+    let replies = |key: Option<&str>| {
+        sent.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|r| r.share == *share)
+            .map(|r| {
+                r.replies
+                    .iter()
+                    .filter(|reply| key.is_none_or(|key| reply.key == key))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    replies(None).iter().any(|reply| {
+        // The reply may have changed or gone while it was parsed, as one still streaming does:
+        // only what it says now counts, read once more.
+        shows(reply)
+            && replies(Some(&reply.key))
+                .first()
+                .is_some_and(|current| Arc::ptr_eq(current, reply) || shows(current))
+    })
 }
 struct UploadRollback<'a> {
     store: &'a dyn GuestUploadStore,
@@ -556,21 +559,27 @@ fn remember(sent: &SentReplies, share: &GuestShareId, item: &OrchestrationV2Turn
         };
         let key = format!("{}\0{}", thread.0, id.0);
         let text = &item.text;
-        let replacement =
-            (text.contains("![") || text.to_ascii_lowercase().contains("<img")).then(|| {
-                Arc::new(Reply {
-                    key: key.clone(),
-                    text: text.clone(),
-                    sources: OnceLock::new(),
-                })
-            });
+        let images = text.contains("![") || text.to_ascii_lowercase().contains("<img");
         let mut records = sent
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(reply) = replacement {
+        if images {
             let record = sent_record(&mut records, share);
+            // A reconnect or a history page sends a reply again: it keeps its parse, and a read
+            // in flight keeps its handle.
+            if record
+                .replies
+                .iter()
+                .any(|r| r.key == key && r.text == *text)
+            {
+                return;
+            }
             record.replies.retain(|r| r.key != key);
-            record.replies.push(reply);
+            record.replies.push(Arc::new(Reply {
+                key,
+                text: text.clone(),
+                sources: OnceLock::new(),
+            }));
         } else if let Some(record) = records.iter_mut().find(|r| &r.share == share) {
             record.replies.retain(|r| r.key != key);
         }
@@ -666,6 +675,11 @@ pub fn guest_share_view(
     thread: &OrchestrationV2AppThread,
     model: GuestThreadModel,
 ) -> Option<GuestShareView> {
+    // Deleting a thread leaves its share on the record, so the share alone does not say it is
+    // open. A snapshot can be read after the session check passed.
+    if thread.archived_at.is_some() || thread.deleted_at.is_some() {
+        return None;
+    }
     let share = thread.guest_share.as_ref()?.as_ref()?;
     Some(GuestShareView {
         share_id: share.id.clone(),
@@ -720,6 +734,61 @@ mod tests {
             "a reply edited during parsing no longer authorizes its old image"
         );
     }
+    fn assistant(text: &str) -> OrchestrationV2TurnItem {
+        let mut value = include_str!("../../../fixtures/samples/OrchestrationV2TurnItem.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|value| value["type"] == "assistant_message")
+            .unwrap();
+        value["text"] = text.into();
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn a_reply_sent_again_unchanged_keeps_its_handle_and_parse() {
+        let share = GuestShareId("share".into());
+        let sent: SentReplies = Arc::new(Mutex::new(VecDeque::new()));
+        let reply = || sent.lock().unwrap()[0].replies[0].clone();
+        remember(&sent, &share, &assistant("![x](/host.png)"));
+        let first = reply();
+        first.sources.set(vec!["/host.png".into()]).unwrap();
+        // A reconnect snapshot, a history page or a delta that changes no text.
+        remember(&sent, &share, &assistant("![x](/host.png)"));
+        assert!(Arc::ptr_eq(&first, &reply()));
+        assert!(reply().sources.get().is_some());
+        remember(&sent, &share, &assistant("![x](/host.png) more"));
+        assert_eq!(reply().text, "![x](/host.png) more");
+        assert_eq!(reply().sources.get(), None);
+        assert_eq!(sent.lock().unwrap()[0].replies.len(), 1);
+    }
+
+    #[test]
+    fn a_reply_that_streams_on_while_it_is_parsed_is_judged_by_what_it_says_now() {
+        let share = GuestShareId("share".into());
+        // What the next delta says, and whether the image is still shown.
+        for (next, shown) in [
+            ("![x](/host.png) and more words", true),
+            ("![x](/other.png)", false),
+            ("no image any more", false),
+        ] {
+            let sent: SentReplies = Arc::new(Mutex::new(VecDeque::new()));
+            remember(&sent, &share, &assistant("![x](/host.png)"));
+            let parses = std::cell::Cell::new(0);
+            let visible = visible_image(&sent, &share, "/host.png", |text| {
+                // The delta lands during the first parse.
+                if parses.replace(parses.get() + 1) == 0 {
+                    remember(&sent, &share, &assistant(next));
+                }
+                if text.contains("(/host.png)") {
+                    vec!["/host.png".into()]
+                } else {
+                    Vec::new()
+                }
+            });
+            assert_eq!(visible, shown, "{next}");
+        }
+    }
+
     #[test]
     fn completed_streams_release_cache_pins_and_closed_shares_are_evicted() {
         use futures_util::{FutureExt, StreamExt};
