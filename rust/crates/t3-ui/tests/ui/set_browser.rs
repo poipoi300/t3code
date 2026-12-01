@@ -35,6 +35,7 @@ const OPEN: &str = "preview.open";
 const LINK_URL: &str = "https://example.test/";
 const CHAT_LINK: &str = "role:link[Example link]";
 const CUSTOM_URL: &str = "https://old.example/?q=%s";
+const EDITED_URL: &str = "https://new.example/?q=%s";
 const UNKNOWN: &str = "Connection lost. The change may not have applied.";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -73,7 +74,7 @@ impl BrowserHost {
 #[derive(Clone, PartialEq, Props)]
 struct FixtureProps {
     host: usize,
-    hold_save: bool,
+    hold_report: bool,
     scenario: usize,
 }
 
@@ -84,7 +85,8 @@ fn settings_key() -> StorageKey {
 #[component]
 fn BrowserFixture(props: FixtureProps) -> impl IntoElement {
     theme::install(&theme::ThemeChoice::default());
-    provide_context(Navigator::new(Route::Settings(SettingsPage::Browser)));
+    let nav = Navigator::new(Route::Settings(SettingsPage::Browser));
+    provide_context(nav);
     let owner = Owner::current();
     let spawn_task: Spawner = Rc::new(move |future| {
         owner.run(|| {
@@ -147,7 +149,7 @@ fn BrowserFixture(props: FixtureProps) -> impl IntoElement {
         "canGoBack":false,"canGoForward":false,"runtime":"server","updatedAt":"2026-11-30T00:00:00Z"
     })));
     server.reply(REPORT, Ok(json!(null)));
-    let held = if props.hold_save {
+    let held = if props.hold_report {
         Some(server.defer_reply(REPORT))
     } else {
         server.reply(REPORT, Ok(json!(null)));
@@ -288,10 +290,11 @@ fn BrowserFixture(props: FixtureProps) -> impl IntoElement {
     on_key("ctrl+shift+r", move |_| {
         let _hold_reply = &held;
         assert_eq!(
-            server.calls(REPORT).last().expect("save request")["defaultProfileId"],
+            server.calls(REPORT).last().expect("profile report")["defaultProfileId"],
             "work",
-            "save reached the old socket",
+            "profile report reached the old socket",
         );
+        server.reply(REPORT, Ok(json!(null)));
         let reconnect = reconnect_client.reconnect(&environment);
         spawn(async move {
             reconnect.await.expect("reconnect browser environment");
@@ -333,18 +336,20 @@ fn BrowserFixture(props: FixtureProps) -> impl IntoElement {
                         }))
                         .into_element()
                 })
+            } else if let Route::Settings(page) = nav.top() {
+                untracked(|| shell::screen_for(page, &client))
             } else {
-                untracked(|| shell::screen_for(SettingsPage::Browser, &client))
+                text("Settings closed").into_element()
             }
         }));
     t3_ui::ui::toast::toast_provider(page, t3_ui::ui::toast::Position::TopRight)
 }
 
-fn start(host: BrowserHost, hold_save: bool) -> Headless {
-    start_scenario(host, hold_save, Scenario::Default)
+fn start(host: BrowserHost, hold_report: bool) -> Headless {
+    start_scenario(host, hold_report, Scenario::Default)
 }
 
-fn start_scenario(host: BrowserHost, hold_save: bool, scenario: Scenario) -> Headless {
+fn start_scenario(host: BrowserHost, hold_report: bool, scenario: Scenario) -> Headless {
     Headless::start(EngineConfig {
         ui_sets: t3_ui::registries(),
         viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
@@ -355,7 +360,7 @@ fn start_scenario(host: BrowserHost, hold_save: bool, scenario: Scenario) -> Hea
         },
         ..EngineConfig::new(Root::new::<BrowserFixture>(move || FixtureProps {
             host: host as usize,
-            hold_save,
+            hold_report,
             scenario: scenario as usize,
         }))
     })
@@ -414,7 +419,7 @@ fn default_profile_selection_reports_and_persists() {
     app.wait_for("text:Work profile").expect("chosen profile");
     app.press_key("ctrl+shift+i")
         .expect("reload from device storage");
-    app.wait_for("Saved profile work · search duckduckgo · reports 3 · address https://duckduckgo.com/?q=rust%20browser · custom URL “”")
+    app.wait_for("Saved profile work · search duckduckgo · reports 2 · address https://duckduckgo.com/?q=rust%20browser · custom URL “”")
         .expect("profile persisted and reached the server");
 }
 
@@ -465,24 +470,24 @@ fn status_follows_the_sessions_capability_and_discovery_stream() {
 }
 
 #[test]
-fn reconnect_during_profile_save_keeps_the_saved_selection() {
+fn reconnect_during_profile_report_keeps_the_device_selection() {
     let mut app = start(BrowserHost::Ready, true);
     app.wait_for("1 local server discovered")
         .expect("old discovery stream");
     choose(&mut app, PROFILE, "Work profile");
-    app.wait_for("Saving browser settings…")
-        .expect("waiting for old socket");
+    app.wait_for("text:Work profile").expect("saved profile");
+    app.settle();
     app.press_key("ctrl+shift+r")
-        .expect("reconnect during save");
+        .expect("reconnect during the report");
     app.wait_for("Browser environment reconnected")
         .expect("new socket");
-    app.wait_for(UNKNOWN).expect("lost save reply notice");
     app.wait_for("No local servers discovered")
         .expect("new discovery stream");
     assert!(!app.screen().shows("1 local server discovered"));
+    assert!(!app.screen().shows(UNKNOWN));
     app.press_key("ctrl+shift+i").expect("read saved state");
-    app.wait_for("Saved profile default · search duckduckgo · reports 3 · address https://duckduckgo.com/?q=rust%20browser · custom URL “”")
-        .expect("interrupted selection was neither persisted nor replayed");
+    app.wait_for("Saved profile work · search duckduckgo · reports 3 · address https://duckduckgo.com/?q=rust%20browser · custom URL “”")
+        .expect("device selection persisted and the reporter sent it again on reconnect");
 }
 
 fn show_chat(app: &mut Headless) {
@@ -612,6 +617,52 @@ fn valid_custom_search_saves_on_blur() {
         .expect("new search template applied on blur");
 }
 
+fn assert_saved_custom_url(app: &mut Headless) {
+    app.press_key("ctrl+shift+i").expect("read device settings");
+    app.settle();
+    let screen = app.screen();
+    let saved = screen
+        .texts()
+        .into_iter()
+        .find(|text| text.starts_with("Saved profile "))
+        .expect("device settings inspection");
+    assert!(
+        saved.ends_with(&format!("custom URL “{EDITED_URL}”")),
+        "custom URL edit should persist without Enter or Tab: {saved}"
+    );
+}
+
+#[test]
+fn custom_search_saves_when_clicking_another_settings_section() {
+    let mut app = start_scenario(BrowserHost::Ready, false, Scenario::CustomSearch);
+    edit_custom_search(&mut app, EDITED_URL);
+    app.press("role:button[General]").expect("click General");
+    app.wait_for("Notifications")
+        .expect("General settings opened");
+    assert_saved_custom_url(&mut app);
+}
+
+#[test]
+fn custom_search_saves_when_clicking_close() {
+    let mut app = start_scenario(BrowserHost::Ready, false, Scenario::CustomSearch);
+    edit_custom_search(&mut app, EDITED_URL);
+    app.press("role:button[Close]").expect("click Close");
+    app.wait_for("Settings closed").expect("settings closed");
+    assert_saved_custom_url(&mut app);
+}
+
+#[test]
+fn custom_search_saves_when_choosing_another_engine() {
+    let mut app = start_scenario(BrowserHost::Ready, false, Scenario::CustomSearch);
+    edit_custom_search(&mut app, EDITED_URL);
+    choose(&mut app, SEARCH, "Google");
+    app.wait_for("text:Google").expect("Google selected");
+    assert_saved_custom_url(&mut app);
+    choose(&mut app, SEARCH, "Custom");
+    app.wait_for(&format!("text:{EDITED_URL}"))
+        .expect("custom URL restored");
+}
+
 #[test]
 fn reset_actions_restore_device_defaults_and_clear_custom_search() {
     let mut app = start_scenario(BrowserHost::Ready, false, Scenario::CustomSearch);
@@ -621,6 +672,7 @@ fn reset_actions_restore_device_defaults_and_clear_custom_search() {
         .expect("reset links");
     app.wait_for("text:Your default browser")
         .expect("default browser");
+    edit_custom_search(&mut app, EDITED_URL);
     app.press("role:button[Reset search engine to default]")
         .expect("reset search");
     app.wait_for("text:DuckDuckGo")

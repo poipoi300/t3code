@@ -130,7 +130,18 @@ impl<P: Platform + Clone + 'static> BrowserSettings<P> {
         environment: Option<&EnvironmentId>,
         preference: BrowserPreference,
     ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
-        let reporting = environment
+        self.save_with_custom_search_url(environment, preference, None)
+    }
+
+    /// Save a preference with a valid custom search draft in the same device write.
+    /// The write runs on the client runtime so it can finish after settings close.
+    pub fn save_with_custom_search_url(
+        &self,
+        environment: Option<&EnvironmentId>,
+        preference: BrowserPreference,
+        custom_search_url: Option<String>,
+    ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
+        let profile_binding = environment
             .filter(|environment| {
                 matches!(preference, BrowserPreference::Profile(_))
                     && matches!(
@@ -145,49 +156,32 @@ impl<P: Platform + Clone + 'static> BrowserSettings<P> {
                 )
             });
         let service = self.clone();
-        async move {
-            let reporting = reporting
+        let write = async move {
+            let profile_binding = profile_binding
                 .map(|(environment, binding)| binding.map(|binding| (environment, binding)))
                 .transpose()?;
             let preferences = service.runtime.composer_preferences();
             preferences.load().await?;
-            if let Some((environment, binding)) = &reporting
-                && let BrowserPreference::Profile(id) = &preference
-            {
-                let session = binding.endpoint(&service.runtime, Some(&()))?;
-                if !matches!(
-                    service.compatibility(environment),
-                    BrowserCompatibility::Available(_)
-                ) {
-                    return Err(ClientError::SessionChanged);
-                }
-                let current = preferences.snapshot();
-                let catalog = profile_catalog(&current);
-                if id != DEFAULT_BROWSER_PROFILE_ID
-                    && !catalog.iter().any(|profile| &profile.id == id)
-                {
-                    return Err(ClientError::SessionChanged);
-                }
-                let result = report_profiles(&session, &current, catalog, id.clone()).await;
-                if !matches!(result, Err(ClientError::DeliveryUnknown)) {
-                    binding.check(&service.runtime, Some(&()))?;
-                }
-                result?;
-            }
-
-            // The storage read inside update can yield too. Never edit through an old
-            // session, even if the report was acknowledged before the connection changed.
+            // The storage read can yield. Recheck a selection made on a live
+            // browser session at the write boundary. The reporter follows the device setting.
             let mut applied = false;
             preferences
                 .update(|settings| {
-                    if reporting.as_ref().is_some_and(|(environment, binding)| {
-                        !binding.is_current(&service.runtime, &())
-                            || !matches!(
-                                service.compatibility(environment),
-                                BrowserCompatibility::Available(_)
-                            )
-                    }) {
+                    if profile_binding
+                        .as_ref()
+                        .is_some_and(|(environment, binding)| {
+                            !binding.is_current(&service.runtime, &())
+                                || !matches!(
+                                    service.compatibility(environment),
+                                    BrowserCompatibility::Available(_)
+                                )
+                        })
+                    {
                         return;
+                    }
+                    if let Some(url) = custom_search_url.filter(|url| valid_custom_search_url(url))
+                    {
+                        settings.browser_custom_search_url = url;
                     }
                     match preference {
                         BrowserPreference::Profile(id) => {
@@ -223,7 +217,8 @@ impl<P: Platform + Clone + 'static> BrowserSettings<P> {
                 Err(ClientError::SessionChanged)
             }
         }
-        .boxed_local()
+        .boxed_local();
+        self.runtime.owned(write, || Err(ClientError::Cancelled))
     }
 }
 

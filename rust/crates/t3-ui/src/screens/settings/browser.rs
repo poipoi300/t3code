@@ -1,5 +1,5 @@
 //! Browser settings for the selected environment and this device's preview defaults.
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 
 use futures::{StreamExt, future::LocalBoxFuture, stream::LocalBoxStream};
 use nsh_core::prelude::*;
@@ -37,6 +37,7 @@ type Discovery = dyn Fn(&EnvironmentId) -> LocalBoxStream<'static, Result<usize,
 type Save = dyn Fn(
     Option<&EnvironmentId>,
     BrowserPreference,
+    Option<String>,
 ) -> LocalBoxFuture<'static, Result<(), ClientError>>;
 
 #[derive(Clone)]
@@ -54,7 +55,9 @@ impl Services {
         Self {
             compatibility: Rc::new(move |environment| compatibility.compatibility(environment)),
             discovery: Rc::new(move |environment| discovery.discovery(environment)),
-            save: Rc::new(move |environment, preference| settings.save(environment, preference)),
+            save: Rc::new(move |environment, preference, custom_search_url| {
+                settings.save_with_custom_search_url(environment, preference, custom_search_url)
+            }),
         }
     }
 }
@@ -70,6 +73,7 @@ struct Page {
     context: SettingsContext,
     host: Memo<Option<Host>>,
     services: Stored<Option<Services>>,
+    pending_search: Stored<Rc<RefCell<Option<String>>>>,
     saving: Signal<bool>,
     save_error: Signal<Option<Text>>,
 }
@@ -87,7 +91,18 @@ impl Page {
             return;
         };
         let host = self.host.get_untracked();
-        let result = (services.save)(host.as_ref().map(|host| &host.environment), preference);
+        // A picker can remove the field or be followed immediately by a close.
+        // Save its draft with the selection so both changes share a storage write.
+        let pending = self.pending_search.with(|draft| draft.borrow_mut().take());
+        let custom_search_url = match preference {
+            BrowserPreference::ResetSearch | BrowserPreference::CustomSearchUrl(_) => None,
+            _ => pending,
+        };
+        let result = (services.save)(
+            host.as_ref().map(|host| &host.environment),
+            preference,
+            custom_search_url,
+        );
         self.saving.set(true);
         self.save_error.set(None);
         self.context.spawn(async move {
@@ -97,9 +112,6 @@ impl Page {
                 Ok(()) => None,
                 Err(ClientError::SessionChanged) => {
                     Some(Text::client_key(crate::ui::toast::SESSION_REFUSAL_NOTICE))
-                }
-                Err(ClientError::DeliveryUnknown) => {
-                    Some(Text::client_key(ClientError::DeliveryUnknown.to_string()))
                 }
                 Err(_) => Some(Text::from(
                     "The save failed. Try reconnecting and saving again.",
@@ -133,6 +145,7 @@ pub fn screen() -> AnyElement {
         context,
         host,
         services,
+        pending_search: stored(Rc::default()),
         saving: signal(false),
         save_error: signal(None),
     };
@@ -365,8 +378,30 @@ fn custom_search(page: Page) -> impl IntoElement {
     });
     let draft = signal(saved.get_untracked());
     effect(move || draft.set(saved.get()));
+    let pending = page.pending_search.get();
+    effect({
+        let pending = pending.clone();
+        move || {
+            let next = draft.with(|url| url.trim().to_owned());
+            *pending.borrow_mut() = (next != saved.get_untracked()).then_some(next);
+        }
+    });
+    if let Some(services) = page.services.get() {
+        // NSH disposes the field's signals before running cleanup. The runtime
+        // owns the write, so it can finish after the settings page disappears.
+        cleanup(move || {
+            let next = pending.borrow_mut().take();
+            if let Some(url) = next.filter(|url| valid_custom_search_url(url)) {
+                drop((services.save)(
+                    None,
+                    BrowserPreference::CustomSearchUrl(url),
+                    None,
+                ));
+            }
+        });
+    }
     settings_row(SettingsRowProps::titled("browser-custom-search-url", Text::from("Custom search URL"))
-        .description(|| Text::from("Use %s where the search terms go."))
+        .description(|| Text::content(format!("{} {}", t("Use %s where the search terms go."), t("Press Enter to save."))))
         .status(move || (!saved.with(|url| valid_custom_search_url(url))).then(|| {
             Text::from("Enter an http or https URL containing %s. Searches use DuckDuckGo until then.")
         }))
