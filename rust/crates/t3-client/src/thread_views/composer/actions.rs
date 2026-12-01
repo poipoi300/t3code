@@ -163,12 +163,25 @@ impl<P: Platform + Clone + 'static> ComposerActionsSession<P> {
         let draft = &document["draftsByThreadKey"]
             [self.runtime.composer_drafts().editor_draft_key(&self.key)];
         let prompt = draft["prompt"].as_str().unwrap_or_default();
-        // An empty editor can still hold context records for Undo.
-        let contexts = draft["terminalContexts"]
-            .as_array()
-            .filter(|_| !prompt.is_empty())
-            .into_iter()
-            .flatten()
+        let references = std::cell::LazyCell::new(|| {
+            crate::view_logic::context_references::collect_references(prompt)
+        });
+        let referenced = |kind: super::web_context::Kind| {
+            draft[kind.field()]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter({
+                    let references = &references;
+                    move |record| {
+                        let id = kind.id(record);
+                        references.iter().any(|reference| {
+                            reference.kind == kind.wire() && reference.context_id == id
+                        })
+                    }
+                })
+        };
+        let contexts = referenced(super::web_context::Kind::Terminal)
             .filter_map(|c| {
                 Some(crate::view_logic::chat_view::TerminalContextDraft {
                     id: c["id"].as_str()?.into(),
@@ -180,11 +193,8 @@ impl<P: Platform + Clone + 'static> ComposerActionsSession<P> {
             })
             .collect::<Vec<_>>();
         let count = |field: &str| draft[field].as_array().map_or(0, Vec::len);
-        let review_contexts = if prompt.is_empty() {
-            0
-        } else {
-            count("previewAnnotations") + count("reviewComments")
-        };
+        let review_contexts = referenced(super::web_context::Kind::Preview).count()
+            + referenced(super::web_context::Kind::Review).count();
         let content = crate::view_logic::chat_view::derive_composer_send_state(
             prompt,
             count("images"),
@@ -475,6 +485,47 @@ mod tests {
             }),
         );
         (pool, store, runtime, key, session)
+    }
+
+    #[test]
+    fn undo_only_records_do_not_enable_send() {
+        use serde_json::json;
+
+        let (mut pool, _, runtime, key, _) = seeded(&[("thread", "Thread")]);
+        pool.run_until_stalled();
+        let actions = runtime.composer_primary_actions(&key);
+        let drafts = runtime.composer_drafts();
+        let id = drafts.editor_draft_key(&key);
+        for (field, kind) in [
+            ("terminalContexts", "terminal"),
+            ("previewAnnotations", "preview-annotation"),
+            ("reviewComments", "review-comment"),
+        ] {
+            let draft = drafts.document();
+            draft.borrow_mut()["draftsByThreadKey"][&id] = json!({
+                "prompt": " ",
+                field: [{"id":"kept-for-undo","text":"output"}],
+            });
+            assert!(
+                !actions.snapshot().has_sendable_content,
+                "{field} without its chip"
+            );
+            let reference = super::super::web_drafts::kind_context_id(kind, "kept-for-undo");
+            for (link_kind, link_id) in [("file", reference.as_str()), (kind, "other-context")] {
+                draft.borrow_mut()["draftsByThreadKey"][&id]["prompt"] =
+                    json!(format!("[Other](t3-context://v1/{link_kind}/{link_id})"));
+                assert!(
+                    !actions.snapshot().has_sendable_content,
+                    "{field} with a different chip"
+                );
+            }
+            draft.borrow_mut()["draftsByThreadKey"][&id]["prompt"] =
+                json!(format!("[Context](t3-context://v1/{kind}/{reference})"));
+            assert!(
+                actions.snapshot().has_sendable_content,
+                "{field} with its chip restored"
+            );
+        }
     }
 
     #[test]

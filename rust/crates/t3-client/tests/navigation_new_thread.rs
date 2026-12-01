@@ -443,6 +443,35 @@ fn draft_stream_is_current_first_and_updates_after_authoritative_edits() {
 }
 
 #[test]
+fn a_new_draft_does_not_enable_send_for_undo_records_or_whitespace() {
+    let (mut h, _, service, drafts) = setup();
+    let handle = service.clone();
+    let id = h
+        .run(async move { handle.open_project(project("project"), None, None).await })
+        .unwrap();
+    for prompt in ["", " \n", "\u{feff}", "a real message"] {
+        drafts.document.borrow_mut()["draftsByThreadKey"][&id] = json!({
+            "prompt": prompt,
+            "terminalContexts": [{"id":"undo","text":"output"}],
+            "previewAnnotations": [{"id":"undo"}],
+            "reviewComments": [{"id":"undo"}],
+            "threadContexts": [{"contextId":"undo"}],
+            "environmentContexts": [{"contextId":"undo"}],
+        });
+        let mut view = service.watch(Target::Draft(id.clone()));
+        let view = h.run(async move { view.next().await }).unwrap();
+        let NewThreadView::Draft(draft) = view.as_ref() else {
+            panic!("expected the open draft");
+        };
+        assert_eq!(
+            draft.has_content,
+            prompt == "a real message",
+            "prompt {prompt:?}"
+        );
+    }
+}
+
+#[test]
 fn server_origin_carries_its_shell_model_without_a_composer_override() {
     let (mut h, _, s, d) = setup();
     let handle = s.clone();

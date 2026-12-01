@@ -167,29 +167,39 @@ pub fn storage_key(format: DraftFormat) -> StorageKey {
     }
 }
 pub fn web_has_user_content(draft: &Value) -> bool {
-    draft
-        .get("prompt")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty())
-        || [
-            "attachments",
-            "files",
-            "images",
-            "persistedAttachments",
-            "terminalContexts",
-            "previewAnnotations",
-            "reviewComments",
-            "threadContexts",
-            "environmentContexts",
-        ]
-        .iter()
-        .any(|k| {
-            draft
-                .get(k)
-                .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty())
-        })
+    web_has_message_content(draft)
+        || web_draft_has_records(
+            draft,
+            &[
+                "terminalContexts",
+                "previewAnnotations",
+                "reviewComments",
+                "threadContexts",
+                "environmentContexts",
+            ],
+        )
+}
+
+/// Context chips contribute through the prompt. Their undo records can outlive their chips.
+pub(crate) fn web_has_message_content(draft: &Value) -> bool {
+    use crate::view_logic::JsTrim;
+
+    draft["prompt"]
+        .as_str()
+        .is_some_and(|s| !s.js_trim().is_empty())
+        || web_draft_has_records(
+            draft,
+            &["attachments", "files", "images", "persistedAttachments"],
+        )
         || draft.get("replyTo").is_some_and(|v| !v.is_null())
+}
+
+fn web_draft_has_records(draft: &Value, fields: &[&str]) -> bool {
+    fields.iter().any(|key| {
+        draft[*key]
+            .as_array()
+            .is_some_and(|records| !records.is_empty())
+    })
 }
 pub(crate) fn merge_map(
     stored: Option<&Value>,

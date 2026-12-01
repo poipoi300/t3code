@@ -91,7 +91,9 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
             editable: authority.writable && !busy,
             can_operate,
             busy,
-            has_content: web_has_user_content(&doc["draftsByThreadKey"][id]),
+            has_content: crate::thread_views::drafts::web_has_message_content(
+                &doc["draftsByThreadKey"][id],
+            ),
             unavailable,
             disabled_reason: reason,
             setup: self.setup_view(id),
