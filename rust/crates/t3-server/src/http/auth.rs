@@ -29,6 +29,8 @@ use t3_contracts::{
 };
 
 pub fn routes(router: Router<Arc<ServiceRegistry>>) -> Router<Arc<ServiceRegistry>> {
+    #[cfg(feature = "cloud")]
+    let router = router.route("/api/connect/link-state", get(cloud_link_state));
     router
         .route("/.well-known/t3/environment", get(descriptor))
         .route("/api/auth/session", get(session))
@@ -42,6 +44,37 @@ pub fn routes(router: Router<Arc<ServiceRegistry>>) -> Router<Arc<ServiceRegistr
         .route("/api/auth/clients/revoke-others", post(revoke_others))
         .route(APPROVE_CONNECT_DEVICE, post(approve_connect_device))
         .route(REVOKE_CONNECT_DEVICE, post(revoke_connect_device))
+}
+
+#[cfg(feature = "cloud")]
+async fn cloud_link_state(
+    State(s): State<Arc<ServiceRegistry>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    request_in: axum::extract::Request,
+) -> Response {
+    let (req, _, _) = split(remote, request_in);
+    let session = match authenticate(&s, &req, Some(AuthEnvironmentScope::RelayRead)).await {
+        Ok(session) => session,
+        Err(error) => return error.into_response(),
+    };
+    let Some(cloud) = s.domain::<crate::adapters::cloud::CloudAdapter>() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let context = t3_cloud::api::RequestContext {
+        forwarded_authority: ["forwarded", "x-forwarded-host", "x-forwarded-proto"]
+            .iter()
+            .any(|header| req.header(header).is_some()),
+        request_url: t3_cloud::Secret::new(req.absolute_url().map_or_else(String::new, Into::into)),
+        subject: session.subject,
+        scopes: session.scopes,
+    };
+    let mut response = match cloud.service.link_state(&context).await {
+        Ok(state) => Json(state).into_response(),
+        Err(error) => ApiError::internal_because(Internal::InternalError, Some(&error.loggable()))
+            .into_response(),
+    };
+    no_store(&mut response);
+    response
 }
 
 const APPROVE_CONNECT_DEVICE: &str = "/api/auth/connect-devices/approve";

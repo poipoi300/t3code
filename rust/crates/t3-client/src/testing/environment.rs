@@ -87,6 +87,8 @@ struct State {
     config: Option<Value>,
     label: Option<String>,
     permissions: Option<Vec<String>>,
+    hold_webhooks_while_offline: Option<bool>,
+    clipboard_allowed: Option<bool>,
     methods: Vec<(&'static str, CallKind)>,
     script: BTreeMap<String, VecDeque<ScriptedReply>>,
     calls: Vec<(String, Value)>,
@@ -145,6 +147,14 @@ impl FakeEnvironment {
             additional: BTreeMap::new(),
             ssh_provisioning: false,
         }
+    }
+
+    pub fn set_hold_webhooks_while_offline(&self, hold: bool) {
+        self.server.state.borrow_mut().hold_webhooks_while_offline = Some(hold);
+    }
+
+    pub fn script_clipboard_write(&self, allowed: bool) {
+        self.server.state.borrow_mut().clipboard_allowed = Some(allowed);
     }
 
     /// What the pairing screen hands `ClientRuntime::pair` for this server.
@@ -583,6 +593,11 @@ impl Platform for EnvironmentPlatform {
                     }
                     response(200, descriptor)
                 }
+                ("GET", "/api/connect/link-state") => server.state.borrow().hold_webhooks_while_offline
+                    .map_or_else(|| response(503, json!({})), |hold| response(200, json!({
+                        "linked":true,"cloudUserId":"account","relayUrl":null,"relayIssuer":null,
+                        "publishAgentActivity":false,"holdWebhooksWhileOffline":hold
+                    }))),
                 ("GET", "/api/auth/session") => response(
                     200,
                     json!({"authenticated":true,"auth":{"policy":"remote-reachable","bootstrapMethods":[],"sessionMethods":[],"sessionCookieName":"session"},"permissions":permissions}),
@@ -722,6 +737,30 @@ impl Platform for EnvironmentPlatform {
             }
             HostAction::DpopSign { .. } => {
                 async { Ok(HostReply::Bytes(vec![3; 64])) }.boxed_local()
+            }
+            HostAction::ClipboardWrite(data)
+                if self.server.state.borrow().clipboard_allowed.is_some() =>
+            {
+                let allowed = self.server.state.borrow().clipboard_allowed == Some(true);
+                let text = data
+                    .iter()
+                    .find(|item| item.mime == "text/plain")
+                    .and_then(|item| std::str::from_utf8(&item.bytes).ok());
+                self.server
+                    .state
+                    .borrow_mut()
+                    .calls
+                    .push(("clipboard.write".into(), json!(text)));
+                async move {
+                    if allowed {
+                        Ok(HostReply::Unit)
+                    } else {
+                        Err(PlatformError::Denied(
+                            "private fixture clipboard diagnostic".into(),
+                        ))
+                    }
+                }
+                .boxed_local()
             }
             action => self.fake.host(action),
         }

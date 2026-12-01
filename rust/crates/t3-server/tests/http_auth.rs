@@ -13,6 +13,39 @@ fn session_id(token: &str) -> String {
     claims["sid"].as_str().unwrap().to_owned()
 }
 
+#[cfg(feature = "cloud")]
+#[tokio::test]
+async fn connect_link_state_requires_relay_read_and_reports_offline_delivery() {
+    let f = fixture(&[]).await;
+    let path = "/api/connect/link-state";
+    let cookie = f.admin_cookie().await;
+    let credential = f.credential(&cookie, &["orchestration:read"]).await;
+    let bearer = f.bearer(&credential, None).await;
+    assert_eq!(f.get(path).send().await.unwrap().status(), 401);
+    assert_eq!(
+        f.get(path)
+            .bearer_auth(bearer)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+
+    let secrets = t3_auth::ServerSecretStore::open(f.temp.path().join("userdata/secrets"))
+        .await
+        .unwrap();
+    t3_cloud::store::Secrets::set(&secrets, t3_cloud::cloud::HOLD, b"true")
+        .await
+        .unwrap();
+
+    let response = f.get(path).header("cookie", cookie).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_no_store(&response);
+    assert_eq!(json(response).await["holdWebhooksWhileOffline"], true);
+    f.stop().await;
+}
+
 #[tokio::test]
 async fn descriptor_session_state_and_cors() {
     let f = fixture(&[]).await;

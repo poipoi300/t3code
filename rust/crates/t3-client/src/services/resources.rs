@@ -356,6 +356,7 @@ impl<T> Resource<T> {
         self.cancel();
         self.change(|inner| {
             inner.session = session;
+            inner.state.error = None;
             inner.dirty = true;
             inner.completed = false;
         });

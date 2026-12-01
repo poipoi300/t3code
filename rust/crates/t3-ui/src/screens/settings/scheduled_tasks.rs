@@ -26,6 +26,7 @@ use t3_contracts::{
     orchestration_v2::{
         OrchestrationV2ArchivedShellSnapshot, OrchestrationV2CreationSource,
         OrchestrationV2SearchThreadsInput, OrchestrationV2SearchThreadsResult,
+        OrchestrationV2ThreadTitles,
     },
     scheduled_task::{
         ScheduledTask, ScheduledTaskGetWebhookDeliveryResult, ScheduledTaskListResult,
@@ -72,6 +73,9 @@ pub(crate) trait Client {
         id: &EnvironmentId,
         task: &ScheduledTaskId,
     ) -> Option<(Option<String>, Option<&'static str>)>;
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn copy_webhook_url(&self, url: String) -> Call;
+    fn webhook_delivery_mode(&self, id: &EnvironmentId) -> LocalBoxFuture<'static, Option<bool>>;
     fn task_action(&self, id: EnvironmentId, action: ScheduledTaskAction) -> Call;
     fn task_action_after(
         &self,
@@ -97,6 +101,7 @@ pub(crate) trait Client {
         input: OrchestrationV2SearchThreadsInput,
         shell_generation: u64,
     ) -> QueryLease<OrchestrationV2SearchThreadsResult>;
+    fn thread_title(&self, key: &ThreadKey) -> QueryLease<OrchestrationV2ThreadTitles>;
     fn archived(&self, id: &EnvironmentId) -> QueryLease<OrchestrationV2ArchivedShellSnapshot>;
     fn can_manage_archive(&self, key: &ThreadKey) -> bool;
     fn archive_binding(&self, key: &ThreadKey) -> Option<SessionBoundAction<ThreadKey>>;
@@ -143,6 +148,13 @@ impl<P: Platform + Clone + 'static> Client for ClientRuntime<P> {
     ) -> Option<(Option<String>, Option<&'static str>)> {
         self.scheduled_task_webhook_address(id, task)
     }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn copy_webhook_url(&self, url: String) -> Call {
+        self.copy_scheduled_task_webhook_url(url)
+    }
+    fn webhook_delivery_mode(&self, id: &EnvironmentId) -> LocalBoxFuture<'static, Option<bool>> {
+        self.webhook_delivery_mode(id)
+    }
     fn task_action(&self, id: EnvironmentId, action: ScheduledTaskAction) -> Call {
         self.scheduled_task_action(id, action)
     }
@@ -177,6 +189,9 @@ impl<P: Platform + Clone + 'static> Client for ClientRuntime<P> {
         shell_generation: u64,
     ) -> QueryLease<OrchestrationV2SearchThreadsResult> {
         self.scheduled_task_thread_search(environment, input, shell_generation)
+    }
+    fn thread_title(&self, key: &ThreadKey) -> QueryLease<OrchestrationV2ThreadTitles> {
+        self.scheduled_task_thread_title(key)
     }
     fn archived(&self, id: &EnvironmentId) -> QueryLease<OrchestrationV2ArchivedShellSnapshot> {
         self.archived_snapshot(id)

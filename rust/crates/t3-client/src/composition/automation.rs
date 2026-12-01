@@ -3,15 +3,16 @@ use t3_contracts::{
     auth::AuthEnvironmentScope,
     base_schemas::ScheduledTaskId,
     orchestration_v2::{
-        OrchestrationV2ArchivedShellSnapshot, OrchestrationV2SearchThreadsInput,
-        OrchestrationV2SearchThreadsResult,
+        OrchestrationV2ArchivedShellSnapshot, OrchestrationV2GetThreadTitlesInput,
+        OrchestrationV2SearchThreadsInput, OrchestrationV2SearchThreadsResult,
+        OrchestrationV2ThreadTitles,
     },
     rpc::{
-        Empty, WsOrchestrationV2GetArchivedShellSnapshotRpc, WsOrchestrationV2SearchThreadsRpc,
-        WsScheduledTasksDeleteRpc, WsScheduledTasksGetWebhookDeliveryRpc,
-        WsScheduledTasksListWebhookDeliveriesRpc, WsScheduledTasksRotateWebhookTokenRpc,
-        WsScheduledTasksRunNowRpc, WsScheduledTasksSetEnabledRpc, WsScheduledTasksSubscribeRpc,
-        WsScheduledTasksUpsertRpc,
+        Empty, WsOrchestrationV2GetArchivedShellSnapshotRpc, WsOrchestrationV2GetThreadTitlesRpc,
+        WsOrchestrationV2SearchThreadsRpc, WsScheduledTasksDeleteRpc,
+        WsScheduledTasksGetWebhookDeliveryRpc, WsScheduledTasksListWebhookDeliveriesRpc,
+        WsScheduledTasksRotateWebhookTokenRpc, WsScheduledTasksRunNowRpc,
+        WsScheduledTasksSetEnabledRpc, WsScheduledTasksSubscribeRpc, WsScheduledTasksUpsertRpc,
     },
     scheduled_task::{
         ScheduledTask, ScheduledTaskDeleteInput, ScheduledTaskGetWebhookDeliveryInput,
@@ -252,6 +253,61 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         Some((Some(url.into()), Some(note)))
     }
 
+    pub fn copy_scheduled_task_webhook_url(
+        &self,
+        url: String,
+    ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
+        let platform = self.inner.platform.clone();
+        async move {
+            platform
+                .clipboard_write(vec![crate::platform::MimeData {
+                    mime: "text/plain".into(),
+                    bytes: url.into_bytes(),
+                }])
+                .await?;
+            Ok(())
+        }
+        .boxed_local()
+    }
+
+    pub fn webhook_delivery_mode(
+        &self,
+        environment: &EnvironmentId,
+    ) -> LocalBoxFuture<'static, Option<bool>> {
+        let environment = environment.clone();
+        let runtime = self.clone();
+        async move {
+            if runtime.settings().primary_environment().as_ref() != Some(&environment) {
+                return None;
+            }
+            let client = runtime.client(&environment)?;
+            let (generation, session) = client.live_store_endpoint()?;
+            if session.grants_scope(AuthEnvironmentScope::RelayRead) != Some(true) {
+                return None;
+            }
+            let http = client.pull_request_http()?;
+            let state = http
+                .execute::<t3_contracts::environment_http::EnvironmentCloudLinkStateResult>(
+                    "GET",
+                    "/api/connect/link-state",
+                    None,
+                    8_000,
+                )
+                .await
+                .ok()?
+                .into_inner();
+            (runtime.automation_session(&environment) == Some(generation)
+                && runtime.settings().primary_environment().as_ref() == Some(&environment))
+            .then(|| {
+                state
+                    .hold_webhooks_while_offline
+                    .flatten()
+                    .unwrap_or_default()
+            })
+        }
+        .boxed_local()
+    }
+
     pub fn scheduled_task_deliveries(
         &self,
         environment: &EnvironmentId,
@@ -295,6 +351,19 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
             input,
             ResourcePolicy::default(),
             Some(&format!("scheduled-task-destinations:{shell_generation}")),
+        )
+    }
+
+    pub fn scheduled_task_thread_title(
+        &self,
+        key: &ThreadKey,
+    ) -> QueryLease<OrchestrationV2ThreadTitles> {
+        self.query::<WsOrchestrationV2GetThreadTitlesRpc>(
+            &key.environment,
+            OrchestrationV2GetThreadTitlesInput {
+                thread_ids: vec![key.thread.clone()],
+            },
+            ResourcePolicy::default(),
         )
     }
 

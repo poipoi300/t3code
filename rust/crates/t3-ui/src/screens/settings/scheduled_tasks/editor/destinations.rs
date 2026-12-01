@@ -2,7 +2,7 @@ use nsh_core::prelude::*;
 use t3_client::{
     services::resources::Resource,
     thread_views::threads::search::{ThreadSearchScope, thread_search_input},
-    types::{EnvironmentId, Generation, ProjectId, QueryState},
+    types::{EnvironmentId, Generation, ProjectId, ThreadKey},
     view_logic::shell::sidebar::is_hidden_thread,
 };
 use t3_contracts::{
@@ -56,9 +56,6 @@ pub(super) fn search(
             return None;
         }
         let query = normalized.get()?;
-        if !settled.with(|settled| settled.as_ref() == Some(&query)) {
-            return None;
-        }
         actions.context.revision();
         let environment = actions.environment.get();
         let session = actions
@@ -85,9 +82,13 @@ pub(super) fn search(
         })
     });
 
-    let response = signal(None::<(Search, QueryState<Rc<OrchestrationV2SearchThreadsResult>>)>);
+    let response = signal(None::<(Search, Rc<OrchestrationV2SearchThreadsResult>)>);
     let lease = region(
-        move || request.get(),
+        move || {
+            request.get().filter(|request| {
+                settled.with(|settled| settled.as_ref() == Some(&request.input.query.0))
+            })
+        },
         move |search| {
             search.map(|search| {
                 let lease = actions.service.with(|service| {
@@ -104,7 +105,15 @@ pub(super) fn search(
                     lease,
                     Resource::settled_snapshot_for_session,
                 );
-                effect(move || response.set(Some((search.clone(), query.get()))));
+                effect(move || {
+                    if let Some(data) = query.get().value
+                        && data
+                            .snapshot_sequence
+                            .is_some_and(|sequence| sequence >= search.cut)
+                    {
+                        response.set(Some((search.clone(), data)));
+                    }
+                });
                 view()
             })
         },
@@ -113,17 +122,22 @@ pub(super) fn search(
         let Some(request) = request.get() else {
             return Vec::new();
         };
-        let Some((search, state)) = response.get() else {
+        let Some((search, data)) = response.get() else {
             return Vec::new();
         };
-        let Some(data) = state.value.filter(|data| {
-            search == request
-                && data
-                    .snapshot_sequence
-                    .is_some_and(|sequence| sequence >= request.cut)
-        }) else {
+        let previous_query = search.input.query.0.to_lowercase();
+        let current_query = request.input.query.0.to_lowercase();
+        if search.environment != request.environment
+            || search.session != request.session
+            || search.shell_generation != request.shell_generation
+            || search.cut != request.cut
+            || search.input.project_ids != request.input.project_ids
+            || search.input.older_settled_before != request.input.older_settled_before
+            || !(current_query.starts_with(&previous_query)
+                || previous_query.starts_with(&current_query))
+        {
             return Vec::new();
-        };
+        }
         actions.context.revision();
         let snapshot = store.with(|store| store.snapshot());
         let Some(state) = snapshot.environments.get(&search.environment) else {
@@ -149,6 +163,50 @@ pub(super) fn search(
             .collect()
     });
     (view().child(debounce).child(lease).into_element(), older)
+}
+
+pub(super) fn selected_title(
+    actions: EditorActions,
+    target: Memo<Option<ThreadKey>>,
+) -> (AnyElement, Memo<Option<String>>) {
+    let response = signal(None::<(ThreadKey, Generation, String)>);
+    let request = computed(move || {
+        actions.context.revision();
+        let key = target.get()?;
+        let session = actions
+            .service
+            .with(|service| service.0.automation_session(&key.environment))?;
+        Some((key, session))
+    });
+    let lease = region(
+        move || request.get(),
+        move |target| {
+            target.map(|(key, session)| {
+                let lease = actions.service.with(|service| service.0.thread_title(&key));
+                let result = super::observe(
+                    actions.context,
+                    actions.service,
+                    &key.environment,
+                    lease,
+                    Resource::settled_snapshot_for_session,
+                );
+                effect(move || {
+                    let title = result.get().value.and_then(|titles| {
+                        let title = trim_js(titles.get(&key.thread)?);
+                        (!title.is_empty()).then(|| (key.clone(), session, title.to_owned()))
+                    });
+                    response.set(title);
+                });
+                view()
+            })
+        },
+    );
+    let title = computed(move || {
+        let (target, generation) = request.get()?;
+        let (key, session, title) = response.get()?;
+        (target == key && generation == session).then_some(title)
+    });
+    (lease, title)
 }
 
 fn normalized_query(query: &str) -> Option<String> {

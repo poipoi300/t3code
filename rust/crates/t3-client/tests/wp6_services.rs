@@ -183,6 +183,25 @@ fn resource_generation_and_invalidation_reject_late_answers() {
     assert!(resource.snapshot().value.is_none());
 }
 #[test]
+fn replacing_the_session_clears_its_previous_error() {
+    let resource = Resource::<u32>::new(ResourcePolicy::default(), Generation(1));
+    assert!(resource.fail(resource.begin(), &ClientError::Disconnected, 0));
+    assert!(
+        resource
+            .snapshot_for_session(Some(Generation(1)))
+            .error
+            .is_some()
+    );
+
+    resource.replace_session(Generation(2));
+    assert!(
+        resource
+            .snapshot_for_session(Some(Generation(2)))
+            .error
+            .is_none()
+    );
+}
+#[test]
 fn session_snapshot_hides_an_invalidated_answer_until_replaced() {
     let session = Generation(1);
     let resource = Resource::new(ResourcePolicy::default(), session);

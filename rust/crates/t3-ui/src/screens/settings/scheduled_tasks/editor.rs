@@ -14,7 +14,7 @@ use t3_client::{
     services::settings::{
         scope::settings_scope_environment_label, scoped::resolve_project_settings,
     },
-    types::{EnvironmentId, ProjectId, ThreadId},
+    types::{EnvironmentId, ProjectId, ThreadId, ThreadKey},
 };
 use t3_contracts::{
     base_schemas::TrimmedNonEmptyString,
@@ -176,6 +176,7 @@ struct Draft {
     run_date: Signal<String>,
     run_time: Signal<String>,
     saved_run_at: Stored<Option<String>>,
+    twelve_hour: bool,
     webhook: WebhookDraft,
 }
 
@@ -194,7 +195,7 @@ struct WebhookDraft {
 }
 
 impl Draft {
-    fn new(task: Option<&ScheduledTask>, zone: &TimeZone) -> Self {
+    fn new(task: Option<&ScheduledTask>, zone: &TimeZone, twelve_hour: bool) -> Self {
         let schedule = task.map(|task| &task.schedule);
         let saved_run_at = match schedule {
             Some(ScheduledTaskSchedule::Once(once)) => Some(once.run_at.0.clone()),
@@ -281,7 +282,8 @@ impl Draft {
             run_time: signal(
                 local.map_or_else(String::new, |local| local.strftime("%H:%M").to_string()),
             ),
-            saved_run_at: stored(saved_run_at),
+            saved_run_at: stored(saved_run_at.filter(|_| local.is_some())),
+            twelve_hour,
             webhook: WebhookDraft::new(match schedule {
                 Some(ScheduledTaskSchedule::Webhook(webhook)) => Some(webhook),
                 _ => None,
@@ -354,7 +356,13 @@ impl Draft {
                 }
                 let run_at = once_run_at(
                     &self.run_date.get_untracked(),
-                    self.run_time.with_untracked(|time| parse_run_time(time)),
+                    self.run_time.with_untracked(|time| {
+                        if self.twelve_hour && self.saved_run_at.with(|saved| saved.is_none()) {
+                            parse_twelve_hour_time(time)
+                        } else {
+                            parse_run_time(time)
+                        }
+                    }),
                     self.saved_run_at.get().as_deref(),
                     time_zone,
                 )?;
@@ -637,9 +645,14 @@ pub(super) fn screen(
     target: EditorTarget,
     close: impl Fn() + Copy + 'static,
 ) -> AnyElement {
-    let zone_name = locale_settings().time_zone;
+    let locale = locale_settings();
+    let zone_name = locale.time_zone;
     let zone = stored(TimeZone::get(zone_name.as_str()).unwrap_or(TimeZone::UTC));
-    let draft = Draft::new(target.task.as_deref(), &zone.get());
+    let draft = Draft::new(
+        target.task.as_deref(),
+        &zone.get(),
+        locale.hour_cycle.twelve_hour(),
+    );
     let thread = stored(target.thread);
     let thread_bound = thread.with(|thread| thread.is_some());
     if let Some(thread) = thread.get() {
@@ -851,8 +864,8 @@ pub(super) fn screen(
                 Err(reason) => {
                     // A webhook upsert can contain a signing secret. Do not present any raw
                     // rejection details for it.
-                    if saving_webhook && matches!(reason, ClientError::Rejected { .. }) {
-                        let _ = error.try_set(Some(Text::from("Could not save scheduled task")));
+                    if saving_webhook && let ClientError::Rejected { message, .. } = &reason {
+                        let _ = error.try_set(Some(Text::from(webhook_save_error(message))));
                     } else {
                         action_error("Could not save scheduled task", Err(reason));
                     }
@@ -1156,7 +1169,58 @@ fn parse_run_time(time: &str) -> Option<nsh_base::TimeOfDay> {
     if time.len() != 5 {
         return None;
     }
-    time.parse().ok().map(nsh_base::TimeOfDay)
+    let (hour, minute) = time.split_once(':')?;
+    let hour = clock_number(hour)?;
+    let minute = clock_number(minute)?;
+    format!("{hour:02}:{minute:02}")
+        .parse()
+        .ok()
+        .map(nsh_base::TimeOfDay)
+}
+
+fn clock_number(value: &str) -> Option<u8> {
+    if value.len() > 2 || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+fn parse_twelve_hour_time(time: &str) -> Option<nsh_base::TimeOfDay> {
+    let (clock, period) = time.trim().rsplit_once(' ')?;
+    let (hour, minute) = clock.split_once(':')?;
+    let hour = clock_number(hour).filter(|hour| (1..=12).contains(hour))?;
+    if minute.len() != 2 {
+        return None;
+    }
+    let offset = if period.eq_ignore_ascii_case("am") {
+        0
+    } else if period.eq_ignore_ascii_case("pm") {
+        12
+    } else {
+        return None;
+    };
+    parse_run_time(&format!("{:02}:{minute}", hour % 12 + offset))
+}
+
+fn webhook_save_error(message: &str) -> &'static str {
+    // Only display known diagnostics. Even the top-level message may echo request data.
+    match message {
+        "Schedule task not found." => "Schedule task not found.",
+        "That thread no longer exists." => "That thread no longer exists.",
+        "That thread is archived. Unarchive it or pick another destination." => {
+            "That thread is archived. Unarchive it or pick another destination."
+        }
+        "That thread belongs to a different project." => {
+            "That thread belongs to a different project."
+        }
+        "A webhook signature check needs a signing secret." => {
+            "A webhook signature check needs a signing secret."
+        }
+        message if message.ends_with("'s policy does not allow webhook tasks.") => {
+            "This environment's policy blocks webhook tasks."
+        }
+        _ => "Could not save scheduled task",
+    }
 }
 
 fn once_fields(draft: Draft, saving: Signal<bool>, zone: Stored<TimeZone>) -> impl IntoElement {
@@ -1171,7 +1235,7 @@ fn once_fields(draft: Draft, saving: Signal<bool>, zone: Stored<TimeZone>) -> im
             date.day() as u8,
         ))
     };
-    let hour_cycle = if locale_settings().hour_cycle.twelve_hour() {
+    let hour_cycle = if draft.twelve_hour {
         nsh_base::HourCycle::H12
     } else {
         nsh_base::HourCycle::H23
@@ -1186,16 +1250,17 @@ fn once_fields(draft: Draft, saving: Signal<bool>, zone: Stored<TimeZone>) -> im
     };
     // NSH's segmented clock starts at midnight and emits changes only when the time
     // changes. An empty text field can represent both an unset time and explicit midnight.
-    let has_saved_time = draft.saved_run_at.with(|saved| saved.is_some())
-        && draft
-            .run_time
-            .with_untracked(|time| parse_run_time(time).is_some());
+    let has_saved_time = draft.saved_run_at.with(|saved| saved.is_some());
     let time = if !has_saved_time {
         field(
             "Run time",
             crate::ui::input::editable_input()
                 .label(t("Run time"))
-                .placeholder(t("HH:MM (24-hour)"))
+                .placeholder(t(if hour_cycle == nsh_base::HourCycle::H12 {
+                    "h:mm AM/PM"
+                } else {
+                    "HH:MM (24-hour)"
+                }))
                 .value(move || draft.run_time.get())
                 .disabled(move || saving.get())
                 .on_change(move |time: &str| draft.run_time.set(time.to_owned()))
@@ -1290,6 +1355,47 @@ impl EditorActions {
         let task = self.live_task.get()?;
         self.service
             .with(|service| service.0.webhook_address(&self.environment.get(), &task.id))
+    }
+
+    fn copy_webhook_url(self) {
+        if self.awaiting_rotation() {
+            return;
+        }
+        let Some((Some(url), _)) = self.webhook_address() else {
+            return;
+        };
+        use crate::ui::toast::{ToastOptions, Variant, toast_manager};
+
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let write = self.service.with(|service| service.0.copy_webhook_url(url));
+            self.context.spawn(async move {
+                let (title, variant) = if write.await.is_ok() {
+                    ("Copied", Variant::Success)
+                } else {
+                    (
+                        "Failed to copy webhook URL to the clipboard.",
+                        Variant::Error,
+                    )
+                };
+                toast_manager().add(ToastOptions {
+                    title: Text::from(title),
+                    variant,
+                    ..Default::default()
+                });
+            });
+        }
+
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            // Mobile's NSH clipboard command has no completion result.
+            set_clipboard(url);
+            toast_manager().add(ToastOptions {
+                title: Text::from("Copy requested"),
+                variant: Variant::Info,
+                ..Default::default()
+            });
+        }
     }
 
     fn target_is_current(self) -> bool {
@@ -1412,15 +1518,7 @@ fn webhook_endpoint(actions: EditorActions, saved: bool) -> impl IntoElement {
                             ButtonVariant::Outline,
                             ButtonSize::Sm,
                             move || !copyable || actions.saving.get(),
-                            move || {
-                                untracked(|| {
-                                    if !actions.awaiting_rotation()
-                                        && let Some((Some(url), _)) = actions.webhook_address()
-                                    {
-                                        set_clipboard(url);
-                                    }
-                                });
-                            },
+                            move || untracked(|| actions.copy_webhook_url()),
                         ))
                         .child(button(
                             ButtonContent::Label(t("Rotate")),
@@ -1438,11 +1536,77 @@ fn webhook_endpoint(actions: EditorActions, saved: bool) -> impl IntoElement {
     )
 }
 
+fn webhook_delivery_hint(actions: EditorActions) -> AnyElement {
+    region(
+        move || {
+            actions.context.revision();
+            actions.live_task.with(|task| {
+                task.as_ref()?.webhook.as_ref()?.as_ref()?.url.as_ref()?;
+                let environment = actions.environment.get();
+                let generation = actions
+                    .service
+                    .with(|service| service.0.automation_session(&environment))?;
+                Some((environment, generation))
+            })
+        },
+        move |target| {
+            target.map(|(environment, _)| {
+                let mode = signal(None);
+                let read = actions
+                    .service
+                    .with(|service| service.0.webhook_delivery_mode(&environment));
+                crate::runtime::tasks::watch(async move {
+                    let _ = mode.try_set(read.await);
+                });
+                region(
+                    move || mode.get(),
+                    |hold| hold.map(webhook_delivery_mode_row),
+                )
+            })
+        },
+    )
+}
+
+fn webhook_delivery_mode_row(hold: bool) -> impl IntoElement {
+    use crate::state::{
+        nav::{Route, SettingsPage, navigator},
+        url::{UrlRequest, UrlState},
+    };
+
+    let nav = navigator();
+    let urls = use_context::<UrlState>();
+    let hint = if hold {
+        "Held for up to 24 hours while this environment is offline."
+    } else {
+        "Forwarded live. Requests fail while this environment is offline."
+    };
+    view()
+        .app_class(tw("flex flex-col gap-1"))
+        .child(text(t(hint)).app_class(tw("text-xs text-muted-foreground")))
+        .child(button(
+            ButtonContent::Label(t("Change in Sharing & access")),
+            ButtonVariant::Link,
+            ButtonSize::Xs,
+            || false,
+            move || {
+                let route = Route::Settings(SettingsPage::Access);
+                if let Some(urls) = urls
+                    && urls.available.get_untracked()
+                {
+                    urls.request(UrlRequest::Push(route.path()));
+                } else {
+                    nav.open(route);
+                }
+            },
+        ))
+}
+
 fn webhook_fields(draft: WebhookDraft, actions: EditorActions, saved: bool) -> impl IntoElement {
     let saving = actions.saving;
     view()
         .app_class(tw("flex flex-col gap-3"))
         .child(webhook_endpoint(actions, saved))
+        .child(webhook_delivery_hint(actions))
         .child(filters::fields(draft.filters, saving))
         .child(setting_switch("Require signature", draft.signature, saving))
         .child(region(
@@ -1556,6 +1720,18 @@ fn destination_fields(
         computed(move || !offers_thread_modes(&catalog.get()) || draft.destination.get() != "new");
     let search = signal(String::new());
     let (lease, older) = destinations::search(actions, project, shown, search);
+    let title_target = computed(move || {
+        let id = draft.thread.get();
+        (shown.get()
+            && project.get().is_some()
+            && !id.is_empty()
+            && !catalog.with(|catalog| catalog.threads.iter().any(|row| row.id.0 == id)))
+        .then(|| ThreadKey {
+            environment: actions.environment.get(),
+            thread: ThreadId(id),
+        })
+    });
+    let (title_lease, selected_title) = destinations::selected_title(actions, title_target);
     let older_selection = signal(None::<(EnvironmentId, ProjectId, SelectItem)>);
     let search_field = region(
         move || shown.get() && project.get().is_some(),
@@ -1605,10 +1781,15 @@ fn destination_fields(
                                 && Some(id) == project.as_ref()
                                 && item.value.as_str() == current
                         });
-                        items.push(cached.map_or_else(
-                            || SelectItem::new(current.clone(), format!("Thread {current}")),
-                            |(_, _, item)| item,
-                        ));
+                        items.push(
+                            selected_title
+                                .get()
+                                .map(|title| SelectItem::new(current.clone(), title))
+                                .or_else(|| cached.map(|(_, _, item)| item))
+                                .unwrap_or_else(|| {
+                                    SelectItem::new(current.clone(), format!("Thread {current}"))
+                                }),
+                        );
                     }
                     items.extend(
                         candidates
@@ -1677,6 +1858,7 @@ fn destination_fields(
         .app_class(tw("flex flex-col gap-2"))
         .child(mode)
         .child(lease)
+        .child(title_lease)
         .child(search_field)
         .child(thread)
         .child(bound)

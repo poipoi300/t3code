@@ -38,6 +38,7 @@ const DELETE: &str = "scheduledTasks.delete";
 const ROTATE: &str = "scheduledTasks.rotateWebhookToken";
 const DELIVERIES: &str = "scheduledTasks.listWebhookDeliveries";
 const DELIVERY: &str = "scheduledTasks.getWebhookDelivery";
+const TITLES: &str = "orchestration.getThreadTitles";
 const SEARCH: &str = "orchestration.searchThreads";
 const DISPATCH: &str = "orchestration.dispatchCommand";
 
@@ -120,6 +121,9 @@ enum Case {
     RotateLost,
     RotateReconnect,
     WebhookErrors,
+    WebhookTaskGone,
+    WebhookHeld,
+    WebhookLive,
     TaskRepair,
     TaskScheduleChange,
     TaskScopeChange,
@@ -131,12 +135,15 @@ enum Case {
     FixedTime,
     Once,
     OnceUnscheduled,
+    OnceUnscheduledTwelveHour,
     OnceUnknownZone,
     Webhook,
     WebhookFilters,
     WebhookAddress,
+    WebhookClipboardDenied,
     WebhookDeliveries,
     OlderDestinations,
+    OlderBoundTask,
     EditableFocus,
     ThreadPanel,
     ThreadCreateEmpty,
@@ -150,6 +157,8 @@ enum Case {
     ThreadRunLost,
     ThreadDeleteLost,
     ThreadTaskMoved,
+    ThreadTaskProjectChanged,
+    ThreadTaskRecreated,
     ThreadCompactNavigation,
     ThreadTooltip,
 }
@@ -170,6 +179,8 @@ impl Case {
                 | Self::ThreadRunLost
                 | Self::ThreadDeleteLost
                 | Self::ThreadTaskMoved
+                | Self::ThreadTaskProjectChanged
+                | Self::ThreadTaskRecreated
                 | Self::ThreadCompactNavigation
                 | Self::ThreadTooltip
         )
@@ -273,8 +284,17 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     let server = FakeEnvironment::new("env", spawn.clone());
     if matches!(props.case, Case::ReadOnly | Case::ThreadReadOnly) {
         server.set_permissions(&["orchestration:read"]);
+    } else if matches!(props.case, Case::WebhookHeld | Case::WebhookLive) {
+        server.set_permissions(&["orchestration:read", "orchestration:operate", "relay:read"]);
+        server.set_hold_webhooks_while_offline(props.case == Case::WebhookHeld);
     } else {
         server.set_permissions(&["orchestration:read", "orchestration:operate"]);
+    }
+    if matches!(
+        props.case,
+        Case::WebhookAddress | Case::WebhookClipboardDenied
+    ) {
+        server.script_clipboard_write(props.case == Case::WebhookAddress);
     }
     let task_updates = if props.archive {
         server.register(ARCHIVE, CallKind::Unary);
@@ -370,6 +390,12 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                 }
             });
         }
+        if props.case == Case::OlderBoundTask {
+            server.register(TITLES, CallKind::Unary);
+            for _ in 0..2 {
+                server.reply(TITLES, Ok(json!({"older":"Older destination"})));
+            }
+        }
         server.set_shell(shell);
         server.register(SUBSCRIBE, CallKind::Stream);
         for method in [UPSERT, ENABLE, RUN, DELETE, ROTATE] {
@@ -425,7 +451,10 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         }
         if matches!(
             props.case,
-            Case::Once | Case::OnceUnscheduled | Case::OnceUnknownZone
+            Case::Once
+                | Case::OnceUnscheduled
+                | Case::OnceUnscheduledTwelveHour
+                | Case::OnceUnknownZone
         ) {
             server.edit_config(|config| {
                 config["environment"]["capabilities"]["oneTimeSchedules"] = json!(true);
@@ -446,6 +475,15 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             for method in [UPSERT, ROTATE] {
                 server.reply(method, Err(diagnostic.clone()));
             }
+        }
+        if props.case == Case::WebhookTaskGone {
+            server.reply(
+                UPSERT,
+                Err(json!({
+                    "_tag":"ScheduledTaskError","message":"Schedule task not found.",
+                    "cause":{"message":"private fixture signing secret"}
+                })),
+            );
         }
         if let Some(method) = match props.case {
             Case::CreateLost | Case::ThreadCreateLost | Case::ThreadEditLost => Some(UPSERT),
@@ -572,9 +610,13 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         client.pair(input)
     };
     let pairing_client = client.clone();
+    let cloud_fixture = matches!(props.case, Case::WebhookHeld | Case::WebhookLive);
     spawn(
         async move {
-            primary_pairing.await.expect("pair the fixture");
+            let id = primary_pairing.await.expect("pair the fixture");
+            if cloud_fixture {
+                pairing_client.supply_test_primary_route(&id);
+            }
             if let Some(extra) = extra {
                 pairing_client
                     .pair(extra.pairing())
@@ -687,6 +729,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     }
     let observed = signal(String::new());
     let rotations = signal(0usize);
+    let clipboard = signal(None::<&str>);
     let search_queries = signal(Vec::new());
     let refresh = server.clone();
     on_key("ctrl+shift+u", move |_| {
@@ -702,6 +745,16 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         let calls = serde_json::to_string(&calls).expect("serialize observed RPCs");
         rotations.set(refresh.calls(ROTATE).len());
         search_queries.set(refresh.calls(SEARCH));
+        let writes = refresh.calls("clipboard.write");
+        clipboard.set(writes.last().and_then(|url| {
+            if url == &format!("https://server.test{WEBHOOK_PATH}") {
+                Some("Copied local fixture URL")
+            } else if url == &format!("https://example.test{ROTATED_PATH}") {
+                Some("Copied public fixture URL")
+            } else {
+                None
+            }
+        }));
         observed.set(format!("Settings RPCs {calls}"));
     });
     if let Some(updates) = task_updates {
@@ -716,6 +769,10 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         view()
             .flex_1()
             .child(text(move || observed.get()))
+            .child(
+                (props.case == Case::WebhookAddress)
+                    .then(|| text(move || clipboard.get().unwrap_or_default())),
+            )
             .child(
                 matches!(
                     props.case,
@@ -796,6 +853,15 @@ fn publish_task(updates: &mpsc::UnboundedSender<Value>, step: usize, case: Case)
         Case::ThreadTaskMoved if step > 0 => {
             row["threadId"] = json!("beta");
         }
+        Case::ThreadTaskProjectChanged if step > 0 => {
+            row["projectId"] = json!("other");
+        }
+        Case::ThreadTaskRecreated if step > 0 => {
+            row["createdAt"] = json!("2026-11-22T00:00:00.000Z");
+        }
+        Case::OlderBoundTask => {
+            row["threadId"] = json!("older");
+        }
         Case::ThreadResumeLost => {
             row["enabled"] = json!(false);
         }
@@ -807,7 +873,11 @@ fn publish_task(updates: &mpsc::UnboundedSender<Value>, step: usize, case: Case)
                 "filters":serde_json::from_str::<Value>(TS_FILTERS).expect("TS filter fixture")});
         }
         Case::WebhookAddress | Case::WebhookDeliveries => row = webhook_task(step > 0),
-        Case::RotateReconnect | Case::RotateLost | Case::WebhookErrors => row = webhook_task(false),
+        Case::WebhookClipboardDenied => row = webhook_task(false),
+        Case::RotateReconnect | Case::RotateLost | Case::WebhookErrors | Case::WebhookTaskGone => {
+            row = webhook_task(false)
+        }
+        Case::WebhookHeld | Case::WebhookLive => row = webhook_task(true),
         Case::TaskScheduleChange if step > 0 => {
             row["schedule"] = json!({"type":"webhook","signature":null});
         }
@@ -822,7 +892,15 @@ fn publish_task(updates: &mpsc::UnboundedSender<Value>, step: usize, case: Case)
         }
         _ => {}
     }
-    if step >= 1 && !matches!(case, Case::WebhookAddress | Case::ThreadTaskMoved) {
+    if step >= 1
+        && !matches!(
+            case,
+            Case::WebhookAddress
+                | Case::ThreadTaskMoved
+                | Case::ThreadTaskProjectChanged
+                | Case::ThreadTaskRecreated
+        )
+    {
         row["title"] = json!("Edited summary");
     }
     if step == 2 {
@@ -911,7 +989,10 @@ fn start_with_viewport(
     }
     if matches!(
         case,
-        Case::Once | Case::OnceUnscheduled | Case::OnceUnknownZone
+        Case::Once
+            | Case::OnceUnscheduled
+            | Case::OnceUnscheduledTwelveHour
+            | Case::OnceUnknownZone
     ) {
         use nsh_core::platform::{HourCycle, TimeZone};
         let zone = if case == Case::OnceUnknownZone {
@@ -920,7 +1001,11 @@ fn start_with_viewport(
             "America/New_York"
         };
         config.environment.locale_settings.time_zone = TimeZone::parse(zone).expect("host zone");
-        config.environment.locale_settings.hour_cycle = HourCycle::H23;
+        config.environment.locale_settings.hour_cycle = if case == Case::OnceUnscheduledTwelveHour {
+            HourCycle::H12
+        } else {
+            HourCycle::H23
+        };
     }
     Headless::start(config).expect("start settings fixture")
 }
@@ -1241,6 +1326,37 @@ fn date_only_once_schedule_is_rejected_before_saving() {
 }
 
 #[test]
+fn once_schedule_rejects_seconds_and_partial_time() {
+    for time in ["1:2:3", "1:3", "1 :30", "12: 3"] {
+        let mut app = edit_task(Case::OnceUnscheduled);
+        choose(&mut app, "Schedule", "Once");
+        app.type_text("label:Run on", "2026-12-01")
+            .expect("enter date");
+        app.type_text("label:Run time", time)
+            .expect("enter malformed time");
+        app.press("role:button[Save task]").expect("validate time");
+        app.wait_for("Pick a date and time.")
+            .unwrap_or_else(|error| panic!("{time}: {error}"));
+        assert!(read_calls(&mut app)[0].is_empty());
+    }
+}
+
+#[test]
+fn unset_once_time_uses_the_twelve_hour_locale() {
+    let mut app = edit_task(Case::OnceUnscheduledTwelveHour);
+    choose(&mut app, "Schedule", "Once");
+    app.wait_for("text:h:mm AM/PM")
+        .expect("show twelve-hour placeholder");
+    app.type_text("label:Run on", "2026-12-01")
+        .expect("enter date");
+    app.type_text("label:Run time", "9:30 PM")
+        .expect("enter local time");
+    app.press("role:button[Save task]").expect("save time");
+    let [saves, _, _, _, _] = read_calls(&mut app);
+    assert_eq!(saves[0]["schedule"]["runAt"], "2026-12-02T02:30:00.000Z");
+}
+
+#[test]
 fn invalid_webhook_dedupe_and_filter_are_rejected_before_saving() {
     let mut app = edit_task(Case::Webhook);
     app.type_text("label:Duplicate request key", "literal")
@@ -1326,21 +1442,24 @@ fn copy_uses_current_webhook_address() {
     let mut app = edit_task(Case::WebhookAddress);
     app.press("role:button[Copy]")
         .expect("copy paired route URL");
-    assert!(
-        app.screen()
-            .clipboard()
-            .is_some_and(|url| url == format!("https://server.test{WEBHOOK_PATH}")),
-        "the clipboard should resolve the relative endpoint against the paired route"
-    );
+    app.wait_for("Copied").expect("show copy feedback");
+    read_calls(&mut app);
+    assert!(app.screen().shows("Copied local fixture URL"));
     app.press_key("ctrl+shift+y")
         .expect("publish current public URL");
     app.press("role:button[Copy]").expect("copy public URL");
-    assert!(
-        app.screen()
-            .clipboard()
-            .is_some_and(|url| url == format!("https://example.test{ROTATED_PATH}")),
-        "the clipboard should use the current public endpoint"
-    );
+    read_calls(&mut app);
+    assert!(app.screen().shows("Copied public fixture URL"));
+}
+
+#[test]
+fn failed_webhook_copy_reports_the_failure() {
+    let mut app = edit_task(Case::WebhookClipboardDenied);
+    app.press("role:button[Copy]").expect("try to copy the URL");
+    app.wait_for("Failed to copy webhook URL to the clipboard.")
+        .expect("show clipboard failure");
+    assert!(!app.screen().shows("Copied"));
+    assert!(!app.screen().shows("private fixture clipboard diagnostic"));
 }
 
 #[test]
@@ -1363,12 +1482,8 @@ fn rotate_requires_confirmation_and_uses_the_live_stream() {
     app.press_key("ctrl+shift+y")
         .expect("publish the rotated endpoint");
     app.press("role:button[Copy]").expect("copy after rotation");
-    assert!(
-        app.screen()
-            .clipboard()
-            .is_some_and(|url| url == format!("https://example.test{ROTATED_PATH}")),
-        "the replacement address should be copied after rotation"
-    );
+    read_calls(&mut app);
+    assert!(app.screen().shows("Copied public fixture URL"));
 }
 
 #[test]
@@ -1415,6 +1530,37 @@ fn webhook_save_error_hides_secrets() {
     app.wait_for("Could not save scheduled task")
         .expect("show save error");
     assert_webhook_error_is_redacted(&app);
+}
+
+#[test]
+fn webhook_save_error_explains_a_missing_task() {
+    let mut app = edit_task(Case::WebhookTaskGone);
+    app.press("role:button[Save task]").expect("save webhook");
+    app.wait_for("Schedule task not found.")
+        .expect("show the reason");
+    assert_webhook_error_is_redacted(&app);
+}
+
+#[test]
+fn public_webhooks_show_the_primary_environments_offline_delivery_mode() {
+    for (case, message) in [
+        (
+            Case::WebhookHeld,
+            "Held for up to 24 hours while this environment is offline.",
+        ),
+        (
+            Case::WebhookLive,
+            "Forwarded live. Requests fail while this environment is offline.",
+        ),
+    ] {
+        let mut app = edit_task(case);
+        app.wait_for(message).expect("show offline delivery mode");
+        assert_eq!(
+            app.screen()
+                .matches("role:button[Change in Sharing & access]"),
+            Ok(true)
+        );
+    }
 }
 
 #[test]
@@ -1539,6 +1685,18 @@ fn webhook_delivery_history_opens_details_and_refreshes() {
 }
 
 #[test]
+fn reopening_an_older_bound_task_loads_its_thread_title() {
+    let mut app = edit_task(Case::OlderBoundTask);
+    app.wait_for("Older destination")
+        .expect("resolve omitted thread title");
+    app.press("role:button[Cancel]").expect("close editor");
+    app.press("role:button[Edit Daily summary]")
+        .expect("reopen saved task");
+    app.wait_for("Older destination")
+        .expect("resolve the title on reopen");
+}
+
+#[test]
 fn older_destination_search_limits_results_to_the_task_project() {
     let mut app = edit_task(Case::OlderDestinations);
     app.type_text("label:Search threads", "O")
@@ -1578,6 +1736,15 @@ fn older_destination_search_limits_results_to_the_task_project() {
             .matches("role:option[Older wrong project]")
             .expect("project option selector")
     );
+    app.press_key("Escape").expect("close destination choices");
+    replace_text(&mut app, "label:Search threads", "Older d");
+    app.press("role:combobox[Destination]")
+        .expect("open choices before debounce");
+    assert_eq!(
+        app.screen().matches("role:option[Older destination]"),
+        Ok(true),
+        "retain results for a related query during debounce",
+    );
     app.press("role:option[Older destination]")
         .expect("use older thread");
     app.clear("label:Search threads").expect("clear the search");
@@ -1595,7 +1762,8 @@ fn older_destination_search_limits_results_to_the_task_project() {
         app.screen().texts().iter().any(|text| {
             text.strip_prefix("Search calls ")
                 .and_then(|calls| serde_json::from_str::<Vec<Value>>(calls).ok())
-                .is_some_and(|calls| calls.len() == 2 && calls[1]["query"] == "x".repeat(200))
+                .and_then(|calls| calls.last().cloned())
+                .is_some_and(|call| call["query"] == "x".repeat(200))
         }),
         "cap the pasted query at 200 characters"
     );
@@ -2088,7 +2256,21 @@ fn thread_automations_refuse_an_edit_from_another_session() {
 
 #[test]
 fn thread_automations_stop_editing_a_task_moved_to_another_thread() {
-    let mut app = thread_panel(Case::ThreadTaskMoved, crate::support::DESKTOP);
+    assert_thread_task_is_stale(Case::ThreadTaskMoved);
+}
+
+#[test]
+fn thread_automations_stop_editing_a_task_moved_to_another_project() {
+    assert_thread_task_is_stale(Case::ThreadTaskProjectChanged);
+}
+
+#[test]
+fn thread_automations_stop_editing_a_recreated_task_with_the_same_id() {
+    assert_thread_task_is_stale(Case::ThreadTaskRecreated);
+}
+
+fn assert_thread_task_is_stale(case: Case) {
+    let mut app = thread_panel(case, crate::support::DESKTOP);
     app.press("role:button[Edit Daily summary]")
         .expect("open editor");
     assert_eq!(app.screen().enabled("role:button[Save task]"), Ok(true));
