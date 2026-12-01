@@ -225,6 +225,12 @@ fn Handoff(props: Fixture) -> impl IntoElement {
         ));
     }
     managed_codex(&target, providers);
+    if props.scenario.contains("existing") {
+        target.edit_config(|config| {
+            config["settings"]["providerInstances"]["codex"]["config"]["setupMode"] =
+                json!("existing");
+        });
+    }
     managed_codex(
         &second,
         vec![provider("codex", "Second Codex", false, "unauthenticated")],
@@ -459,6 +465,7 @@ fn Handoff(props: Fixture) -> impl IntoElement {
         ("ctrl+shift+o", "existing"),
         ("ctrl+shift+q", "capability"),
         ("ctrl+shift+r", "permission"),
+        ("ctrl+shift+v", "managed"),
     ] {
         let (store, client) = (store.clone(), client.clone());
         on_key(chord, move |_| {
@@ -472,13 +479,13 @@ fn Handoff(props: Fixture) -> impl IntoElement {
                     config.settings.provider_instances.remove(&codex);
                     config.providers.0[0].setup = None;
                 }
-                "existing" => {
+                "existing" | "managed" => {
                     config
                         .settings
                         .provider_instances
                         .get_mut(&codex)
                         .expect("codex")
-                        .config = Some(json!({"setupMode":"existing"}));
+                        .config = Some(json!({"setupMode":change}));
                 }
                 "capability" => {
                     config.providers.0[0]
@@ -1296,4 +1303,55 @@ fn onboarding_ends_the_sign_in_when_this_computer_is_no_longer_a_route() {
     let _ = app.dump();
     assert!(!app.shows(PICKER));
     assert!(app.dump().primary[HANDOFF].is_empty());
+}
+
+#[test]
+fn onboarding_ends_the_sign_in_when_its_provider_stops_being_managed() {
+    // As TS, which mounts the managed setup only for a managed provider that can sign in.
+    for (chord, why) in [ROW_GOES[1], ROW_GOES[2]] {
+        let mut app = App::welcome("welcome");
+        app.press("role:button[Continue with ChatGPT]");
+        app.wait("role:button[Cancel]");
+        assert_eq!(app.dump().handoffs_dropped, [false], "{why}");
+        app.key(chord);
+        assert_eq!(app.dump().handoffs_dropped, [true], "{why}");
+        app.key("ctrl+shift+a");
+        app.key("ctrl+shift+b");
+        let dump = app.dump();
+        assert!(dump.opened.is_empty(), "{why}: {:?}", dump.opened);
+        assert!(dump.target[IMPORT].is_empty(), "{why}");
+        assert!(!app.shows(STALE), "{why}: nothing was replaced");
+
+        // With a saved account the card offers no "Use existing CLI".
+        let mut app = App::mount("welcome saved");
+        app.press("role:button[Set up: Fixture Codex]");
+        app.press("role:button[Reconnect account]");
+        app.wait(PICKER);
+        app.key(chord);
+        let dump = app.dump();
+        assert!(!app.shows(PICKER), "{why}");
+        assert!(dump.primary[HANDOFF].is_empty(), "{why}");
+    }
+}
+
+#[test]
+fn onboarding_keeps_a_sign_in_that_is_turning_managed_mode_on() {
+    let mut app = App::welcome("welcome existing");
+    app.press("role:button[Continue with ChatGPT]");
+    app.wait("role:button[Cancel]");
+    let _ = app.dump();
+    app.wait("role:button[Cancel]");
+    assert_eq!(app.dump().target[UPDATE_SETTINGS].len(), 1);
+    // The server publishes the new mode, and the sign-in goes on.
+    app.key("ctrl+shift+v");
+    app.wait("role:button[Cancel]");
+    assert_eq!(app.dump().handoffs_dropped, [false]);
+    app.key("ctrl+shift+a");
+    app.wait("role:button[Open sign-in page]");
+    // Switched back, it ends like any other.
+    app.key("ctrl+shift+o");
+    assert_eq!(app.dump().handoffs_dropped, [true]);
+    // And the card can start over from the existing CLI.
+    app.press("role:button[Continue with ChatGPT]");
+    assert_eq!(app.dump().target[UPDATE_SETTINGS].len(), 2);
 }

@@ -93,6 +93,8 @@ struct Agents<P: Platform + Clone + 'static> {
     chatgpt_route: Memo<ChatGptSignInRoute>,
     /// The open card's saved ChatGPT accounts, for a sign-in through this computer.
     chatgpt_accounts: Signal<Vec<(String, String)>>,
+    /// The open card's provider while it was last seen managed and able to sign in.
+    managed_card: std::cell::RefCell<Option<ProviderInstanceId>>,
 }
 
 pub(super) fn section<P: Platform + Clone + 'static>(
@@ -125,6 +127,7 @@ pub(super) fn section<P: Platform + Clone + 'static>(
         chatgpt: chatgpt.clone(),
         chatgpt_route,
         chatgpt_accounts: signal(Vec::new()),
+        managed_card: Default::default(),
     }));
     follow_accounts(state);
     let refresh = client.first_run();
@@ -443,6 +446,24 @@ fn handoff_controls<P: Platform + Clone + 'static>(
     }
 }
 
+fn managed_mode(cfg: &ServerConfig, id: &ProviderInstanceId) -> bool {
+    cfg.settings
+        .provider_instances
+        .get(id)
+        .and_then(|instance| instance.config.as_ref())
+        .and_then(|config| config.get("setupMode"))
+        .and_then(|mode| mode.as_str())
+        == Some("managed")
+}
+
+fn can_authenticate(provider: &ServerProvider) -> bool {
+    provider
+        .setup
+        .as_ref()
+        .and_then(Option::as_ref)
+        .is_some_and(|setup| setup.can_authenticate)
+}
+
 fn codex_card<P: Platform + Clone + 'static>(
     state: Stored<Rc<Agents<P>>>,
     cfg: Option<&ServerConfig>,
@@ -452,6 +473,22 @@ fn codex_card<P: Platform + Clone + 'static>(
     let can_manage = s.client.first_run().can_manage(&s.id);
     let can_operate = s.client.terminals().can_operate(&s.id);
     let mut body = view();
+    // As TS mounts the managed setup only for a managed provider that can sign in, a card that
+    // had one and loses it ends its sign-in. One still on the existing CLI keeps its sign-in,
+    // which turns managed mode on.
+    if let Some(cfg) = cfg
+        && let Some(p) = cfg
+            .providers
+            .0
+            .iter()
+            .find(|p| Some(&p.instance_id) == card.as_ref())
+    {
+        let ready = managed_mode(cfg, &p.instance_id) && can_authenticate(p);
+        let before = s.managed_card.replace(ready.then(|| p.instance_id.clone()));
+        if !ready && before.as_ref() == Some(&p.instance_id) {
+            s.chatgpt.withdraw((s.id.clone(), p.instance_id.clone()));
+        }
+    }
     // The open card is the view of its provider's ChatGPT sign-in while it signs in through
     // this computer: without that route it draws no controls for one. As TS, a provider being
     // checked keeps it open.
@@ -482,19 +519,8 @@ fn codex_card<P: Platform + Clone + 'static>(
         let service = state.get().client.first_run();
         let env = state.get().id.clone();
         let local = service.local_sign_in(&env);
-        let capable = p
-            .setup
-            .as_ref()
-            .and_then(Option::as_ref)
-            .is_some_and(|setup| setup.can_authenticate);
-        let managed = cfg
-            .settings
-            .provider_instances
-            .get(&p.instance_id)
-            .and_then(|instance| instance.config.as_ref())
-            .and_then(|config| config.get("setupMode"))
-            .and_then(|mode| mode.as_str())
-            == Some("managed");
+        let capable = can_authenticate(p);
+        let managed = managed_mode(cfg, &p.instance_id);
         let mode_locked = cfg
             .managed_policy
             .as_ref()

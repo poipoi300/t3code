@@ -196,9 +196,18 @@ impl SignIn {
 
     /// Ends what belongs to `key` if no view shows it any more.
     fn leave(&self, key: &Key) {
-        if self.views.borrow().contains(key) {
-            return;
+        if !self.views.borrow().contains(key) {
+            self.end(key);
         }
+    }
+
+    /// Ends what belongs to `key` although its view stays. Safe to call while building it.
+    pub(crate) fn withdraw(self: &Rc<Self>, key: Key) {
+        let this = self.clone();
+        self.tasks.spawn(async move { this.end(&key) });
+    }
+
+    fn end(&self, key: &Key) {
         let signing = self.key.get_untracked().as_ref() == Some(key);
         let picking = self.picker_open.get_untracked()
             && self
