@@ -86,6 +86,57 @@ pub fn create_assistant_text_selector(
     })
 }
 
+/// Resolve the saved quote against the current rendered message, returning its UTF-8 range.
+pub fn resolve_assistant_text(
+    text: &str,
+    citation: &AssistantCitation,
+) -> Option<std::ops::Range<usize>> {
+    let quote = normalize_whitespace(&citation.text.encode_utf16().collect::<Vec<_>>());
+    let prefix = normalize_whitespace(&citation.prefix.encode_utf16().collect::<Vec<_>>());
+    let suffix = normalize_whitespace(&citation.suffix.encode_utf16().collect::<Vec<_>>());
+    if quote.is_empty() || quote.iter().all(|unit| whitespace(*unit)) {
+        return None;
+    }
+    let mut normalized = Vec::new();
+    let mut offsets = Vec::new();
+    let mut in_space = false;
+    for (byte, ch) in text.char_indices() {
+        if crate::view_logic::is_js_whitespace(ch) {
+            if !in_space {
+                normalized.push(u16::from(b' '));
+                offsets.push(Some(byte));
+            }
+            in_space = true;
+        } else {
+            let mut units = [0; 2];
+            let units = ch.encode_utf16(&mut units);
+            normalized.extend_from_slice(units);
+            offsets.push(Some(byte));
+            if units.len() == 2 {
+                offsets.push(None);
+            }
+            in_space = false;
+        }
+    }
+    offsets.push(Some(text.len()));
+    let mut matches = normalized
+        .windows(quote.len())
+        .enumerate()
+        .filter(|(start, window)| {
+            let end = start + quote.len();
+            *window == quote
+                && normalized[..*start].ends_with(&prefix)
+                && normalized[end..].starts_with(&suffix)
+        });
+    let (start, _) = matches.next()?;
+    // A saved offset cannot break a tie after edits. A surviving quote whose
+    // context vanished may also be a different occurrence.
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(offsets[start]?..offsets[start + quote.len()]?)
+}
+
 /// The opening of a response. Rust rows have no rendered DOM text to read, so this is always the
 /// web's fallback branch over the message's own text.
 pub fn capture_assistant_message_opening(text: &str) -> Option<AssistantTextSelector> {
@@ -239,6 +290,42 @@ mod tests {
         assert_eq!((selector.start, selector.end), (4, 7));
         assert_eq!(selector.prefix, "one ");
         assert_eq!(selector.suffix, " three");
+    }
+
+    #[test]
+    fn quote_resolution_tracks_the_context_and_refuses_ambiguous_or_replaced_text() {
+        let quote = AssistantCitation {
+            version: 1,
+            environment_id: t3_contracts::base_schemas::EnvironmentId("env".into()),
+            thread_id: t3_contracts::base_schemas::ThreadId("thread".into()),
+            message_id: MessageId("message".into()),
+            text: "🦀\nword".into(),
+            comment: None,
+            start: 5,
+            end: 12,
+            prefix: "left ".into(),
+            suffix: " right".into(),
+        };
+        let moved = "new left  🦀 word right and wrong 🦀 word here";
+        let range = resolve_assistant_text(moved, &quote).expect("unique original context");
+        assert_eq!(&moved[range], "🦀 word");
+        assert_eq!(resolve_assistant_text("left 🦀 word wrong", &quote), None);
+        assert_eq!(resolve_assistant_text("wrong 🦀 word right", &quote), None);
+        assert_eq!(
+            resolve_assistant_text("left 🦀 word right and left 🦀 word right", &quote),
+            None,
+        );
+        assert_eq!(resolve_assistant_text("left removed right", &quote), None);
+        assert_eq!(
+            resolve_assistant_text(
+                "left right",
+                &AssistantCitation {
+                    text: String::new(),
+                    ..quote
+                }
+            ),
+            None
+        );
     }
 
     #[test]

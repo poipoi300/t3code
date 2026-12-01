@@ -7,7 +7,6 @@ use super::{
 };
 use crate::{
     ClientError, platform::Platform, thread_views::document::utf16_byte_offset, types::ThreadKey,
-    view_logic::JsTrim,
 };
 use futures::stream::LocalBoxStream;
 use std::{cell::RefCell, rc::Rc};
@@ -131,15 +130,17 @@ impl<P: Platform + 'static> ComposerCitationCommentContext<P> {
                 to += 1;
             }
         }
-        let cursor = prompt[..from].encode_utf16().count() + replacement.encode_utf16().count();
+        let expanded = prompt[..from].encode_utf16().count() + replacement.encode_utf16().count();
+        let prompt = format!("{}{}{}", &prompt[..from], replacement, &prompt[to..]);
+        let cursor = crate::thread_views::document::collapse_cursor(&prompt, expanded, false);
         Ok(CitationEdit {
-            prompt: format!("{}{}{}", &prompt[..from], replacement, &prompt[to..]),
+            prompt,
             cursor,
             restore_focus: true,
         })
     }
     fn saved_source(open: &OpenCitationComment, comment: &str) -> Result<String, ClientError> {
-        if comment.js_trim().encode_utf16().count() > ASSISTANT_CITATION_MAX_COMMENT_LENGTH {
+        if comment.encode_utf16().count() > ASSISTANT_CITATION_MAX_COMMENT_LENGTH {
             return Err(ClientError::InvalidPayload(format!(
                 "Comments can be up to {ASSISTANT_CITATION_MAX_COMMENT_LENGTH} characters."
             )));

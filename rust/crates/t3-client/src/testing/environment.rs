@@ -83,6 +83,7 @@ type DeferredRead = oneshot::Receiver<Option<Vec<u8>>>;
 struct State {
     shell: Option<Value>,
     threads: BTreeMap<String, Value>,
+    history: BTreeMap<(String, String), Value>,
     config: Option<Value>,
     label: Option<String>,
     permissions: Option<Vec<String>>,
@@ -171,6 +172,15 @@ impl FakeEnvironment {
             .borrow_mut()
             .threads
             .insert(thread.into(), projection);
+    }
+
+    /// A page available for citation history requests using this thread and cursor.
+    pub fn set_history_page(&self, thread: &str, cursor: &str, page: Value) {
+        self.server
+            .state
+            .borrow_mut()
+            .history
+            .insert((thread.into(), cursor.into()), page);
     }
 
     /// Edits the `ServerConfig` the server answers (skills, providers, capabilities).
@@ -591,6 +601,15 @@ impl Platform for EnvironmentPlatform {
                         200,
                         json!({"access_token":"paired-bearer","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":token_type,"expires_in":3600,"scope":permissions.join(" ")}),
                     )
+                }
+                ("GET", path) if path.starts_with("/api/orchestration/threads/") && path.ends_with("/history") => {
+                    let thread = path.trim_start_matches("/api/orchestration/threads/").trim_end_matches("/history");
+                    let mut state = server.state.borrow_mut();
+                    let query: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+                    state.calls.push(("thread.history".into(), json!(query)));
+                    query.get("cursor")
+                        .and_then(|cursor| state.history.get(&(thread.to_owned(), cursor.clone())))
+                        .map_or_else(|| response(503, json!({})), |page| response(200, page.clone()))
                 }
                 // Snapshots come over the socket; HTTP answers that it cannot serve them.
                 _ => response(503, json!({})),

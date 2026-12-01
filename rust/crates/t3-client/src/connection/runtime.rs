@@ -14,8 +14,9 @@ use crate::{
     platform::PlatformError,
     rpc::{SessionEndpoint, activity::RpcActivity},
     state::{
+        history::HistoryController,
         http::HttpSnapshotSource,
-        sync::{ShellSync, ThreadSync},
+        sync::{HistoryLoadResult, ShellSync, ThreadSync},
     },
     types::{SyncStatus, ThreadId, ThreadKey},
 };
@@ -59,6 +60,7 @@ struct Owner {
     settings_http: RefCell<Option<crate::permissions::EnvironmentHttpClient>>,
     store_session: Cell<Option<Generation>>,
     threads: Rc<super::threads::ThreadDemand>,
+    history: HistoryController,
     abort: AbortHandle,
     close_requested: Cell<bool>,
     /// This connection's claim on the environment's connection state in the store.
@@ -163,6 +165,20 @@ impl ConnectedClient {
     /// share one follow.
     pub fn open_thread(&self, thread: ThreadId) -> super::ThreadLease {
         self.owner.threads.lease(thread)
+    }
+    pub async fn load_earlier_through(
+        &self,
+        thread: ThreadId,
+        entry: String,
+    ) -> Result<HistoryLoadResult, ClientError> {
+        let key = ThreadKey {
+            environment: self.environment().clone(),
+            thread,
+        };
+        self.owner
+            .history
+            .load_earlier(&key, Some(entry), None)
+            .await
     }
     pub fn close(&self) -> Result<(), ClientError> {
         self.send(ConnectionEvent::Disconnect)?;
@@ -441,6 +457,7 @@ fn start<P: Platform + Clone + 'static>(
         settings_http: RefCell::new(None),
         store_session: Cell::new(None),
         threads: threads.clone(),
+        history: HistoryController::default(),
         abort,
         close_requested: Cell::new(false),
         serial,
@@ -713,12 +730,13 @@ impl<P: Platform + Clone + 'static> Runtime<P> {
             .start
             .into_iter()
             .map(|(thread, slot)| {
+                let key = ThreadKey {
+                    environment: self.environment.clone(),
+                    thread,
+                };
                 let sync = Rc::new(ThreadSync::new(
                     self.store.clone(),
-                    ThreadKey {
-                        environment: self.environment.clone(),
-                        thread,
-                    },
+                    key.clone(),
                     context.store_session,
                     Rc::new(EnvironmentCacheStore::new(self.platform.clone())),
                     Rc::new(context.session.clone()),
@@ -728,7 +746,12 @@ impl<P: Platform + Clone + 'static> Runtime<P> {
                 if let Some(config) = context.session.config() {
                     sync.configure(&config);
                 }
+                let registration = self
+                    .owner
+                    .upgrade()
+                    .map(|owner| owner.history.register(key, sync.clone()));
                 let job = async move {
+                    let _registration = registration;
                     let (result, _) =
                         futures::future::join(sync.follow(), sync.persist_changes()).await;
                     Outcome::Ended(result)
