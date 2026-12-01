@@ -346,6 +346,9 @@ impl From<RpcCallError> for BrowserCommandError {
                 Self::Unavailable
             }
             RpcCallError::Unknown => Self::Client(ClientError::DeliveryUnknown),
+            RpcCallError::NotSent(ClientError::Disconnected) => {
+                Self::Client(ClientError::SessionChanged)
+            }
             error => Self::Client(error.into_client_error()),
         }
     }
@@ -381,5 +384,13 @@ mod tests {
         assert_eq!(servers[0].host.0, "127.0.0.1");
         assert_eq!(servers[0].url.0, "http://localhost:5173/app");
         assert_eq!(servers[1].url.0, "http://other.example:5173/");
+    }
+
+    #[test]
+    fn a_browser_command_that_never_left_reports_session_changed() {
+        assert!(matches!(
+            BrowserCommandError::from(RpcCallError::NotSent(ClientError::Disconnected)),
+            BrowserCommandError::Client(ClientError::SessionChanged)
+        ));
     }
 }

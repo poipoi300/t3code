@@ -81,6 +81,30 @@ impl Fixture {
 }
 
 #[test]
+fn a_profile_report_that_never_left_reports_session_changed() {
+    let mut fixture = Fixture::new("default");
+    let session = fixture
+        .client
+        .client(&EnvironmentId("host".into()))
+        .expect("host")
+        .session()
+        .expect("session");
+    session.invalidate();
+    let reports = fixture.host.calls(REPORT).len();
+    let result = fixture.pool.run_until(report_profiles(
+        &session,
+        &ClientSettingsSchema::default(),
+        Vec::new(),
+        "default".into(),
+    ));
+    assert!(
+        matches!(result, Err(ClientError::SessionChanged)),
+        "{result:?}"
+    );
+    assert_eq!(fixture.host.calls(REPORT).len(), reports);
+}
+
+#[test]
 fn profile_reports_follow_each_environment_and_the_device_default() {
     let mut fixture = Fixture::new("work");
     fixture

@@ -349,6 +349,7 @@ pub(super) async fn report_profiles(
         .await
         .map_err(|error| match error {
             RpcCallError::Unknown => ClientError::DeliveryUnknown,
+            RpcCallError::NotSent(ClientError::Disconnected) => ClientError::SessionChanged,
             error => error.into_client_error(),
         })
 }

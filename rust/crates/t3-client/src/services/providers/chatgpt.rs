@@ -111,6 +111,7 @@ impl<P: Platform + Clone + 'static> SignInSessions<P> {
 pub(crate) fn command_error(error: RpcCallError) -> ClientError {
     match error {
         RpcCallError::Unknown => ClientError::DeliveryUnknown,
+        RpcCallError::NotSent(ClientError::Disconnected) => ClientError::SessionChanged,
         error => match error.into_client_error() {
             ClientError::Rejected {
                 detail: Some(detail),
@@ -331,6 +332,14 @@ mod tests {
     use std::rc::Rc;
     use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
     use t3_rpc::CallKind;
+
+    #[test]
+    fn a_chatgpt_command_that_never_left_reports_session_changed() {
+        assert!(matches!(
+            command_error(RpcCallError::NotSent(ClientError::Disconnected)),
+            ClientError::SessionChanged
+        ));
+    }
 
     #[test]
     fn a_finished_sign_in_links_only_to_the_session_it_started_on() {
