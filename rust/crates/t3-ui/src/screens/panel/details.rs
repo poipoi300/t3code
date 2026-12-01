@@ -2,6 +2,12 @@
 
 mod open_in_picker;
 mod project_scripts;
+mod servers;
+mod usage;
+
+#[cfg(test)]
+#[path = "details/tests.rs"]
+mod section_tests;
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -18,10 +24,13 @@ use t3_client::workspace::git_panel::details::{
 use t3_client::workspace::git_panel::editors::EditorPickerSnapshot;
 use t3_client::workspace::git_panel::scripts::ProjectScriptsSnapshot;
 use t3_contracts::environment::EnvironmentMachineKind;
+use t3_contracts::provider_usage_limits::ServerProviderUsageLimits;
 use t3_contracts::server::ServerConfig;
+use t3_contracts::settings::TimestampFormat;
 
 pub use open_in_picker::EditorPickerBackend;
 pub use project_scripts::ProjectScriptsBackend;
+pub use servers::ThreadServersBackend;
 
 use super::{Action, PanelHost, panel_target};
 use crate::i18n::{Text, Value, t, tr};
@@ -53,6 +62,15 @@ pub trait ThreadDetailsBackend {
     fn reset_items(&self) -> LocalBoxFuture<'static, Result<(), ClientError>>;
     fn editor_picker(&self, key: &ThreadKey) -> Rc<dyn EditorPickerBackend>;
     fn project_scripts(&self, key: &ThreadKey) -> Rc<dyn ProjectScriptsBackend>;
+    fn servers(&self, _key: &ThreadKey) -> Option<Rc<dyn ThreadServersBackend>> {
+        None
+    }
+    fn usage(
+        &self,
+        _key: &ThreadKey,
+    ) -> LocalBoxStream<'static, Option<(ServerProviderUsageLimits, TimestampFormat)>> {
+        futures::stream::empty().boxed_local()
+    }
 }
 
 /// Provided once above the routes; `visibility` follows the client's settings for every card.
@@ -104,8 +122,22 @@ pub fn thread_details_target(
     max_height: Prop<f32>,
     version_control: VersionControlSlots,
 ) -> impl IntoElement {
-    let content = thread_details_panel(key.clone(), max_height, version_control);
+    thread_details_target_at_placement(host, key, inline, max_height, version_control, true.into())
+}
+
+pub(super) fn thread_details_target_at_placement(
+    host: PanelHost,
+    key: ThreadKey,
+    inline: Prop<bool>,
+    max_height: Prop<f32>,
+    version_control: VersionControlSlots,
+    placed: Prop<bool>,
+) -> impl IntoElement {
     let key = stored(key);
+    let open = Prop::bind(move || host.thread_panel_open(&key.get(), inline.get()));
+    let active = Prop::bind(move || placed.get() && open.get());
+    let content =
+        thread_details_panel_with_activity(key.get(), max_height, version_control, active);
     // Canvas placement changes outside the panel store, so entering inline clears its popup flag.
     effect(move || {
         if inline.get() && host.thread_panel_open(&key.get(), false) {
@@ -118,9 +150,7 @@ pub fn thread_details_target(
             );
         }
     });
-    panel_target()
-        .open(move || host.thread_panel_open(&key.get(), inline.get()))
-        .child(content)
+    panel_target().open(move || open.get()).child(content)
 }
 
 /// ThreadDetailsCard's anchored popup. TL-HEADER supplies its actual details-toggle anchor.
@@ -172,6 +202,9 @@ struct Show {
     branch: bool,
     git: bool,
     automations: bool,
+    servers: bool,
+    usage: bool,
+    context: bool,
 }
 
 impl Show {
@@ -179,7 +212,13 @@ impl Show {
         self.environment || self.open_in || self.scripts
     }
     fn any(self) -> bool {
-        self.workspace() || self.branch || self.git || self.automations
+        self.workspace()
+            || self.branch
+            || self.git
+            || self.automations
+            || self.servers
+            || self.usage
+            || self.context
     }
 }
 
@@ -188,6 +227,15 @@ pub fn thread_details_panel(
     key: ThreadKey,
     max_height: Prop<f32>,
     version_control: VersionControlSlots,
+) -> impl IntoElement {
+    thread_details_panel_with_activity(key, max_height, version_control, true.into())
+}
+
+pub(super) fn thread_details_panel_with_activity(
+    key: ThreadKey,
+    max_height: Prop<f32>,
+    version_control: VersionControlSlots,
+    active: Prop<bool>,
 ) -> impl IntoElement {
     let runtime = rt();
     let details = use_context::<ThreadDetailsRuntime>();
@@ -257,22 +305,69 @@ pub fn thread_details_panel(
         });
     }
 
+    let server_service = details
+        .as_ref()
+        .and_then(|details| details.backend.servers(&key));
     let details = stored(details);
     let visible = move |id: &str| details.with(|d| item_visible(d.as_ref(), id));
+    let discovery_enabled = computed(move || active.get() && visible("servers"));
+    let discovery = server_service
+        .clone()
+        .map(|service| servers::subscribe(service, discovery_enabled));
+    let stop_in_progress = signal(None);
+    let server_rows_visible = signal(servers::PAGE_SIZE);
+    let usage_enabled = computed(move || active.get() && visible("usage"));
+    let limits = signal(None);
+    let usage_key = stored(key.clone());
+    effect(move || {
+        limits.set(None);
+        if !usage_enabled.get() {
+            return;
+        }
+        if let Some(details) = details.get() {
+            let mut limits_updates = details.backend.usage(&usage_key.get());
+            crate::runtime::tasks::watch(async move {
+                while let Some(update) = limits_updates.next().await {
+                    limits.set(update);
+                }
+            });
+        }
+    });
+    let projection = runtime.store.thread(key.clone());
+    let context_window = computed(move || {
+        if !active.get() || !visible("context") {
+            return None;
+        }
+        let projection = projection.get()?;
+        t3_client::thread_views::threads::context_window::thread_context_window(
+            &projection.source(),
+        )
+    });
+    let server_count = computed(move || {
+        discovery.map_or(0, |servers| {
+            servers.with(|discovery| discovery.as_ref().map_or(0, |(_, servers)| servers.len()))
+        })
+    });
     // ThreadDetailsCard measures each density's content once it renders, per set of items.
     let content_key = computed(move || {
-        DETAILS_ITEMS
+        let items = DETAILS_ITEMS
             .iter()
             .filter(|(id, _, _)| visible(id))
             .map(|(id, _, _)| *id)
             .collect::<Vec<_>>()
-            .join(",")
+            .join(",");
+        (
+            items,
+            server_count.get(),
+            limits.with(|limits| limits.as_ref().map(|(limits, _)| limits.windows.len())),
+            context_window.with(Option::is_some),
+        )
     });
-    let heights = signal((String::new(), 0.0_f64, 0.0_f64));
+    let heights = signal((None, 0.0_f64, 0.0_f64));
     let density = computed(move || {
         let key = content_key.get();
         let (full, compact) = heights.with(|(measured, full, compact)| {
-            if *measured == key {
+            if measured.as_ref() == Some(&key) {
                 (*full, *compact)
             } else {
                 (0.0, 0.0)
@@ -297,6 +392,11 @@ pub fn thread_details_panel(
             automations: automations.is_some()
                 && visible("automations")
                 && context.with(Option::is_some),
+            servers: density == DetailsDensity::Full
+                && visible("servers")
+                && server_count.get() > 0,
+            usage: visible("usage") && limits.with(Option::is_some),
+            context: visible("context") && context_window.with(Option::is_some),
         }
     });
 
@@ -376,16 +476,26 @@ pub fn thread_details_panel(
     let menu_open = signal(false);
     let context_menu_open = signal(false);
     let items_runtime = details.get();
+    let now_minute = computed(|| crate::state::clock::now_ms().div_euclid(60_000) * 60_000);
     let content = view()
         .app_class(tw("group/details-items"))
         .on_layout(move |bounds: &Bounds<Points>| {
             // The card's border is the frame's offsetHeight − clientHeight in the source.
-            let height = f64::from(bounds.size.height.0) + 2.0;
+            let overflow = if show.get_untracked().servers {
+                servers::overflow_height(
+                    server_rows_visible.get_untracked(),
+                    server_count.get_untracked(),
+                )
+            } else {
+                0.0
+            };
+            // Like the web card, overflow rows scroll without changing the fitting density.
+            let height = (f64::from(bounds.size.height.0) + 2.0 - overflow).max(0.0);
             let key = content_key.get_untracked();
             let density = density.get_untracked();
             heights.update(|(measured, full, compact)| {
-                if *measured != key {
-                    *measured = key;
+                if measured.as_ref() != Some(&key) {
+                    *measured = Some(key);
                     *full = 0.0;
                     *compact = 0.0;
                 }
@@ -398,15 +508,59 @@ pub fn thread_details_panel(
         })
         .child(workspace)
         .child(version_control_section)
+        .child(server_service.zip(discovery).map(|(service, discovery)| {
+            when(
+                move || show.with(|s| s.servers),
+                move || {
+                    servers::servers_section(
+                        key.clone(),
+                        service.clone(),
+                        discovery,
+                        Prop::bind(move || show.with(|s| s.workspace() || s.branch || s.git)),
+                        owner,
+                        stop_in_progress,
+                        server_rows_visible,
+                    )
+                },
+            )
+        }))
         .child(automations.map(|automations| {
             when(
                 move || show.with(|s| s.automations),
                 move || {
                     automations.section(Prop::bind(move || {
-                        show.with(|s| s.workspace() || s.branch || s.git)
+                        show.with(|s| s.workspace() || s.branch || s.git || s.servers)
                     }))
                 },
             )
+        }))
+        .child(dynamic(move || {
+            if !show.with(|s| s.usage) {
+                return None;
+            }
+            let (limits, format) = limits.get()?;
+            Some(usage::limits_section(
+                &limits,
+                &format,
+                now_minute.get(),
+                Prop::bind(move || {
+                    show.with(|s| s.workspace() || s.branch || s.git || s.servers || s.automations)
+                }),
+            ))
+        }))
+        .child(dynamic(move || {
+            if !show.with(|s| s.context) {
+                return None;
+            }
+            let context = context_window.get()?;
+            Some(usage::context_section(
+                &context,
+                Prop::bind(move || {
+                    show.with(|s| {
+                        s.workspace() || s.branch || s.git || s.servers || s.automations || s.usage
+                    })
+                }),
+            ))
         }))
         // Shown only when no section has content, so an emptied card can be refilled.
         .child(items_runtime.clone().map(|runtime| {
@@ -521,6 +675,8 @@ pub fn thread_details_card(max_height: Prop<f32>, children: impl IntoElement) ->
         .border_color(move || tokens().color("contrast-foreground").unwrap_or_default().opacity(0.1))
         .child(
             scroll()
+                .test_id("thread-details-scroll")
+                .max_h(move || px((max_height.get() - 2.0).max(0.0)))
                 .app_class(tw("min-h-0"))
                 .child(view().child(children)),
         )

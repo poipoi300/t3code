@@ -5,17 +5,25 @@ use crate::screens::panel::{
     branch::{BranchSelectorBackend, BranchSelectorState, branch_toolbar_branch_selector},
     details::{
         EditorPickerBackend, ProjectScriptsBackend, ThreadDetailsBackend, ThreadDetailsRuntime,
+        ThreadServersBackend,
     },
     git_actions::*,
 };
 use futures::{StreamExt, future::LocalBoxFuture, stream::LocalBoxStream};
 use std::rc::Rc;
+use t3_client::preview::browser::{BrowserCommandError, BrowserPreview, ThreadServerAccess};
 use t3_client::{
     ClientError,
     platform::Platform,
     workspace::git_panel::{GitPanel, actions as client},
 };
-use t3_contracts::{git::*, source_control::*};
+use t3_contracts::{
+    git::*,
+    preview::{DiscoveredLocalServer, PreviewSessionSnapshot, PreviewStopLocalServerInput},
+    provider_usage_limits::ServerProviderUsageLimits,
+    settings::TimestampFormat,
+    source_control::*,
+};
 
 pub struct GitPanelBinding<P: Platform + Clone + 'static>(GitPanel<P>);
 pub fn thread_details<P: Platform + Clone + 'static>(service: GitPanel<P>) -> GitPanel<P> {
@@ -295,6 +303,48 @@ impl<P: Platform + Clone + 'static> ThreadDetailsBackend for DetailsBinding<P> {
     }
     fn project_scripts(&self, key: &t3_client::types::ThreadKey) -> Rc<dyn ProjectScriptsBackend> {
         Rc::new(ScriptsBinding(project_scripts(self.0.clone(), key)))
+    }
+    fn servers(&self, key: &t3_client::types::ThreadKey) -> Option<Rc<dyn ThreadServersBackend>> {
+        Some(Rc::new(self.0.details_browser(key)))
+    }
+    fn usage(
+        &self,
+        key: &t3_client::types::ThreadKey,
+    ) -> LocalBoxStream<'static, Option<(ServerProviderUsageLimits, TimestampFormat)>> {
+        self.0.details_usage(key)
+    }
+}
+
+impl<P: Platform + Clone + 'static> ThreadServersBackend for BrowserPreview<P> {
+    fn access(&self) -> LocalBoxStream<'static, Option<ThreadServerAccess>> {
+        let browser = self.clone();
+        futures::stream::once(async {})
+            .chain(self.changes())
+            .map(move |()| browser.thread_server_access())
+            .boxed_local()
+    }
+    fn discover(
+        &self,
+        access: &ThreadServerAccess,
+    ) -> LocalBoxStream<'static, Result<Vec<DiscoveredLocalServer>, ClientError>> {
+        self.thread_servers(access)
+    }
+    fn open(
+        &self,
+        access: ThreadServerAccess,
+        url: String,
+    ) -> LocalBoxFuture<'static, Result<PreviewSessionSnapshot, BrowserCommandError>> {
+        self.open_discovered_server(access, url)
+    }
+    fn external_url(&self, url: &str) -> String {
+        self.discovered_external_url(url)
+    }
+    fn stop(
+        &self,
+        access: ThreadServerAccess,
+        input: PreviewStopLocalServerInput,
+    ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
+        self.stop_local_server(access, input)
     }
 }
 

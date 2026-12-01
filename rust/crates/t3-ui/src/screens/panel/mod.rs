@@ -227,12 +227,13 @@ fn MountedThreadWorkspace(props: MountedThreadWorkspaceProps) -> impl IntoElemen
             .map_or((canvas_size.get().1 - 52.0).max(0.0), |p| p.height)
     });
     let make_slots = move || details_slots(selected.get());
-    let inline_details = details::thread_details_target(
+    let inline_details = details::thread_details_target_at_placement(
         host,
         key.clone(),
         Prop::bind(move || inline.get()),
         details_height,
         make_slots(),
+        Prop::bind(move || inline.get()),
     );
     let header = nsh_base::popover()
         .open(move || Some(!inline.get() && host.thread_panel_open(&selected.get(), false)))
@@ -260,10 +261,11 @@ fn MountedThreadWorkspace(props: MountedThreadWorkspaceProps) -> impl IntoElemen
                     view()
                         .w(px(280.0))
                         .max_w(move || px((window().width.0 - 24.0).max(0.0)))
-                        .child(details::thread_details_panel(
+                        .child(details::thread_details_panel_with_activity(
                             selected.get(),
                             details_height,
                             make_slots(),
+                            Prop::bind(move || host.thread_panel_open(&selected.get(), false)),
                         ))
                         .into_element()
                 })

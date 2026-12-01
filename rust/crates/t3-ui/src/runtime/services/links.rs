@@ -159,43 +159,62 @@ pub(crate) fn thread_external_link(
                 let Some(url) = raw().and_then(|href| (opener.check)(&href)) else {
                     return;
                 };
-                let modified = match event {
-                    EventPayload::Press(press) if press.clicks != 0 => {
-                        press.modifiers.ctrl || press.modifiers.cmd
-                    }
-                    _ => keys.is_some_and(|keys| {
-                        keys.context
-                            .modifiers
-                            .with_untracked(|state| state.modifiers.ctrl || state.modifiers.meta)
-                    }),
-                };
-                if !modified
-                    && let Some((thread, panel)) = thread.clone().zip(panel)
-                    && let Some(open) = (opener.preview)(thread.clone(), url.clone())
-                {
-                    let opener = opener.clone();
-                    opener.tasks.spawn(async move {
-                        match open.await {
-                            Ok(snapshot) => {
-                                panel.apply(&thread, Action::OpenBrowser(Some(snapshot.tab_id.0)))
-                            }
-                            Err(error) => {
-                                if matches!(
-                                    error,
-                                    BrowserCommandError::Client(ClientError::DeliveryUnknown)
-                                ) {
-                                    show_unknown_delivery();
-                                }
-                                opener.open(url);
-                            }
-                        };
-                    });
+                let preview = if prefers_system_browser(event, keys) {
+                    None
                 } else {
-                    opener.open(url);
-                }
+                    thread.clone().zip(panel).and_then(|(thread, panel)| {
+                        let open = (opener.preview)(thread.clone(), url.clone())?;
+                        Some((thread, panel, open))
+                    })
+                };
+                opener.open_preview_or_external(url, preview);
             })
             .into(),
         )
+}
+
+/// Native pointer presses carry their modifiers. Keyboard activation uses the key context.
+pub(crate) fn prefers_system_browser(event: &EventPayload, keys: Option<Keybindings>) -> bool {
+    match event {
+        EventPayload::Press(press) if press.clicks != 0 => {
+            press.modifiers.ctrl || press.modifiers.cmd
+        }
+        _ => keys.is_some_and(|keys| {
+            keys.context
+                .modifiers
+                .with_untracked(|state| state.modifiers.ctrl || state.modifiers.meta)
+        }),
+    }
+}
+
+type PreviewOpen = LocalBoxFuture<'static, Result<PreviewSessionSnapshot, BrowserCommandError>>;
+
+impl LinkOpener {
+    pub(crate) fn open_preview_or_external(
+        &self,
+        url: String,
+        preview: Option<(ThreadKey, PanelHost, PreviewOpen)>,
+    ) {
+        let Some((thread, panel, open)) = preview else {
+            self.open(url);
+            return;
+        };
+        let opener = self.clone();
+        self.tasks.spawn(async move {
+            match open.await {
+                Ok(snapshot) => panel.apply(&thread, Action::OpenBrowser(Some(snapshot.tab_id.0))),
+                Err(error) => {
+                    if matches!(
+                        error,
+                        BrowserCommandError::Client(ClientError::DeliveryUnknown)
+                    ) {
+                        show_unknown_delivery();
+                    }
+                    opener.open(url);
+                }
+            };
+        });
+    }
 }
 
 /// A link to a place inside the app (a route path, a workspace file the app opens in its own
