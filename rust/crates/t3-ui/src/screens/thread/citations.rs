@@ -148,9 +148,11 @@ impl CitationDocument {
     }
 
     pub fn add_markdown(&mut self, block: BlockId, document: &Document) {
-        let mut layout = SelectionLayout::default();
-        layout.scan(&document.blocks);
-        self.add_text(block, &document.plain_text(), layout);
+        self.add_text(
+            block,
+            &document.plain_text(),
+            SelectionLayout::new(document),
+        );
     }
 
     fn add_text(&mut self, block: BlockId, rendered: &str, layout: SelectionLayout) {
@@ -209,105 +211,251 @@ impl CitationDocument {
 
 #[derive(Default)]
 struct SelectionLayout {
-    lists: bool,
-    alerts: bool,
-    separate_views: bool,
+    copy: SelectionCopy,
+    markers: Vec<String>,
+    adjusted: bool,
 }
 
 impl SelectionLayout {
-    fn scan(&mut self, blocks: &[Block]) {
-        self.separate_views |= blocks.len() > 1;
-        for block in blocks {
+    fn new(document: &Document) -> Self {
+        let mut layout = Self::default();
+        layout.blocks(&document.blocks, 0, 2, 0);
+        layout
+    }
+
+    fn blocks(&mut self, blocks: &[Block], mut at: usize, separator: usize, depth: usize) {
+        self.adjusted |= blocks.len() > 1;
+        for (index, block) in blocks.iter().enumerate() {
+            if index > 0 {
+                self.copy.separator('\n');
+            }
+            let rendered = block.plain_text();
             match block {
-                Block::List { items, .. } => {
-                    self.lists = true;
-                    for item in items {
-                        self.scan(&item.children);
+                Block::List {
+                    items,
+                    ordered,
+                    start,
+                    ..
+                } => {
+                    self.adjusted = true;
+                    let mut item_at = at;
+                    for (index, item) in items.iter().enumerate() {
+                        if index > 0 {
+                            self.copy.separator('\n');
+                        }
+                        if item.checked == Some(true) {
+                            self.push_marker("✓".into());
+                            self.copy.separator('\t');
+                        }
+                        self.blocks(&item.children, item_at, 1, depth + 1);
+                        if item.checked.is_none() {
+                            let marker = if *ordered {
+                                format!("{}.", u64::from(*start) + index as u64)
+                            } else {
+                                ["•", "◦", "▪"][depth.min(2)].into()
+                            };
+                            self.copy.separator('\t');
+                            self.push_marker(marker);
+                        }
+                        item_at += item
+                            .children
+                            .iter()
+                            .map(|block| block.plain_text().len() + 1)
+                            .sum::<usize>();
                     }
                 }
                 Block::Blockquote { children, alert } => {
-                    self.alerts |= alert.is_some();
-                    self.scan(children);
+                    if let Some(alert) = alert {
+                        use nsh_base::text_view::Alert;
+                        self.adjusted = true;
+                        let glyph = match alert {
+                            Alert::Note | Alert::Important => "i",
+                            Alert::Tip => "✓",
+                            _ => "!",
+                        };
+                        self.push_marker(glyph.into());
+                        self.copy.separator('\t');
+                    }
+                    self.blocks(children, at, 2, depth);
                 }
-                Block::Paragraph { content } | Block::Heading { content, .. } => {
-                    self.separate_views |= has_custom_inline(content);
+                Block::Paragraph { content } | Block::Heading { content, .. }
+                    if has_custom_inline(content) =>
+                {
+                    self.adjusted = true;
+                    // The outer NSH text copies its own runs first, skipping attachments.
+                    // Child views come after it in native traversal, even inside a line.
+                    let mut children = Vec::new();
+                    self.copy.inlines(content, at, &mut children);
+                    for (at, text) in children {
+                        self.copy.separator('\t');
+                        self.copy.push(at, &text);
+                    }
                 }
-                _ => {}
+                _ => self.copy.push(at, &rendered),
             }
+            at += rendered.len() + separator;
         }
+    }
+
+    fn push_marker(&mut self, marker: String) {
+        self.copy.text.push_str(&marker);
+        self.markers.push(marker);
     }
 
     fn locate(&self, rendered: &str, selection: &TextSelectionEvent) -> Option<Range<usize>> {
         let from = selection.start? as usize;
-        let exact = || {
-            let start = utf16_byte_offset(rendered, from)?;
-            let end = utf16_byte_offset(rendered, from.checked_add(utf16_len(&selection.text))?)?;
-            (rendered.get(start..end)? == selection.text).then_some(start..end)
+        let len = utf16_len(&selection.text);
+        let exact = |text: &str, from: usize| {
+            let start = utf16_byte_offset(text, from)?;
+            let end = utf16_byte_offset(text, from.checked_add(len)?)?;
+            (text.get(start..end)? == selection.text).then_some(start..end)
         };
-        if !(self.lists || self.alerts || self.separate_views) {
-            return exact();
+        if !self.adjusted {
+            return exact(rendered, from);
+        }
+        let copy_range = exact(&self.copy.text, from).or_else(|| {
+            // Web counts the text before the range and omits the separator
+            // when the range starts exactly at the next text view.
+            let start = utf16_byte_offset(&self.copy.text, from)?;
+            if self.copy.text[start..].starts_with(['\t', '\n'])
+                && self
+                    .copy
+                    .spans
+                    .iter()
+                    .any(|(span, _)| span.start == start + 1)
+            {
+                return exact(&self.copy.text, from + 1);
+            }
+            None
+        });
+        if let Some(range) = copy_range {
+            return self.copy.project(range, rendered);
         }
 
-        // NSH copies adjacent text views with tabs or newlines and includes list/alert
-        // glyphs. A native offset in this layout cannot safely distinguish repeated matches.
-        let mut needle = String::new();
-        for part in selection.text.split_inclusive('\t') {
-            let (before, last) = part.rsplit_once('\n').unwrap_or(("", part));
-            needle.extend(before.chars().filter(|ch| selection_character(*ch)));
-            if !last.ends_with('\t') || !self.marker(last.trim()) {
-                needle.extend(last.chars().filter(|ch| selection_character(*ch)));
+        // Platform separators can differ after wrapping, and web can report
+        // an attachment placeholder. Keep word boundaries when aligning.
+        let mut parts = selection.text.split(['\t', '\n']).enumerate().peekable();
+        let mut selected = String::new();
+        while let Some((index, part)) = parts.next() {
+            let separated = index > 0 || parts.peek().is_some();
+            let marker = separated && self.markers.iter().any(|marker| marker == part.trim());
+            if !marker {
+                selected.push_str(part);
+                if parts.peek().is_some() {
+                    selected.push(' ');
+                }
             }
         }
-        if needle.is_empty() || self.marker(selection.text.trim()) {
+        let (needle, _) = normalized_selection(&selected);
+        let needle = needle.trim();
+        if needle.is_empty() || self.markers.iter().any(|marker| marker == needle) {
             return None;
         }
-        let compact: String = rendered
-            .chars()
-            .filter(|ch| selection_character(*ch))
-            .collect();
-        let first = compact.find(&needle)?;
-        // Search from the following character to detect overlapping duplicates too.
-        if compact[first + needle.chars().next()?.len_utf8()..].contains(&needle) {
+        let (text, offsets) = normalized_selection(rendered);
+        let first = text.find(needle)?;
+        // When no native position can be validated, never guess between matches.
+        if text[first + needle.chars().next()?.len_utf8()..].contains(needle) {
             return None;
         }
-        if let Some(range) = exact() {
-            return Some(range);
-        }
+        let start = offsets[first];
+        let last = first + needle.len() - needle.chars().next_back()?.len_utf8();
+        let end = offsets[last];
+        Some(start..end + rendered[end..].chars().next()?.len_utf8())
+    }
+}
 
-        let mut offset = 0;
-        let mut start = None;
-        for (byte, ch) in rendered
-            .char_indices()
-            .filter(|(_, ch)| selection_character(*ch))
+#[derive(Default)]
+struct SelectionCopy {
+    text: String,
+    spans: Vec<(Range<usize>, usize)>,
+}
+
+impl SelectionCopy {
+    fn push(&mut self, rendered_at: usize, text: &str) {
+        let start = self.text.len();
+        self.text.push_str(text);
+        if !text.is_empty() {
+            self.spans.push((start..self.text.len(), rendered_at));
+        }
+    }
+
+    fn separator(&mut self, separator: char) {
+        if !self.text.is_empty() {
+            self.text.push(separator);
+        }
+    }
+
+    fn inlines(&mut self, content: &[Inline], mut at: usize, children: &mut Vec<(usize, String)>) {
+        for inline in content {
+            let text = inline.plain_text();
+            if let Some(content) = inline_content(inline) {
+                self.inlines(content, at, children);
+            } else if matches!(inline, Inline::Custom(_)) {
+                children.push((at, text.clone()));
+            } else if !is_attachment(inline) {
+                self.push(at, &text);
+            }
+            at += text.len();
+        }
+    }
+
+    fn project(&self, range: Range<usize>, rendered: &str) -> Option<Range<usize>> {
+        let mut selected = self
+            .spans
+            .iter()
+            .filter_map(|(span, at)| {
+                let start = range.start.max(span.start);
+                let end = range.end.min(span.end);
+                (start < end).then(|| {
+                    (
+                        start..end,
+                        at + (start - span.start)..at + (end - span.start),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        if selected
+            .iter()
+            .any(|(copy, source)| rendered.get(source.clone()) != self.text.get(copy.clone()))
         {
-            if offset == first {
-                start = Some(byte);
-            }
-            offset += ch.len_utf8();
-            if offset == first + needle.len() {
-                return Some(start?..byte + ch.len_utf8());
-            }
+            return None;
         }
-        None
-    }
-
-    fn marker(&self, text: &str) -> bool {
-        (self.alerts && matches!(text, "i" | "!" | "✓"))
-            || (self.lists
-                && (matches!(text, "•" | "◦" | "▪" | "✓")
-                    || text.strip_suffix('.').is_some_and(|ordinal| {
-                        !ordinal.is_empty() && ordinal.bytes().all(|byte| byte.is_ascii_digit())
-                    })))
+        selected.sort_unstable_by_key(|(_, range)| range.start);
+        let mut selected = selected.into_iter().map(|(_, range)| range);
+        let mut result = selected.next()?;
+        for range in selected {
+            if result.end < range.start && !rendered[result.end..range.start].trim().is_empty() {
+                return None;
+            }
+            result.end = result.end.max(range.end);
+        }
+        Some(result)
     }
 }
 
-fn selection_character(ch: char) -> bool {
-    !ch.is_whitespace() && ch != '\u{fffc}'
+fn normalized_selection(text: &str) -> (String, Vec<usize>) {
+    let mut result = String::new();
+    let mut offsets = Vec::new();
+    for (offset, ch) in text.char_indices() {
+        if ch == '\u{fffc}' || (ch.is_whitespace() && result.ends_with(' ')) {
+            continue;
+        }
+        let ch = if ch.is_whitespace() { ' ' } else { ch };
+        result.push(ch);
+        offsets.extend(std::iter::repeat_n(offset, ch.len_utf8()));
+    }
+    (result, offsets)
 }
 
-fn has_custom_inline(content: &[Inline]) -> bool {
-    content.iter().any(|inline| match inline {
-        Inline::Custom(_) => true,
+fn is_attachment(inline: &Inline) -> bool {
+    matches!(
+        inline,
+        Inline::Custom(_) | Inline::Math { .. } | Inline::Image(_)
+    )
+}
+
+fn inline_content(inline: &Inline) -> Option<&[Inline]> {
+    match inline {
         Inline::Strong { content }
         | Inline::Emphasis { content }
         | Inline::Strikethrough { content }
@@ -316,8 +464,14 @@ fn has_custom_inline(content: &[Inline]) -> bool {
         | Inline::Superscript { content }
         | Inline::Subscript { content }
         | Inline::Small { content }
-        | Inline::Link { content, .. } => has_custom_inline(content),
-        _ => false,
+        | Inline::Link { content, .. } => Some(content),
+        _ => None,
+    }
+}
+
+fn has_custom_inline(content: &[Inline]) -> bool {
+    content.iter().any(|inline| {
+        is_attachment(inline) || inline_content(inline).is_some_and(has_custom_inline)
     })
 }
 
@@ -536,4 +690,91 @@ pub(super) fn selection_toolbar(
             }))
         }))
         .into_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_engine::{EngineConfig, Root};
+    use nsh_testing::Headless;
+    use t3_client::types::{EnvironmentId, ThreadId};
+
+    #[component]
+    fn CitationPendingFixture() -> impl IntoElement {
+        let origin = ThreadKey {
+            environment: EnvironmentId("env".into()),
+            thread: ThreadId("origin".into()),
+        };
+        let target = ThreadKey {
+            thread: ThreadId("target".into()),
+            ..origin.clone()
+        };
+        let nav = Navigator::new(Route::Thread(origin.clone()));
+        provide_context(nav);
+        let origin = ThreadCitations::new(origin);
+        let jump = origin.open_action();
+        let request = AssistantCitation {
+            version: 1,
+            environment_id: target.environment.clone(),
+            thread_id: target.thread.clone(),
+            message_id: MessageId("message".into()),
+            text: "quoted text".into(),
+            start: 0,
+            end: 11,
+            prefix: String::new(),
+            suffix: String::new(),
+            comment: None,
+        };
+        let return_target = target.clone();
+        let mounted = signal(false);
+        view()
+            .child(
+                nsh_base::button()
+                    .test_id("queue-jump")
+                    .on_press(move || jump(&request))
+                    .child(text("Queue jump")),
+            )
+            .child(
+                nsh_base::button()
+                    .test_id("leave-target")
+                    .on_press(move || nav.open(Route::Home))
+                    .child(text("Leave target")),
+            )
+            .child(
+                nsh_base::button()
+                    .test_id("return-target")
+                    .on_press(move || {
+                        nav.open(Route::Thread(return_target.clone()));
+                        mounted.set(true);
+                    })
+                    .child(text("Return target")),
+            )
+            .child(dynamic(move || {
+                mounted.get().then(|| {
+                    let destination = ThreadCitations::new(target.clone());
+                    text(move || {
+                        if destination.request.get().is_some() {
+                            "Stale request"
+                        } else {
+                            "No request"
+                        }
+                    })
+                })
+            }))
+    }
+
+    #[test]
+    fn citation_pending_jump_expires_after_leaving_an_unmounted_destination() {
+        let mut app = Headless::start(EngineConfig {
+            ui_sets: crate::registries(),
+            ..EngineConfig::new(Root::of::<CitationPendingFixture>())
+        })
+        .unwrap();
+        app.wait_for("id:queue-jump").unwrap();
+        app.press("id:queue-jump").unwrap();
+        app.press("id:leave-target").unwrap();
+        app.press("id:return-target").unwrap();
+        app.next_frame(nsh_testing::WAIT).unwrap();
+        assert!(app.screen().shows("No request"));
+    }
 }

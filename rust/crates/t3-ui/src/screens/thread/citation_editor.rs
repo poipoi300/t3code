@@ -40,9 +40,14 @@ pub(in crate::screens) struct EditCitation {
     pub toggle: Rc<ToggleCitation>,
     pub resume: Rc<ResumeComposer>,
     #[cfg(test)]
+    pub comment: Rc<ProbeComment>,
+    #[cfg(test)]
     pub pencil: Option<Stored<Option<ElementRef>>>,
 }
 type Submit = Rc<dyn Fn(ComposerSnapshot, ComposerDispatchMode) -> bool>;
+
+#[cfg(test)]
+type ProbeComment = dyn Fn(Option<String>) -> Option<String>;
 
 #[cfg(test)]
 type ProbeSave = Rc<dyn Fn()>;
@@ -71,6 +76,7 @@ pub(super) fn composer_citation_editor<P: Platform + Clone + 'static>(
     let opened_prompt = Rc::new(RefCell::new(None::<Rc<ComposerDraftView>>));
     let trigger = signal(None::<ElementRef>);
     let focus = element_ref();
+    let fallback_anchor = element_ref();
     {
         let comments = comments.clone();
         watch(async move {
@@ -305,6 +311,17 @@ pub(super) fn composer_citation_editor<P: Platform + Clone + 'static>(
         toggle: Rc::new(toggle),
         resume: Rc::new(resume),
         #[cfg(test)]
+        comment: {
+            let comments = comments.clone();
+            Rc::new(move |draft| {
+                let open = comments.snapshot()?;
+                if let Some(draft) = draft {
+                    comments.draft_changed(&open.key, draft).unwrap();
+                }
+                Some(open.citation.text.clone())
+            })
+        },
+        #[cfg(test)]
         pencil: use_context::<CitationEditorProbe>().map(|probe| probe.pencil),
     });
     let focused = signal(false);
@@ -340,9 +357,11 @@ pub(super) fn composer_citation_editor<P: Platform + Clone + 'static>(
     });
 
     let too_long = move || utf16_len(&draft.get()) > ASSISTANT_CITATION_MAX_COMMENT_LENGTH;
-    dynamic(move || {
+    view()
+        .child(view().element_ref(&fallback_anchor).w_full().h(px(0.0)))
+        .child(dynamic(move || {
         let token = active.get()?;
-        let anchor = trigger.get().unwrap_or(anchor);
+        let trigger = trigger.get();
         // Draft text and validation are reactive props so typing keeps the same native field.
         Some(untracked(|| {
             let finish_outside = finish.clone();
@@ -350,9 +369,14 @@ pub(super) fn composer_citation_editor<P: Platform + Clone + 'static>(
             let cancel = finish.clone();
             let save = finish.clone();
             let field = comments.clone();
-            overlay()
-                .anchor_content(&anchor)
-                .placement(Placement::Top)
+            let popup = overlay();
+            // The zero-height sibling owns outside-press handling. The editor
+            // supplies only the vertical edges used to place the popup.
+            let popup = match trigger {
+                Some(trigger) => popup.anchor_content(&trigger),
+                None => popup.anchor_beside(&fallback_anchor, &anchor),
+            };
+            popup.placement(Placement::Top)
                 .align(Align::Start)
                 .margin(px(8.0))
                 .offset(px(6.0))
@@ -404,7 +428,7 @@ pub(super) fn composer_citation_editor<P: Platform + Clone + 'static>(
                                     move || save(CommentAction::Save))
                             }))))
         }))
-    }).into_element()
+    })).into_element()
 }
 
 fn citation_run<'a>(
