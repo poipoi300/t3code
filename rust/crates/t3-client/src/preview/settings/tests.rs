@@ -16,6 +16,7 @@ use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
 
 const REPORT: &str = "preview.reportProfiles";
 const OPEN: &str = "preview.open";
+const CLEAR: &str = "preview.clearProfile";
 const URL: &str = "https://example.test/";
 
 struct Fixture {
@@ -42,6 +43,7 @@ impl Fixture {
             });
             server.register(REPORT, CallKind::Unary);
             server.register(OPEN, CallKind::Unary);
+            server.register(CLEAR, CallKind::Unary);
             server.reply(REPORT, Ok(Value::Null));
         }
         let platform = host.platform().with_environment(&peer);
@@ -77,6 +79,31 @@ impl Fixture {
             peer,
             key,
         }
+    }
+
+    fn stored_settings(&mut self) -> ClientSettingsSchema {
+        let raw = self
+            .pool
+            .run_until(
+                self.host
+                    .platform()
+                    .get(StorageArea::Ordinary, self.key.clone()),
+            )
+            .expect("read settings")
+            .expect("stored settings");
+        serde_json::from_slice::<Record<ClientSettingsSchema>>(&raw)
+            .expect("decode settings")
+            .payload
+    }
+
+    fn set_host_browser_capability(&self, enabled: bool) {
+        let environment = EnvironmentId("host".into());
+        let store = self.client.store();
+        let state = store.snapshot();
+        let current = &state.environments[&environment];
+        let mut config = (**current.config.as_ref().expect("connected config")).clone();
+        config.environment.capabilities.server_browser = Some(enabled);
+        assert!(store.set_config(&environment, current.session, config));
     }
 }
 
@@ -385,4 +412,397 @@ fn app_link_requires_the_server_browser_capability() {
         thread: ThreadId("thread".into()),
     });
     assert!(preview.open_link_in_app(URL.into()).is_none());
+}
+
+#[test]
+fn profile_save_rechecks_compatibility_without_replacing_the_session() {
+    let mut fixture = Fixture::new("default");
+    let env = EnvironmentId("host".into());
+    let service = fixture.client.browser_settings();
+    let BrowserCompatibility::Available(generation) = service.compatibility(&env) else {
+        panic!("browser must initially be available");
+    };
+    let platform = fixture.host.platform();
+    let saved = fixture
+        .pool
+        .run_until(platform.get(StorageArea::Ordinary, fixture.key.clone()))
+        .expect("stored bytes");
+    let load = fixture.host.defer_read(fixture.key.clone());
+    let save = service.save(Some(&env), BrowserPreference::Profile("work".into()));
+    fixture.pool.run_until_stalled();
+    let read = fixture.host.defer_read(fixture.key.clone());
+    load.send(saved.clone()).expect("release load");
+    fixture.pool.run_until_stalled();
+
+    fixture.set_host_browser_capability(false);
+    assert_eq!(
+        service.compatibility(&env),
+        BrowserCompatibility::Unavailable(generation)
+    );
+    read.send(saved).expect("release transaction read");
+    assert!(matches!(
+        fixture.pool.run_until(save),
+        Err(ClientError::SessionChanged)
+    ));
+    assert_eq!(
+        fixture.stored_settings().browser_default_profile_id,
+        "default"
+    );
+}
+
+#[test]
+fn a_profile_cannot_be_renamed_to_blank_or_renamed_through_a_built_in_id() {
+    let mut fixture = Fixture::new("work");
+    let service = fixture.client.browser_settings();
+    for (id, name) in [
+        ("work", "   "),
+        ("default", "New"),
+        ("incognito", "New"),
+        ("missing", "New"),
+    ] {
+        let result = fixture.pool.run_until(service.save(
+            None,
+            BrowserPreference::RenameProfile {
+                id: id.into(),
+                name: name.into(),
+            },
+        ));
+        assert!(result.is_err(), "rename {id:?} to {name:?}");
+    }
+    assert_eq!(fixture.stored_settings().browser_profiles[0].name, "Work");
+    fixture
+        .pool
+        .run_until(service.save(
+            None,
+            BrowserPreference::RenameProfile {
+                id: "work".into(),
+                name: format!("  {}  ", "🧑".repeat(30)),
+            },
+        ))
+        .expect("rename profile");
+    let settings = fixture.stored_settings();
+    assert_eq!(settings.browser_profiles[0].name, "🧑".repeat(24));
+    assert_eq!(settings.browser_default_profile_id, "work");
+}
+
+#[test]
+fn blank_profile_creation_uses_unique_names_and_enforces_the_limit_at_write_time() {
+    let mut fixture = Fixture::new("work");
+    let service = fixture.client.browser_settings();
+    let preferences = fixture.client.composer_preferences();
+    fixture
+        .pool
+        .run_until(preferences.update(|settings| {
+            settings
+                .browser_profiles
+                .extend(
+                    (1..BROWSER_PROFILE_MAX_COUNT - 1).map(|index| BrowserProfile {
+                        id: format!("unused-{index}"),
+                        name: if index == 1 {
+                            "New profile".into()
+                        } else {
+                            format!("Existing {index}")
+                        },
+                        kind: BrowserProfileKind::Persistent,
+                    }),
+                );
+        }))
+        .expect("seed catalog one below the limit");
+    let create = || {
+        service.save(
+            None,
+            BrowserPreference::CreateProfile {
+                name: "New profile".into(),
+            },
+        )
+    };
+    fixture
+        .pool
+        .run_until(create())
+        .expect("create the last profile");
+    let settings = fixture.stored_settings();
+    assert_eq!(settings.browser_profiles.len(), BROWSER_PROFILE_MAX_COUNT);
+    let created = settings.browser_profiles.last().expect("created profile");
+    assert_eq!(created.name, "New profile 2");
+    assert!(created.id.starts_with("profile-"));
+    assert_eq!(created.kind, BrowserProfileKind::Persistent);
+    assert!(fixture.pool.run_until(create()).is_err());
+    assert_eq!(
+        fixture.stored_settings().browser_profiles,
+        settings.browser_profiles
+    );
+    assert_eq!(settings.browser_default_profile_id, "work");
+}
+
+#[test]
+fn clear_keeps_the_profile_and_removing_the_current_default_resets_it() {
+    let mut fixture = Fixture::new("work");
+    fixture
+        .pool
+        .run_until(fixture.client.pair(fixture.peer.pairing()))
+        .expect("pair peer");
+    fixture.pool.run_until_stalled();
+    let service = fixture.client.browser_settings();
+    for (mode, profile) in [
+        (ProfileDataOperation::Clear, "default"),
+        (ProfileDataOperation::Clear, "work"),
+        (ProfileDataOperation::Remove, "work"),
+    ] {
+        let command = service
+            .bind_profile_data(mode, profile.into())
+            .expect("bind destructive action");
+        for server in [&fixture.host, &fixture.peer] {
+            server.reply(CLEAR, Ok(Value::Null));
+        }
+        fixture
+            .pool
+            .run_until(service.run_profile_data(command))
+            .expect("clear data");
+        let settings = fixture.stored_settings();
+        if mode == ProfileDataOperation::Clear {
+            assert_eq!(settings.browser_default_profile_id, "work");
+            assert_eq!(settings.browser_profiles[0].id, "work");
+        } else {
+            assert_eq!(settings.browser_default_profile_id, "default");
+            assert!(settings.browser_profiles.is_empty());
+        }
+    }
+    for server in [&fixture.host, &fixture.peer] {
+        assert_eq!(
+            server.calls(CLEAR),
+            [
+                json!({"profileId":"default"}),
+                json!({"profileId":"work"}),
+                json!({"profileId":"work"}),
+            ]
+        );
+    }
+    for (mode, id) in [
+        (ProfileDataOperation::Remove, "default"),
+        (ProfileDataOperation::Clear, "incognito"),
+        (ProfileDataOperation::Remove, "work"),
+    ] {
+        assert!(matches!(
+            service.bind_profile_data(mode, id.into()),
+            Err(ClientError::SessionChanged)
+        ));
+    }
+}
+
+#[test]
+fn clear_confirmation_refuses_a_replaced_session() {
+    let mut fixture = Fixture::new("default");
+    let service = fixture.client.browser_settings();
+    let action = service
+        .bind_profile_data(ProfileDataOperation::Clear, "work".into())
+        .expect("bind clear");
+    fixture.host.reply(REPORT, Ok(Value::Null));
+    fixture
+        .pool
+        .run_until(fixture.client.reconnect(&EnvironmentId("host".into())))
+        .expect("reconnect host");
+    fixture.pool.run_until_stalled();
+    assert!(matches!(
+        fixture.pool.run_until(service.run_profile_data(action)),
+        Err(ClientError::SessionChanged)
+    ));
+    assert!(fixture.host.calls(CLEAR).is_empty());
+}
+
+#[test]
+fn clear_confirmation_refuses_a_changed_destination_set_before_sending() {
+    let mut fixture = Fixture::new("default");
+    let service = fixture.client.browser_settings();
+    let action = service
+        .bind_profile_data(ProfileDataOperation::Clear, "work".into())
+        .expect("bind clear");
+    fixture
+        .pool
+        .run_until(fixture.client.pair(fixture.peer.pairing()))
+        .expect("pair peer");
+    fixture.pool.run_until_stalled();
+    assert!(matches!(
+        fixture.pool.run_until(service.run_profile_data(action)),
+        Err(ClientError::SessionChanged)
+    ));
+    assert!(fixture.host.calls(CLEAR).is_empty());
+    assert!(fixture.peer.calls(CLEAR).is_empty());
+}
+
+#[test]
+fn clear_confirmation_refuses_a_restricted_destination_before_sending_to_any() {
+    let mut fixture = Fixture::new("default");
+    fixture.peer.set_permissions(&["orchestration:read"]);
+    fixture
+        .pool
+        .run_until(fixture.client.pair(fixture.peer.pairing()))
+        .expect("pair restricted peer");
+    fixture.pool.run_until_stalled();
+    let service = fixture.client.browser_settings();
+    assert!(!service.can_clear_profiles());
+    let action = service
+        .bind_profile_data(ProfileDataOperation::Clear, "work".into())
+        .expect("bind sessions");
+    assert!(matches!(
+        fixture.pool.run_until(service.run_profile_data(action)),
+        Err(ClientError::SessionChanged)
+    ));
+    assert!(fixture.host.calls(CLEAR).is_empty());
+    assert!(fixture.peer.calls(CLEAR).is_empty());
+}
+
+#[test]
+fn removing_a_profile_keeps_the_catalog_when_clear_does_not_finish() {
+    for loses_reply in [false, true] {
+        let mut fixture = Fixture::new("work");
+        let service = fixture.client.browser_settings();
+        let action = service
+            .bind_profile_data(ProfileDataOperation::Remove, "work".into())
+            .expect("bind removal");
+        let held = fixture.host.defer_reply(CLEAR);
+        let remove = service.run_profile_data(action);
+        fixture.pool.run_until_stalled();
+        assert_eq!(fixture.host.calls(CLEAR), [json!({"profileId":"work"})]);
+        assert_eq!(fixture.stored_settings().browser_profiles[0].id, "work");
+        if loses_reply {
+            let _reconnect = fixture.host.defer_socket();
+            fixture.host.disconnect_sockets();
+            assert!(matches!(
+                fixture.pool.run_until(remove),
+                Err(ClientError::DeliveryUnknown)
+            ));
+            drop(held);
+        } else {
+            held.send(Err(json!({
+                "_tag":"EnvironmentAuthorizationError", "message":"fixture rejection", "requiredScope":"preview:operate"
+            }))).expect("reject clear");
+            assert!(matches!(
+                fixture.pool.run_until(remove),
+                Err(ClientError::Rejected { .. })
+            ));
+        }
+        let settings = fixture.stored_settings();
+        assert_eq!(settings.browser_profiles[0].id, "work");
+        assert_eq!(settings.browser_default_profile_id, "work");
+    }
+}
+
+#[test]
+fn clear_classifies_unsent_and_unconfirmed_calls() {
+    for error in [
+        RpcCallError::<Value>::NotSent(ClientError::Disconnected),
+        RpcCallError::NotSent(ClientError::PermissionDenied {
+            method: CLEAR.into(),
+        }),
+    ] {
+        assert!(matches!(
+            profile_write_error(error),
+            ClientError::SessionChanged
+        ));
+    }
+    for error in [
+        RpcCallError::<Value>::Unknown,
+        RpcCallError::Interrupted,
+        RpcCallError::InvalidResponse,
+        RpcCallError::Defect,
+        RpcCallError::Overflow,
+    ] {
+        assert!(matches!(
+            profile_write_error(error),
+            ClientError::DeliveryUnknown
+        ));
+    }
+}
+
+#[test]
+fn no_profile_data_action_can_bind_without_an_eligible_server() {
+    let fixture = Fixture::new("default");
+    fixture.set_host_browser_capability(false);
+    let service = fixture.client.browser_settings();
+    assert!(!service.can_clear_profiles());
+    assert!(matches!(
+        service.bind_profile_data(ProfileDataOperation::Clear, "default".into()),
+        Err(ClientError::SessionChanged)
+    ));
+}
+
+#[test]
+fn stale_profile_confirmation_refuses_a_removed_catalog_entry() {
+    let mut fixture = Fixture::new("work");
+    let service = fixture.client.browser_settings();
+    let action = service
+        .bind_profile_data(ProfileDataOperation::Clear, "work".into())
+        .expect("bind clear");
+    fixture
+        .pool
+        .run_until(fixture.client.composer_preferences().update(|settings| {
+            settings.browser_profiles.clear();
+        }))
+        .expect("remove profile in another view");
+    assert!(matches!(
+        fixture.pool.run_until(service.run_profile_data(action)),
+        Err(ClientError::SessionChanged)
+    ));
+    assert!(fixture.host.calls(CLEAR).is_empty());
+}
+
+#[test]
+fn removal_retains_settings_if_the_session_changes_after_the_clear_reply() {
+    let mut fixture = Fixture::new("work");
+    let service = fixture.client.browser_settings();
+    let action = service
+        .bind_profile_data(ProfileDataOperation::Remove, "work".into())
+        .expect("bind remove");
+    let held = fixture.host.defer_reply(CLEAR);
+    let removal = service.run_profile_data(action);
+    fixture.pool.run_until_stalled();
+    assert_eq!(fixture.host.calls(CLEAR).len(), 1);
+    let platform = fixture.host.platform();
+    let saved = fixture
+        .pool
+        .run_until(platform.get(StorageArea::Ordinary, fixture.key.clone()))
+        .expect("stored bytes");
+    let read = fixture.host.defer_read(fixture.key.clone());
+    held.send(Ok(Value::Null)).expect("clear finished");
+    fixture.pool.run_until_stalled();
+
+    fixture.host.reply(REPORT, Ok(Value::Null));
+    fixture
+        .pool
+        .run_until(fixture.client.reconnect(&EnvironmentId("host".into())))
+        .expect("replace session");
+    fixture.pool.run_until_stalled();
+    read.send(saved).expect("release settings transaction read");
+    assert!(matches!(
+        fixture.pool.run_until(removal),
+        Err(ClientError::DeliveryUnknown)
+    ));
+    let settings = fixture.stored_settings();
+    assert_eq!(settings.browser_profiles[0].id, "work");
+    assert_eq!(settings.browser_default_profile_id, "work");
+}
+
+#[test]
+fn clearing_one_of_multiple_servers_never_removes_the_profile() {
+    let mut fixture = Fixture::new("work");
+    fixture
+        .pool
+        .run_until(fixture.client.pair(fixture.peer.pairing()))
+        .expect("pair peer");
+    fixture.pool.run_until_stalled();
+    let service = fixture.client.browser_settings();
+    fixture.host.reply(CLEAR, Ok(Value::Null));
+    fixture.peer.reply(CLEAR, Err(json!({
+        "_tag":"EnvironmentAuthorizationError", "message":"denied", "requiredScope":"preview:operate"
+    })));
+    let action = service
+        .bind_profile_data(ProfileDataOperation::Remove, "work".into())
+        .expect("bind remove");
+    assert!(matches!(
+        fixture.pool.run_until(service.run_profile_data(action)),
+        Err(ClientError::DeliveryUnknown)
+    ));
+    assert_eq!(fixture.host.calls(CLEAR).len(), 1);
+    assert_eq!(fixture.peer.calls(CLEAR).len(), 1);
+    assert_eq!(fixture.stored_settings().browser_profiles[0].id, "work");
 }

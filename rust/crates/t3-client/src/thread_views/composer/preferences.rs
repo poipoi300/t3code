@@ -86,6 +86,17 @@ impl<P: Platform + 'static> ComposerPreferences<P> {
         &self,
         edit: impl FnOnce(&mut ClientSettingsSchema),
     ) -> Result<(), ClientError> {
+        self.update_checked(|settings| {
+            edit(settings);
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn update_checked(
+        &self,
+        edit: impl FnOnce(&mut ClientSettingsSchema) -> Result<(), ClientError>,
+    ) -> Result<(), ClientError> {
         use crate::platform::{StorageCondition, StorageTransaction, StorageWrite};
         let prior_bytes = self.platform.get(StorageArea::Ordinary, key()).await?;
         let prior = self.snapshot();
@@ -99,7 +110,7 @@ impl<P: Platform + 'static> ComposerPreferences<P> {
                     .payload
             }
         };
-        edit(&mut next);
+        edit(&mut next)?;
         let next = Rc::new(next);
         let value = serde_json::to_vec(&Record::new(
             "client-settings",

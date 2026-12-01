@@ -8,7 +8,10 @@ use t3_contracts::{
         BROWSER_PROFILE_MAX_COUNT, BROWSER_PROFILE_NAME_MAX_LENGTH, BrowserProfile,
         BrowserProfileKind, DEFAULT_BROWSER_PROFILE_ID, INCOGNITO_BROWSER_PROFILE_ID,
     },
-    preview::PreviewReportProfilesInput,
+    preview::{
+        PreviewAppearancePreference, PreviewReportProfilesInput, PreviewViewportSetting,
+        PreviewZoomFactor,
+    },
     rpc::{
         WsPreviewReportProfilesRpc, WsSubscribeDiscoveredLocalServersPayload,
         WsSubscribeDiscoveredLocalServersRpc,
@@ -20,6 +23,7 @@ use crate::{
     ClientError,
     composition::ClientRuntime,
     connection::ConnectedClient,
+    operations::allocate_command_id,
     platform::Platform,
     rpc::{RpcCallError, RpcEndpoint, SessionEndpoint},
     store::Scope,
@@ -47,6 +51,12 @@ impl BrowserCompatibility {
 #[derive(Clone)]
 pub enum BrowserPreference {
     Profile(String),
+    CreateProfile { name: String },
+    RenameProfile { id: String, name: String },
+    Viewport(PreviewViewportSetting),
+    Zoom(PreviewZoomFactor),
+    Appearance(PreviewAppearancePreference),
+    AutoShowFloatingPreview(bool),
     LinkTarget(BrowserLinkTarget),
     SearchEngine(BrowserSearchEngine),
     CustomSearchUrl(String),
@@ -56,17 +66,14 @@ pub enum BrowserPreference {
 #[derive(Clone)]
 pub struct BrowserSettings<P: Platform + Clone + 'static> {
     runtime: ClientRuntime<P>,
-}
-
-impl<P: Platform + Clone + 'static> ClientRuntime<P> {
-    pub fn browser_settings(&self) -> BrowserSettings<P> {
-        BrowserSettings {
-            runtime: self.clone(),
-        }
-    }
+    platform: P,
 }
 
 impl<P: Platform + Clone + 'static> BrowserSettings<P> {
+    pub(crate) fn new(runtime: ClientRuntime<P>, platform: P) -> Self {
+        Self { runtime, platform }
+    }
+
     fn connection(
         &self,
         environment: &EnvironmentId,
@@ -133,92 +140,173 @@ impl<P: Platform + Clone + 'static> BrowserSettings<P> {
         self.save_with_custom_search_url(environment, preference, None)
     }
 
-    /// Save a preference with a valid custom search draft in the same device write.
-    /// The write runs on the client runtime so it can finish after settings close.
+    /// A pending search draft and the choice that ended editing share a device write.
+    /// The runtime owns it so it can finish after settings close.
     pub fn save_with_custom_search_url(
         &self,
         environment: Option<&EnvironmentId>,
         preference: BrowserPreference,
         custom_search_url: Option<String>,
     ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
-        let profile_binding = environment
-            .filter(|environment| {
-                matches!(preference, BrowserPreference::Profile(_))
+        // Search settings work offline and belong to the device regardless of Settings scope.
+        let binding = environment
+            .filter(|_| {
+                !matches!(
+                    preference,
+                    BrowserPreference::CustomSearchUrl(_)
+                        | BrowserPreference::SearchEngine(_)
+                        | BrowserPreference::ResetSearch
+                )
+            })
+            .and_then(|environment| {
+                let binding = self.runtime.bind_action(environment, ()).ok()?;
+                let requires_browser = matches!(preference, BrowserPreference::Profile(_))
                     && matches!(
                         self.compatibility(environment),
                         BrowserCompatibility::Available(_)
-                    )
-            })
-            .map(|environment| {
-                (
-                    environment.clone(),
-                    self.runtime.bind_action(environment, ()),
-                )
+                    );
+                Some((environment.clone(), binding, requires_browser))
             });
         let service = self.clone();
         let write = async move {
-            let profile_binding = profile_binding
-                .map(|(environment, binding)| binding.map(|binding| (environment, binding)))
-                .transpose()?;
             let preferences = service.runtime.composer_preferences();
             preferences.load().await?;
-            // The storage read can yield. Recheck a selection made on a live
-            // browser session at the write boundary. The reporter follows the device setting.
-            let mut applied = false;
             preferences
-                .update(|settings| {
-                    if profile_binding
-                        .as_ref()
-                        .is_some_and(|(environment, binding)| {
-                            !binding.is_current(&service.runtime, &())
-                                || !matches!(
-                                    service.compatibility(environment),
-                                    BrowserCompatibility::Available(_)
-                                )
-                        })
-                    {
-                        return;
+                .update_checked(|settings| {
+                    if let Some((environment, binding, requires_browser)) = binding {
+                        binding.check(&service.runtime, Some(&()))?;
+                        if requires_browser
+                            && !matches!(
+                                service.compatibility(&environment),
+                                BrowserCompatibility::Available(_)
+                            )
+                        {
+                            return Err(ClientError::SessionChanged);
+                        }
                     }
-                    if let Some(url) = custom_search_url.filter(|url| valid_custom_search_url(url))
-                    {
+                    if let Some(url) = custom_search_url {
                         settings.browser_custom_search_url = url;
                     }
                     match preference {
                         BrowserPreference::Profile(id) => {
-                            if id != DEFAULT_BROWSER_PROFILE_ID
-                                && !profile_catalog(settings)
-                                    .iter()
-                                    .any(|profile| profile.id == id)
-                            {
-                                return;
-                            }
+                            require_profile(settings, &id, true)?;
                             settings.browser_default_profile_id = id;
                         }
+                        BrowserPreference::CreateProfile { name } => {
+                            if settings.browser_profiles.len() >= BROWSER_PROFILE_MAX_COUNT {
+                                return Err(ClientError::InvalidPayload(
+                                    "Browser profile limit reached".into(),
+                                ));
+                            }
+                            // The first candidate is the requested name, with TypeScript's numeric
+                            // suffixes used only when it already exists.
+                            let mut candidate = name.clone();
+                            for index in 2..=BROWSER_PROFILE_MAX_COUNT + 1 {
+                                if !settings
+                                    .browser_profiles
+                                    .iter()
+                                    .any(|profile| profile.name == candidate)
+                                {
+                                    break;
+                                }
+                                candidate = format!("{name} {index}");
+                            }
+                            let id = format!(
+                                "profile-{}",
+                                allocate_command_id(&service.platform, None)?.0
+                            );
+                            if settings
+                                .browser_profiles
+                                .iter()
+                                .any(|profile| profile.id == id)
+                            {
+                                return Err(ClientError::InvalidPayload(
+                                    "Browser profile ID already exists".into(),
+                                ));
+                            }
+                            settings.browser_profiles.push(BrowserProfile {
+                                id,
+                                name: candidate,
+                                kind: BrowserProfileKind::Persistent,
+                            });
+                        }
+                        BrowserPreference::RenameProfile { id, name } => {
+                            let name = profile_name(&name);
+                            if name.is_empty() {
+                                return Err(ClientError::InvalidPayload(
+                                    "Browser profile name is empty".into(),
+                                ));
+                            }
+                            require_profile(settings, &id, false)?;
+                            if let Some(profile) = settings
+                                .browser_profiles
+                                .iter_mut()
+                                .find(|profile| profile.id == id)
+                            {
+                                profile.name = name;
+                            }
+                        }
+                        BrowserPreference::Viewport(viewport) => {
+                            settings.browser_default_viewport = viewport
+                        }
+                        BrowserPreference::Zoom(zoom) => {
+                            settings.browser_default_zoom_factor = zoom
+                        }
+                        BrowserPreference::Appearance(appearance) => {
+                            settings.browser_default_appearance = appearance
+                        }
+                        BrowserPreference::AutoShowFloatingPreview(show) => {
+                            settings.browser_auto_show_floating_preview = show
+                        }
                         BrowserPreference::LinkTarget(target) => {
-                            settings.browser_link_target = target;
+                            settings.browser_link_target = target
                         }
                         BrowserPreference::SearchEngine(engine) => {
                             settings.browser_search_engine = engine
                         }
                         BrowserPreference::CustomSearchUrl(url) => {
-                            settings.browser_custom_search_url = url.trim().to_owned();
+                            settings.browser_custom_search_url = url.trim().to_owned()
                         }
                         BrowserPreference::ResetSearch => {
                             settings.browser_search_engine = BrowserSearchEngine::Duckduckgo;
                             settings.browser_custom_search_url.clear();
                         }
                     }
-                    applied = true;
+                    Ok(())
                 })
-                .await?;
-            if applied {
-                Ok(())
-            } else {
-                Err(ClientError::SessionChanged)
-            }
+                .await
         }
         .boxed_local();
         self.runtime.owned(write, || Err(ClientError::Cancelled))
+    }
+}
+
+fn profile_name(name: &str) -> String {
+    let mut units = 0;
+    name.trim()
+        .chars()
+        .take_while(|ch| {
+            units += ch.len_utf16();
+            units <= BROWSER_PROFILE_NAME_MAX_LENGTH
+        })
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
+fn require_profile(
+    settings: &ClientSettingsSchema,
+    id: &str,
+    allow_default: bool,
+) -> Result<(), ClientError> {
+    if (allow_default && id == DEFAULT_BROWSER_PROFILE_ID)
+        || profile_catalog(settings)
+            .iter()
+            .any(|profile| profile.id == id)
+    {
+        Ok(())
+    } else {
+        Err(ClientError::SessionChanged)
     }
 }
 
@@ -347,12 +435,19 @@ pub(super) async fn report_profiles(
             default_profile_id,
         ))
         .await
-        .map_err(|error| match error {
-            RpcCallError::Unknown => ClientError::DeliveryUnknown,
-            RpcCallError::NotSent(ClientError::Disconnected) => ClientError::SessionChanged,
-            error => error.into_client_error(),
-        })
+        .map_err(profile_write_error)
+}
+
+fn profile_write_error<E: serde::Serialize>(error: RpcCallError<E>) -> ClientError {
+    match error {
+        RpcCallError::NotSent(_) => ClientError::SessionChanged,
+        RpcCallError::Rejected(_) => error.into_client_error(),
+        _ => ClientError::DeliveryUnknown,
+    }
 }
 
 #[cfg(test)]
 mod tests;
+
+mod profiles;
+pub use profiles::{ProfileDataAction, ProfileDataOperation};

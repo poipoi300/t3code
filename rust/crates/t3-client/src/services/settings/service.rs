@@ -685,6 +685,20 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
         self.run_with_toggle(plan, toggle)
     }
 
+    /// Apply the captured scope using the sessions that were live when the user acted.
+    pub fn update_bound(
+        &self,
+        view: &SettingsScopeView,
+        patch: SettingsPatch,
+    ) -> LocalBoxFuture<'static, SettingsUpdateOutcome> {
+        self.run(plan_scoped_settings_patch(
+            &view.scope,
+            &view.selected.environments,
+            &patch,
+            view.device_only,
+        ))
+    }
+
     /// `useClearScopedSettings()(keys)`.
     pub fn clear(
         &self,
@@ -889,19 +903,11 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
             .command::<WsServerUpdateSettingsRpc>(input)
             .await
             .map_err(|error| match error {
-                RpcCallError::Unknown => SettingsSaveError::DeliveryUnknown,
-                RpcCallError::NotSent(ClientError::Disconnected) => {
-                    SettingsSaveError::SessionChanged
+                RpcCallError::NotSent(_) => SettingsSaveError::SessionChanged,
+                RpcCallError::Rejected(_) => {
+                    SettingsSaveError::Failed(error.into_client_error().to_string())
                 }
-                error => SettingsSaveError::Failed(match error.into_client_error() {
-                    ClientError::Rejected { message, detail } => {
-                        crate::error::rejection_text(&message, detail.as_deref())
-                    }
-                    ClientError::Unsupported(_) | ClientError::PermissionDenied { .. } => {
-                        MISSING_PERMISSION.to_owned()
-                    }
-                    _ => SAVE_FAILED.to_owned(),
-                }),
+                _ => SettingsSaveError::DeliveryUnknown,
             })?;
         serde_json::to_value(saved).map_err(|_| SettingsSaveError::Failed(SAVE_FAILED.into()))
     }

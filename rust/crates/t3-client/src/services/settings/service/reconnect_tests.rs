@@ -165,6 +165,39 @@ fn an_inactive_settings_endpoint_reports_session_changed_before_permission_check
     assert!(server.calls(UPDATE).is_empty());
 }
 
+#[test]
+fn queued_browser_access_write_refuses_the_replacement_session() {
+    let (mut pool, server, runtime, spawn) = settings_fixture();
+    let settings = runtime.settings();
+    let view = settings.scope_view(SettingsPage::Browser, &SettingsScopeSearch::default());
+    let _first_reply = server.defer_reply(UPDATE);
+    let first = settings.update_bound(&view, patch(json!({"enableAgentBrowserAccess": false})));
+    spawn(
+        async move {
+            let _ = first.await;
+        }
+        .boxed_local(),
+    );
+    pool.run_until_stalled();
+
+    let queued = settings.update_bound(&view, patch(json!({"enableAgentBrowserAccess": true})));
+    let (done, result) = futures::channel::oneshot::channel();
+    spawn(
+        async move {
+            done.send(queued.await).unwrap();
+        }
+        .boxed_local(),
+    );
+    pool.run_until_stalled();
+    assert_eq!(server.calls(UPDATE).len(), 1);
+
+    pool.run_until(runtime.reconnect(&EnvironmentId("env".into())))
+        .unwrap();
+    pool.run_until_stalled();
+    assert_session_changed(pool.run_until(result).unwrap());
+    assert_eq!(server.calls(UPDATE).len(), 1);
+}
+
 fn queued_toggle(reconnect: ReconnectWith) -> (SettingsUpdateOutcome, Vec<Value>) {
     let (mut pool, server, runtime, spawn) = settings_fixture();
     let id = EnvironmentId("env".into());

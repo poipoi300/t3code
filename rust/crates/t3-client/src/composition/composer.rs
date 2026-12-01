@@ -204,6 +204,10 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         self.inner.composer_preferences.clone()
     }
 
+    pub fn browser_settings(&self) -> crate::preview::settings::BrowserSettings<P> {
+        crate::preview::settings::BrowserSettings::new(self.clone(), self.inner.platform.clone())
+    }
+
     pub fn composer_primary_actions(&self, key: &ThreadKey) -> ComposerActionsSession<P> {
         ComposerActionsSession::new(self.clone(), key.clone())
     }
