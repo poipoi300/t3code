@@ -737,3 +737,82 @@ fn reconnect_checks_the_new_checkpoint_before_showing_its_patch() {
         2
     );
 }
+
+#[test]
+fn review_comments_during_a_choice_only_question_stay_in_the_thread_draft() {
+    comment_stays_in_the_thread_draft(
+        json!({"id":"scope","header":"Scope","question":"Which scope?","allowCustomAnswer":false,
+               "options":[{"label":"All","description":"Every file"}]}),
+        json!({"type":"live","providerSessionId":"session"}),
+    );
+}
+
+#[test]
+fn review_comments_during_a_question_that_cannot_be_answered_stay_in_the_thread_draft() {
+    comment_stays_in_the_thread_draft(
+        json!({"id":"scope","header":"Scope","question":"Which scope?","options":[]}),
+        json!({"type":"not_resumable","reason":"The session ended."}),
+    );
+}
+
+fn comment_stays_in_the_thread_draft(question: serde_json::Value, capability: serde_json::Value) {
+    let mut h = Harness::new("env");
+    let c = paired(&mut h);
+    script(
+        &h,
+        "orchestration.getTurnDiff",
+        Ok(json!({"fromTurnCount":1,"toTurnCount":2,"threadId":"t1","diff":PATCH})),
+    );
+    let service = c.diff_panel();
+    h.run(service.select_turn(&key(), RunId("r2".into()), None))
+        .unwrap();
+    let (snapshot, _watch) = until(&mut h, service.watch(key()), |s| {
+        matches!(s.view.body, DiffBody::Files(_))
+    });
+    let store = c.store();
+    let generation = store.snapshot().environments[&key().environment].session;
+    store.update_thread(&key(), generation, |thread| {
+        let projection = Rc::make_mut(thread.projection.as_mut().unwrap());
+        projection.runtime_requests.push(
+            serde_json::from_value(json!({"id":"request","nodeId":"node","providerTurnId":null,
+                "nativeRequestRef":null,"kind":"user_input","status":"pending",
+                "responseCapability":capability,
+                "createdAt":NOW,"resolvedAt":null}))
+            .unwrap(),
+        );
+        projection.turn_items.push(
+            serde_json::from_value(json!({"type":"user_input_request","id":"input-item",
+            "threadId":"t1","runId":null,"nodeId":"node","providerThreadId":null,
+            "providerTurnId":null,"nativeItemRef":null,"parentItemId":null,"ordinal":0,
+            "status":"running","title":null,"startedAt":null,"completedAt":null,
+            "updatedAt":NOW,"requestId":"request","questions":[question]}))
+            .unwrap(),
+        );
+        true
+    });
+    let questions = c.pending_user_input(&key());
+    let question_draft = questions.view().unwrap().question_draft_key.clone();
+    let drafts = c.composer_drafts();
+    let normal = drafts.thread_draft_key(&key());
+    service
+        .add_review_comment(&key(), &snapshot, Side::New, (1, 1), "A note for later")
+        .unwrap();
+    // The web inserts the reference only into an answer editor that takes text; a
+    // choice-only question leaves it in the thread draft, where the next send reads it.
+    assert!(
+        drafts
+            .view_key(&normal)
+            .prompt
+            .contains("t3-context://v1/review-comment/"),
+        "{:?}",
+        drafts.view_key(&normal).prompt
+    );
+    assert!(
+        !drafts
+            .view_key(&question_draft)
+            .prompt
+            .contains("t3-context://"),
+        "{:?}",
+        drafts.view_key(&question_draft).prompt
+    );
+}

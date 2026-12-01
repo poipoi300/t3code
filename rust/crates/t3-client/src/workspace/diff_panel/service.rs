@@ -464,7 +464,23 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
         .ok_or_else(|| ClientError::InvalidPayload("Those lines are not in one file.".into()))?;
         let drafts = self.runtime.composer_drafts();
         let draft_key = drafts.thread_draft_key(key);
-        let editor_key = drafts.editor_draft_key(key);
+        // The web places the reference in an open answer only when that answer editor takes
+        // text; a choice-only, responding or disabled question leaves it in the thread draft.
+        let editor_key = match self.runtime.pending_user_input(key).view() {
+            Some(view) => {
+                let takes_text = !view.disabled
+                    && view
+                        .questions
+                        .get(view.question_index)
+                        .is_some_and(|question| question.allow_custom_answer != Some(Some(false)));
+                if takes_text {
+                    view.question_draft_key.clone()
+                } else {
+                    draft_key.clone()
+                }
+            }
+            None => drafts.editor_draft_key(key),
+        };
         let value = serde_json::to_value(&comment)?;
         drafts.update(|document| {
             web_context::add_in(
