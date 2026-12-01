@@ -8,8 +8,8 @@ use std::{
 use futures::{StreamExt, stream::LocalBoxStream};
 
 use nsh_base::text_view::{
-    Block, CustomNode, Document, Inline, MarkdownPlugin, ParseContext, Parser, TextViewClasses,
-    mdast,
+    Block, CustomNode, Document, Image, Inline, MarkdownPlugin, ParseContext, Parser,
+    TextViewClasses, mdast,
 };
 use nsh_core::element::Renderer;
 use nsh_core::prelude::*;
@@ -193,7 +193,7 @@ impl MarkdownPlugin for MarkdownLinkPlugin {
     }
 
     fn render(&self, node: &CustomNode) -> Option<AnyElement> {
-        self.render_link(node, None)
+        self.render_link(node, None, None)
     }
 }
 
@@ -251,12 +251,14 @@ impl MarkdownLinkPlugin {
         &self,
         node: &CustomNode,
         images: Option<super::base::MarkdownImageRenderer>,
+        presses: Option<super::base::MarkdownPressHandlers>,
     ) -> Option<AnyElement> {
         match node.name.as_str() {
             "markdown-external-link" => {
                 let content = Document::new(vec![Block::paragraph(node.content.clone())]);
                 let plugin = self.clone();
                 let href = node.attributes.get("href")?.clone();
+                let target = href.clone();
                 // TextView renders custom nodes while tracking; a theme or label read must not
                 // rebuild the link and dispose its props.
                 // TextView names a custom inline U+FFFC; the native link supplies the authored name.
@@ -281,9 +283,19 @@ impl MarkdownLinkPlugin {
                                 paragraph: Some(tw("m-0")),
                                 ..Default::default()
                             })
+                            // A press goes to the innermost view only: an image in the
+                            // link takes it from the anchor, so it follows the link itself.
+                            .on_image_press({
+                                let presses = presses.clone();
+                                move |_: &Image| {
+                                    if let Some(presses) = &presses {
+                                        (presses.link)(&target);
+                                    }
+                                }
+                            })
                             .render_custom(move |node| {
                                 plugin
-                                    .render_link(node, images.clone())
+                                    .render_link(node, images.clone(), presses.clone())
                                     .unwrap_or_else(|| view().into_element())
                             }),
                     )

@@ -746,7 +746,7 @@ fn attachments_and_media(window: (f32, f32), share: &str) {
         ("role:link[notes.txt]", file("doc-1")),
         ("role:link[mine.txt]", file("pending-1")),
         (
-            "role:link[Preview the chart]",
+            "role:imagebutton[the chart]",
             format!(
                 "https://guest.example/api/guest/media?share={share}&path=%2Fwork%2Fmy+chart.png"
             ),
@@ -758,12 +758,7 @@ fn attachments_and_media(window: (f32, f32), share: &str) {
     assert!(app.screen().shows("2 KB"));
     // A dismissed message's files were deleted: names, and nothing to open.
     assert!(app.screen().shows("old.png") && app.screen().shows("old.txt"));
-    for link in [
-        "role:link[Preview old.png]",
-        "role:link[old.txt]",
-        "role:link[Preview relative]",
-        "role:link[Preview remote]",
-    ] {
+    for link in ["role:link[Preview old.png]", "role:link[old.txt]"] {
         assert!(!app.screen().matches(link).expect(link), "{link}");
     }
 
@@ -807,4 +802,68 @@ fn attachments_and_media(window: (f32, f32), share: &str) {
 fn guest_attachments_and_reply_images_load_from_the_share_at_both_widths() {
     attachments_and_media(DESKTOP, "guest_files_d");
     attachments_and_media(PHONE, "guest_files_p");
+}
+
+/// An image in a link is the link's (TypeScript's `MarkdownLinkContext`): a press goes where the
+/// reply pointed it and never opens the image itself.
+fn linked_images(window: (f32, f32), share: &str) {
+    let probe = install(share, true);
+    let mut app = start_on_web(
+        window,
+        &format!("https://guest.example/guest?share={share}"),
+    );
+    stream_open(&mut app, &probe);
+    probe.push(view_frame(&[]));
+    // Small enough to sit in a line of text without overlapping the next.
+    let image = |name: &str| {
+        format!("<img src=\"/work/{name}.png\" alt=\"{name}\" width=\"14\" height=\"14\">")
+    };
+    // `alone` is all its link holds, so the link wraps it; `beside` shares its link with text;
+    // `filed` is in a link to a file on the owner's machine.
+    let reply = assistant_row(
+        "thread:shared",
+        "a1",
+        1,
+        &format!(
+            "[{}](https://example.com/alone)\n\n[see {}](https://example.com/beside)\n\n\
+             [![](/work/c.png){}](/work/notes.md)\n\nEnd of reply",
+            image("alone"),
+            image("beside"),
+            image("filed"),
+        ),
+    );
+    probe.push(
+        json!({"type":"thread","item":{"kind":"snapshot","snapshotSequence":1,"projection":{
+        "thread":thread("thread:shared"),"runs":[],"attempts":[],"nodes":[],"subagents":[],
+        "providerSessions":[],"providerThreads":[],"providerTurns":[],"runtimeRequests":[],
+        "messages":[],"plans":[],"turnItems":[reply["item"]],"checkpointScopes":[],
+        "checkpoints":[],"contextHandoffs":[],"contextTransfers":[],
+        "visibleTurnItems":[reply],"updatedAt":NOW}}}),
+    );
+    app.wait_for("End of reply").expect("the reply");
+    for (selector, urls) in [
+        ("role:link[alone]", vec!["https://example.com/alone"]),
+        (
+            "role:imagebutton[beside]",
+            vec!["https://example.com/beside"],
+        ),
+        ("role:imagebutton[filed]", vec![]),
+    ] {
+        let before = app.screen().opened_urls().len();
+        app.press(selector).expect(selector);
+        assert_eq!(app.screen().opened_urls()[before..], urls, "{selector}");
+    }
+    for name in ["alone", "beside", "filed"] {
+        let anchor = format!("role:link[Preview {name}]");
+        assert!(
+            !app.screen().matches(&anchor).expect("selector"),
+            "{anchor}"
+        );
+    }
+}
+
+#[test]
+fn an_image_in_a_reply_link_follows_the_link_at_both_widths() {
+    linked_images(DESKTOP, "guest_linked_d");
+    linked_images(PHONE, "guest_linked_p");
 }

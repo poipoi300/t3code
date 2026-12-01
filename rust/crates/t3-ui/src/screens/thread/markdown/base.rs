@@ -10,7 +10,7 @@
 
 use nsh_base::text_view::{
     Block, CodeBlock, CustomNode, Document, Image, ImageLength, MarkdownOptions, MarkdownPlugins,
-    Parser, TextViewClasses, TextViewMath,
+    Parser, TextViewClasses, TextViewLinkPressEvent, TextViewMath,
 };
 use nsh_core::prelude::*;
 
@@ -46,6 +46,9 @@ pub fn chat_markdown_with_root_classes(
     let plugins = use_context::<MarkdownPlugins>().unwrap_or_default();
     let images = use_context::<MarkdownImageRenderer>();
     let nested_images = images.clone();
+    let presses = use_context::<MarkdownPressHandlers>();
+    let nested_presses = presses.clone();
+    let (image_press, link_press) = (presses.clone(), presses);
     let streaming = std::rc::Rc::new(streaming);
     let parse_streaming = streaming.clone();
     let math = use_context::<ChatMarkdownSettings>().map(|settings| settings.math_enabled);
@@ -80,7 +83,7 @@ pub fn chat_markdown_with_root_classes(
             super::links::MarkdownLinkPlugin {
                 context: context.get(),
             }
-            .render_link(node, nested_images.clone())
+            .render_link(node, nested_images.clone(), nested_presses.clone())
             .unwrap_or_else(|| markdown_custom_fallback(node, nested_images.clone()))
         })
         .render_code_block(|code: &CodeBlock| fenced_code_block(code))
@@ -93,7 +96,26 @@ pub fn chat_markdown_with_root_classes(
             None => markdown_image(image),
         })
         .selectable(true)
+        .on_image_press(move |image: &Image| {
+            if let Some(presses) = &image_press {
+                (presses.image)(image);
+            }
+        })
+        .on_link_press(move |event: &TextViewLinkPressEvent| {
+            if let Some(presses) = &link_press {
+                (presses.link)(&event.url);
+            }
+        })
         .into_element()
+}
+
+/// What a press does on an image outside a link (ChatMarkdown's `onImageExpand`, which an image
+/// in a link does not get) and on a link the `TextView` draws itself, such as one around only
+/// images. Without it a press is only reported.
+#[derive(Clone)]
+pub struct MarkdownPressHandlers {
+    pub image: std::rc::Rc<dyn Fn(&Image)>,
+    pub link: std::rc::Rc<dyn Fn(&str)>,
 }
 
 /// ChatMarkdown's `mathEnabled` (`mathRenderingEnabled`); the timeline provides it from the

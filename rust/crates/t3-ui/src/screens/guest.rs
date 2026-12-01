@@ -21,10 +21,10 @@ use t3_contracts::guest_share::{
 };
 
 use crate::i18n::{self, t, tr};
-use crate::runtime::services::links::external_link;
+use crate::runtime::services::links::{external_link, link_opener_here};
 use crate::runtime::tasks::{TaskOwner, watch};
 use crate::screens::thread::markdown::base::{
-    MarkdownImageRenderer, chat_markdown, markdown_image_at,
+    MarkdownImageRenderer, MarkdownPressHandlers, chat_markdown, markdown_image_at,
 };
 use crate::theme::{self, tw};
 use crate::ui::button::{ButtonContent, ButtonSize, ButtonVariant, button};
@@ -527,9 +527,28 @@ fn assistant_row(row: Memo<TranscriptRow>, client: GuestClient) -> AnyElement {
     dynamic(move || {
         let client = client.clone();
         untracked(|| {
+            let opener = link_opener_here();
+            let links = opener.clone();
+            let shown = client.clone();
             provide_context(MarkdownImageRenderer(Rc::new(move |image: &Image| {
-                reply_image(&client, image)
+                markdown_image_at(image, shown.image_url(&image.src))
             })));
+            // A guest has no image viewer, so a host image opens in its own tab. A web image is
+            // the page it comes from; only a share file is offered to open. An image in a link
+            // is the link's press, not this one.
+            provide_context(MarkdownPressHandlers {
+                image: Rc::new(move |image: &Image| {
+                    if let Some(url) = client.image_url(&image.src).filter(|url| url != &image.src)
+                    {
+                        opener.open(url);
+                    }
+                }),
+                link: Rc::new(move |url: &str| {
+                    if !url.starts_with('#') {
+                        links.open(url);
+                    }
+                }),
+            });
             view()
                 .app_class(tw(
                     "flex w-full min-w-0 max-w-prose flex-col items-start gap-1",
@@ -541,21 +560,6 @@ fn assistant_row(row: Memo<TranscriptRow>, client: GuestClient) -> AnyElement {
         })
     })
     .into_element()
-}
-
-/// `onImageExpand`: a guest has no image viewer, so a host image opens in its own tab.
-fn reply_image(client: &GuestClient, source: &Image) -> AnyElement {
-    let url = client.image_url(&source.src);
-    let shown = markdown_image_at(source, url.clone());
-    // A web image is the page it comes from; only a share file is offered to open.
-    match url.filter(|url| url != &source.src) {
-        Some(url) => external_link(move || Some(url.clone()), |_| {})
-            .accessibility_label(Some(SharedString::from(preview_label(&source.alt))))
-            .app_class(tw("max-w-full cursor-zoom-in"))
-            .child(shown)
-            .into_element(),
-        None => shown,
-    }
 }
 
 fn preview_label(name: &str) -> String {
