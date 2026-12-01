@@ -200,4 +200,39 @@ impl<P: Platform + Clone + 'static> UpdateHost for ComposerUpdateHost<P> {
     fn retry_now(&self) -> LocalBoxFuture<'_, Result<(), ClientError>> {
         self.runtime.reconnect(&self.environment)
     }
+    fn watch_settled(&self) {
+        let runtime = self.runtime.clone();
+        let environment = self.environment.clone();
+        let resource = runtime.server_updates().state(environment.clone());
+        let mut events =
+            futures::stream::select(runtime.changes(), resource.observe(0).map(|_| ()));
+        (self.runtime.inner.spawn)(
+            async move {
+                loop {
+                    let version = runtime
+                        .store()
+                        .snapshot()
+                        .environments
+                        .get(&environment)
+                        .and_then(|env| env.config.as_deref())
+                        .map(|config| config.environment.server_version.0.clone());
+                    let state = runtime
+                        .server_updates()
+                        .sync_server_version(&environment, version.as_deref());
+                    if !matches!(
+                        state,
+                        crate::services::updates::ServerUpdateState::Succeeded { .. }
+                            | crate::services::updates::ServerUpdateState::Failed { .. }
+                    ) || resource.is_closed()
+                    {
+                        break;
+                    }
+                    if events.next().await.is_none() {
+                        break;
+                    }
+                }
+            }
+            .boxed_local(),
+        );
+    }
 }

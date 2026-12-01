@@ -211,6 +211,7 @@ pub trait UpdateHost {
     ) -> LocalBoxStream<'static, Result<ServerSelfUpdateProgressEvent, ClientError>>;
     fn commit(&self, token: String) -> LocalBoxFuture<'_, Result<(), ClientError>>;
     fn retry_now(&self) -> LocalBoxFuture<'_, Result<(), ClientError>>;
+    fn watch_settled(&self) {}
 }
 pub fn legacy_handoff(error: &ClientError) -> bool {
     matches!(
@@ -383,6 +384,24 @@ impl ServerUpdateService {
         ) {
             set_update_state(&state, ServerUpdateState::Idle);
         }
+    }
+    pub fn sync_server_version(
+        &self,
+        environment: &EnvironmentId,
+        version: Option<&str>,
+    ) -> ServerUpdateState {
+        let resource = self.state(environment.clone());
+        let current = resource
+            .snapshot()
+            .value
+            .as_deref()
+            .cloned()
+            .unwrap_or_default();
+        let next = update_state_for_server_version(current.clone(), version);
+        if next != current {
+            set_update_state(&resource, next.clone());
+        }
+        next
     }
     pub async fn run(
         &self,
@@ -585,8 +604,15 @@ impl ServerUpdateService {
                 message: error.to_string(),
             },
         };
+        let settled_result = matches!(
+            &next,
+            ServerUpdateState::Succeeded { .. } | ServerUpdateState::Failed { .. }
+        );
         set_update_state(&state, next);
         guard.settled = true;
+        if settled_result {
+            host.watch_settled();
+        }
         operation
     }
     pub async fn run_outdated<F: crate::connection::SessionFactory>(
@@ -730,5 +756,37 @@ impl Drop for UpdateGuard {
         if !self.settled {
             set_update_state(&self.state, ServerUpdateState::Idle);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_server_version_clears_settled_banner_permanently_across_rollback_and_return() {
+        let service = ServerUpdateService::default();
+        let env = EnvironmentId("machine".into());
+        let resource = service.state(env.clone());
+        set_update_state(
+            &resource,
+            ServerUpdateState::Succeeded {
+                target_version: "1.1.0".into(),
+            },
+        );
+        assert_eq!(
+            service.sync_server_version(&env, Some("1.1.0")),
+            ServerUpdateState::Succeeded {
+                target_version: "1.1.0".into(),
+            }
+        );
+        assert_eq!(
+            service.sync_server_version(&env, Some("0.9.0")),
+            ServerUpdateState::Idle
+        );
+        assert_eq!(
+            service.sync_server_version(&env, Some("1.1.0")),
+            ServerUpdateState::Idle
+        );
     }
 }
