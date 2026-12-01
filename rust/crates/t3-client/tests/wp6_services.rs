@@ -21,7 +21,7 @@ use t3_contracts::{
     assets::{AssetCreateUrlResult, AssetResource},
     filesystem::{FilesystemBrowseEntry, FilesystemEntryKind, FilesystemEntryMetadata},
     provider_instance::ProviderInstanceId,
-    rpc::WsServerGetNpmReleaseRpc,
+    rpc::{WsScheduledTasksDeleteRpc, WsServerGetNpmReleaseRpc},
     server::*,
     settings::{ServerSettings, ServerSettingsPatch},
     terminal::*,
@@ -1817,4 +1817,23 @@ fn service_commands_require_a_current_session_and_check_it_again_before_executio
         ClientError::Cancelled
     ));
     assert!(endpoint.scripts.borrow().is_empty());
+}
+
+#[test]
+fn scheduled_task_acknowledgement_survives_a_session_change() {
+    let services = Services::default();
+    let endpoint = Rc::new(DeferredRpc::default());
+    let reply = endpoint.enqueue();
+    services.begin_session(env("one"), Generation(1));
+    let mut future = services
+        .command::<WsScheduledTasksDeleteRpc, _>(
+            env("one"),
+            endpoint,
+            decode(json!({"id":"daily"})),
+        )
+        .unwrap();
+    assert!(future.as_mut().now_or_never().is_none());
+    reply.send(json!({"id":"daily"})).unwrap();
+    services.begin_session(env("one"), Generation(2));
+    assert_eq!(block_on(future).unwrap().id.0, "daily");
 }

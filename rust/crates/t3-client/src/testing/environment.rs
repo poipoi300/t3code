@@ -33,7 +33,10 @@ use futures::{
     future::LocalBoxFuture,
 };
 use serde_json::{Value, json};
-use t3_rpc::{CallKind, Exit, Frame, Handler, HandlerOutput, Request, ResponseStream};
+use t3_rpc::{
+    CallKind, Exit, Frame, Handler, HandlerOutput, Request, RequestId, ResponseStream,
+    ServerMessage, codec,
+};
 
 use super::FakePlatform;
 use crate::composition::Spawner;
@@ -71,6 +74,7 @@ enum ScriptedReply {
     Stream(Vec<Value>),
     Updates(ResponseStream),
     Ready(Result<Value, Value>),
+    ReplyThenDisconnect(Value),
     Deferred(oneshot::Receiver<Result<Value, Value>>),
 }
 type DeferredRead = oneshot::Receiver<Option<Vec<u8>>>;
@@ -200,6 +204,17 @@ impl FakeEnvironment {
             .entry(method.into())
             .or_default()
             .push_back(ScriptedReply::Ready(answer));
+    }
+
+    /// Deliver a successful reply, then EOF on the very next socket read.
+    pub fn reply_then_disconnect(&self, method: &str, answer: Value) {
+        self.server
+            .state
+            .borrow_mut()
+            .script
+            .entry(method.into())
+            .or_default()
+            .push_back(ScriptedReply::ReplyThenDisconnect(answer));
     }
 
     /// Emit these wire values on the next subscription, then keep the stream open.
@@ -593,6 +608,7 @@ impl Platform for EnvironmentPlatform {
             let (to_server, server_incoming) = mpsc::unbounded::<Frame>();
             let (server_outgoing, from_server) = mpsc::unbounded::<Frame>();
             let (socket_lifetime, closed) = oneshot::channel();
+            let disconnect_after = Rc::new(RefCell::new(None));
             let (handler, methods) = {
                 let mut state = server.state.borrow_mut();
                 state
@@ -602,6 +618,7 @@ impl Platform for EnvironmentPlatform {
                 let handler = FakeHandler {
                     server: Rc::downgrade(&server),
                     lifecycle_ready: state.lifecycle_ready.clone(),
+                    disconnect_after: disconnect_after.clone(),
                 };
                 (handler, state.methods.clone())
             };
@@ -652,7 +669,8 @@ impl Platform for EnvironmentPlatform {
             );
             Ok(Box::new(Socket {
                 to_server: Some(to_server),
-                from_server,
+                from_server: Some(from_server),
+                disconnect_after,
             }) as Box<dyn WebSocket>)
         }
         .boxed_local()
@@ -693,7 +711,8 @@ impl Platform for EnvironmentPlatform {
 
 struct Socket {
     to_server: Option<mpsc::UnboundedSender<Frame>>,
-    from_server: mpsc::UnboundedReceiver<Frame>,
+    from_server: Option<mpsc::UnboundedReceiver<Frame>>,
+    disconnect_after: Rc<RefCell<Option<RequestId>>>,
 }
 
 impl WebSocket for Socket {
@@ -708,7 +727,25 @@ impl WebSocket for Socket {
         .boxed_local()
     }
     fn receive(&mut self) -> HostFuture<'_, Option<Frame>> {
-        async move { Ok(self.from_server.next().await) }.boxed_local()
+        async move {
+            let Some(incoming) = self.from_server.as_mut() else {
+                return Ok(None);
+            };
+            let frame = incoming.next().await;
+            if let Some(frame) = &frame
+                && let Some(id) = self.disconnect_after.borrow().as_ref()
+                && codec::decode::<ServerMessage>(frame).is_ok_and(|messages| {
+                    messages.into_iter().any(|message| {
+                        matches!(message, ServerMessage::Exit { request_id, .. } if request_id == *id)
+                    })
+                })
+            {
+                self.from_server = None;
+                self.to_server = None;
+            }
+            Ok(frame)
+        }
+        .boxed_local()
     }
     fn close(&mut self) -> HostFuture<'_, ()> {
         async move {
@@ -722,6 +759,7 @@ impl WebSocket for Socket {
 struct FakeHandler {
     server: Weak<Server>,
     lifecycle_ready: Option<Value>,
+    disconnect_after: Rc<RefCell<Option<RequestId>>>,
 }
 
 /// Answers `items`, then stays open.
@@ -779,6 +817,10 @@ impl Handler for FakeHandler {
                 return HandlerOutput::Stream(frames);
             }
             Some(ScriptedReply::Ready(answer)) => return unary(answer),
+            Some(ScriptedReply::ReplyThenDisconnect(answer)) => {
+                self.disconnect_after.replace(Some(request.id));
+                return unary(Ok(answer));
+            }
             Some(ScriptedReply::Deferred(reply)) => {
                 return HandlerOutput::Unary(
                     async move {

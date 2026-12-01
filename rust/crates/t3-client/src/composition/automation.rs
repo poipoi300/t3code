@@ -210,7 +210,7 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                     .await
                 }
             };
-            if !matches!(result, Err(ClientError::DeliveryUnknown)) {
+            if result.is_err() && !matches!(result, Err(ClientError::DeliveryUnknown)) {
                 binding.check(&client, Some(&()))?;
             }
             result

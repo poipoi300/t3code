@@ -235,8 +235,8 @@ impl SessionFactory for PlatformSessionFactory {
                 let requested = {
                     let socket = &mut *socket;
                     let transport = async move {
-                        // Either half ending makes the session unusable. Transport failures
-                        // let the supervisor retry without waiting for a close handshake.
+                        // Transport failures let the supervisor retry without waiting
+                        // for a close handshake, once the RPC driver drains received frames.
                         let io = select(
                             rpc.run(ticks, move || clock.monotonic_ms()).boxed_local(),
                             pump(socket, outgoing_rx, incoming_tx, frames, generation)
@@ -349,6 +349,10 @@ async fn pump(
             }
         }
     }
+    // A reply can be in the incoming queue when the socket closes. Give the RPC driver
+    // its remaining frames and EOF, and discard any outgoing frames it produces on the way.
+    drop(incoming);
+    while outgoing.next().await.is_some() {}
 }
 
 #[cfg(test)]

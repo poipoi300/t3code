@@ -314,16 +314,15 @@ impl Services {
             } else {
                 input
             };
-            // Preserve the transport's sent/unsent distinction when a lost reply would
-            // leave the caller unsure whether a task was created, run, deleted, or rotated.
-            let report_unknown_delivery = match M::TAG {
-                "scheduledTasks.upsert" => original.get("id").is_none_or(Value::is_null),
-                "scheduledTasks.runNow"
-                | "scheduledTasks.delete"
-                | "scheduledTasks.rotateWebhookToken" => true,
-                _ => false,
-            };
-            let result = if report_unknown_delivery {
+            let scheduled_task_write = matches!(
+                M::TAG,
+                "scheduledTasks.upsert"
+                    | "scheduledTasks.setEnabled"
+                    | "scheduledTasks.runNow"
+                    | "scheduledTasks.delete"
+                    | "scheduledTasks.rotateWebhookToken"
+            );
+            let result = if scheduled_task_write {
                 endpoint
                     .command::<M>(input)
                     .await
@@ -335,6 +334,11 @@ impl Services {
                 endpoint.call::<M>(input).await?
             };
             if services.inner.borrow().sessions.get(&environment).copied() != generation {
+                // Acknowledged writes have already taken effect. Preserve the reply
+                // without invalidating resources in the replacement session.
+                if scheduled_task_write {
+                    return Ok(serde_json::to_value(result)?);
+                }
                 return Err(ClientError::Cancelled);
             }
             let value = serde_json::to_value(result)?;
