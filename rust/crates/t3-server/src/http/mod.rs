@@ -1,6 +1,10 @@
 use crate::services::ServiceRegistry;
 use axum::{Router, routing::get};
 use std::sync::Arc;
+use tower_http::compression::{
+    CompressionLayer,
+    predicate::{DefaultPredicate, NotForContentType, Predicate},
+};
 #[cfg(feature = "local-services")]
 mod auth;
 #[cfg(feature = "local-services")]
@@ -72,8 +76,16 @@ pub fn router(services: Arc<ServiceRegistry>) -> Router {
     let cors = cors::Cors::production();
     router
         .layer(axum::middleware::from_fn_with_state(cors, cors::layer))
-        .layer(tower_http::compression::CompressionLayer::new())
+        .layer(compression())
         .with_state(services)
+}
+
+/// gzip, except for downloads: TypeScript never compresses `application/octet-stream`, and a
+/// compressed download loses its length.
+fn compression() -> CompressionLayer<impl Predicate> {
+    CompressionLayer::new().compress_when(
+        DefaultPredicate::new().and(NotForContentType::const_new("application/octet-stream")),
+    )
 }
 
 #[cfg(feature = "local-services")]

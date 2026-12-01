@@ -117,8 +117,21 @@ async fn read(
     h.http
         .get(url)
         .header("cookie", cookie)
-        // The compression layer would drop the length a download carries.
         .header("accept-encoding", "identity")
+        .send()
+        .await
+        .unwrap()
+}
+
+/// What a browser asks for, read as it was sent.
+async fn with_gzip(h: &Harness, path: &str, cookie: &str) -> reqwest::Response {
+    reqwest::Client::builder()
+        .no_gzip()
+        .build()
+        .unwrap()
+        .get(format!("{}/api/guest/{path}", h.base))
+        .header("cookie", cookie)
+        .header("accept-encoding", "gzip")
         .send()
         .await
         .unwrap()
@@ -172,6 +185,8 @@ async fn a_guest_reads_only_the_files_its_share_shows() {
     store(&h, "private-image.png", PNG);
     store(&h, "unreferenced.png", PNG);
     store(&h, "pending-guest.txt", b"pending");
+    // The directory keeps its own sidecars beside the files, as the extracted text of a PDF.
+    store(&h, "sidecar.pdf.txt", b"extracted text");
     // A file outside the directory that stored ids and links would reach for.
     let secret = h.attachments.with_file_name("secret.png");
     std::fs::write(&secret, PNG).unwrap();
@@ -193,6 +208,7 @@ async fn a_guest_reads_only_the_files_its_share_shows() {
                     image("linked-image", "linked.png", "image/png"),
                     image("hardlinked-image", "hard.png", "image/png"),
                     image("../secret", "secret.png", "image/png"),
+                    file("sidecar.pdf", "x.txt", "text/plain"),
                 ],
             ),
             message(
@@ -243,6 +259,30 @@ async fn a_guest_reads_only_the_files_its_share_shows() {
         svg,
     )
     .await;
+    // A download is sent as it is stored, with its length, to a browser that takes gzip.
+    let download = with_gzip(
+        &h,
+        &format!("attachment?share={}&id=shared-vector", h.id),
+        &cookie,
+    )
+    .await;
+    assert!(!download.headers().contains_key("content-encoding"));
+    served(
+        download,
+        "application/octet-stream",
+        Some("attachment; filename=\"vector.svg\""),
+        svg,
+    )
+    .await;
+    // Everything else is compressed as before.
+    let refusal = with_gzip(
+        &h,
+        &format!("attachment?share={}&id=missing", h.id),
+        &cookie,
+    )
+    .await;
+    assert_eq!(refusal.status(), 403);
+    assert_eq!(refusal.headers()["content-encoding"], "gzip");
     // A message waiting for the owner shows its own files, as TypeScript's share view does.
     served(
         get("pending-guest").await,
@@ -258,6 +298,8 @@ async fn a_guest_reads_only_the_files_its_share_shows() {
         "dismissed-guest",
         "../secret",
         "..%2Fsecret",
+        // A stored id with a dot would name the sidecar.
+        "sidecar.pdf",
         "shared-image.png",
         "./shared-image",
         "missing",
