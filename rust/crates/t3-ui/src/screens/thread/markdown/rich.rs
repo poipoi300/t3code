@@ -483,7 +483,7 @@ fn table_grid(table: &Table) -> AnyElement {
             ));
         }
     }
-    grid.into_element()
+    grid.selectable(true).into_element()
 }
 
 fn table_cell(
@@ -512,7 +512,6 @@ fn table_cell(
         ])))
         .child(nsh_base::text_view()
             .document(Some(content))
-            .selectable(true)
             .render_math(|formula: &nsh_base::text_view::TextViewMath| {
                 let formula = formula.clone();
                 markdown_math(computed(move || formula.clone()), false)

@@ -58,13 +58,13 @@ pub fn chat_markdown_with_root_classes(
         computed(move || parse_chat_markdown(&text(), parse_streaming(), math_enabled(), &plugins));
     let document = computed(move || {
         let mut document = parsed.get();
-        if let Some(mark) = mark.and_then(|mark| mark.0.get()) {
-            super::super::citations::mark_document(&mut document, &mark);
-        }
         super::links::MarkdownLinkPlugin {
             context: context.get(),
         }
         .decorate_document(&mut document);
+        if let Some(mark) = mark.and_then(|mark| mark.0.get()) {
+            super::super::citations::mark_document(&mut document, &mark);
+        }
         document
     });
     nsh_base::text_view()

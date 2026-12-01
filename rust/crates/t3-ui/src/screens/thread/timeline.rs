@@ -495,7 +495,7 @@ fn bind_cited_history(key: ThreadKey, entries: Memo<Shared<Timeline>>, citations
                         citations::unavailable();
                         return false;
                     }
-                    if thread.is_some_and(|thread| thread.error.is_some() || thread.history.error.is_some()) {
+                    if thread.is_some_and(|thread| thread.projection.is_none() && thread.error.is_some()) {
                         break;
                     }
                     let Some(connected) = connected else {

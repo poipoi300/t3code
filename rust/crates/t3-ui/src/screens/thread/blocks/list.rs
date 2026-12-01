@@ -21,6 +21,7 @@ use crate::screens::thread::markdown::code_block::{
     CodeBlockOptions, CodeBlockProps, CodeBlockState, extract_fence_title,
     markdown_code_block_header, markdown_code_chunk_frame,
 };
+use crate::screens::thread::markdown::links::{MarkdownLinkPlugin, markdown_link_context};
 use crate::screens::thread::rows::approval::{
     ApprovalContext, approval_timeline_row, unmatched_pending_approval_rows,
 };
@@ -515,27 +516,32 @@ impl BlockListModel {
         row_id: &str,
         math: bool,
         plugins: &nsh_base::text_view::MarkdownPlugins,
+        links: &MarkdownLinkPlugin,
     ) -> Option<CitationDocument> {
         let entry = self.entries.get(row_id)?;
         let message = entry.message.as_ref()?;
         let mut document = CitationDocument::default();
         for leaf in message.leaves.values() {
             let block = &leaf.block;
-            let rendered = match &block.kind {
-                BlockKind::Header | BlockKind::Definition { .. } => continue,
-                BlockKind::Code(code) => code.text.clone(),
-                BlockKind::Output { .. } => block.text.as_deref().unwrap_or_default().to_owned(),
-                _ => parse_chat_markdown(
-                    block.text.as_deref().unwrap_or_default(),
-                    leaf.streaming,
-                    math,
-                    &plugins
-                        .clone()
-                        .with(PreserveLineBreaks(leaf.preserve_line_breaks)),
-                )
-                .plain_text(),
-            };
-            document.add(block.id.clone(), &rendered);
+            match &block.kind {
+                BlockKind::Header | BlockKind::Definition { .. } => {}
+                BlockKind::Code(code) => document.add(block.id.clone(), &code.text),
+                BlockKind::Output { .. } => {
+                    document.add(block.id.clone(), block.text.as_deref().unwrap_or_default())
+                }
+                _ => {
+                    let mut parsed = parse_chat_markdown(
+                        block.text.as_deref().unwrap_or_default(),
+                        leaf.streaming,
+                        math,
+                        &plugins
+                            .clone()
+                            .with(PreserveLineBreaks(leaf.preserve_line_breaks)),
+                    );
+                    links.decorate_document(&mut parsed);
+                    document.add_markdown(block.id.clone(), &parsed);
+                }
+            }
         }
         Some(document)
     }
@@ -874,6 +880,7 @@ pub fn messages_timeline(rows: TimelineRows, options: BlockListOptions) -> impl 
     if let (Some(citations), Some(viewport)) = (citations.clone(), viewport) {
         let plugins = use_context::<nsh_base::text_view::MarkdownPlugins>().unwrap_or_default();
         let math = use_context::<ChatMarkdownSettings>().map(|settings| settings.math_enabled);
+        let links = markdown_link_context();
         let visited = stored(None::<Rc<t3_contracts::assistant_citations::AssistantCitation>>);
         let timeout = stored(None::<Spawned<()>>);
         effect(move || {
@@ -891,9 +898,12 @@ pub fn messages_timeline(rows: TimelineRows, options: BlockListOptions) -> impl 
                 return;
             };
             let math = math.is_some_and(|enabled| enabled.get());
+            let links = MarkdownLinkPlugin {
+                context: links.get(),
+            };
             let (mark, index) = state.model.with(|model| {
                 let mark = model
-                    .citation_document(&row.id, math, &plugins)
+                    .citation_document(&row.id, math, &plugins, &links)
                     .and_then(|document| document.resolve(&request));
                 let index = mark
                     .as_ref()
@@ -1415,6 +1425,7 @@ fn prose_cell(
     let key = options.thread.as_ref().map(|thread| thread.key.clone());
     let math = use_context::<ChatMarkdownSettings>().map(|settings| settings.math_enabled);
     let state = options.state;
+    let links = markdown_link_context();
     selection_toolbar(prose, citations, move |selection| {
         let key = key.as_ref()?;
         cell.with_untracked(|cell| {
@@ -1433,6 +1444,9 @@ fn prose_cell(
                         &cell.row.id,
                         math.is_some_and(|math| math.get_untracked()),
                         &citation_plugins,
+                        &MarkdownLinkPlugin {
+                            context: links.get_untracked(),
+                        },
                     )?
                     .capture(key, message_id.clone(), block, selection)
             })
@@ -1480,6 +1494,9 @@ fn code_cell(
         computed(move || chunk.with(|chunk| chunk.as_ref().is_some_and(|chunk| chunk.first)));
     let last_chunk =
         computed(move || chunk.with(|chunk| chunk.as_ref().is_some_and(|chunk| chunk.last)));
+    let code = view()
+        .selectable(true)
+        .child(code_chunk_row(chunk, highlighted, wrapped));
     if first != id.index {
         return view()
             .test_id(&marker)
@@ -1487,7 +1504,7 @@ fn code_cell(
                 options.themed,
                 first_chunk,
                 last_chunk,
-                code_chunk_row(chunk, highlighted, wrapped),
+                code,
             ))
             .into_element();
     }
@@ -1532,7 +1549,7 @@ fn code_cell(
             last_chunk,
             view()
                 .child(markdown_code_block_header(props, fence_state, copy))
-                .child(code_chunk_row(chunk, highlighted, wrapped)),
+                .child(code),
         ))
         .into_element()
 }

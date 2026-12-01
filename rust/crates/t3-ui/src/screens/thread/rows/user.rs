@@ -156,7 +156,9 @@ impl MarkdownPlugin for UserMarkdownPlugin {
             }),
             mdast::Node::Paragraph(paragraph) => {
                 let source = context.node_source(node)?;
-                if !source.contains("t3-citation://") {
+                if !source.contains("t3-citation://")
+                    && !source.contains("t3-context://v1/response/")
+                {
                     return None;
                 }
                 let mut children = Vec::new();
@@ -170,7 +172,14 @@ impl MarkdownPlugin for UserMarkdownPlugin {
                 };
                 for inline in context.inlines(&paragraph.children) {
                     match inline {
-                        Inline::Custom(citation) if citation.name == "user-assistant-citation" => {
+                        Inline::Custom(citation)
+                            if citation.name == "user-assistant-citation"
+                                || (citation.name == "user-context-reference"
+                                    && citation
+                                        .attributes
+                                        .get("kind")
+                                        .is_some_and(|kind| kind == "response")) =>
+                        {
                             found = true;
                             flush(&mut text, &mut children);
                             children.push(Block::Custom(citation));
@@ -244,19 +253,12 @@ impl MarkdownPlugin for UserMarkdownPlugin {
                     quote.app_class(tw("rounded-sm bg-foreground/12 text-foreground"))
                 }))
                 .child(suffix.map(text));
-            let card = if let Some(open) = self.open_citation.clone() {
-                nsh_base::button()
-                    .accessibility_label(label)
-                    .app_class(tw("min-w-0 rounded-lg bg-black/10 px-2.5 py-1.5 text-muted-foreground hover:bg-black/15 dark:bg-black/35"))
-                    .on_press(move || open(&citation))
-                    .child(preview)
-                    .into_element()
-            } else {
-                view().label(label)
-                    .app_class(tw("min-w-0 rounded-lg bg-black/10 px-2.5 py-1.5 text-muted-foreground dark:bg-black/35"))
-                    .child(preview)
-                    .into_element()
-            };
+            let card = source_card(
+                label,
+                preview.into_element(),
+                self.open_citation.clone(),
+                citation,
+            );
             return Some(
                 view()
                     .test_id("sent-assistant-citation")
@@ -280,6 +282,49 @@ impl MarkdownPlugin for UserMarkdownPlugin {
                 .as_deref()
                 == Some(&reference.context_id)
         });
+        if let Some(ComposerContextRecord::Response(record)) = record {
+            let label = tr(
+                "Go to the response this replies to: {label}",
+                &[("label", Value::Text(record.label.clone()))],
+            );
+            let title = record
+                .subagents
+                .as_ref()
+                .and_then(Option::as_ref)
+                .map(|subagents| {
+                    subagents
+                        .iter()
+                        .map(|agent| agent.title.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                });
+            let preview = view()
+                .app_class(tw("min-w-0 gap-0.5"))
+                .child(title.map(|title| text(title).app_class(tw("truncate text-sm font-medium"))))
+                .child(
+                    text(
+                        record
+                            .citation
+                            .text
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    )
+                    .app_class(tw("line-clamp-2 text-sm")),
+                );
+            return Some(
+                view()
+                    .test_id("sent-response-reply")
+                    .app_class(tw("min-w-0 max-w-full"))
+                    .child(source_card(
+                        label,
+                        preview.into_element(),
+                        self.open_citation.clone(),
+                        record.citation.clone(),
+                    ))
+                    .into_element(),
+            );
+        }
         if let Some(ComposerContextRecord::File(record)) = record
             && self.row.audio.iter().any(|attachment| {
                 matches!(&attachment.attachment,
@@ -289,6 +334,30 @@ impl MarkdownPlugin for UserMarkdownPlugin {
             return Some(view().into_element());
         }
         Some((self.chip)(reference, record, &self.row))
+    }
+}
+
+fn source_card(
+    label: String,
+    preview: AnyElement,
+    open: Option<CitationAction>,
+    citation: t3_contracts::assistant_citations::AssistantCitation,
+) -> AnyElement {
+    let classes =
+        "min-w-0 rounded-lg bg-black/10 px-2.5 py-1.5 text-muted-foreground dark:bg-black/35";
+    if let Some(open) = open {
+        nsh_base::button()
+            .accessibility_label(label)
+            .app_class(tw(&cn([Some(classes), Some("hover:bg-black/15")])))
+            .on_press(move || open(&citation))
+            .child(preview)
+            .into_element()
+    } else {
+        view()
+            .label(label)
+            .app_class(tw(classes))
+            .child(preview)
+            .into_element()
     }
 }
 

@@ -7,7 +7,7 @@ use nsh_core::prelude::*;
 use t3_client::{
     thread_views::{
         composer::reply::{create_assistant_text_selector, resolve_assistant_text},
-        document::utf16_len,
+        document::{utf16_byte_offset, utf16_len},
     },
     types::ThreadKey,
 };
@@ -38,7 +38,7 @@ pub(super) struct ThreadCitations {
     pub mark: Signal<Option<Rc<CitationMark>>>,
 }
 
-// Cross-thread activation is consumed by the destination workspace on mount.
+// Cross-thread activation is consumed by the foreground destination workspace.
 #[derive(Clone, Default)]
 struct PendingCitation(Option<Rc<AssistantCitation>>);
 
@@ -52,16 +52,25 @@ pub(super) fn source_thread(citation: &AssistantCitation) -> ThreadKey {
 impl ThreadCitations {
     pub fn new(key: ThreadKey) -> Self {
         let pending = global::<PendingCitation>();
-        let request = pending
-            .get_untracked()
-            .0
-            .filter(|citation| source_thread(citation) == key);
-        if request.is_some() {
-            pending.set(PendingCitation::default());
+        let request = signal_with(None, SignalEquals::Never);
+        if let Some(nav) = use_context::<Navigator>() {
+            let local = key.clone();
+            effect(move || {
+                let Some(citation) = pending.get().0 else {
+                    return;
+                };
+                let target = source_thread(&citation);
+                if nav.top() != Route::Thread(target.clone()) {
+                    pending.set(PendingCitation::default());
+                } else if target == local {
+                    pending.set(PendingCitation::default());
+                    request.set(Some(citation));
+                }
+            });
         }
         Self {
             key,
-            request: signal_with(request, SignalEquals::Never),
+            request,
             insert: stored(None),
             mark: signal(None),
         }
@@ -89,8 +98,8 @@ impl ThreadCitations {
                             .any(|environment| environment.id == target.environment)
                     }))
             {
-                pending.set(PendingCitation(Some(Rc::new(citation.clone()))));
                 nav.open(Route::Thread(target));
+                pending.set(PendingCitation(Some(Rc::new(citation.clone()))));
             } else {
                 unavailable();
             }
@@ -130,11 +139,21 @@ pub(super) struct CitationMark {
 #[derive(Default)]
 pub(super) struct CitationDocument {
     text: String,
-    blocks: Vec<(BlockId, Range<usize>)>,
+    blocks: Vec<(BlockId, Range<usize>, SelectionLayout)>,
 }
 
 impl CitationDocument {
     pub fn add(&mut self, block: BlockId, rendered: &str) {
+        self.add_text(block, rendered, SelectionLayout::default());
+    }
+
+    pub fn add_markdown(&mut self, block: BlockId, document: &Document) {
+        let mut layout = SelectionLayout::default();
+        layout.scan(&document.blocks);
+        self.add_text(block, &document.plain_text(), layout);
+    }
+
+    fn add_text(&mut self, block: BlockId, rendered: &str, layout: SelectionLayout) {
         if rendered.is_empty() {
             return;
         }
@@ -143,7 +162,7 @@ impl CitationDocument {
         }
         let start = self.text.len();
         self.text.push_str(rendered);
-        self.blocks.push((block, start..self.text.len()));
+        self.blocks.push((block, start..self.text.len(), layout));
     }
 
     pub fn capture(
@@ -153,17 +172,13 @@ impl CitationDocument {
         block: &BlockId,
         selection: &TextSelectionEvent,
     ) -> Option<AssistantCitation> {
-        let (_, range) = self.blocks.iter().find(|(id, _)| id == block)?;
+        let (_, range, layout) = self.blocks.iter().find(|(id, ..)| id == block)?;
         let rendered = &self.text[range.clone()];
-        let from = selection.start? as usize;
-        let to = from.checked_add(utf16_len(&selection.text))?;
-        let start = t3_client::thread_views::document::utf16_byte_offset(rendered, from)?;
-        let end = t3_client::thread_views::document::utf16_byte_offset(rendered, to)?;
-        if rendered.get(start..end)? != selection.text {
-            return None;
-        }
+        let slice = layout.locate(rendered, selection)?;
         let offset = utf16_len(&self.text[..range.start]);
-        let selector = create_assistant_text_selector(&self.text, offset + from, offset + to)?;
+        let from = offset + utf16_len(&rendered[..slice.start]);
+        let to = from + utf16_len(&rendered[slice]);
+        let selector = create_assistant_text_selector(&self.text, from, to)?;
         Some(AssistantCitation {
             version: 1,
             environment_id: key.environment.clone(),
@@ -180,16 +195,130 @@ impl CitationDocument {
 
     pub fn resolve(&self, citation: &AssistantCitation) -> Option<CitationMark> {
         let range = resolve_assistant_text(&self.text, citation)?;
-        let (block, cell) = self
+        let (block, cell, _) = self
             .blocks
             .iter()
-            .find(|(_, cell)| cell.start <= range.start && range.end <= cell.end)?;
+            .find(|(_, cell, _)| cell.start <= range.start && range.end <= cell.end)?;
         Some(CitationMark {
             block: block.clone(),
             rendered: self.text[cell.clone()].into(),
             range: range.start - cell.start..range.end - cell.start,
         })
     }
+}
+
+#[derive(Default)]
+struct SelectionLayout {
+    lists: bool,
+    alerts: bool,
+    separate_views: bool,
+}
+
+impl SelectionLayout {
+    fn scan(&mut self, blocks: &[Block]) {
+        self.separate_views |= blocks.len() > 1;
+        for block in blocks {
+            match block {
+                Block::List { items, .. } => {
+                    self.lists = true;
+                    for item in items {
+                        self.scan(&item.children);
+                    }
+                }
+                Block::Blockquote { children, alert } => {
+                    self.alerts |= alert.is_some();
+                    self.scan(children);
+                }
+                Block::Paragraph { content } | Block::Heading { content, .. } => {
+                    self.separate_views |= has_custom_inline(content);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn locate(&self, rendered: &str, selection: &TextSelectionEvent) -> Option<Range<usize>> {
+        let from = selection.start? as usize;
+        let exact = || {
+            let start = utf16_byte_offset(rendered, from)?;
+            let end = utf16_byte_offset(rendered, from.checked_add(utf16_len(&selection.text))?)?;
+            (rendered.get(start..end)? == selection.text).then_some(start..end)
+        };
+        if !(self.lists || self.alerts || self.separate_views) {
+            return exact();
+        }
+
+        // NSH copies adjacent text views with tabs or newlines and includes list/alert
+        // glyphs. A native offset in this layout cannot safely distinguish repeated matches.
+        let mut needle = String::new();
+        for part in selection.text.split_inclusive('\t') {
+            let (before, last) = part.rsplit_once('\n').unwrap_or(("", part));
+            needle.extend(before.chars().filter(|ch| selection_character(*ch)));
+            if !last.ends_with('\t') || !self.marker(last.trim()) {
+                needle.extend(last.chars().filter(|ch| selection_character(*ch)));
+            }
+        }
+        if needle.is_empty() || self.marker(selection.text.trim()) {
+            return None;
+        }
+        let compact: String = rendered
+            .chars()
+            .filter(|ch| selection_character(*ch))
+            .collect();
+        let first = compact.find(&needle)?;
+        // Search from the following character to detect overlapping duplicates too.
+        if compact[first + needle.chars().next()?.len_utf8()..].contains(&needle) {
+            return None;
+        }
+        if let Some(range) = exact() {
+            return Some(range);
+        }
+
+        let mut offset = 0;
+        let mut start = None;
+        for (byte, ch) in rendered
+            .char_indices()
+            .filter(|(_, ch)| selection_character(*ch))
+        {
+            if offset == first {
+                start = Some(byte);
+            }
+            offset += ch.len_utf8();
+            if offset == first + needle.len() {
+                return Some(start?..byte + ch.len_utf8());
+            }
+        }
+        None
+    }
+
+    fn marker(&self, text: &str) -> bool {
+        (self.alerts && matches!(text, "i" | "!" | "✓"))
+            || (self.lists
+                && (matches!(text, "•" | "◦" | "▪" | "✓")
+                    || text.strip_suffix('.').is_some_and(|ordinal| {
+                        !ordinal.is_empty() && ordinal.bytes().all(|byte| byte.is_ascii_digit())
+                    })))
+    }
+}
+
+fn selection_character(ch: char) -> bool {
+    !ch.is_whitespace() && ch != '\u{fffc}'
+}
+
+fn has_custom_inline(content: &[Inline]) -> bool {
+    content.iter().any(|inline| match inline {
+        Inline::Custom(_) => true,
+        Inline::Strong { content }
+        | Inline::Emphasis { content }
+        | Inline::Strikethrough { content }
+        | Inline::Underline { content }
+        | Inline::Highlight { content, .. }
+        | Inline::Superscript { content }
+        | Inline::Subscript { content }
+        | Inline::Small { content }
+        | Inline::Link { content, .. } => has_custom_inline(content),
+        _ => false,
+    })
 }
 
 /// Use the same text as NSH selection and keep formatting around the marked inline fragments.
@@ -266,6 +395,23 @@ fn highlight_inlines(inlines: &mut Vec<Inline>, range: &Range<usize>, mut offset
                 | Inline::Link { content, .. } => {
                     marked |= highlight_inlines(content, range, start);
                 }
+                Inline::Custom(node) if !node.content.is_empty() => {
+                    marked |= highlight_inlines(&mut node.content, range, start);
+                }
+                Inline::Custom(node)
+                    if matches!(
+                        node.name.as_str(),
+                        "markdown-file-link" | "markdown-file-chip-label"
+                    ) =>
+                {
+                    let from = range.start.saturating_sub(start);
+                    let to = (range.end - start).min(len);
+                    node.attributes
+                        .insert("citation-highlight-start".into(), from.to_string());
+                    node.attributes
+                        .insert("citation-highlight-end".into(), to.to_string());
+                    marked = true;
+                }
                 Inline::Text { text } | Inline::Code { code: text } | Inline::Keyboard { text } => {
                     let from = range.start.saturating_sub(start);
                     let to = (range.end - start).min(len);
@@ -299,18 +445,21 @@ pub(super) fn selection_toolbar(
     capture: impl Fn(&TextSelectionEvent) -> Option<AssistantCitation> + 'static,
 ) -> AnyElement {
     let capture = Rc::new(capture);
-    let selected = signal(None::<(TextSelectionEvent, Bounds<Points>, AssistantCitation)>);
+    let selected = signal(None::<(TextSelectionEvent, AssistantCitation)>);
+    let cell = element_ref();
     let cite_button = element_ref();
     let click_capture = capture.clone();
     let focused = signal(false);
     let nav = use_context::<Navigator>();
     let key = citations.key.clone();
+    let palette = crate::screens::palette::palette_controller();
     effect(move || {
         let foreground = nav.is_none_or(|nav| nav.top() == Route::Thread(key.clone()));
         if foreground
+            && !palette.is_open()
             && !focused.get()
             && selected.with(|selected| {
-                selected.as_ref().is_some_and(|(event, _, _)| {
+                selected.as_ref().is_some_and(|(event, _)| {
                     utf16_len(&event.text) <= ASSISTANT_CITATION_MAX_TEXT_LENGTH
                 })
             })
@@ -332,27 +481,29 @@ pub(super) fn selection_toolbar(
     cite_button.on_focus_in(move || focused.set(true));
     cite_button.on_focus_out(move || focused.set(false));
     view()
+        .element_ref(&cell)
         .test_id("assistant-citation-source")
         .selectable(true)
         .on_text_selection_change(move |event: &TextSelectionEvent| {
             if event.text.is_empty() && focused.get_untracked() {
                 return;
             }
-            let next = event.page_bounds.and_then(|bounds| {
-                Some((event.clone(), bounds, capture(event)?))
-            });
-            selected.set(next);
+            selected.set(capture(event).map(|citation| (event.clone(), citation)));
         })
         .child(child)
         .child(dynamic(move || {
-            let (selection, bounds, citation) = selected.get()?;
+            let (selection, citation) = selected.get()?;
+            let bounds = selection.page_bounds;
             let too_long = utf16_len(&selection.text) > ASSISTANT_CITATION_MAX_TEXT_LENGTH;
             let capture = click_capture.clone();
             let insert = citations.insert;
             Some(untracked(|| {
-                overlay()
-                    .anchor_bounds(move || bounds)
-                    .placement(Placement::Top)
+                let popup = overlay();
+                let popup = match bounds {
+                    Some(bounds) => popup.anchor_bounds(move || bounds),
+                    None => popup.anchor_content(&cell),
+                };
+                popup.placement(Placement::Top)
                     .align(Align::End)
                     .offset(px(8.0))
                     .margin(px(8.0))

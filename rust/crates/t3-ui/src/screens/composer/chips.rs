@@ -202,26 +202,50 @@ impl NodeView for ComposerChipNodeView {
                             .get("citation")
                             .and_then(|value| value.get("comment"))
                             .is_some_and(|comment| !comment.is_null());
+                        use nsh_core::keymap::{Key, Keystroke, Modifiers};
+                        let anchor = element_ref();
+                        let resume_pos = citation_position.clone();
+                        let resume_source = source.clone();
+                        let resume = edit.resume.clone();
+                        #[cfg(test)]
+                        if let Some(probe) = edit.pencil {
+                            probe.replace(Some(anchor));
+                        }
+                        let button = nsh_base::button()
+                            .element_ref(&anchor)
+                            .test_id("citation-comment-trigger")
+                            .accessibility_label(t(if has_comment {
+                                "Edit citation comment"
+                            } else {
+                                "Add comment to citation"
+                            }))
+                            .app_class(tw(
+                                "rounded px-1 text-muted-foreground hover:text-foreground",
+                            ))
+                            .on_press(move || {
+                                if let Some(pos) = citation_position() {
+                                    (edit.toggle)(pos, &source, anchor);
+                                }
+                            })
+                            .child(glyph(Icon::Pencil));
                         view()
                             .app_class(tw("flex flex-row items-center"))
                             .child(chip)
                             .child(
-                                nsh_base::button()
-                                    .test_id("citation-comment-trigger")
-                                    .accessibility_label(t(if has_comment {
-                                        "Edit citation comment"
-                                    } else {
-                                        "Add comment to citation"
-                                    }))
-                                    .app_class(tw(
-                                        "rounded px-1 text-muted-foreground hover:text-foreground",
-                                    ))
-                                    .on_press(move || {
-                                        if let Some(pos) = citation_position() {
-                                            (edit.0)(pos, &source);
+                                view()
+                                    .capture_keys(nsh_core::KeyCapture::keys([Keystroke {
+                                        key: Key::Tab,
+                                        modifiers: Modifiers::default(),
+                                    }]))
+                                    .on_key_down(move |event: &KeyEvent| {
+                                        if event.key == "Tab"
+                                            && event.default_prevented
+                                            && let Some(pos) = resume_pos()
+                                        {
+                                            resume(pos, &resume_source);
                                         }
                                     })
-                                    .child(icon_with_class(Icon::Pencil, "size-3")),
+                                    .child(button),
                             )
                             .into_element()
                     }
@@ -1183,9 +1207,7 @@ fn render_context_reference(
             None,
         ),
         ComposerContextRecord::Response(_) if draft => unresolved_chip(label.to_owned(), true),
-        ComposerContextRecord::Response(record) => {
-            assistant_citation_chip(record.citation.clone(), context)
-        }
+        ComposerContextRecord::Response(_) => view().into_element(),
         ComposerContextRecord::Unknown(_) => unresolved_chip(label.to_owned(), draft),
     }
 }

@@ -841,7 +841,10 @@ const CITATION_TEXT: &str = "Before 🦀 **selected words** after";
 
 #[component]
 fn CitationFixture() -> impl IntoElement {
-    use crate::screens::thread::{citations::provide_thread_citations, composer::thread_composer};
+    use crate::screens::{
+        palette::{OpenDetail, command_palette, open_command_palette},
+        thread::{citations::provide_thread_citations, composer::thread_composer},
+    };
     use crate::ui::toast::{Position, toast_provider};
     use t3_client::thread_views::composer::citations::collect;
     use t3_contracts::orchestration_v2::OrchestrationV2TurnItem;
@@ -887,11 +890,34 @@ fn CitationFixture() -> impl IntoElement {
         cite("env", "first", "user message"),
         cite("other-environment", "assistant-message", "selected words")
     ));
+    let mut older_user = sent.clone();
+    older_user["id"] = json!("older-user-item");
+    older_user["messageId"] = json!("older-user-message");
+    older_user["text"] = json!("Prior user text");
+    let response_citation = sample(
+        r#"{"version":1,"environmentId":"env","threadId":"thread","messageId":"assistant-message","text":"main","start":5,"end":9,"prefix":"Open ","suffix":".rs now"}"#,
+    );
+    let response_record = t3_client::thread_views::composer::reply::response_context_record(
+        serde_json::from_value(response_citation).unwrap(),
+        t3_contracts::base_schemas::TurnItemId("assistant-item".into()),
+        vec![t3_client::thread_views::composer::reply::ResponseSubagent {
+            thread_id: ThreadId("subagent".into()),
+            title: "Reviewed by Geometry".into(),
+            environment_id: None,
+        }],
+    );
+    sent["text"] = json!(format!(
+        "{} [main](t3-context://v1/response/{})",
+        sent["text"].as_str().unwrap(),
+        response_record.context_id.0
+    ));
+    sent["context"] = json!({"version":1,"records":[response_record]});
     p["turnItems"] = json!([item, sent]);
     p["visibleTurnItems"] = json!([visible(item, 0), visible(sent, 1)]);
-    server.set_history_page("thread", "earlier", json!({
-        "snapshotSequence":1,"items":[visible(older, 0)],"nextCursor":null,"hasMoreHistory":false
-    }));
+    let history_page = json!({
+        "snapshotSequence":1,"items":[visible(older, 0), visible(older_user, 1)],"nextCursor":null,"hasMoreHistory":false
+    });
+    server.set_history_page("thread", "earlier", history_page.clone());
     server.stream_snapshot(t3_contracts::rpc::WsOrchestrationV2SubscribeThreadRpc::TAG, vec![
         json!({"kind":"snapshot","snapshotSequence":1,"projection":p,"historyCursor":"earlier","hasMoreHistory":true}),
         json!({"kind":"synchronized"}),
@@ -926,6 +952,30 @@ fn CitationFixture() -> impl IntoElement {
     let nav = Navigator::new(Route::Thread(key.clone()));
     provide_context(nav);
     provide_thread_citations(key.clone());
+    let citations = ThreadCitations::for_thread(&key).unwrap();
+    let caller = ThreadCitations::new(ThreadKey {
+        thread: ThreadId("caller".into()),
+        ..key.clone()
+    });
+    let cross_thread = caller.open_action();
+    let normal_citation: t3_contracts::assistant_citations::AssistantCitation =
+        serde_json::from_value(sample(r#"{"version":1,"environmentId":"env","threadId":"thread","messageId":"assistant-message","text":"selected words","start":10,"end":24,"prefix":"Before 🦀 ","suffix":" after"}"#)).unwrap();
+    let save_probe = stored(None);
+    let pencil_probe = stored(None::<ElementRef>);
+    provide_context(
+        crate::screens::thread::citation_editor::CitationEditorProbe {
+            save: save_probe,
+            pencil: pencil_probe,
+        },
+    );
+    let projected = ThreadCitations::new(key.clone());
+    bind_cited_history(
+        key.clone(),
+        computed(|| Shared(Rc::new(Timeline::default()))),
+        projected.clone(),
+    );
+    let projected_citation: t3_contracts::assistant_citations::AssistantCitation =
+        serde_json::from_value(sample(r#"{"version":1,"environmentId":"env","threadId":"thread","messageId":"older-user-message","text":"Prior user text","start":0,"end":15,"prefix":"","suffix":""}"#)).unwrap();
     let draft_key = key.clone();
     let drafts = client.composer_drafts();
     let changes = drafts.changes();
@@ -946,15 +996,116 @@ fn CitationFixture() -> impl IntoElement {
             )
             .expect("controlled rewrite");
     });
+    on_key_with("alt+p", keyboard, move |_| {
+        pencil_probe.get().expect("mounted pencil").focus();
+    });
+    let stale_drafts = drafts.clone();
+    let stale_key = key.clone();
+    on_key_with("alt+s", keyboard, move |_| {
+        let current = stale_drafts.view(&stale_key);
+        stale_drafts
+            .set_prompt(
+                &stale_key,
+                format!("{} replacement draft", current.prompt),
+                current.cursor,
+            )
+            .unwrap();
+        save_probe.get().expect("mounted citation editor")();
+    });
+    let jump = normal_citation.clone();
+    on_key_with("f10", keyboard, move |_| cross_thread(&jump));
+    let foreign = t3_contracts::assistant_citations::AssistantCitation {
+        thread_id: ThreadId("foreign".into()),
+        ..normal_citation.clone()
+    };
+    let attempted = signal(None);
+    let insert = citations.insert;
+    on_key_with("ctrl+f10", keyboard, move |_| {
+        attempted.set(Some(insert.get().expect("mounted")(&foreign)));
+    });
+    on_key_with("ctrl+f11", keyboard, move |_| {
+        attempted.set(Some(insert.get().expect("mounted")(&normal_citation)));
+    });
+    let composer_mounted = signal(true);
+    on_key_with("f7", keyboard, move |_| {
+        composer_mounted.update(|mounted| *mounted = !*mounted)
+    });
+    let losing_store = store.clone();
+    let losing_key = key.clone();
+    on_key_with("f6", keyboard, move |_| {
+        let generation = losing_store.snapshot().environments[&losing_key.environment].session;
+        losing_store.update_thread(&losing_key, generation, |thread| {
+            thread.history.cursor = Some("unavailable".into());
+            true
+        });
+    });
+    let recovering_store = store.clone();
+    let recovering_key = key.clone();
+    let history = observed.clone();
+    on_key_with("f5", keyboard, move |_| {
+        history.set_history_page("thread", "unavailable", history_page.clone());
+        let generation =
+            recovering_store.snapshot().environments[&recovering_key.environment].session;
+        recovering_store.update_thread(&recovering_key, generation, |thread| {
+            thread.error = Some("A past stream error".into());
+            true
+        });
+    });
+    let pending_key = key.clone();
+    let pending_store = store.clone();
+    let pending_client = client.clone();
+    on_key_with("f4", keyboard, move |_| {
+        let generation = pending_store.snapshot().environments[&pending_key.environment].session;
+        pending_store.update_thread(&pending_key, generation, |thread| {
+            let projection = Rc::make_mut(thread.projection.as_mut().expect("projection"));
+            projection.runtime_requests.push(serde_json::from_value(json!({
+                "id":"request","nodeId":"node","providerTurnId":null,"nativeRequestRef":null,
+                "kind":"user_input","status":"pending","responseCapability":{"type":"live","providerSessionId":"session"},
+                "createdAt":AT,"resolvedAt":null
+            })).unwrap());
+            projection.turn_items.push(serde_json::from_value(json!({
+                "type":"user_input_request","id":"input-item","threadId":"thread","runId":null,"providerThreadId":"pt",
+                "nodeId":"node","providerTurnId":null,"nativeItemRef":null,"parentItemId":null,
+                "ordinal":3,"status":"running","title":null,"startedAt":null,"completedAt":null,
+                "updatedAt":AT,"requestId":"request","questions":[{"id":"scope","header":"Scope",
+                "question":"Which scope?","initialAnswer":"answer seed",
+                "options":[{"label":"First","description":"First scope","value":"a"}]}]
+            })).unwrap());
+            true
+        });
+        assert!(
+            pending_client
+                .pending_user_input(&pending_key)
+                .view()
+                .is_some()
+        );
+    });
+    on_key_with("f3", keyboard, move |_| {
+        nav.open(Route::Settings(crate::state::nav::SettingsPage::General));
+    });
+    on_key_with("f2", keyboard, move |_| {
+        open_command_palette(OpenDetail {
+            open: None,
+            query: None,
+            linked_threads: None,
+        });
+    });
     let prompt = signal(String::new());
+    let active_prompt = signal(String::new());
     crate::runtime::tasks::watch(async move {
         let mut changes = changes;
         while changes.next().await.is_some() {
-            prompt.set(drafts.view(&draft_key).prompt.to_string());
+            prompt.set(
+                drafts
+                    .view_key(&drafts.thread_draft_key(&draft_key))
+                    .prompt
+                    .to_string(),
+            );
+            active_prompt.set(drafts.view(&draft_key).prompt.to_string());
         }
     });
     let source_key = key.clone();
-    let replace = move |text: &'static str| {
+    let replace = move |text: &str| {
         let generation = store.snapshot().environments[&source_key.environment].session;
         store.update_thread(&source_key, generation, |state| {
             let projection = Rc::make_mut(state.projection.as_mut().expect("thread loaded"));
@@ -970,67 +1121,107 @@ fn CitationFixture() -> impl IntoElement {
     on_key_with("f8", keyboard, move |_| {
         change_source("Change 🦀 **selected words** after")
     });
+    let change_source = replace.clone();
+    on_key_with("f1", keyboard, move |_| {
+        change_source(
+            "```txt\nfirst code line\nsecond code line\n```\n\n| First column | Second column |\n| --- | --- |\n| paragraph A | paragraph B |",
+        )
+    });
+    let change_source = replace.clone();
+    on_key_with("alt+l", keyboard, move |_| {
+        change_source(&long_citation_selection());
+    });
+    let change_source = replace.clone();
+    on_key_with("alt+k", keyboard, move |_| {
+        change_source("Open `src/main.rs` now");
+    });
     let original = key.clone();
     toast_provider(
-        view()
-            .w_full()
-            .h_full()
-            .child(view().test_id("citation-blank").h(px(25.0)).on_press(|| {}))
-            .child(
-                nsh_base::button()
-                    .test_id("change-citation-source")
-                    .on_press(move || replace("Before 🦀 replacement after"))
-                    .child(text(t("Replace source"))),
-            )
-            .child(
-                view()
-                    .flex_1()
-                    .min_h(px(200.0))
-                    .child(timeline(key.clone())),
-            )
-            .child(thread_composer(client, key))
-            .child(
-                nsh_base::button()
-                    .test_id("check-cited-page")
-                    .on_press(move || {
-                        let calls = observed.calls("thread.history");
-                        assert!(!calls.is_empty());
-                        assert!(
-                            calls
-                                .iter()
-                                .all(|call| call["throughEntryId"] == "older-message"),
-                            "{calls:?}"
-                        );
-                    })
-                    .child(text(t("Check cited page"))),
-            )
-            .child(text(move || {
-                if nav.top() == Route::Thread(original.clone()) {
-                    "Original thread"
-                } else {
-                    "Changed thread"
-                }
-            }))
-            .child(text(move || {
-                let quotes = collect(&prompt.get());
-                quotes.first().map_or_else(
-                    || "No citation in draft".to_owned(),
-                    |quote| {
-                        let c = &quote.citation;
-                        format!(
-                            "Draft quote {} {} {} {} {}",
-                            c.message_id.0,
-                            c.start,
-                            c.end,
-                            c.text,
-                            c.comment
-                                .as_ref()
-                                .and_then(Option::as_deref)
-                                .unwrap_or_default()
-                        )
-                    },
+        command_palette(
+            view()
+                .w_full()
+                .h_full()
+                .child(view().test_id("citation-blank").h(px(25.0)).on_press(|| {}))
+                .child(
+                    nsh_base::button()
+                        .test_id("change-citation-source")
+                        .on_press(move || replace("Before 🦀 replacement after"))
+                        .child(text(t("Replace source"))),
                 )
-            })),
+                .child(
+                    view()
+                        .flex_1()
+                        .min_h(px(200.0))
+                        .child(timeline(key.clone())),
+                )
+                .child(dynamic(move || {
+                    composer_mounted.get().then(|| {
+                        let key = key.clone();
+                        let client = client.clone();
+                        untracked(|| thread_composer(client, key))
+                    })
+                }))
+                .child(
+                    nsh_base::button()
+                        .test_id("check-cited-user-page")
+                        .on_press(move || {
+                            projected
+                                .request
+                                .set(Some(Rc::new(projected_citation.clone())))
+                        })
+                        .child(text(t("Load a cited user page"))),
+                )
+                .child(
+                    nsh_base::button()
+                        .test_id("check-cited-page")
+                        .on_press(move || {
+                            let calls = observed.calls("thread.history");
+                            assert!(!calls.is_empty());
+                            assert!(
+                                calls
+                                    .iter()
+                                    .all(|call| call["throughEntryId"] == "older-message"),
+                                "{calls:?}"
+                            );
+                        })
+                        .child(text(t("Check cited page"))),
+                )
+                .child(text(move || {
+                    if nav.top() == Route::Thread(original.clone()) {
+                        "Original thread"
+                    } else {
+                        "Changed thread"
+                    }
+                }))
+                .child(text(move || match attempted.get() {
+                    Some(true) => "Probe citation inserted",
+                    Some(false) => "Probe citation refused",
+                    None => "",
+                }))
+                .child(text(move || {
+                    format!("Active prompt: {}", active_prompt.get())
+                }))
+                .child(text(move || {
+                    let quotes = collect(&prompt.get());
+                    quotes.first().map_or_else(
+                        || "No citation in draft".to_owned(),
+                        |quote| {
+                            let c = &quote.citation;
+                            format!(
+                                "Draft quote {} {} {} {} {}",
+                                c.message_id.0,
+                                c.start,
+                                c.end,
+                                c.text,
+                                c.comment
+                                    .as_ref()
+                                    .and_then(Option::as_deref)
+                                    .unwrap_or_default()
+                            )
+                        },
+                    )
+                })),
+        ),
         Position::BottomRight,
     )
 }
@@ -1056,16 +1247,8 @@ fn citation_selection(app: &mut Headless, start: Option<u32>, selected: &str) {
         .screen()
         .id("id:assistant-citation-source")
         .expect("selectable source");
-    let mut payload = vec![
-        ("text", PayloadValue::Str(selected.into())),
-        (
-            "pageBounds",
-            PayloadValue::Bounds(Bounds {
-                origin: point(px(450.0), px(360.0)),
-                size: size(px(45.0), px(20.0)),
-            }),
-        ),
-    ];
+    // GTK and the web send exactly these two fields, with no page bounds.
+    let mut payload = vec![("text", PayloadValue::Str(selected.into()))];
     if let Some(start) = start {
         payload.push(("start", PayloadValue::Number(f64::from(start))));
     }
@@ -1296,4 +1479,484 @@ fn citation_capture_requires_the_native_offset_and_its_exact_text() {
         .expect("exact source");
     assert_eq!((quote.start, quote.end), (10, 24));
     assert_eq!(quote.prefix, "Before 🦀 ");
+}
+
+fn open_selected_comment(app: &mut Headless) {
+    citation_selection(app, Some(10), "selected words");
+    app.wait_for("id:assistant-selection-cite")
+        .expect("Cite toolbar");
+    app.press("id:assistant-selection-cite").expect("Cite");
+    app.wait_for(COMMENT_INPUT).expect("comment editor");
+}
+
+#[test]
+fn citation_code_lines_and_table_cells_share_their_selection_scopes() {
+    let mut app = start_citation_fixture();
+    app.press_key("f1").unwrap();
+    app.wait_for("text:second code line").unwrap();
+    app.wait_for("role:table").unwrap();
+    for selector in [
+        "text:first code line",
+        "text:second code line",
+        "role:table",
+        "role:table >> text:paragraph A",
+        "role:table >> text:paragraph B",
+    ] {
+        assert!(
+            app.screen().in_selectable_view(selector).unwrap(),
+            "{selector}"
+        );
+    }
+}
+
+#[test]
+fn citation_native_prose_offsets_align_across_markers_breaks_and_decorated_links() {
+    use crate::screens::thread::{
+        blocks::flatten::BlockId,
+        citations::CitationDocument,
+        markdown::links::{MarkdownLinkContext, MarkdownLinkPlugin},
+    };
+    use nsh_base::text_view::Parser;
+    use t3_contracts::base_schemas::MessageId;
+
+    let key = ThreadKey {
+        environment: EnvironmentId("env".into()),
+        thread: ThreadId("thread".into()),
+    };
+    let block = BlockId {
+        message_id: "row".into(),
+        index: 0,
+    };
+    let links = MarkdownLinkPlugin {
+        context: MarkdownLinkContext {
+            cwd: Some(Rc::from("/repo")),
+            ..Default::default()
+        },
+    };
+    for (source, start, selected, expected) in [
+        ("- first\n- second", 8, "•\tsecond", Some("second")),
+        ("1. first\n2. second", 9, "2.\tsecond", Some("second")),
+        (
+            "> [!NOTE]\n> Watch out",
+            0,
+            "i\tWatch out",
+            Some("Watch out"),
+        ),
+        ("> first\n>\n> second", 6, "second", Some("second")),
+        (
+            "> first\n>\n> second",
+            0,
+            "first\nsecond",
+            Some("first\n\nsecond"),
+        ),
+        (
+            "See [the source](/repo/src/a.rs#L10) now",
+            4,
+            "\u{fffc}the source a.rs · L10",
+            Some("the source a.rs · L10"),
+        ),
+        ("- [x] Task done", 0, "✓\tTask done", Some("Task done")),
+        ("> [!NOTE]\n> Use i only", 0, "i", None),
+        ("- word\n- word", 2, "word", None),
+    ] {
+        let mut parsed = Parser::new().markdown(source);
+        links.decorate_document(&mut parsed);
+        let mut document = CitationDocument::default();
+        document.add_markdown(block.clone(), &parsed);
+        let mut selection = TextSelectionEvent::default();
+        selection.text = selected.into();
+        selection.start = Some(start);
+        let capture = document.capture(&key, MessageId("m".into()), &block, &selection);
+        assert_eq!(
+            capture.as_ref().map(|quote| quote.text.as_str()),
+            expected,
+            "{source}"
+        );
+        if let Some(capture) = capture {
+            let mark = document
+                .resolve(&capture)
+                .expect("the captured text resolves in the same cell");
+            assert_eq!(&mark.rendered[mark.range], expected.unwrap());
+        }
+    }
+}
+
+#[test]
+fn citation_comment_survives_pending_question_and_stays_in_the_thread_draft() {
+    let mut app = start_citation_fixture();
+    open_selected_comment(&mut app);
+    app.type_text(COMMENT_INPUT, "Keep with the normal draft")
+        .unwrap();
+    app.press_key("f4").unwrap();
+    app.wait_for("Draft quote assistant-message 10 24 selected words Keep with the normal draft")
+        .unwrap();
+    app.wait_for("Active prompt: answer seed").unwrap();
+    app.wait_for_gone(COMMENT_INPUT, nsh_testing::WAIT).unwrap();
+}
+
+#[test]
+fn citation_comment_survives_composer_remount() {
+    let mut app = start_citation_fixture();
+    open_selected_comment(&mut app);
+    app.type_text(COMMENT_INPUT, "Keep across layouts").unwrap();
+    app.press_key("f7").unwrap();
+    app.wait_for_gone(COMPOSER_INPUT, nsh_testing::WAIT)
+        .unwrap();
+    app.press_key("f7").unwrap();
+    app.wait_for("role:button[View cited assistant text: Keep across layouts]")
+        .unwrap();
+    app.press("id:citation-comment-trigger").unwrap();
+    app.wait_for(COMMENT_INPUT).unwrap();
+    assert_eq!(
+        app.screen().input_text(COMMENT_INPUT).unwrap(),
+        Some("Keep across layouts")
+    );
+}
+
+#[test]
+fn citation_pencil_press_dismisses_an_unchanged_open_editor() {
+    let mut app = start_citation_fixture();
+    open_selected_comment(&mut app);
+    app.type_text(COMMENT_INPUT, "Existing note").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for_gone(COMMENT_INPUT, nsh_testing::WAIT).unwrap();
+    app.press("id:citation-comment-trigger").unwrap();
+    app.wait_for(COMMENT_INPUT).unwrap();
+    app.press("id:citation-comment-trigger").unwrap();
+    app.wait_for_gone(COMMENT_INPUT, nsh_testing::WAIT).unwrap();
+    app.wait_for("Draft quote assistant-message 10 24 selected words Existing note")
+        .unwrap();
+}
+
+#[test]
+fn citation_jump_retries_after_history_error() {
+    let mut app = start_citation_fixture();
+    let chip = "role:button[Go to quoted response: Prior assistant text]";
+    app.press_key("f6").unwrap();
+    app.press(chip).unwrap();
+    app.wait_for("Could not load the cited response").unwrap();
+    app.press_key("f5").unwrap();
+    app.press(chip).unwrap();
+    let older = "id:assistant-citation-source >> text:Prior assistant text";
+    app.wait_for(older).unwrap();
+    assert!(app.screen().span_style(older).unwrap().background.is_some());
+}
+
+#[test]
+fn citation_paged_user_role_is_checked_before_the_timeline_memo_updates() {
+    let mut app = start_citation_fixture();
+    app.press("id:check-cited-user-page").unwrap();
+    app.wait_for("The citation does not refer to an assistant response")
+        .unwrap();
+    app.wait_for("Prior user text").unwrap();
+}
+
+#[test]
+fn citation_reply_card_keeps_a_partially_highlighted_file_link_active() {
+    let mut app = start_citation_fixture();
+    app.press_key("alt+k").unwrap();
+    let file = "role:button[File options for main.rs]";
+    app.wait_for(file).unwrap();
+    let reply = "id:sent-response-reply >> role:button[Go to the response this replies to: main]";
+    app.wait_for("Reviewed by Geometry").unwrap();
+    app.press(reply).unwrap();
+    app.wait_until("a marked file label", nsh_testing::WAIT, |screen| {
+        screen
+            .span_style("id:cited-file-label")
+            .is_ok_and(|style| style.background.is_some())
+    })
+    .unwrap();
+    assert!(app.screen().matches(file).unwrap());
+    app.press(file).unwrap();
+    app.wait_for("Copy full path").unwrap();
+}
+
+#[test]
+fn citation_tab_does_not_focus_a_background_thread_toolbar() {
+    let mut app = start_citation_fixture();
+    citation_selection(&mut app, Some(10), "selected words");
+    app.wait_for("id:assistant-selection-cite").unwrap();
+    app.press_key("f3").unwrap();
+    app.wait_for("Changed thread").unwrap();
+    // Keep the foreground input focused so native tab traversal skips the background toolbar.
+    app.press_key("tab").unwrap();
+    app.press_key("enter").unwrap();
+    assert!(!app.screen().matches(COMMENT_INPUT).unwrap());
+}
+
+#[test]
+fn citation_tab_does_not_steal_focus_from_the_command_palette() {
+    let mut app = start_citation_fixture();
+    citation_selection(&mut app, Some(10), "selected words");
+    app.wait_for("id:assistant-selection-cite").unwrap();
+    app.press_key("f2").unwrap();
+    app.wait_for("role:combobox[Command palette]").unwrap();
+    app.press_key("tab").unwrap();
+    app.press_key("enter").unwrap();
+    assert!(!app.screen().matches(COMMENT_INPUT).unwrap());
+}
+
+#[test]
+fn citation_jump_reaches_a_destination_already_on_the_compact_stack() {
+    let mut app = start_citation_fixture();
+    let destination = "id:assistant-citation-source >> text:selected words";
+    let source = app.screen().id("id:assistant-citation-source").unwrap();
+    app.press_key("f3").unwrap();
+    app.wait_for("Changed thread").unwrap();
+    app.press_key("f10").unwrap();
+    app.wait_for("Original thread").unwrap();
+    let screen = app.screen();
+    assert_eq!(
+        screen.id("id:assistant-citation-source").unwrap(),
+        source,
+        "destination stayed mounted"
+    );
+    assert!(screen.span_style(destination).unwrap().background.is_some());
+}
+
+#[test]
+fn citation_save_checks_the_rewritten_prompt_before_the_draft_effect_runs() {
+    let mut app = start_citation_fixture();
+    open_selected_comment(&mut app);
+    app.type_text(COMMENT_INPUT, "Must not attach to the rewritten draft")
+        .unwrap();
+    app.press_key("alt+s").unwrap();
+    app.wait_for_gone(COMMENT_INPUT, nsh_testing::WAIT).unwrap();
+    app.wait_until("rewritten prompt", nsh_testing::WAIT, |screen| {
+        screen
+            .span_style("id:composer-editor >> text:replacement draft")
+            .is_ok()
+    })
+    .unwrap();
+    app.press("id:citation-comment-trigger").unwrap();
+    app.wait_for(COMMENT_INPUT).unwrap();
+    assert_eq!(app.screen().input_text(COMMENT_INPUT).unwrap(), Some(""));
+}
+
+#[test]
+fn citation_insert_rejects_a_foreign_thread() {
+    let mut app = start_citation_fixture();
+    app.press_key("ctrl+f10").unwrap();
+    app.wait_for("Probe citation refused").unwrap();
+    assert!(app.screen().shows("No citation in draft"));
+}
+
+#[test]
+fn citation_insert_rejects_a_disabled_composer() {
+    let mut app = start_citation_fixture();
+    app.press_key("f4").unwrap();
+    app.wait_for("Active prompt: answer seed").unwrap();
+    app.press_key("ctrl+f11").unwrap();
+    app.wait_for("Probe citation refused").unwrap();
+    assert!(app.screen().shows("No citation in draft"));
+}
+
+fn long_citation_selection() -> String {
+    let limit = t3_contracts::assistant_citations::ASSISTANT_CITATION_MAX_TEXT_LENGTH;
+    let chars = limit / 2;
+    format!(
+        "{}{}",
+        "🦀".repeat(chars),
+        "x".repeat(limit - 2 * chars + 1)
+    )
+}
+
+#[test]
+fn citation_selection_over_the_utf16_limit_has_a_disabled_action() {
+    let mut app = start_citation_fixture();
+    app.press_key("alt+l").unwrap();
+    citation_selection(&mut app, Some(0), &long_citation_selection());
+    app.wait_for("Shorten selection").unwrap();
+    assert!(
+        app.screen()
+            .matches("role:button[Selection is too long to cite]")
+            .unwrap()
+    );
+    let _ = app.press("id:assistant-selection-cite");
+    assert!(!app.screen().matches(COMMENT_INPUT).unwrap());
+}
+
+#[test]
+fn citation_pencil_tab_moves_the_caret_after_the_atom() {
+    let mut app = start_citation_fixture();
+    open_selected_comment(&mut app);
+    app.press_key("enter").unwrap();
+    app.wait_for_gone(COMMENT_INPUT, nsh_testing::WAIT).unwrap();
+    app.press_key("f9").unwrap();
+    app.wait_until("rewritten prompt", nsh_testing::WAIT, |screen| {
+        screen
+            .span_style("id:composer-editor >> text:replacement draft")
+            .is_ok()
+    })
+    .unwrap();
+    app.press_key("alt+p").unwrap();
+    app.press_key("tab").unwrap();
+    app.press_key("z").unwrap();
+    app.wait_until(
+        "new text directly after the citation",
+        nsh_testing::WAIT,
+        |screen| {
+            screen
+                .span_style("id:composer-editor >> text:z  replacement draft")
+                .is_ok()
+        },
+    )
+    .unwrap();
+}
+
+#[component]
+fn CitationSendFixture() -> impl IntoElement {
+    use crate::screens::{
+        composer::{
+            drafts::ComposerDrafts,
+            editor::{
+                ComposerEditor, ComposerPromptEditorProps, EditorMode,
+                composer_prompt_editor_tiptap,
+            },
+        },
+        thread::citation_editor::composer_citation_editor,
+    };
+    use t3_client::thread_views::composer::citations;
+
+    crate::theme::install(&Default::default());
+    let tasks = crate::runtime::tasks::TaskOwner::here();
+    let spawner: Spawner = Rc::new(move |future| tasks.spawn(future));
+    let server = environment::FakeEnvironment::new("env", spawner.clone());
+    let store = ClientStore::default();
+    let client = ClientRuntime::new(
+        server.platform(),
+        store,
+        OrchestrationV2CreationSource::Web,
+        spawner,
+    );
+    let key = ThreadKey {
+        environment: EnvironmentId("env".into()),
+        thread: ThreadId("thread".into()),
+    };
+    let service = client.composer_drafts();
+    let drafts = ComposerDrafts::attach(
+        crate::runtime::services::composer::composer_drafts(&client),
+        key.clone(),
+    );
+    cleanup(move || drop(client));
+    let editor = ComposerEditor::new("", 0, EditorMode::Rich, Default::default()).unwrap();
+    drafts.bind_editor(editor.clone());
+    let citations = ThreadCitations::new(key.clone());
+    provide_context(citations.clone());
+    let accept = signal(false);
+    let sent_comment = signal(String::new());
+    let changes = signal(Vec::<String>::new());
+    let anchor = element_ref();
+    let submit = {
+        let editor = editor.clone();
+        let service = service.clone();
+        let key = key.clone();
+        Rc::new(
+            move |snapshot: crate::screens::composer::editor::ComposerSnapshot, _| {
+                let quote = citations::collect(&snapshot.value).pop().unwrap();
+                sent_comment.set(quote.citation.comment.flatten().unwrap());
+                if accept.get_untracked() {
+                    service.set_prompt(&key, String::new(), 0).unwrap();
+                    editor.reset_after_send().unwrap();
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+    };
+    let comment = composer_citation_editor(
+        service,
+        key,
+        drafts,
+        editor.clone(),
+        computed(|| true),
+        submit,
+        anchor,
+    );
+    let utterance = composer_prompt_editor_tiptap(
+        editor,
+        ComposerPromptEditorProps::default(),
+        move |snapshot| {
+            changes.update(|changes| changes.push(snapshot.value.clone()));
+            drafts.on_change(snapshot);
+        },
+        |_| {},
+    );
+    let insert = citations.insert;
+    let citation = serde_json::from_value(sample(r#"{"version":1,"environmentId":"env","threadId":"thread","messageId":"assistant-message","text":"selected words","start":0,"end":14,"prefix":"","suffix":""}"#)).unwrap();
+    view()
+        .w_full()
+        .h_full()
+        .child(view().h(px(150.0)))
+        .child(
+            nsh_base::button()
+                .test_id("insert-citation")
+                .on_press(move || {
+                    assert!(insert.get().expect("mounted")(&citation));
+                })
+                .child(text(t("Insert citation"))),
+        )
+        .child(
+            nsh_base::button()
+                .test_id("accept-send")
+                .on_press(move || accept.set(true))
+                .child(text(t("Accept send"))),
+        )
+        .child(view().element_ref(&anchor).child(utterance).child(comment))
+        .child(text(move || {
+            format!("Submitted comment: {}", sent_comment.get())
+        }))
+        .child(text(move || {
+            if drafts.view.get().writable {
+                "Draft is writable"
+            } else {
+                ""
+            }
+        }))
+        .child(text(move || {
+            format!("Prompt changes: {}", changes.get().join(" "))
+        }))
+}
+
+fn start_citation_send_fixture() -> Headless {
+    let mut config = EngineConfig {
+        ui_sets: crate::registries(),
+        viewport: size(px(1000.0), px(720.0)),
+        ..EngineConfig::new(Root::of::<CitationSendFixture>())
+    };
+    config.environment.os = nsh_core::platform::Os::Linux;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Draft is writable").unwrap();
+    app
+}
+
+#[test]
+fn citation_save_and_send_leaves_a_cleared_composer_unfocused() {
+    let mut app = start_citation_send_fixture();
+    app.press("id:accept-send").unwrap();
+    app.press("id:insert-citation").unwrap();
+    app.type_text(COMMENT_INPUT, "Accepted note").unwrap();
+    app.press_key("ctrl+enter").unwrap();
+    app.wait_for("Submitted comment: Accepted note").unwrap();
+    app.wait_for_gone(COMMENT_INPUT, nsh_testing::WAIT).unwrap();
+    app.press_key("z").unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:composer-editor >> text:z")
+            .unwrap()
+    );
+    assert!(!app.screen().shows("Prompt changes: z"));
+}
+
+#[test]
+fn citation_save_and_send_restores_the_caret_if_submit_declines() {
+    let mut app = start_citation_send_fixture();
+    app.press("id:insert-citation").unwrap();
+    app.type_text(COMMENT_INPUT, "Declined note").unwrap();
+    app.press_key("ctrl+enter").unwrap();
+    app.wait_for("Submitted comment: Declined note").unwrap();
+    app.wait_for_gone(COMMENT_INPUT, nsh_testing::WAIT).unwrap();
+    app.press_key("z").unwrap();
+    app.wait_for("id:composer-editor >> text:z").unwrap();
 }

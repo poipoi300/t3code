@@ -1,5 +1,5 @@
 //! The composer owns the edit even if its inline chip is remounted.
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 
 use futures::StreamExt;
 use nsh_core::prelude::*;
@@ -12,7 +12,7 @@ use t3_client::{
                 CitationEdit, CitationInsertedSpaces, ComposerCitationCommentContext,
             },
             citations,
-            draft_service::ComposerDraftService,
+            draft_service::{ComposerDraftService, ComposerDraftView},
         },
         document::{AtomKind, collapse_cursor, collect_atoms, utf16_byte_offset, utf16_len},
     },
@@ -32,11 +32,28 @@ use crate::{
     ui::button::{ButtonContent, ButtonSize, ButtonVariant, button},
 };
 
-type EditCitationAction = dyn Fn(usize, &str);
+type ToggleCitation = dyn Fn(usize, &str, ElementRef);
+type ResumeComposer = dyn Fn(usize, &str);
 
 #[derive(Clone)]
-pub(in crate::screens) struct EditCitation(pub Rc<EditCitationAction>);
+pub(in crate::screens) struct EditCitation {
+    pub toggle: Rc<ToggleCitation>,
+    pub resume: Rc<ResumeComposer>,
+    #[cfg(test)]
+    pub pencil: Option<Stored<Option<ElementRef>>>,
+}
 type Submit = Rc<dyn Fn(ComposerSnapshot, ComposerDispatchMode) -> bool>;
+
+#[cfg(test)]
+type ProbeSave = Rc<dyn Fn()>;
+
+// Exercise Save before rewrite effects and give the mounted pencil keyboard focus.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) struct CitationEditorProbe {
+    pub save: Stored<Option<ProbeSave>>,
+    pub pencil: Stored<Option<ElementRef>>,
+}
 
 pub(super) fn composer_citation_editor<P: Platform + Clone + 'static>(
     service: Rc<ComposerDraftService<P>>,
@@ -51,7 +68,8 @@ pub(super) fn composer_citation_editor<P: Platform + Clone + 'static>(
     let mut changes = comments.changes();
     let active = signal(None::<String>);
     let draft = signal(String::new());
-    let opened_prompt = stored(None::<(String, Rc<str>)>);
+    let opened_prompt = Rc::new(RefCell::new(None::<Rc<ComposerDraftView>>));
+    let trigger = signal(None::<ElementRef>);
     let focus = element_ref();
     {
         let comments = comments.clone();
@@ -80,52 +98,26 @@ pub(super) fn composer_citation_editor<P: Platform + Clone + 'static>(
         let service = service.clone();
         let key = key.clone();
         let editor = editor.clone();
+        let opened_prompt = opened_prompt.clone();
         Rc::new(
-            move |start: usize, inserted: Option<CitationInsertedSpaces>| {
+            move |start: usize, inserted: Option<CitationInsertedSpaces>, anchor| {
                 let view = service.view(&key);
                 let token = start.to_string();
                 if comments.open(token, start, None, inserted).is_err() {
                     return false;
                 }
-                opened_prompt.replace(Some((view.draft_key.clone(), view.prompt.clone())));
+                opened_prompt.replace(Some(view.clone()));
+                trigger.set(anchor);
                 let _ = editor.sync(&view.prompt, view.cursor);
                 true
             },
         )
     };
-    let edit = {
-        let open = open.clone();
-        let editor = editor.clone();
-        let service = service.clone();
-        let key = key.clone();
-        move |pos: usize, source: &str| {
-            if !allowed.get_untracked() {
-                return;
-            }
-            let map = editor.read_map();
-            let Some(run) = map.runs.iter().find(|run| {
-                run.pm_pos == pos && run.node_name.as_deref() == Some("composer-citation")
-            }) else {
-                return;
-            };
-            if citation_source(&map.value, run.md_start, source).is_none() {
-                return;
-            }
-            let snapshot = editor.read_snapshot();
-            if service
-                .set_prompt(&key, snapshot.value, snapshot.cursor)
-                .is_ok()
-            {
-                open(run.md_start, None);
-            }
-        }
-    };
-    provide_context(EditCitation(Rc::new(edit)));
-
     if let Some(citations) = ThreadCitations::for_thread(&key) {
         let editor = editor.clone();
         let service = service.clone();
         let key = key.clone();
+        let open = open.clone();
         citations.insert.replace(Some(Rc::new(move |citation| {
             if !allowed.get_untracked() || source_thread(citation) != key {
                 return false;
@@ -137,7 +129,7 @@ pub(super) fn composer_citation_editor<P: Platform + Clone + 'static>(
             if service.set_prompt(&key, edit.prompt, edit.cursor).is_err() {
                 return false;
             }
-            open(start, Some(spaces))
+            open(start, Some(spaces), None)
         })));
         cleanup(move || {
             citations.insert.try_with(|insert| insert.take());
@@ -149,16 +141,37 @@ pub(super) fn composer_citation_editor<P: Platform + Clone + 'static>(
     let check = {
         let service = service.clone();
         let key = key.clone();
+        let opened_prompt = opened_prompt.clone();
         move || {
             let view = service.view(&key);
-            opened_prompt.with(|opened| {
-                opened.as_ref().is_some_and(|(draft_key, prompt)| {
-                    &view.draft_key == draft_key && &view.prompt == prompt
-                })
+            opened_prompt.borrow().as_ref().is_some_and(|opened| {
+                view.draft_key == opened.draft_key && view.prompt == opened.prompt
             })
         }
     };
     let check = Rc::new(check);
+    let settle_rewrite = {
+        let comments = comments.clone();
+        let service = service.clone();
+        let opened_prompt = opened_prompt.clone();
+        move |save: bool| {
+            let Some(open) = comments.snapshot() else {
+                return;
+            };
+            if let Some(opened) = opened_prompt.borrow_mut().take()
+                && save
+                && service.view_key(&opened.draft_key).prompt == opened.prompt
+                && let Ok(Some(edit)) = comments.before_controlled_rewrite(&opened.prompt)
+            {
+                let _ = service.set_prompt_key(&opened.draft_key, edit.prompt, edit.cursor);
+            }
+            let _ = comments.dismiss(&open.key, "escape-key");
+        }
+    };
+    cleanup({
+        let settle = settle_rewrite.clone();
+        move || settle(true)
+    });
     let apply = {
         let editor = editor.clone();
         move |edit: CitationEdit, restore: bool| {
@@ -172,21 +185,31 @@ pub(super) fn composer_citation_editor<P: Platform + Clone + 'static>(
         let check = check.clone();
         let editor = editor.clone();
         let apply = apply.clone();
+        let settle = settle_rewrite.clone();
+        let opened_prompt = opened_prompt.clone();
+        let service = service.clone();
+        let key = key.clone();
         Rc::new(move |action: CommentAction| {
             let Some(open) = comments.snapshot() else {
                 return;
             };
             if !check() {
-                let _ = comments.dismiss(&open.key, "escape-key");
+                let switched = opened_prompt
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|opened| service.editor_draft_key(&key) != opened.draft_key);
+                settle(switched);
                 return;
             }
             match action {
                 CommentAction::Save | CommentAction::Send => {
                     let comment = draft.get_untracked();
                     if let Ok(edit) = comments.save(&open.key, &comment) {
-                        apply(edit, true);
-                        if action == CommentAction::Send {
-                            submit(editor.read_snapshot(), ComposerDispatchMode::Auto);
+                        let send = action == CommentAction::Send;
+                        let cursor = edit.cursor;
+                        apply(edit, !send);
+                        if send && !submit(editor.read_snapshot(), ComposerDispatchMode::Auto) {
+                            let _ = editor.focus_at(cursor);
                         }
                     }
                 }
@@ -208,17 +231,82 @@ pub(super) fn composer_citation_editor<P: Platform + Clone + 'static>(
             }
         })
     };
+    #[cfg(test)]
+    if let Some(CitationEditorProbe { save: probe, .. }) = use_context() {
+        let save = finish.clone();
+        probe.replace(Some(Rc::new(move || save(CommentAction::Save))));
+        cleanup(move || {
+            probe.try_with(Option::take);
+        });
+    }
     {
+        let check = check.clone();
+        let opened_prompt = opened_prompt.clone();
         let comments = comments.clone();
         effect(move || {
-            drafts.view.get();
-            if let Some(open) = comments.snapshot()
-                && !check()
-            {
-                let _ = comments.dismiss(&open.key, "escape-key");
+            let current = drafts.view.get();
+            if comments.snapshot().is_some() && !check() {
+                let switched = opened_prompt
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|opened| current.draft_key != opened.draft_key);
+                settle_rewrite(switched);
             }
         });
     }
+    let toggle = {
+        let editor = editor.clone();
+        let comments = comments.clone();
+        let finish = finish.clone();
+        let service = service.clone();
+        let key = key.clone();
+        move |pos, source: &str, anchor| {
+            if !allowed.get_untracked() {
+                return;
+            }
+            let map = editor.read_map();
+            let Some(run) = citation_run(&map, pos, source) else {
+                return;
+            };
+            if comments
+                .snapshot()
+                .is_some_and(|open| open.start == run.md_start && open.source == source)
+            {
+                finish(CommentAction::Outside);
+                return;
+            }
+            if comments.snapshot().is_some() {
+                finish(CommentAction::Outside);
+                if comments.snapshot().is_some() {
+                    return;
+                }
+            }
+            // The previous comment can change offsets. Read the clicked atom again before opening.
+            let map = editor.read_map();
+            if let Some(run) = citation_run(&map, pos, source) {
+                let snapshot = editor.read_snapshot();
+                if service
+                    .set_prompt(&key, snapshot.value, snapshot.cursor)
+                    .is_ok()
+                {
+                    open(run.md_start, None, Some(anchor));
+                }
+            }
+        }
+    };
+    let resume = move |pos, source: &str| {
+        let map = editor.read_map();
+        if let Some(run) = citation_run(&map, pos, source) {
+            let _ = editor.select_markdown_offset(run.md_start + run.md_len);
+            editor.focus();
+        }
+    };
+    provide_context(EditCitation {
+        toggle: Rc::new(toggle),
+        resume: Rc::new(resume),
+        #[cfg(test)]
+        pencil: use_context::<CitationEditorProbe>().map(|probe| probe.pencil),
+    });
     let focused = signal(false);
     {
         let finish = finish.clone();
@@ -254,6 +342,7 @@ pub(super) fn composer_citation_editor<P: Platform + Clone + 'static>(
     let too_long = move || utf16_len(&draft.get()) > ASSISTANT_CITATION_MAX_COMMENT_LENGTH;
     dynamic(move || {
         let token = active.get()?;
+        let anchor = trigger.get().unwrap_or(anchor);
         // Draft text and validation are reactive props so typing keeps the same native field.
         Some(untracked(|| {
             let finish_outside = finish.clone();
@@ -316,6 +405,18 @@ pub(super) fn composer_citation_editor<P: Platform + Clone + 'static>(
                             }))))
         }))
     }).into_element()
+}
+
+fn citation_run<'a>(
+    map: &'a t3_client::thread_views::composer::editor::RichDocMap,
+    pos: usize,
+    source: &str,
+) -> Option<&'a t3_client::thread_views::composer::editor::RichRun> {
+    map.runs.iter().find(|run| {
+        run.pm_pos == pos
+            && run.node_name.as_deref() == Some("composer-citation")
+            && citation_source(&map.value, run.md_start, source).is_some()
+    })
 }
 
 fn citation_source<'a>(prompt: &'a str, start: usize, source: &str) -> Option<&'a str> {
