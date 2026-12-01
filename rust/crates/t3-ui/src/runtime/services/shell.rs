@@ -175,27 +175,61 @@ pub fn sidebar_shelves_store<P: Platform + Clone + 'static>(
     }
 }
 
-/// The stored flags into `expansion`, once.
-pub fn load_sidebar_shelves(expansion: Signal<ShelfExpansion>, store: Option<SidebarShelvesStore>) {
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ShelfPreferences {
+    pub(crate) current: ShelfExpansion,
+    edited: ShelfExpansion,
+}
+
+impl ShelfPreferences {
+    fn set(&mut self, marker: Marker, expanded: bool) {
+        self.current = self.current.with(marker, expanded);
+        self.edited = self.edited.with(marker, true);
+    }
+
+    fn load(&mut self, mut saved: ShelfExpansion) {
+        for marker in [
+            Marker::WorkingHeader,
+            Marker::SnoozedHeader,
+            Marker::SettledHeader,
+        ] {
+            if self.edited.of(marker) == Some(true)
+                && let Some(expanded) = self.current.of(marker)
+            {
+                saved = saved.with(marker, expanded);
+            }
+        }
+        self.current = saved;
+    }
+}
+
+/// Stored flags apply only to shelves the user has yet to toggle in this mount.
+pub(crate) fn load_sidebar_shelves(
+    expansion: Signal<ShelfPreferences>,
+    store: Option<SidebarShelvesStore>,
+) {
     let Some(store) = store else {
         return;
     };
     let load = (store.load)();
     watch(async move {
-        let stored = load.await;
-        let _ = expansion.try_set(stored);
+        let saved = load.await;
+        if let Some(mut current) = expansion.try_get() {
+            current.load(saved);
+            let _ = expansion.try_set(current);
+        }
     });
 }
 
 /// A shelf header's toggle: the flag changes at once and is written alone.
-pub fn toggle_sidebar_shelf(
-    expansion: Signal<ShelfExpansion>,
+pub(crate) fn toggle_sidebar_shelf(
+    expansion: Signal<ShelfPreferences>,
     store: Option<SidebarShelvesStore>,
     marker: Marker,
     expanded: bool,
     tasks: crate::runtime::tasks::TaskOwner,
 ) {
-    expansion.update(|current| *current = current.with(marker, expanded));
+    expansion.update(|preferences| preferences.set(marker, expanded));
     if let Some(store) = store {
         let save = (store.save)(marker, expanded);
         tasks.spawn(async move {
@@ -203,5 +237,31 @@ pub fn toggle_sidebar_shelf(
                 log::error!("Could not persist the sidebar shelf. {error}");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_shelf_load_keeps_local_toggles_and_restores_untouched_shelves() {
+        let mut preferences = ShelfPreferences::default();
+        preferences.set(Marker::SettledHeader, true);
+        preferences.set(Marker::WorkingHeader, true);
+        preferences.set(Marker::WorkingHeader, false);
+        preferences.load(ShelfExpansion {
+            working: true,
+            snoozed: true,
+            settled: false,
+        });
+        assert_eq!(
+            preferences.current,
+            ShelfExpansion {
+                working: false,
+                snoozed: true,
+                settled: true,
+            }
+        );
     }
 }

@@ -40,8 +40,8 @@ use t3_contracts::orchestration_project::OrchestrationProjectShell;
 use t3_contracts::orchestration_v2::OrchestrationV2ThreadShell;
 
 use t3_client::view_logic::shell::sidebar_list::{
-    SETTLED_TAIL_INITIAL_COUNT, SETTLED_TAIL_PAGE_COUNT, ShelfExpansion, SidebarListItem,
-    SidebarListItems, sidebar_list_items,
+    SETTLED_TAIL_INITIAL_COUNT, SETTLED_TAIL_PAGE_COUNT, SidebarListItem, SidebarListItems,
+    sidebar_list_items,
 };
 
 use crate::i18n::{Text, Value, t, tr};
@@ -539,7 +539,7 @@ type ShelfAnchored = fn(&SidebarListItems) -> bool;
 fn shelf_marker(
     marker: Marker,
     items: Memo<Shared<SidebarListItems>>,
-    expansion: Signal<ShelfExpansion>,
+    expansion: Signal<crate::runtime::services::shell::ShelfPreferences>,
     store: Stored<Option<crate::runtime::services::shell::SidebarShelvesStore>>,
     drag: drag::Drag,
 ) -> AnyElement {
@@ -559,7 +559,7 @@ fn shelf_marker(
             dragging,
             is_drop_target: highlighted,
             toggle: crate::ui::collapsible::CollapsibleHandle::controlled(
-                move || expansion.with(|expansion| expansion.of(marker).unwrap_or(false)),
+                move || expansion.with(|expansion| expansion.current.of(marker).unwrap_or(false)),
                 || false,
                 move |expanded| {
                     crate::runtime::services::shell::toggle_sidebar_shelf(
@@ -701,7 +701,7 @@ pub fn sidebar() -> impl IntoElement {
     // SB-SHELVES: the shelves' markers and settled tail around the client's ordered rows
     // (`sidebar_list::sidebar_list_items`); search lists matching rows without markers.
     let shelves_store = use_context::<crate::runtime::services::shell::SidebarShelvesStore>();
-    let expansion = signal(ShelfExpansion::default());
+    let expansion = signal(crate::runtime::services::shell::ShelfPreferences::default());
     let folder_expansion = global::<BTreeMap<String, bool>>();
     if let Some(store) = &shelves_store {
         store.load_project_expansion(folder_expansion);
@@ -732,7 +732,7 @@ pub fn sidebar() -> impl IntoElement {
             Shared(Rc::new(sidebar_list_items(
                 sections,
                 *route,
-                expansion.get(),
+                expansion.with(|expansion| expansion.current),
                 settled_visible.get(),
             )))
         })
@@ -1133,7 +1133,7 @@ pub fn sidebar() -> impl IntoElement {
                 }
                 Some(_) => untracked(|| {
                     shelves::sidebar_settled_more(
-                        Prop::bind(move || expansion.get().settled),
+                        Prop::bind(move || expansion.with(|expansion| expansion.current.settled)),
                         Prop::bind(move || shelf_items.with(|list| list.hidden_settled)),
                         shelves::OlderSettledState::Ready.into(),
                         move || settled_visible.update(|count| *count += SETTLED_TAIL_PAGE_COUNT),
