@@ -109,7 +109,13 @@ fn queued_toggle(reconnect: ReconnectWith) -> (SettingsUpdateOutcome, Vec<Value>
     let view = settings.scope_view(SettingsPage::Threads, &SettingsScopeSearch::default());
     let _first_reply = server.defer_reply(UPDATE);
     let first = settings.update(&view, patch(json!({"autoResumeLimitedThreads": false})));
-    spawn(first.map(|_| ()).boxed_local());
+    let (finish_first, first_outcome) = futures::channel::oneshot::channel();
+    spawn(
+        async move {
+            finish_first.send(first.await).unwrap();
+        }
+        .boxed_local(),
+    );
     pool.run_until_stalled();
     let queued = settings.update(&view, patch(json!({"autoResumeLimitedThreads": true})));
     let result = Rc::new(RefCell::new(None));
@@ -163,6 +169,14 @@ fn queued_toggle(reconnect: ReconnectWith) -> (SettingsUpdateOutcome, Vec<Value>
     }
     release.send(Ok(replacement)).unwrap();
     pool.run_until_stalled();
+
+    let first = pool.run_until(first_outcome).unwrap();
+    assert!(first.failed);
+    assert!(first.saved_environments.is_empty());
+    assert_eq!(
+        first.toast.unwrap().title.english(),
+        ClientError::DeliveryUnknown.to_string()
+    );
 
     let client = runtime.client(&id).unwrap();
     assert_eq!(

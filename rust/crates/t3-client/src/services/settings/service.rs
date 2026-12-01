@@ -29,7 +29,7 @@ use crate::{
     connection::ConnectionMode,
     navigation::SettingsPage,
     platform::{Platform, PlatformError, StorageArea, StorageKey, StorageWrite},
-    rpc::{RpcEndpoint, SessionEndpoint},
+    rpc::{RpcCallError, RpcEndpoint, SessionEndpoint},
     services::{
         resources::{AcquirePermit, LocalLimiter},
         sessions::SessionBoundAction,
@@ -136,6 +136,7 @@ pub struct SettingsUpdateOutcome {
 
 enum SettingsSaveError {
     SessionChanged,
+    DeliveryUnknown,
     Failed(String),
 }
 
@@ -765,7 +766,7 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
                             let label = write.label.clone();
                             let result = match binding {
                                 Ok(binding) => this.save_scoped(write, binding, toggle).await,
-                                Err(error) => Err(SettingsSaveError::Failed(error.to_string())),
+                                Err(_) => Err(SettingsSaveError::SessionChanged),
                             };
                             (label, result)
                         }
@@ -871,6 +872,9 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
         })?;
         // The contract leaves `server.updateSettings` unguarded; the web checks the scopes
         // the patch needs (`requiredScopesForServerSettingsPatch`) before sending.
+        if !session.is_active() {
+            return Err(SettingsSaveError::SessionChanged);
+        }
         let granted = required_scopes_for_server_settings_patch(patch)
             .into_iter()
             .all(|scope| session.grants_scope(scope) == Some(true));
@@ -884,8 +888,12 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
         let saved = session
             .command::<WsServerUpdateSettingsRpc>(input)
             .await
-            .map_err(|error| {
-                SettingsSaveError::Failed(match error.into_client_error() {
+            .map_err(|error| match error {
+                RpcCallError::Unknown => SettingsSaveError::DeliveryUnknown,
+                RpcCallError::NotSent(ClientError::Disconnected) => {
+                    SettingsSaveError::SessionChanged
+                }
+                error => SettingsSaveError::Failed(match error.into_client_error() {
                     ClientError::Rejected { message, detail } => {
                         crate::error::rejection_text(&message, detail.as_deref())
                     }
@@ -893,7 +901,7 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
                         MISSING_PERMISSION.to_owned()
                     }
                     _ => SAVE_FAILED.to_owned(),
-                })
+                }),
             })?;
         serde_json::to_value(saved).map_err(|_| SettingsSaveError::Failed(SAVE_FAILED.into()))
     }
@@ -905,14 +913,16 @@ fn summarize_writes(
     let mut failed = Vec::new();
     let mut saved = Vec::new();
     let mut refused = Vec::new();
+    let mut unknown = Vec::new();
     for (label, result) in results {
         match result {
             Ok(()) => saved.push(label),
             Err(SettingsSaveError::Failed(message)) => failed.push((label, message)),
             Err(SettingsSaveError::SessionChanged) => refused.push(label),
+            Err(SettingsSaveError::DeliveryUnknown) => unknown.push(label),
         }
     }
-    if failed.is_empty() {
+    if failed.is_empty() && unknown.is_empty() {
         return SettingsUpdateOutcome {
             failed: !refused.is_empty(),
             toast: (!refused.is_empty()).then(|| SettingsToast {
@@ -923,6 +933,7 @@ fn summarize_writes(
             saved_environments: saved,
         };
     }
+    let has_failure = !failed.is_empty();
     let mut description: Vec<SettingsText> = failed
         .into_iter()
         .map(|(label, message)| SettingsText {
@@ -930,6 +941,15 @@ fn summarize_writes(
             args: vec![("label", label), ("message", message)],
         })
         .collect();
+    if !unknown.is_empty()
+        && (unknown.len() > 1 || has_failure || !refused.is_empty() || !saved.is_empty())
+    {
+        description.push(SettingsText::with(
+            "The change may not have applied on {labels}.",
+            "labels",
+            unknown.join(", "),
+        ));
+    }
     if !refused.is_empty() {
         description.push(SettingsText::with(
             "Connection changed on {labels}. Review and try again.",
@@ -947,8 +967,10 @@ fn summarize_writes(
     SettingsUpdateOutcome {
         failed: true,
         toast: Some(SettingsToast {
-            error: true,
-            title: SettingsText::key(if saved.is_empty() {
+            error: has_failure,
+            title: SettingsText::key(if !unknown.is_empty() {
+                "Connection lost. The change may not have applied."
+            } else if saved.is_empty() {
                 "Setting not saved"
             } else {
                 "Setting saved on some environments"
