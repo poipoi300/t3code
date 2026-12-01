@@ -314,11 +314,13 @@ impl Services {
             } else {
                 input
             };
-            // Repeating these mutations after a lost reply can duplicate a task or run,
-            // or invalidate a webhook URL again. Keep the transport's sent/unsent distinction.
+            // Preserve the transport's sent/unsent distinction when a lost reply would
+            // leave the caller unsure whether a task was created, run, deleted, or rotated.
             let report_unknown_delivery = match M::TAG {
                 "scheduledTasks.upsert" => original.get("id").is_none_or(Value::is_null),
-                "scheduledTasks.runNow" | "scheduledTasks.rotateWebhookToken" => true,
+                "scheduledTasks.runNow"
+                | "scheduledTasks.delete"
+                | "scheduledTasks.rotateWebhookToken" => true,
                 _ => false,
             };
             let result = if report_unknown_delivery {
