@@ -92,6 +92,19 @@ fn retain_picked_file_bytes(hydrated: &mut Value, live: &Value) {
         }
     }
 }
+/// Storage leaves out a draft that holds nothing to store, such as one whose whole prompt was
+/// deleted. What is held of it in `held`, the records an undo needs, stays: `unstored` says
+/// storage left it out before as well, so nothing else removed it.
+fn keep_unstored(hydrated: &mut Value, held: &Value, unstored: impl Fn(&str) -> bool) {
+    let Some(drafts) = hydrated["draftsByThreadKey"].as_object_mut() else {
+        return;
+    };
+    for (key, draft) in held["draftsByThreadKey"].as_object().into_iter().flatten() {
+        if !drafts.contains_key(key) && unstored(key) {
+            drafts.insert(key.clone(), draft.clone());
+        }
+    }
+}
 struct DraftAttachmentOwner<P: Platform> {
     drafts: Rc<ComposerDraftService<P>>,
     key: String,
@@ -313,9 +326,11 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
     }
 
     /// The text to insert for a paste of `text` with `html` into `key`'s draft, after the context
-    /// records its HTML carries for that text are imported into the draft (one atomic update, so a
-    /// refused import leaves the draft as it was). Without usable records the text comes back as it
-    /// came. Nothing is kept between pastes.
+    /// records its HTML carries for that text are imported (one atomic update, so a refused import
+    /// leaves the drafts as they were). Without usable records the text comes back as it came.
+    /// Nothing is kept between pastes. While the editor answers an agent's question, thread
+    /// records join the answer's draft and the others the thread's, as `useComposerContextImport`
+    /// places them and the answer's send reads them.
     pub fn import_pasted_context(
         &self,
         key: &ThreadKey,
@@ -343,14 +358,15 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
                 )
             });
         }
-        let id = self.editor_draft_key(key);
+        let (thread_draft, editor_draft) = (self.thread_draft_key(key), self.editor_draft_key(key));
         let mut rewritten = BTreeMap::new();
         self.update(|document| {
             // A thread chip may name only this environment: the client holds no linked ones yet.
-            rewritten = super::context_records::import_records(
+            rewritten = super::context_records::import_split_records(
                 &*self.platform,
                 document,
-                &id,
+                &thread_draft,
+                &editor_draft,
                 Some(key),
                 &pasted.records,
                 &[],
@@ -401,10 +417,15 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
                         self.baseline.borrow().state()["draftsByThreadKey"].get(key) == Some(draft);
                     *draft = match self.baseline_live.borrow()["draftsByThreadKey"].get(key) {
                         Some(held) if unchanged => held.clone(),
-                        _ => web_drafts::hydrate_draft(draft),
+                        _ => web_drafts::hydrate_stored(key, draft),
                     };
                 }
             }
+            keep_unstored(&mut hydrated, &self.baseline_live.borrow(), |key| {
+                self.baseline.borrow().state()["draftsByThreadKey"]
+                    .get(key)
+                    .is_none()
+            });
             retain_picked_file_bytes(&mut hydrated, &self.document.borrow());
             let merged = merge_web_states(
                 &hydrated,
@@ -498,10 +519,16 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
                 *draft = if stored.state()["draftsByThreadKey"].get(key) == Some(draft) {
                     captured["draftsByThreadKey"][key.as_str()].clone()
                 } else {
-                    web_drafts::hydrate_draft(draft)
+                    web_drafts::hydrate_stored(key, draft)
                 };
             }
         }
+        keep_unstored(&mut hydrated, &captured, |key| {
+            // A discarded new-thread session takes its draft with it.
+            stored.state()["draftsByThreadKey"].get(key).is_none()
+                && (captured["draftThreadsByThreadKey"].get(key).is_none()
+                    || stored.state()["draftThreadsByThreadKey"].get(key).is_some())
+        });
         retain_picked_file_bytes(&mut hydrated, &captured);
         let merged = merge_web_states(&hydrated, &current, &captured)?;
         self.dirty.set(current != captured);

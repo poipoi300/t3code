@@ -254,6 +254,19 @@ pub fn question_attachment_draft_id(key: &ThreadKey, request: &str, question: &s
         encode_uri_component(&serde_json::json!([request, question]).to_string())
     )
 }
+/// Whether `draft_key` holds a question's answer, as [`question_attachment_draft_id`] names it.
+pub fn is_question_attachment_draft_key(draft_key: &str) -> bool {
+    draft_key.contains(":question-%22")
+}
+/// What the keys of one request's answer drafts start with, for a question draft's key.
+pub fn question_request_draft_prefix(draft_key: &str) -> Option<&str> {
+    // The encoded `[request, question]` pair: the first `",` ends the request.
+    const BETWEEN: &str = "%22%2C%22";
+    is_question_attachment_draft_key(draft_key)
+        .then(|| draft_key.find(BETWEEN))
+        .flatten()
+        .map(|end| &draft_key[..end + BETWEEN.len()])
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenQuestionAttachmentDraft {
     pub draft_id: String,

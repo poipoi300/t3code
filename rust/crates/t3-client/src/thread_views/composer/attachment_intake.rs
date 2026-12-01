@@ -9,6 +9,9 @@ use crate::{
     services::assets::{self, AttachmentUploadResult},
     thread_views::outbox::{has_local_bytes, uploaded_reference},
     types::{EnvironmentId, ThreadId},
+    view_logic::session::questions::{
+        is_question_attachment_draft_key, question_request_draft_prefix,
+    },
 };
 use base64::Engine;
 use futures::stream::LocalBoxStream;
@@ -583,15 +586,29 @@ impl AttachmentSession {
     pub fn draft(&self) -> Value {
         super::web_models::draft(&self.0.drafts.borrow(), &self.0.key)
     }
-    fn count(&self) -> usize {
+    /// The attachments that count against this draft's limit: its own, or for a question's
+    /// answer those of every answer to the same request (`countReservedAttachments`).
+    fn held(&self) -> usize {
         let drafts = self.0.drafts.borrow();
-        let draft = &drafts["draftsByThreadKey"][&self.0.key];
-        ["images", "files"]
-            .into_iter()
-            .map(|field| draft[field].as_array().map_or(0, Vec::len))
-            .sum::<usize>()
-            + self.0.preparing.borrow().len()
-            + self.0.rewind_slots.get()
+        let count = |draft: &Value| {
+            ["images", "files"]
+                .into_iter()
+                .map(|field| draft[field].as_array().map_or(0, Vec::len))
+                .sum::<usize>()
+        };
+        match question_request_draft_prefix(&self.0.key) {
+            Some(request) => drafts["draftsByThreadKey"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(key, _)| key.starts_with(request))
+                .map(|(_, draft)| count(draft))
+                .sum(),
+            None => count(&drafts["draftsByThreadKey"][&self.0.key]),
+        }
+    }
+    fn count(&self) -> usize {
+        self.held() + self.0.preparing.borrow().len() + self.0.rewind_slots.get()
     }
     pub fn remaining_slots(&self) -> usize {
         PROVIDER_SEND_TURN_MAX_ATTACHMENTS.saturating_sub(self.count())
@@ -815,6 +832,14 @@ impl AttachmentSession {
         let mut error = None;
         let mut claimed_markers = std::collections::BTreeSet::new();
         let draft = self.draft();
+        // A question's answer carries its attachments beside its text, never as chips
+        // (ChatComposer's `insertAttachmentReferences`).
+        let answer = is_question_attachment_draft_key(&self.0.key);
+        let full = || {
+            ClientError::InvalidPayload(format!(
+                "You can attach up to {PROVIDER_SEND_TURN_MAX_ATTACHMENTS} files per message."
+            ))
+        };
         // Slots are reserved before the first read so overlapping picker/paste completions share the limit.
         for source in files {
             let file = source.metadata();
@@ -837,9 +862,7 @@ impl AttachmentSession {
                 && self.count().saturating_sub(claimed_markers.len())
                     >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS
             {
-                error = Some(ClientError::InvalidPayload(format!(
-                    "You can attach up to {PROVIDER_SEND_TURN_MAX_ATTACHMENTS} files per message."
-                )));
+                error = Some(full());
                 continue;
             }
             if kind == FileKind::UnsupportedImage {
@@ -962,10 +985,19 @@ impl AttachmentSession {
                         );
                         attachment["previewUrl"] = json!(data);
                         attachment["dataUrl"] = attachment["previewUrl"].clone();
+                        // Another answer may have taken the request's last slot during the read;
+                        // the draft's own limit is `add_images`'s.
+                        if answer
+                            && self.held() + self.0.rewind_slots.get()
+                                >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS
+                        {
+                            error = Some(full());
+                            continue;
+                        }
                         let mut drafts = self.0.drafts.borrow_mut();
                         let added =
                             web_content::add_images(&mut drafts, &self.0.key, &[attachment], false);
-                        if added.accepted_ids.contains(&id) {
+                        if !answer && added.accepted_ids.contains(&id) {
                             let draft = &mut drafts["draftsByThreadKey"][&self.0.key];
                             let mut prompt =
                                 draft["prompt"].as_str().unwrap_or_default().to_owned();
@@ -985,18 +1017,14 @@ impl AttachmentSession {
                     } else {
                         let current = self.draft();
                         let files = current["files"].as_array().map_or(&[][..], Vec::as_slice);
-                        let count = files.len()
-                            + current["images"].as_array().map_or(0, Vec::len)
-                            + self.0.rewind_slots.get();
-                        if count >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS
+                        if self.held() + self.0.rewind_slots.get()
+                            >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS
                             && !files.iter().any(|marker| {
                                 web_content::needs_reattach(marker)
                                     && web_content::reattach_marker_matches(marker, &attachment)
                             })
                         {
-                            error = Some(ClientError::InvalidPayload(format!(
-                                "You can attach up to {PROVIDER_SEND_TURN_MAX_ATTACHMENTS} files per message."
-                            )));
+                            error = Some(full());
                             continue;
                         }
                         let ids = web_content::add_files(
@@ -1004,9 +1032,10 @@ impl AttachmentSession {
                             &self.0.key,
                             &[attachment],
                             false,
-                            insertion.is_none(),
+                            !answer && insertion.is_none(),
                         );
-                        if ids.contains(&id)
+                        if !answer
+                            && ids.contains(&id)
                             && let Some((expected, start, end)) = insertion
                         {
                             let mut drafts = self.0.drafts.borrow_mut();

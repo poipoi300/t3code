@@ -244,12 +244,41 @@ pub fn import_records(
     records: &[ComposerContextRecord],
     linked: &[crate::types::EnvironmentId],
 ) -> Result<BTreeMap<String, String>, ClientError> {
-    let draft = &document["draftsByThreadKey"][key];
+    import_split_records(platform, document, key, key, thread, records, linked)
+}
+
+/// [`import_records`] with the thread records in `threads`'s draft and the others in `key`'s, as
+/// a question's answer keeps them. Each draft is checked for what it would be read for.
+pub(super) fn import_split_records(
+    platform: &dyn Platform,
+    document: &mut Value,
+    key: &str,
+    threads: &str,
+    thread: Option<&ThreadKey>,
+    records: &[ComposerContextRecord],
+    linked: &[crate::types::EnvironmentId],
+) -> Result<BTreeMap<String, String>, ClientError> {
     let mut held = Held::default();
-    let mut taken: BTreeSet<String> = attachment_ids(draft).collect();
-    for (id, record) in draft_chip_records(draft)? {
-        held.insert(id.clone(), &payload(serde_json::to_value(record)?));
-        taken.insert(id);
+    let mut taken = BTreeSet::new();
+    // Each draft with whether it holds the records that are not threads, and the threads.
+    let drafts: &[(&str, bool, bool)] = if key == threads {
+        &[(key, true, true)]
+    } else {
+        &[(key, true, false), (threads, false, true)]
+    };
+    for &(name, others, thread_records) in drafts {
+        let draft = &document["draftsByThreadKey"][name];
+        taken.extend(attachment_ids(draft));
+        for (id, record) in draft_chip_records(draft)? {
+            let wanted = match record {
+                ComposerContextRecord::Thread(_) => thread_records,
+                _ => others,
+            };
+            if wanted {
+                held.insert(id.clone(), &payload(serde_json::to_value(record)?));
+                taken.insert(id);
+            }
+        }
     }
     let mut rewritten = BTreeMap::new();
     let now = crate::time::iso_from_epoch_ms(platform.now_epoch_ms());
@@ -360,7 +389,15 @@ pub fn import_records(
             append_reference: false,
             ..Default::default()
         };
-        web_context::add(document, key, kind, &values, destination_thread, placement);
+        let draft = if kind == Kind::Thread { threads } else { key };
+        web_context::add(
+            document,
+            draft,
+            kind,
+            &values,
+            destination_thread,
+            placement,
+        );
     }
     Ok(rewritten)
 }

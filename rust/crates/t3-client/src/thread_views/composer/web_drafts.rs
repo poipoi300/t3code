@@ -4,7 +4,9 @@ use super::super::{
     outbox::{strip_inline_attachment_bytes, uploaded_reference},
 };
 use super::web_context::Kind;
-use crate::view_logic::context_references::collect_references;
+use crate::view_logic::{
+    context_references::collect_references, session::questions::is_question_attachment_draft_key,
+};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use t3_contracts::{
@@ -687,6 +689,14 @@ pub(super) fn preview_label(annotation: &Value) -> String {
     format!("{prefix}…")
 }
 pub fn hydrate_draft(value: &Value) -> Value {
+    hydrate(value, true)
+}
+/// [`hydrate_draft`] for the draft stored under `key`. A question's answer is the user's text:
+/// its files travel beside it, so no chip is added to it.
+pub(super) fn hydrate_stored(key: &str, value: &Value) -> Value {
+    hydrate(value, !is_question_attachment_draft_key(key))
+}
+fn hydrate(value: &Value, add_chips: bool) -> Value {
     let mut draft = record(value);
     let mut prompt = string(value, "prompt").unwrap_or_default().to_string();
     draft.insert(
@@ -724,45 +734,47 @@ pub fn hydrate_draft(value: &Value) -> Value {
         })
         .collect();
     draft.insert("files".into(), files.into());
-    for (key, kind, label) in [
-        (
-            "reviewComments",
-            "review-comment",
-            review_label as fn(&Value) -> String,
-        ),
-        ("previewAnnotations", "preview-annotation", preview_label),
-    ] {
-        for context in array(value, key) {
-            if let Some(id) = string(&context, "id") {
+    if add_chips {
+        for (key, kind, label) in [
+            (
+                "reviewComments",
+                "review-comment",
+                review_label as fn(&Value) -> String,
+            ),
+            ("previewAnnotations", "preview-annotation", preview_label),
+        ] {
+            for context in array(value, key) {
+                if let Some(id) = string(&context, "id") {
+                    ensure_reference(
+                        &mut prompt,
+                        kind,
+                        &kind_context_id(kind, id),
+                        &label(&context),
+                    );
+                }
+            }
+        }
+        for (key, kind) in [
+            ("threadContexts", "thread"),
+            ("environmentContexts", "environment"),
+        ] {
+            for context in array(value, key) {
+                if let (Some(id), Some(label)) =
+                    (string(&context, "contextId"), string(&context, "label"))
+                {
+                    ensure_reference(&mut prompt, kind, id, label);
+                }
+            }
+        }
+        for file in array(value, "files") {
+            if let Some(id) = string(&file, "id") {
                 ensure_reference(
                     &mut prompt,
-                    kind,
-                    &kind_context_id(kind, id),
-                    &label(&context),
+                    "file",
+                    &kind_context_id("file", id),
+                    string(&file, "name").unwrap_or("file"),
                 );
             }
-        }
-    }
-    for (key, kind) in [
-        ("threadContexts", "thread"),
-        ("environmentContexts", "environment"),
-    ] {
-        for context in array(value, key) {
-            if let (Some(id), Some(label)) =
-                (string(&context, "contextId"), string(&context, "label"))
-            {
-                ensure_reference(&mut prompt, kind, id, label);
-            }
-        }
-    }
-    for file in array(value, "files") {
-        if let Some(id) = string(&file, "id") {
-            ensure_reference(
-                &mut prompt,
-                "file",
-                &kind_context_id("file", id),
-                string(&file, "name").unwrap_or("file"),
-            );
         }
     }
     let terminals: Vec<_> = array(value, "terminalContexts")

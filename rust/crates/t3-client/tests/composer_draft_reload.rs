@@ -131,3 +131,112 @@ fn a_record_a_question_answer_refers_to_is_kept() {
     load(&mut harness, &fresh);
     assert_eq!(count(&fresh, "env:thread", "reviewComments"), 1);
 }
+
+/// Undo puts the chips back after the prompt was cleared entirely, so storage leaving the whole
+/// draft out must not take the records out of memory.
+#[test]
+fn clearing_the_whole_prompt_keeps_the_records_for_undo() {
+    let mut harness = Harness::new("env");
+    let runtime = ClientRuntime::new(
+        harness.platform.clone(),
+        t3_client::ClientStore::default(),
+        t3_contracts::orchestration_v2::OrchestrationV2CreationSource::Web,
+        harness.spawner(),
+    );
+    let drafts = runtime.composer_drafts();
+    harness.settle();
+    let mut links = Vec::new();
+    for (_, link, record) in records() {
+        let fragment =
+            json!({"version":1,"source":{"environmentId":"env"},"records":[record]}).to_string();
+        links.push(
+            drafts
+                .import_pasted_context(&key(), link, &clipboard_html(link, &fragment))
+                .unwrap(),
+        );
+    }
+    let draft = drafts.editor_draft_key(&key());
+    let all = links.join(" ");
+    drafts.set_prompt(&key(), all.clone(), 0).unwrap();
+    flush(&mut harness, &drafts);
+    // Select all, delete, and let the autosave run twice, with a reload in between.
+    drafts.set_prompt(&key(), String::new(), 0).unwrap();
+    for round in 0..2 {
+        flush(&mut harness, &drafts);
+        load(&mut harness, &drafts);
+        for (field, _, _) in records() {
+            assert_eq!(count(&drafts, &draft, field), 1, "{field}, round {round}");
+        }
+        drafts
+            .set_prompt_key("env:elsewhere", format!("{round}"), 0)
+            .unwrap();
+    }
+    // Storage holds none of it, so a restart brings nothing back.
+    let fresh = Rc::new(ComposerDraftService::new(Rc::new(harness.platform.clone())));
+    load(&mut harness, &fresh);
+    assert_eq!(&*fresh.view(&key()).prompt, "");
+    for (field, _, _) in records() {
+        assert_eq!(count(&fresh, &draft, field), 0, "{field}");
+    }
+    // Undo.
+    drafts.set_prompt(&key(), all.clone(), 0).unwrap();
+    flush(&mut harness, &drafts);
+    let held = drafts.document().borrow()["draftsByThreadKey"][&draft].clone();
+    let context = t3_client::thread_views::composer::context_records::outgoing_message_context(
+        &held,
+        &all,
+        true,
+        &[],
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(context.records.len(), 3);
+}
+
+/// A draft another window removed is removed here too: only what storage never held is kept.
+#[test]
+fn a_draft_cleared_elsewhere_is_cleared_here() {
+    let mut harness = Harness::new("env");
+    let here = Rc::new(ComposerDraftService::new(Rc::new(harness.platform.clone())));
+    load(&mut harness, &here);
+    here.set_prompt_key("env:thread", "words".into(), 0)
+        .unwrap();
+    flush(&mut harness, &here);
+    let there = Rc::new(ComposerDraftService::new(Rc::new(harness.platform.clone())));
+    load(&mut harness, &there);
+    there
+        .set_prompt_key("env:thread", String::new(), 0)
+        .unwrap();
+    flush(&mut harness, &there);
+    load(&mut harness, &here);
+    assert_eq!(&*here.view_key("env:thread").prompt, "");
+}
+
+/// A new-thread session nothing points to and holding nothing goes, with its draft.
+#[test]
+fn a_discarded_new_thread_session_takes_its_draft_with_it() {
+    let mut harness = Harness::new("env");
+    let drafts = Rc::new(ComposerDraftService::new(Rc::new(harness.platform.clone())));
+    load(&mut harness, &drafts);
+    drafts
+        .update(|document| {
+            document["draftThreadsByThreadKey"]["abandoned"] = json!({"threadId":"t",
+                "environmentId":"env","projectId":"p","logicalProjectKey":"logical",
+                "createdAt":"2026-01-01T00:00:00.000Z","promotedTo":null});
+            document["draftsByThreadKey"]["abandoned"] = json!({"prompt":""});
+            Ok(())
+        })
+        .unwrap();
+    flush(&mut harness, &drafts);
+    let document = drafts.document();
+    assert!(
+        document.borrow()["draftThreadsByThreadKey"]
+            .get("abandoned")
+            .is_none()
+    );
+    assert!(
+        document.borrow()["draftsByThreadKey"]
+            .get("abandoned")
+            .is_none()
+    );
+}
