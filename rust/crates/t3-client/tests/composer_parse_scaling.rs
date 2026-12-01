@@ -202,7 +202,7 @@ fn families() -> Vec<(&'static str, Shape)> {
         ("link open destinations", of("](a(")),
         ("link spaced closers", after("", "](a \" \" ")),
         ("model without instance", of("model:/")),
-        ("model unbalanced", after("model:a/", "))(")),
+        ("model unbalanced", after("model:a/", ")")),
         ("ref markers", of("; ref=")),
         ("ref opened markers", of("[; ref=")),
         (
