@@ -289,7 +289,7 @@ pub enum ScheduledTaskRunStatus {
     Failed,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScheduledTaskWebhookEndpoint {
     #[serde(rename = "path")]
     pub path: crate::base_schemas::TrimmedNonEmptyString,
@@ -670,3 +670,22 @@ pub const MAX_WEBHOOK_DELIVERY_AGE_MINUTES: i64 = 24 * 60;
 pub const MAX_WEBHOOK_FILTERS: usize = 16;
 
 crate::redacted_debug!(ScheduledTaskUpsertScheduleWebhookSignature { header, encoding, prefix, secret_ref } redact { secret });
+crate::redacted_debug!(ScheduledTaskWebhookEndpoint { has_secret } redact { path, url });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webhook_endpoint_debug_hides_the_route_and_public_url() {
+        let endpoint: ScheduledTaskWebhookEndpoint = serde_json::from_value(serde_json::json!({
+            "path": "/webhook/private-fixture-route",
+            "url": "https://example.test/webhook/private-fixture-url",
+            "hasSecret": true
+        }))
+        .expect("webhook endpoint fixture");
+        let debug = format!("{endpoint:?}");
+        assert!(!debug.contains("private-fixture"));
+        assert!(debug.contains("has_secret: true"));
+    }
+}
