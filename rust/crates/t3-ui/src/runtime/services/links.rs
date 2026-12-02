@@ -101,6 +101,11 @@ impl LinkOpener {
         (self.check)(raw).map(|_| SharedString::from(raw.to_owned()))
     }
 
+    /// The normalized address the policy accepts for `raw`, or `None` when it refuses it.
+    pub fn checked(&self, raw: &str) -> Option<String> {
+        (self.check)(raw)
+    }
+
     /// Opens `raw` outside the app if the policy allows it; a refused address opens nothing
     /// (the platform logs it), as `useOpenLink` shows nothing for a refused link.
     pub fn open(&self, raw: impl Into<String>) {

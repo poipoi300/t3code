@@ -11,6 +11,8 @@ use crate::runtime::Shared;
 
 mod guest;
 
+pub(crate) use guest::{PageLinks, html_document};
+
 pub type TimelineRow = Memo<Option<Shared<MessagesTimelineRow>>>;
 
 #[derive(Clone, Copy)]

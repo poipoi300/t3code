@@ -17,6 +17,7 @@ use t3_client::mcp_apps::{
 
 use crate::{theme::tw, ui::confirm::request_confirm_dialog};
 
+pub(crate) use html::{PageLinks, html_document};
 pub(super) use html::{html_dialog_host, html_render};
 pub(super) use mcp::mcp_app;
 

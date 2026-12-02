@@ -30,6 +30,42 @@ use super::{
     theme_variables, unavailable,
 };
 
+type LinkCheck = std::rc::Rc<dyn Fn(&str) -> Option<String>>;
+type LinkOpen = std::rc::Rc<dyn Fn(String) -> futures::future::LocalBoxFuture<'static, bool>>;
+
+/// How a page may open a web link: the policy that says whether an address may open, and the
+/// opener. The owner's thread uses its client's; a guest page uses the plain web policy.
+#[derive(Clone)]
+pub(crate) struct PageLinks {
+    check: LinkCheck,
+    open: LinkOpen,
+}
+
+impl PageLinks {
+    fn of<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> Self {
+        let (checking, opening) = (client.clone(), client.clone());
+        Self {
+            check: std::rc::Rc::new(move |raw| checking.external_link(raw)),
+            open: std::rc::Rc::new(move |url| {
+                let opening = opening.clone();
+                Box::pin(async move { opening.open_external_url(url).await.is_ok() })
+            }),
+        }
+    }
+
+    /// Web links only, opened outside the app after the reader says yes.
+    pub(crate) fn web(opener: crate::runtime::services::links::LinkOpener) -> Self {
+        let checking = opener.clone();
+        Self {
+            check: std::rc::Rc::new(move |raw| checking.checked(raw)),
+            open: std::rc::Rc::new(move |url| {
+                opener.open(url);
+                Box::pin(async { true })
+            }),
+        }
+    }
+}
+
 fn icon_button(
     icon: Icon,
     label: &str,
@@ -78,7 +114,7 @@ pub(crate) fn html_render<P: Platform + Clone + 'static>(
             let Ok(load) = load else {
                 return unavailable(page.title.clone()).into_element();
             };
-            let inline = html_document(&load.src, page.clone(), client.clone());
+            let inline = html_document(&load.src, page.clone(), PageLinks::of(&client));
             let stretch = controller.map(|controller| {
                 let (assets, environment, resource, page) = (
                     assets.clone(),
@@ -222,15 +258,15 @@ fn html_dialog<P: Platform + Clone + 'static>(
                     let height = window().height.0;
                     px((height * 0.86).min(height - 160.0).max(80.0))
                 })
-                .child(html_document(&src, page, client)),
+                .child(html_document(&src, page, PageLinks::of(&client))),
         )
 }
 
-fn html_document<P: Platform + Clone + 'static>(
+pub(crate) fn html_document(
     src: &str,
     page: HtmlRenderReference,
-    client: ClientRuntime<P>,
-) -> impl IntoElement + use<P> {
+    links: PageLinks,
+) -> impl IntoElement + use<> {
     let session = GuestSession::new();
     let width = signal(HTML_RENDER_COLUMN_WIDTH);
     let content = signal(None);
@@ -259,7 +295,7 @@ fn html_document<P: Platform + Clone + 'static>(
         untracked(|| {
             let page = page.clone();
             let session = session.clone();
-            let client = client.clone();
+            let links = links.clone();
             guest_view(&session, &source, &title, "fullscreen")
                 .h(move || px(html_render_frame_height(&page, width.get(), content.get()) as f32))
                 .on_layout(move |bounds: &Bounds<Points>| {
@@ -289,17 +325,17 @@ fn html_document<P: Platform + Clone + 'static>(
                         && data["jsonrpc"] == "2.0"
                         && data["method"] == "ui/open-link"
                         && let Some(url) = data["params"]["url"].as_str()
-                        && let Some(url) = client.external_link(url)
+                        && let Some(url) = (links.check)(url)
                         && (url.starts_with("https://") || url.starts_with("http://"))
                     {
                         asking.set(true);
-                        let (client, session) = (client.clone(), session.clone());
+                        let (links, session) = (links.clone(), session.clone());
                         let generation = message.generation;
                         let id = data["id"].clone();
                         owner.spawn(async move {
                             if ask(format!("Open {url}?")).await
                                 && session.live(generation)
-                                && client.open_external_url(url).await.is_ok()
+                                && (links.open)(url).await
                             {
                                 session.post(
                                     generation,

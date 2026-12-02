@@ -20,18 +20,21 @@ use t3_contracts::guest_share::{
     GUEST_PENDING_MESSAGE_LIMIT, ThreadGuestMessage, ThreadGuestMessageStatus,
 };
 
-use crate::i18n::{self, t, tr};
+use crate::i18n::{self, Value, t, tr};
 use crate::runtime::services::links::{external_link, link_opener_here};
 use crate::runtime::tasks::{TaskOwner, watch};
 use crate::screens::thread::markdown::base::{
     MarkdownImageRenderer, MarkdownPressHandlers, chat_markdown, markdown_image_at,
 };
+use crate::screens::thread::rows::embed::{PageLinks, html_document, provide_guest_availability};
 use crate::theme::{self, tw};
 use crate::ui::button::{ButtonContent, ButtonSize, ButtonVariant, button};
 use crate::ui::icon::{Icon, icon_with_class};
 use crate::ui::input::{InputSize, text_field};
 use crate::ui::scroll_area::scroll_area;
 pub(crate) use t3_client::guest::GuestAddress;
+
+mod composer;
 
 /// Builds the page's transport. The host installs the browser's same-origin one; tests install a
 /// scripted one. Without a factory the page cannot reach any server and says so.
@@ -308,26 +311,8 @@ fn thread_view(
     history: Signal<GuestHistoryState>,
     reconnecting: Memo<bool>,
 ) -> AnyElement {
-    let draft = signal(String::new());
-    let problem = signal(None::<String>);
     let expanded_commands = signal(BTreeSet::<String>::new());
     let command_leases: Stored<BTreeMap<String, ExpandedCommand>> = stored(BTreeMap::new());
-    let send = {
-        let client = client.clone();
-        move || {
-            let text = draft.get_untracked();
-            let client = client.clone();
-            owner.spawn(async move {
-                match client.submit(&text).await {
-                    Ok(()) => {
-                        draft.set(String::new());
-                        problem.set(None);
-                    }
-                    Err(refusal) => problem.set(Some(refusal_text(&refusal))),
-                }
-            });
-        }
-    };
     let toggle_command = {
         let client = client.clone();
         move |item_id: &str| {
@@ -380,6 +365,7 @@ fn thread_view(
                 >= GUEST_PENDING_MESSAGE_LIMIT
         })
     };
+    let composer_client = client.clone();
     let history_client = client.clone();
     let rows_client = client.clone();
     view()
@@ -417,6 +403,7 @@ fn thread_view(
                                     assistant_row(row, rows_client.clone())
                                 }
                                 TranscriptRole::Person => person_row(row, rows_client.clone()),
+                                TranscriptRole::Page => page_row(row, rows_client.clone()),
                                 TranscriptRole::Command => {
                                     let toggle = toggle_command.clone();
                                     dynamic(move || {
@@ -452,38 +439,7 @@ fn thread_view(
                     )),
             )),
         )
-        .child(
-            view()
-                .app_class(tw("flex flex-col gap-2 border-t p-3"))
-                .child(text_field(
-                    draft,
-                    t("Message"),
-                    t("Message"),
-                    InputSize::Default,
-                    send.clone(),
-                ))
-                .child(
-                    view()
-                        .app_class(tw("flex items-center gap-3"))
-                        .child(dynamic(move || match problem.get() {
-                            Some(message) => text(message)
-                                .app_class(tw("min-w-0 flex-1 text-xs text-destructive"))
-                                .into_element(),
-                            None => text(t("The owner approves each message"))
-                                .app_class(tw(
-                                    "min-w-0 flex-1 truncate text-xs text-muted-foreground",
-                                ))
-                                .into_element(),
-                        }))
-                        .child(button(
-                            ButtonContent::Label(t("Send")),
-                            ButtonVariant::Default,
-                            ButtonSize::Sm,
-                            move || draft.get().trim().is_empty() || at_limit(),
-                            send,
-                        )),
-                ),
-        )
+        .child(composer::composer(composer_client, owner, at_limit))
         .into_element()
 }
 
@@ -560,6 +516,31 @@ fn assistant_row(row: Memo<TranscriptRow>, client: GuestClient) -> AnyElement {
         })
     })
     .into_element()
+}
+
+/// An agent's HTML page, in the sandboxed frame the share serves it for (`GuestHtmlRender`).
+fn page_row(row: Memo<TranscriptRow>, client: GuestClient) -> AnyElement {
+    let (id, page) = row.with_untracked(|row| (row.id.clone(), row.page.clone()));
+    let Some(page) = page else {
+        return view().into_element();
+    };
+    provide_guest_availability();
+    let Some(src) = client.render_url(&id) else {
+        return text(tr(
+            "Unable to load {title}",
+            &[("title", Value::Text(page.title.clone()))],
+        ))
+        .app_class(tw("px-3 py-2 text-xs text-muted-foreground"))
+        .into_element();
+    };
+    view()
+        .app_class(tw("w-full min-w-0 max-w-prose"))
+        .child(html_document(
+            &src,
+            page,
+            PageLinks::web(link_opener_here()),
+        ))
+        .into_element()
 }
 
 fn preview_label(name: &str) -> String {
@@ -806,6 +787,6 @@ fn refusal_text(refusal: &SubmitRefusal) -> String {
         SubmitRefusal::Server(GuestFailure::Busy, _) => {
             t("Wait for the owner to answer your earlier messages.")
         }
-        SubmitRefusal::Server(_, message) => message.clone(),
+        SubmitRefusal::Files(message) | SubmitRefusal::Server(_, message) => message.clone(),
     }
 }

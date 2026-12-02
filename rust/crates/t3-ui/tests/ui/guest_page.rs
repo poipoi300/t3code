@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use futures::{StreamExt, channel::mpsc, channel::oneshot, future::LocalBoxFuture};
 use serde_json::{Value, json};
 use t3_client::guest::transport::{
-    GuestError, GuestFailure, GuestFuture, GuestStreamHandle, GuestTransport,
+    GuestError, GuestFailure, GuestFile, GuestFuture, GuestStreamHandle, GuestTransport,
 };
 use t3_contracts::orchestration_v2::OrchestrationV2ThreadHistoryPage;
 use t3_ui::screens::guest::install_transport_for;
@@ -29,9 +29,42 @@ struct Probe {
     history_gates: Arc<Mutex<VecDeque<HistoryGate>>>,
     command_pending: CommandReceiverQueue,
     command_drops: Arc<Mutex<Vec<String>>>,
+    /// The answers to the next submissions, in order; an empty queue accepts at once.
+    submit_gates: Arc<Mutex<VecDeque<SubmitGate>>>,
+    /// Where the pages the share serves are not reachable.
+    no_resources: Arc<std::sync::atomic::AtomicBool>,
 }
 
+type SubmitGate = oneshot::Receiver<Result<(), GuestError>>;
+
 impl Probe {
+    /// The next submission waits for the returned answer.
+    fn hold_submit(&self) -> oneshot::Sender<Result<(), GuestError>> {
+        let (tx, rx) = oneshot::channel();
+        self.submit_gates.lock().unwrap().push_back(rx);
+        tx
+    }
+    /// The next submission is refused with `message`.
+    fn refuse_submit(&self, reason: GuestFailure, message: &str) {
+        self.hold_submit()
+            .send(Err(GuestError::Rejected {
+                status: 409,
+                reason,
+                message: message.into(),
+            }))
+            .unwrap();
+    }
+    fn answer_submit(&self) -> GuestFuture<'static, ()> {
+        let gate = self.submit_gates.lock().unwrap().pop_front();
+        Box::pin(async move {
+            match gate {
+                Some(gate) => gate
+                    .await
+                    .unwrap_or_else(|_| Err(GuestError::Network("gate dropped".into()))),
+                None => Ok(()),
+            }
+        })
+    }
     fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
     }
@@ -186,12 +219,36 @@ impl GuestTransport for Wire {
             .lock()
             .unwrap()
             .push(format!("submit {share} {text}"));
-        Box::pin(async { Ok(()) })
+        self.probe.answer_submit()
+    }
+    fn submit_with_files(
+        &self,
+        share: &str,
+        text: &str,
+        files: Vec<GuestFile>,
+    ) -> GuestFuture<'_, ()> {
+        let files: Vec<_> = files
+            .iter()
+            .map(|file| format!("{}:{}:{}", file.name, file.content_type, file.bytes.len()))
+            .collect();
+        self.probe
+            .calls
+            .lock()
+            .unwrap()
+            .push(format!("upload {share} {text} [{}]", files.join(",")));
+        self.probe.answer_submit()
     }
     fn sleep(&self, _millis: u64) -> LocalBoxFuture<'_, ()> {
         Box::pin(std::future::pending())
     }
     fn resource_url(&self, path: &str) -> Option<String> {
+        if self
+            .probe
+            .no_resources
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return None;
+        }
         Some(format!("https://guest.example{path}"))
     }
 }
@@ -954,4 +1011,374 @@ fn hostile_assistant_replies_render_without_crashing_the_guest_page() {
         .expect("guest page keeps deep HTML text");
     app.wait_for("Guest still alive")
         .expect("guest page renders hostile replies without crashing");
+}
+
+// ---- The message box: lines, files, and what a failed upload keeps. ----
+
+mod composer {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use nsh_core::picker::{
+        FilePickFuture, FilePickRequest, FilePickSelection, PickFuture, PickRequest, PickedFile,
+        PickerBackend,
+    };
+    use nsh_core::prelude::{px, size};
+    use nsh_engine::{EngineConfig, Root};
+    use nsh_testing::Headless;
+    use serde_json::json;
+    use t3_client::guest::transport::{GuestError, GuestFailure};
+
+    use super::{DESKTOP, PHONE, Probe, install, snapshot, stream_open, view_frame};
+
+    /// The picks the next "Attach files" presses answer, in order.
+    #[derive(Clone, Default)]
+    struct Picks(Arc<Mutex<VecDeque<FilePickSelection>>>);
+
+    impl Picks {
+        fn queue(&self, files: Vec<(&str, &str, Vec<u8>)>) {
+            self.queue_selection(FilePickSelection::new(
+                files.into_iter().map(file).collect(),
+            ));
+        }
+        fn queue_selection(&self, selection: FilePickSelection) {
+            self.0.lock().unwrap().push_back(selection);
+        }
+    }
+
+    fn file((name, mime, bytes): (&str, &str, Vec<u8>)) -> PickedFile {
+        PickedFile::new(name, mime, nsh_core::ImageData::new(bytes))
+    }
+
+    impl PickerBackend for Picks {
+        fn pick_images(&self, _: PickRequest) -> PickFuture {
+            unreachable!("a guest attaches files, not images")
+        }
+        fn pick_files(&self, _: FilePickRequest) -> FilePickFuture {
+            let next = self.0.lock().unwrap().pop_front().unwrap_or_default();
+            Box::pin(std::future::ready(Ok(next)))
+        }
+    }
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\0";
+
+    fn live(window: (f32, f32), share: &str) -> (Headless, Probe, Picks) {
+        let probe = install(share, true);
+        let picks = Picks::default();
+        let mut config = EngineConfig {
+            ui_sets: t3_ui::registries(),
+            viewport: size(px(window.0), px(window.1)),
+            picker: Some(Arc::new(picks.clone())),
+            ..EngineConfig::new(Root::of::<t3_ui::App>().url_schemes(["t3code"]))
+        };
+        if window == DESKTOP {
+            config.environment.os = nsh_core::platform::Os::Linux;
+            config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        }
+        let mut app = Headless::start_at_page(
+            config,
+            &format!("https://guest.example/guest?share={share}"),
+        )
+        .expect("the engine starts on a page");
+        stream_open(&mut app, &probe);
+        probe.push(view_frame(&[]));
+        probe.push(snapshot("thread:shared", "Welcome."));
+        app.wait_for("Welcome.").expect("the live thread");
+        (app, probe, picks)
+    }
+
+    fn input(app: &mut Headless) -> String {
+        app.screen()
+            .input_text("label:Message")
+            .expect("the message box")
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    fn uploads(probe: &Probe) -> Vec<String> {
+        probe
+            .calls()
+            .into_iter()
+            .filter(|call| call.starts_with("submit ") || call.starts_with("upload "))
+            .collect()
+    }
+
+    fn wait_for_calls(app: &mut Headless, probe: &Probe, count: usize) {
+        let seen = probe.clone();
+        app.wait_until("the upload", Duration::from_secs(5), move |_| {
+            uploads(&seen).len() >= count
+        })
+        .expect("the message is sent");
+    }
+
+    #[test]
+    fn enter_sends_and_shift_enter_adds_a_line() {
+        for (window, share) in [(DESKTOP, "guest_lines_d"), (PHONE, "guest_lines_p")] {
+            let (mut app, probe, _) = live(window, share);
+            app.type_text("label:Message", "first").expect("type");
+            app.press_key("shift+enter").expect("a new line");
+            app.type_text("label:Message", "second").expect("type");
+            assert_eq!(input(&mut app), "first\nsecond");
+            assert!(uploads(&probe).is_empty(), "Shift+Enter sent the message");
+            app.press_key("enter").expect("send");
+            wait_for_calls(&mut app, &probe, 1);
+            assert_eq!(uploads(&probe), [format!("submit {share} first\nsecond")]);
+            probe.push(view_frame(&["first\nsecond"]));
+            app.wait_for("Waiting for approval").expect("pending row");
+            assert_eq!(input(&mut app), "", "a sent message stays in the box");
+        }
+    }
+
+    #[test]
+    fn the_box_takes_no_more_than_the_message_limit() {
+        let (mut app, _, _) = live(DESKTOP, "guest_limit");
+        app.type_text("label:Message", &"x".repeat(4_005))
+            .expect("type");
+        assert_eq!(input(&mut app).chars().count(), 4_000);
+    }
+
+    #[test]
+    fn a_picked_file_is_listed_and_goes_with_the_message() {
+        for (window, share) in [(DESKTOP, "guest_pick_d"), (PHONE, "guest_pick_p")] {
+            let (mut app, probe, picks) = live(window, share);
+            picks.queue(vec![("notes.txt", "text/plain", b"hello".to_vec())]);
+            app.press("role:button[Attach files]").expect("picker");
+            app.wait_for("notes.txt").expect("staged");
+            // A file alone is a message.
+            app.press("role:button[Send]").expect("send");
+            wait_for_calls(&mut app, &probe, 1);
+            assert_eq!(
+                uploads(&probe),
+                [format!("upload {share}  [notes.txt:text/plain:5]")]
+            );
+            app.wait_until(
+                "the file leaving the box",
+                Duration::from_secs(5),
+                |screen| !screen.shows("notes.txt"),
+            )
+            .expect("a sent file is cleared");
+        }
+    }
+
+    #[test]
+    fn a_removed_file_is_not_sent() {
+        let (mut app, probe, picks) = live(DESKTOP, "guest_remove");
+        picks.queue(vec![
+            ("keep.txt", "text/plain", b"keep".to_vec()),
+            ("drop.txt", "text/plain", b"drop".to_vec()),
+        ]);
+        app.press("role:button[Attach files]").expect("picker");
+        app.wait_for("drop.txt").expect("staged");
+        app.press("role:button[Remove drop.txt]").expect("remove");
+        assert!(!app.screen().shows("drop.txt"));
+        app.type_text("label:Message", "see attached")
+            .expect("type");
+        app.press("role:button[Send]").expect("send");
+        wait_for_calls(&mut app, &probe, 1);
+        assert_eq!(
+            uploads(&probe),
+            ["upload guest_remove see attached [keep.txt:text/plain:4]"]
+        );
+    }
+
+    #[test]
+    fn an_empty_message_with_no_file_cannot_be_sent() {
+        let (mut app, probe, _) = live(DESKTOP, "guest_empty");
+        assert_eq!(app.screen().enabled("role:button[Send]"), Ok(false));
+        app.press_key("enter").expect("enter in an empty box");
+        app.type_text("label:Message", "   ").expect("blanks");
+        assert_eq!(app.screen().enabled("role:button[Send]"), Ok(false));
+        assert!(uploads(&probe).is_empty());
+    }
+
+    #[test]
+    fn files_the_server_would_refuse_are_refused_before_any_upload_with_its_wording() {
+        let (mut app, probe, picks) = live(DESKTOP, "guest_problems");
+        // Five files: none of them is attached, as in the browser's input.
+        picks.queue(
+            (0..5)
+                .map(|n| {
+                    (
+                        ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"][n],
+                        "text/plain",
+                        vec![1],
+                    )
+                })
+                .collect(),
+        );
+        app.press("role:button[Attach files]").expect("picker");
+        app.wait_for("Attach up to 4 files to a message.")
+            .expect("count");
+        // An image that is not one of the four types.
+        picks.queue(vec![("logo.svg", "image/svg+xml", b"<svg/>".to_vec())]);
+        app.press("role:button[Attach files]").expect("picker");
+        app.wait_for("This file cannot be attached. Images must be PNG, JPEG, GIF, or WebP.")
+            .expect("type");
+        assert!(!app.screen().shows("logo.svg"));
+        // Past 10 MB in all.
+        picks.queue(vec![
+            (
+                "one.bin",
+                "application/octet-stream",
+                vec![1; 6 * 1024 * 1024],
+            ),
+            (
+                "two.bin",
+                "application/octet-stream",
+                vec![1; 6 * 1024 * 1024],
+            ),
+        ]);
+        app.press("role:button[Attach files]").expect("picker");
+        app.wait_for("Attached files can total up to 10 MB per message.")
+            .expect("total");
+        assert!(!app.screen().shows("one.bin"));
+        assert_eq!(app.screen().enabled("role:button[Send]"), Ok(false));
+        assert!(uploads(&probe).is_empty());
+    }
+
+    #[test]
+    fn a_pasted_image_is_attached_and_pasted_text_is_typed() {
+        let (mut app, probe, _) = live(DESKTOP, "guest_paste");
+        app.type_text("label:Message", "").expect("focus");
+        let mut paste = nsh_core::PasteEvent::default();
+        paste.files.push(nsh_core::PastedFile::new(
+            "shot.png",
+            "image/png",
+            PNG.to_vec(),
+        ));
+        app.paste("label:Message", &paste).expect("paste");
+        app.wait_for("shot.png").expect("an image attaches");
+        // A file with text beside it is the text's paste, as in the browser.
+        let mut paste = nsh_core::PasteEvent::default();
+        paste.text = "copied cells".into();
+        paste.files.push(nsh_core::PastedFile::new(
+            "sheet.pdf",
+            "application/pdf",
+            b"%PDF".to_vec(),
+        ));
+        app.paste("label:Message", &paste).expect("paste");
+        assert!(!app.screen().shows("sheet.pdf"));
+        // Text alone is not a file.
+        let mut paste = nsh_core::PasteEvent::default();
+        paste.text = "plain".into();
+        app.paste("label:Message", &paste).expect("paste");
+        assert!(input(&mut app).contains("plain"));
+        assert!(uploads(&probe).is_empty());
+    }
+
+    #[test]
+    fn a_refused_upload_keeps_the_message_and_its_files_and_shows_the_servers_words() {
+        let (mut app, probe, picks) = live(DESKTOP, "guest_refused_upload");
+        picks.queue(vec![("notes.txt", "text/plain", b"hello".to_vec())]);
+        app.press("role:button[Attach files]").expect("picker");
+        app.wait_for("notes.txt").expect("staged");
+        app.type_text("label:Message", "please read").expect("type");
+        probe.refuse_submit(
+            GuestFailure::UnsupportedFile,
+            "This file cannot be attached. Images must be PNG, JPEG, GIF, or WebP.",
+        );
+        app.press("role:button[Send]").expect("send");
+        app.wait_for("This file cannot be attached. Images must be PNG, JPEG, GIF, or WebP.")
+            .expect("the server's words");
+        assert_eq!(input(&mut app), "please read");
+        assert!(app.screen().shows("notes.txt"));
+        // The box is usable again: the same message goes the second time.
+        app.press("role:button[Send]").expect("send again");
+        wait_for_calls(&mut app, &probe, 2);
+        app.wait_until(
+            "the files leaving the box",
+            Duration::from_secs(5),
+            |screen| !screen.shows("notes.txt"),
+        )
+        .expect("cleared on success");
+        assert_eq!(input(&mut app), "");
+        assert!(
+            !app.screen().shows("This file cannot be attached"),
+            "the old error stayed"
+        );
+    }
+
+    #[test]
+    fn an_unreachable_server_is_the_same_notice_as_everywhere_else() {
+        let (mut app, probe, picks) = live(DESKTOP, "guest_offline");
+        picks.queue(vec![("a.txt", "text/plain", b"a".to_vec())]);
+        app.press("role:button[Attach files]").expect("picker");
+        app.wait_for("a.txt").expect("staged");
+        probe
+            .hold_submit()
+            .send(Err(GuestError::Network("offline".into())))
+            .unwrap();
+        app.press("role:button[Send]").expect("send");
+        app.wait_for("Could not reach the server.").expect("notice");
+        assert!(app.screen().shows("a.txt"));
+    }
+
+    #[test]
+    fn while_a_message_is_going_it_cannot_go_twice_and_new_typing_is_kept() {
+        let (mut app, probe, _) = live(DESKTOP, "guest_inflight");
+        let answer = probe.hold_submit();
+        app.type_text("label:Message", "hello").expect("type");
+        app.press("role:button[Send]").expect("send");
+        wait_for_calls(&mut app, &probe, 1);
+        assert_eq!(app.screen().enabled("role:button[Send]"), Ok(false));
+        app.press_key("enter").expect("enter while sending");
+        // More typed while the request was out.
+        app.type_text("label:Message", " there").expect("type");
+        answer.send(Ok(())).unwrap();
+        probe.push(view_frame(&["hello"]));
+        app.wait_for("Waiting for approval").expect("accepted");
+        assert_eq!(uploads(&probe), ["submit guest_inflight hello"]);
+        assert_eq!(
+            input(&mut app),
+            "hello there",
+            "what the guest went on to write is theirs"
+        );
+    }
+
+    #[test]
+    fn an_agents_html_page_is_a_row_of_its_own() {
+        for reachable in [true, false] {
+            let share = if reachable {
+                "guest_page_ok"
+            } else {
+                "guest_page_none"
+            };
+            let probe = install(share, true);
+            probe
+                .no_resources
+                .store(!reachable, std::sync::atomic::Ordering::SeqCst);
+            let mut app = super::start_on_web(
+                DESKTOP,
+                &format!("https://guest.example/guest?share={share}"),
+            );
+            stream_open(&mut app, &probe);
+            probe.push(view_frame(&[]));
+            let mut page = super::assistant_row("thread:shared", "page", 1, "");
+            page["item"]["type"] = json!("dynamic_tool");
+            page["item"]["toolName"] = json!("html_render");
+            page["item"]["input"] = json!({});
+            page["item"]["output"] = json!({"htmlRender":{
+                "attachmentId":"thread-shared-11111111-1111-4111-8111-111111111111-html",
+                "title":"Quarterly chart","height":300}});
+            for field in ["messageId", "phase", "streaming", "text", "attachments"] {
+                page["item"].as_object_mut().unwrap().remove(field);
+            }
+            let reply = super::assistant_row("thread:shared", "after", 2, "After the page");
+            probe.push(
+                json!({"type":"thread","item":{"kind":"snapshot","snapshotSequence":1,
+                "projection":{"thread":super::thread("thread:shared"),"runs":[],"attempts":[],
+                "nodes":[],"subagents":[],"providerSessions":[],"providerThreads":[],
+                "providerTurns":[],"runtimeRequests":[],"messages":[],"plans":[],
+                "turnItems":[page["item"], reply["item"]],"checkpointScopes":[],"checkpoints":[],
+                "contextHandoffs":[],"contextTransfers":[],"visibleTurnItems":[page, reply],
+                "updatedAt":super::NOW}}}),
+            );
+            app.wait_for("After the page").expect("the transcript");
+            // A page the share cannot serve, and one the headless engine cannot frame, both say so
+            // by the page's own title; the rest of the transcript carries on. (The frame's address
+            // is the client's `render_url`, tested with the route in `t3-client`.)
+            assert!(app.screen().shows("Unable to load Quarterly chart"));
+        }
+    }
 }
