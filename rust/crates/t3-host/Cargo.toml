@@ -34,11 +34,11 @@ cap-std = "3.4.6"
 cap-fs-ext = "3.4.6"
 regex = "1"
 t3-shared = { path = "../t3-shared" }
-markdown = { package = "nsh-markdown", git = "https://github.com/poipoi300/nsh", rev = "301ed017e5ae491542f567f5aa90a160e4400349" }
+markdown = { package = "nsh-markdown", git = "https://github.com/poipoi300/nsh", rev = "e29d660f6a722ba324464cf82c2134a23e15412f" }
 html5ever = "0.27"
 # The guest page's own markdown reader: the guest media route allows only what that page shows.
 # The revision must stay `t3-ui`'s pin (a test checks it).
-nsh-base = { git = "https://github.com/poipoi300/nsh", rev = "301ed017e5ae491542f567f5aa90a160e4400349", default-features = false }
+nsh-base = { git = "https://github.com/poipoi300/nsh", rev = "e29d660f6a722ba324464cf82c2134a23e15412f", default-features = false }
 tar = "0.4"
 flate2 = "1"
 serde_yaml_ng = "0.10"
