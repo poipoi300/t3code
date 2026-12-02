@@ -104,6 +104,14 @@ impl<P: Platform + Clone + 'static> DiffPanelBackend for DiffBinding<P> {
     ) -> Result<(), ClientError> {
         self.0.add_review_comment(key, snapshot, side, lines, text)
     }
+    fn edit_review_comment(
+        &self,
+        key: &ThreadKey,
+        id: &str,
+        text: &str,
+    ) -> Result<(), ClientError> {
+        self.0.edit_review_comment(key, id, text)
+    }
     fn remove_review_comment(&self, key: &ThreadKey, id: &str) -> Result<(), ClientError> {
         self.0.remove_review_comment(key, id)
     }

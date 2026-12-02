@@ -55,6 +55,9 @@ use t3_client::thread_views::threads::turn_item_presentation::workspace_preparat
 use t3_client::thread_views::timeline_events::resolved_id;
 use t3_client::types::{ThreadId, ThreadKey};
 
+#[path = "work_file_change.rs"]
+mod file_change;
+
 /// Construct above the virtual list; both disclosure and markdown state survive recycling.
 #[derive(Clone, Copy)]
 pub struct WorkRowState {
@@ -504,12 +507,24 @@ fn work_entry_log_row(
             })
         })
     });
+    let file_change =
+        computed(move || {
+            row.with(|row| {
+                let Some(row) = row else { return false };
+                row.plain_output.is_none()
+                    && row.question_answer.is_none()
+                    && row.entry.projected_item.as_ref().is_some_and(|item| {
+                        matches!(item.item, OrchestrationV2TurnItem::FileChange(_))
+                    })
+            })
+        });
     view().app_class(move || row.with(|row| row.as_ref().map(|row| tw(&cn([
         Some("group/timeline-row relative w-full min-w-0 rounded-md px-0.5 text-left transition-colors"),
         Some(if row.grouped { "py-0" } else { "py-0.5" }),
     ]))))).child(header).child(dynamic(move || {
         let (_, open, reasoning, command) = detail_kind.get()?;
         if !open { return None; }
+        let file_change = file_change.get();
         Some(untracked(|| {
             let mut details = view();
             if reasoning {
@@ -524,7 +539,7 @@ fn work_entry_log_row(
                     }
                     if let Some(answer) = &row.question_answer {
                         root = root.child(question_answer_history(answer, &row, &context));
-                    } else if !command {
+                    } else if !command && !file_change {
                         root = root.child(expanded_tool_content(&row));
                     }
                     root
@@ -532,7 +547,15 @@ fn work_entry_log_row(
                 if command {
                     details = details.child(work_log_details(
                         "panel",
-                        super::command_output::command_inspector(row, environment).into_element(),
+                        super::command_output::command_inspector(row, environment.clone()).into_element(),
+                    ));
+                }
+                if file_change {
+                    details = details.child(work_log_details(
+                        "panel",
+                        file_change::file_change_inspector(
+                            row, environment,
+                        ).into_element(),
                     ));
                 }
             }

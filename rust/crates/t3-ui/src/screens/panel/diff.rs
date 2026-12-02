@@ -22,8 +22,9 @@ use t3_client::{
     workspace::diff_panel::{
         BaseRefChoice, BaseRefTarget, BranchCommitsView, DiffPanelSnapshot, FilePatchStatus,
         comments::{CommentAnnotation, Side},
-        files::DiffLineStat,
+        files::{DiffLineStat, RenderablePatch},
         logic::{Banner, DiffBody, DiffLabel, LoadingLabel},
+        tool_call::ToolCallPreview,
     },
 };
 use t3_contracts::{
@@ -95,6 +96,8 @@ pub trait DiffPanelBackend {
         lines: (usize, usize),
         text: &str,
     ) -> Result<(), ClientError>;
+    fn edit_review_comment(&self, key: &ThreadKey, id: &str, text: &str)
+    -> Result<(), ClientError>;
     fn remove_review_comment(&self, key: &ThreadKey, id: &str) -> Result<(), ClientError>;
 }
 
@@ -1196,6 +1199,90 @@ fn raw_patch(snapshot: Signal<Option<Shared<DiffPanelSnapshot>>>) -> impl IntoEl
     )
 }
 
+fn styled_diff() -> nsh_base::DiffViewElement {
+    let mut classes = DiffViewClasses::default();
+    // diffRendering.ts DIFF_SURFACE_THEME_UNSAFE_CSS: the code surface and the app's diff tints.
+    classes.side = Some(tw("bg-(--code-background) text-(--code-foreground)"));
+    classes.line_added = Some(tw("bg-diff-addition/30"));
+    classes.line_deleted = Some(tw("bg-diff-deletion/30"));
+    classes.line_number_added = Some(tw("bg-diff-addition/40"));
+    classes.line_number_deleted = Some(tw("bg-diff-deletion/40"));
+    nsh_base::diff_view()
+        .inline(DiffInline::None)
+        .classes(classes)
+}
+
+pub(crate) fn inline_tool_diff(preview: ToolCallPreview) -> impl IntoElement {
+    let content = match preview.patch {
+        Some(RenderablePatch::Files(files)) => {
+            let rows: u64 = files
+                .files
+                .iter()
+                .map(|file| {
+                    1 + u64::from(file.hunks)
+                        + file
+                            .hunk_lines
+                            .iter()
+                            .map(|hunk| hunk.old_lines.saturating_add(hunk.new_lines))
+                            .sum::<u64>()
+                })
+                .sum();
+            let height = 18.0 * rows.clamp(3, 17) as f32;
+            view()
+                .test_id("work-inline-diff")
+                .app_class(tw(
+                    "w-full overflow-hidden rounded-md border border-border/60",
+                ))
+                .h(px(height))
+                .child(
+                    styled_diff()
+                        .patch(SharedString::from(files.source.to_string()))
+                        .layout(nsh_base::DiffLayout::Unified)
+                        .font_size(px(11.0))
+                        .line_height(px(18.0))
+                        .size_full(),
+                )
+                .into_element()
+        }
+        Some(RenderablePatch::Raw(raw)) => inline_recorded_text(None, &raw).into_element(),
+        None => view()
+            .app_class(tw("gap-2"))
+            .child(
+                preview
+                    .before
+                    .as_deref()
+                    .map(|text| inline_recorded_text(Some(t("Recorded content before")), text)),
+            )
+            .child(
+                preview
+                    .after
+                    .as_deref()
+                    .map(|text| inline_recorded_text(Some(t("Recorded content after")), text)),
+            )
+            .into_element(),
+    };
+    view()
+        .app_class(tw("gap-1.5"))
+        .child(preview.truncated.then(|| {
+            text(banner_text(Banner::Truncated {
+                totals_complete: false,
+            }))
+            .app_class(tw("text-2xs text-muted-foreground"))
+        }))
+        .child(content)
+}
+
+fn inline_recorded_text(label: Option<String>, value: &str) -> impl IntoElement {
+    view()
+        .app_class(tw("min-w-0 gap-1"))
+        .child(label.map(|label| text(label).app_class(tw("text-muted-foreground"))))
+        .child(scroll().app_class(tw("max-h-80")).child(
+            text(value.to_owned()).select_text().app_class(tw(
+                "font-mono text-2xs leading-relaxed text-muted-foreground",
+            )),
+        ))
+}
+
 /// The files branch: `AnnotatableCodeView` over the shown patch, and DIFF-2's file tree.
 fn diff_files(
     runtime: DiffPanelRuntime,
@@ -1279,34 +1366,31 @@ fn diff_files(
             super::review_comments::view_annotations(s.as_ref().map(|s| &*s.0), draft.as_ref())
         })
     });
-    // A draft whose file left the shown patch is dropped (AnnotatableCodeView.tsx's reset).
-    let scope =
-        computed(move || snapshot.with(|s| s.as_ref().map(|s| s.resolved.collapse_scope.clone())));
     effect(move || {
-        scope.get();
-        untracked(|| comments.draft.set(None));
+        let present = snapshot.with(|snapshot| {
+            let Some(draft) = comments.draft.get() else {
+                return true;
+            };
+            snapshot
+                .as_ref()
+                .is_some_and(|snapshot| draft.file_still_present(&snapshot.0))
+        });
+        if !present {
+            comments.clear(diff);
+        }
     });
     let annotation_runtime = runtime.clone();
     let add_runtime = runtime.clone();
     let annotation_key = key.clone();
-    let mut classes = DiffViewClasses::default();
-    // diffRendering.ts DIFF_SURFACE_THEME_UNSAFE_CSS: the code surface and the app's diff tints.
-    classes.side = Some(tw("bg-(--code-background) text-(--code-foreground)"));
-    classes.line_added = Some(tw("bg-diff-addition/30"));
-    classes.line_deleted = Some(tw("bg-diff-deletion/30"));
-    classes.line_number_added = Some(tw("bg-diff-addition/40"));
-    classes.line_number_deleted = Some(tw("bg-diff-deletion/40"));
     view()
         .test_id("diff-code-view")
         .app_class(tw("flex flex-row min-h-0 flex-1 overflow-hidden"))
         .child(
             view().app_class(tw("min-h-0 min-w-0 flex-1")).child(
-                nsh_base::diff_view()
+                styled_diff()
                     .patch(move || patch_text.get().unwrap_or_default())
                     .layout(move || layout.get())
-                    .inline(DiffInline::None)
                     .soft_wrap(move || word_wrap.get())
-                    .classes(classes)
                     .annotations(move || annotations.get())
                     .render_annotation(move |annotation: &nsh_base::DiffAnnotation| {
                         super::review_comments::comment_annotation(
@@ -1314,6 +1398,7 @@ fn diff_files(
                             annotation_key.clone(),
                             snapshot,
                             comments,
+                            diff,
                             annotation.clone(),
                         )
                     })
@@ -1324,6 +1409,16 @@ fn diff_files(
                             comments,
                             *range,
                         )
+                    })
+                    .on_line_selection_change(move |_: &Option<nsh_base::DiffLineRange>| {
+                        if let Some(draft) = comments.draft.get_untracked()
+                            && let Some(api) = diff.api::<DiffViewApi>()
+                        {
+                            let range = snapshot.with_untracked(|snapshot| {
+                                draft.selection(snapshot.as_ref().map(|s| &*s.0))
+                            });
+                            api.set_selected_lines(range);
+                        }
                     })
                     .render_file_header(move |file: &DiffFile| {
                         lazy_file_header(header_runtime.clone(), snapshot, diff, file.clone())

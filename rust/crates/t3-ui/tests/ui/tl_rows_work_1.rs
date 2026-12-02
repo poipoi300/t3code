@@ -38,6 +38,28 @@ fn source_entry(id: &str, suffix: &str) -> Rc<TimelineEntry> {
         }
         work["projectedItem"] = json!({"position":0,"visibility":"local","sourceThreadId":"thread","sourceItemId":id,"item":item});
     }
+    if matches!(id, "file-change" | "file-change-metadata") {
+        work["itemType"] = json!("file_change");
+        work["label"] = json!("Edited example.rs");
+        work["projectedItem"] = json!({
+            "position":0,"visibility":"local","sourceThreadId":"thread","sourceItemId":id,
+            "item":{"id":id,"threadId":"thread","runId":null,"nodeId":null,
+                "providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,
+                "parentItemId":null,"ordinal":1,"title":null,"startedAt":null,
+                "completedAt":null,"updatedAt":AT,"type":"file_change","status":"completed",
+                "fileName":"src/example.rs","additions":1,"deletions":1,
+                "diffStr":"diff --git a/src/example.rs b/src/example.rs\n--- a/src/example.rs\n+++ b/src/example.rs\n@@ -3 +3 @@\n-old_sample\n+new_sample\n"}
+        });
+    }
+    if id == "file-change-metadata" {
+        let item = &mut work["projectedItem"]["item"];
+        item.as_object_mut().expect("file item").remove("diffStr");
+        item["changes"] = json!([
+            {"operation":"update","path":"src/example.rs"},
+            {"operation":"rename","oldPath":"src/before.rs","path":"src/after.rs",
+                "fileType":"Rust","mimeType":"text/plain"}
+        ]);
+    }
     if id == "custom" {
         work["toolLifecycleStatus"] = json!("failed");
         work["toolIcon"] = json!({"_tag":"themed-logo","logoUrl":"data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22/%3E"});
@@ -133,6 +155,8 @@ fn WorkFixture() -> impl IntoElement {
         ("Workspace failure example", "workspace"),
         ("Content example", "content"),
         ("Custom icon example", "custom"),
+        ("File change example", "file-change"),
+        ("File metadata example", "file-change-metadata"),
     ] {
         root = root.child(control(label, id, move || selected.set(id)));
     }
@@ -334,4 +358,36 @@ fn untintable_tool_icons_keep_the_separate_failure_marker() {
             .matches("id:work-tool-failure")
             .expect("failure selector")
     );
+}
+
+#[test]
+fn file_change_expands_into_a_styled_diff() {
+    static UI: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = UI.lock().expect("UI fixture");
+    let mut app = fixture(DESKTOP);
+    app.press("id:file-change").expect("select file edit");
+    assert!(!app.screen().matches("id:work-inline-diff").unwrap());
+    app.press("id:work-entry-file-change")
+        .expect("expand file edit");
+    app.wait_for("id:work-inline-diff").expect("styled diff");
+    app.wait_for("old_sample").expect("removed line");
+    app.wait_for("new_sample").expect("added line");
+    app.press("id:work-entry-file-change")
+        .expect("collapse file edit");
+    assert!(!app.screen().matches("id:work-inline-diff").unwrap());
+}
+
+#[test]
+fn a_metadata_only_file_edit_lists_all_recorded_operations() {
+    static UI: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = UI.lock().expect("UI fixture");
+    let mut app = fixture(DESKTOP);
+    app.press("id:file-change-metadata")
+        .expect("select file edit");
+    app.press("id:work-entry-file-change-metadata")
+        .expect("expand file edit");
+    app.wait_for(
+        "text:update src/example.rs\nrename src/before.rs → src/after.rs (Rust, text/plain)",
+    )
+    .expect("both recorded operations in order");
 }

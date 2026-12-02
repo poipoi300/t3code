@@ -41,6 +41,7 @@ pub struct Inputs {
     pub thread: bool,
     pub repo: bool,
     pub patch: Option<Cow<'static, str>>,
+    pub replacement_patch: Option<Cow<'static, str>>,
     pub turns: Vec<TurnSummary>,
     pub selection: Selection,
     pub pending: bool,
@@ -58,6 +59,7 @@ impl Default for Inputs {
             thread: true,
             repo: true,
             patch: Some(PATCH.into()),
+            replacement_patch: None,
             turns: vec![TurnSummary {
                 run_id: RunId("r1".into()),
                 turn_count: 1,
@@ -313,6 +315,7 @@ impl DiffPanelBackend for Fake {
         side: Side,
         lines: (usize, usize),
     ) -> Option<CommentAnnotation> {
+        record(format!("range:{side:?}:{}-{}", lines.0, lines.1));
         Some(CommentAnnotation {
             id: "draft".into(),
             side,
@@ -340,6 +343,23 @@ impl DiffPanelBackend for Fake {
         self.publish();
         Ok(())
     }
+    fn edit_review_comment(
+        &self,
+        _: &ThreadKey,
+        id: &str,
+        text: &str,
+    ) -> Result<(), t3_client::ClientError> {
+        record(format!("edit:{id}:{text}"));
+        self.inputs
+            .borrow_mut()
+            .comments
+            .iter_mut()
+            .find(|comment| comment.id == id)
+            .expect("saved comment")
+            .text = text.to_owned();
+        self.publish();
+        Ok(())
+    }
     fn remove_review_comment(&self, _: &ThreadKey, id: &str) -> Result<(), t3_client::ClientError> {
         record(format!("remove:{id}"));
         self.inputs.borrow_mut().comments.retain(|c| c.id != id);
@@ -356,10 +376,21 @@ fn PanelFixture() -> impl IntoElement {
         .unwrap_or_else(|e| e.into_inner())
         .clone()
         .expect("inputs installed");
+    let replacement = inputs.replacement_patch.clone();
     let fake = Fake::new(inputs);
+    let publisher = fake.clone();
     view()
         .w_full()
         .h_full()
+        .child(replacement.map(|patch| {
+            nsh_base::button()
+                .test_id("replace-diff-fixture")
+                .child(text("Replace patch fixture"))
+                .on_press(move || {
+                    publisher.inputs.borrow_mut().patch = Some(patch.clone());
+                    publisher.publish();
+                })
+        }))
         .child(diff_panel(DiffPanelRuntime(fake), key(), computed(|| true)))
 }
 
@@ -498,12 +529,16 @@ pub fn start(window: (f32, f32), inputs: Inputs) -> (Headless, MutexGuard<'stati
     let guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     *INPUTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(inputs);
     CALLS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    let app = Headless::start(EngineConfig {
+    let mut config = EngineConfig {
         ui_sets: t3_ui::registries(),
         viewport: size(px(window.0), px(window.1)),
         ..EngineConfig::new(Root::of::<PanelFixture>())
-    })
-    .expect("diff panel fixture starts");
+    };
+    if window == DESKTOP {
+        config.environment.os = nsh_core::platform::Os::Linux;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    }
+    let app = Headless::start(config).expect("diff panel fixture starts");
     (app, guard)
 }
 
@@ -703,5 +738,99 @@ fn hiding_test_files_saves_the_choice_after_the_toolbar_rebuilds() {
         calls().contains(&"saved tests:true".to_owned()),
         "the save never ran: {:?}",
         calls()
+    );
+}
+
+#[test]
+fn an_inline_range_comment_has_keyboard_submit_and_cancel() {
+    let (mut app, _guard) = start(DESKTOP, Inputs::default());
+    app.wait_for("src/a.ts").expect("diff");
+    app.press("text:10 >> nth=1").expect("start the range");
+    app.hold_keys("Shift", true).expect("extend the selection");
+    app.press("text:12 >> nth=1").expect("select three lines");
+    app.hold_keys("Shift", false).expect("release Shift");
+    app.press("role:button[Add comment]")
+        .expect("add range comment");
+    app.wait_for("⌘/Ctrl Enter to send")
+        .expect("the keyboard hint");
+    assert!(
+        calls().contains(&"range:New:0-2".to_owned()),
+        "{:?}",
+        calls()
+    );
+    app.press_key("Escape").expect("cancel the draft");
+    assert!(!app.screen().shows("⌘/Ctrl Enter to send"));
+    app.press("text:11 >> nth=1").expect("select a line again");
+    app.press("role:button[Add comment]")
+        .expect("open editor again");
+    app.type_text("id:review-comment-editor", "A line comment")
+        .expect("the editor has focus");
+    app.press_key("Ctrl+Enter")
+        .expect("submit from the textarea");
+    app.wait_for("A line comment").expect("saved annotation");
+    assert!(calls().contains(&"comment:A line comment".to_owned()));
+}
+
+#[test]
+fn a_saved_range_comment_can_be_edited_and_deleted_inline() {
+    let (mut app, _guard) = start(
+        DESKTOP,
+        Inputs {
+            comments: vec![CommentAnnotation {
+                id: "c1".into(),
+                side: Side::New,
+                line: 2,
+                range_label: "10 to 12".into(),
+                text: "Original range note".into(),
+            }],
+            ..Default::default()
+        },
+    );
+    app.wait_for("Original range note").expect("saved comment");
+    app.press("role:button[Edit comment]").expect("edit inline");
+    app.clear("id:review-comment-editor")
+        .expect("clear the current text");
+    app.type_text("id:review-comment-editor", "Updated range note")
+        .expect("replace draft text");
+    app.press("role:button[Save comment]").expect("save it");
+    app.wait_for("Updated range note")
+        .expect("updated annotation");
+    assert!(calls().contains(&"edit:c1:Updated range note".to_owned()));
+    app.press("role:button[Delete comment]").expect("delete it");
+    app.wait_for_gone("Updated range note", nsh_testing::WAIT)
+        .expect("comment removed");
+}
+
+#[test]
+fn a_refresh_that_removes_the_selected_lines_releases_the_comment_editor() {
+    let (mut app, _guard) = start(
+        DESKTOP,
+        Inputs {
+            git_preview: true,
+            replacement_patch: Some(
+                "diff --git a/src/a.ts b/src/a.ts\n@@ -10 +10 @@\n-original\n+replacement\n".into(),
+            ),
+            ..Default::default()
+        },
+    );
+    app.wait_for("src/a.ts").expect("diff");
+    app.press("text:10 >> nth=1").expect("start the range");
+    app.hold_keys("Shift", true).expect("extend the selection");
+    app.press("text:12 >> nth=1").expect("end the range");
+    app.hold_keys("Shift", false).expect("release Shift");
+    app.press("role:button[Add comment]").expect("open a draft");
+    app.type_text("id:review-comment-editor", "Old selection")
+        .expect("write a note");
+    app.press("id:replace-diff-fixture")
+        .expect("refresh the shown comparison");
+    app.wait_for("replacement")
+        .expect("same file with fewer lines");
+    app.press("text:10 >> nth=1")
+        .expect("select the replacement line");
+    app.press("role:button[Add comment]")
+        .expect("the replacement line can be annotated");
+    assert_eq!(
+        app.screen().input_text("id:review-comment-editor").unwrap(),
+        Some("")
     );
 }

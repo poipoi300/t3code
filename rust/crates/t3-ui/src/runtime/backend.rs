@@ -10,6 +10,7 @@ use std::rc::Rc;
 use futures::future::LocalBoxFuture;
 use futures::stream::LocalBoxStream;
 use futures::{FutureExt, StreamExt};
+use t3_client::ClientError;
 use t3_client::composition::{ClientRuntime, CommandOutputLease, QueryLease};
 use t3_client::connection::{ConnectedClient, ConnectionFailure, FailureKind, PairingInput};
 use t3_client::platform::Platform;
@@ -17,7 +18,7 @@ use t3_client::services::resources::ResourcePolicy;
 use t3_client::types::{EnvironmentId, ThreadKey};
 use t3_contracts::base_schemas::TurnItemId;
 use t3_contracts::orchestration_v2::{
-    OrchestrationV2GetTurnItemInput, OrchestrationV2GetTurnItemResult,
+    OrchestrationV2GetTurnItemInput, OrchestrationV2GetTurnItemResult, TurnItemFileChange,
 };
 use t3_contracts::rpc::WsOrchestrationV2GetTurnItemRpc;
 
@@ -34,6 +35,8 @@ use super::services::{
 pub type HostClient = ClientRuntime<t3_platform::NativePlatform>;
 #[cfg(target_arch = "wasm32")]
 pub type HostClient = ClientRuntime<t3_platform::WebPlatform>;
+
+type FileChangeDetail = LocalBoxFuture<'static, Result<Option<TurnItemFileChange>, ClientError>>;
 
 pub trait Backend {
     /// Pairs with the server the user described and registers it. Validation and its messages
@@ -83,6 +86,14 @@ pub trait Backend {
         None
     }
 
+    fn file_change_detail(
+        &self,
+        _key: ThreadKey,
+        _input: OrchestrationV2GetTurnItemInput,
+    ) -> Option<FileChangeDetail> {
+        None
+    }
+
     fn connection_settings(
         &self,
     ) -> Option<Rc<dyn crate::screens::settings::connections::ConnectionSettings>> {
@@ -128,6 +139,14 @@ impl<P: Platform + Clone + 'static> Backend for ClientRuntime<P> {
             input,
             ResourcePolicy::default(),
         ))
+    }
+
+    fn file_change_detail(
+        &self,
+        key: ThreadKey,
+        input: OrchestrationV2GetTurnItemInput,
+    ) -> Option<FileChangeDetail> {
+        Some(self.diff_panel().file_change_detail(key, input))
     }
 
     fn pair(

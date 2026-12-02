@@ -274,7 +274,9 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     let route = location.route.clone();
     let url = stored(None::<UrlState>);
     let services = client.clone();
-    let runtime = Rt::new(store, Rc::new(client), Choice::Client);
+    let routing = client.clone();
+    let pending_comments = client.clone();
+    let runtime = Rt::new(store.clone(), Rc::new(client), Choice::Client);
     view().w_full().h_full()
         .child(view().flex_row()
             .child(control("p03-remove-repo", move || removed.as_ref().expect("status stream").unbounded_send(status(false)).expect("live checkout")))
@@ -355,6 +357,39 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                 finish_file.replace(None).expect("deferred file read")
                     .send(Ok(json!({"cwd":"/workspace/worktree","generatedAt":AT,"sources":[]})))
                     .expect("live file read");
+            }))
+            .child(control("p03-open-choice-question", move || {
+                let key = comment_thread();
+                let generation = store.snapshot().environments[&key.environment].session;
+                store.update_thread(&key, generation, |thread| {
+                    let projection = Rc::make_mut(thread.projection.as_mut().expect("mounted projection"));
+                    projection.runtime_requests.push(serde_json::from_value(json!({
+                        "id":"review-question","nodeId":"node","providerTurnId":null,
+                        "nativeRequestRef":null,"kind":"user_input","status":"pending",
+                        "responseCapability":{"type":"live","providerSessionId":"session"},"createdAt":AT,"resolvedAt":null
+                    })).expect("a pending request"));
+                    projection.turn_items.push(serde_json::from_value(json!({
+                        "type":"user_input_request","id":"review-question-item","threadId":"thread",
+                        "runId":null,"nodeId":"node","providerThreadId":null,"providerTurnId":null,
+                        "nativeItemRef":null,"parentItemId":null,"ordinal":0,"status":"running",
+                        "title":null,"startedAt":null,"completedAt":null,"updatedAt":AT,
+                        "requestId":"review-question","questions":[{"id":"choice","header":"Scope",
+                            "question":"Which scope?","allowCustomAnswer":false,
+                            "options":[{"label":"All","description":"Everything"}]}]
+                    })).expect("a choice-only question"));
+                    true
+                });
+                let input = pending_comments.pending_user_input(&key).view().expect("active choice question");
+                assert_eq!(input.questions[0].allow_custom_answer, Some(Some(false)));
+            }))
+            .child(control("p03-check-review-routing", move || {
+                let key = comment_thread();
+                let question = routing.pending_user_input(&key).view().expect("active choice question");
+                let drafts = routing.composer_drafts();
+                let draft = drafts.view_key(&drafts.thread_draft_key(&key));
+                assert_eq!(draft.prompt.matches("t3-context://v1/review-comment/").count(), 2);
+                let answer = drafts.view_key(&question.question_draft_key);
+                assert!(!answer.prompt.contains("t3-context://v1/review-comment/"));
             }))
             .child(control("p03-back", move || { assert!(url.get().expect("mounted history").go(Direction::Back)); }))
             .child(control("p03-forward", move || { assert!(url.get().expect("mounted history").go(Direction::Forward)); }))
@@ -1030,4 +1065,38 @@ fn p03_git_status_error_explains_an_unavailable_git_executable() {
         .expect("Git failure explains the empty patch");
     app.wait_for("No patch available for this selection.")
         .expect("failed preview is not an empty diff");
+}
+
+fn comment_thread() -> ThreadKey {
+    ThreadKey {
+        environment: EnvironmentId("env".into()),
+        thread: ThreadId("thread".into()),
+    }
+}
+
+#[test]
+fn p03_inline_review_comments_route_to_the_composer_with_a_choice_question_pending() {
+    const EDITOR: &str = "id:review-comment-editor";
+    static UI: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _fixture = UI.lock().expect("proof fixture");
+    let mut app = open_diff();
+    app.wait_for("text:initial_source").expect("file code");
+    for (index, comment) in ["Note for the thread", "Note while choosing"]
+        .into_iter()
+        .enumerate()
+    {
+        if index > 0 {
+            app.press("id:p03-open-choice-question")
+                .expect("activate the choice question");
+        }
+        app.press("id:diff-code-view >> text:1 >> nth=1")
+            .expect("select the added line");
+        app.press("role:button[Add comment]")
+            .expect("open inline editor");
+        app.type_text(EDITOR, comment).expect("write a comment");
+        app.press_key("Ctrl+Enter").expect("submit the comment");
+        app.wait_for(comment).expect("rendered saved annotation");
+    }
+    app.press("id:p03-check-review-routing")
+        .expect("check thread and question drafts");
 }
