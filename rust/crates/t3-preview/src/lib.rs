@@ -2,6 +2,8 @@
 
 pub mod activity;
 pub mod browser;
+#[cfg(unix)]
+pub mod browser_import;
 pub mod control;
 pub mod desktop;
 pub mod discovery;
