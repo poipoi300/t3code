@@ -177,7 +177,9 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
     /// Emits whenever the set of in-flight reset-credit redemptions changes.
     pub fn reset_credit_changes(&self) -> LocalBoxStream<'static, ()> {
         let (tx, rx) = mpsc::unbounded();
-        self.inner.reset_credits.listeners.borrow_mut().push(tx);
+        let mut listeners = self.inner.reset_credits.listeners.borrow_mut();
+        listeners.retain(|listener| !listener.is_closed());
+        listeners.push(tx);
         rx.boxed_local()
     }
     /// Redeems a reset credit on the bound session without automatic retries.
@@ -649,5 +651,133 @@ mod tests {
             t3_contracts::provider_usage_limits::ProviderConsumeResetCreditOutcome::Reset
         );
         assert!(!runtime.is_reset_credit_busy());
+    }
+
+    #[test]
+    fn in_flight_reset_credit_session_transitions_report_delivery_unknown_and_prune_listeners() {
+        use futures::{executor::LocalPool, task::LocalSpawnExt};
+        use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
+        use t3_rpc::CallKind;
+
+        type Transition = Box<
+            dyn FnOnce(
+                &mut LocalPool,
+                &FakeEnvironment,
+                &ClientRuntime<crate::testing::environment::EnvironmentPlatform>,
+                &EnvironmentId,
+            ),
+        >;
+        let scenarios: Vec<(&str, Transition)> = vec![
+            (
+                "disconnect",
+                Box::new(|_, server, _, _| server.disconnect_sockets()),
+            ),
+            (
+                "invalidate",
+                Box::new(|_, _, runtime, env| {
+                    runtime.client(env).unwrap().session().unwrap().invalidate()
+                }),
+            ),
+            (
+                "reconnect",
+                Box::new(|pool, _, runtime, env| {
+                    let _ = pool.run_until(runtime.reconnect(env));
+                }),
+            ),
+            (
+                "remove",
+                Box::new(|pool, _, runtime, env| {
+                    pool.run_until(runtime.remove(env)).expect("remove");
+                }),
+            ),
+            (
+                "downgrade",
+                Box::new(|pool, server, runtime, env| {
+                    server.set_permissions(&["orchestration:read"]);
+                    let _ = pool.run_until(runtime.reconnect(env));
+                }),
+            ),
+        ];
+
+        for (name, act) in scenarios {
+            let mut pool = LocalPool::new();
+            let worker = pool.spawner();
+            let spawn: Spawner = Rc::new(move |task| worker.spawn_local(task).expect("task"));
+            let server = FakeEnvironment::new("machine", spawn.clone());
+            server.register("provider.consumeResetCredit", CallKind::Unary);
+            server.set_permissions(&["orchestration:read", "providers:manage"]);
+            let runtime = ClientRuntime::new(
+                server.platform(),
+                ClientStore::default(),
+                OrchestrationV2CreationSource::Web,
+                spawn,
+            );
+            pool.run_until(runtime.pair(server.pairing()))
+                .expect("pair");
+            pool.run_until_stalled();
+            let env_id = runtime.usage_targets()[0].id.clone();
+            let input: ProviderConsumeResetCreditInput =
+                serde_json::from_value(json!({"instanceId": "claude-a", "creditId": "grant-a"}))
+                    .unwrap();
+            let target = ResetCreditTarget {
+                environment_id: env_id.clone(),
+                input: input.clone(),
+            };
+            let binding = runtime
+                .bind_reset_credit(&target.environment_id, target.input.clone())
+                .unwrap();
+            let _held = server.defer_reply("provider.consumeResetCredit");
+            let mut flight = runtime.consume_reset_credit(&binding, &target);
+            pool.run_until_stalled();
+            assert_eq!(server.calls("provider.consumeResetCredit").len(), 1);
+
+            act(&mut pool, &server, &runtime, &target.environment_id);
+            pool.run_until_stalled();
+            let result = (&mut flight)
+                .now_or_never()
+                .unwrap_or_else(|| panic!("{name}: in-flight redemption must settle"));
+            assert!(
+                matches!(result, Err(ClientError::DeliveryUnknown)),
+                "{name}: expected DeliveryUnknown, got {result:?}"
+            );
+            assert!(
+                !runtime.is_reset_credit_busy(),
+                "{name}: busy must clear after DeliveryUnknown"
+            );
+            assert_eq!(
+                server.calls("provider.consumeResetCredit").len(),
+                1,
+                "{name}: must never send more than 1 RPC"
+            );
+
+            // A later reconnect must never automatically re-send.
+            let _ = pool.run_until(runtime.reconnect(&target.environment_id));
+            pool.run_until_stalled();
+            assert!(!runtime.is_reset_credit_busy());
+            assert_eq!(server.calls("provider.consumeResetCredit").len(), 1);
+        }
+
+        // Mounting and unmounting screens repeatedly must prune closed change listeners.
+        let pool = LocalPool::new();
+        let worker = pool.spawner();
+        let spawn: Spawner = Rc::new(move |task| worker.spawn_local(task).expect("task"));
+        let server = FakeEnvironment::new("prune", spawn.clone());
+        let runtime = ClientRuntime::new(
+            server.platform(),
+            ClientStore::default(),
+            OrchestrationV2CreationSource::Web,
+            spawn,
+        );
+        for _ in 0..10 {
+            let sub = runtime.reset_credit_changes();
+            drop(sub);
+        }
+        let live = runtime.reset_credit_changes();
+        assert_eq!(
+            runtime.inner.reset_credits.listeners.borrow().len(),
+            1,
+            "dropped reset_credit_changes listeners must be pruned on subscribe"
+        );
+        drop(live);
     }
 }

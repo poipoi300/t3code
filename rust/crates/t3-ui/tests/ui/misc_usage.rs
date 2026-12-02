@@ -1516,9 +1516,13 @@ fn leaving_usage_screen_during_redemption_does_not_cancel_in_flight_rpc() {
         .expect("expand claude account reopened");
     app.wait_for("Using…").expect("still busy after reopen");
 
-    // Completing the RPC clears busy without sending any duplicate call.
+    // Completing the RPC clears busy without sending any duplicate call, and the reopened Usage
+    // screen flips its button from "Using…" back to "Use" via `reset_credit_changes` (Z07).
     app.press_key("ctrl+shift+r").expect("resolve deferred");
     app.wait_for("Resolved").expect("resolved");
+    app.wait_for("role:button[Use]").expect(
+        "Z07: reopened Usage screen must clear Using… back to Use via reset_credit_changes",
+    );
     app.press_key("ctrl+shift+i")
         .expect("inspect after resolve");
     app.wait_for("canceled=true busy=false calls=1")

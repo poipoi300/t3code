@@ -261,6 +261,15 @@ fn multiline_details_stay_above_the_trigger_and_cap_the_long_content() {
 
 #[component]
 fn UsageLimitRecoveryComposerFixture() -> impl IntoElement {
+    build_recovery_composer_fixture(false)
+}
+
+#[component]
+fn DeferredUsageLimitRecoveryComposerFixture() -> impl IntoElement {
+    build_recovery_composer_fixture(true)
+}
+
+fn build_recovery_composer_fixture(defer_redeem: bool) -> impl IntoElement {
     use futures::FutureExt;
     use serde_json::json;
     use t3_client::{
@@ -297,10 +306,15 @@ fn UsageLimitRecoveryComposerFixture() -> impl IntoElement {
     server.register("orchestration.dispatchCommand", CallKind::Unary);
     server.reply("orchestration.dispatchCommand", Ok(json!({"sequence": 1})));
     server.register("provider.consumeResetCredit", CallKind::Unary);
-    server.reply(
-        "provider.consumeResetCredit",
-        Ok(json!({"outcome": "reset"})),
-    );
+    let external_reply = if defer_redeem {
+        stored(Some(server.defer_reply("provider.consumeResetCredit")))
+    } else {
+        server.reply(
+            "provider.consumeResetCredit",
+            Ok(json!({"outcome": "reset"})),
+        );
+        stored(None)
+    };
     server.edit_config(|config| {
         config["providers"] = json!([
             {
@@ -443,6 +457,33 @@ fn UsageLimitRecoveryComposerFixture() -> impl IntoElement {
     );
 
     let inspect = signal(String::new());
+    let ext_client = client.clone();
+    let ext_spawn = spawner.clone();
+    on_key("ctrl+shift+e", move |_| {
+        let env = EnvironmentId("recovery-env".into());
+        let input: t3_contracts::provider_usage_limits::ProviderConsumeResetCreditInput =
+            serde_json::from_value(json!({"instanceId": "claude-a", "creditId": "grant-a"}))
+                .expect("external input");
+        let binding = ext_client
+            .bind_reset_credit(&env, input.clone())
+            .expect("bind external redeem");
+        let target = t3_client::composition::usage::ResetCreditTarget {
+            environment_id: env,
+            input,
+        };
+        let op = ext_client.consume_reset_credit(&binding, &target);
+        ext_spawn(
+            async move {
+                let _ = op.await;
+            }
+            .boxed_local(),
+        );
+    });
+    on_key("ctrl+shift+r", move |_| {
+        if let Some(reply) = external_reply.replace(None) {
+            let _ = reply.send(Ok(json!({"outcome": "reset"})));
+        }
+    });
     let check_server = server.clone();
     on_key("ctrl+shift+q", move |_| {
         let redeems = check_server.calls("provider.consumeResetCredit");
@@ -504,4 +545,39 @@ fn usage_limit_recovery_banner_renders_recovery_and_redeems_thread_credit() {
     app.press_key("ctrl+shift+q").expect("inspect rpcs");
     app.wait_for("redeems=1 last=Some((Some(\"claude-a\"), Some(\"grant-a\"))) dispatches=1")
         .expect("exact scoped rpc calls");
+}
+
+#[test]
+fn usage_limit_recovery_banner_reflects_external_redemption_busy_state() {
+    let mut sets = t3_ui::registries();
+    let mut fixtures = Registry::new();
+    fixtures.register::<DeferredUsageLimitRecoveryComposerFixture>();
+    sets.push(fixtures);
+    let config = EngineConfig {
+        ui_sets: sets,
+        viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
+        clock: nsh_engine::Clock::manual(std::time::UNIX_EPOCH),
+        ..EngineConfig::new(Root::of::<DeferredUsageLimitRecoveryComposerFixture>())
+    };
+    let mut app = Headless::start(config).expect("start recovery composer");
+    app.wait_for("role:button[Use]")
+        .expect("initial thread credit button");
+
+    // Start a redemption outside the composer (e.g. from the Usage screen). The composer's
+    // `reset_credit_changes()` subscription must flip the banner button to disabled "Using…"
+    // and back to "Use" once completed (kills Z08).
+    app.press_key("ctrl+shift+e")
+        .expect("start external redemption");
+    app.wait_for("role:button[Using…]")
+        .expect("Z08: banner must reflect external busy state via reset_credit_changes");
+    assert!(
+        app.screen()
+            .accessibility_state("role:button[Using…]")
+            .expect("busy button state")
+            .disabled
+    );
+    app.press_key("ctrl+shift+r")
+        .expect("finish external redemption");
+    app.wait_for("role:button[Use]")
+        .expect("Z08: banner must clear busy state once external redemption finishes");
 }

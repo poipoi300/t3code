@@ -688,33 +688,128 @@ fn trimmed(
         .filter(|s| !s.is_empty())
 }
 
+fn limits_usable(limits: &t3_contracts::provider_usage_limits::ServerProviderUsageLimits) -> bool {
+    limits
+        .unavailable
+        .as_ref()
+        .and_then(Option::as_ref)
+        .is_none()
+        && !limits.windows.is_empty()
+}
+
+fn checked_at_ms(limits: &t3_contracts::provider_usage_limits::ServerProviderUsageLimits) -> i64 {
+    crate::time::epoch_ms(&limits.checked_at.0).unwrap_or(i64::MIN)
+}
+
 fn thread_reset_credit_choices(
     config: &t3_contracts::server::ServerConfig,
     environment_id: &crate::types::EnvironmentId,
     instance_id: &t3_contracts::provider_instance::ProviderInstanceId,
     now_ms: i64,
 ) -> Vec<ResetCreditChoice> {
-    let Some(provider) = config
+    use t3_contracts::{provider_usage_limits::ServerProviderUsageLimits, server::ServerProvider};
+    let Some(selected) = config
         .providers
         .0
         .iter()
-        .find(|p| p.enabled && p.installed && &p.instance_id == instance_id)
+        .find(|p| &p.instance_id == instance_id)
     else {
         return Vec::new();
     };
-    let provider_limits = provider.usage_limits.as_ref().and_then(Option::as_ref);
     let resolver = crate::services::usage::limits::AccountKeyResolver::from_config(config);
-    let provider_key = resolver.resolve(
+    #[derive(Clone, Copy)]
+    struct NativeSnapshot<'a> {
+        provider: &'a ServerProvider,
+        limits: &'a ServerProviderUsageLimits,
+    }
+    struct MergedNative<'a> {
+        usage: NativeSnapshot<'a>,
+        credits: Option<NativeSnapshot<'a>>,
+    }
+    // Match TypeScript `collectProviderUsageLimits`: merge native snapshots of the same account
+    // (preferring usable limits, then fresher `checkedAt`; tracking the newest credit report).
+    let mut native_by_account =
+        BTreeMap::<(String, String, Option<String>), MergedNative<'_>>::new();
+    for provider in &config.providers.0 {
+        if !provider.enabled
+            || !provider.installed
+            || !crate::view_logic::provider_readiness::is_provider_available(provider)
+            || provider.driver != selected.driver
+        {
+            continue;
+        }
+        let Some(Some(limits)) = &provider.usage_limits else {
+            continue;
+        };
+        let snapshot = NativeSnapshot { provider, limits };
+        let key = resolver
+            .resolve(
+                &provider.driver.0,
+                trimmed(&provider.auth.email),
+                Some(limits),
+                trimmed(&provider.auth.workspace_id),
+            )
+            .map(|(driver, id, ws)| (driver, id, ws.map(str::to_owned)))
+            .unwrap_or_else(|| {
+                (
+                    provider.driver.0.clone(),
+                    format!("instance:{}", provider.instance_id.0),
+                    None,
+                )
+            });
+        let usable = limits_usable(limits);
+        let has_credits = limits
+            .reset_credits
+            .as_ref()
+            .and_then(Option::as_ref)
+            .is_some();
+        match native_by_account.get_mut(&key) {
+            None => {
+                native_by_account.insert(
+                    key,
+                    MergedNative {
+                        usage: snapshot,
+                        credits: has_credits.then_some(snapshot),
+                    },
+                );
+            }
+            Some(previous) => {
+                let prev_usable = limits_usable(previous.usage.limits);
+                let provider_wins = (usable && !prev_usable)
+                    || (usable == prev_usable
+                        && checked_at_ms(limits) > checked_at_ms(previous.usage.limits));
+                if provider_wins {
+                    previous.usage = snapshot;
+                }
+                if has_credits
+                    && previous.credits.is_none_or(|prev_credit| {
+                        checked_at_ms(limits) > checked_at_ms(prev_credit.limits)
+                    })
+                {
+                    previous.credits = Some(snapshot);
+                }
+            }
+        }
+    }
+    let Some(merged) = native_by_account
+        .values()
+        .find(|entry| entry.usage.provider.instance_id == *instance_id)
+    else {
+        return Vec::new();
+    };
+    let provider = merged.usage.provider;
+    let key = resolver.resolve(
         &provider.driver.0,
         trimmed(&provider.auth.email),
-        provider_limits,
+        Some(merged.usage.limits),
         trimmed(&provider.auth.workspace_id),
     );
-    if let (Some(provider_key), Some(Some(sources))) = (provider_key, &config.usage_limit_sources) {
-        let mut best_hub: Option<(
-            Option<i64>,
-            &t3_contracts::provider_usage_limits::ServerProviderResetCredits,
-            ProviderConsumeResetCreditInput,
+    let hub_credits = key.and_then(|provider_key| {
+        let sources = config.usage_limit_sources.as_ref()?.as_ref()?;
+        let mut best: Option<(
+            i64,
+            &t3_contracts::provider_usage_limits::UsageLimitSourceSnapshot,
+            &t3_contracts::provider_usage_limits::UsageLimitSourceAccount,
         )> = None;
         for source in &sources.0 {
             for account in &source.accounts {
@@ -729,45 +824,82 @@ fn thread_reset_credit_choices(
                 if account_key != provider_key {
                     continue;
                 }
-                if let Some(Some(credits)) = &account.usage_limits.reset_credits
-                    && let Some(Some(credit_id)) = &credits.next_credit_id
-                    && credits.available_count > 0
+                if account
+                    .usage_limits
+                    .reset_credits
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .is_none()
+                    || !limits_usable(&account.usage_limits)
                 {
-                    let checked_at = crate::time::epoch_ms(&account.usage_limits.checked_at.0);
-                    let replace = best_hub
-                        .as_ref()
-                        .is_none_or(|(prev_at, _, _)| checked_at > *prev_at);
-                    if replace {
-                        let input =
-                            ProviderConsumeResetCreditInput::UsageLimitSourceConsumeResetCreditInput(
-                                UsageLimitSourceConsumeResetCreditInput {
-                                    source_id: source.id.clone(),
-                                    account_id: account.id.clone(),
-                                    credit_id: credit_id.clone(),
-                                },
-                            );
-                        best_hub = Some((checked_at, credits, input));
-                    }
+                    continue;
+                }
+                let at = checked_at_ms(&account.usage_limits);
+                if best.is_none_or(|(prev_at, _, _)| at > prev_at) {
+                    best = Some((at, source, account));
                 }
             }
         }
-        if let Some((_, credits, input)) = best_hub {
-            return reset_credit_choices(credits, environment_id, &input, now_ms, true)
-                .into_iter()
-                .filter(|choice| choice.available_count > 0)
-                .collect();
-        }
-    }
-    let Some(credits) = provider_limits.and_then(|l| l.reset_credits.as_ref()?.as_ref()) else {
+        best.map(|(_, source, account)| (source, account))
+    });
+    let show_hub_credits = hub_credits.is_some_and(|(_, account)| {
+        merged.credits.is_none_or(|credits| {
+            checked_at_ms(&account.usage_limits) > checked_at_ms(credits.limits)
+        })
+    });
+    let shown_credits = if show_hub_credits {
+        hub_credits.and_then(|(_, account)| {
+            account
+                .usage_limits
+                .reset_credits
+                .as_ref()
+                .and_then(Option::as_ref)
+        })
+    } else {
+        merged.credits.and_then(|credits| {
+            credits
+                .limits
+                .reset_credits
+                .as_ref()
+                .and_then(Option::as_ref)
+        })
+    };
+    let Some(shown_credits) = shown_credits.filter(|credits| credits.available_count > 0) else {
         return Vec::new();
     };
-    let input = ProviderConsumeResetCreditInput::ProviderInstanceConsumeResetCreditInput(
-        ProviderInstanceConsumeResetCreditInput {
-            instance_id: provider.instance_id.clone(),
-            credit_id: None,
-        },
-    );
-    reset_credit_choices(credits, environment_id, &input, now_ms, true)
+    let input = match hub_credits.and_then(|(source, account)| {
+        let credit_id = account
+            .usage_limits
+            .reset_credits
+            .as_ref()?
+            .as_ref()?
+            .next_credit_id
+            .as_ref()?
+            .as_ref()?
+            .clone();
+        Some(
+            ProviderConsumeResetCreditInput::UsageLimitSourceConsumeResetCreditInput(
+                UsageLimitSourceConsumeResetCreditInput {
+                    source_id: source.id.clone(),
+                    account_id: account.id.clone(),
+                    credit_id,
+                },
+            ),
+        )
+    }) {
+        Some(hub_input) => hub_input,
+        None => ProviderConsumeResetCreditInput::ProviderInstanceConsumeResetCreditInput(
+            ProviderInstanceConsumeResetCreditInput {
+                instance_id: merged
+                    .credits
+                    .map_or(provider.instance_id.clone(), |credits| {
+                        credits.provider.instance_id.clone()
+                    }),
+                credit_id: None,
+            },
+        ),
+    };
+    reset_credit_choices(shown_credits, environment_id, &input, now_ms, true)
         .into_iter()
         .filter(|choice| choice.available_count > 0)
         .collect()
@@ -1088,7 +1220,7 @@ mod tests {
                 "usageLimits": {
                     "checkedAt": "2026-06-20T00:00:00Z",
                     "credentialFingerprint": fp,
-                    "windows": [],
+                    "windows": [{"id":"five_hour","kind":"session","label":"Session","usedPercent":100}],
                     "resetCredits": credit.map(|c| json!({
                         "availableCount": 1,
                         "nextCreditId": c,
@@ -1121,7 +1253,7 @@ mod tests {
                 "usageLimits": {
                     "checkedAt": "2026-06-20T00:00:00Z",
                     "credentialFingerprint": fp,
-                    "windows": [],
+                    "windows": [{"id":"five_hour","kind":"session","label":"Session","usedPercent":100}],
                     "resetCredits": credit.map(|c| json!({
                         "availableCount": 1,
                         "nextCreditId": c,
@@ -1297,5 +1429,500 @@ mod tests {
             ProviderConsumeResetCreditInput::UsageLimitSourceConsumeResetCreditInput(src)
                 if src.account_id.0 == "only.json" && src.credit_id.0 == "only-credit"
         ));
+    }
+
+    #[test]
+    fn thread_reset_credit_choices_matches_ts_collect_provider_usage_limits_parity_cases() {
+        let pool = LocalPool::new();
+        let spawner = pool.spawner();
+        let spawn: Spawner = Rc::new(move |task| spawner.spawn_local(task).expect("test task"));
+        let server = FakeEnvironment::new("env-a", spawn);
+        let mut base = serde_json::Value::Null;
+        server.edit_config(|c| {
+            base = c.clone();
+        });
+        let env = EnvironmentId("env-a".into());
+        let now_ms = crate::time::epoch_ms("2026-06-20T03:00:00Z").unwrap();
+        let t0 = "2026-06-20T00:00:00Z";
+        let t1 = "2026-06-20T01:00:00Z";
+        let t2 = "2026-06-20T02:00:00Z";
+        let win = json!([{"id":"five_hour","kind":"session","label":"Session","usedPercent":100}]);
+
+        let mk_prov = |id: &str,
+                       enabled: bool,
+                       email: Option<&str>,
+                       ws: Option<&str>,
+                       fp: Option<&str>,
+                       checked_at: &str,
+                       credits: Option<serde_json::Value>| {
+            let mut ul = json!({"checkedAt": checked_at, "windows": win});
+            if let Some(c) = credits {
+                ul["resetCredits"] = c;
+            }
+            if let Some(fp) = fp {
+                ul["credentialFingerprint"] = json!(fp);
+            }
+            let mut auth = json!({"status": "authenticated"});
+            if let Some(e) = email {
+                auth["email"] = json!(e);
+            }
+            if let Some(w) = ws {
+                auth["workspaceId"] = json!(w);
+            }
+            json!({
+                "instanceId": id,
+                "driver": "codex",
+                "displayName": id,
+                "enabled": enabled,
+                "installed": true,
+                "version": "1.0.0",
+                "status": if enabled { "ready" } else { "disabled" },
+                "auth": auth,
+                "checkedAt": t0,
+                "models": [],
+                "skills": [],
+                "slashCommands": [],
+                "usageLimits": ul,
+            })
+        };
+        let mk_hub = |id: &str,
+                      email: Option<&str>,
+                      ws: Option<&str>,
+                      fp: Option<&str>,
+                      checked_at: &str,
+                      credits: Option<serde_json::Value>,
+                      unavailable: Option<&str>,
+                      windows: serde_json::Value| {
+            let mut ul = json!({"checkedAt": checked_at, "windows": windows});
+            if let Some(c) = credits {
+                ul["resetCredits"] = c;
+            }
+            if let Some(fp) = fp {
+                ul["credentialFingerprint"] = json!(fp);
+            }
+            if let Some(reason) = unavailable {
+                ul["unavailable"] = json!({"reason": reason});
+            }
+            let mut acc = json!({"id": id, "driver": "codex", "usageLimits": ul});
+            if let Some(e) = email {
+                acc["email"] = json!(e);
+            }
+            if let Some(w) = ws {
+                acc["workspaceId"] = json!(w);
+            }
+            acc
+        };
+        let eval = |providers: serde_json::Value, accounts: serde_json::Value| -> String {
+            let mut cfg = base.clone();
+            cfg["providers"] = providers;
+            cfg["usageLimitSources"] = json!([{
+                "id": "hub",
+                "kind": "cliproxy",
+                "label": "Hub",
+                "checkedAt": t0,
+                "accounts": accounts,
+            }]);
+            let config: t3_contracts::server::ServerConfig = serde_json::from_value(cfg).unwrap();
+            let choices = thread_reset_credit_choices(
+                &config,
+                &env,
+                &t3_contracts::provider_instance::ProviderInstanceId("codex-a".into()),
+                now_ms,
+            );
+            match choices.first() {
+                None => "none".into(),
+                Some(c) => match &c.input {
+                    ProviderConsumeResetCreditInput::UsageLimitSourceConsumeResetCreditInput(s) => {
+                        format!("hub:{}:{}", s.account_id.0, s.credit_id.0)
+                    }
+                    ProviderConsumeResetCreditInput::ProviderInstanceConsumeResetCreditInput(i) => {
+                        format!("instance:{}", i.instance_id.0)
+                    }
+                },
+            }
+        };
+
+        let cases: Vec<(&str, serde_json::Value, serde_json::Value, &str)> = vec![
+            // 1. Native refreshed to 0 credits (T1) beats stale hub credit (T0) -> none.
+            (
+                "native-newer-zero_hub-stale-credit",
+                json!([mk_prov(
+                    "codex-a",
+                    true,
+                    Some("a@x.invalid"),
+                    None,
+                    None,
+                    t1,
+                    Some(json!({"availableCount": 0}))
+                )]),
+                json!([mk_hub(
+                    "h1",
+                    Some("a@x.invalid"),
+                    None,
+                    None,
+                    t0,
+                    Some(json!({"availableCount": 1, "nextCreditId": "credit-stale"})),
+                    None,
+                    win.clone()
+                )]),
+                "none",
+            ),
+            // 2. Native newer credit (T1) + older hub credit (T0) -> still routes via hub to clear cooldown.
+            (
+                "native-newer-credit_hub-older-credit",
+                json!([mk_prov(
+                    "codex-a",
+                    true,
+                    Some("a@x.invalid"),
+                    None,
+                    None,
+                    t1,
+                    Some(json!({"availableCount": 1, "nextCreditId": "native-next"}))
+                )]),
+                json!([mk_hub(
+                    "h1",
+                    Some("a@x.invalid"),
+                    None,
+                    None,
+                    t0,
+                    Some(json!({"availableCount": 1, "nextCreditId": "credit-older"})),
+                    None,
+                    win.clone()
+                )]),
+                "hub:h1:credit-older",
+            ),
+            // 3. Hub report with probeFailed is unusable even if it carries a credit -> none.
+            (
+                "hub-probe-failed-with-credit",
+                json!([mk_prov(
+                    "codex-a",
+                    true,
+                    Some("a@x.invalid"),
+                    None,
+                    None,
+                    t0,
+                    None
+                )]),
+                json!([mk_hub(
+                    "h1",
+                    Some("a@x.invalid"),
+                    None,
+                    None,
+                    t1,
+                    Some(json!({"availableCount": 1, "nextCreditId": "credit-unusable"})),
+                    Some("probeFailed"),
+                    win.clone()
+                )]),
+                "none",
+            ),
+            // 4. Hub newest report (T2) has 0 credits, older report (T0) has 1 -> none.
+            (
+                "hub-newest-zero_hub-older-credit",
+                json!([mk_prov(
+                    "codex-a",
+                    true,
+                    Some("a@x.invalid"),
+                    None,
+                    None,
+                    t0,
+                    None
+                )]),
+                json!([
+                    mk_hub(
+                        "h-old",
+                        Some("a@x.invalid"),
+                        None,
+                        None,
+                        t0,
+                        Some(json!({"availableCount": 1, "nextCreditId": "credit-old"})),
+                        None,
+                        win.clone()
+                    ),
+                    mk_hub(
+                        "h-new",
+                        Some("a@x.invalid"),
+                        None,
+                        None,
+                        t2,
+                        Some(json!({"availableCount": 0})),
+                        None,
+                        win.clone()
+                    ),
+                ]),
+                "none",
+            ),
+            // 5. Ambiguous two workspaces -> none.
+            (
+                "ambiguous-two-workspaces",
+                json!([mk_prov(
+                    "codex-a",
+                    true,
+                    Some("a@x.invalid"),
+                    None,
+                    None,
+                    t0,
+                    None
+                )]),
+                json!([
+                    mk_hub(
+                        "team",
+                        Some("a@x.invalid"),
+                        Some("ws-team"),
+                        None,
+                        t1,
+                        Some(json!({"availableCount": 1, "nextCreditId": "credit-team"})),
+                        None,
+                        win.clone()
+                    ),
+                    mk_hub(
+                        "personal",
+                        Some("a@x.invalid"),
+                        Some("ws-personal"),
+                        None,
+                        t1,
+                        Some(json!({"availableCount": 1, "nextCreditId": "credit-personal"})),
+                        None,
+                        win.clone()
+                    ),
+                ]),
+                "none",
+            ),
+            // 6. Single known workspace + case-insensitive email (kills Z11).
+            (
+                "known-single-workspace",
+                json!([mk_prov(
+                    "codex-a",
+                    true,
+                    Some("a@x.invalid"),
+                    None,
+                    None,
+                    t0,
+                    None
+                )]),
+                json!([mk_hub(
+                    "team",
+                    Some("A@X.invalid"),
+                    Some("ws-team"),
+                    None,
+                    t1,
+                    Some(json!({"availableCount": 1, "nextCreditId": "credit-team"})),
+                    None,
+                    win.clone()
+                )]),
+                "hub:team:credit-team",
+            ),
+            // 7. Workspace mismatch -> none.
+            (
+                "workspace-mismatch",
+                json!([mk_prov(
+                    "codex-a",
+                    true,
+                    Some("a@x.invalid"),
+                    Some("ws-1"),
+                    None,
+                    t0,
+                    None
+                )]),
+                json!([mk_hub(
+                    "other",
+                    Some("a@x.invalid"),
+                    Some("ws-2"),
+                    None,
+                    t1,
+                    Some(json!({"availableCount": 1, "nextCreditId": "credit-other"})),
+                    None,
+                    win.clone()
+                )]),
+                "none",
+            ),
+            // 8. Email beats credentialFingerprint -> none.
+            (
+                "email-beats-fingerprint",
+                json!([mk_prov(
+                    "codex-a",
+                    true,
+                    Some("a@x.invalid"),
+                    None,
+                    Some("fp-1"),
+                    t0,
+                    None
+                )]),
+                json!([mk_hub(
+                    "other",
+                    Some("b@x.invalid"),
+                    None,
+                    Some("fp-1"),
+                    t1,
+                    Some(json!({"availableCount": 1, "nextCreditId": "credit-other"})),
+                    None,
+                    win.clone()
+                )]),
+                "none",
+            ),
+            // 9. Fingerprint-only match -> hub.
+            (
+                "fingerprint-only",
+                json!([mk_prov("codex-a", true, None, None, Some("fp-1"), t0, None)]),
+                json!([mk_hub(
+                    "same",
+                    None,
+                    None,
+                    Some("fp-1"),
+                    t1,
+                    Some(json!({"availableCount": 1, "nextCreditId": "credit-fp"})),
+                    None,
+                    win.clone()
+                )]),
+                "hub:same:credit-fp",
+            ),
+            // 10. Disabled provider's workspace is ignored (kills Z10).
+            (
+                "disabled-provider-workspace-ignored",
+                json!([
+                    mk_prov("codex-a", true, Some("a@x.invalid"), None, None, t0, None),
+                    mk_prov(
+                        "codex-off",
+                        false,
+                        Some("a@x.invalid"),
+                        Some("ws-9"),
+                        None,
+                        t0,
+                        None
+                    ),
+                ]),
+                json!([mk_hub(
+                    "team",
+                    Some("a@x.invalid"),
+                    Some("ws-team"),
+                    None,
+                    t1,
+                    Some(json!({"availableCount": 1, "nextCreditId": "credit-team"})),
+                    None,
+                    win.clone()
+                )]),
+                "hub:team:credit-team",
+            ),
+            // 11. Sibling instance of same account is newer and spent -> none.
+            (
+                "sibling-instance-spent-newer",
+                json!([
+                    mk_prov(
+                        "codex-a",
+                        true,
+                        Some("a@x.invalid"),
+                        None,
+                        None,
+                        t0,
+                        Some(json!({"availableCount": 1, "nextCreditId": "native-next"}))
+                    ),
+                    mk_prov(
+                        "codex-b",
+                        true,
+                        Some("a@x.invalid"),
+                        None,
+                        None,
+                        t2,
+                        Some(json!({"availableCount": 0}))
+                    ),
+                ]),
+                json!([mk_hub(
+                    "h1",
+                    Some("a@x.invalid"),
+                    None,
+                    None,
+                    t1,
+                    Some(json!({"availableCount": 1, "nextCreditId": "credit-stale"})),
+                    None,
+                    win.clone()
+                )]),
+                "none",
+            ),
+            // 12. Two usable hub credit reports: newest checkedAt wins (kills Z12).
+            (
+                "hub-newest-credit-wins",
+                json!([mk_prov(
+                    "codex-a",
+                    true,
+                    Some("a@x.invalid"),
+                    None,
+                    None,
+                    t0,
+                    None
+                )]),
+                json!([
+                    mk_hub(
+                        "h-old",
+                        Some("a@x.invalid"),
+                        None,
+                        None,
+                        t0,
+                        Some(json!({"availableCount": 1, "nextCreditId": "credit-old"})),
+                        None,
+                        win.clone()
+                    ),
+                    mk_hub(
+                        "h-new",
+                        Some("a@x.invalid"),
+                        None,
+                        None,
+                        t2,
+                        Some(json!({"availableCount": 1, "nextCreditId": "credit-new"})),
+                        None,
+                        win.clone()
+                    ),
+                ]),
+                "hub:h-new:credit-new",
+            ),
+            // 13. Hub report with empty windows has a limitsNotice ("No limits reported.") -> none.
+            (
+                "hub-empty-windows-unusable",
+                json!([mk_prov(
+                    "codex-a",
+                    true,
+                    Some("a@x.invalid"),
+                    None,
+                    None,
+                    t0,
+                    None
+                )]),
+                json!([mk_hub(
+                    "h1",
+                    Some("a@x.invalid"),
+                    None,
+                    None,
+                    t1,
+                    Some(json!({"availableCount": 1, "nextCreditId": "credit-empty"})),
+                    None,
+                    json!([])
+                )]),
+                "none",
+            ),
+            // 14. Newer sibling instance takes over account usage even without a resetCredits block.
+            (
+                "sibling-instance-newer-no-credits",
+                json!([
+                    mk_prov(
+                        "codex-a",
+                        true,
+                        Some("a@x.invalid"),
+                        None,
+                        None,
+                        t0,
+                        Some(json!({"availableCount": 1, "nextCreditId": "native-next"}))
+                    ),
+                    mk_prov("codex-b", true, Some("a@x.invalid"), None, None, t2, None),
+                ]),
+                json!([]),
+                "none",
+            ),
+        ];
+
+        for (name, providers, accounts, expected) in cases {
+            assert_eq!(
+                eval(providers, accounts),
+                expected,
+                "TS parity mismatch for case {name}"
+            );
+        }
     }
 }

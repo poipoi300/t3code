@@ -578,9 +578,6 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
         let session = banner_session.clone();
         let runtime = client.clone();
         Rc::new(move |item: PendingResetCredit| {
-            if recovery_redeeming.get_untracked() {
-                return;
-            }
             recovery_redeeming.set(true);
             recovery_redeem_status.set(None);
             let operation = session.consume_reset_credit(&item.binding, &item.target);

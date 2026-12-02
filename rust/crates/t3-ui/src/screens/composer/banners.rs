@@ -579,83 +579,91 @@ pub fn usage_limit_recovery_banner_item(
         let state = action_state.clone();
         let callbacks = callbacks.clone();
         Rc::new(move || {
-            let mut row = view().app_class(tw("flex flex-wrap items-center gap-1.5"));
-            if state.can_schedule {
-                let on_resume = callbacks.on_toggle_auto_resume.clone();
-                let resumes = state.resumes;
-                let resume_label = if saving.get() {
-                    t("Saving…")
-                } else if resumes {
-                    t("Cancel auto-resume")
-                } else {
-                    t("Resume at reset")
-                };
-                row = row.child(button(
-                    ButtonContent::Label(resume_label),
-                    ButtonVariant::Ghost,
-                    ButtonSize::Xs,
-                    move || saving.get(),
-                    move || on_resume(),
-                ));
-                let on_snooze = callbacks.on_toggle_snooze.clone();
-                let snoozed = state.snoozed;
-                let reset_passed = state.reset_passed;
-                let snooze_label = if saving.get() {
-                    t("Saving…")
-                } else if snoozed {
-                    t("Wake now")
-                } else {
-                    t("Snooze until reset")
-                };
-                row = row.child(button(
-                    ButtonContent::Label(snooze_label),
-                    ButtonVariant::Ghost,
-                    ButtonSize::Xs,
-                    move || saving.get() || (!snoozed && reset_passed),
-                    move || on_snooze(),
-                ));
-            }
-            for choice in state.reset_credits.iter().filter(|c| c.available_count > 0) {
-                let choice = choice.clone();
-                let on_redeem = callbacks.on_redeem_choice.clone();
-                let can_redeem = state.can_redeem_credit;
-                let label = if redeeming.get() {
-                    t("Using…")
-                } else if choice.action_label == "Use" {
-                    t("Use")
-                } else {
-                    t("Use reset")
-                };
-                row = row.child(button(
-                    ButtonContent::Label(label),
-                    ButtonVariant::Outline,
-                    ButtonSize::Xs,
-                    move || redeeming.get() || !can_redeem,
-                    move || on_redeem(choice.clone()),
-                ));
-            }
-            if state.is_chatgpt {
-                if state.is_workspace_limit {
-                    let on_copy = callbacks.on_copy_admin_request.clone();
-                    row = row.child(button(
-                        ButtonContent::Label(t("Copy request for admin")),
-                        ButtonVariant::Ghost,
-                        ButtonSize::Xs,
-                        || false,
-                        move || on_copy(),
-                    ));
-                } else {
-                    let on_open = callbacks.on_open_chatgpt_usage.clone();
-                    row = row.child(button(
-                        ButtonContent::Label(t("Manage usage")),
-                        ButtonVariant::Ghost,
-                        ButtonSize::Xs,
-                        || false,
-                        move || on_open(),
-                    ));
-                }
-            }
-            row.into_element()
+            let state = state.clone();
+            let callbacks = callbacks.clone();
+            crate::screens::settings::shell::region(
+                move || (saving.get(), redeeming.get()),
+                move |(is_saving, is_redeeming)| {
+                    let mut row = view().app_class(tw("flex flex-wrap items-center gap-1.5"));
+                    if state.can_schedule {
+                        let on_resume = callbacks.on_toggle_auto_resume.clone();
+                        let resumes = state.resumes;
+                        let resume_label = if is_saving {
+                            t("Saving…")
+                        } else if resumes {
+                            t("Cancel auto-resume")
+                        } else {
+                            t("Resume at reset")
+                        };
+                        row = row.child(button(
+                            ButtonContent::Label(resume_label),
+                            ButtonVariant::Ghost,
+                            ButtonSize::Xs,
+                            move || saving.get(),
+                            move || on_resume(),
+                        ));
+                        let on_snooze = callbacks.on_toggle_snooze.clone();
+                        let snoozed = state.snoozed;
+                        let reset_passed = state.reset_passed;
+                        let snooze_label = if is_saving {
+                            t("Saving…")
+                        } else if snoozed {
+                            t("Wake now")
+                        } else {
+                            t("Snooze until reset")
+                        };
+                        row = row.child(button(
+                            ButtonContent::Label(snooze_label),
+                            ButtonVariant::Ghost,
+                            ButtonSize::Xs,
+                            move || saving.get() || (!snoozed && reset_passed),
+                            move || on_snooze(),
+                        ));
+                    }
+                    for choice in state.reset_credits.iter().filter(|c| c.available_count > 0) {
+                        let choice = choice.clone();
+                        let on_redeem = callbacks.on_redeem_choice.clone();
+                        let can_redeem = state.can_redeem_credit;
+                        let label = if is_redeeming {
+                            t("Using…")
+                        } else if choice.action_label == "Use" {
+                            t("Use")
+                        } else {
+                            t("Use reset")
+                        };
+                        row = row.child(button(
+                            ButtonContent::Label(label),
+                            ButtonVariant::Outline,
+                            ButtonSize::Xs,
+                            move || redeeming.get() || !can_redeem,
+                            move || on_redeem(choice.clone()),
+                        ));
+                    }
+                    if state.is_chatgpt {
+                        if state.is_workspace_limit {
+                            let on_copy = callbacks.on_copy_admin_request.clone();
+                            row = row.child(button(
+                                ButtonContent::Label(t("Copy request for admin")),
+                                ButtonVariant::Ghost,
+                                ButtonSize::Xs,
+                                || false,
+                                move || on_copy(),
+                            ));
+                        } else {
+                            let on_open = callbacks.on_open_chatgpt_usage.clone();
+                            row = row.child(button(
+                                ButtonContent::Label(t("Manage usage")),
+                                ButtonVariant::Ghost,
+                                ButtonSize::Xs,
+                                || false,
+                                move || on_open(),
+                            ));
+                        }
+                    }
+                    row.into_element()
+                },
+            )
+            .into_element()
         }) as Node
     });
     let children: Option<Node> = redeem_status.map(|(is_error, message)| {

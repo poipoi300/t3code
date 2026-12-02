@@ -550,9 +550,6 @@ pub fn screen_for<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> A
     let on_confirm_redeem: Rc<dyn Fn(PendingResetCredit)> = {
         let runtime = client.clone();
         Rc::new(move |item: PendingResetCredit| {
-            if redeem_busy.get_untracked() {
-                return;
-            }
             let member_key = pending_member.get_untracked().unwrap_or_default();
             let still_selected = page.metric.get_untracked() == "limits"
                 && selected
