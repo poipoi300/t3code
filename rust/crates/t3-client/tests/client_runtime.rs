@@ -216,23 +216,35 @@ fn a_query_shares_one_driver_across_leases_and_stops_with_the_last() {
 fn a_mounted_unary_query_clears_its_error_on_disconnect() {
     let mut harness = Harness::new(ENV);
     let client = paired(&mut harness);
+    let query = client.turn_diff(&key("t1"), 0, 2, false);
+    harness.settle();
+    let resource = query.resource();
+    let last_good_value = resource
+        .snapshot()
+        .value
+        .expect("the first query succeeded");
+    assert_eq!(last_good_value.diff, "diff --git a/x b/x");
+
     harness.server().state.borrow_mut().rpc_script.insert(
         "orchestration.getTurnDiff".into(),
         [Err(serde_json::json!({"message":"Fixture query failed."}))].into(),
     );
-    let query = client.turn_diff(&key("t1"), 0, 2, false);
+    resource.invalidate();
     harness.settle();
     assert!(
-        query.resource().snapshot().error.is_some(),
+        resource.snapshot().error.is_some(),
         "the server refused the query"
     );
 
     harness.server().hang_up();
     harness.settle();
     assert_ne!(client.environments()[0].state.phase, Phase::Connected);
-    let disconnected = query.resource().snapshot();
+    let disconnected = resource.snapshot();
     assert!(disconnected.error.is_none());
-    assert!(disconnected.value.is_none());
+    assert_eq!(
+        disconnected.value.as_deref(),
+        Some(last_good_value.as_ref())
+    );
 }
 
 #[test]
