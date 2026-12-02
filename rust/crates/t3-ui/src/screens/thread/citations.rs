@@ -154,7 +154,7 @@ impl CitationDocument {
         self.add_text(
             block,
             &rendered,
-            supports_citation(document, &rendered).then(|| SelectionLayout::new(document)),
+            SelectionLayout::checked(document, &rendered),
         );
     }
 
@@ -224,16 +224,20 @@ fn supports_citation(document: &Document, rendered: &str) -> bool {
 
 fn supported_blocks(blocks: &[Block]) -> bool {
     !blocks.is_empty()
-        && blocks.iter().all(|block| match block {
-            Block::Paragraph { content } => supported_inlines(content),
-            Block::Heading { content, .. } => !content.is_empty() && supported_inlines(content),
-            // The canonical text trims trailing newlines. The code view copies them.
-            Block::CodeBlock(code) => !code.code.ends_with('\n'),
-            Block::Blockquote { children, .. } => supported_blocks(children),
-            Block::List { items, .. } => {
-                !items.is_empty() && items.iter().all(|item| supported_blocks(&item.children))
-            }
-            _ => false,
+        && blocks.iter().all(|block| {
+            !block.plain_text().is_empty()
+                && match block {
+                    Block::Paragraph { content } | Block::Heading { content, .. } => {
+                        supported_inlines(content)
+                    }
+                    // The canonical text trims trailing newlines. The code view copies them.
+                    Block::CodeBlock(code) => !code.code.ends_with('\n'),
+                    Block::Blockquote { children, .. } => supported_blocks(children),
+                    Block::List { items, .. } => {
+                        items.iter().all(|item| supported_blocks(&item.children))
+                    }
+                    _ => false,
+                }
         })
 }
 
@@ -258,10 +262,13 @@ struct SelectionLayout {
 }
 
 impl SelectionLayout {
-    fn new(document: &Document) -> Self {
+    fn checked(document: &Document, rendered: &str) -> Option<Self> {
+        if !supports_citation(document, rendered) {
+            return None;
+        }
         let mut layout = Self::default();
-        layout.blocks(&document.blocks, 0, 2, 0);
-        layout
+        let end = layout.blocks(&document.blocks, rendered, 0, "\n\n", 0)?;
+        (end == rendered.len()).then_some(layout)
     }
 
     // Code blocks can share a prose cell. Their own renderer does not paint
@@ -274,14 +281,21 @@ impl SelectionLayout {
         .then_some(range)
     }
 
-    fn blocks(&mut self, blocks: &[Block], mut at: usize, separator: usize, depth: usize) {
+    fn blocks(
+        &mut self,
+        blocks: &[Block],
+        source: &str,
+        mut at: usize,
+        separator: &str,
+        depth: usize,
+    ) -> Option<usize> {
         self.adjusted |= blocks.len() > 1;
         for (index, block) in blocks.iter().enumerate() {
             if index > 0 {
+                at = source_end(source, at, separator)?;
                 self.copy.separator('\n');
             }
-            let rendered = block.plain_text();
-            match block {
+            at = match block {
                 Block::List {
                     items,
                     ordered,
@@ -292,13 +306,14 @@ impl SelectionLayout {
                     let mut item_at = at;
                     for (index, item) in items.iter().enumerate() {
                         if index > 0 {
+                            item_at = source_end(source, item_at, "\n")?;
                             self.copy.separator('\n');
                         }
                         if item.checked == Some(true) {
                             self.push_marker("✓".into());
                             self.copy.separator('\t');
                         }
-                        self.blocks(&item.children, item_at, 1, depth + 1);
+                        item_at = self.blocks(&item.children, source, item_at, "\n", depth + 1)?;
                         if item.checked.is_none() {
                             let marker = if *ordered {
                                 format!("{}.", u64::from(*start) + index as u64)
@@ -308,12 +323,8 @@ impl SelectionLayout {
                             self.copy.separator('\t');
                             self.push_marker(marker);
                         }
-                        item_at += item
-                            .children
-                            .iter()
-                            .map(|block| block.plain_text().len() + 1)
-                            .sum::<usize>();
                     }
+                    item_at
                 }
                 Block::Blockquote { children, alert } => {
                     if let Some(alert) = alert {
@@ -327,7 +338,7 @@ impl SelectionLayout {
                         self.push_marker(glyph.into());
                         self.copy.separator('\t');
                     }
-                    self.blocks(children, at, 2, depth);
+                    self.blocks(children, source, at, "\n\n", depth)?
                 }
                 Block::Paragraph { content } | Block::Heading { content, .. }
                     if has_custom_inline(content) =>
@@ -336,22 +347,33 @@ impl SelectionLayout {
                     // The outer NSH text copies its own runs first, skipping attachments.
                     // Child views come after it in native traversal, even inside a line.
                     let mut children = Vec::new();
+                    let outer_start = self.copy.text.len();
                     self.copy.inlines(content, at, &mut children);
+                    // An empty outer text view still contributes a native separator.
+                    if self.copy.text[outer_start..].trim().is_empty() {
+                        return None;
+                    }
                     for (at, text) in children {
                         self.copy.separator('\t');
                         self.copy.push(at, &text);
                     }
+                    source_end(source, at, &block.plain_text())?
                 }
                 Block::CodeBlock(_) => {
-                    if !rendered.is_empty() {
-                        self.code_ranges.push(at..at + rendered.len());
-                    }
+                    let rendered = block.plain_text();
+                    let end = source_end(source, at, &rendered)?;
+                    self.code_ranges.push(at..end);
                     self.copy.push(at, &rendered);
+                    end
                 }
-                _ => self.copy.push(at, &rendered),
-            }
-            at += rendered.len() + separator;
+                _ => {
+                    let rendered = block.plain_text();
+                    self.copy.push(at, &rendered);
+                    source_end(source, at, &rendered)?
+                }
+            };
         }
+        Some(at)
     }
 
     fn push_marker(&mut self, marker: String) {
@@ -413,6 +435,12 @@ impl SelectionLayout {
         let end = offsets[last];
         Some(start..end + rendered[end..].chars().next()?.len_utf8())
     }
+}
+
+// Compare each contribution at its exact byte boundary in Document::plain_text.
+fn source_end(source: &str, start: usize, contribution: &str) -> Option<usize> {
+    source.get(start..)?.strip_prefix(contribution)?;
+    Some(start + contribution.len())
 }
 
 #[derive(Default)]
@@ -522,9 +550,8 @@ fn has_custom_inline(content: &[Inline]) -> bool {
 /// Use the same text as NSH selection and keep formatting around the marked inline fragments.
 pub(super) fn mark_document(document: &mut Document, mark: &CitationMark) -> bool {
     if document.plain_text() != mark.rendered
-        || !supports_citation(document, &mark.rendered)
-        || SelectionLayout::new(document)
-            .highlightable(mark.range.clone())
+        || SelectionLayout::checked(document, &mark.rendered)
+            .and_then(|layout| layout.highlightable(mark.range.clone()))
             .is_none()
     {
         return false;
@@ -828,6 +855,30 @@ mod tests {
             }
         ));
         assert_eq!(source, original);
+    }
+
+    #[test]
+    fn citation_layout_requires_canonical_block_boundaries_and_full_coverage() {
+        let document = Document::new(vec![
+            Block::paragraph(vec![Inline::text(String::from("first"))]),
+            Block::paragraph(vec![Inline::text(String::from("second"))]),
+        ]);
+        assert!(SelectionLayout::checked(&document, &document.plain_text()).is_some());
+        assert!(SelectionLayout::checked(&document, "First\n\nsecond").is_none());
+        assert!(SelectionLayout::checked(&document, "first\t\nsecond").is_none());
+        assert!(SelectionLayout::checked(&document, "first\n\nsecond extra").is_none());
+    }
+
+    #[test]
+    fn citation_filter_declines_blocks_with_empty_canonical_text() {
+        use crate::screens::thread::markdown::base::parse_chat_markdown;
+
+        for source in ["# [](#anchor)", "<pre></pre>", "<ul></ul>", "> [](#anchor)"] {
+            let document = parse_chat_markdown(source, false, true, &Default::default());
+            assert!(!document.blocks.is_empty(), "{source:?}");
+            assert!(document.plain_text().is_empty(), "{source:?}");
+            assert!(!supported_blocks(&document.blocks), "{source:?}");
+        }
     }
 
     #[test]
