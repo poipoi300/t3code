@@ -1539,24 +1539,17 @@ fn unsafe_clone_segment(segment: &str) -> bool {
     })
 }
 pub fn get_clone_destination_path(directory: &str, name: Option<&str>) -> String {
-    let name = name.unwrap_or_default().trim();
+    let name = t3_contracts::wire::trim_js(name.unwrap_or_default());
     if name.is_empty() {
         return directory.into();
     }
-    let windows = crate::workspace::projects::is_windows_drive_path(directory)
-        || directory.starts_with("\\\\")
-        || (!directory.starts_with('/') && directory.contains('\\'));
-    let separator = if windows { '\\' } else { '/' };
-    let name = if windows {
-        name.replace('/', "\\")
+    let base = crate::workspace::project_ops::paths::ensure_browse_directory_path(
+        t3_contracts::wire::trim_js(directory),
+    );
+    if base.ends_with('\\') {
+        format!("{base}{}", name.replace('/', "\\"))
     } else {
-        name.into()
-    };
-    let base = directory.trim();
-    if base.is_empty() || base.ends_with(separator) {
         format!("{base}{name}")
-    } else {
-        format!("{base}{separator}{name}")
     }
 }
 pub fn github_incomplete_owner_repository_message(
@@ -1576,7 +1569,7 @@ pub fn github_incomplete_owner_repository_message(
     .then_some("Enter the full owner/repository name.")
 }
 pub fn normalize_pasted_clone_url(input: &str) -> String {
-    let input = input.trim();
+    let input = t3_contracts::wire::trim_js(input);
     if let Some((owner, repo)) = input.split_once('/')
         && !owner.is_empty()
         && owner.len() <= 39
@@ -1596,26 +1589,69 @@ pub fn normalize_pasted_clone_url(input: &str) -> String {
     }
     if let Ok(mut url) = url::Url::parse(input)
         && matches!(url.scheme(), "http" | "https")
+        && let Some(path) = repository_path_from_page(&url).map(str::to_owned)
     {
-        let path = url.path();
-        let end = if url.host_str() == Some("github.com") || url.host_str() == Some("git.cafe") {
-            let parts: Vec<_> = path.split('/').collect();
-            (parts.len() >= 5 && matches!(parts[3], "tree" | "blob" | "pull" | "issues" | "commit"))
-                .then(|| 1 + parts[1].len() + 1 + parts[2].len())
-        } else if url.host_str() == Some("bitbucket.org") {
-            path.find("/src/")
-        } else {
-            path.find("/-/")
-        };
-        if let Some(end) = end {
-            let path = path[..end].to_owned();
-            url.set_path(&path);
-            url.set_query(None);
-            url.set_fragment(None);
-            return url.into();
-        }
+        url.set_path(&path);
+        url.set_query(None);
+        url.set_fragment(None);
+        return url.into();
     }
     input.into()
+}
+
+// Matches the URL routes and remote recognition order in the TS source-control registry.
+fn repository_path_from_page(url: &url::Url) -> Option<&str> {
+    let host = url.host_str()?;
+    let label = |part| host.split('.').any(|value| value == part);
+    let path = url.path();
+    let parts: Vec<_> = path.strip_prefix('/')?.split('/').collect();
+    let repo_folders = parts.iter().take_while(|part| !part.is_empty()).count();
+    if repo_folders < 2 {
+        return None;
+    }
+    let prefix = |end| &path[..parts[..end].iter().map(|part| part.len() + 1).sum()];
+    let already_clone = path.strip_suffix('/').unwrap_or(path).ends_with(".git");
+    let tree_path = || match parts.as_slice() {
+        [_, _, "tree" | "blob", reference, ..] if !reference.is_empty() => Some(prefix(2)),
+        _ => None,
+    };
+    let forgejo = || {
+        (2..repo_folders).find(|&index| {
+            matches!(&parts[index..], ["src", "branch" | "tag" | "commit", reference, ..] if !reference.is_empty())
+        })
+    };
+    let gitlab = || {
+        (2..repo_folders)
+            .find(|&index| parts[index] == "-" && index + 1 < parts.len())
+            .map(prefix)
+    };
+    if matches!(host, "git.cafe" | "staging.git.cafe") {
+        tree_path()
+    } else if host == "origin.cursor.com" {
+        None
+    } else if host == "codeberg.org" || label("forgejo") || label("gitea") {
+        (!already_clone).then(forgejo).flatten().map(prefix)
+    } else if host == "github.com" || host.ends_with(".ghe.com") || label("github") {
+        tree_path()
+    } else if label("gitlab") {
+        gitlab()
+    } else if host == "dev.azure.com"
+        || host.ends_with(".dev.azure.com")
+        || host.ends_with(".visualstudio.com")
+    {
+        None
+    } else if label("bitbucket") {
+        match parts.as_slice() {
+            [_, _, "src", reference, ..] if !reference.is_empty() => Some(prefix(2)),
+            _ => None,
+        }
+    } else {
+        // A Forgejo-looking path on an unrecognized host is ambiguous.
+        if already_clone || forgejo().is_some() {
+            return None;
+        }
+        gitlab()
+    }
 }
 
 pub fn metadata_commands(
@@ -1709,24 +1745,24 @@ pub fn get_clone_destination_for_picked_folder(
     clone_name: &str,
     case_sensitive: bool,
 ) -> String {
-    let normalized = crate::workspace::projects::normalize_project_path_for_dispatch(picked_path);
-    let leaf = infer_project_title_from_path(&normalized);
+    use crate::workspace::project_ops::paths::{
+        append_browse_path_segment, get_browse_parent_path,
+    };
+
+    let Some(parent) = get_browse_parent_path(picked_path) else {
+        return get_clone_destination_path(picked_path, Some(clone_name));
+    };
+    let leaf = infer_project_title_from_path(picked_path);
+    let selected = append_browse_path_segment(&parent, &leaf);
     let matches = if case_sensitive {
         leaf == clone_name
     } else {
         leaf.to_lowercase() == clone_name.to_lowercase()
     };
     if matches {
-        let windows = crate::workspace::projects::is_windows_drive_path(&normalized)
-            || normalized.starts_with("\\\\");
-        let separator = if windows { '\\' } else { '/' };
-        if normalized.ends_with(separator) {
-            normalized
-        } else {
-            format!("{normalized}{separator}")
-        }
+        selected
     } else {
-        get_clone_destination_path(&normalized, Some(clone_name))
+        get_clone_destination_path(&selected, Some(clone_name))
     }
 }
 pub fn resolve_add_project_path(

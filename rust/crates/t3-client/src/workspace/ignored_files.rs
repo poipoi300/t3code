@@ -36,17 +36,15 @@ pub fn request(
 
 const JS_LINE_TERMINATORS: [char; 4] = ['\r', '\n', '\u{2028}', '\u{2029}'];
 
-pub(crate) fn is_project_relative_copy_path(path: &str) -> bool {
+pub(crate) fn is_project_relative_copy_path(path: &str, windows: bool) -> bool {
     !path.contains(['\\', '\0'])
-        && !path
-            .as_bytes()
-            .get(..2)
-            .is_some_and(|prefix| prefix[0].is_ascii_alphabetic() && prefix[1] == b':')
+        && !matches!(path.as_bytes(), [drive, b':', rest @ ..]
+            if drive.is_ascii_alphabetic() && (windows || rest.starts_with(b"/")))
         && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
 pub fn is_default_copied_file(path: &str) -> bool {
-    if !is_project_relative_copy_path(path) {
+    if !is_project_relative_copy_path(path, false) {
         return false;
     }
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -56,18 +54,29 @@ pub fn is_default_copied_file(path: &str) -> bool {
             .is_some_and(|suffix| !suffix.is_empty() && !suffix.contains(JS_LINE_TERMINATORS))
 }
 
-pub(crate) fn is_copyable(file: &ProjectIgnoredFile) -> bool {
-    file.byte_length <= COPYABLE_FILE_MAX_BYTES && is_project_relative_copy_path(&file.path.0)
+pub(crate) fn is_copyable(file: &ProjectIgnoredFile, windows: bool) -> bool {
+    file.byte_length <= COPYABLE_FILE_MAX_BYTES
+        && is_project_relative_copy_path(&file.path.0, windows)
 }
 
 #[derive(Default)]
-pub struct FileSelection(Vec<ProjectIgnoredFile>);
+pub struct FileSelection {
+    files: Vec<ProjectIgnoredFile>,
+    windows: bool,
+}
 impl FileSelection {
-    pub fn files(&self) -> &[ProjectIgnoredFile] {
-        &self.0
+    pub fn new(windows: bool) -> Self {
+        Self {
+            windows,
+            ..Self::default()
+        }
     }
-    pub fn defaults(files: &[ProjectIgnoredFile]) -> Self {
-        let mut selected = Self::default();
+
+    pub fn files(&self) -> &[ProjectIgnoredFile] {
+        &self.files
+    }
+    pub fn defaults(files: &[ProjectIgnoredFile], windows: bool) -> Self {
+        let mut selected = Self::new(windows);
         for file in files
             .iter()
             .filter(|file| is_default_copied_file(&file.path.0))
@@ -77,33 +86,33 @@ impl FileSelection {
         selected
     }
     pub fn bytes(&self) -> u64 {
-        self.0.iter().map(|file| file.byte_length).sum()
+        self.files.iter().map(|file| file.byte_length).sum()
     }
     pub fn contains(&self, path: &str) -> bool {
-        self.0.iter().any(|file| file.path.0 == path)
+        self.files.iter().any(|file| file.path.0 == path)
     }
     pub fn select(&mut self, file: &ProjectIgnoredFile, checked: bool) {
         if !checked {
-            self.0.retain(|selected| selected.path != file.path);
+            self.files.retain(|selected| selected.path != file.path);
             return;
         }
-        if self.0.len() >= COPIED_FILES_MAX_COUNT || !is_copyable(file) {
+        if self.files.len() >= COPIED_FILES_MAX_COUNT || !is_copyable(file, self.windows) {
             return;
         }
         if let Some(selected) = self
-            .0
+            .files
             .iter_mut()
             .find(|selected| selected.path == file.path)
         {
             *selected = file.clone();
         } else {
-            self.0.push(file.clone());
+            self.files.push(file.clone());
         }
     }
     pub fn toggle_shown(&mut self, files: &[ProjectIgnoredFile]) {
         let copyable = files
             .iter()
-            .filter(|file| is_copyable(file))
+            .filter(|file| is_copyable(file, self.windows))
             .collect::<Vec<_>>();
         let all = copyable.iter().all(|file| self.contains(&file.path.0));
         for file in copyable {
@@ -169,8 +178,24 @@ mod tests {
     }
 
     #[test]
+    fn posix_ignored_selection_accepts_literal_colons_and_rejects_absolute_drive_paths() {
+        let mut selected =
+            FileSelection::defaults(&[file("x:y/.env", 1), file("X:/outside/.env", 1)], false);
+        selected.select(&file("a:b", 1), true);
+        assert!(selected.contains("x:y/.env"));
+        assert!(selected.contains("a:b"));
+        assert!(!selected.contains("X:/outside/.env"));
+    }
+
+    #[test]
     fn defaults_match_env_names_and_reject_paths_outside_the_project() {
-        for path in [".env", "nested/.env.local", "nested/.dev.vars", ".envrc"] {
+        for path in [
+            ".env",
+            "nested/.env.local",
+            "nested/.dev.vars",
+            ".envrc",
+            "x:y/.env",
+        ] {
             assert!(is_default_copied_file(path), "{path:?}");
         }
         for path in [

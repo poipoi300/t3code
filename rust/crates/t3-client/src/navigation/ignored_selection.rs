@@ -52,14 +52,14 @@ struct State {
     generation: Option<Generation>,
 }
 impl State {
-    fn selection(&self) -> FileSelection {
-        let mut result = FileSelection::default();
+    fn selection(&self, windows: bool) -> FileSelection {
+        let mut result = FileSelection::new(windows);
         if let Some(selected) = &self.selected {
             for file in selected.files() {
                 result.select(file, true);
             }
         } else if let Some(all) = self.results.get("") {
-            return FileSelection::defaults(&all.files);
+            return FileSelection::defaults(&all.files, windows);
         }
         result
     }
@@ -141,6 +141,19 @@ impl<P: Platform + Clone + 'static> IgnoredFilesSession<P> {
             .and_then(|request| request.query.map(|query| query.0))
             .unwrap_or_default()
     }
+    pub(super) fn uses_windows_paths(&self) -> bool {
+        self.runtime
+            .store()
+            .snapshot()
+            .environments
+            .get(&self.project.environment)
+            .and_then(|state| state.config.as_ref())
+            .is_some_and(|config| {
+                config.environment.platform.os
+                    == t3_contracts::environment::ExecutionEnvironmentPlatformOs::Windows
+            })
+    }
+
     pub fn snapshot(&self) -> Rc<View> {
         let access = self
             .runtime
@@ -160,7 +173,8 @@ impl<P: Platform + Clone + 'static> IgnoredFilesSession<P> {
         let state = self.state.borrow();
         let result = state.results.get(&key);
         let all = state.results.get("");
-        let selected = state.selection();
+        let windows = self.uses_windows_paths();
+        let selected = state.selection(windows);
         let limited = selected.files().len() >= COPIED_FILES_MAX_COUNT;
         let files = result.map_or(&[][..], |result| result.files.as_slice());
         let error = state
@@ -186,7 +200,7 @@ impl<P: Platform + Clone + 'static> IgnoredFilesSession<P> {
             truncated: result.is_some_and(|r| r.truncated),
             all_shown_selected: files
                 .iter()
-                .filter(|file| crate::workspace::ignored_files::is_copyable(file))
+                .filter(|file| ignored_files::is_copyable(file, windows))
                 .all(|file| selected.contains(&file.path.0)),
             selected_count: selected.files().len(),
             total_count: all.map_or(0, |r| r.files.len()),
@@ -198,12 +212,13 @@ impl<P: Platform + Clone + 'static> IgnoredFilesSession<P> {
                 .map(|file| Choice {
                     file: file.clone(),
                     selected: selected.contains(&file.path.0),
-                    disabled: !crate::workspace::ignored_files::is_copyable(file)
+                    disabled: !ignored_files::is_copyable(file, windows)
                         || limited && !selected.contains(&file.path.0),
                     size: format_bytes(file.byte_length),
                     too_large: file.byte_length > COPYABLE_FILE_MAX_BYTES,
-                    invalid_path: !crate::workspace::ignored_files::is_project_relative_copy_path(
+                    invalid_path: !ignored_files::is_project_relative_copy_path(
                         &file.path.0,
+                        windows,
                     ),
                 })
                 .collect(),
@@ -220,7 +235,11 @@ impl<P: Platform + Clone + 'static> IgnoredFilesSession<P> {
             && !state.errors.contains_key("")
     }
     pub fn selected(&self) -> Vec<ProjectIgnoredFile> {
-        self.state.borrow().selection().files().to_vec()
+        self.state
+            .borrow()
+            .selection(self.uses_windows_paths())
+            .files()
+            .to_vec()
     }
     pub fn toggle_file(&self, path: &str, checked: bool) -> Result<(), ClientError> {
         let view = self.snapshot();
@@ -231,7 +250,7 @@ impl<P: Platform + Clone + 'static> IgnoredFilesSession<P> {
             .filter(|file| !file.disabled || !checked)
             .ok_or(ClientError::Cancelled)?;
         let mut state = self.state.borrow_mut();
-        let mut selected = state.selection();
+        let mut selected = state.selection(self.uses_windows_paths());
         selected.select(&choice.file, checked);
         state.selected = Some(selected);
         drop(state);
@@ -247,7 +266,7 @@ impl<P: Platform + Clone + 'static> IgnoredFilesSession<P> {
             .ok_or(ClientError::Cancelled)?
             .files
             .clone();
-        let mut selected = state.selection();
+        let mut selected = state.selection(self.uses_windows_paths());
         selected.toggle_shown(&files);
         state.selected = Some(selected);
         drop(state);

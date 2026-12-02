@@ -32,7 +32,7 @@ const PROVIDERS: &[(&str, &str, &str)] = &[
     ("cursor-origin", "Cursor Origin", "owner/repo"),
     ("gitlab", "GitLab", "group/project"),
     ("gitcafe", "GitCafe", "owner/repo"),
-    ("forgejo", "Forgejo", "owner/repo"),
+    ("forgejo", "Forgejo / Gitea", "owner/repo"),
     ("bitbucket", "Bitbucket", "workspace/repository"),
     ("azure-devops", "Azure DevOps", "project/repository"),
 ];
@@ -67,6 +67,31 @@ fn source_control_rejection(result: RpcCallError) -> ClientError {
         };
     }
     project_write_error(result)
+}
+
+enum SubmitError {
+    Action(ClientError),
+    OpenExisting(ClientError),
+}
+
+impl SubmitError {
+    fn into_client_error(self) -> ClientError {
+        match self {
+            Self::Action(error) | Self::OpenExisting(error) => error,
+        }
+    }
+}
+
+impl From<ClientError> for SubmitError {
+    fn from(error: ClientError) -> Self {
+        Self::Action(error)
+    }
+}
+
+impl From<serde_json::Error> for SubmitError {
+    fn from(error: serde_json::Error) -> Self {
+        ClientError::from(error).into()
+    }
 }
 
 #[derive(Debug)]
@@ -109,6 +134,20 @@ impl SubmitFailure {
             (Step::LocalFolder, error) => (Some("Failed to add project"), error),
             (Step::CloneDestination, error) => (Some("Clone failed"), error),
             (_, error) => (None, error),
+        };
+        let error = match (step, error) {
+            (Step::LocalFolder | Step::CloneDestination, ClientError::InvalidPayload(message)) => {
+                ClientError::InvalidPayload(match message.as_str() {
+                    "Relative paths require an active project in this environment." => {
+                        "Relative paths require an active project.".into()
+                    }
+                    "Windows-style paths are only supported on Windows environments." => {
+                        "Windows-style paths are only supported on Windows.".into()
+                    }
+                    _ => message,
+                })
+            }
+            (_, error) => error,
         };
         Self { title, error }
     }
@@ -495,13 +534,15 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
         )
         .boxed_local()
     }
-    fn endpoint(&self, environment: &EnvironmentId) -> Result<SessionEndpoint, ClientError> {
-        if !self
-            .runtime
+    fn environment_is_connected(&self, environment: &EnvironmentId) -> bool {
+        self.runtime
             .environments()
             .iter()
-            .any(|e| &e.id == environment && e.state.phase == Phase::Connected)
-        {
+            .any(|entry| &entry.id == environment && entry.state.phase == Phase::Connected)
+    }
+
+    fn endpoint(&self, environment: &EnvironmentId) -> Result<SessionEndpoint, ClientError> {
+        if !self.environment_is_connected(environment) {
             return Err(ClientError::Disconnected);
         }
         self.runtime
@@ -860,7 +901,7 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                     .then_with(|| a.0.cmp(b.0))
             });
             let settings = serde_json::to_value(&config.settings).unwrap_or_default();
-            for (kind, label, _) in providers {
+            for (kind, label, hint) in providers {
                 let offered = settings["offeredSourceControlProviders"]
                     .get(kind)
                     .and_then(Value::as_bool)
@@ -873,7 +914,7 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                 let mut item = Self::item(
                     format!("source:{kind}"),
                     Label::Key(format!("{label} repository")),
-                    ready.hint.map(Label::Content),
+                    Some(Label::Key(format!("Clone {label} {hint}"))),
                     Glyph::Repository,
                     !ready.ready || !connected,
                 );
@@ -1260,7 +1301,9 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
         Ok(Busy(self.state.clone()))
     }
     pub async fn submit(&self, revision: u64) -> Result<Option<Destination>, ClientError> {
-        self.run_submit(revision, None, true).await
+        self.run_submit(revision, None, true)
+            .await
+            .map_err(SubmitError::into_client_error)
     }
 
     pub async fn submit_for_palette(
@@ -1278,18 +1321,25 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
         let draft = self.state.draft.borrow().clone();
         self.run_submit(revision, path, false)
             .await
-            .map_err(|error| {
-                let entry = self
-                    .runtime
-                    .environments()
-                    .into_iter()
-                    .find(|entry| Some(&entry.id) == draft.environment.as_ref());
-                SubmitFailure::for_step(
-                    draft.step,
-                    error,
-                    entry.as_ref().map(|entry| entry.label.as_str()),
-                )
-            })
+            .map_err(|error| self.palette_failure(&draft, error))
+    }
+
+    fn palette_failure(&self, draft: &Draft, error: SubmitError) -> SubmitFailure {
+        let entry = self
+            .runtime
+            .environments()
+            .into_iter()
+            .find(|entry| Some(&entry.id) == draft.environment.as_ref());
+        let opening_existing = matches!(error, SubmitError::OpenExisting(_));
+        let mut failure = SubmitFailure::for_step(
+            draft.step,
+            error.into_client_error(),
+            entry.as_ref().map(|entry| entry.label.as_str()),
+        );
+        if opening_existing && failure.title.is_some() {
+            failure.title = Some("Failed to open project");
+        }
+        failure
     }
 
     async fn run_submit(
@@ -1297,12 +1347,12 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
         revision: u64,
         path: Option<String>,
         inline: bool,
-    ) -> Result<Option<Destination>, ClientError> {
+    ) -> Result<Option<Destination>, SubmitError> {
         let _busy = self.begin(revision)?;
         let flow = self.state.flow.get();
-        let result = self.submit_inner(flow, path).await;
+        let result = self.submit_inner(flow, path, inline).await;
         if inline
-            && let Err(error) = &result
+            && let Err(SubmitError::Action(error) | SubmitError::OpenExisting(error)) = &result
             && self.state.flow.get() == flow
         {
             *self.state.errors.borrow_mut() = Some(error.to_string());
@@ -1314,14 +1364,22 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
         &self,
         flow: u64,
         path: Option<String>,
-    ) -> Result<Option<Destination>, ClientError> {
+        inline: bool,
+    ) -> Result<Option<Destination>, SubmitError> {
         let mut draft = self.state.draft.borrow().clone();
         if let Some(path) = path {
             draft.query = path;
         }
         let environment = draft.environment.clone().ok_or(ClientError::Cancelled)?;
-        if self.state.selected_session.borrow().is_none() && self.endpoint(&environment).is_err() {
-            return Err(ClientError::Disconnected);
+        let palette_checks_availability = !inline
+            && matches!(
+                draft.step,
+                Step::LocalFolder | Step::Repository | Step::CloneDestination
+            );
+        if (palette_checks_availability || self.state.selected_session.borrow().is_none())
+            && !self.environment_is_connected(&environment)
+        {
+            return Err(ClientError::Disconnected.into());
         }
         let endpoint = self.selected_endpoint(&environment)?;
         match draft.step {
@@ -1330,7 +1388,7 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                     &draft.source,
                     draft.query.trim(),
                 ) {
-                    return Err(ClientError::InvalidPayload(message.into()));
+                    return Err(ClientError::InvalidPayload(message.into()).into());
                 }
                 let config = self.config(&environment)?;
                 let (remote, name) = if draft.source == "url" {
@@ -1399,7 +1457,11 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                 )
                 .cloned()
                 {
-                    return self.open_existing_project(existing).await.map(Some);
+                    return self
+                        .open_existing_project(existing)
+                        .await
+                        .map(Some)
+                        .map_err(SubmitError::OpenExisting);
                 }
                 let id = ProjectId(operations::allocate_command_id(&self.platform, None)?.0);
                 let changes = self.runtime.store().subscribe();
@@ -1412,7 +1474,8 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                 if !endpoint.available::<WsProjectsMutateRpc>(&command) {
                     return Err(ClientError::PermissionDenied {
                         method: "projects.mutate".into(),
-                    });
+                    }
+                    .into());
                 }
                 self.projects
                     .mutate(environment.clone(), &endpoint, command)
@@ -1423,7 +1486,10 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                     project: id,
                 };
                 self.wait_project(&key, generation, changes, 10_000).await?;
-                self.open_draft(key).await.map(Some)
+                self.open_draft(key)
+                    .await
+                    .map(Some)
+                    .map_err(SubmitError::from)
             }
             Step::NewProject => {
                 let publish = self
@@ -1502,7 +1568,8 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                 {
                     return Err(ClientError::PermissionDenied {
                         method: "projectClone.start".into(),
-                    });
+                    }
+                    .into());
                 }
                 let path = self.path(&environment, &draft.query)?;
                 let remote = draft.remote.ok_or(ClientError::Cancelled)?;
@@ -1523,7 +1590,11 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                 })
                 .cloned()
                 {
-                    return self.open_existing_project(existing).await.map(Some);
+                    return self
+                        .open_existing_project(existing)
+                        .await
+                        .map(Some)
+                        .map_err(SubmitError::OpenExisting);
                 }
                 let id = ProjectId(operations::allocate_command_id(&self.platform, None)?.0);
                 let input = serde_json::from_value(
@@ -1574,7 +1645,7 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                 );
                 Ok(None)
             }
-            _ => Err(ClientError::Cancelled),
+            _ => Err(ClientError::Cancelled.into()),
         }
     }
     async fn open_draft(&self, key: ProjectKey) -> Result<Destination, ClientError> {
@@ -1723,6 +1794,9 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                 .environment
                 .as_ref()
                 .ok_or(ClientError::SessionChanged)?;
+            if !self.environment_is_connected(environment) {
+                return Err(ClientError::Disconnected);
+            }
             self.selected_endpoint(environment)?;
             if !self.is_local_picker_environment(environment) {
                 return Err(ClientError::SessionChanged);
@@ -1746,7 +1820,7 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                 case_sensitive,
             ))
         })();
-        let picked = picked.map_err(|error| SubmitFailure::for_step(draft.step, error, None))?;
+        let picked = picked.map_err(|error| self.palette_failure(&draft, error.into()))?;
         self.submit_palette_path(revision, Some(picked)).await
     }
 }
@@ -1909,8 +1983,18 @@ mod tests {
         let server = FakeEnvironment::new("palette-fixture", spawn.clone());
         server.set_label("Palette fixture");
         server.set_permissions(scopes);
+        server.edit_config(|config| {
+            config["environment"]["platform"]["os"] = json!("linux");
+            config["settings"]["offeredSourceControlProviders"] =
+                json!({"github":true,"forgejo":true});
+        });
         server.register("projectClone.start", CallKind::Unary);
         server.register("projects.mutate", CallKind::Unary);
+        server.register("projects.readFile", CallKind::Unary);
+        server.edit_config(|config| {
+            config["settings"]["defaultThreadEnvMode"] = Value::Null;
+        });
+        server.set_shell(crate::testing::environment::shell(&[]));
         let client = ClientRuntime::new(
             server.platform(),
             crate::ClientStore::default(),
@@ -1933,6 +2017,170 @@ mod tests {
             ..Draft::default()
         };
         (pool, server, session)
+    }
+
+    const TS_PALETTE: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../apps/web/src/components/CommandPalette.tsx"
+    ));
+
+    const SCOPES: &[&str] = &[
+        "orchestration:read",
+        "orchestration:operate",
+        "source-control:write",
+        "filesystem:read",
+    ];
+
+    #[test]
+    fn palette_path_toasts_use_the_short_typescript_validation_bodies() {
+        for (step, title) in [
+            (Step::LocalFolder, "Failed to add project"),
+            (Step::CloneDestination, "Clone failed"),
+        ] {
+            for (path, message) in [
+                ("./relative", "Relative paths require an active project."),
+                (
+                    r"C:\repo",
+                    "Windows-style paths are only supported on Windows.",
+                ),
+            ] {
+                assert!(TS_PALETTE.contains(&format!("title: {title:?}")));
+                assert!(TS_PALETTE.contains(&format!("description: {message:?}")));
+                let (mut pool, server, session) = submission_fixture(SCOPES, step);
+                session.state.draft.borrow_mut().query = path.into();
+                let failure = pool.run_until(session.submit_for_palette(0)).unwrap_err();
+                assert_eq!(failure.title, Some(title), "{path}");
+                assert!(
+                    matches!(failure.error, ClientError::InvalidPayload(body) if body == message),
+                    "{path}"
+                );
+                assert!(server.calls("projects.mutate").is_empty());
+                assert!(server.calls("projectClone.start").is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn bound_disconnected_environment_uses_the_palette_toast_before_any_write() {
+        for step in [Step::LocalFolder, Step::CloneDestination] {
+            let (mut pool, server, session) = submission_fixture(SCOPES, step);
+            server.disconnect_sockets();
+            pool.run_until_stalled();
+            let failure = pool.run_until(session.submit_for_palette(0)).unwrap_err();
+            assert_eq!(failure.title, Some("Environment unavailable"), "{step:?}");
+            assert!(
+                matches!(failure.error, ClientError::InvalidPayload(body) if body == "Palette fixture is not connected.")
+            );
+            assert!(server.calls("projects.mutate").is_empty());
+            assert!(server.calls("projectClone.start").is_empty());
+        }
+    }
+
+    #[test]
+    fn picking_a_folder_after_disconnect_uses_the_same_palette_toast() {
+        for step in [Step::LocalFolder, Step::CloneDestination] {
+            let (mut pool, server, session) = submission_fixture(SCOPES, step);
+            let environment = session.state.draft.borrow().environment.clone().unwrap();
+            session.runtime.supply_test_primary_route(&environment);
+            server.disconnect_sockets();
+            pool.run_until_stalled();
+            let failure = pool
+                .run_until(session.submit_picked_folder(0, "/tmp/picked".into()))
+                .unwrap_err();
+            assert_eq!(failure.title, Some("Environment unavailable"));
+            assert!(
+                matches!(failure.error, ClientError::InvalidPayload(body) if body == "Palette fixture is not connected.")
+            );
+            assert!(server.calls("projects.mutate").is_empty());
+            assert!(server.calls("projectClone.start").is_empty());
+        }
+    }
+
+    #[test]
+    fn reconnected_environment_refuses_submission_from_the_previous_session() {
+        let (mut pool, server, session) = submission_fixture(SCOPES, Step::CloneDestination);
+        let environment = session.state.draft.borrow().environment.clone().unwrap();
+        server.disconnect_sockets();
+        pool.run_until_stalled();
+        pool.run_until(session.runtime.reconnect(&environment))
+            .unwrap();
+        pool.run_until_stalled();
+        assert!(session.endpoint(&environment).is_ok());
+        for path in ["./relative", "/tmp/s04"] {
+            session.state.draft.borrow_mut().query = path.into();
+            let failure = pool.run_until(session.submit_for_palette(0)).unwrap_err();
+            assert!(failure.title.is_none(), "{path}");
+            assert!(
+                matches!(failure.error, ClientError::SessionChanged),
+                "{path}"
+            );
+        }
+        assert!(server.calls("projectClone.start").is_empty());
+    }
+
+    #[test]
+    fn opening_an_already_added_folder_has_its_own_toast_title() {
+        let (mut pool, server, session) = submission_fixture(SCOPES, Step::LocalFolder);
+        let environment = session.state.draft.borrow().environment.clone().unwrap();
+        let generation = session.generation(&environment).unwrap();
+        let store = session.runtime.store();
+        let erase_existing = || {
+            store.update_shell(&environment, generation, |shell| {
+                Rc::make_mut(shell.snapshot.as_mut().unwrap())
+                    .projects
+                    .clear();
+                true
+            })
+        };
+        let remove_during_open = server.defer_reply("projects.readFile");
+        session.state.draft.borrow_mut().query = "/workspace/project".into();
+        let mut run = Box::pin(session.submit_for_palette(0));
+        pool.run_until_stalled();
+        assert!(run.as_mut().now_or_never().is_none());
+        pool.run_until_stalled();
+        assert_eq!(server.calls("projects.readFile").len(), 1);
+        erase_existing();
+        remove_during_open
+            .send(Err(
+                json!({"_tag":"ProjectReadFileError","message":"Fixture read was refused."}),
+            ))
+            .unwrap();
+        let failure = pool.run_until(run).unwrap_err();
+        assert!(TS_PALETTE.contains(r#"title: "Failed to open project""#));
+        assert_eq!(failure.title, Some("Failed to open project"));
+        assert!(
+            matches!(failure.error, ClientError::InvalidPayload(body) if body == "The project is no longer available.")
+        );
+        assert!(server.calls("projects.mutate").is_empty());
+    }
+
+    #[test]
+    fn source_rows_show_the_typescript_description_even_before_provider_setup() {
+        let (mut pool, _, session) = submission_fixture(SCOPES, Step::Sources);
+        session.state.draft.borrow_mut().query.clear();
+        let view = pool.run_until(session.resolve_io(false));
+        for (id, title, description) in [
+            (
+                "source:github",
+                "GitHub repository",
+                "Clone GitHub owner/repo",
+            ),
+            (
+                "source:forgejo",
+                "Forgejo / Gitea repository",
+                "Clone Forgejo / Gitea owner/repo",
+            ),
+        ] {
+            let item = view
+                .groups
+                .iter()
+                .flat_map(|group| &group.items)
+                .find(|item| item.id == id)
+                .unwrap();
+            assert_eq!(item.title, Label::key(title));
+            assert_eq!(item.description, Some(Label::key(description)));
+            assert!(item.disabled && item.setup_required);
+        }
     }
 
     #[test]
@@ -1982,19 +2230,27 @@ mod tests {
             .ancestors()
             .nth(3)
             .unwrap();
-        for (kind, label, _) in PROVIDERS {
+        for kind in [
+            "github",
+            "cursor-origin",
+            "gitlab",
+            "gitcafe",
+            "forgejo",
+            "bitbucket",
+            "azure-devops",
+        ] {
             let definition = std::fs::read_to_string(repository_root.join(format!(
                 "packages/source-control-{kind}/src/shared/definition.ts"
             )))
             .unwrap();
-            let hint = definition
-                .lines()
-                .find_map(|line| {
-                    line.trim_start()
-                        .strip_prefix("repositoryPathHint: \"")?
-                        .strip_suffix("\",")
-                })
-                .expect("TypeScript repository hint");
+            let field = |prefix| {
+                definition
+                    .lines()
+                    .find_map(|line| line.trim_start().strip_prefix(prefix)?.strip_suffix("\","))
+                    .unwrap()
+            };
+            let label = field("pickerLabel: \"");
+            let hint = field("repositoryPathHint: \"");
             assert_eq!(
                 repository_placeholder(kind),
                 Label::key(&format!("Enter {label} repository ({hint})"))
@@ -2012,6 +2268,26 @@ mod tests {
         let denied = || ClientError::PermissionDenied {
             method: "test".into(),
         };
+        for message in [
+            "This connection cannot add projects.",
+            "This connection needs permission to write source control and add projects.",
+            "An error occurred.",
+        ] {
+            assert!(TS_PALETTE.contains(&format!("{message:?}")));
+        }
+        assert!(
+            TS_PALETTE.contains(
+                r#"${environment?.label ?? "The selected environment"} is not connected."#
+            )
+        );
+        let incomplete = "Enter the full owner/repository name.";
+        let ts_operations = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../packages/client-runtime/src/operations/projects.ts"
+        ));
+        assert!(ts_operations.contains(&format!(
+            "INCOMPLETE_GITHUB_OWNER_REPOSITORY_MESSAGE = {incomplete:?}"
+        )));
         let cases = [
             (
                 Repository,
@@ -2021,9 +2297,13 @@ mod tests {
             ),
             (
                 Repository,
-                ClientError::InvalidPayload("Complete the name.".into()),
+                ClientError::InvalidPayload(
+                    operations::github_incomplete_owner_repository_message("github", "owner/")
+                        .unwrap()
+                        .into(),
+                ),
                 "Repository name incomplete",
-                "Complete the name.",
+                incomplete,
             ),
             (
                 LocalFolder,
@@ -2057,6 +2337,7 @@ mod tests {
             ),
         ];
         for (step, error, title, message) in cases {
+            assert!(TS_PALETTE.contains(&format!("title: {title:?}")));
             let failure = SubmitFailure::for_step(step, error, Some("Fixture host"));
             assert_eq!(failure.title, Some(title));
             match failure.error {

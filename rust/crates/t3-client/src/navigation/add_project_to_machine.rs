@@ -206,6 +206,7 @@ pub struct MachineTarget {
     pub environment: EnvironmentId,
     pub label: String,
     pub default_path: String,
+    windows: bool,
     session: SessionBoundAction<EnvironmentId>,
 }
 
@@ -316,12 +317,13 @@ impl<P: Platform + Clone + 'static> MachineClone<P> {
         if self.source.can_list_files && self.ignored.base_loading() {
             return Err(ClientError::Cancelled);
         }
+        let windows = self.ignored.uses_windows_paths() || target.windows;
         let files = join_all(self.ignored.selected().into_iter().map(|file| {
             let endpoint = source_endpoint.clone();
             let cwd = TrimmedNonEmptyString(self.source.path.clone());
             async move {
                 let name = file.path.0;
-                let result = read_copy_file(&endpoint, cwd, &name).await;
+                let result = read_copy_file(&endpoint, cwd, &name, windows).await;
                 (name, result)
             }
         }))
@@ -453,8 +455,9 @@ async fn read_copy_file(
     endpoint: &impl RpcEndpoint,
     cwd: TrimmedNonEmptyString,
     path: &str,
+    windows: bool,
 ) -> Result<String, String> {
-    if !is_project_relative_copy_path(path) {
+    if !is_project_relative_copy_path(path, windows) {
         return Err(INVALID_COPY_PATH.into());
     }
     let file = endpoint
@@ -530,7 +533,9 @@ async fn finish_copy<P: Platform + Clone + 'static>(
             } else {
                 format!("{subdirectory}/{path}")
             };
-            if !is_project_relative_copy_path(&relative_path) {
+            if !is_project_relative_copy_path(&path, target.windows)
+                || !is_project_relative_copy_path(&relative_path, target.windows)
+            {
                 return Err(INVALID_COPY_PATH.into());
             }
             endpoint
@@ -604,6 +609,8 @@ fn targets<P: Platform + Clone + 'static>(
                 environment: entry.id,
                 label: entry.label,
                 default_path,
+                windows: config.environment.platform.os
+                    == t3_contracts::environment::ExecutionEnvironmentPlatformOs::Windows,
                 session,
             })
         })
@@ -696,6 +703,22 @@ mod tests {
     }
 
     fn fixture_with_listing(load_listing: bool) -> Fixture {
+        fixture_with_copy_paths(
+            load_listing,
+            "linux",
+            "linux",
+            json!([
+                {"path":".env","byteLength":5},{"path":"private.txt","byteLength":5}
+            ]),
+        )
+    }
+
+    fn fixture_with_copy_paths(
+        load_listing: bool,
+        source_os: &str,
+        target_os: &str,
+        files: serde_json::Value,
+    ) -> Fixture {
         let mut pool = LocalPool::new();
         let executor = pool.spawner();
         let spawn: Spawner =
@@ -715,7 +738,9 @@ mod tests {
             "source-control:write",
             "filesystem:write",
         ]);
+        target.edit_config(|config| config["environment"]["platform"]["os"] = json!(target_os));
         source.edit_config(|config| {
+            config["environment"]["platform"]["os"] = json!(source_os);
             config["environment"]["capabilities"]["ignoredFileListing"] = json!(true);
             config["environment"]["capabilities"]["ignoredFileSearch"] = json!(true);
         });
@@ -738,7 +763,7 @@ mod tests {
         source.reply(
             "projects.listIgnoredFiles",
             Ok(json!({
-                "files":[{"path":".env","byteLength":5},{"path":"private.txt","byteLength":5}],
+                "files":files,
                 "truncated":false
             })),
         );
@@ -771,7 +796,7 @@ mod tests {
                 loop {
                     let view = ignored.next().await.expect("ignored files");
                     if !view.loading {
-                        assert_eq!(view.selected_count, 1);
+                        assert!(view.error.is_none());
                         break;
                     }
                 }
@@ -808,6 +833,220 @@ mod tests {
     const DESTINATION: &str = "/projects/repo";
 
     #[test]
+    fn colon_names_copy_between_posix_machines_and_stay_off_windows_machines() {
+        for (source_os, target_os) in [
+            ("linux", "linux"),
+            ("windows", "linux"),
+            ("linux", "windows"),
+        ] {
+            let Fixture {
+                mut pool,
+                source,
+                target,
+                transfer,
+            } = fixture_with_copy_paths(
+                true,
+                source_os,
+                target_os,
+                json!([
+                    {"path":"x:y/.env","byteLength":5},{"path":"a:b","byteLength":5},
+                    {"path":"X:/outside/.env","byteLength":5}
+                ]),
+            );
+            let listed = transfer.ignored.snapshot();
+            let windows_source = source_os == "windows";
+            assert_eq!(
+                listed.selected_count,
+                usize::from(!windows_source),
+                "{source_os} to {target_os}"
+            );
+            assert_eq!(listed.files[0].invalid_path, windows_source);
+            assert_eq!(listed.files[1].invalid_path, windows_source);
+            assert!(listed.files[2].invalid_path);
+            if !windows_source {
+                transfer.ignored.toggle_file("a:b", true).unwrap();
+            }
+            for path in ["x:y/.env", "a:b"] {
+                source.reply(
+                    "projects.readFile",
+                    Ok(json!({
+                        "relativePath":path,"contents":"KEY=x","byteLength":5,"truncated":false
+                    })),
+                );
+                target.reply(
+                    "projects.writeFile",
+                    Ok(json!({"relativePath":format!("packages/app/{path}")})),
+                );
+            }
+            target.reply("projectClone.start", Ok(json!({
+                "projectId":"reused","cwd":"/projects/repo","remoteUrl":"https://localhost/team/repo.git","repository":null
+            })));
+            let frames = target.stream_updates("subscribeProjectClones");
+            let machine = transfer.targets().remove(0);
+            let (remote, destination) = (REMOTE.into(), DESTINATION.into());
+            let started = pool
+                .run_until(transfer.start(machine, remote, destination))
+                .unwrap();
+            let copy = started.copy;
+            if windows_source {
+                assert!(
+                    copy.is_none(),
+                    "Windows source excludes drive-relative selections"
+                );
+                assert!(source.calls("projects.readFile").is_empty());
+            } else {
+                frames.unbounded_send(clone_frame("done", 100)).unwrap();
+                let failures = pool.run_until(copy.unwrap().run);
+                if target_os == "windows" {
+                    assert_eq!(
+                        failures,
+                        [
+                            "x:y/.env: Path must be relative to the project.",
+                            "a:b: Path must be relative to the project."
+                        ]
+                    );
+                    assert!(source.calls("projects.readFile").is_empty());
+                    assert!(target.calls("projects.writeFile").is_empty());
+                } else {
+                    assert!(failures.is_empty(), "{failures:?}");
+                    let reads = source.calls("projects.readFile");
+                    assert_eq!(
+                        reads
+                            .iter()
+                            .map(|call| call["relativePath"].as_str().unwrap())
+                            .collect::<Vec<_>>(),
+                        ["x:y/.env", "a:b"]
+                    );
+                    let writes = target.calls("projects.writeFile");
+                    assert_eq!(
+                        writes
+                            .iter()
+                            .map(|call| call["relativePath"].as_str().unwrap())
+                            .collect::<Vec<_>>(),
+                        ["packages/app/x:y/.env", "packages/app/a:b"]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nested_windows_copy_checks_the_raw_path_before_writing() {
+        let Fixture {
+            mut pool,
+            target,
+            transfer,
+            ..
+        } = fixture_with_copy_paths(true, "linux", "windows", json!([]));
+        let machine = transfer.targets().remove(0);
+        let project = ProjectKey {
+            environment: machine.environment.clone(),
+            project: "reused".into(),
+        };
+        let done = serde_json::from_value(clone_frame("done", 100)).unwrap();
+        let failures = pool.run_until(finish_copy(
+            transfer.client.clone(),
+            project,
+            machine,
+            DESTINATION.into(),
+            "packages/app".into(),
+            vec![("a:b".into(), Ok("fixture".into()))],
+            futures::stream::iter([Rc::new(done)]).boxed_local(),
+        ));
+        assert_eq!(failures, ["a:b: Path must be relative to the project."]);
+        assert!(target.calls("projects.writeFile").is_empty());
+    }
+
+    #[test]
+    fn source_location_changes_in_the_same_session_prevent_clone_start() {
+        for move_workspace in [true, false] {
+            let Fixture {
+                mut pool,
+                source,
+                target,
+                transfer,
+            } = fixture();
+            let machine = transfer.targets().remove(0);
+            let read = source.defer_reply("projects.readFile");
+            let mut start = Box::pin(transfer.start(machine, REMOTE.into(), DESTINATION.into()));
+            assert!(start.as_mut().now_or_never().is_none());
+            pool.run_until_stalled();
+            assert_eq!(source.calls("projects.readFile").len(), 1);
+            let store = transfer.client.store();
+            let environment = &transfer.source.key.environment;
+            let generation = store.snapshot().environments[environment].session;
+            store.update_shell(environment, generation, |shell| {
+                let project = &mut Rc::make_mut(shell.snapshot.as_mut().unwrap()).projects[0];
+                if move_workspace {
+                    project.workspace_root = "/workspace/repo/moved".into();
+                } else {
+                    project
+                        .repository_identity
+                        .as_mut()
+                        .unwrap()
+                        .as_mut()
+                        .unwrap()
+                        .locator
+                        .remote_url = "https://localhost/team/another.git".into();
+                }
+                true
+            });
+            read.send(Ok(json!({
+                "relativePath":".env","contents":"KEY=x","byteLength":5,"truncated":false
+            })))
+            .unwrap();
+            assert!(matches!(
+                pool.run_until(start),
+                Err(ClientError::SessionChanged)
+            ));
+            assert!(target.calls("projectClone.start").is_empty());
+        }
+    }
+
+    #[test]
+    fn disconnect_during_write_keeps_delivery_unknown_for_first_file_and_session_changed_for_next()
+    {
+        let Fixture {
+            mut pool,
+            target,
+            transfer,
+            ..
+        } = fixture();
+        let machine = transfer.targets().remove(0);
+        let project = ProjectKey {
+            environment: machine.environment.clone(),
+            project: "reused".into(),
+        };
+        let done = serde_json::from_value(clone_frame("done", 100)).unwrap();
+        let _reply = target.defer_reply("projects.writeFile");
+        let mut copy = Box::pin(finish_copy(
+            transfer.client.clone(),
+            project,
+            machine,
+            DESTINATION.into(),
+            String::new(),
+            vec![
+                (".env".into(), Ok("first".into())),
+                ("private.txt".into(), Ok("second".into())),
+            ],
+            futures::stream::iter([Rc::new(done)]).boxed_local(),
+        ));
+        assert!(copy.as_mut().now_or_never().is_none());
+        pool.run_until_stalled();
+        assert_eq!(target.calls("projects.writeFile").len(), 1);
+        target.disconnect_sockets();
+        pool.run_until_stalled();
+        assert_eq!(
+            copy.as_mut().now_or_never().unwrap(),
+            [
+                ".env: Connection lost. The change may not have applied.",
+                "private.txt: Connection or selection changed. Review and try again.",
+            ]
+        );
+        assert_eq!(target.calls("projects.writeFile").len(), 1);
+    }
+
+    #[test]
     fn cannot_start_while_the_base_ignored_listing_is_loading() {
         let Fixture {
             mut pool,
@@ -834,9 +1073,23 @@ mod tests {
             ..
         } = fixture();
         let endpoint = transfer.source_endpoint().unwrap();
-        for path in ["/x", "a/../x", "C:folder", "a\\b", "x\0y", "a//b", "a/./b"] {
+        for (path, windows) in [
+            ("/x", false),
+            ("a/../x", false),
+            ("C:folder", true),
+            ("C:/folder", false),
+            ("a\\b", false),
+            ("x\0y", false),
+            ("a//b", false),
+            ("a/./b", false),
+        ] {
             assert_eq!(
-                pool.run_until(read_copy_file(&endpoint, "/workspace/repo".into(), path)),
+                pool.run_until(read_copy_file(
+                    &endpoint,
+                    "/workspace/repo".into(),
+                    path,
+                    windows
+                )),
                 Err(INVALID_COPY_PATH.into()),
                 "{path:?}"
             );
@@ -859,7 +1112,12 @@ mod tests {
                 "_tag":"ProjectReadFileError","message":"Read refused."
             })),
         );
-        let read = pool.run_until(read_copy_file(&endpoint, "/workspace/repo".into(), ".env"));
+        let read = pool.run_until(read_copy_file(
+            &endpoint,
+            "/workspace/repo".into(),
+            ".env",
+            false,
+        ));
         assert_eq!(read, Err("Read refused.".into()));
 
         target.reply(
