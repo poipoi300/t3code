@@ -22,7 +22,7 @@ use t3_contracts::{
 };
 
 use super::super::shell::{
-    SettingsRowProps, region, settings_row, settings_section, settings_select,
+    SettingsRowProps, region, settings_description, settings_row, settings_section, settings_select,
 };
 use super::ProjectSettings;
 use crate::{
@@ -186,14 +186,15 @@ fn import_scripts_menu(
                             let _ = saving.try_set(false);
                             let description = match result {
                                 Ok(result) if !result.failed => return,
-                                Ok(result) => result.toast.and_then(|toast| toast.description.first()
-                                    .map(super::super::shell::settings_text)),
-                                Err(error) => Some(error.to_string()),
+                                Ok(result) => result
+                                    .toast
+                                    .and_then(|toast| settings_description(&toast.description)),
+                                Err(error) => Some(Text::content(error.to_string())),
                             };
                             toasts.add(ToastOptions {
                                 variant: ToastVariant::Error,
                                 title: Text::from("Failed to import action."),
-                                description: description.map(Text::content),
+                                description,
                                 ..Default::default()
                             });
                         });
@@ -304,13 +305,7 @@ fn project_script_editor(
                 }
                 Ok(outcome) => outcome
                     .toast
-                    .and_then(|toast| {
-                        toast
-                            .description
-                            .first()
-                            .map(super::super::shell::settings_text)
-                    })
-                    .map(Text::content)
+                    .and_then(|toast| settings_description(&toast.description))
                     .unwrap_or_else(|| Text::from("Failed to save project actions")),
                 Err(error) if crate::ui::toast::report_session_refusal(&error) => return,
                 Err(error) => Text::content(error.to_string()),

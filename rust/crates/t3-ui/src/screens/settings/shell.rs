@@ -111,6 +111,15 @@ pub fn settings_text(text: &SettingsText) -> String {
     tr(text.key, &args) // client English key
 }
 
+pub(super) fn settings_description(lines: &[SettingsText]) -> Option<Text> {
+    let description = lines
+        .iter()
+        .map(settings_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!description.is_empty()).then(|| Text::content(description))
+}
+
 fn scope_label(label: &ScopeLabel) -> String {
     match label {
         ScopeLabel::Key(key) => Text::client_key(*key).resolve().to_string(),
@@ -520,19 +529,13 @@ pub(super) fn show_outcome(outcome: &SettingsUpdateOutcome) {
     let Some(toast) = &outcome.toast else {
         return;
     };
-    if !toast.error && toast.title.key == crate::ui::toast::SESSION_REFUSAL_NOTICE {
+    if !toast.error
+        && toast.title.key == crate::ui::toast::SESSION_REFUSAL_NOTICE
+        && toast.description.is_empty()
+    {
         crate::ui::toast::show_session_refusal();
         return;
     }
-    let description = toast
-        .description
-        .iter()
-        .map(settings_text)
-        .collect::<Vec<_>>()
-        .join(
-            "
-",
-        );
     // Translated here with their arguments: content to the toast.
     toast_manager().add(ToastOptions {
         variant: if toast.error {
@@ -541,7 +544,7 @@ pub(super) fn show_outcome(outcome: &SettingsUpdateOutcome) {
             ToastVariant::Warning
         },
         title: Text::content(settings_text(&toast.title)),
-        description: Some(Text::content(description)),
+        description: settings_description(&toast.description),
         ..Default::default()
     });
 }
@@ -2511,4 +2514,171 @@ fn setting_inheritance(
             sections.into_element()
         },
     )
+}
+
+#[cfg(test)]
+mod outcome_tests {
+    use super::*;
+    use nsh_engine::{EngineConfig, Root};
+    use nsh_testing::Headless;
+    use serde_json::json;
+    use std::sync::Mutex;
+    use t3_client::{
+        ClientStore,
+        composition::{ClientRuntime, Spawner},
+        services::settings::service::SettingsToast,
+        testing::environment::FakeEnvironment,
+        types::EnvironmentId,
+    };
+    use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
+
+    static FIXTURE: Mutex<()> = Mutex::new(());
+
+    #[component]
+    fn MixedOutcome() -> impl IntoElement {
+        crate::theme::install(&Default::default());
+        let owner = Owner::current();
+        let spawner: Spawner = Rc::new(move |task| {
+            owner.run(|| {
+                spawn(task);
+            });
+        });
+        let office = FakeEnvironment::new("office", spawner.clone());
+        let laptop = FakeEnvironment::at_origin("laptop", "https://laptop.test", spawner.clone());
+        for (server, label) in [(&office, "Office"), (&laptop, "Laptop")] {
+            server.set_label(label);
+            server.set_permissions(&["orchestration:read", "settings:write"]);
+            server.edit_config(|config| {
+                config["environment"]["label"] = json!(label);
+                config["settings"]["autoResumeLimitedThreads"] = json!(false);
+            });
+        }
+        let mut saved = serde_json::to_value(ServerSettings::default()).expect("settings");
+        saved["autoResumeLimitedThreads"] = json!(true);
+        laptop.reply("server.updateSettings", Ok(saved));
+        let client = ClientRuntime::new(
+            office.platform().with_environment(&laptop),
+            ClientStore::default(),
+            OrchestrationV2CreationSource::Web,
+            spawner,
+        );
+        let settings = client.settings();
+        let ready = signal(false);
+        let office_id = EnvironmentId("office".into());
+        let pair = client.clone();
+        spawn(async move {
+            let mut changes = pair.store().subscribe();
+            pair.pair(office.pairing()).await.expect("pair Office");
+            pair.pair(laptop.pairing()).await.expect("pair Laptop");
+            while changes.next().await.is_some() {
+                if pair
+                    .settings()
+                    .scope_view(SettingsPage::Threads, &Default::default())
+                    .targets
+                    .len()
+                    == 2
+                {
+                    ready.set(true);
+                    break;
+                }
+            }
+        });
+        on_key("ctrl+shift+u", move |_| {
+            let scope = settings.scope_view(SettingsPage::Threads, &Default::default());
+            assert_eq!(scope.targets.len(), 2);
+            let write = settings.update_bound(
+                &scope,
+                SettingsPatch::from_iter([("autoResumeLimitedThreads".into(), json!(true))]),
+            );
+            client
+                .client(&office_id)
+                .expect("Office")
+                .session()
+                .expect("live Office session")
+                .invalidate();
+            spawn(async move {
+                let result = write.await;
+                assert_eq!(result.saved_environments, ["Laptop"]);
+                show_outcome(&result);
+            });
+        });
+        crate::ui::toast::toast_provider(
+            view().child(text(move || {
+                if ready.get() {
+                    "Both environments ready"
+                } else {
+                    ""
+                }
+            })),
+            crate::ui::toast::Position::TopRight,
+        )
+    }
+
+    #[component]
+    fn EmptyOutcome() -> impl IntoElement {
+        crate::theme::install(&Default::default());
+        let present = button(
+            ButtonContent::Label("Present outcome".into()),
+            ButtonVariant::Outline,
+            ButtonSize::Sm,
+            || false,
+            || {
+                show_outcome(&SettingsUpdateOutcome {
+                    failed: true,
+                    toast: Some(SettingsToast {
+                        error: true,
+                        title: SettingsText::key("Setting not saved"),
+                        description: Vec::new(),
+                    }),
+                    saved_environments: Vec::new(),
+                });
+            },
+        );
+        crate::ui::toast::toast_provider(
+            view().child(present),
+            crate::ui::toast::Position::TopRight,
+        )
+    }
+
+    fn mount(root: Root) -> Headless {
+        Headless::start(EngineConfig {
+            ui_sets: crate::registries(),
+            ..EngineConfig::new(root)
+        })
+        .expect("mount settings toast")
+    }
+
+    #[test]
+    fn mixed_bound_settings_save_announces_refused_and_saved_destinations() {
+        let _fixture = FIXTURE.lock().unwrap_or_else(|error| error.into_inner());
+        let mut app = mount(Root::of::<MixedOutcome>());
+        app.wait_for("Both environments ready")
+            .expect("both sessions ready");
+        app.press_key("ctrl+shift+u")
+            .expect("submit the bound save");
+        app.wait_for("Connection or selection changed. Review and try again.")
+            .expect("refusal title");
+        app.wait_for(
+            r"text:/^Connection changed on Office\. Review and try again\.\s+Saved on Laptop\.$/",
+        )
+        .expect("the toast identifies both outcomes");
+    }
+
+    #[test]
+    fn settings_error_without_details_has_a_title_only_announcement() {
+        let _fixture = FIXTURE.lock().unwrap_or_else(|error| error.into_inner());
+        let mut app = mount(Root::of::<EmptyOutcome>());
+        app.wait_for("role:button[Present outcome]")
+            .expect("outcome fixture loaded");
+        app.press("role:button[Present outcome]")
+            .expect("present the outcome");
+        app.wait_for("Setting not saved").expect("error title");
+        assert_eq!(
+            (
+                app.screen().matches("label:/^Setting not saved$/"),
+                app.screen().matches("role:button[Copy error]"),
+            ),
+            (Ok(true), Ok(false))
+        );
+    }
 }

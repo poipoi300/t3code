@@ -25,6 +25,7 @@ struct ProjectsFixtureProps {
     imports_script: bool,
     read_only: bool,
     hold_mutation: bool,
+    mixed_actions: bool,
 }
 
 #[component]
@@ -65,7 +66,6 @@ fn ProjectsFixture(props: ProjectsFixtureProps) -> impl IntoElement {
             "id":id, "name":name, "command":command, "icon":"play", "runOnWorktreeCreate":false
         }]
     });
-    server.reply("server.updateSettings", Ok(saved));
     let mut snapshot = shell(&[("thread", "Thread")]);
     snapshot["projects"][0]["repositoryIdentity"] = json!({
         "canonicalKey":"github.com/team/project",
@@ -73,6 +73,31 @@ fn ProjectsFixture(props: ProjectsFixtureProps) -> impl IntoElement {
         "displayName":"Project","name":"project"
     });
     server.set_shell(snapshot.clone());
+    let laptop = props.mixed_actions.then(|| {
+        let laptop = FakeEnvironment::at_origin("laptop", "https://laptop.test", spawner.clone());
+        laptop.set_label("Laptop");
+        laptop.set_permissions(&["orchestration:read", "settings:write", "filesystem:read"]);
+        laptop.edit_config(|config| {
+            config["environment"]["label"] = json!("Laptop");
+            config["environment"]["capabilities"]["projectSettingsOverrides"] = json!(true);
+        });
+        laptop.set_shell(snapshot.clone());
+        laptop.reply("server.updateSettings", Ok(saved.clone()));
+        server.set_label("Office");
+        server.edit_config(|config| config["environment"]["label"] = json!("Office"));
+        server.reply(
+            "server.updateSettings",
+            Err(json!({
+                "_tag":"EnvironmentAuthorizationError", "requiredScope":"settings:write",
+                "message":"Office rejected the action"
+            })),
+        );
+        laptop
+    });
+    if laptop.is_none() {
+        server.reply("server.updateSettings", Ok(saved));
+    }
+
     let mut renamed = snapshot["projects"][0].clone();
     renamed["title"] = json!("Project renamed");
     renamed["deletedAt"] = json!(null);
@@ -103,16 +128,45 @@ fn ProjectsFixture(props: ProjectsFixtureProps) -> impl IntoElement {
         })),
     );
     let store = ClientStore::default();
+    let mut platform = server.platform();
+    if let Some(laptop) = &laptop {
+        platform = platform.with_environment(laptop);
+        laptop.register("projects.readFile", t3_client::testing::CallKind::Unary);
+        laptop.reply("projects.readFile", Ok(json!({
+            "relativePath":"t3.json", "contents":manifest, "byteLength":manifest.len(), "truncated":false
+        })));
+    }
     let client = ClientRuntime::new(
-        server.platform(),
+        platform,
         store.clone(),
         OrchestrationV2CreationSource::Web,
         spawner.clone(),
     );
     let pairing = client.pair(server.pairing());
+    let both_ready = signal(false);
+    let paired = client.clone();
     spawner(
         async move {
             pairing.await.expect("pair the settings environment");
+            if let Some(laptop) = laptop {
+                let mut changes = paired.store().subscribe();
+                let id = paired.pair(laptop.pairing()).await.expect("pair Laptop");
+                while changes.next().await.is_some() {
+                    if paired
+                        .store()
+                        .snapshot()
+                        .environments
+                        .get(&id)
+                        .is_some_and(|state| {
+                            state.config.is_some()
+                                && state.shell.status == t3_client::types::SyncStatus::Live
+                        })
+                    {
+                        both_ready.set(true);
+                        break;
+                    }
+                }
+            }
         }
         .boxed_local(),
     );
@@ -221,6 +275,15 @@ fn ProjectsFixture(props: ProjectsFixtureProps) -> impl IntoElement {
     let content = view()
         .flex_1()
         .child(text(move || recorded.get()))
+        .child(props.mixed_actions.then(|| {
+            text(move || {
+                if both_ready.get() {
+                    "Both project checkouts ready"
+                } else {
+                    ""
+                }
+            })
+        }))
         .child(text(move || {
             if reconnected.get() {
                 "Project environment reconnected"
@@ -250,11 +313,13 @@ fn start_project_fixture(window: (f32, f32), imports_script: bool, read_only: bo
             imports_script,
             read_only,
             hold_mutation: false,
+            mixed_actions: false,
         },
     )
 }
 
 fn start_configured_project_fixture(window: (f32, f32), props: ProjectsFixtureProps) -> Headless {
+    let mixed_actions = props.mixed_actions;
     let mut config = EngineConfig {
         ui_sets: t3_ui::registries(),
         viewport: size(px(window.0), px(window.1)),
@@ -267,6 +332,10 @@ fn start_configured_project_fixture(window: (f32, f32), props: ProjectsFixturePr
     let mut app = Headless::start(config).expect("headless projects route");
     app.wait_for("role:button[Project]")
         .expect("the paired project in the settings list");
+    if mixed_actions {
+        app.wait_for("Both project checkouts ready")
+            .expect("both settings destinations ready");
+    }
     app.press("role:button[Project]").expect("select project");
     app
 }
@@ -337,6 +406,7 @@ fn project_pin_and_archive_are_disabled_while_a_write_is_pending() {
             imports_script: false,
             read_only: false,
             hold_mutation: true,
+            mixed_actions: false,
         },
     );
     let pin = "role:switch[Pin project]";
@@ -524,4 +594,59 @@ fn project_actions_import_a_t3_json_script_on_phone() {
         .expect("observe the scoped settings patch");
     app.wait_for("Imported action received")
         .expect("the imported action reached the checkout");
+}
+
+fn start_mixed_project_actions() -> Headless {
+    let mut app = start_configured_project_fixture(
+        DESKTOP,
+        ProjectsFixtureProps {
+            imports_script: true,
+            read_only: false,
+            hold_mutation: false,
+            mixed_actions: true,
+        },
+    );
+    app.scroll("id:settings-page-content", px(380.0))
+        .expect("show the Actions section");
+    app
+}
+
+const OFFICE_ACTION_ERROR: &str = "text:/^Could not save on Office: Office rejected the action/";
+const MIXED_ACTION_LINES: &str =
+    r"text:/^Could not save on Office: Office rejected the action\s+Saved on Laptop\.$/";
+
+#[test]
+fn a_partial_project_action_import_shows_every_destination() {
+    let _fixture = super::sh_keys::NSH_FIXTURES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut app = start_mixed_project_actions();
+    app.press("role:button[Import scripts]")
+        .expect("open imports");
+    app.press("role:menuitem[Lint]").expect("import the action");
+    app.wait_for("Failed to import action.")
+        .expect("the failure toast");
+    app.wait_for(OFFICE_ACTION_ERROR)
+        .expect("Office import failure");
+    app.wait_for(MIXED_ACTION_LINES)
+        .expect("both import outcomes");
+}
+
+#[test]
+fn a_partial_project_action_save_shows_every_destination() {
+    let _fixture = super::sh_keys::NSH_FIXTURES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut app = start_mixed_project_actions();
+    app.press("role:button[Add action]")
+        .expect("open action editor");
+    app.type_text("label:Name", "Lint").expect("action name");
+    app.type_text("label:Command", "bun lint")
+        .expect("action command");
+    app.press("role:button[Save action]").expect("save action");
+    app.wait_for(OFFICE_ACTION_ERROR)
+        .expect("Office save failure");
+    app.wait_for(MIXED_ACTION_LINES)
+        .expect("both save outcomes");
+    assert_eq!(app.screen().matches("role:button[Save action]"), Ok(true));
 }
