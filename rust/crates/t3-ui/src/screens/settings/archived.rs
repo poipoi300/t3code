@@ -300,13 +300,11 @@ fn thread_row(
             view()
                 .child(archive_menu_item(
                     "Unarchive",
-                    Icon::ArchiveRestore,
                     Variant::Default,
                     move || select(false),
                 ))
                 .child(archive_menu_item(
                     "Delete",
-                    Icon::Trash2,
                     Variant::Destructive,
                     move || select(true),
                 ))
@@ -316,7 +314,6 @@ fn thread_row(
 
 fn archive_menu_item(
     label: &'static str,
-    icon: Icon,
     variant: Variant,
     select: impl Fn() + 'static,
 ) -> impl IntoElement {
@@ -327,10 +324,7 @@ fn archive_menu_item(
             variant,
             ..Default::default()
         },
-        view()
-            .app_class(tw("flex items-center gap-2"))
-            .child(menu::menu_item_icon(icon, variant))
-            .child(menu::menu_item_label(label)),
+        menu::menu_item_label(label),
         select,
     )
 }

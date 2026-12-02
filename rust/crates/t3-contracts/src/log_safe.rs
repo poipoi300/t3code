@@ -206,6 +206,8 @@ macro_rules! safe_ids {
         }
     )+};
 }
+// These types carry protocol IDs at logging sites. Wrapping arbitrary text in an ID
+// does not make that text safe to log.
 safe_ids!(
     crate::base_schemas::ThreadId,
     crate::base_schemas::ProjectId,
@@ -283,7 +285,7 @@ impl LogSafe for LogText {
 /// boxed leaf is matched as `Box<E>` here. A `#[error(transparent)]` variant has the same blind
 /// spot (its `source()` is the payload's `source()`), and a leaf payload there cannot be matched
 /// at all: give such a variant `#[error("{0}")]` with `#[from]`, which prints the same text and
-/// keeps the payload in the chain. `log_audit` refuses a transparent variant over a leaf.
+/// keeps the payload in the chain.
 pub fn chain_fact(error: &(dyn Error + 'static)) -> Option<String> {
     let mut current = Some(error);
     while let Some(error) = current {

@@ -175,11 +175,40 @@ fn archived_delete_cancels_when_live_shell_restores_the_thread() {
 
 #[test]
 fn archive_row_menu_unarchives_the_selected_thread() {
+    let _fixture = super::sh_keys::NSH_FIXTURES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut app = archive_background_fixture();
     app.wait_for("role:group[Newer archive]")
         .expect("archive row");
+    let menu_images = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = menu_images.clone();
+    app.observe(move |_, batch| {
+        use nsh_core::{MountItem, ViewKind};
+        use std::sync::atomic::Ordering;
+        for item in &batch.items {
+            if matches!(
+                item,
+                MountItem::Create {
+                    kind: ViewKind::Canvas | ViewKind::Image,
+                    ..
+                }
+            ) {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
     app.right_click("role:group[Newer archive]")
         .expect("open row menu");
+    app.wait_for("role:menuitem[Unarchive]")
+        .expect("menu is mounted");
+    app.wait_for("role:menuitem[Delete]")
+        .expect("both actions are mounted");
+    assert_eq!(
+        menu_images.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "archive menu items are text-only"
+    );
     app.press("role:menuitem[Unarchive]")
         .expect("unarchive from menu");
     let [_, _, _, _, actions] = read_calls(&mut app);

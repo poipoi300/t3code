@@ -213,6 +213,29 @@ fn a_query_shares_one_driver_across_leases_and_stops_with_the_last() {
 }
 
 #[test]
+fn a_mounted_unary_query_clears_its_error_on_disconnect() {
+    let mut harness = Harness::new(ENV);
+    let client = paired(&mut harness);
+    harness.server().state.borrow_mut().rpc_script.insert(
+        "orchestration.getTurnDiff".into(),
+        [Err(serde_json::json!({"message":"Fixture query failed."}))].into(),
+    );
+    let query = client.turn_diff(&key("t1"), 0, 2, false);
+    harness.settle();
+    assert!(
+        query.resource().snapshot().error.is_some(),
+        "the server refused the query"
+    );
+
+    harness.server().hang_up();
+    harness.settle();
+    assert_ne!(client.environments()[0].state.phase, Phase::Connected);
+    let disconnected = query.resource().snapshot();
+    assert!(disconnected.error.is_none());
+    assert!(disconnected.value.is_none());
+}
+
+#[test]
 fn a_refused_message_stays_visible_with_the_servers_reason_until_dismissed() {
     use futures::{FutureExt, StreamExt};
     use t3_client::thread_views::composer::send::SendState;

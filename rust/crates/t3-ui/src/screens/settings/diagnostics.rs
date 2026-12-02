@@ -617,7 +617,7 @@ fn process_actions(
 fn executable(command: &str) -> &str {
     let command = command.trim_start();
     let path = if let Some(quote) = command.chars().next().filter(|c| matches!(c, '"' | '\'')) {
-        command[1..].split(quote).next().unwrap_or_default()
+        command[1..].split_once(quote).map_or("", |(path, _)| path)
     } else {
         unquoted_executable(command)
     };
@@ -632,17 +632,30 @@ fn unquoted_executable(command: &str) -> &str {
     if !absolute(first) {
         return first;
     }
+    let mut can_extend_windows_path = !first.starts_with('/') || first.starts_with("//");
+    let program_files_prefix = matches!(first.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
+        && first[3..].eq_ignore_ascii_case("Program");
     let mut end = 0;
     for word in command.split_inclusive(char::is_whitespace) {
         let token = word.trim_end();
-        if end > 0 && (token.starts_with('-') || token.contains("://") || absolute(token)) {
-            break;
+        if end > 0 {
+            let has_separator = token.contains(['/', '\\']);
+            let flag = token.len() > 1 && token.starts_with('-') && !has_separator;
+            if flag || token.contains("://") || absolute(token) {
+                break;
+            }
+            // Windows puts a separator-free word in the middle of Program Files (x86).
+            let program_files_word = program_files_prefix && token.eq_ignore_ascii_case("Files");
+            if !has_separator && !matches!(token, "" | "-") && !program_files_word {
+                can_extend_windows_path = false;
+            }
         }
         end += word.len();
         // A Windows image name marks where a spaced path stops. A space after the last
         // separator would mean the span swallowed arguments.
         let path = command[..end].trim_end();
-        if token.to_ascii_lowercase().ends_with(".exe")
+        if can_extend_windows_path
+            && token.to_ascii_lowercase().ends_with(".exe")
             && path
                 .rsplit(['/', '\\'])
                 .next()
@@ -770,11 +783,21 @@ mod tests {
                 "agent.exe",
             ),
             (r"C:\Program Files\x\agent.exe --token fake", "agent.exe"),
+            (
+                r"C:\Program Files (x86)\x\agent.exe --token fake",
+                "agent.exe",
+            ),
             (r"C:\tools\node.exe app\main.js", "node.exe"),
             ("/Users/Jane Doe/bin/agent --token fake", ""),
             ("/Users/Mary Jane Doe/bin/agent", ""),
             ("/usr/bin/fetch host.test/path?key=fake", ""),
             ("/usr/bin/wine setup.exe", "wine"),
+            ("/usr/bin/wine app/setup.exe", ""),
+            ("/usr/bin/wine .wine/drive_c/users/Jane/setup.exe", ""),
+            (r"C:\tools\run fake-value subdir\other.exe", ""),
+            ("\"/Users/Jane Doe/bin/agent", ""),
+            ("/Users/Jane - Work/bin/agent --token fake", ""),
+            (r"C:\Users\Jane - Work\AppData\Local\agent.exe", "agent.exe"),
             (r"C:\tools\run fake-value other.exe", "run"),
             ("", ""),
         ] {
