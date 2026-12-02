@@ -10,8 +10,8 @@ publish = false
 
 # The authoritative NSH pin. The installer reads nsh-core; keep all NSH crates identical.
 [dependencies]
-nsh-core = { git = "https://github.com/poipoi300/nsh", rev = "7517ff9203fd59dd4e59467407a1ef6b7d846ba4" }
-nsh-base = { git = "https://github.com/poipoi300/nsh", rev = "7517ff9203fd59dd4e59467407a1ef6b7d846ba4", default-features = false, features = ["highlight", "rich-editor", "editor", "term"] }
+nsh-core = { git = "https://github.com/poipoi300/nsh", rev = "b296c9fabaffaa33f3e172b5b634ea165972238e" }
+nsh-base = { git = "https://github.com/poipoi300/nsh", rev = "b296c9fabaffaa33f3e172b5b634ea165972238e", default-features = false, features = ["highlight", "rich-editor", "editor", "term"] }
 t3-client = { path = "../t3-client" }
 t3-contracts = { path = "../t3-contracts" }
 t3-theme = { path = "../t3-theme" }
@@ -55,7 +55,7 @@ wasm-bindgen = "0.2"
 web-sys = { version = "0.3", features = ["AddEventListenerOptions", "Document", "Element", "Event", "EventTarget", "Navigator", "UserActivation", "Window"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-nsh = { package = "nsh-platform-android", git = "https://github.com/poipoi300/nsh", rev = "7517ff9203fd59dd4e59467407a1ef6b7d846ba4", default-features = false }
+nsh = { package = "nsh-platform-android", git = "https://github.com/poipoi300/nsh", rev = "b296c9fabaffaa33f3e172b5b634ea165972238e", default-features = false }
 
 [build-dependencies]
 serde_json = "1"
@@ -64,8 +64,8 @@ serde_json = "1"
 # The connectable fake environment (`t3_client::testing::environment`) for UI tests only.
 t3-client = { path = "../t3-client", features = ["testing"] }
 futures = { version = "0.3", features = ["executor"] }
-nsh-engine = { git = "https://github.com/poipoi300/nsh", rev = "7517ff9203fd59dd4e59467407a1ef6b7d846ba4" }
-nsh-testing = { git = "https://github.com/poipoi300/nsh", rev = "7517ff9203fd59dd4e59467407a1ef6b7d846ba4", default-features = false }
+nsh-engine = { git = "https://github.com/poipoi300/nsh", rev = "b296c9fabaffaa33f3e172b5b634ea165972238e" }
+nsh-testing = { git = "https://github.com/poipoi300/nsh", rev = "b296c9fabaffaa33f3e172b5b634ea165972238e", default-features = false }
 
 [lints.rust]
 unsafe_code = "deny"

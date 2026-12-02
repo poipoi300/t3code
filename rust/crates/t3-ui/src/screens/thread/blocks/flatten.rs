@@ -12,6 +12,11 @@ use t3_client::view_logic::session::markdown::{
     IncrementalMarkdownParser, MarkdownNode, MarkdownPoint, MarkdownPosition,
 };
 
+use crate::screens::thread::markdown::rich::{
+    MAX_UI_MESSAGE_TABLE_CELLS, MAX_UI_TABLE_CELLS, MAX_UI_TABLE_COLUMNS,
+    ui_table_cells_in_markdown,
+};
+
 pub const CODE_CHUNK_LINES: usize = 40;
 
 /// Byte work includes parsing/indexing/copying; row visits include retained-row comparisons.
@@ -177,6 +182,7 @@ struct AppendState {
     base_byte: usize,
     base_utf16: usize,
     stable: usize,
+    stable_table_cells_used: usize,
     continuation: Option<Continuation>,
     local: Box<MessageFlattener>,
     output: bool,
@@ -203,6 +209,7 @@ impl AppendState {
                     bytes: 0..0,
                     utf16: 0..0,
                 },
+                table_cell_budget: 0,
             }),
         );
         Self {
@@ -211,6 +218,7 @@ impl AppendState {
             base_byte: 0,
             base_utf16: 0,
             stable: 1,
+            stable_table_cells_used: 0,
             continuation: None,
             local: Box::new(MessageFlattener::new(message_id)),
             output,
@@ -272,10 +280,33 @@ impl AppendState {
         self.publish_definitions(&local);
         let mut continuing = self.continuation.is_some();
         let mut freeze = None;
+        let mut table_cells_used = self.stable_table_cells_used;
+        let mut frozen_table_cells_used = self.stable_table_cells_used;
         let mut mapped = Vec::with_capacity(local.blocks.len().saturating_sub(1));
         for (index, block) in local.blocks.iter().enumerate().skip(1) {
             self.work.visited_rows += 1;
             let mut block = (**block).clone();
+            let remaining = MAX_UI_MESSAGE_TABLE_CELLS.saturating_sub(table_cells_used);
+            let requested = block.table_cell_budget;
+            block.table_cell_budget = match block.kind {
+                BlockKind::Table => {
+                    if requested > 0 && requested <= remaining {
+                        table_cells_used = table_cells_used.saturating_add(requested);
+                        requested
+                    } else {
+                        0
+                    }
+                }
+                BlockKind::Prose | BlockKind::Document => {
+                    let granted = requested.min(remaining);
+                    table_cells_used = table_cells_used.saturating_add(granted);
+                    granted
+                }
+                _ => 0,
+            };
+            if index < local_stable {
+                frozen_table_cells_used = table_cells_used;
+            }
             if let BlockKind::Output { start_line, .. } = &mut block.kind {
                 *start_line += self.output_line_base;
             }
@@ -335,6 +366,7 @@ impl AppendState {
             self.base_byte += cut;
             self.base_utf16 += end.utf16.end - header_utf16;
             self.stable += local_stable - 1;
+            self.stable_table_cells_used = frozen_table_cells_used;
             self.work.visited_rows += self.active_definitions.len();
             {
                 let data = self.document.0.borrow();
@@ -625,6 +657,8 @@ pub struct Block {
     pub source: SourceRange,
     /// Owned Markdown/code for this row, independent of message snapshots.
     pub text: Option<Rc<str>>,
+    /// UI table cell budget granted to this block within its message.
+    pub table_cell_budget: usize,
 }
 
 /// Cached parser data for the open tail window.
@@ -830,6 +864,7 @@ impl MessageFlattener {
                     bytes: 0..0,
                     utf16: 0..0,
                 },
+                table_cell_budget: 0,
             }));
         }
         let resume = blocks.last().map_or(0, |b| b.source.bytes.end);
@@ -933,6 +968,21 @@ impl MessageFlattener {
         kind: BlockKind,
         blocks: &mut Vec<Rc<Block>>,
     ) {
+        let table_cell_budget = match &kind {
+            BlockKind::Prose | BlockKind::Document => prose_table_cells(&source[range.clone()]),
+            _ => 0,
+        };
+        self.push_with_table_budget(source, range, kind, table_cell_budget, blocks);
+    }
+
+    fn push_with_table_budget(
+        &self,
+        source: &str,
+        range: Range<usize>,
+        kind: BlockKind,
+        table_cell_budget: usize,
+        blocks: &mut Vec<Rc<Block>>,
+    ) {
         let text = match &kind {
             BlockKind::Header | BlockKind::Definition { .. } => None,
             BlockKind::Code(code) => Some(Rc::from(code.text.as_str())),
@@ -950,6 +1000,7 @@ impl MessageFlattener {
             },
             kind,
             text,
+            table_cell_budget,
         }));
     }
 
@@ -978,10 +1029,11 @@ impl MessageFlattener {
             if cursor < start {
                 if source[cursor..start].trim().is_empty() && blocks.len() > 1 {
                     let previous = blocks.pop().expect("content row");
-                    self.push(
+                    self.push_with_table_budget(
                         source,
                         previous.source.bytes.start..start,
                         previous.kind.clone(),
+                        previous.table_cell_budget,
                         blocks,
                     );
                 } else {
@@ -999,7 +1051,24 @@ impl MessageFlattener {
                     blocks,
                 );
             } else if node.kind == "table" {
-                self.push(source, cursor..end, BlockKind::Table, blocks);
+                let cols = node
+                    .data
+                    .get("tableColumns")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(0);
+                let cells = node
+                    .data
+                    .get("tableCells")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(0);
+                let budget = if cols <= MAX_UI_TABLE_COLUMNS && cells <= MAX_UI_TABLE_CELLS {
+                    cells
+                } else {
+                    0
+                };
+                self.push_with_table_budget(source, cursor..end, BlockKind::Table, budget, blocks);
             } else {
                 self.code_chunks(source, node, start..end, cursor, blocks);
             }
@@ -1017,19 +1086,21 @@ impl MessageFlattener {
             {
                 let previous = blocks.pop().expect("content row");
                 cursor += newline + 1;
-                self.push(
+                self.push_with_table_budget(
                     source,
                     previous.source.bytes.start..cursor,
                     previous.kind.clone(),
+                    previous.table_cell_budget,
                     blocks,
                 );
             }
             if source[cursor..range.end].trim().is_empty() && blocks.len() > 1 {
                 let last = blocks.pop().expect("a content block exists");
-                self.push(
+                self.push_with_table_budget(
                     source,
                     last.source.bytes.start..range.end,
                     last.kind.clone(),
+                    last.table_cell_budget,
                     blocks,
                 );
             } else {
@@ -1325,6 +1396,12 @@ fn convert_node(node: &mdast::Node, index: &SourceIndex) -> MarkdownNode {
     if let mdast::Node::FootnoteDefinition(definition) = node {
         data.insert("identifier".into(), definition.identifier.clone().into());
     }
+    if let mdast::Node::Table(table) = node {
+        let cols = table.align.len();
+        let cells = cols.saturating_mul(table.children.len());
+        data.insert("tableColumns".into(), (cols as u64).into());
+        data.insert("tableCells".into(), (cells as u64).into());
+    }
     MarkdownNode {
         kind: kind.into(),
         position,
@@ -1333,6 +1410,18 @@ fn convert_node(node: &mdast::Node, index: &SourceIndex) -> MarkdownNode {
             children.iter().map(|n| convert_node(n, index)).collect()
         }),
     }
+}
+
+fn prose_table_cells(source: &str) -> usize {
+    let maybe_gfm = source.contains(['\n', '\r']) && source.contains('|') && source.contains('-');
+    let maybe_html = source
+        .as_bytes()
+        .windows(6)
+        .any(|window| window.eq_ignore_ascii_case(b"<table"));
+    if !maybe_gfm && !maybe_html {
+        return 0;
+    }
+    ui_table_cells_in_markdown(source)
 }
 
 fn fence(line: &str) -> Option<&str> {

@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-use nsh_base::text_view::Parser;
+use nsh_base::text_view::{MarkdownOptions, Parser};
 use nsh_core::prelude::*;
 use nsh_engine::{EngineConfig, Root};
 use nsh_testing::Headless;
@@ -60,6 +60,7 @@ fn TimelineMarkdownFixture() -> impl IntoElement {
     use t3_client::ClientStore;
     use t3_ui::runtime::{Rt, backend::Unavailable, host::Choice};
     use t3_ui::state::nav::{Navigator, Route};
+    t3_ui::engine_panics::strict();
     t3_ui::theme::install(&Default::default());
     provide_context(t3_ui::theme::text_view_parts());
     provide_context(Rt::new(
@@ -93,6 +94,7 @@ fn TimelineMarkdownFixture() -> impl IntoElement {
 
 #[component]
 fn DirectChatMarkdownFixture() -> impl IntoElement {
+    t3_ui::engine_panics::strict();
     t3_ui::theme::install(&Default::default());
     provide_context(t3_ui::theme::text_view_parts());
     let source = signal(String::from("Safe ready message"));
@@ -251,6 +253,7 @@ fn generated_hostile_markdown_corpus_flattens_and_parses_without_panicking() {
         .name("markdown-guard-fuzz".into())
         .stack_size(1024 * 1024)
         .spawn(|| {
+            t3_ui::engine_panics::strict();
             const TOKENS: &[&str] = &[
                 "\n", " ", "\t", ">", "> ", "-", "--", "---", "-|", "|", "|-", "<", "</", "<b>",
                 "</b>", "<div>", "</div>", "<![C", "<![CDATA", "&#;", "&;", "\u{5e3}", "*", "_",
@@ -303,4 +306,125 @@ fn generated_hostile_markdown_corpus_flattens_and_parses_without_panicking() {
         })
         .expect("spawn fuzz thread");
     handle.join().expect("fuzz pass must not panic or overflow");
+}
+
+fn make_gfm_table(cols: usize, body_rows: usize) -> String {
+    let header = format!("{}|", "|h".repeat(cols));
+    let delim = format!("{}|", "|-".repeat(cols));
+    let body = "x\n".repeat(body_rows);
+    format!("{header}\n{delim}\n{body}")
+}
+
+#[test]
+fn many_tables_in_one_message_respect_ui_document_table_budget() {
+    use t3_ui::screens::thread::blocks::flatten::BlockKind;
+
+    // 5x and 20x (256x64) tables in one message: previously 5 tables took >15s and >5 GiB
+    // in the timeline because each Table block re-parsed independently without a message budget.
+    let big_table = make_gfm_table(256, 63);
+    let five_big = format!(
+        "before-5-tables\n\n{}after-5-tables",
+        (0..5).map(|_| format!("{big_table}\n")).collect::<String>()
+    );
+    render_in_timeline(&five_big, "after-5-tables");
+    render_in_chat_markdown(&five_big, "before-5-tables");
+
+    let twenty_big = format!(
+        "{}after-20-tables",
+        (0..20)
+            .map(|_| format!("{big_table}\n"))
+            .collect::<String>()
+    );
+    render_in_timeline(&twenty_big, "after-20-tables");
+
+    // 10x (20x100 = 2,000-cell) tables: each fits the per-table cap, so only the message-wide
+    // 4,000-cell budget stops all 10 from rendering as UI grids (both single-shot and streamed).
+    let medium_table = make_gfm_table(20, 99);
+    let ten_medium = format!(
+        "{}after-10-tables",
+        (0..10)
+            .map(|i| format!("{medium_table}\nsep-{i}\n\n"))
+            .collect::<String>()
+    );
+    let mut single = MessageFlattener::new("ten-tables");
+    let delta = single.replace("ten-tables", &ten_medium);
+    let budgets: Vec<usize> = (0..delta.document.block_count())
+        .filter_map(|index| delta.document.block(index))
+        .filter(|block| matches!(block.kind, BlockKind::Table))
+        .map(|block| block.table_cell_budget)
+        .collect();
+    assert_eq!(budgets.len(), 10);
+    assert_eq!(&budgets[..2], &[2_000, 2_000]);
+    assert!(
+        budgets[2..].iter().all(|&budget| budget == 0),
+        "tables past the 4,000-cell message budget must degrade: {budgets:?}"
+    );
+
+    // Streaming appends freeze settled blocks; the budget must persist across freezes.
+    let mut streamed = MessageFlattener::new("ten-tables-stream");
+    let mut prefix = String::new();
+    let mut last_doc = delta.document;
+    for i in 0..10 {
+        prefix.push_str(&format!("{medium_table}\nsep-{i}\n\n"));
+        last_doc = streamed.ingest("ten-tables-stream", &prefix).document;
+    }
+    let streamed_total: usize = (0..last_doc.block_count())
+        .filter_map(|index| last_doc.block(index))
+        .map(|block| block.table_cell_budget)
+        .sum();
+    assert!(
+        streamed_total <= 4_000,
+        "streamed table cell budget exceeded 4,000: {streamed_total}"
+    );
+    render_in_timeline(&ten_medium, "after-10-tables");
+
+    // Interleaved HTML tables separated by code fences live in separate Prose/Document blocks
+    // and must share the same 4,000-cell message budget.
+    let html_row = format!("<tr>{}</tr>\n", "<td>x</td>".repeat(20));
+    let html_table = format!("<table>\n{}</table>", html_row.repeat(100));
+    let interleaved_html = (0..10)
+        .map(|i| format!("{html_table}\n\n```txt\nfence-{i}\n```\n\n"))
+        .collect::<String>();
+    let mut html_flattener = MessageFlattener::new("html-tables");
+    let html_delta = html_flattener.replace("html-tables", &interleaved_html);
+    let html_total: usize = (0..html_delta.document.block_count())
+        .filter_map(|index| html_delta.document.block(index))
+        .map(|block| block.table_cell_budget)
+        .sum();
+    assert!(
+        html_total <= 4_000,
+        "interleaved HTML table budget exceeded 4,000: {html_total}"
+    );
+}
+
+#[test]
+fn caught_parser_panic_fails_strict_native_tests() {
+    // Out-of-scope upstream MDX-only panic (`util/character_reference.rs:196`) proves that
+    // `nsh-base`'s `catch_unwind` reports through `log::error!(target: "js", ..)` so strict
+    // native tests (`engine_panics::strict()` / `T3_UI_ENGINE_PANICS=fail`) fail instead of
+    // silently treating a parser crash as an empty document.
+    let handle = std::thread::Builder::new()
+        .name("markdown-panic-visibility".into())
+        .spawn(|| {
+            t3_ui::engine_panics::strict();
+            let _ = Parser::new()
+                .options(MarkdownOptions {
+                    mdx: true,
+                    ..Default::default()
+                })
+                .markdown("![C\0[x]  <img src=\"a.[\0&aolmg\">\n]");
+        })
+        .expect("spawn panic check thread");
+    let err = handle
+        .join()
+        .expect_err("strict native tests must fail when the markdown parser panics");
+    let message = err
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| err.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
+    assert!(
+        message.contains("markdown parser panicked"),
+        "unexpected panic message: {message}"
+    );
 }

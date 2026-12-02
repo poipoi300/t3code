@@ -61,10 +61,24 @@ pub fn markdown_table_leaf(
     id: crate::screens::thread::blocks::flatten::BlockId,
     state: MarkdownTablesState,
 ) -> impl IntoElement {
+    markdown_table_leaf_with_budget(
+        source,
+        computed(|| super::rich::MAX_UI_TABLE_CELLS),
+        id,
+        state,
+    )
+}
+
+pub(in crate::screens::thread) fn markdown_table_leaf_with_budget(
+    source: Memo<Rc<str>>,
+    max_cells: Memo<usize>,
+    id: crate::screens::thread::blocks::flatten::BlockId,
+    state: MarkdownTablesState,
+) -> impl IntoElement {
     let table = state
         .owner
         .run(|| state.tables.with(|tables| *tables.entry(id).or_default()));
-    super::rich::markdown_table_block_with_state(source, table)
+    super::rich::markdown_table_block_with_budget(source, max_cells, table)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

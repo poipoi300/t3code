@@ -54,10 +54,16 @@ pub fn chat_markdown_with_root_classes(
     let math = use_context::<ChatMarkdownSettings>().map(|settings| settings.math_enabled);
     let math_enabled = move || math.is_some_and(|math| math.get());
     let mark = use_context::<MarkdownCitationMark>();
+    let table_budget = use_context::<MarkdownTableBudget>().map(|budget| budget.0);
     let parsed =
         computed(move || parse_chat_markdown(&text(), parse_streaming(), math_enabled(), &plugins));
     let document = computed(move || {
         let mut document = parsed.get();
+        let max_table_cells = table_budget
+            .map_or(super::rich::MAX_UI_MESSAGE_TABLE_CELLS, |budget| {
+                budget.get()
+            });
+        super::rich::enforce_ui_table_budget(&mut document, max_table_cells);
         super::links::MarkdownLinkPlugin {
             context: context.get(),
         }
@@ -109,6 +115,10 @@ pub fn chat_markdown_with_root_classes(
 pub(in crate::screens::thread) struct MarkdownCitationMark(
     pub Memo<Option<std::rc::Rc<super::super::citations::CitationMark>>>,
 );
+
+/// Remaining UI table cell budget granted to a flattened block leaf within a single message.
+#[derive(Clone, Copy)]
+pub(in crate::screens::thread) struct MarkdownTableBudget(pub Memo<usize>);
 
 pub(in crate::screens::thread) fn parse_chat_markdown(
     text: &str,

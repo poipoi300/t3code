@@ -405,6 +405,109 @@ pub fn markdown_table_with_state(
         .child(markdown_table_actions_with_state(table, state))
 }
 
+/// UI table grid caps: normal tables are well below these, while adversarial wide, tall, or
+/// many-table replies degrade to readable plain text instead of allocating thousands of cell
+/// views and `TextView` documents.
+pub(in crate::screens::thread) const MAX_UI_TABLE_COLUMNS: usize = 64;
+pub(in crate::screens::thread) const MAX_UI_TABLE_CELLS: usize = 2_000;
+pub(in crate::screens::thread) const MAX_UI_MESSAGE_TABLE_CELLS: usize = 4_000;
+
+/// Enforce the per-table and remaining message-wide UI table cell caps on `document`, degrading
+/// any table that exceeds them to readable plain text. Returns the cells consumed.
+pub(in crate::screens::thread) fn enforce_ui_table_budget(
+    document: &mut Document,
+    max_cells: usize,
+) -> usize {
+    let limit = max_cells.min(MAX_UI_MESSAGE_TABLE_CELLS);
+    let mut used = 0usize;
+    enforce_ui_table_budget_blocks(&mut document.blocks, limit, &mut used);
+    for note in &mut document.footnotes {
+        enforce_ui_table_budget_blocks(&mut note.children, limit, &mut used);
+    }
+    used
+}
+
+/// Count how many UI table cells `source` would consume within a single message budget.
+pub(in crate::screens::thread) fn ui_table_cells_in_markdown(source: &str) -> usize {
+    let mut doc = nsh_base::text_view::Parser::new().markdown(source);
+    enforce_ui_table_budget(&mut doc, MAX_UI_MESSAGE_TABLE_CELLS)
+}
+
+fn table_grid_cells(table: &Table) -> usize {
+    let columns = table.columns();
+    if columns == 0 {
+        return 0;
+    }
+    columns.saturating_mul(table.rows.len().saturating_add(1))
+}
+
+fn enforce_ui_table_budget_blocks(blocks: &mut [Block], limit: usize, used: &mut usize) {
+    for block in blocks {
+        match block {
+            Block::Table(table) => {
+                let columns = table.columns();
+                let cells = table_grid_cells(table);
+                if columns > MAX_UI_TABLE_COLUMNS
+                    || cells > MAX_UI_TABLE_CELLS
+                    || used.saturating_add(cells) > limit
+                {
+                    *block = degrade_table_to_paragraph(table);
+                } else {
+                    *used = used.saturating_add(cells);
+                }
+            }
+            Block::Blockquote { children, .. } => {
+                enforce_ui_table_budget_blocks(children, limit, used);
+            }
+            Block::List { items, .. } => {
+                for item in items {
+                    enforce_ui_table_budget_blocks(&mut item.children, limit, used);
+                }
+            }
+            Block::Details { children, .. } => {
+                enforce_ui_table_budget_blocks(children, limit, used);
+            }
+            Block::Custom(node) => {
+                enforce_ui_table_budget_blocks(&mut node.children, limit, used);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn degrade_table_to_paragraph(table: &Table) -> Block {
+    let mut content = Vec::new();
+    let mut first_row = true;
+    for row in std::iter::once(&table.head)
+        .chain(&table.rows)
+        .filter(|row| !row.is_empty())
+    {
+        let mut cells: Vec<String> = row
+            .iter()
+            .map(|cell| {
+                cell.content
+                    .iter()
+                    .map(Inline::plain_text)
+                    .collect::<String>()
+                    .trim()
+                    .to_owned()
+            })
+            .collect();
+        while cells.last().is_some_and(String::is_empty) {
+            cells.pop();
+        }
+        if cells.is_empty() {
+            continue;
+        }
+        if !first_row {
+            content.push(Inline::Break);
+        }
+        first_row = false;
+        content.push(Inline::text(cells.join(" | ")));
+    }
+    Block::paragraph(content)
+}
+
 /// A table row's exact block source, supplied by TL-BLOCKS-1 rather than a whole message.
 pub fn markdown_table_block(source: Memo<Rc<str>>) -> impl IntoElement {
     markdown_table_block_with_state(source, MarkdownTableState::default())
@@ -414,8 +517,30 @@ pub fn markdown_table_block_with_state(
     source: Memo<Rc<str>>,
     state: MarkdownTableState,
 ) -> impl IntoElement {
-    let doc =
-        computed(move || source.with(|source| nsh_base::text_view::Parser::new().markdown(source)));
+    markdown_table_block_with_budget(source, computed(|| MAX_UI_TABLE_CELLS), state)
+}
+
+pub(in crate::screens::thread) fn markdown_table_block_with_budget(
+    source: Memo<Rc<str>>,
+    max_cells: Memo<usize>,
+    state: MarkdownTableState,
+) -> impl IntoElement {
+    let doc = computed(move || {
+        let limit = max_cells.get().min(MAX_UI_TABLE_CELLS);
+        source.with(|source| {
+            if limit == 0 {
+                let trimmed = source.trim();
+                return if trimmed.is_empty() {
+                    Document::new(Vec::new())
+                } else {
+                    Document::new(vec![Block::paragraph(vec![Inline::text(trimmed)])])
+                };
+            }
+            let mut doc = nsh_base::text_view::Parser::new().markdown(source);
+            enforce_ui_table_budget(&mut doc, limit);
+            doc
+        })
+    });
     let table = computed(move || {
         doc.with(|doc| {
             doc.blocks.iter().find_map(|block| {

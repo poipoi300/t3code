@@ -14,8 +14,8 @@ use crate::screens::composer::send::{ComposerSendClient, PendingMessages, pendin
 use crate::screens::thread::citations::{CitationDocument, ThreadCitations, selection_toolbar};
 use crate::screens::thread::find::{FindKind, FindState, ThreadFind, thread_find_bar};
 use crate::screens::thread::markdown::base::{
-    ChatMarkdownSettings, MarkdownCitationMark, chat_markdown, chat_markdown_blocks,
-    chat_markdown_leaf, parse_chat_markdown, starts_with_heading,
+    ChatMarkdownSettings, MarkdownCitationMark, MarkdownTableBudget, chat_markdown,
+    chat_markdown_blocks, chat_markdown_leaf, parse_chat_markdown, starts_with_heading,
 };
 use crate::screens::thread::markdown::code_block::{
     CodeBlockOptions, CodeBlockProps, CodeBlockState, extract_fence_title,
@@ -1153,10 +1153,16 @@ fn timeline_row_content(
                                 .unwrap_or_else(|| Rc::from(""))
                         })
                     });
+                    let max_cells = computed(move || {
+                        leaf.with(|leaf| {
+                            leaf.as_ref().map_or(0, |leaf| leaf.block.table_cell_budget)
+                        })
+                    });
                     let id = leaf
                         .with_untracked(|leaf| leaf.as_ref().expect("table leaf").block.id.clone());
-                    crate::screens::thread::markdown::links::markdown_table_leaf(
+                    crate::screens::thread::markdown::links::markdown_table_leaf_with_budget(
                         source,
+                        max_cells,
                         id,
                         options.state.tables,
                     )
@@ -1395,6 +1401,9 @@ fn prose_cell(
             cell.with(|cell| (cell.id == CellId::Block(mark.block.clone())).then_some(mark))
         }))
     });
+    let table_budget = MarkdownTableBudget(computed(move || {
+        leaf.with(|leaf| leaf.as_ref().map_or(0, |leaf| leaf.block.table_cell_budget))
+    }));
     let citation_plugins = plugins.clone();
     let prose = view()
         .app_class(tw("min-w-0"))
@@ -1403,6 +1412,7 @@ fn prose_cell(
             let preserve = preserve.get();
             untracked(|| {
                 provide_context(plugins.clone().with(PreserveLineBreaks(preserve)));
+                provide_context(table_budget);
                 if let Some(mark) = mark {
                     provide_context(mark);
                 }

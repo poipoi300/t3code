@@ -4,6 +4,12 @@
 
 use nsh_base::text_view::{Block, Inline, MarkdownOptions, Parser};
 
+/// Mirror `t3-ui`'s UI table grid caps (`rich.rs`): tables past these bounds degrade to
+/// plain text in the guest page, so images inside them are not drawn and must not be authorised.
+const MAX_UI_TABLE_COLUMNS: usize = 64;
+const MAX_UI_TABLE_CELLS: usize = 2_000;
+const MAX_UI_MESSAGE_TABLE_CELLS: usize = 4_000;
+
 /// The source of every image the page draws, the ones behind a closed disclosure included.
 pub(super) fn image_sources(text: &str, streaming: bool) -> Vec<String> {
     let document = Parser::new()
@@ -14,27 +20,38 @@ pub(super) fn image_sources(text: &str, streaming: bool) -> Vec<String> {
         })
         .markdown(text);
     let mut sources = Vec::new();
-    read_blocks(&document.blocks, &mut sources);
+    let mut table_cells_used = 0usize;
+    read_blocks(&document.blocks, &mut sources, &mut table_cells_used);
     for note in &document.footnotes {
-        read_blocks(&note.children, &mut sources);
+        read_blocks(&note.children, &mut sources, &mut table_cells_used);
     }
     sources
 }
 
 // Recursion is safe here: the parser bounds how deep its document nests.
-fn read_blocks(blocks: &[Block], sources: &mut Vec<String>) {
+fn read_blocks(blocks: &[Block], sources: &mut Vec<String>, table_cells_used: &mut usize) {
     for block in blocks {
         match block {
             Block::Paragraph { content } | Block::Heading { content, .. } => {
                 read_inlines(content, sources);
             }
-            Block::Blockquote { children, .. } => read_blocks(children, sources),
+            Block::Blockquote { children, .. } => read_blocks(children, sources, table_cells_used),
             Block::List { items, .. } => {
                 for item in items {
-                    read_blocks(&item.children, sources);
+                    read_blocks(&item.children, sources, table_cells_used);
                 }
             }
             Block::Table(table) => {
+                let cols = table.columns();
+                let rows = 1 + table.rows.len();
+                let cells = cols.saturating_mul(rows);
+                if cols > MAX_UI_TABLE_COLUMNS
+                    || cells > MAX_UI_TABLE_CELLS
+                    || table_cells_used.saturating_add(cells) > MAX_UI_MESSAGE_TABLE_CELLS
+                {
+                    continue;
+                }
+                *table_cells_used = table_cells_used.saturating_add(cells);
                 for cell in table.head.iter().chain(table.rows.iter().flatten()) {
                     read_inlines(&cell.content, sources);
                 }
@@ -43,12 +60,12 @@ fn read_blocks(blocks: &[Block], sources: &mut Vec<String>) {
                 summary, children, ..
             } => {
                 read_inlines(summary, sources);
-                read_blocks(children, sources);
+                read_blocks(children, sources, table_cells_used);
             }
             Block::Custom(node) if node.children.is_empty() => {
                 read_inlines(&node.content, sources);
             }
-            Block::Custom(node) => read_blocks(&node.children, sources),
+            Block::Custom(node) => read_blocks(&node.children, sources, table_cells_used),
             // Code, formulas and rules draw no image; neither does a kind added later until it
             // is read here.
             _ => {}

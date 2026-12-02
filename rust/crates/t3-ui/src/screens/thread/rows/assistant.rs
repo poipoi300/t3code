@@ -36,7 +36,10 @@ use crate::screens::thread::blocks::flatten::{
     Block, BlockId, BlockKind, MessageFlattener, StreamBlocks,
 };
 use crate::screens::thread::markdown::{
-    base::{chat_markdown, chat_markdown_blocks, chat_markdown_leaf, starts_with_heading},
+    base::{
+        MarkdownTableBudget, chat_markdown, chat_markdown_blocks, chat_markdown_leaf,
+        starts_with_heading,
+    },
     code_block::{
         CodeBlockOptions, CodeBlockProps, CodeBlockState, extract_fence_title, markdown_code_block,
     },
@@ -412,8 +415,11 @@ fn render_markdown_leaf(
                 4 => {
                     let id = leaf.with_untracked(|leaf| leaf.block.id.clone());
                     let source = computed(move || leaf.with(|leaf| leaf.text.clone()));
-                    crate::screens::thread::markdown::links::markdown_table_leaf(
+                    let max_cells =
+                        computed(move || leaf.with(|leaf| leaf.block.table_cell_budget));
+                    crate::screens::thread::markdown::links::markdown_table_leaf_with_budget(
                         source,
+                        max_cells,
                         id,
                         state.tables,
                     )
@@ -457,10 +463,14 @@ fn render_prose_leaf(
         )
     });
     let plugins = use_context::<nsh_base::text_view::MarkdownPlugins>().unwrap_or_default();
+    let table_budget = MarkdownTableBudget(computed(move || {
+        leaf.with(|leaf| leaf.block.table_cell_budget)
+    }));
     dynamic(move || {
         let (preserve, heading) = presentation.get();
         untracked(|| {
             provide_context(plugins.clone().with(PreserveAssistantBreaks(preserve)));
+            provide_context(table_budget);
             chat_markdown_leaf(
                 heading,
                 chat_markdown(

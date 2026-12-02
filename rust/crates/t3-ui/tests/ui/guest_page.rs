@@ -899,6 +899,15 @@ fn hostile_assistant_replies_render_without_crashing_the_guest_page() {
         "<td colspan=64>cell</td>".repeat(500),
         "<tr></tr>\n".repeat(1_500)
     );
+    let one_big_gfm = format!(
+        "{}|\n{}|\n{}",
+        "|h".repeat(256),
+        "|-".repeat(256),
+        "x\n".repeat(63)
+    );
+    let five_big_gfm = (0..5)
+        .map(|_| format!("{one_big_gfm}\n"))
+        .collect::<String>();
     let rows = [
         assistant_row("thread:shared", "h1", 1, "a\n-|\n- <"),
         assistant_row("thread:shared", "h2", 2, "i\n-\n--\ne\n-"),
@@ -910,7 +919,8 @@ fn hostile_assistant_replies_render_without_crashing_the_guest_page() {
         assistant_row("thread:shared", "h8", 8, "<![CDATA\u{5e3}aaa&;"),
         assistant_row("thread:shared", "h9", 9, &deep_html),
         assistant_row("thread:shared", "h10", 10, &wide_table),
-        assistant_row("thread:shared", "h11", 11, "Guest still alive"),
+        assistant_row("thread:shared", "h11", 11, &five_big_gfm),
+        assistant_row("thread:shared", "h12", 12, "Guest still alive"),
     ];
     let turn_items: Vec<_> = rows.iter().map(|row| row["item"].clone()).collect();
     probe.push(json!({

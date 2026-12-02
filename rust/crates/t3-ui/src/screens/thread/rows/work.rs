@@ -39,7 +39,8 @@ use crate::runtime::tasks::TaskOwner;
 use crate::runtime::{Rt, Shared, rt};
 use crate::screens::thread::blocks::flatten::{BlockId, BlockKind, MessageFlattener};
 use crate::screens::thread::markdown::base::{
-    chat_markdown, chat_markdown_blocks, chat_markdown_leaf, starts_with_heading,
+    MarkdownTableBudget, chat_markdown, chat_markdown_blocks, chat_markdown_leaf,
+    starts_with_heading,
 };
 use crate::state::nav::{Navigator, Route};
 use crate::theme::{cn, tw};
@@ -872,6 +873,7 @@ fn expanded_tool_content(row: &WorkEntryRow) -> AnyElement {
 struct ReasoningLeaf {
     text: Rc<str>,
     streaming: bool,
+    table_cell_budget: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -950,6 +952,7 @@ impl ReasoningRender {
                 let value = Shared(Rc::new(ReasoningLeaf {
                     text,
                     streaming: streaming && block.id.index + 1 == count,
+                    table_cell_budget: block.table_cell_budget,
                 }));
                 if block.id.index == slots.len() {
                     slots.push(signal(value));
@@ -966,6 +969,7 @@ impl ReasoningRender {
                         *leaf = Shared(Rc::new(ReasoningLeaf {
                             text: leaf.text.clone(),
                             streaming: live,
+                            table_cell_budget: leaf.table_cell_budget,
                         }));
                     }
                 });
@@ -1003,6 +1007,9 @@ pub fn reasoning_trace_content(
                             when(
                                 move || visible.get(),
                                 move || {
+                                    provide_context(MarkdownTableBudget(computed(move || {
+                                        slot.with(|leaf| leaf.table_cell_budget)
+                                    })));
                                     chat_markdown_leaf(
                                         slot.with_untracked(|leaf| starts_with_heading(&leaf.text)),
                                         chat_markdown(

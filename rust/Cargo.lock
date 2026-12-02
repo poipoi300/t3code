@@ -3328,15 +3328,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c41e0c4fef86961ac6d6f8a82609f55f31b05e4fce149ac5710e439df7619ba4"
 
 [[package]]
-name = "markdown"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5cab8f2cadc416a82d2e783a1946388b31654d391d1c7d92cc1f03e295b1deb"
-dependencies = [
- "unicode-id",
-]
-
-[[package]]
 name = "markup5ever"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3616,7 +3607,7 @@ dependencies = [
 [[package]]
 name = "nsh-base"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=7517ff9203fd59dd4e59467407a1ef6b7d846ba4#7517ff9203fd59dd4e59467407a1ef6b7d846ba4"
+source = "git+https://github.com/poipoi300/nsh?rev=b296c9fabaffaa33f3e172b5b634ea165972238e#b296c9fabaffaa33f3e172b5b634ea165972238e"
 dependencies = [
  "chrono",
  "html5ever",
@@ -3635,7 +3626,7 @@ dependencies = [
 [[package]]
 name = "nsh-core"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=7517ff9203fd59dd4e59467407a1ef6b7d846ba4#7517ff9203fd59dd4e59467407a1ef6b7d846ba4"
+source = "git+https://github.com/poipoi300/nsh?rev=b296c9fabaffaa33f3e172b5b634ea165972238e#b296c9fabaffaa33f3e172b5b634ea165972238e"
 dependencies = [
  "cap-std 4.0.3",
  "crc32fast",
@@ -3664,7 +3655,7 @@ dependencies = [
 [[package]]
 name = "nsh-macros"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=7517ff9203fd59dd4e59467407a1ef6b7d846ba4#7517ff9203fd59dd4e59467407a1ef6b7d846ba4"
+source = "git+https://github.com/poipoi300/nsh?rev=b296c9fabaffaa33f3e172b5b634ea165972238e#b296c9fabaffaa33f3e172b5b634ea165972238e"
 dependencies = [
  "imagesize",
  "proc-macro2",
@@ -3677,7 +3668,7 @@ dependencies = [
 [[package]]
 name = "nsh-markdown"
 version = "1.0.0"
-source = "git+https://github.com/poipoi300/nsh?rev=7517ff9203fd59dd4e59467407a1ef6b7d846ba4#7517ff9203fd59dd4e59467407a1ef6b7d846ba4"
+source = "git+https://github.com/poipoi300/nsh?rev=b296c9fabaffaa33f3e172b5b634ea165972238e#b296c9fabaffaa33f3e172b5b634ea165972238e"
 dependencies = [
  "unicode-id",
 ]
@@ -6054,9 +6045,9 @@ dependencies = [
  "html5ever",
  "junction",
  "libc",
- "markdown",
  "notify 8.2.2",
  "nsh-base",
+ "nsh-markdown",
  "regex",
  "reqwest",
  "rustix",

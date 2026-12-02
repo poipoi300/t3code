@@ -45,7 +45,7 @@ pub(super) fn image_paths(text: &str, streaming: bool) -> Vec<String> {
 /// Limits mirroring `nsh-base`'s table bounds so `markdown::to_html_with_options`'s phantom
 /// `<td></td>` padding and `html5ever` cannot exhaust server memory on wide/tall GFM tables.
 const MAX_GFM_TABLE_COLUMNS: usize = 256;
-const MAX_GFM_TABLE_ROWS: usize = 2_000;
+const MAX_GFM_TABLE_CELLS: usize = 16_384;
 const MAX_DOCUMENT_GFM_TABLE_CELLS: usize = 32_768;
 
 fn shown_paths(text: &str, streaming: bool) -> Vec<String> {
@@ -65,11 +65,12 @@ fn shown_paths(text: &str, streaming: bool) -> Vec<String> {
 fn typescript_paths(text: &str) -> Option<Vec<String>> {
     // The HTML parser reads every line ending as a line feed.
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    if has_oversized_gfm_table(&text) {
+    let tree = markdown::to_mdast(&text, &markdown::ParseOptions::gfm()).ok()?;
+    if gfm_tables_exceed_budget(&tree) {
         return None;
     }
     let html = to_html(&text, true)?;
-    if differs_from_typescript(&text, &html) {
+    if differs_from_typescript(&text, &html, &tree) {
         return None;
     }
     let sources = parse(html).image_sources();
@@ -81,94 +82,31 @@ fn typescript_paths(text: &str) -> Option<Vec<String>> {
     )
 }
 
-/// Whether `text` contains a GFM table shape whose `columns × rows` cell padding in
-/// `markdown::to_html_with_options` would exceed the server memory/CPU budget.
-fn has_oversized_gfm_table(text: &str) -> bool {
-    let lines: Vec<&str> = text.split('\n').collect();
+/// Exact GFM table cell count from `to_mdast` (`align.len() × rows`, matching `to_html`'s
+/// phantom-cell padding rule), checked before `to_html` ever runs so multi-table replies
+/// cannot evade the server memory budget.
+fn gfm_tables_exceed_budget(tree: &markdown::mdast::Node) -> bool {
+    use markdown::mdast::Node;
     let mut total_cells = 0usize;
-    let mut idx = 0usize;
-    while idx < lines.len() {
-        let Some(cols) = gfm_delimiter_columns(lines[idx]) else {
-            idx += 1;
-            continue;
-        };
-        if cols > MAX_GFM_TABLE_COLUMNS {
-            return true;
+    let mut pending = vec![tree];
+    while let Some(node) = pending.pop() {
+        if let Node::Table(table) = node {
+            let cols = table.align.len();
+            let rows = table.children.len();
+            let cells = cols.saturating_mul(rows);
+            if cols > MAX_GFM_TABLE_COLUMNS || cells > MAX_GFM_TABLE_CELLS {
+                return true;
+            }
+            total_cells = total_cells.saturating_add(cells);
+            if total_cells > MAX_DOCUMENT_GFM_TABLE_CELLS {
+                return true;
+            }
         }
-        let body_rows = lines[idx + 1..]
-            .iter()
-            .take_while(|next| {
-                !strip_container_prefix(next)
-                    .trim_matches([' ', '\t'])
-                    .is_empty()
-            })
-            .count();
-        let rows = body_rows.saturating_add(1);
-        if rows > MAX_GFM_TABLE_ROWS {
-            return true;
+        if let Some(children) = node.children() {
+            pending.extend(children.iter());
         }
-        total_cells = total_cells.saturating_add(cols.saturating_mul(rows));
-        if total_cells > MAX_DOCUMENT_GFM_TABLE_CELLS {
-            return true;
-        }
-        idx += body_rows + 1;
     }
     false
-}
-
-fn strip_container_prefix(mut line: &str) -> &str {
-    loop {
-        line = line.trim_start_matches([' ', '\t']);
-        if let Some(rest) = line.strip_prefix('>') {
-            line = rest;
-            continue;
-        }
-        let bytes = line.as_bytes();
-        if bytes.len() >= 2
-            && matches!(bytes[0], b'-' | b'*' | b'+')
-            && matches!(bytes[1], b' ' | b'\t')
-        {
-            line = &line[2..];
-            continue;
-        }
-        let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
-        if digits > 0
-            && digits <= 9
-            && bytes.get(digits).is_some_and(|&b| b == b'.' || b == b')')
-            && bytes
-                .get(digits + 1)
-                .is_some_and(|&b| b == b' ' || b == b'\t')
-        {
-            line = &line[digits + 2..];
-            continue;
-        }
-        return line;
-    }
-}
-
-fn gfm_delimiter_columns(line: &str) -> Option<usize> {
-    let trimmed = strip_container_prefix(line).trim_matches([' ', '\t']);
-    if !trimmed.contains('|')
-        || !trimmed.contains('-')
-        || !trimmed
-            .bytes()
-            .all(|b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t'))
-    {
-        return None;
-    }
-    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
-    let inner = inner.strip_suffix('|').unwrap_or(inner);
-    let mut cols = 0usize;
-    for cell in inner.split('|') {
-        let cell = cell.trim_matches([' ', '\t']);
-        let cell = cell.strip_prefix(':').unwrap_or(cell);
-        let cell = cell.strip_suffix(':').unwrap_or(cell);
-        if cell.is_empty() || !cell.bytes().all(|b| b == b'-') {
-            return None;
-        }
-        cols += 1;
-    }
-    (cols >= 1).then_some(cols)
 }
 
 /// The same micromark rules as `remark-gfm`; raw HTML stays as written for the HTML parser when
@@ -208,19 +146,16 @@ fn parse(html: String) -> Tree {
 ///   element or foreign content, or that writes a `<!` declaration, with more of the reply after
 ///   it, cannot be copied.
 /// - A footnote only footnotes refer to is not rendered, but this markdown parser renders it.
-fn differs_from_typescript(text: &str, html: &str) -> bool {
+fn differs_from_typescript(text: &str, html: &str, tree: &markdown::mdast::Node) -> bool {
     use markdown::mdast::Node;
     if !text.contains('<') && !text.contains("[^") {
         return false;
     }
-    let Ok(tree) = markdown::to_mdast(text, &markdown::ParseOptions::gfm()) else {
-        return true;
-    };
     // The leaves in order, and the footnotes each footnote (`None`: the reply itself) refers to.
     let mut leaves = Vec::new();
     let mut footnotes = HashSet::new();
     let mut references: HashMap<Option<&str>, Vec<&str>> = HashMap::new();
-    let mut pending = vec![(&tree, None)];
+    let mut pending = vec![(tree, None)];
     while let Some((node, mut within)) = pending.pop() {
         match node {
             Node::FootnoteDefinition(definition) => {
@@ -798,28 +733,29 @@ mod tests {
 
     #[test]
     fn the_reader_is_the_guest_page_s_own_revision() {
-        let pin = |manifest: &str| {
+        let pin = |manifest: &str, dep: &str| {
+            let prefix = format!("{dep} =");
             let line = manifest
                 .lines()
-                .find(|line| line.starts_with("nsh-base ="))
-                .expect("nsh-base");
+                .find(|line| line.starts_with(&prefix))
+                .expect(dep);
             let rev = line.split("rev = \"").nth(1).expect("rev");
             rev.split('"').next().expect("rev").to_owned()
         };
-        assert_eq!(
-            pin(include_str!("../../Cargo.toml")),
-            pin(include_str!("../../../t3-ui/Cargo.toml")),
-            "move both pins together"
-        );
+        let host = include_str!("../../Cargo.toml");
+        let ui_rev = pin(include_str!("../../../t3-ui/Cargo.toml"), "nsh-base");
+        assert_eq!(pin(host, "nsh-base"), ui_rev, "move both pins together");
+        assert_eq!(pin(host, "markdown"), ui_rev, "keep nsh-markdown in sync");
     }
 
     #[test]
     fn a_reply_the_parser_cannot_survive_names_no_image() {
         let image = "![a](/work/a.png)\n\n";
-        // `markdown-rs` panics on these.
+        // Upstream `markdown-rs` 1.0.0 panicked on these; vendored `nsh-markdown` survives
+        // and matches TypeScript's `chatMarkdownImageSources`.
         for shape in ["a\n-|\n- <", "i\n-\n--\ne\n-"] {
             let text = format!("{image}{shape}");
-            assert!(image_paths(&text, false).is_empty(), "{shape:?}");
+            assert_eq!(image_paths(&text, false), ["/work/a.png"], "{shape:?}");
         }
         // Deeper than a worker's stack holds: still read.
         let deep = format!("{image}{}<b>x</b>", ">".repeat(20_000));
@@ -841,8 +777,7 @@ mod tests {
 
         // 24 KB and 96 KB GFM tables with wide headers and short body rows: the guest page reader
         // degrades the table without OOM and keeps the outside image, while `image_paths` refuses
-        // the reply fail-closed before crates.io `markdown::to_html_with_options` can pad phantom
-        // `<td>` cells into O(columns × rows) memory.
+        // the reply fail-closed before `to_html` can pad phantom `<td>` cells into O(cols × rows).
         for n in [4_000usize, 16_000usize] {
             let gfm = format!(
                 "![ok](/work/ok.png)\n\n{}\n{}\n{}",
@@ -852,6 +787,68 @@ mod tests {
             );
             assert_eq!(page::image_sources(&gfm, false), ["/work/ok.png"]);
             assert!(image_paths(&gfm, false).is_empty());
+        }
+
+        // Round 3 Finding 1 (`B3_trick_500`): a 1-column table followed by a heading and a
+        // 256×500 table inside the same non-blank run, repeated to ~130 KB (8.2M padded cells).
+        // Exact `to_mdast` table cell counting must catch it fail-closed before `to_html` runs.
+        let block = format!(
+            "|a|\n|-|\nx\n# h\n{}\n{}\n{}\n",
+            "|a".repeat(256),
+            "|-".repeat(256),
+            "b\n".repeat(500),
+        );
+        let mut trick = String::from("![ok](/work/ok.png)\n\n");
+        while trick.len() + block.len() <= MAX_REPLY_BYTES {
+            trick.push_str(&block);
+        }
+        let t0 = std::time::Instant::now();
+        assert!(image_paths(&trick, false).is_empty());
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(5),
+            "evasion multi-table reply took too long: {:?}",
+            t0.elapsed()
+        );
+
+        // UI table-cap parity: an image inside a table past the UI's 2,000-cell cap is degraded
+        // to text by the guest page and must not be authorised, while an outside image still is.
+        let medium_table = format!(
+            "![outside](/work/outside.png)\n\n{}\n{}\n| ![inside](/work/inside.png) {}\n{}",
+            "|a".repeat(50),
+            "|-".repeat(50),
+            "|x".repeat(49),
+            "b\n".repeat(49),
+        );
+        assert_eq!(image_paths(&medium_table, false), ["/work/outside.png"]);
+    }
+
+    #[test]
+    fn quadratic_markdown_shapes_finish_fast_in_host() {
+        let prefix = "![ok](/work/ok.png)\n\n";
+        let fill = |pat: &str, max_bytes: usize| {
+            let budget = max_bytes - prefix.len();
+            format!("{prefix}{}", pat.repeat(budget / pat.len()))
+        };
+        let cases = [
+            ("a <? 128KB", fill("a <?", MAX_REPLY_BYTES)),
+            ("a <!-- 128KB", fill("a <!-- ", MAX_REPLY_BYTES)),
+            (
+                "deep > 120k",
+                format!("{prefix}{}<b>x</b>", ">".repeat(120_000)),
+            ),
+            (
+                "deep - 20k",
+                format!("{prefix}{}x <b>y</b>", "- ".repeat(20_000)),
+            ),
+        ];
+        for (name, reply) in cases {
+            let t0 = std::time::Instant::now();
+            let _ = image_paths(&reply, false);
+            assert!(
+                t0.elapsed() < std::time::Duration::from_secs(5),
+                "host image_paths was too slow on {name}: {:?}",
+                t0.elapsed()
+            );
         }
     }
 

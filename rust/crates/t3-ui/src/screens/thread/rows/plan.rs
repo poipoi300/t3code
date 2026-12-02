@@ -3,7 +3,7 @@
 use crate::i18n::{Text, Value, t, tr};
 use crate::runtime::Shared;
 use crate::screens::thread::blocks::flatten::{Block, BlockId, BlockKind, MessageFlattener};
-use crate::screens::thread::markdown::base::chat_markdown;
+use crate::screens::thread::markdown::base::{MarkdownTableBudget, chat_markdown};
 use crate::screens::thread::markdown::code_block::{
     CodeBlockOptions, CodeBlockProps, CodeBlockState, extract_fence_title, markdown_code_block,
 };
@@ -476,18 +476,23 @@ fn plan_blocks(state: PlanState, preview: bool) -> impl IntoElement {
                 untracked(|| match shape {
                     0 => view().into_element(),
                     2 => plan_code_chunk(slot, state, preview),
-                    _ => chat_markdown(
-                        move || {
-                            slot.with(|leaf| {
-                                if preview {
-                                    leaf.preview.to_string()
-                                } else {
-                                    leaf.block.text.as_deref().unwrap_or("").to_owned()
-                                }
-                            })
-                        },
-                        || false,
-                    )
+                    _ => {
+                        provide_context(MarkdownTableBudget(computed(move || {
+                            slot.with(|leaf| leaf.block.table_cell_budget)
+                        })));
+                        chat_markdown(
+                            move || {
+                                slot.with(|leaf| {
+                                    if preview {
+                                        leaf.preview.to_string()
+                                    } else {
+                                        leaf.block.text.as_deref().unwrap_or("").to_owned()
+                                    }
+                                })
+                            },
+                            || false,
+                        )
+                    }
                     .into_element(),
                 })
             })
