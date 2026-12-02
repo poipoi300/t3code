@@ -223,6 +223,15 @@ fn canonicalizing_a_diff_link_preserves_the_history_operation() {
                 change(CANONICAL, 1, kind)
             );
         }
+        for unmatched in [
+            change(CANONICAL, 1, Traverse),
+            change(CANONICAL, 2, Replace),
+        ] {
+            tx.unbounded_send(Ok(change(ALIAS, 1, Push))).unwrap();
+            assert!(futures::poll!(changes.next()).is_pending());
+            tx.unbounded_send(Ok(unmatched.clone())).unwrap();
+            assert_eq!(changes.next().await.unwrap().unwrap(), unmatched);
+        }
         let unrelated = change("/env/other?diff=true", 1, Replace);
         tx.unbounded_send(Ok(change(ALIAS, 1, Push))).unwrap();
         assert!(futures::poll!(changes.next()).is_pending());

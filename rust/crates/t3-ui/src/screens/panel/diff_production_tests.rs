@@ -644,6 +644,84 @@ fn p03_r2_probe_noop_go_does_not_swallow_fresh_push() {
     app.wait_for(SCOPE).expect("fresh marked link opens Diff");
 }
 
+#[component]
+fn MarkerHistory() -> impl IntoElement {
+    use crate::state::nav::Navigator;
+    use UrlChangeKind::{Current, Push, Replace};
+    let history = Rc::new(History::new(vec![MISSING.into()], 0, false));
+    let location = Location::parse(MISSING);
+    let urls = UrlState::install(
+        location.clone(),
+        Navigator::new(location.route),
+        history.clone(),
+    );
+    let steps = stored(
+        [
+            (Push, 1, MISSING, false),
+            (Current, 1, MISSING, true),
+            (Replace, 1, MISSING, false),
+            (Push, 2, MISSING, true),
+            (Current, 3, MISSING, false),
+            (Push, 4, MISSING, true),
+            (Current, 4, "/env/gone", false),
+        ]
+        .into_iter(),
+    );
+    view()
+        .child(control("advance-history", move || {
+            let (kind, history_index, path, can_go_forward) =
+                steps.with(|steps| steps.next().expect("next notification"));
+            let snapshot = UrlSnapshot {
+                path: path.into(),
+                history_index,
+                can_go_forward,
+                ..history.snapshot()
+            };
+            history
+                .updates
+                .unbounded_send(UrlChange { snapshot, kind })
+                .expect("live history");
+        }))
+        .child(text(move || {
+            format!(
+                "{} forward={} marker={}",
+                urls.entry_identity().unwrap_or_default(),
+                urls.can_go_forward.get(),
+                urls.fresh_diff.with(|key| key
+                    .as_ref()
+                    .map_or("none", |key| key.thread.0.as_str())
+                    .to_owned())
+            )
+        }))
+}
+
+#[test]
+fn p03_current_snapshots_preserve_only_the_same_pending_marker() {
+    static FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = Headless::start(EngineConfig {
+        ui_sets: crate::registries(),
+        ..EngineConfig::new(Root::of::<MarkerHistory>())
+    })
+    .expect("history fixture");
+    app.wait_for("text:index:0 forward=false marker=none")
+        .expect("initial Current cannot open Diff");
+    for expected in [
+        "index:1 forward=false marker=gone",
+        "index:1 forward=true marker=gone",
+        "index:1 forward=false marker=none",
+        "index:2 forward=true marker=gone",
+        "index:3 forward=false marker=none",
+        "index:4 forward=true marker=gone",
+        "index:4 forward=false marker=none",
+    ] {
+        app.press("id:advance-history")
+            .expect("publish notification");
+        app.wait_for(&format!("text:{expected}"))
+            .expect("applied history notification");
+    }
+}
+
 #[test]
 fn p03_a_marked_replace_preserves_live_panel_state() {
     let mut app = start(BASE, false);

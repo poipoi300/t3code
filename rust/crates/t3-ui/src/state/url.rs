@@ -336,6 +336,38 @@ mod boot_tests {
     use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
 
     #[test]
+    fn snapshot_only_adapters_report_current_for_every_location() {
+        use futures::StreamExt;
+        struct Snapshots;
+        impl UrlClient for Snapshots {
+            fn watch(&self) -> super::LocalBoxStream<'static, super::UrlSnapshot> {
+                futures::stream::iter([0, 1].map(|index| super::UrlSnapshot {
+                    path: "/env/thread?diff=true".into(),
+                    history_index: index,
+                    entry_key: None,
+                    can_go_back: index > 0,
+                    can_go_forward: false,
+                    policy: None,
+                }))
+                .boxed_local()
+            }
+            fn navigate(
+                &self,
+                _: super::UrlRequest,
+            ) -> super::LocalBoxFuture<'static, Result<(), super::Text>> {
+                unreachable!()
+            }
+        }
+        let kinds = futures::executor::block_on(
+            Snapshots
+                .watch_changes()
+                .map(|change| change.kind)
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(kinds, [super::UrlChangeKind::Current; 2]);
+    }
+
+    #[test]
     fn a_failed_first_snapshot_exposes_the_startup_error() {
         struct Failed;
         impl super::UrlClient for Failed {
