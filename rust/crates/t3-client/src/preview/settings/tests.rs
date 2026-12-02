@@ -802,6 +802,43 @@ fn clearing_one_of_multiple_servers_never_removes_the_profile() {
 }
 
 #[test]
+fn profile_data_distinguishes_offline_known_hosts_from_restricted_hosts() {
+    let mut fixture = Fixture::new("work");
+    fixture.peer.set_label("Peer studio");
+    let peer = fixture
+        .pool
+        .run_until(fixture.client.pair(fixture.peer.pairing()))
+        .expect("pair peer");
+    fixture.pool.run_until_stalled();
+    let service = fixture.client.browser_settings();
+    assert_eq!(service.profile_data_availability(), Ok(()));
+
+    fixture.peer.disconnect_sockets();
+    fixture.pool.run_until_stalled();
+    assert!(
+        fixture.client.store().snapshot().environments[&peer]
+            .config
+            .is_some()
+    );
+    assert_eq!(
+        service.profile_data_availability(),
+        Err(ProfileDataUnavailable::Offline("Peer studio".into()))
+    );
+
+    fixture.peer.set_permissions(&["orchestration:read"]);
+    fixture
+        .pool
+        .run_until(fixture.client.reconnect(&peer))
+        .expect("reconnect peer");
+    fixture.pool.run_until_stalled();
+    assert_eq!(
+        service.profile_data_availability(),
+        Err(ProfileDataUnavailable::Restricted("Peer studio".into()))
+    );
+    assert!(fixture.peer.calls(CLEAR).is_empty());
+}
+
+#[test]
 fn disabled_registrations_are_not_profile_data_destinations() {
     let mut fixture = Fixture::new("work");
     fixture
@@ -1026,6 +1063,52 @@ fn browser_and_scoped_settings_saves_keep_their_place_among_direct_writes() {
         earlier.expect("save from settings");
         latest.expect("save direct edit");
         assert!(fixture.stored_settings().browser_auto_show_floating_preview);
+    }
+}
+
+#[test]
+fn ordinary_browser_and_scoped_saves_merge_the_current_storage_record() {
+    for save in ["ordinary", "browser", "scoped"] {
+        let mut fixture = Fixture::new("default");
+        let prefs = fixture.client.composer_preferences();
+        fixture
+            .pool
+            .run_until(prefs.load())
+            .expect("load preferences");
+        let other_window = crate::thread_views::composer::preferences::ComposerPreferences::new(
+            Rc::new(fixture.host.platform()),
+        );
+        fixture
+            .pool
+            .run_until(other_window.update(|settings| {
+                settings.browser_profiles[0].name = "Research".into();
+            }))
+            .expect("save from another window");
+        assert_eq!(prefs.snapshot().browser_profiles[0].name, "Work");
+
+        match save {
+            "browser" => fixture.pool.run_until(
+                fixture
+                    .client
+                    .browser_settings()
+                    .save(None, BrowserPreference::AutoShowFloatingPreview(false)),
+            ),
+            "scoped" => fixture.pool.run_until(
+                fixture.client.settings().update_client(
+                    [("browserAutoShowFloatingPreview".into(), json!(false))]
+                        .into_iter()
+                        .collect(),
+                ),
+            ),
+            _ => fixture.pool.run_until(prefs.update(|settings| {
+                settings.browser_auto_show_floating_preview = false;
+            })),
+        }
+        .expect("save setting");
+        let stored = fixture.stored_settings();
+        assert_eq!(stored.browser_profiles[0].name, "Research", "{save}");
+        assert!(!stored.browser_auto_show_floating_preview, "{save}");
+        assert_eq!(*prefs.snapshot(), stored, "{save}");
     }
 }
 

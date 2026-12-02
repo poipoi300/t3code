@@ -2215,6 +2215,27 @@ mod action_binding_tests {
     }
 
     #[test]
+    fn restore_failure_refreshes_an_existing_registration_enabled_flag() {
+        let pool = LocalPool::new();
+        let spawner = pool.spawner();
+        let spawn: Spawner = Rc::new(move |task| spawner.spawn_local(task).expect("fixture task"));
+        let peer = FakeEnvironment::new("peer", spawn.clone());
+        let restored = ClientRuntime::new(
+            peer.platform(),
+            ClientStore::default(),
+            OrchestrationV2CreationSource::Web,
+            spawn,
+        );
+        let id = EnvironmentId("peer".into());
+        restored.list(id.clone(), "Studio".into(), false);
+        assert!(restored.enabled_environments().is_empty());
+        // Like restore after start_saved fails, refresh the placeholder without attaching a client.
+        restored.list(id.clone(), "Studio".into(), true);
+        assert_eq!(restored.enabled_environments()[0].id, id);
+        assert!(restored.environments()[0].state.desired);
+    }
+
+    #[test]
     fn action_binding_requires_a_live_session_and_target() {
         let mut pool = LocalPool::new();
         let spawner = pool.spawner();

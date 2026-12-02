@@ -1125,6 +1125,25 @@ fn profile_data_menu_names_the_unreachable_environment() {
 }
 
 #[test]
+fn profile_data_menu_names_the_host_that_requires_permission() {
+    let _fixture = super::sh_keys::NSH_FIXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut app = tall_browser(BrowserHost::Restricted, Scenario::Default);
+    app.wait_for("This connection does not allow browser previews.")
+        .expect("connect without preview permission");
+    app.press("role:button[Work profile options]")
+        .expect("open menu");
+    app.wait_for("Permission to clear profile data is required on Fake host.")
+        .expect("show the missing permission and host");
+    for label in ["Clear cookies and cache", "Remove profile and data"] {
+        let item = format!("role:menuitem[{label}]");
+        assert_eq!(app.screen().matches(&item), Ok(true));
+        assert_eq!(app.screen().press_target(&item), Ok(None));
+    }
+}
+
+#[test]
 fn profile_data_menu_disables_clear_and_removal_without_a_browser() {
     let mut app = tall_browser(BrowserHost::Unavailable, Scenario::Default);
     app.wait_for("Browser unavailable").expect("connect");
