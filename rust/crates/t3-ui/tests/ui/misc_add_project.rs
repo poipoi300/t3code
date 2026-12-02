@@ -59,6 +59,7 @@ impl AddProjectClient for RejectedProject {
 #[derive(Clone, PartialEq, Props)]
 struct HarnessProps {
     denied: bool,
+    repository_offline: bool,
 }
 
 #[component]
@@ -70,7 +71,11 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let client = Rc::new(RejectedProject {
         view: RefCell::new(AddProjectView {
             revision: 1,
-            step: Step::LocalFolder,
+            step: if props.repository_offline {
+                Step::Repository
+            } else {
+                Step::LocalFolder
+            },
             query: "~/projects/existing".into(),
             placeholder: "Project path".into(),
             groups: vec![ProjectGroup {
@@ -86,9 +91,19 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             }],
             summary: None,
             can_submit: !props.denied,
-            can_report_unavailable: false,
-            submit_label: "Add".into(),
-            submit_accessibility: "Add (Enter)".into(),
+            can_report_unavailable: props.repository_offline,
+            submit_label: if props.repository_offline {
+                "Continue"
+            } else {
+                "Add"
+            }
+            .into(),
+            submit_accessibility: if props.repository_offline {
+                "Continue (Enter)"
+            } else {
+                "Add (Enter)"
+            }
+            .into(),
             can_go_back: false,
             folder_picker_label: None,
             can_pick_folder: false,
@@ -110,10 +125,20 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
 }
 
 fn start(window: (f32, f32), denied: bool) -> Headless {
+    start_harness(
+        window,
+        HarnessProps {
+            denied,
+            repository_offline: false,
+        },
+    )
+}
+
+fn start_harness(window: (f32, f32), props: HarnessProps) -> Headless {
     Headless::start(EngineConfig {
         ui_sets: t3_ui::registries(),
         viewport: size(px(window.0), px(window.1)),
-        ..EngineConfig::new(Root::new::<Harness>(move || HarnessProps { denied }))
+        ..EngineConfig::new(Root::new::<Harness>(move || props.clone()))
     })
     .expect("project harness")
 }
@@ -155,6 +180,26 @@ fn denied_add_and_unsupported_clone_do_not_dispatch() {
             Some("~/projects/existing")
         );
     }
+}
+
+#[test]
+fn inline_repository_enter_cannot_use_the_palette_disconnect_exception() {
+    let _fixture = super::sh_keys::NSH_FIXTURES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut app = start_harness(
+        DESKTOP,
+        HarnessProps {
+            denied: true,
+            repository_offline: true,
+        },
+    );
+    let input = "label:Command palette";
+    app.wait_for(input).expect("mounted inline repository");
+    app.submit(input)
+        .expect("press Enter on the inline surface");
+    assert!(app.screen().shows("Project mutation calls: 0"));
+    assert_eq!(app.screen().enabled("role:button[Continue]"), Ok(false));
 }
 
 struct CompletionFlow {

@@ -85,7 +85,7 @@ pub fn is_windows() -> bool {
     os() == Os::Windows
 }
 
-pub(crate) fn palette_settings_platform()
+pub(crate) fn settings_search_platform()
 -> t3_client::services::settings::search::SettingsSearchPlatform {
     let (mac, windows) = (is_mac(), is_windows());
     #[cfg(target_arch = "wasm32")]
@@ -153,6 +153,47 @@ pub fn code_highlighter() -> Option<nsh_base::text_view::CodeHighlighter> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[component]
+    fn SettingsPlatformFixture() -> impl IntoElement {
+        let platform = settings_search_platform();
+        text(format!(
+            "desktop={} windows={} release={}",
+            platform.desktop, platform.windows, platform.release_channel
+        ))
+    }
+
+    #[test]
+    fn settings_platform_reports_desktop_windows_and_hosted_release() {
+        use nsh_engine::{EngineConfig, Root};
+        static FIXTURES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _fixture = FIXTURES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let release = option_env!("VITE_HOSTED_APP_CHANNEL").is_some_and(|channel| {
+            matches!(
+                channel.trim().to_ascii_lowercase().as_str(),
+                "latest" | "nightly"
+            )
+        });
+        for (os, desktop, windows) in [
+            (Os::Windows, true, true),
+            (Os::Linux, true, false),
+            (Os::Web, false, false),
+        ] {
+            let mut config = EngineConfig::new(Root::of::<SettingsPlatformFixture>());
+            let mut fixture = Registry::new();
+            fixture.register::<SettingsPlatformFixture>();
+            config.ui_sets = crate::registries();
+            config.ui_sets.push(fixture);
+            config.environment.os = os;
+            let mut app = nsh_testing::Headless::start(config).expect("settings platform fixture");
+            app.wait_for(&format!(
+                "desktop={desktop} windows={windows} release={release}"
+            ))
+            .expect("platform facts match the renderer and channel");
+        }
+    }
 
     #[test]
     fn the_picker_counts_as_granted_only_as_nsh_grants_it() {

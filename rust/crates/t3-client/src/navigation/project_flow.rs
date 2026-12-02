@@ -228,7 +228,7 @@ pub struct View {
     pub groups: Vec<Group>,
     pub summary: Option<Summary>,
     pub can_submit: bool,
-    /// A bound palette action can still report why a disconnected host cannot accept it.
+    /// Enter on the palette's Repository step reports a disconnected host even with no query.
     pub can_report_unavailable: bool,
     pub submit_label: Label,
     pub submit_accessibility: Label,
@@ -819,10 +819,8 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
         let busy = self.state.busy.get();
         let query = t3_contracts::wire::trim_js(&draft.query);
         let has_query = !query.is_empty();
-        view.can_report_unavailable = has_query
-            && !busy
-            && draft.step.reports_unavailable_in_palette()
-            && !self.environment_is_connected(environment);
+        view.can_report_unavailable =
+            !busy && draft.step == Step::Repository && !self.environment_is_connected(environment);
         if self.selected_endpoint(environment).is_err() {
             view.error = Some(ClientError::SessionChanged.to_string());
         }
@@ -2103,11 +2101,17 @@ mod tests {
     fn bound_disconnected_environment_uses_the_palette_toast_before_any_write() {
         for step in [Step::LocalFolder, Step::Repository, Step::CloneDestination] {
             let (mut pool, server, session) = submission_fixture(SCOPES, step);
+            assert!(
+                !pool
+                    .run_until(session.resolve_io(false))
+                    .can_report_unavailable
+            );
             server.disconnect_sockets();
             pool.run_until_stalled();
-            assert!(
+            assert_eq!(
                 pool.run_until(session.resolve_io(false))
-                    .can_report_unavailable
+                    .can_report_unavailable,
+                step == Step::Repository,
             );
             session.state.busy.set(true);
             assert!(
@@ -2124,10 +2128,10 @@ mod tests {
             assert!(server.calls("projects.mutate").is_empty());
             assert!(server.calls("projectClone.start").is_empty());
             session.state.draft.borrow_mut().query.clear();
-            assert!(
-                !pool
-                    .run_until(session.resolve_io(false))
-                    .can_report_unavailable
+            assert_eq!(
+                pool.run_until(session.resolve_io(false))
+                    .can_report_unavailable,
+                step == Step::Repository,
             );
         }
     }
@@ -2247,6 +2251,27 @@ mod tests {
                 pool.run_until(session.resolve_io(true));
                 assert_eq!(server.calls("filesystem.browse").len(), 1);
             }
+        }
+    }
+
+    #[test]
+    fn create_folder_hint_requires_permission_to_add_a_project() {
+        for (scopes, can_add) in [
+            (SCOPES, true),
+            (&["orchestration:read", "filesystem:read"][..], false),
+        ] {
+            let (mut pool, server, session) = submission_fixture(scopes, Step::LocalFolder);
+            server.reply(
+                "filesystem.browse",
+                Ok(json!({"parentPath": "/", "entries": []})),
+            );
+            session.set_query("/new-folder".into()).expect("set path");
+            let view = pool.run_until(session.resolve_io(true));
+            assert_eq!(server.calls("filesystem.browse").len(), 1);
+            assert_eq!(view.can_submit, can_add);
+            assert!(view.groups.iter().all(|group| group.items.is_empty()));
+            let hint = Label::key("Press Enter to create this folder and add it as a project.");
+            assert_eq!(view.empty_message, can_add.then_some(hint));
         }
     }
 

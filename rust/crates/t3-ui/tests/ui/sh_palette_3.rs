@@ -1110,11 +1110,17 @@ fn dismissed_clone_progress_stays_closed_when_the_percentage_changes() {
 }
 
 #[test]
-fn mounted_add_project_reports_a_disconnected_host_on_submit() {
+fn disconnected_add_project_buttons_stay_disabled_and_only_repository_enter_toasts() {
     let _fixture = ADD_PROJECT_PALETTE_FIXTURE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for step in ["Local folder", "Repository", "Clone destination"] {
+    let mut failures = Vec::new();
+    for (step, query) in [
+        ("Local folder", "/tmp/extra-project"),
+        ("Repository", ""),
+        ("Repository", "https://localhost/team/repo.git"),
+        ("Clone destination", "https://localhost/team/repo.git"),
+    ] {
         let mut app = start_parity_workspace(DESKTOP);
         app.press_key("mod+k").expect("open palette");
         app.type_text("role:combobox[Command palette]", ">add project")
@@ -1122,37 +1128,53 @@ fn mounted_add_project_reports_a_disconnected_host_on_submit() {
         app.press("role:option[Add project]")
             .expect("select add project");
         let input = "label:Command palette";
-        if step == "Local folder" {
+        let submit = if step == "Local folder" {
             app.press("role:button[Local folder]")
                 .expect("local folder step");
-            app.type_text(input, "/tmp/extra-project")
-                .expect("type a folder");
+            app.type_text(input, query).expect("type a folder");
+            "role:button[/^(Create & )?Add$/]"
         } else {
             app.press("role:button[Git URL]").expect("repository step");
-            app.type_text(input, "https://localhost/team/repo.git")
-                .expect("type a URL");
+            app.type_text(input, query)
+                .expect("focus the repository input");
             if step == "Clone destination" {
                 app.press_key("enter").expect("go to the clone destination");
                 app.wait_for("Repository").expect("destination summary");
+                "role:button[/^(Create & )?Clone$/]"
+            } else {
+                "role:button[Continue]"
             }
-        }
+        };
         app.press_key("shift+f8").expect("drop the current socket");
         app.wait_for("Connection or selection changed. Review and try again.")
             .expect("the form observes the disconnect");
-        if step == "Repository" {
-            let submit = "role:button[Continue]";
-            assert_eq!(app.screen().enabled(submit), Ok(true));
-            app.press(submit)
-                .expect("submit the disconnected repository form");
-        } else {
-            app.press_key("mod+enter")
-                .expect("submit the disconnected path form");
+        let enabled = app.screen().enabled(submit).expect("submit button");
+        if enabled {
+            failures.push(format!("{step} {query:?}: button is enabled"));
         }
-        app.wait_for("Environment unavailable")
-            .unwrap_or_else(|error| panic!("{step}: {error}"));
-        app.wait_for("Fake host is not connected.")
-            .expect("the toast names the selected host");
+        if step == "Repository" {
+            app.submit(input)
+                .expect("press Enter in the repository field");
+            if !app.screen().shows("Environment unavailable") {
+                failures.push(format!("{step} {query:?}: no unavailable toast on Enter"));
+            } else {
+                app.wait_for("Fake host is not connected.")
+                    .expect("the toast names the host");
+            }
+        } else {
+            app.press_key("mod+enter").expect("try the browse shortcut");
+            if app.screen().shows("Environment unavailable") {
+                failures.push(format!(
+                    "{step}: browse shortcut showed the unavailable toast"
+                ));
+            }
+            app.submit(input).expect("press Enter in the browse field");
+            if app.screen().shows("Environment unavailable") {
+                failures.push(format!("{step}: browse Enter showed the unavailable toast"));
+            }
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
@@ -1212,5 +1234,43 @@ fn mounted_palette_search_offers_mac_settings_on_mac() {
         } else {
             assert_eq!(app.screen().matches(selector), Ok(false));
         }
+    }
+}
+
+#[test]
+fn hosted_web_update_track_is_searchable_from_the_palette_and_settings() {
+    let _fixture = ADD_PROJECT_PALETTE_FIXTURE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let hosted = option_env!("VITE_HOSTED_APP_CHANNEL").is_some_and(|channel| {
+        matches!(
+            channel.trim().to_ascii_lowercase().as_str(),
+            "latest" | "nightly"
+        )
+    });
+    let mut app = start_parity_workspace_on(DESKTOP, Some(nsh_core::platform::Os::Web));
+    app.press_key("mod+k").expect("open palette");
+    let query = "role:combobox[Command palette]";
+    app.type_text(query, "update track")
+        .expect("search the palette");
+    let update_track = "role:option[Update track]";
+    if hosted {
+        app.wait_for(update_track)
+            .expect("hosted palette offers update track");
+    } else {
+        assert_eq!(app.screen().matches(update_track), Ok(false));
+    }
+    app.clear(query).expect("clear palette search");
+    app.type_text(query, ">open settings")
+        .expect("find Settings");
+    app.press("role:option[Open settings]")
+        .expect("open Settings");
+    app.type_text("role:combobox[Search settings]", "update track")
+        .expect("search the settings sidebar");
+    if hosted {
+        app.wait_for(update_track)
+            .expect("hosted sidebar offers the same row");
+    } else {
+        assert_eq!(app.screen().matches(update_track), Ok(false));
     }
 }

@@ -423,10 +423,13 @@ pub fn filter_available_settings_search_items(
     let a = availability;
     SETTINGS_SEARCH_ITEMS
         .iter()
-        // About only renders Version and Open source licenses from this table.
+        // Keep the search results for the About rows this app renders.
         .filter(|item| {
             item.to != "/settings/about"
-                || matches!(item.id, "app-version" | "open-source-licenses")
+                || matches!(
+                    item.id,
+                    "app-version" | "open-source-licenses" | "update-track"
+                )
         })
         // The recordings section is part of the browser media port.
         .filter(|item| {
@@ -883,7 +886,10 @@ mod tests {
             .map(|item| item.id)
             .collect();
         about.sort_unstable();
-        assert_eq!(about, ["app-version", "open-source-licenses"]);
+        assert_eq!(
+            about,
+            ["app-version", "open-source-licenses", "update-track"]
+        );
     }
 
     #[test]

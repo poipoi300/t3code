@@ -705,7 +705,7 @@ pub(super) fn add_project_content(
                         let submit = button_submit.clone();
                         current.get().filter(|value| matches!(value.step, Step::LocalFolder | Step::NewProject | Step::Repository | Step::CloneDestination)).map(|value| {
                             command_palette_submit_button(value.submit_label.clone(), value.submit_accessibility.clone(),
-                                move || busy.get() || current.get().is_none_or(|value| !value.can_submit_in(is_palette)), move || submit())
+                                move || busy.get() || current.get().is_none_or(|value| !value.can_submit), move || submit())
                         })
                     })))
                 .child(dynamic(move || current.get().and_then(|value| value.summary.clone()).map(|summary| match summary {

@@ -246,7 +246,7 @@ pub fn provide_client_services<P: Platform + Clone + 'static>(client: &ClientRun
     };
     use crate::screens::panel::{self, PanelRegistry};
     let host = use_context::<DesktopEnvironmentId>().map(|id| id.0);
-    client.set_palette_settings_platform(crate::host::palette_settings_platform());
+    client.set_palette_settings_platform(crate::host::settings_search_platform());
     theme::bind(client, host);
     crate::screens::star_prompt::mount(client);
     crate::screens::slow_rpc::mount(client.slow_rpc_requests());

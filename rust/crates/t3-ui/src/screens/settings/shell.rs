@@ -1118,16 +1118,7 @@ fn settings_sidebar_nav(context: SettingsContext) -> impl IntoElement {
     let active_page = settings_active_nav_page(page);
     // Below md the nav is an icon rail; searching expands it over the page.
     let narrow = move || window().width.0 < 768.0;
-    let desktop = nsh_core::element::desktop::current_window()
-        .state()
-        .is_some();
-    let platform = SettingsSearchPlatform {
-        desktop,
-        release_channel: false,
-        secrets_feature: false,
-        mac: crate::host::is_mac(),
-        windows: crate::host::is_windows(),
-    };
+    let platform = crate::host::settings_search_platform();
     let runtime = context.runtime;
     let search = NavSearch::new(
         move || {
