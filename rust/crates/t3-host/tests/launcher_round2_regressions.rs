@@ -194,11 +194,20 @@ sys.exit(42)
     let state2 = pending_state("retry-1", &db2);
     write_service_state(&base2.join("runtime/service-state.json"), &state2).unwrap();
 
-    let res = Launcher::run(
-        launcher_options(&base2),
-        t3_process::CancellationToken::new(),
+    let fail_stop = t3_process::CancellationToken::new();
+    let fail_stop_clone = fail_stop.clone();
+    let res = match tokio::time::timeout(
+        Duration::from_secs(5),
+        Launcher::run(launcher_options(&base2), fail_stop_clone),
     )
-    .await;
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => {
+            fail_stop.cancel();
+            panic!("Launcher::run hung instead of returning Err on failed database restore");
+        }
+    };
     assert!(
         res.is_err(),
         "launcher must fail rather than boot half-restored DB"
@@ -224,8 +233,8 @@ sys.exit(42)
     stop2.cancel();
     task2.await.unwrap().unwrap();
 
-    // 3. Nit 10a: restore_database_backup succeeds when DB is restored even if post-restore discard fails,
-    // and terminal startup state never discards a backup that still carries .restore-pending!
+    // 3. restore_database_backup leaves .restore-pending and backup intact until terminal state is persisted,
+    // and terminal startup state discards any leftover marked backup directory (no disk leak):
     let temp3 = tempfile::tempdir().unwrap();
     let base3 = temp3.path().join("home");
     let data3 = base3.join("userdata");
@@ -244,22 +253,18 @@ sys.exit(42)
     .await
     .unwrap();
     fs::write(&db3, b"MODIFIED-3").unwrap();
-    // Make runtime/db-backup 0o500 so unlinking .restore-pending inside 0o700 nit10a succeeds,
-    // while remove_dir_all("runtime/db-backup/nit10a") fails EACCES!
     let backup_root3 = base3.join("runtime/db-backup");
     fs::set_permissions(&backup_root3, fs::Permissions::from_mode(0o500)).unwrap();
     restore_database_backup(&base3, "nit10a", &db3, current_euid())
-        .expect("restore must succeed once DB files are synced even if backup dir removal fails");
+        .expect("restore must succeed without unlinking backup before state write");
     assert_eq!(fs::read_to_string(&db3).unwrap(), "ORIG-3");
-    assert!(!has_restore_marker(&base3, "nit10a").unwrap());
+    assert!(
+        has_restore_marker(&base3, "nit10a").unwrap(),
+        "marker must remain until state is persisted and backup dir is discarded"
+    );
     fs::set_permissions(&backup_root3, fs::Permissions::from_mode(0o700)).unwrap();
 
-    // Terminal state with .restore-pending marker present must NOT discard backup dir on startup:
-    fs::write(
-        backup_root3.join("nit10a/.restore-pending"),
-        b"unfinished\n",
-    )
-    .unwrap();
+    // Terminal state with .restore-pending marker present discards backup dir on startup:
     install_fake(
         &base3,
         "1.0.0",
@@ -287,8 +292,8 @@ sys.exit(42)
     let task3 = tokio::spawn(async move { Launcher::run(opts3, st3).await });
     assert!(wait_for(&temp3.path().join("started3"), 10).await);
     assert!(
-        backup_root3.join("nit10a").exists(),
-        "backup with .restore-pending marker must never be discarded"
+        !backup_root3.join("nit10a").exists(),
+        "terminal state must discard leftover backup directory instead of leaking disk space"
     );
     stop3.cancel();
     task3.await.unwrap().unwrap();
@@ -517,10 +522,11 @@ async fn launcher_uses_inherited_socketpair_confines_db_path_and_kills_superviso
         "1.0.0",
         &format!(
             r#"
-import json, os, socket, sys, time
+import json, os, signal, socket, sys, time
 ctx = json.loads(os.environ["T3_SERVICE_LAUNCHER_CONTEXT"])
 has_sock_env = "T3_SERVICE_LAUNCHER_SOCKET" in os.environ
 has_node_fd = "NODE_CHANNEL_FD" in os.environ
+ser_mode = os.environ.get("NODE_CHANNEL_SERIALIZATION_MODE")
 sock = socket.socket(fileno=int(os.environ["NODE_CHANNEL_FD"]))
 f = sock.makefile("rwb", buffering=0)
 def req(ver, dbp):
@@ -528,8 +534,13 @@ def req(ver, dbp):
     return json.loads(f.readline().decode())
 
 if ctx.get("update", {{}}).get("status") == "rolled-back":
+    def on_term(*_a):
+        open({ev:?} + "/got-sigterm", "w").write("1")
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, on_term)
     open({ev:?} + "/rolled-back.json", "w").write(json.dumps(ctx))
-    time.sleep(60)
+    while True:
+        time.sleep(1)
 
 r_rel = req("1.1.0", "relative/statev2.sqlite")
 r_victim = req("1.1.0", {victim:?})
@@ -548,6 +559,7 @@ r_dup = req("1.1.0", {db:?})
 open({ev:?} + "/v100.json", "w").write(json.dumps({{
     "has_sock_env": has_sock_env,
     "has_node_fd": has_node_fd,
+    "ser_mode": ser_mode,
     "r_rel": r_rel,
     "r_victim": r_victim,
     "r_symdir": r_symdir,
@@ -604,6 +616,10 @@ time.sleep(60)
     fs::set_permissions(&missing_sentinel_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
     let mut opts = launcher_options(&base);
+    opts.inherited_env.insert(
+        "T3_SERVICE_LAUNCHER_SOCKET".into(),
+        "/tmp/stale-inherited.sock".into(),
+    );
     opts.handoff_delay = Duration::from_millis(500);
     opts.log_file = Some(log_file.clone());
     opts.service_unit = Some(gw_unit.clone());
@@ -617,6 +633,7 @@ time.sleep(60)
         serde_json::from_str(&fs::read_to_string(ev.join("v100.json")).unwrap()).unwrap();
     assert_eq!(v100["has_sock_env"], false);
     assert_eq!(v100["has_node_fd"], true);
+    assert_eq!(v100["ser_mode"], "json");
     assert_eq!(v100["r_rel"]["type"], "update-rejected");
     assert!(
         v100["r_rel"]["reason"]
@@ -687,6 +704,34 @@ time.sleep(60)
 
     stop.cancel();
     task.await.unwrap().unwrap();
+    assert!(
+        ev.join("got-sigterm").exists(),
+        "terminate_child must deliver SIGTERM via rustix::process::kill_process"
+    );
+
+    // T7b: symlink log file is NOT followed or chmodded by LauncherLog::open (O_NOFOLLOW):
+    let symlink_target_log = temp.path().join("outside-target.log");
+    fs::write(&symlink_target_log, "keep-0644\n").unwrap();
+    fs::set_permissions(&symlink_target_log, fs::Permissions::from_mode(0o644)).unwrap();
+    let symlink_log = logs_dir.join("symlink.log");
+    std::os::unix::fs::symlink(&symlink_target_log, &symlink_log).unwrap();
+    let mut sym_log_opts = launcher_options(&base);
+    sym_log_opts.log_file = Some(symlink_log);
+    let _ = Launcher::run(sym_log_opts, {
+        let c = t3_process::CancellationToken::new();
+        c.cancel();
+        c
+    })
+    .await;
+    assert_eq!(
+        fs::symlink_metadata(&symlink_target_log)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644,
+        "LauncherLog::open must use O_NOFOLLOW and never chmod through a symlink"
+    );
 
     // T09: .install-complete sentinel mismatch rejected by verify_installed_runtime:
     fs::write(
@@ -696,64 +741,6 @@ time.sleep(60)
     .unwrap();
     let t09_err = verify_installed_runtime(&base, "1.0.0", uid).unwrap_err();
     assert!(t09_err.contains("incomplete"), "{t09_err}");
-
-    // IpcServer PID binding + S04, S05, S07, S08 + slowloris vs idle behavior:
-    let ipc_base = temp.path().join("ipc-direct");
-    fs::create_dir_all(&ipc_base).unwrap();
-    let server_bad_pid = IpcServer::bind(&ipc_base, uid)
-        .unwrap()
-        .with_expected_peer_pid(u32::MAX);
-    let sp = server_bad_pid.socket_path().to_path_buf();
-    let c_task = tokio::spawn(async move { tokio::net::UnixStream::connect(sp).await });
-    assert_eq!(
-        server_bad_pid.accept_verified().await.err(),
-        Some(IpcError::UnauthorizedPeer)
-    );
-    let _ = c_task.await;
-
-    let server_good_pid = IpcServer::bind(&ipc_base, uid)
-        .unwrap()
-        .with_expected_peer_pid(std::process::id());
-    let sp2 = server_good_pid.socket_path().to_path_buf();
-    let c_task2 = tokio::spawn(async move { tokio::net::UnixStream::connect(sp2).await });
-    assert!(server_good_pid.accept_verified().await.is_ok());
-    let _ = c_task2.await;
-
-    // S04 & S08: non-0700 parent dir rejected by verify_strict_dir & connect_verified_socket:
-    let loose_dir = temp.path().join("loose-parent");
-    fs::create_dir(&loose_dir).unwrap();
-    fs::set_permissions(&loose_dir, fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(
-        verify_strict_dir(&loose_dir, uid, true).unwrap_err(),
-        IpcError::UnsafeSocketPermissions
-    );
-    let loose_sock = loose_dir.join("s");
-    let _loose_listener = tokio::net::UnixListener::bind(&loose_sock).unwrap();
-    fs::set_permissions(&loose_sock, fs::Permissions::from_mode(0o600)).unwrap();
-    assert_eq!(
-        connect_verified_socket(&loose_sock, uid).await.unwrap_err(),
-        IpcError::UnsafeSocketPermissions
-    );
-
-    let gw_runtime_dir = temp.path().join("gw-rt");
-    fs::create_dir(&gw_runtime_dir).unwrap();
-    fs::set_permissions(&gw_runtime_dir, fs::Permissions::from_mode(0o775)).unwrap();
-    assert_eq!(
-        verify_strict_dir(&gw_runtime_dir, uid, false).unwrap_err(),
-        IpcError::UnsafeSocketPermissions
-    );
-
-    // S05: regular file in 0700 dir rejected with UnsafeSocketPermissions (not Disconnected):
-    let strict_dir = temp.path().join("strict-parent");
-    fs::create_dir(&strict_dir).unwrap();
-    fs::set_permissions(&strict_dir, fs::Permissions::from_mode(0o700)).unwrap();
-    let not_a_sock = strict_dir.join("regular");
-    fs::write(&not_a_sock, b"hello").unwrap();
-    fs::set_permissions(&not_a_sock, fs::Permissions::from_mode(0o600)).unwrap();
-    assert_eq!(
-        connect_verified_socket(&not_a_sock, uid).await.unwrap_err(),
-        IpcError::UnsafeSocketPermissions
-    );
 
     // S07: unknown field in ServiceLauncherChildMessage rejected:
     assert_eq!(
@@ -816,7 +803,12 @@ async fn preflight_runtime_and_backup_guards_kill_all_non_redundant_mutants() {
     fs::set_permissions(&gw_dir, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(verify_owned_directory(&dir_symlink, uid).is_err());
     fs::set_permissions(&gw_dir, fs::Permissions::from_mode(0o775)).unwrap();
-    assert!(verify_owned_directory(&gw_dir, uid).is_err());
+    verify_owned_directory(&gw_dir, uid).unwrap();
+    assert_eq!(
+        fs::symlink_metadata(&gw_dir).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "verify_owned_directory must strip g-w on 0o775 launcher-owned directories"
+    );
     fs::set_permissions(&gw_dir, fs::Permissions::from_mode(0o777)).unwrap();
     assert!(verify_owned_directory(&gw_dir, uid).is_err());
 
@@ -1247,10 +1239,10 @@ async fn preflight_runtime_and_backup_guards_kill_all_non_redundant_mutants() {
         Err(Error::Invalid)
     ));
 
-    // V04: group-writable backup dir rejected by restore_database_backup:
+    // V04: world-writable backup dir rejected by restore_database_backup:
     fs::set_permissions(
         sym_base.join("runtime/db-backup/sym-1"),
-        fs::Permissions::from_mode(0o775),
+        fs::Permissions::from_mode(0o777),
     )
     .unwrap();
     assert!(restore_database_backup(&sym_base, "sym-1", &link, uid).is_err());
@@ -1259,6 +1251,32 @@ async fn preflight_runtime_and_backup_guards_kill_all_non_redundant_mutants() {
         fs::Permissions::from_mode(0o700),
     )
     .unwrap();
+
+    // B3, B4, L2, T1: layered dbPath confinement checks reject outside paths at every boundary:
+    let outside_db = temp.path().join("outside-direct.sqlite");
+    fs::write(&outside_db, b"OUTSIDE").unwrap();
+    assert!(database_backup_blocker(&sym_base, &outside_db, 0, Some(1 << 30), uid).is_err());
+    assert!(restore_database_backup(&sym_base, "sym-1", &outside_db, uid).is_err());
+    let outside_state = pending_state("outside-1", &outside_db);
+    assert!(
+        prepare_and_start_trial(
+            &sym_base,
+            &outside_state,
+            &NativeBackupCopy,
+            &NoopTrial,
+            t3_process::CancellationToken::new(),
+        )
+        .await
+        .is_err()
+    );
+    write_service_state(&sym_base.join("runtime/service-state.json"), &outside_state).unwrap();
+    let t1_err = Launcher::run(
+        launcher_options(&sym_base),
+        t3_process::CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(t1_err.contains("outside service userdata"), "{t1_err}");
 
     // V01: symlink and regular-file backup child rejected by discard_database_backup and restore_database_backup:
     let outside_keep = temp.path().join("outside-keep");
@@ -1274,10 +1292,14 @@ async fn preflight_runtime_and_backup_guards_kill_all_non_redundant_mutants() {
         Err(Error::Refused(_))
     ));
 
-    // V03: even if target file was removed (dangling symlink), restore_database_backup resolves symlink target and restores!
+    // V03 & B7: even if target file was removed (dangling symlink), restore_database_backup resolves symlink target,
+    // restores main + sidecars beside target, and removes any stale link-wal/link-shm beside the symlink!
     fs::remove_file(&real).unwrap();
     fs::write(vol.join("real.sqlite-wal"), b"WAL-v2").unwrap();
+    let stale_link_wal = PathBuf::from(format!("{}-wal", link.display()));
+    fs::write(&stale_link_wal, b"STALE-LINK-WAL").unwrap();
     restore_database_backup(&sym_base, "sym-1", &link, uid).unwrap();
+    assert!(!stale_link_wal.exists());
     assert!(
         fs::symlink_metadata(&link)
             .unwrap()

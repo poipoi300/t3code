@@ -12,26 +12,85 @@ pub const DEFAULT_BACKUP_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
 const RESTORE_MARKER: &str = ".restore-pending";
 const DB_SUFFIXES: [&str; 3] = ["", "-wal", "-shm"];
 
-fn resolve_deepest_existing_ancestor(path: &Path) -> Result<PathBuf> {
-    let mut missing = Vec::new();
-    let mut cursor = path;
-    loop {
-        match fs::symlink_metadata(cursor) {
-            Ok(_) => {
-                let mut base = dunce::canonicalize(cursor).map_err(|_| Error::Io)?;
-                for part in missing.into_iter().rev() {
-                    base.push(part);
+pub fn resolve_canonical_or_missing_path(path: &Path) -> Result<PathBuf> {
+    if !path.is_absolute() {
+        return Err(Error::Invalid);
+    }
+    let mut resolved = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            Component::RootDir => resolved.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !resolved.pop() {
+                    return Err(Error::Invalid);
                 }
-                return Ok(base);
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let Some(name) = cursor.file_name() else {
-                    return Ok(cursor.to_path_buf());
-                };
-                missing.push(name.to_os_string());
-                cursor = cursor.parent().ok_or(Error::Invalid)?;
+            Component::Normal(part) => {
+                let candidate = resolved.join(part);
+                match fs::symlink_metadata(&candidate) {
+                    Ok(_) => {
+                        resolved = dunce::canonicalize(&candidate).map_err(|_| Error::Io)?;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        resolved = candidate;
+                    }
+                    Err(_) => return Err(Error::Io),
+                }
             }
-            Err(_) => return Err(Error::Io),
+        }
+    }
+    Ok(resolved)
+}
+
+pub(crate) fn verify_non_world_writable_owned_dir(path: &Path, expected_uid: u32) -> Result<()> {
+    let meta = fs::symlink_metadata(path).map_err(|_| Error::Io)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(Error::Refused("directory is a symbolic link"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.uid() != expected_uid || meta.permissions().mode() & 0o002 != 0 {
+            return Err(Error::Refused("directory has unsafe ownership or mode"));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = expected_uid;
+    Ok(())
+}
+
+fn ensure_db_parent_directory(path: &Path, expected_uid: u32) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(path).map_err(|_| Error::Io)?;
+        }
+        Err(_) => return Err(Error::Io),
+    }
+    verify_non_world_writable_owned_dir(path, expected_uid)
+}
+
+pub fn clean_stale_restore_staging_in_dir(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if let Some((prefix, uuid_part)) = name.rsplit_once(".restore-")
+            && prefix.starts_with('.')
+            && prefix.len() > 1
+            && uuid_part.len() == 36
+            && uuid::Uuid::try_parse(uuid_part).is_ok()
+        {
+            let path = entry.path();
+            if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+                let _ = fs::remove_file(&path);
+            }
         }
     }
 }
@@ -47,8 +106,8 @@ pub fn validate_managed_database_path(base_dir: &Path, db_path: &Path) -> Result
     }
     let parent = db_path.parent().ok_or(Error::Invalid)?;
     let userdata = base_dir.join("userdata");
-    let real_userdata = resolve_deepest_existing_ancestor(&userdata)?;
-    let real_parent = resolve_deepest_existing_ancestor(parent)?;
+    let real_userdata = resolve_canonical_or_missing_path(&userdata)?;
+    let real_parent = resolve_canonical_or_missing_path(parent)?;
     if !real_parent.starts_with(&real_userdata) {
         return Err(Error::Refused("database path is outside service userdata"));
     }
@@ -65,11 +124,13 @@ pub fn resolve_database_target_path(db_path: &Path) -> Result<PathBuf> {
                     link
                 } else {
                     let parent = current.parent().ok_or(Error::Invalid)?;
-                    resolve_deepest_existing_ancestor(parent)?.join(link)
+                    resolve_canonical_or_missing_path(parent)?.join(link)
                 };
             }
             Ok(_) => return dunce::canonicalize(&current).map_err(|_| Error::Io),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(current),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return resolve_canonical_or_missing_path(&current);
+            }
             Err(_) => return Err(Error::Io),
         }
     }
@@ -93,7 +154,7 @@ pub fn database_backup_dir(base_dir: &Path, update_id: &str) -> Result<PathBuf> 
     Ok(base_dir.join("runtime/db-backup").join(update_id))
 }
 
-fn direct_backup_child(root: &Path, target: &Path) -> Result<bool> {
+pub(crate) fn direct_backup_child(root: &Path, target: &Path) -> Result<bool> {
     let Ok(meta) = fs::symlink_metadata(target) else {
         return Ok(false);
     };
@@ -229,16 +290,17 @@ pub fn restore_database_backup(
     }
     verify_owned_directory(&backup, expected_uid)
         .map_err(|_| Error::Refused("unsafe backup directory"))?;
+    let marker = backup.join(RESTORE_MARKER);
+    let marker_exists = marker.try_exists().map_err(|_| Error::Io)?;
     let backup_main = backup.join("database");
-    if !fs::symlink_metadata(&backup_main)
-        .map_err(|_| Error::Io)?
-        .file_type()
-        .is_file()
-    {
-        return Err(Error::Refused("database backup is incomplete"));
+    match fs::symlink_metadata(&backup_main) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !marker_exists => {
+            return Ok(());
+        }
+        _ => return Err(Error::Refused("database backup is incomplete")),
     }
 
-    let marker = backup.join(RESTORE_MARKER);
     {
         let mut open = fs::OpenOptions::new();
         open.write(true).create(true).truncate(true);
@@ -254,7 +316,8 @@ pub fn restore_database_backup(
 
     let resolved_db = resolve_database_target_path(db_path)?;
     let target_parent = resolved_db.parent().ok_or(Error::Invalid)?;
-    ensure_private_directory(target_parent, expected_uid).map_err(|_| Error::Io)?;
+    ensure_db_parent_directory(target_parent, expected_uid)?;
+    clean_stale_restore_staging_in_dir(target_parent);
     let resolved_str = resolved_db.to_string_lossy().into_owned();
     let raw_db_str = db_path.to_string_lossy().into_owned();
     let base_name = resolved_db
@@ -332,7 +395,5 @@ pub fn restore_database_backup(
     if let Ok(dir_file) = fs::File::open(target_parent) {
         let _ = dir_file.sync_all();
     }
-    let _ = fs::remove_file(&marker);
-    let _ = discard_database_backup(base_dir, update_id);
     Ok(())
 }

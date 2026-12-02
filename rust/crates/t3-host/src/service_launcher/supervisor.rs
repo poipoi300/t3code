@@ -307,7 +307,12 @@ async fn repoint_unit_if_configured(options: &LauncherOptions, version: &str, lo
     let Some(parent) = unit_path.parent() else {
         return;
     };
-    if verify_owned_directory(parent, options.expected_uid).is_err() {
+    if crate::service_launcher::backup::verify_non_world_writable_owned_dir(
+        parent,
+        options.expected_uid,
+    )
+    .is_err()
+    {
         log.warn("service-unit-parent-unsafe", &[]);
         return;
     }
@@ -427,6 +432,9 @@ impl Launcher {
         let runtime_dir = options.base_dir.join("runtime");
         ensure_private_directory(&runtime_dir, options.expected_uid).map_err(|e| e.reason.0)?;
         let _ = fs::remove_file(runtime_dir.join(".service-stopping"));
+        crate::service_launcher::backup::clean_stale_restore_staging_in_dir(
+            &options.base_dir.join("userdata"),
+        );
 
         let log = LauncherLog::open(options.log_file.clone(), options.expected_uid);
         let state_path = runtime_dir.join("service-state.json");
@@ -450,6 +458,14 @@ impl Launcher {
                             .to_owned()
                     },
                 )?;
+                if let Ok(resolved_db) =
+                    crate::service_launcher::resolve_database_target_path(Path::new(&db_path))
+                    && let Some(target_parent) = resolved_db.parent()
+                {
+                    crate::service_launcher::backup::clean_stale_restore_staging_in_dir(
+                        target_parent,
+                    );
+                }
                 let restore_pending = has_restore_marker(&options.base_dir, &id)
                     .map_err(|_| "Could not inspect database restore marker.".to_owned())?;
                 if restore_pending {
@@ -492,7 +508,6 @@ impl Launcher {
                     | ServiceUpdate::RolledBack { id, .. }
                     | ServiceUpdate::Failed { id, .. },
                 ) = &other
-                    && !has_restore_marker(&options.base_dir, id).unwrap_or(true)
                 {
                     let _ = discard_database_backup(&options.base_dir, id);
                 }
@@ -526,6 +541,10 @@ impl Launcher {
                             write_stopping_marker(&options.base_dir, options.expected_uid);
                             return Ok(());
                         }
+                        Err(_) if stop_signal.is_cancelled() => {
+                            write_stopping_marker(&options.base_dir, options.expected_uid);
+                            return Ok(());
+                        }
                         Err(_) => {
                             if let Some(ServiceUpdate::Pending {
                                 id,
@@ -538,7 +557,7 @@ impl Launcher {
                                     acquire_service_selection_lock(&state_path).await.map_err(
                                         |_| "Could not acquire service selection lock.".to_owned(),
                                     )?;
-                                let _ = discard_database_backup(&options.base_dir, &id);
+                                state.active_version = from_version.clone();
                                 state.update = Some(ServiceUpdate::Failed {
                                     id: id.clone(),
                                     from_version,
@@ -547,6 +566,7 @@ impl Launcher {
                                 });
                                 write_service_state(&state_path, &state)
                                     .map_err(|_| "Could not write service state.".to_owned())?;
+                                let _ = discard_database_backup(&options.base_dir, &id);
                                 log.warn("trial-backup-failed", &[("updateId", &id)]);
                             }
                             step = NextStep::RunActive;
@@ -1078,7 +1098,7 @@ impl Launcher {
             let _lock = acquire_service_selection_lock(state_path)
                 .await
                 .map_err(|_| "Could not acquire service selection lock.".to_owned())?;
-            let _ = discard_database_backup(&options.base_dir, &id);
+            state.active_version = from_version.clone();
             state.update = Some(ServiceUpdate::Failed {
                 id: id.clone(),
                 from_version,
@@ -1086,6 +1106,7 @@ impl Launcher {
                 reason: Some("state-dir-owned".into()),
             });
             let _ = write_service_state(state_path, state);
+            let _ = discard_database_backup(&options.base_dir, &id);
         }
         log.warn("state-dir-owned-idling", &[]);
         let mut free_streak = 0usize;

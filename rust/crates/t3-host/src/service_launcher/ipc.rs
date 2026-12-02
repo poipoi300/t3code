@@ -6,8 +6,7 @@ use crate::{
 use async_trait::async_trait;
 use std::{
     collections::BTreeMap,
-    fs,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -36,7 +35,6 @@ pub enum IpcError {
     NestingTooDeep,
     InvalidMessage,
     UnauthorizedPeer,
-    UnsafeSocketPermissions,
     UnsupportedProtocol,
     Disconnected,
     Io,
@@ -49,7 +47,6 @@ impl IpcError {
             Self::NestingTooDeep => "IPC message exceeds the maximum allowed nesting depth.",
             Self::InvalidMessage => "IPC message is malformed.",
             Self::UnauthorizedPeer => "IPC peer user does not match the service owner.",
-            Self::UnsafeSocketPermissions => "IPC socket or directory has unsafe permissions.",
             Self::UnsupportedProtocol => "Unsupported service launcher protocol.",
             Self::Disconnected => "The service launcher disconnected.",
             Self::Io => "IPC transport failed.",
@@ -427,201 +424,6 @@ pub async fn write_json_frame<W: AsyncWrite + Unpin, T: serde::Serialize>(
 }
 
 #[cfg(unix)]
-pub struct IpcServer {
-    dir: PathBuf,
-    socket_path: PathBuf,
-    listener: tokio::net::UnixListener,
-    expected_uid: u32,
-    expected_pid: Option<u32>,
-}
-
-#[cfg(unix)]
-impl Drop for IpcServer {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.socket_path);
-        let _ = fs::remove_dir(&self.dir);
-    }
-}
-
-#[cfg(unix)]
-impl IpcServer {
-    pub fn bind(base_dir: &Path, expected_uid: u32) -> std::result::Result<Self, IpcError> {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-        let runtime_dir = base_dir.join("runtime");
-        let _ = DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&runtime_dir);
-        use fs::DirBuilder;
-        let nonce = uuid::Uuid::new_v4().simple().to_string();
-        let dir_name = format!(".ipc-{}", &nonce[..16]);
-        let candidate_in_runtime = runtime_dir.join(&dir_name);
-        let dir = if candidate_in_runtime.join("s").as_os_str().len() <= 96 {
-            verify_strict_dir(&runtime_dir, expected_uid, false)?;
-            candidate_in_runtime
-        } else if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|p| p.join(&dir_name).join("s").as_os_str().len() <= 96)
-            && verify_strict_dir(&xdg, expected_uid, true).is_ok()
-        {
-            xdg.join(&dir_name)
-        } else {
-            std::env::temp_dir().join(format!("t3ipc-{}", &nonce[..16]))
-        };
-        DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .map_err(|_| IpcError::Io)?;
-        verify_strict_dir(&dir, expected_uid, true)?;
-        let socket_path = dir.join("s");
-        let listener = match tokio::net::UnixListener::bind(&socket_path) {
-            Ok(listener) => listener,
-            Err(_) => {
-                let _ = fs::remove_dir(&dir);
-                return Err(IpcError::Io);
-            }
-        };
-        if fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).is_err() {
-            let _ = fs::remove_file(&socket_path);
-            let _ = fs::remove_dir(&dir);
-            return Err(IpcError::UnsafeSocketPermissions);
-        }
-        let meta = match fs::symlink_metadata(&socket_path) {
-            Ok(meta) => meta,
-            Err(_) => {
-                let _ = fs::remove_file(&socket_path);
-                let _ = fs::remove_dir(&dir);
-                return Err(IpcError::Io);
-            }
-        };
-        if meta.uid() != expected_uid || meta.permissions().mode() & 0o777 != 0o600 {
-            let _ = fs::remove_file(&socket_path);
-            let _ = fs::remove_dir(&dir);
-            return Err(IpcError::UnsafeSocketPermissions);
-        }
-        Ok(Self {
-            dir,
-            socket_path,
-            listener,
-            expected_uid,
-            expected_pid: None,
-        })
-    }
-
-    pub fn socket_path(&self) -> &Path {
-        &self.socket_path
-    }
-
-    pub fn with_expected_peer_uid(mut self, expected_uid: u32) -> Self {
-        self.expected_uid = expected_uid;
-        self
-    }
-
-    pub fn with_expected_peer_pid(mut self, expected_pid: u32) -> Self {
-        self.expected_pid = Some(expected_pid);
-        self
-    }
-
-    pub fn set_expected_peer_pid(&mut self, expected_pid: u32) {
-        self.expected_pid = Some(expected_pid);
-    }
-
-    pub async fn accept_verified(&self) -> std::result::Result<tokio::net::UnixStream, IpcError> {
-        let (stream, _) = self.listener.accept().await.map_err(|_| IpcError::Io)?;
-        let cred = stream.peer_cred().map_err(|_| IpcError::UnauthorizedPeer)?;
-        if cred.uid() != self.expected_uid {
-            return Err(IpcError::UnauthorizedPeer);
-        }
-        if let Some(expected_pid) = self.expected_pid
-            && cred.pid().and_then(|pid| u32::try_from(pid).ok()) != Some(expected_pid)
-        {
-            return Err(IpcError::UnauthorizedPeer);
-        }
-        Ok(stream)
-    }
-
-    pub async fn accept_verified_for_pid(
-        &self,
-        expected_pid: u32,
-    ) -> std::result::Result<tokio::net::UnixStream, IpcError> {
-        loop {
-            let (stream, _) = self.listener.accept().await.map_err(|_| IpcError::Io)?;
-            let Ok(cred) = stream.peer_cred() else {
-                continue;
-            };
-            if cred.uid() == self.expected_uid
-                && cred.pid().and_then(|pid| u32::try_from(pid).ok()) == Some(expected_pid)
-            {
-                return Ok(stream);
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-pub fn verify_strict_dir(
-    path: &Path,
-    expected_uid: u32,
-    require_owner_only: bool,
-) -> std::result::Result<(), IpcError> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let meta = fs::symlink_metadata(path).map_err(|_| IpcError::UnsafeSocketPermissions)?;
-    if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != expected_uid {
-        return Err(IpcError::UnsafeSocketPermissions);
-    }
-    let mode = meta.permissions().mode() & 0o777;
-    if require_owner_only {
-        if mode & 0o077 != 0 {
-            return Err(IpcError::UnsafeSocketPermissions);
-        }
-    } else if mode & 0o022 != 0 {
-        return Err(IpcError::UnsafeSocketPermissions);
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-pub async fn connect_verified_socket(
-    socket_path: &Path,
-    expected_uid: u32,
-) -> std::result::Result<tokio::net::UnixStream, IpcError> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-    let parent = socket_path
-        .parent()
-        .ok_or(IpcError::UnsafeSocketPermissions)?;
-    verify_strict_dir(parent, expected_uid, true)?;
-    let before =
-        fs::symlink_metadata(socket_path).map_err(|_| IpcError::UnsafeSocketPermissions)?;
-    if before.file_type().is_symlink()
-        || !before.file_type().is_socket()
-        || before.uid() != expected_uid
-        || (before.permissions().mode() & 0o077 != 0)
-    {
-        return Err(IpcError::UnsafeSocketPermissions);
-    }
-    let stream = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::net::UnixStream::connect(socket_path),
-    )
-    .await
-    .map_err(|_| IpcError::Disconnected)?
-    .map_err(|_| IpcError::Disconnected)?;
-    let cred = stream.peer_cred().map_err(|_| IpcError::UnauthorizedPeer)?;
-    if cred.uid() != expected_uid {
-        return Err(IpcError::UnauthorizedPeer);
-    }
-    let after = fs::symlink_metadata(socket_path).map_err(|_| IpcError::UnsafeSocketPermissions)?;
-    if after.dev() != before.dev()
-        || after.ino() != before.ino()
-        || after.uid() != expected_uid
-        || (after.permissions().mode() & 0o077 != 0)
-    {
-        return Err(IpcError::UnsafeSocketPermissions);
-    }
-    Ok(stream)
-}
-
-#[cfg(unix)]
 pub fn verify_inherited_stream(
     stream: tokio::net::UnixStream,
     expected_uid: u32,
@@ -716,28 +518,11 @@ impl NativeLauncherClient {
         current_version: &str,
         expected_uid: u32,
     ) -> std::result::Result<Arc<Self>, String> {
-        let stream = if let Some(sock) = env
-            .get(SERVICE_LAUNCHER_SOCKET_ENV)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-        {
-            Some(
-                connect_verified_socket(Path::new(sock), expected_uid)
-                    .await
-                    .map_err(|e| e.safe_reason().to_owned())?,
-            )
-        } else if let Some(inherited) = inherited_stream {
-            Some(
-                verify_inherited_stream(inherited, expected_uid)
-                    .map_err(|e| e.safe_reason().to_owned())?,
-            )
-        } else {
-            None
-        };
-
-        let Some(stream) = stream else {
+        let Some(inherited) = inherited_stream else {
             return Ok(Arc::new(Self::unmanaged()));
         };
+        let stream = verify_inherited_stream(inherited, expected_uid)
+            .map_err(|e| e.safe_reason().to_owned())?;
         let raw_ctx = env
             .get(SERVICE_LAUNCHER_CONTEXT_ENV)
             .ok_or_else(|| "The service launcher supplied invalid startup context.".to_owned())?;

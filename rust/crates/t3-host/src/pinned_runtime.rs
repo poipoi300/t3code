@@ -206,16 +206,33 @@ pub fn verify_owned_directory(path: &Path, expected_uid: u32) -> UpdateResult<()
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if metadata.uid() != expected_uid {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let dir_file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|_| update_error("Could not inspect the pinned runtime directory."))?;
+        let dir_meta = dir_file
+            .metadata()
+            .map_err(|_| update_error("Could not inspect the pinned runtime directory."))?;
+        if !dir_meta.is_dir() {
+            return Err(update_error("Pinned runtime directory is a symbolic link."));
+        }
+        if dir_meta.uid() != expected_uid {
             return Err(update_error(
                 "Pinned runtime directory is owned by another user.",
             ));
         }
-        if metadata.permissions().mode() & 0o022 != 0 {
+        let mode = dir_meta.permissions().mode();
+        if mode & 0o002 != 0 {
             return Err(update_error(
                 "Pinned runtime directory is group- or world-writable.",
             ));
+        }
+        if mode & 0o020 != 0 {
+            dir_file
+                .set_permissions(fs::Permissions::from_mode((mode & 0o7777) & !0o022))
+                .map_err(|_| update_error("Could not tighten pinned runtime directory mode."))?;
         }
     }
     #[cfg(not(unix))]

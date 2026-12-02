@@ -622,8 +622,31 @@ pub async fn prepare_and_start_trial(
     let root = base.join("runtime/db-backup");
     let backup = root.join(id);
     let staging = root.join(format!("{id}.staging"));
-    fs::create_dir_all(&root).map_err(|_| Error::Io)?;
-    if !backup.try_exists().map_err(|_| Error::Io)? {
+    crate::pinned_runtime::ensure_private_directory(&root, crate::pinned_runtime::current_euid())
+        .map_err(|_| Error::Io)?;
+    let backup_complete = if backup.try_exists().map_err(|_| Error::Io)? {
+        if !crate::service_launcher::backup::direct_backup_child(&root, &backup)? {
+            return Err(Error::Refused("database backup is missing"));
+        }
+        let has_main = fs::symlink_metadata(backup.join("database"))
+            .is_ok_and(|meta| meta.file_type().is_file());
+        if !has_main {
+            if backup
+                .join(".restore-pending")
+                .try_exists()
+                .map_err(|_| Error::Io)?
+            {
+                return Err(Error::Refused("database backup is incomplete"));
+            }
+            fs::remove_dir_all(&backup).map_err(|_| Error::Io)?;
+            false
+        } else {
+            true
+        }
+    } else {
+        false
+    };
+    if !backup_complete {
         if staging.try_exists().map_err(|_| Error::Io)? {
             if fs::symlink_metadata(&staging)
                 .map_err(|_| Error::Io)?

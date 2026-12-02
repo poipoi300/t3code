@@ -127,75 +127,17 @@ fn service_preflight_validates_protocol_and_database_migration_invariants() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn ipc_boundary_enforces_socket_permissions_peer_uid_frame_size_nesting_and_protocol() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let temp = tempfile::tempdir().unwrap();
+async fn ipc_boundary_enforces_peer_uid_frame_size_nesting_and_protocol() {
     let uid = current_euid();
 
-    // 1. Socket permissions & peer UID check on both server and client.
-    let server = IpcServer::bind(temp.path(), uid).unwrap();
-    let sock_meta = fs::symlink_metadata(server.socket_path()).unwrap();
-    let dir_meta = fs::symlink_metadata(server.socket_path().parent().unwrap()).unwrap();
-    assert_eq!(sock_meta.permissions().mode() & 0o777, 0o600);
-    assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
-
-    // Client rejects connection if expected_uid does not match socket/peer owner.
+    // 1. Peer UID check on inherited stream.
+    let (_s1, s2) = tokio::net::UnixStream::pair().unwrap();
     assert_eq!(
-        connect_verified_socket(server.socket_path(), uid.wrapping_add(1))
-            .await
-            .unwrap_err(),
-        IpcError::UnsafeSocketPermissions
+        verify_inherited_stream(s2, uid.wrapping_add(1)).unwrap_err(),
+        IpcError::UnauthorizedPeer
     );
-
-    // Server rejects peer if server's expected_uid does not match connecting peer's uid.
-    let wrong_owner_server_dir = temp.path().join("raw-sock-dir");
-    fs::create_dir(&wrong_owner_server_dir).unwrap();
-    fs::set_permissions(&wrong_owner_server_dir, fs::Permissions::from_mode(0o700)).unwrap();
-    let server_mismatch = IpcServer::bind(temp.path(), uid).unwrap();
-    let path_copy = server_mismatch.socket_path().to_path_buf();
-
-    // Loosen socket permissions to 0o666 -> client MUST refuse UnsafeSocketPermissions before connecting!
-    fs::set_permissions(&path_copy, fs::Permissions::from_mode(0o666)).unwrap();
-    assert_eq!(
-        connect_verified_socket(&path_copy, uid).await.unwrap_err(),
-        IpcError::UnsafeSocketPermissions
-    );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), server_mismatch.accept_verified())
-            .await
-            .is_err(),
-        "pre-connect mode check must reject 0o666 socket before connecting"
-    );
-    drop(server_mismatch);
-
-    // Peer-cred check on accept when a raw UnixStream connects to a server expecting uid + 1:
-    let (s1, s2) = tokio::net::UnixStream::pair().unwrap();
-    let cred = s1.peer_cred().unwrap();
-    assert_eq!(cred.uid(), uid);
-    drop((s1, s2));
-
-    // Verify IpcServer::accept_verified rejects a peer when expected_uid != peer's uid:
-    // Bind a server for `uid`, then verify `NativeLauncherClient::from_environment_with_uid` with `uid + 1` fails!
-    let valid_ctx = serde_json::to_string(&ServiceLauncherContext {
-        protocol: 4,
-        role: ServiceChildRole::Active,
-        child_version: "1.0.0".into(),
-        service_unit: None,
-        update: None,
-    })
-    .unwrap();
-    let mut env = BTreeMap::new();
-    env.insert(
-        SERVICE_LAUNCHER_SOCKET_ENV.into(),
-        server.socket_path().to_string_lossy().into_owned(),
-    );
-    env.insert(SERVICE_LAUNCHER_CONTEXT_ENV.into(), valid_ctx);
-    assert!(
-        NativeLauncherClient::from_environment_with_uid(&env, "1.0.0", uid.wrapping_add(1))
-            .await
-            .is_err()
-    );
+    let (_s3, s4) = tokio::net::UnixStream::pair().unwrap();
+    assert!(verify_inherited_stream(s4, uid).is_ok());
 
     // 2. Bounded message size & JSON nesting depth.
     let (mut writer_stream, reader_stream) = tokio::net::UnixStream::pair().unwrap();
@@ -657,19 +599,11 @@ sys.exit(42)
 
 #[cfg(unix)]
 #[tokio::test]
-async fn ipc_server_accept_verified_and_launcher_runtime_checks_enforce_peer_uid_and_permissions() {
+async fn launcher_runtime_checks_enforce_peer_uid_and_permissions() {
     use std::os::unix::fs::PermissionsExt;
 
     let temp = tempfile::tempdir().unwrap();
     let uid = current_euid();
-    let server = IpcServer::bind(temp.path(), uid)
-        .unwrap()
-        .with_expected_peer_uid(uid.wrapping_add(1));
-    let sock_path = server.socket_path().to_path_buf();
-    let client_task = tokio::spawn(async move { tokio::net::UnixStream::connect(sock_path).await });
-    let accept_res = server.accept_verified().await;
-    let _ = client_task.await;
-    assert_eq!(accept_res.err(), Some(IpcError::UnauthorizedPeer));
 
     // verify_installed_runtime, verify_owned_directory, and verify_runtime_executable refuse world-writable and wrong-owner paths.
     let base = temp.path().join("svc");
