@@ -384,6 +384,19 @@ fn status_label(status: Option<&str>) -> &'static str {
     }
 }
 
+fn relationship_status_dot(status: &str) -> View {
+    let tone = match status {
+        "running" | "pending" | "waiting" => "bg-info",
+        "failed" => "bg-destructive",
+        "completed" => "bg-success",
+        _ => "bg-muted-foreground",
+    };
+    view().accessible(false).app_class(tw(&crate::theme::cn([
+        Some("absolute -bottom-1 -right-1 size-2 rounded-full border border-card"),
+        Some(tone),
+    ])))
+}
+
 fn relation_row<P: Platform + Clone + 'static>(
     c: Stored<ClientRuntime<P>>,
     actions: Actions,
@@ -462,17 +475,7 @@ fn relation_row<P: Platform + Clone + 'static>(
         .as_deref()
         .map(|driver| crate::ui::icon::provider_icon(driver, driver, "size-4").into_element())
         .unwrap_or_else(|| icon_with_class(glyph, "size-4").into_element());
-    let has_status = row.status.is_some();
-    let tone = match row.status {
-        Some("running" | "pending" | "waiting") => "bg-info",
-        Some("failed") => "bg-destructive",
-        Some("completed") => "bg-success",
-        _ => "bg-muted-foreground",
-    };
-    let dot = view().app_class(tw(&crate::theme::cn([
-        Some("absolute -bottom-1 -right-1 size-2 rounded-full border border-card"),
-        Some(tone),
-    ])));
+    let dot = row.status.map(relationship_status_dot);
     let trailing = row
         .machine
         .as_ref()
@@ -529,7 +532,7 @@ fn relation_row<P: Platform + Clone + 'static>(
         .accessibility_label(SharedString::from(label.clone()))
         .disabled(move || disabled || actions.busy.get())
         .app_class(tw("flex min-w-0 flex-row items-center gap-2 rounded-lg px-2 py-1 hover:bg-accent focus-visible:ring-2"))
-        .child(view().app_class(tw("relative size-4 shrink-0")).child(mark).child(has_status.then_some(dot)))
+        .child(view().app_class(tw("relative size-4 shrink-0")).child(mark).child(dot))
         .child(text(SharedString::from(label)).app_class(tw("min-w-0 flex-1 truncate text-sm")))
         .child(trailing.map(|s|text(SharedString::from(s)).app_class(tw("max-w-1/2 truncate text-xs"))))
         .child(status.map(|s|text(SharedString::from(s)).app_class(tw("shrink-0 text-xs"))))
@@ -656,6 +659,7 @@ fn agent_row<P: Platform + Clone + 'static>(
             }),
     );
     let environment = row.target.environment.clone();
+    let driver = row.driver.clone();
     let members = group
         .unphased_members
         .iter()
@@ -698,10 +702,17 @@ fn agent_row<P: Platform + Clone + 'static>(
                     id,
                     &environment,
                     phase.clone(),
+                    driver.clone(),
                 ));
             }
             for member in &members {
-                content = content.child(member_row(c, actions, &environment, member));
+                content = content.child(member_row(
+                    c,
+                    actions,
+                    &environment,
+                    member,
+                    driver.as_deref(),
+                ));
             }
             content
         }))
@@ -804,6 +815,7 @@ fn phase_row<P: Platform + Clone + 'static>(
     workflow: Stored<NodeId>,
     environment: &t3_client::types::EnvironmentId,
     phase: PhaseRow,
+    driver: Option<String>,
 ) -> impl IntoElement {
     let phase_key = move || (workflow.get(), phase.index);
     let open = move || {
@@ -837,7 +849,13 @@ fn phase_row<P: Platform + Clone + 'static>(
     view().child(header).child(when(open, move || {
         let mut list = view().app_class(tw("flex flex-col"));
         for member in &phase.members {
-            list = list.child(member_row(c, actions, &environment, member));
+            list = list.child(member_row(
+                c,
+                actions,
+                &environment,
+                member,
+                driver.as_deref(),
+            ));
         }
         list
     }))
@@ -848,6 +866,7 @@ fn member_row<P: Platform + Clone + 'static>(
     actions: Actions,
     environment: &t3_client::types::EnvironmentId,
     member: &RuntimeSubagent,
+    driver: Option<&str>,
 ) -> impl IntoElement {
     let target = member.child_thread_id.as_ref().map(|id| ThreadKey {
         environment: environment.clone(),
@@ -855,16 +874,20 @@ fn member_row<P: Platform + Clone + 'static>(
     });
     let title = member.title.clone();
     let status = t3_client::thread_views::relationships::item_status(&member.status);
-    nsh_base::button()
-        .accessibility_label(tr(
-            "Open {title} chat, {status}",
-            &[("title", Value::Text(title.clone())), ("status", Value::Text(t(status)))],
-        ))
+    let icon = driver
+        .map(|driver| crate::ui::icon::provider_icon(driver, driver, "size-4").into_element())
+        .unwrap_or_else(|| icon_with_class(Icon::Bot, "size-4").into_element());
+    // The native description carries the web row's screen-reader-only status.
+    view()
+        .role(AccessibilityRole::Button)
+        .label(tr("Open {title} chat", &[("title", Value::Text(title.clone()))]))
+        .accessibility_description(status)
         .disabled(target.is_none())
         .app_class(tw("flex w-full items-center gap-2 rounded-md px-2 py-1 hover:bg-accent focus-visible:ring-2"))
-        .child(icon_with_class(Icon::Bot, "size-4"))
+        .child(view().accessible(false).app_class(tw("relative size-4 shrink-0"))
+            .child(icon)
+            .child(relationship_status_dot(status).test_id("workflow-member-status-dot")))
         .child(text(SharedString::from(title)).app_class(tw("min-w-0 flex-1 truncate text-sm")))
-        .child(text(t(status_label(Some(status)))).app_class(tw("shrink-0 text-xs text-muted-foreground")))
         .child(elapsed(timing(member), environment.clone()))
         .on_press(move || {
             if actions.current(&c.get())

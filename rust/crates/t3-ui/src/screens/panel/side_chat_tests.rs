@@ -2091,33 +2091,44 @@ fn workflow_phases_default_open_only_while_running_and_can_open_member_threads()
         .expect("running phase opens");
     assert!(
         app.screen()
-            .matches("role:button[Open Inspector chat, running]")
+            .matches("role:button[Open Inspector chat]")
             .expect("inspector selector")
     );
     assert!(
         app.screen()
-            .accessibility_state("role:button[Open Waiting member chat, pending]")
+            .accessibility_state("role:button[Open Waiting member chat]")
             .expect("queued member")
             .disabled
     );
     assert!(
         !app.screen()
-            .matches("role:button[Open Summarizer chat, completed]")
+            .matches("role:button[Open Summarizer chat]")
             .expect("summarizer selector")
     );
-    app.wait_for("text:Running")
-        .expect("visible workflow member status");
-    app.wait_for("text:Queued")
-        .expect("visible unfinished member status");
+    for (title, status) in [("Inspector", "running"), ("Waiting member", "pending")] {
+        let button = format!("role:button[Open {title} chat]");
+        assert_eq!(
+            app.screen()
+                .accessibility_description(&button)
+                .expect("accessible status"),
+            Some(status.to_owned())
+        );
+    }
+    assert!(!app.screen().shows("Queued"));
+    assert!(
+        app.screen()
+            .matches("id:workflow-member-status-dot")
+            .expect("status dot selector")
+    );
     app.press_key("ctrl+f6").expect("count workflow timers");
     app.wait_for("text:live elapsed timers 3")
         .expect("only running entries tick");
     assert!(!app.screen().shows("Unused"));
     app.press("role:button[Expand Summarize phase, done]")
         .expect("open completed phase");
-    app.wait_for("role:button[Open Summarizer chat, completed]")
+    app.wait_for("role:button[Open Summarizer chat]")
         .expect("settled member");
-    app.press("role:button[Open Inspector chat, running]")
+    app.press("role:button[Open Inspector chat]")
         .expect("navigate to its child");
     app.wait_for("text:local/other")
         .expect("member thread selected");
