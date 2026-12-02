@@ -323,6 +323,9 @@ fn ParityWorkspace() -> impl IntoElement {
         });
     });
     let server = FakeEnvironment::new("remote", spawner.clone());
+    server.edit_config(|config| {
+        config["settings"]["offeredSourceControlProviders"] = json!({"github":true,"forgejo":true});
+    });
     server.set_permissions(&[
         "orchestration:read",
         "orchestration:operate",
@@ -542,6 +545,12 @@ fn palette_add_project_keeps_the_workspace_and_supports_back_and_escape() {
     app.press("role:option[Add project]")
         .expect("enter the add project flow");
     app.wait_for("Local folder").expect("source selection");
+    app.wait_for("Clone GitHub owner/repo")
+        .expect("GitHub source description");
+    app.wait_for("Forgejo / Gitea repository")
+        .expect("Forgejo source title");
+    app.wait_for("Clone Forgejo / Gitea owner/repo")
+        .expect("Forgejo source description");
     assert!(app.screen().shows("Active thread thread"));
     app.type_text("label:Command palette", "git url")
         .expect("filter the sources");
