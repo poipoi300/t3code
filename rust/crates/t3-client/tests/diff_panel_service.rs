@@ -1494,3 +1494,203 @@ fn comment_stays_in_the_thread_draft(question: serde_json::Value, capability: se
         drafts.view_key(&question_draft).prompt
     );
 }
+
+#[test]
+fn editing_a_range_comment_preserves_its_composer_reference_and_anchor() {
+    let mut h = Harness::new("env");
+    let c = paired(&mut h);
+    script(
+        &h,
+        "orchestration.getTurnDiff",
+        Ok(json!({"fromTurnCount":1,"toTurnCount":2,"threadId":"t1","diff":PATCH})),
+    );
+    let service = c.diff_panel();
+    h.run(service.select_turn(&key(), RunId("r2".into()), None))
+        .unwrap();
+    let (snapshot, watch) = until(&mut h, service.watch(key()), |s| s.shown.is_some());
+    service
+        .add_review_comment(&key(), &snapshot, Side::New, (2, 0), "Original range note")
+        .unwrap();
+    let (saved, watch) = until(&mut h, watch, |s| !s.annotations.is_empty());
+    let old_annotation = &saved.annotations[0];
+    assert_eq!(old_annotation.range_label, "10 to 12");
+    let drafts = c.composer_drafts();
+    let draft = drafts.thread_draft_key(&key());
+    let prompt = drafts.view_key(&draft).prompt.clone();
+    assert!(prompt.contains("t3-context://v1/review-comment/"));
+
+    let id = old_annotation.id.clone();
+    service
+        .edit_review_comment(&key(), &id, "  Updated range note\n")
+        .unwrap();
+    let (edited, _watch) = until(&mut h, watch, |s| {
+        s.annotations
+            .first()
+            .is_some_and(|a| a.text == "Updated range note")
+    });
+    assert_eq!(edited.annotations[0].id, id);
+    assert_eq!(edited.annotations[0].line, old_annotation.line);
+    assert_eq!(drafts.view_key(&draft).prompt, prompt);
+}
+
+#[test]
+fn selected_file_coordinates_remap_when_earlier_files_are_hidden() {
+    let mut h = Harness::new("env");
+    let c = paired(&mut h);
+    let (a, b) = PATCH.split_once("diff --git a/src/a.test.ts").unwrap();
+    let patch = format!("diff --git a/src/a.test.ts{b}{a}");
+    script(
+        &h,
+        "orchestration.getTurnDiff",
+        Ok(json!({"fromTurnCount":1,"toTurnCount":2,"threadId":"t1","diff":patch})),
+    );
+    let service = c.diff_panel();
+    h.run(service.select_turn(&key(), RunId("r2".into()), None))
+        .unwrap();
+    let (snapshot, watch) = until(&mut h, service.watch(key()), |s| s.shown.is_some());
+    assert!(snapshot.capture_comment_range(Side::New, (0, 1)).is_none());
+    let range = snapshot.capture_comment_range(Side::New, (3, 1)).unwrap();
+    assert_eq!(range.lines, (10, 12));
+    h.run(service.set_hide_test_files(true)).unwrap();
+    let (hidden, _) = until(&mut h, watch, |s| s.hide_test_files);
+    assert_eq!(hidden.comment_view_range(&range), Some((0, 2)));
+}
+
+#[test]
+fn recorded_file_changes_refuse_a_replaced_session_before_sending() {
+    use t3_client::ClientError;
+    use t3_contracts::{
+        base_schemas::TurnItemId, orchestration_v2::OrchestrationV2GetTurnItemInput,
+    };
+    let mut h = Harness::new("env");
+    h.server()
+        .state
+        .borrow_mut()
+        .extra_methods
+        .push(("orchestration.getTurnItem", t3_rpc::CallKind::Unary));
+    script(&h, "orchestration.getTurnItem", Ok(json!({"item":null})));
+    let c = paired(&mut h);
+    let detail = c.diff_panel().file_change_detail(
+        key(),
+        OrchestrationV2GetTurnItemInput {
+            thread_id: key().thread,
+            item_id: TurnItemId("edit".into()),
+            revision: Some(Some(NOW.into())),
+        },
+    );
+    h.run(c.reconnect(&key().environment)).unwrap();
+    assert!(matches!(h.run(detail), Err(ClientError::SessionChanged)));
+    assert!(
+        !h.server()
+            .state
+            .borrow()
+            .rpc_calls
+            .iter()
+            .any(|(tag, _)| { tag == "orchestration.getTurnItem" })
+    );
+}
+
+#[test]
+fn an_interrupted_recorded_file_change_read_stays_delivery_unknown() {
+    use t3_client::ClientError;
+    use t3_contracts::{
+        base_schemas::TurnItemId, orchestration_v2::OrchestrationV2GetTurnItemInput,
+    };
+    const DETAIL: &str = "orchestration.getTurnItem";
+    let mut h = Harness::new("env");
+    h.server()
+        .state
+        .borrow_mut()
+        .extra_methods
+        .push((DETAIL, t3_rpc::CallKind::Unary));
+    let c = paired(&mut h);
+    let calls = Rc::new(std::cell::Cell::new(0));
+    let seen = calls.clone();
+    h.server().state.borrow_mut().extra_rpc = Some(Rc::new(move |request| {
+        (request.tag == DETAIL).then(|| {
+            seen.set(seen.get() + 1);
+            t3_rpc::HandlerOutput::Unary(futures::future::pending().boxed_local())
+        })
+    }));
+    let detail = c.diff_panel().file_change_detail(
+        key(),
+        OrchestrationV2GetTurnItemInput {
+            thread_id: key().thread,
+            item_id: TurnItemId("edit".into()),
+            revision: Some(Some(NOW.into())),
+        },
+    );
+    let result = Rc::new(RefCell::new(None));
+    let output = result.clone();
+    h.spawn(async move {
+        output.replace(Some(detail.await));
+    });
+    h.settle();
+    assert_eq!(calls.get(), 1, "the old session received the request");
+    assert!(result.borrow().is_none());
+    h.server().hang_up();
+    h.settle();
+    assert!(matches!(
+        *result.borrow(),
+        Some(Err(ClientError::DeliveryUnknown))
+    ));
+    h.run(c.reconnect(&key().environment)).unwrap();
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn saved_range_comments_survive_refresh_and_base_ref_changes() {
+    let mut h = Harness::new("env");
+    let runtime = repository(&mut h);
+    let service = runtime.diff_panel();
+    script(&h, PREVIEW, Ok(repo_preview(PATCH)));
+    let (initial, watch) = until(&mut h, service.watch(key()), |s| s.shown.is_some());
+    service
+        .add_review_comment(&key(), &initial, Side::New, (0, 2), "Keep this range")
+        .unwrap();
+    let (saved, watch) = until(&mut h, watch, |s| !s.annotations.is_empty());
+    let anchor = saved.annotations[0].clone();
+
+    script(
+        &h,
+        PREVIEW,
+        Ok(repo_preview(&PATCH.replace("+new", "+refreshed"))),
+    );
+    service.refresh(&key());
+    let (refreshed, watch) = until(&mut h, watch, |s| {
+        s.shown_patch
+            .as_deref()
+            .is_some_and(|patch| patch.contains("+refreshed"))
+    });
+    assert_eq!(
+        refreshed.annotations.as_slice(),
+        std::slice::from_ref(&anchor)
+    );
+
+    let (_, other_file) = PATCH.split_once("diff --git a/src/a.test.ts").unwrap();
+    script(
+        &h,
+        PREVIEW,
+        Ok(repo_preview(&format!(
+            "diff --git a/src/a.test.ts{other_file}"
+        ))),
+    );
+    h.run(service.select_comparison_base(&refreshed.base_refs.clone().unwrap(), Some("release")))
+        .unwrap();
+    let (removed, watch) = until(&mut h, watch, |s| {
+        s.shown_files.len() == 1 && s.shown_files[0].1 == "src/a.test.ts"
+    });
+    assert!(removed.annotations.is_empty());
+    let drafts = runtime.composer_drafts();
+    let saved_prompt = drafts
+        .view_key(&drafts.thread_draft_key(&key()))
+        .prompt
+        .clone();
+    assert!(saved_prompt.contains("t3-context://v1/review-comment/"));
+
+    script(&h, PREVIEW, Ok(repo_preview(PATCH)));
+    h.run(service.select_comparison_base(&removed.base_refs.clone().unwrap(), None))
+        .unwrap();
+    let (restored, _watch) = until(&mut h, watch, |s| s.shown_files.len() == 2);
+    assert_eq!(restored.annotations.as_slice(), [anchor]);
+}

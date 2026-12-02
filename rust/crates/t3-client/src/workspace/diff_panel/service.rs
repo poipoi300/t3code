@@ -16,7 +16,7 @@ use crate::{
     connection::Phase,
     persistence::{Record, decode_record},
     platform::{Platform, StorageArea, StorageKey, StorageWrite},
-    rpc::{RpcEndpoint, SessionEndpoint},
+    rpc::{RpcCallError, RpcEndpoint, SessionEndpoint},
     services::resources::ResourcePolicy,
     thread_views::composer::{send::Changes, web_context, web_drafts, web_models},
     types::{Generation, SyncStatus, ThreadKey},
@@ -47,13 +47,18 @@ use t3_contracts::{
         OrchestrationGetFullThreadDiffInput, OrchestrationGetTurnDiffInput, ThreadTurnDiff,
     },
     git::{VcsListRefsInput, VcsListRefsInputRefKind, VcsRef},
+    orchestration_v2::{
+        OrchestrationV2GetTurnItemInput, OrchestrationV2TurnItem, TurnItemFileChange,
+    },
+    orchestration_v2_id_table::IdOrIndex,
     review::{
         ReviewBranchCommitsInput, ReviewBranchCommitsResult, ReviewDiffPreviewInput,
         ReviewDiffPreviewInputSourceKind, ReviewDiffPreviewResult, ReviewDiffPreviewSourceKind,
     },
     rpc::{
         WsOrchestrationV2GetFullThreadDiffRpc, WsOrchestrationV2GetTurnDiffRpc,
-        WsReviewGetBranchCommitsRpc, WsReviewGetDiffPreviewRpc, WsVcsListRefsRpc,
+        WsOrchestrationV2GetTurnItemRpc, WsReviewGetBranchCommitsRpc, WsReviewGetDiffPreviewRpc,
+        WsVcsListRefsRpc,
     },
     settings::{DiffLayout, TimestampFormat},
 };
@@ -539,6 +544,43 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
         }
     }
 
+    /// Read the recorded item once, on the session that owned the expansion.
+    pub fn file_change_detail(
+        &self,
+        key: ThreadKey,
+        input: OrchestrationV2GetTurnItemInput,
+    ) -> LocalBoxFuture<'static, Result<Option<TurnItemFileChange>, ClientError>> {
+        let runtime = self.runtime.clone();
+        let binding = runtime.bind_action(&key.environment, key.clone());
+        async move {
+            if input.thread_id != key.thread {
+                return Err(ClientError::SessionChanged);
+            }
+            let binding = binding?;
+            let endpoint = binding.endpoint(&runtime, Some(&key))?;
+            let item_id = input.item_id.clone();
+            let result = endpoint
+                .command::<WsOrchestrationV2GetTurnItemRpc>(input)
+                .await
+                .map_err(|error| match error {
+                    RpcCallError::NotSent(_) => ClientError::SessionChanged,
+                    RpcCallError::Rejected(_) => error.into_client_error(),
+                    _ => ClientError::DeliveryUnknown,
+                })?;
+            binding.check(&runtime, Some(&key))?;
+            Ok(match result.item {
+                Some(OrchestrationV2TurnItem::FileChange(item))
+                    if item.id == IdOrIndex::Id(item_id)
+                        && item.thread_id == IdOrIndex::Id(key.thread) =>
+                {
+                    Some(*item)
+                }
+                _ => None,
+            })
+        }
+        .boxed_local()
+    }
+
     /// The draft's range label and the view line it shows under, as AnnotatableCodeView.tsx's
     /// `beginComment` builds an empty comment for them. `None` when the lines span two files.
     pub fn draft_comment(
@@ -626,6 +668,43 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
                 &key.thread.0,
                 Default::default(),
             );
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Replace a saved comment's text in place, keeping its anchor and prompt references.
+    pub fn edit_review_comment(
+        &self,
+        key: &ThreadKey,
+        id: &str,
+        text: &str,
+    ) -> Result<(), ClientError> {
+        use crate::view_logic::JsTrim as _;
+
+        let text = text.js_trim();
+        if text.is_empty() {
+            return Ok(());
+        }
+        let drafts = self.runtime.composer_drafts();
+        let draft_key = drafts.thread_draft_key(key);
+        drafts.update(|document| {
+            if let Some(comment) = document["draftsByThreadKey"]
+                .get_mut(&draft_key)
+                .and_then(|draft| draft.get_mut("reviewComments"))
+                .and_then(serde_json::Value::as_array_mut)
+                .and_then(|comments| {
+                    comments.iter_mut().find(|comment| {
+                        comment["id"].as_str() == Some(id)
+                            && comment
+                                .get("pullRequest")
+                                .is_none_or(serde_json::Value::is_null)
+                            && comment["fenceLanguage"].as_str().unwrap_or("diff") == "diff"
+                    })
+                })
+            {
+                comment["text"] = serde_json::Value::String(text.to_owned());
+            }
             Ok(())
         })?;
         Ok(())

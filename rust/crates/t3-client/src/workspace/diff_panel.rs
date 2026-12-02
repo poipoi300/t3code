@@ -6,6 +6,7 @@ pub mod files;
 mod lazy;
 pub mod logic;
 mod service;
+pub mod tool_call;
 pub mod tree;
 pub use lazy::{FilePatchStatus, FilePatchesView};
 pub use service::{

@@ -132,6 +132,42 @@ impl ExcerptMap {
     }
 }
 
+/// A range in file coordinates, independent of the offsets of preceding files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentRange {
+    pub file_key: String,
+    pub side: Side,
+    pub lines: (usize, usize),
+}
+
+impl super::DiffPanelSnapshot {
+    pub fn capture_comment_range(&self, side: Side, lines: (usize, usize)) -> Option<CommentRange> {
+        let shown = self.shown.as_ref()?;
+        let (file, range) =
+            shown
+                .map
+                .selection(side, lines.0.min(lines.1), lines.0.max(lines.1))?;
+        Some(CommentRange {
+            file_key: self.shown_files.get(file)?.0.clone(),
+            side,
+            lines: (range.start, range.end),
+        })
+    }
+
+    pub fn comment_view_range(&self, range: &CommentRange) -> Option<(usize, usize)> {
+        let (file, _) = self
+            .shown_files
+            .iter()
+            .enumerate()
+            .find(|(_, (key, _))| key == &range.file_key)?;
+        let map = &self.shown.as_ref()?.map;
+        Some((
+            map.to_view(file, range.side, range.lines.0)?,
+            map.to_view(file, range.side, range.lines.1)?,
+        ))
+    }
+}
+
 /// The file's hunks as @pierre/diffs reads a partial patch, for `buildDiffReviewComment`.
 pub fn file_diff_metadata(patch: &str) -> FileDiffMetadata {
     let mut metadata = FileDiffMetadata {
