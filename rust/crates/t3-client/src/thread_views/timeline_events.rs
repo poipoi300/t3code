@@ -154,15 +154,20 @@ pub fn subagent_group_timing(agents: &[AgentTiming]) -> AgentTiming {
     }
 }
 
-/// AgentElapsed.tsx's noncompact label; the caller supplies the host-adjusted clock.
-pub fn subagent_elapsed(agent: &AgentTiming, now_ms: i64) -> Option<String> {
+/// Elapsed whole seconds for AgentElapsed.tsx, using the caller's host-adjusted clock.
+pub fn subagent_elapsed_seconds(agent: &AgentTiming, now_ms: i64) -> Option<i64> {
     let start = epoch_ms(&agent.started_at.as_ref()?.0)?;
     let end = if active(&agent.status) {
         now_ms
     } else {
         epoch_ms(&agent.completed_at.as_ref()?.0)?
     };
-    let seconds = end.saturating_sub(start).max(0) / 1000;
+    Some(end.saturating_sub(start).max(0) / 1000)
+}
+
+/// AgentElapsed.tsx's noncompact label.
+pub fn subagent_elapsed(agent: &AgentTiming, now_ms: i64) -> Option<String> {
+    let seconds = subagent_elapsed_seconds(agent, now_ms)?;
     Some(if seconds < 60 {
         format!("{seconds}s")
     } else if seconds < 3600 {

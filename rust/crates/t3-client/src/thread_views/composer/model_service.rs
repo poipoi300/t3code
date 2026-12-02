@@ -118,6 +118,7 @@ pub struct ComposerModelsSession<P: Platform + Clone + 'static> {
     platform: P,
     key: ThreadKey,
     state: Rc<ComposerModelState>,
+    current: Option<Rc<dyn Fn() -> bool>>,
 }
 impl<P: Platform + Clone + 'static> ComposerModelsSession<P> {
     pub fn new(
@@ -131,8 +132,31 @@ impl<P: Platform + Clone + 'static> ComposerModelsSession<P> {
             platform,
             key,
             state,
+            current: None,
         }
     }
+    /// Lets an embedded composer also check the parent surface that owns its selection.
+    pub fn with_current(mut self, current: Rc<dyn Fn() -> bool>) -> Self {
+        self.current = Some(current);
+        self
+    }
+
+    fn check_current(&self) -> Result<(), ClientError> {
+        if self.current.as_ref().is_some_and(|current| !current()) {
+            Err(ClientError::SessionChanged)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn write_error(&self, error: RpcCallError) -> ClientError {
+        if self.current.is_some() {
+            crate::composition::lineage::delivery(error)
+        } else {
+            error.into_client_error()
+        }
+    }
+
     pub fn changes(&self) -> LocalBoxStream<'static, ()> {
         futures::stream::select_all(vec![
             self.runtime
@@ -585,6 +609,7 @@ impl<P: Platform + Clone + 'static> ComposerModelsSession<P> {
     ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
         let this = self.clone();
         async move {
+            this.check_current()?;
             let view = this.snapshot();
             if view.selection.instance_id != instance || view.selection.model != model {
                 return Err(ClientError::Cancelled);
@@ -632,6 +657,7 @@ impl<P: Platform + Clone + 'static> ComposerModelsSession<P> {
             .runtime
             .bind_action(&self.key.environment, self.key.clone());
         async move {
+            this.check_current()?;
             let binding = binding?;
             let endpoint = binding.endpoint(&this.runtime, Some(&this.key))?;
             let view = this.snapshot();
@@ -651,10 +677,11 @@ impl<P: Platform + Clone + 'static> ComposerModelsSession<P> {
             if !same_instance {drafts.flush().await?;return Ok(());}
             let command=serde_json::from_value(json!({"type":"thread.model-selection.set","commandId":command_id,"threadId":this.key.thread,"modelSelection":selection}))?;
             let _permit=this.permit(format!("thread:{}",this.key.thread.0)).await;
+            this.check_current()?;
             let endpoint = binding.endpoint(&this.runtime, Some(&this.key))?;
             match endpoint.command::<WsOrchestrationV2DispatchCommandRpc>(command).await {
                 Ok(_)=>{this.state.failures.borrow_mut().remove(&this.key.environment);if let Some(pick)=pick {this.state.applied.borrow_mut().insert(this.key.clone(),pick);}drafts.flush().await?;this.state.changes.notify();Ok(())},
-                Err(error)=>{let error=error.into_client_error();this.failure(&error);Err(error)}
+                Err(error)=>{let error=this.write_error(error);if this.current.is_none() {this.failure(&error);}Err(error)}
             }
         }.boxed_local()
     }
@@ -666,11 +693,13 @@ impl<P: Platform + Clone + 'static> ComposerModelsSession<P> {
         let this = self.clone();
         let binding = self.runtime.bind_action(&self.key.environment, ());
         async move {
+            this.check_current()?;
             let binding = binding?;
             let mut endpoint = binding.endpoint(&this.runtime, Some(&()))?;
             let config = this.config().ok_or(ClientError::Disconnected)?;
             if config.settings.favorites.is_none() || config.settings.provider_model_preferences.is_none() {
                 let loaded = this.runtime.composer_preferences().load().await;
+                this.check_current()?;
                 endpoint = binding.endpoint(&this.runtime, Some(&()))?;
                 loaded?;
             }
@@ -688,11 +717,11 @@ impl<P: Platform + Clone + 'static> ComposerModelsSession<P> {
             this.state.favorites.borrow_mut().insert(id.clone(),Favorite{desired:!favorite,pending:true,baseline:config.settings.favorites.clone(),serial});this.state.changes.notify();
             let mut attempt=FavoriteAttempt{state:this.state.clone(),key:id.clone(),serial,prior:prior.clone(),settled:false};
             let _permit=this.permit("config".into()).await;
-            let result = match binding.endpoint(&this.runtime, Some(&())) {
+            let result = match this.check_current().and_then(|()| binding.endpoint(&this.runtime, Some(&()))) {
                 Ok(endpoint) => endpoint
                     .command::<WsServerUpdateSettingsRpc>(input)
                     .await
-                    .map_err(RpcCallError::into_client_error),
+                    .map_err(|error| this.write_error(error)),
                 Err(error) => Err(error),
             };
             let mut favorites=this.state.favorites.borrow_mut();
@@ -703,6 +732,7 @@ impl<P: Platform + Clone + 'static> ComposerModelsSession<P> {
     pub fn refresh_model_catalog(&self) -> LocalBoxFuture<'static, Result<(), ClientError>> {
         let this = self.clone();
         async move {
+            this.check_current()?;
             let config = this.config().ok_or(ClientError::Disconnected)?;
             if config.environment.capabilities.model_catalog_refresh != Some(true)
                 || this
@@ -731,7 +761,7 @@ impl<P: Platform + Clone + 'static> ComposerModelsSession<P> {
                     Ok(())
                 }
                 Err(error) => {
-                    let error = error.into_client_error();
+                    let error = this.write_error(error);
                     if matches!(error, ClientError::Unsupported(_)) {
                         this.state
                             .refresh_unavailable

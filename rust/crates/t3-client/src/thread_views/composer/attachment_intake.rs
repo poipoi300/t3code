@@ -404,6 +404,7 @@ struct Session {
     uploads: RefCell<BTreeMap<String, UploadState>>,
     preparing: RefCell<Vec<AttachmentItem>>,
     rewind_slots: Cell<usize>,
+    side_chat_sending: Cell<bool>,
     uploaded: RefCell<BTreeMap<String, String>>,
     generation: Cell<u64>,
     cleanup: Rc<super::cleanup::AttachmentCleanup>,
@@ -500,6 +501,15 @@ impl crate::thread_views::thread_ops::rewind::PreparedRewindAttachments for Rewi
 #[derive(Clone)]
 pub struct AttachmentSession(Rc<Session>);
 
+pub(crate) struct SideChatSendLease(AttachmentSession);
+
+impl Drop for SideChatSendLease {
+    fn drop(&mut self) {
+        self.0.0.side_chat_sending.set(false);
+        self.0.refresh();
+    }
+}
+
 impl AttachmentSession {
     pub fn new(
         platform: Rc<dyn Platform>,
@@ -517,6 +527,7 @@ impl AttachmentSession {
             uploads: RefCell::new(BTreeMap::new()),
             preparing: RefCell::new(Vec::new()),
             rewind_slots: Cell::default(),
+            side_chat_sending: Cell::default(),
             uploaded: RefCell::new(BTreeMap::new()),
             generation: Cell::new(0),
             cleanup: Rc::new(super::cleanup::AttachmentCleanup::default()),
@@ -722,6 +733,37 @@ impl AttachmentSession {
         drop(drafts);
         self.changed();
     }
+    pub fn side_chat_sending(&self) -> bool {
+        self.0.side_chat_sending.get()
+    }
+
+    pub(crate) fn reserve_side_chat_send(&self) -> Result<SideChatSendLease, ClientError> {
+        if self.0.side_chat_sending.replace(true) {
+            return Err(ClientError::InvalidPayload(
+                "Wait for the side chat message to finish sending.".into(),
+            ));
+        }
+        self.refresh();
+        Ok(SideChatSendLease(self.clone()))
+    }
+
+    /// The message owns these uploads after dispatch. Forget the draft's copies without
+    /// scheduling an upload deletion, including when the dispatch acknowledgement was lost.
+    pub(crate) fn consume_submitted(&self, ids: &[String]) {
+        if !self.0.writable() || ids.is_empty() {
+            return;
+        }
+        let mut drafts = self.0.drafts.borrow_mut();
+        for id in ids {
+            web_content::remove_image(&mut drafts, &self.0.key, id);
+            web_content::remove_file(&mut drafts, &self.0.key, id);
+            self.0.uploaded.borrow_mut().remove(id);
+            self.0.uploads.borrow_mut().remove(id);
+        }
+        drop(drafts);
+        self.changed();
+    }
+
     pub async fn intake(&self, files: Vec<HostResource>) -> Result<(), ClientError> {
         self.intake_sources(files.into_iter().map(Source::Resource).collect())
             .await

@@ -58,24 +58,28 @@ pub(super) fn remapped_context(
 ) -> Option<t3_contracts::composer_context::OrchestrationMessageContext> {
     let mut context = message.context.clone();
     if let Some(context) = context.as_mut() {
-        use t3_contracts::composer_context::ComposerContextRecord;
-        for record in &mut context.records {
-            let id = match record {
-                ComposerContextRecord::Image(record) => &mut record.attachment_id,
-                ComposerContextRecord::File(record) => &mut record.attachment_id,
-                _ => continue,
-            };
-            if let Some(index) = message
-                .attachments
-                .iter()
-                .position(|attachment| attachment.id() == id.0)
-                && let Some(attachment) = attachments.get(index)
-            {
-                id.0 = crate::operations::attachment_id(attachment).into();
-            }
-        }
+        remap_draft_attachments(context, &message.attachments, attachments);
     }
     context
+}
+pub(crate) fn remap_draft_attachments(
+    context: &mut t3_contracts::composer_context::OrchestrationMessageContext,
+    drafts: &[crate::thread_views::outbox::DraftAttachment],
+    attachments: &[ChatAttachment],
+) {
+    use t3_contracts::composer_context::ComposerContextRecord;
+    for record in &mut context.records {
+        let id = match record {
+            ComposerContextRecord::Image(record) => &mut record.attachment_id,
+            ComposerContextRecord::File(record) => &mut record.attachment_id,
+            _ => continue,
+        };
+        if let Some(index) = drafts.iter().position(|attachment| attachment.id() == id.0)
+            && let Some(attachment) = attachments.get(index)
+        {
+            id.0 = crate::operations::attachment_id(attachment).into();
+        }
+    }
 }
 pub(super) fn overlay(
     message: &QueuedMessage,

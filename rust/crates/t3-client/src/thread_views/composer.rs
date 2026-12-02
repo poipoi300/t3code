@@ -40,7 +40,7 @@ pub mod reply;
 pub mod resolvers;
 pub(crate) mod resume;
 pub mod send;
-mod send_commands;
+pub(crate) mod send_commands;
 mod send_policy;
 mod send_transport;
 mod send_uploads;

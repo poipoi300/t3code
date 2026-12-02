@@ -71,7 +71,7 @@ pub fn format_subagent_display_title(title: &str) -> String {
     let mut output = String::new();
     let mut boundary = true;
     for ch in name.chars() {
-        if ch == '_' || ch.is_whitespace() {
+        if ch == '_' || crate::view_logic::is_js_whitespace(ch) {
             if !boundary {
                 output.push(' ');
             }
@@ -85,10 +85,11 @@ pub fn format_subagent_display_title(title: &str) -> String {
             boundary = false;
         }
     }
-    if output.trim().is_empty() {
+    let output = t3_contracts::wire::trim_js(&output);
+    if output.is_empty() {
         title.into()
     } else {
-        output.trim_end().into()
+        output.into()
     }
 }
 

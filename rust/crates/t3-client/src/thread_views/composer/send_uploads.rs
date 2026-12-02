@@ -82,7 +82,7 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
     }
     pub(super) async fn upload_attachment(
         &self,
-        message: &QueuedMessage,
+        message: &t3_contracts::base_schemas::MessageId,
         attachment: &DraftAttachment,
         generation: Generation,
         endpoint: &E,
@@ -103,10 +103,7 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
             value["mimeType"]
                 .as_str()
                 .unwrap_or("application/octet-stream"),
-            |_| {
-                self.current(generation)
-                    && !self.inner.editing.borrow().contains(&message.message_id)
-            },
+            |_| self.current(generation) && !self.inner.editing.borrow().contains(message),
         )
         .await;
         let id = match result {

@@ -1,13 +1,31 @@
 //! Thread Details actions use the session that supplied the row, including the destination
 //! session for a delegated parent. A side-chat message makes one delivery attempt.
 use super::ClientRuntime;
+use crate::thread_views::{
+    tag_filter::{FilterEnvironment, hidden_keys},
+    threads::{
+        execution::work_active,
+        subagent_runtime::{RuntimeSubagent, RuntimeSubagentKind, projected_subagents_to_runtime},
+    },
+};
 use crate::{
     ClientError,
     operations::{allocate_command_id, derive_thread_title_seed},
     platform::Platform,
     rpc::{RpcCallError, RpcEndpoint, SessionEndpoint},
     services::sessions::SessionBoundAction,
-    thread_views::{relationships as graph, threads::workflows},
+    thread_views::{
+        composer::{
+            attachment_intake::{AttachmentSession, SideChatSendLease},
+            context_records::outgoing_message_context,
+            send_commands::remap_draft_attachments,
+            target::ComposerTarget,
+            web_models,
+        },
+        outbox::DraftAttachment,
+        relationships as graph,
+        threads::workflows,
+    },
     types::{Generation, SyncStatus, ThreadId, ThreadKey},
 };
 use futures::{
@@ -15,12 +33,22 @@ use futures::{
     future::{Either, select},
 };
 use serde_json::{Value, json};
-use std::rc::Rc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 use t3_contracts::{
-    base_schemas::RunId,
+    base_schemas::{MessageId, NodeId, RunId},
+    chat_attachment::ChatAttachment,
+    composer_context::OrchestrationMessageContext,
+    model_selection::ModelSelection,
     orchestration_v2::*,
     orchestration_v2_id_table::IdOrIndex,
-    rpc::{WsOrchestrationV2DispatchCommandRpc, WsOrchestrationV2GetThreadTitlesRpc},
+    provider_policy::RuntimeMode,
+    rpc::{
+        WsOrchestrationV2DispatchCommandRpc, WsOrchestrationV2GetThreadTitlesRpc,
+        WsOrchestrationV2StopWorkflowRpc,
+    },
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,14 +79,64 @@ pub struct RelatedThread {
     pub machine: Option<String>,
     pub lookup: bool,
     pub driver: Option<String>,
+    pub agent: Option<NodeId>,
+    pub stop: Option<LineageStop>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineageStop {
+    agent: NodeId,
+    child: ThreadId,
+    run: Option<RunId>,
+    child_run: Option<RunId>,
+    workflow: bool,
+}
+
+impl LineageStop {
+    pub fn is_workflow(&self) -> bool {
+        self.workflow
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Lineage {
     pub rows: Vec<RelatedThread>,
+    pub agents: Vec<RuntimeSubagent>,
     pub merge_target: Option<ThreadId>,
     pub merge: Option<(ThreadId, RunId)>,
     pub can_detach: bool,
+}
+
+/// An immutable submission from one side-chat draft. The pane can accept new text while it runs.
+pub struct SideChatSubmission {
+    chat: BoundThread,
+    text: String,
+    model: ModelSelection,
+    mode: RuntimeMode,
+    set_mode: bool,
+    session: AttachmentSession,
+    attachments: Vec<DraftAttachment>,
+    context: Option<OrchestrationMessageContext>,
+    lease: SideChatSendLease,
+}
+
+pub struct SideChatSendError {
+    pub error: ClientError,
+    pub message_may_have_been_sent: bool,
+}
+impl From<ClientError> for SideChatSendError {
+    fn from(error: ClientError) -> Self {
+        Self {
+            error,
+            message_may_have_been_sent: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SideChatModes {
+    pub selected: RuntimeMode,
+    pub options: Vec<(RuntimeMode, Option<String>)>,
 }
 
 impl BoundThread {
@@ -172,7 +250,8 @@ impl BoundThread {
             return Lineage::default();
         };
         let projection = self.projection(client);
-        lineage(&self.key, &shell, projection.as_deref())
+        let (hidden, hiding) = hidden_threads(client);
+        lineage_filtered(&self.key, &shell, projection.as_deref(), &hidden, hiding)
     }
 
     pub async fn titles<P: Platform + Clone + 'static>(
@@ -405,6 +484,207 @@ impl BoundThread {
         Ok(target)
     }
 
+    pub fn side_chat_modes<P: Platform + Clone + 'static>(
+        &self,
+        client: &ClientRuntime<P>,
+    ) -> Option<SideChatModes> {
+        let thread = &self.projection(client)?.thread;
+        let snapshot = client.store().snapshot();
+        let config = snapshot
+            .environments
+            .get(&self.key.environment)?
+            .config
+            .as_deref()?;
+        let selection = self.message_model(client, &thread.model_selection);
+        let supported = config
+            .providers
+            .0
+            .iter()
+            .find(|provider| provider.instance_id == selection.instance_id)
+            .and_then(|provider| provider.supported_runtime_modes.as_ref()?.as_ref())
+            .filter(|modes| !modes.0.is_empty());
+        let drafts = client.composer_drafts();
+        let key = drafts.thread_draft_key(&self.key);
+        let mode = serde_json::from_value(
+            drafts.document().borrow()["draftsByThreadKey"][&key]["runtimeMode"].clone(),
+        )
+        .unwrap_or(thread.runtime_mode);
+        let options: Vec<_> = SIDE_CHAT_MODES
+            .into_iter()
+            .filter(|mode| supported.is_none_or(|modes| modes.0.contains(mode)))
+            .map(|mode| (mode, side_chat_mode_denial(config, mode)))
+            .collect();
+        let selected = if options.iter().any(|(option, _)| *option == mode) {
+            mode
+        } else {
+            options.first().map_or(mode, |(option, _)| *option)
+        };
+        Some(SideChatModes { selected, options })
+    }
+
+    pub fn set_side_chat_mode<P: Platform + Clone + 'static>(
+        &self,
+        client: &ClientRuntime<P>,
+        selected: Option<&ThreadKey>,
+        chat: &BoundThread,
+        mode: RuntimeMode,
+    ) -> Result<(), ClientError> {
+        self.check_side_chat(client, selected, chat)?;
+        let modes = chat
+            .side_chat_modes(client)
+            .ok_or(ClientError::SessionChanged)?;
+        if !self.can_operate(client) {
+            return Err(ClientError::SessionChanged);
+        }
+        match modes.options.iter().find(|(option, _)| *option == mode) {
+            Some((_, None)) => {}
+            Some((_, Some(reason))) => return Err(ClientError::InvalidPayload(reason.clone())),
+            None => return Err(ClientError::SessionChanged),
+        }
+        if mode != modes.selected {
+            let drafts = client.composer_drafts();
+            let key = drafts.thread_draft_key(&chat.key);
+            drafts.update(|document| {
+                web_models::set_runtime_mode(document, &key, Some(mode));
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn check_side_chat<P: Platform + Clone + 'static>(
+        &self,
+        client: &ClientRuntime<P>,
+        selected: Option<&ThreadKey>,
+        chat: &BoundThread,
+    ) -> Result<(), ClientError> {
+        self.binding.check(client, selected)?;
+        if self.side_chat(client, &chat.key.thread).as_ref() != Some(chat) {
+            return Err(ClientError::SessionChanged);
+        }
+        Ok(())
+    }
+
+    pub fn prepare_side_message<P: Platform + Clone + 'static>(
+        &self,
+        client: &ClientRuntime<P>,
+        selected: Option<&ThreadKey>,
+        chat: BoundThread,
+        text: String,
+    ) -> Result<SideChatSubmission, ClientError> {
+        self.check_side_chat(client, selected, &chat)?;
+        let projection = chat.projection(client).ok_or(ClientError::SessionChanged)?;
+        let session = client.composer_attachments(&ComposerTarget::Thread(chat.key.clone()))?;
+        let attachments = session.draft_attachments()?;
+        if attachments.len() > t3_contracts::chat_attachment::PROVIDER_SEND_TURN_MAX_ATTACHMENTS {
+            return Err(ClientError::InvalidPayload(
+                "Too many attachments. Remove some before sending.".into(),
+            ));
+        }
+        if let Some(image) = attachments.iter().find(|attachment| {
+            !attachment.is_file()
+                && attachment.size_bytes()
+                    > t3_contracts::chat_attachment::PROVIDER_SEND_TURN_MAX_IMAGE_BYTES as f64
+        }) {
+            return Err(ClientError::InvalidPayload(format!(
+                "'{}' exceeds the 10 MB image limit.",
+                image.name()
+            )));
+        }
+        if text.is_empty() && attachments.is_empty() {
+            return Err(ClientError::Cancelled);
+        }
+        let modes = chat
+            .side_chat_modes(client)
+            .ok_or(ClientError::SessionChanged)?;
+        let mode = modes.selected;
+        if let Some(reason) = modes
+            .options
+            .into_iter()
+            .find_map(|(option, reason)| (option == mode).then_some(reason).flatten())
+        {
+            return Err(ClientError::InvalidPayload(reason));
+        }
+        let model = chat.message_model(client, &projection.thread.model_selection);
+        let context = outgoing_message_context(&session.draft(), &text, false, &attachments)?;
+        let lease = session.reserve_side_chat_send()?;
+        Ok(SideChatSubmission {
+            chat,
+            text,
+            model,
+            mode,
+            set_mode: mode != projection.thread.runtime_mode,
+            session,
+            attachments,
+            context,
+            lease,
+        })
+    }
+
+    pub async fn send_side_submission<P: Platform + Clone + 'static>(
+        &self,
+        client: &ClientRuntime<P>,
+        selected: impl Fn() -> Option<ThreadKey>,
+        message: SideChatSubmission,
+    ) -> Result<(), SideChatSendError> {
+        let thread = &message.chat.key.thread;
+        let check = || self.check_side_chat(client, selected().as_ref(), &message.chat);
+        check()?;
+        if message.set_mode {
+            self.dispatch(client, selected().as_ref(), json!({
+                "type":"thread.runtime-mode.set", "threadId": thread, "runtimeMode": message.mode,
+            })).await?;
+            check()?;
+        }
+        let id = MessageId(allocate_command_id(&client.inner.platform, None)?.0);
+        let attachments = if message.attachments.is_empty() {
+            Vec::new()
+        } else {
+            let endpoint = self.binding.endpoint(client, selected().as_ref())?;
+            let service = client
+                .messages(&self.key.environment)
+                .ok_or(ClientError::SessionChanged)?;
+            let result = service
+                .materialize_attachments(
+                    thread,
+                    &id,
+                    &message.attachments,
+                    self.binding.generation(),
+                    &endpoint,
+                )
+                .await;
+            check()?;
+            result?
+        };
+        let mut command = side_message_command(
+            client,
+            thread,
+            &id,
+            &message.text,
+            &message.model,
+            &attachments,
+        );
+        if let Some(mut context) = message.context {
+            remap_draft_attachments(&mut context, &message.attachments, &attachments);
+            command["context"] = json!(context);
+        }
+        let result = self.dispatch(client, selected().as_ref(), command).await;
+        let uncertain = matches!(result, Err(ClientError::DeliveryUnknown));
+        if result.is_ok() || uncertain {
+            let ids = message
+                .attachments
+                .iter()
+                .map(|attachment| attachment.id().to_owned())
+                .collect::<Vec<_>>();
+            message.session.consume_submitted(&ids);
+        }
+        drop(message.lease);
+        result.map_err(|error| SideChatSendError {
+            error,
+            message_may_have_been_sent: uncertain,
+        })
+    }
+
     pub async fn send_side_message<P: Platform + Clone + 'static>(
         &self,
         client: &ClientRuntime<P>,
@@ -428,21 +708,13 @@ impl BoundThread {
         text: &str,
         model: &t3_contracts::model_selection::ModelSelection,
     ) -> Result<(), ClientError> {
-        let message = allocate_command_id(&client.inner.platform, None)?;
-        let send = json!({
-            "type": "message.dispatch",
-            "threadId": child,
-            "messageId": message,
-            "text": text,
-            "createdBy": "user",
-            "creationSource": client.creation_source(),
-            "attachments": [],
-            "modelSelection": model,
-            "titleSeed": derive_thread_title_seed(text, &[], &[]),
-            "deliveryIntent": "auto",
-            "dispatchMode": {"type": "start_immediately"},
-        });
-        self.dispatch(client, selected, send).await
+        let id = MessageId(allocate_command_id(&client.inner.platform, None)?.0);
+        self.dispatch(
+            client,
+            selected,
+            side_message_command(client, child, &id, text, model, &[]),
+        )
+        .await
     }
 
     pub fn interruptible_run<P: Platform + Clone + 'static>(
@@ -479,6 +751,61 @@ impl BoundThread {
             json!({"type":"run.interrupt","threadId":child,"runId":run}),
         )
         .await
+    }
+
+    pub async fn stop_lineage<P: Platform + Clone + 'static>(
+        &self,
+        client: &ClientRuntime<P>,
+        selected: impl Fn() -> Option<ThreadKey>,
+        stop: &LineageStop,
+    ) -> Result<(), ClientError> {
+        self.binding.check(client, selected().as_ref())?;
+        if !self
+            .lineage(client)
+            .rows
+            .iter()
+            .any(|row| row.stop.as_ref() == Some(stop))
+        {
+            return Err(ClientError::SessionChanged);
+        }
+        if stop.workflow {
+            return self
+                .binding
+                .endpoint(client, selected().as_ref())?
+                .command::<WsOrchestrationV2StopWorkflowRpc>(OrchestrationV2StopWorkflowInput {
+                    thread_id: self.key.thread.clone(),
+                    subagent_id: stop.agent.clone(),
+                })
+                .await
+                .map_err(delivery);
+        }
+        if let Some(run) = &stop.run {
+            let result = self.dispatch(
+                client,
+                selected().as_ref(),
+                json!({"type":"subagent.stop","threadId":self.key.thread,"runId":run,"subagentId":stop.agent}),
+            ).await;
+            match result {
+                // An older server can refuse app-owned stops. Its child can still be stopped.
+                Err(ClientError::Rejected { .. }) if stop.child_run.is_some() => {}
+                other if stop.child_run.is_none() => return other,
+                other => other?,
+            }
+        }
+        if let Some(run) = &stop.child_run {
+            self.binding.check(client, selected().as_ref())?;
+            let shell = self.shell(client).ok_or(ClientError::SessionChanged)?;
+            if child_active_run(&shell, &stop.child) != Some(run) {
+                return Err(ClientError::SessionChanged);
+            }
+            self.dispatch(
+                client,
+                selected().as_ref(),
+                json!({"type":"run.interrupt","threadId":stop.child,"runId":run}),
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     pub async fn delete_side_chat<P: Platform + Clone + 'static>(
@@ -556,7 +883,53 @@ impl BoundThread {
     }
 }
 
-fn delivery(error: RpcCallError) -> ClientError {
+fn side_message_command<P: Platform + Clone + 'static>(
+    client: &ClientRuntime<P>,
+    thread: &ThreadId,
+    id: &MessageId,
+    text: &str,
+    model: &ModelSelection,
+    attachments: &[ChatAttachment],
+) -> Value {
+    json!({
+        "type": "message.dispatch",
+        "threadId": thread,
+        "messageId": id,
+        "text": text,
+        "createdBy": "user",
+        "creationSource": client.creation_source(),
+        "attachments": attachments,
+        "modelSelection": model,
+        "titleSeed": derive_thread_title_seed(text, attachments, &[]),
+        "deliveryIntent": "auto",
+        "dispatchMode": {"type": "start_immediately"},
+    })
+}
+
+const SIDE_CHAT_MODES: [RuntimeMode; 4] = [
+    RuntimeMode::ApprovalRequired,
+    RuntimeMode::AutoAcceptEdits,
+    RuntimeMode::Auto,
+    RuntimeMode::FullAccess,
+];
+
+fn side_chat_mode_denial(
+    config: &t3_contracts::server::ServerConfig,
+    mode: RuntimeMode,
+) -> Option<String> {
+    let policy = config.managed_policy.as_ref()?;
+    let ceiling = policy.limits.as_ref()?.max_runtime_mode?;
+    let rank = |mode| SIDE_CHAT_MODES.iter().position(|option| *option == mode);
+    (rank(mode) > rank(ceiling)).then(|| {
+        format!(
+            "{} limits threads to {}.",
+            policy.organization.0,
+            crate::services::settings::models::runtime_mode_label(&ceiling),
+        )
+    })
+}
+
+pub(crate) fn delivery(error: RpcCallError) -> ClientError {
     match error {
         RpcCallError::NotSent(_) => ClientError::SessionChanged,
         RpcCallError::Rejected(_) => error.into_client_error(),
@@ -564,10 +937,197 @@ fn delivery(error: RpcCallError) -> ClientError {
     }
 }
 
-fn lineage(
+fn hidden_threads<P: Platform + Clone + 'static>(
+    client: &ClientRuntime<P>,
+) -> (BTreeSet<ThreadKey>, bool) {
+    let snapshot = client.store().snapshot();
+    let tags: BTreeMap<_, _> = client
+        .enabled_environments()
+        .into_iter()
+        .filter_map(|entry| {
+            let config = snapshot.environments.get(&entry.id)?.config.as_deref()?;
+            Some((
+                entry.id,
+                crate::services::settings::hidden_thread_tags(&config.settings)?,
+            ))
+        })
+        .collect();
+    if tags.is_empty() {
+        return (BTreeSet::new(), false);
+    }
+    let live: Vec<_> = snapshot
+        .environments
+        .iter()
+        .map(|(id, state)| FilterEnvironment {
+            environment: id,
+            threads: state
+                .shell
+                .snapshot
+                .as_ref()
+                .filter(|_| state.shell.status == SyncStatus::Live)
+                .map_or_else(Vec::new, |shell| {
+                    shell.threads.iter().map(Into::into).collect()
+                }),
+            hidden_tags: tags.get(id).map(Vec::as_slice),
+        })
+        .collect();
+    let hidden = hidden_keys(&live, &BTreeSet::new(), &BTreeSet::new(), true);
+    let loaded = live
+        .iter()
+        .flat_map(|environment| {
+            environment.threads.iter().map(|thread| ThreadKey {
+                environment: environment.environment.clone(),
+                thread: thread.id.clone(),
+            })
+        })
+        .collect();
+    let archived: Vec<_> = snapshot
+        .environments
+        .iter()
+        .map(|(id, state)| FilterEnvironment {
+            environment: id,
+            threads: state
+                .shell
+                .snapshot
+                .as_ref()
+                .filter(|_| state.shell.status == SyncStatus::Live)
+                .map_or_else(Vec::new, |shell| {
+                    shell.archived_threads.iter().map(Into::into).collect()
+                }),
+            hidden_tags: tags.get(id).map(Vec::as_slice),
+        })
+        .collect();
+    let archived_hidden = hidden_keys(&archived, &hidden, &loaded, true);
+    (hidden.union(&archived_hidden).cloned().collect(), true)
+}
+
+fn child_active_run<'a>(
+    shell: &'a OrchestrationV2ShellSnapshot,
+    child: &ThreadId,
+) -> Option<&'a RunId> {
+    shell
+        .threads
+        .iter()
+        .find(|row| &row.id == child)?
+        .active_run_id
+        .as_ref()
+}
+
+fn refresh_child_agent(agent: &mut RuntimeSubagent, child: &OrchestrationV2ThreadShell) {
+    use OrchestrationV2ShellThreadStatus as Shell;
+    use OrchestrationV2TurnItemStatus as Status;
+    use ThreadShellActivityRunStatus as Activity;
+
+    if agent.kind == RuntimeSubagentKind::Workflow || work_active(&agent.status) {
+        return;
+    }
+    let at = |date: &t3_contracts::wire::WireDateTime| crate::time::epoch_ms(&date.0);
+    let activity = child.activity_run_status.as_ref().and_then(Option::as_ref);
+    let since = agent
+        .completed_at
+        .as_ref()
+        .or(agent.started_at.as_ref())
+        .unwrap_or(&agent.updated_at);
+    let requested = child
+        .latest_run_requested_at
+        .as_ref()
+        .and_then(Option::as_ref);
+    let newer_run = requested
+        .and_then(at)
+        .zip(at(since))
+        .is_some_and(|(a, b)| a > b);
+    let live = activity.is_some() || child.status == Shell::Queued;
+    if !live && !newer_run {
+        return;
+    }
+    agent.status = match (activity, &child.status) {
+        (Some(Activity::Preparing | Activity::Starting), _)
+        | (None, Shell::Preparing | Shell::Starting | Shell::Queued) => Status::Pending,
+        (Some(Activity::Running), _) | (None, Shell::Running) => Status::Running,
+        (Some(Activity::Waiting), _) | (None, Shell::Waiting) => Status::Waiting,
+        (None, Shell::Idle) => Status::Idle,
+        (None, Shell::Completed) => Status::Completed,
+        (None, Shell::Interrupted | Shell::RolledBack) => Status::Interrupted,
+        (None, Shell::Failed) => Status::Failed,
+        (None, Shell::Cancelled) => Status::Cancelled,
+    };
+    let times = if live {
+        (child.activity_run_started_at.clone().flatten(), None)
+    } else {
+        (
+            child.latest_run_started_at.clone().flatten(),
+            child.latest_run_completed_at.clone().flatten(),
+        )
+    };
+    agent.started_at = times.0;
+    agent.completed_at = times.1;
+    agent.progress = None;
+    agent.result = None;
+    agent.error = None;
+}
+
+fn lineage_stop(
+    parent: &ThreadId,
+    child: &ThreadId,
+    shell: &OrchestrationV2ShellSnapshot,
+    agent: &OrchestrationV2Subagent,
+    runtime: &RuntimeSubagent,
+) -> Option<LineageStop> {
+    let IdOrIndex::Id(id) = &agent.id else {
+        return None;
+    };
+    if agent.thread_id != IdOrIndex::Id(parent.clone()) || !work_active(&runtime.status) {
+        return None;
+    }
+    let restarted_app_agent =
+        agent.origin == SubagentOrigin::AppOwned && !work_active(&agent.status);
+    let run = match (&agent.run_id, restarted_app_agent) {
+        (Some(IdOrIndex::Id(run)), false) => Some(run.clone()),
+        _ => None,
+    };
+    let workflow = agent.workflow.as_ref().is_some_and(Option::is_some);
+    let child_run = if workflow {
+        if agent.status != OrchestrationV2TurnItemStatus::Running
+            || agent.origin != SubagentOrigin::ProviderNative
+            || agent.driver.0 != "claudeAgent"
+        {
+            return None;
+        }
+        None
+    } else {
+        runtime.started_at.as_ref()?;
+        match agent.origin {
+            SubagentOrigin::AppOwned => child_active_run(shell, child).cloned(),
+            SubagentOrigin::ProviderNative => {
+                if agent.driver.0 != "claudeAgent"
+                    || run.is_none()
+                    || !work_active(&agent.status)
+                    || !agent.native_task_ref.as_ref().is_some_and(|task| {
+                        task.strength == OrchestrationV2NativeRefStrength::Strong
+                            && task.native_id.is_some()
+                    })
+                {
+                    return None;
+                }
+                None
+            }
+        }
+    };
+    (workflow || run.is_some() || child_run.is_some()).then(|| LineageStop {
+        agent: id.clone(),
+        child: child.clone(),
+        run,
+        child_run,
+        workflow,
+    })
+}
+
+fn lineage_filtered(
     key: &ThreadKey,
     shell: &OrchestrationV2ShellSnapshot,
     projection: Option<&OrchestrationV2ThreadProjection>,
+    hidden: &BTreeSet<ThreadKey>,
+    hiding: bool,
 ) -> Lineage {
     use graph::RelationshipKind as Kind;
     let Ok(graph) = graph::derive_graph(
@@ -577,6 +1137,10 @@ fn lineage(
         return Lineage::default();
     };
     let target = projection.and_then(graph::merge_back_target);
+    let mut agents =
+        projected_subagents_to_runtime(projection.map_or(&[], |p| p.subagents.as_slice()), |ms| {
+            t3_contracts::wire::WireDateTime(crate::time::iso_from_epoch_ms(ms))
+        });
     let mut rows = graph::immediate(&graph, &key.thread);
     graph::order_web_rows(&graph, &mut rows, &key.thread, target, |date| {
         crate::time::epoch_ms(&date.0)
@@ -599,11 +1163,22 @@ fn lineage(
             machine: None,
             lookup: false,
             driver: None,
+            agent: None,
+            stop: None,
         });
     }
     for row in rows {
         let thread = graph.nodes.get(&row.thread).copied().flatten();
         let parent = graph::is_parent(&row.edge, &key.thread);
+        let target = ThreadKey {
+            environment: key.environment.clone(),
+            thread: row.thread.clone(),
+        };
+        if hidden.contains(&target)
+            || (hiding && thread.is_none() && (row.edge.kind != Kind::Subagent || parent))
+        {
+            continue;
+        }
         let kind = match (row.edge.kind, parent) {
             (_, false)
                 if thread.is_some_and(|t| {
@@ -619,13 +1194,38 @@ fn lineage(
             (_, true) => Relation::Parent,
             _ => Relation::Fork,
         };
-        let status = graph::row_status(&graph, &row);
-        let agent = projection.and_then(|p| {
-            p.subagents
-                .iter()
-                .find(|a| a.child_thread_id.as_ref() == Some(&IdOrIndex::Id(row.thread.clone())))
+        let mut status = graph::row_status(&graph, &row);
+        let agent = projection
+            .filter(|_| kind == Relation::Agent)
+            .and_then(|p| {
+                p.subagents.iter().rfind(|a| {
+                    a.child_thread_id.as_ref() == Some(&IdOrIndex::Id(row.thread.clone()))
+                })
+            });
+        let runtime = agent.and_then(|agent| {
+            let id = crate::thread_views::threads::execution::id_text(&agent.id);
+            agents.iter_mut().find(|runtime| runtime.id == id)
         });
-        let agent_title = agent.and_then(|a| a.title.as_deref());
+        let runtime = runtime.map(|runtime| {
+            if let Some(thread) = thread {
+                refresh_child_agent(runtime, thread);
+            }
+            &*runtime
+        });
+        let workflow_title = runtime.and_then(|a| a.workflow_name.as_deref());
+        if agent.is_some_and(|agent| agent.workflow.as_ref().is_some_and(Option::is_some)) {
+            status = agent.map(|agent| graph::item_status(&agent.status));
+        }
+        let agent_title = runtime
+            .map(|a| a.title.as_str())
+            .filter(|title| !title.is_empty());
+        let agent_id = agent.and_then(|a| match &a.id {
+            IdOrIndex::Id(id) => Some(id.clone()),
+            IdOrIndex::Index(_) => None,
+        });
+        let stop = agent.zip(runtime).and_then(|(agent, runtime)| {
+            lineage_stop(&key.thread, &row.thread, shell, agent, runtime)
+        });
         related.push(RelatedThread {
             kind,
             status,
@@ -634,18 +1234,19 @@ fn lineage(
                     status,
                     Some("completed" | "failed" | "cancelled" | "interrupted" | "idle")
                 ),
-            lookup: !shell.threads.iter().any(|t| t.id == row.thread) && agent_title.is_none(),
-            title: thread
-                .map(|t| t.title.as_str())
+            lookup: !shell.threads.iter().any(|t| t.id == row.thread)
+                && agent_title.is_none()
+                && workflow_title.is_none(),
+            title: workflow_title
+                .or_else(|| thread.map(|t| t.title.as_str()))
                 .or(agent_title)
                 .unwrap_or(&row.thread.0)
                 .to_owned(),
-            target: ThreadKey {
-                environment: key.environment.clone(),
-                thread: row.thread,
-            },
+            target,
             machine: None,
             driver: agent.map(|a| a.driver.0.clone()),
+            agent: agent_id,
+            stop,
         });
     }
     if let Some(p) = projection {
@@ -667,6 +1268,8 @@ fn lineage(
                     ),
                     lookup: false,
                     driver: None,
+                    agent: None,
+                    stop: None,
                 });
             }
         }
@@ -679,6 +1282,7 @@ fn lineage(
         });
     Lineage {
         rows: related,
+        agents,
         merge_target: target.cloned(),
         merge,
         can_detach: projection.is_some_and(workflows::can_detach_thread_provider_session),

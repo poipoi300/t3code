@@ -517,6 +517,105 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
         current.then_some(()).ok_or(ClientError::SessionChanged)
     }
 
+    /// Resolves the shared draft attachment format without queueing or dispatching a message.
+    pub(crate) async fn materialize_attachments(
+        &self,
+        thread: &crate::types::ThreadId,
+        message_id: &t3_contracts::base_schemas::MessageId,
+        drafts: &[crate::thread_views::outbox::DraftAttachment],
+        generation: Generation,
+        endpoint: &E,
+    ) -> Result<Vec<t3_contracts::chat_attachment::ChatAttachment>, ClientError> {
+        if !self.current(generation) {
+            return Err(ClientError::SessionChanged);
+        }
+        let mut uploads = vec![];
+        let mut attachments = vec![];
+        for attachment in drafts {
+            let value = attachment.value();
+            if value["uploadEnvironmentId"] == self.inner.environment.0
+                && value["uploadedAttachmentId"].is_string()
+            {
+                match crate::services::assets::verify_persisted_attachment(
+                    endpoint,
+                    value["uploadedAttachmentId"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .into(),
+                )
+                .await
+                {
+                    crate::services::assets::AttachmentVerification::Verified => {}
+                    crate::services::assets::AttachmentVerification::Missing => {
+                        let base = self
+                            .inner
+                            .session
+                            .borrow()
+                            .as_ref()
+                            .and_then(|session| session.upload_base.clone());
+                        if let Some(base) = base {
+                            attachments.push(Some(
+                                self.upload_attachment(
+                                    message_id, attachment, generation, endpoint, &base,
+                                )
+                                .await?,
+                            ));
+                        } else {
+                            uploads.push(self.legacy_upload(attachment, generation).await?);
+                            attachments.push(None);
+                        }
+                        continue;
+                    }
+                    crate::services::assets::AttachmentVerification::Failed(error) => {
+                        return Err(error);
+                    }
+                }
+                self.check_current(generation)?;
+                attachments.push(Some(super::attachment_intake::uploaded_attachment(value)?));
+                continue;
+            }
+            let base = self
+                .inner
+                .session
+                .borrow()
+                .as_ref()
+                .and_then(|session| session.upload_base.clone());
+            if let Some(base) = base {
+                attachments.push(Some(
+                    self.upload_attachment(message_id, attachment, generation, endpoint, &base)
+                        .await?,
+                ));
+                continue;
+            }
+            uploads.push(self.legacy_upload(attachment, generation).await?);
+            attachments.push(None);
+        }
+        if !uploads.is_empty() {
+            let persisted = endpoint
+                .call::<t3_contracts::rpc::WsAssetsPersistChatAttachmentsRpc>(
+                    PersistChatAttachmentsInput {
+                        thread_id: thread.clone(),
+                        message_id: message_id.clone(),
+                        attachments: uploads,
+                    },
+                )
+                .await?;
+            self.check_current(generation)?;
+            let mut persisted = persisted.attachments.into_iter();
+            for attachment in &mut attachments {
+                if attachment.is_none() {
+                    *attachment = persisted.next();
+                }
+            }
+            if persisted.next().is_some() || attachments.iter().any(Option::is_none) {
+                return Err(ClientError::InvalidPayload(
+                    "The upload reply did not match the attachment count.".into(),
+                ));
+            }
+        }
+        Ok(attachments.into_iter().flatten().collect())
+    }
+
     pub(super) async fn prepare_and_send(
         &self,
         message: &QueuedMessage,
@@ -678,101 +777,15 @@ impl<P: Platform + 'static, E: RpcEndpoint + 'static> SendService<P, E> {
         let attachments = if let Some(cached) = cached {
             cached
         } else {
-            let mut uploads = vec![];
-            let mut attachments = vec![];
-            for attachment in &message.attachments {
-                let value = attachment.value();
-                if value["uploadEnvironmentId"] == message.environment_id.0
-                    && value["uploadedAttachmentId"].is_string()
-                {
-                    match crate::services::assets::verify_persisted_attachment(
-                        endpoint.as_ref(),
-                        value["uploadedAttachmentId"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .into(),
-                    )
-                    .await
-                    {
-                        crate::services::assets::AttachmentVerification::Verified => {}
-                        crate::services::assets::AttachmentVerification::Missing => {
-                            let base = self
-                                .inner
-                                .session
-                                .borrow()
-                                .as_ref()
-                                .and_then(|session| session.upload_base.clone());
-                            if let Some(base) = base {
-                                attachments.push(Some(
-                                    self.upload_attachment(
-                                        message,
-                                        attachment,
-                                        generation,
-                                        endpoint.as_ref(),
-                                        &base,
-                                    )
-                                    .await?,
-                                ));
-                            } else {
-                                uploads.push(self.legacy_upload(attachment, generation).await?);
-                                attachments.push(None);
-                            }
-                            continue;
-                        }
-                        crate::services::assets::AttachmentVerification::Failed(error) => {
-                            return Err(error);
-                        }
-                    }
-                    self.check_current(generation)?;
-                    attachments.push(Some(super::attachment_intake::uploaded_attachment(value)?));
-                    continue;
-                }
-                let base = self
-                    .inner
-                    .session
-                    .borrow()
-                    .as_ref()
-                    .and_then(|session| session.upload_base.clone());
-                if let Some(base) = base {
-                    attachments.push(Some(
-                        self.upload_attachment(
-                            message,
-                            attachment,
-                            generation,
-                            endpoint.as_ref(),
-                            &base,
-                        )
-                        .await?,
-                    ));
-                    continue;
-                }
-                uploads.push(self.legacy_upload(attachment, generation).await?);
-                attachments.push(None);
-            }
-            if !uploads.is_empty() {
-                let persisted = endpoint
-                    .call::<t3_contracts::rpc::WsAssetsPersistChatAttachmentsRpc>(
-                        PersistChatAttachmentsInput {
-                            thread_id: message.thread_id.clone(),
-                            message_id: message.message_id.clone(),
-                            attachments: uploads,
-                        },
-                    )
-                    .await?;
-                self.check_current(generation)?;
-                let mut persisted = persisted.attachments.into_iter();
-                for attachment in &mut attachments {
-                    if attachment.is_none() {
-                        *attachment = persisted.next();
-                    }
-                }
-                if persisted.next().is_some() || attachments.iter().any(Option::is_none) {
-                    return Err(ClientError::InvalidPayload(
-                        "The upload reply did not match the attachment count.".into(),
-                    ));
-                }
-            }
-            let attachments = attachments.into_iter().flatten().collect::<Vec<_>>();
+            let attachments = self
+                .materialize_attachments(
+                    &message.thread_id,
+                    &message.message_id,
+                    &message.attachments,
+                    generation,
+                    endpoint.as_ref(),
+                )
+                .await?;
             self.inner.prepared.borrow_mut().insert(
                 message.message_id.clone(),
                 (message.attachments.clone(), attachments.clone()),
