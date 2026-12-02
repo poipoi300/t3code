@@ -360,6 +360,29 @@ fn settings_summary_names_failed_and_refused_environments_in_one_toast() {
 }
 
 #[test]
+fn settings_summary_names_saved_and_refused_environments_without_an_error() {
+    let outcome = summarize_writes(vec![
+        ("Studio".into(), Err(SettingsSaveError::SessionChanged)),
+        ("Laptop".into(), Ok(())),
+    ]);
+    assert!(outcome.failed);
+    assert_eq!(outcome.saved_environments, ["Laptop"]);
+    let toast = outcome.toast.expect("mixed outcome");
+    assert!(!toast.error);
+    assert_eq!(
+        toast
+            .description
+            .iter()
+            .map(SettingsText::english)
+            .collect::<Vec<_>>(),
+        [
+            "Connection changed on Studio. Review and try again.",
+            "Saved on Laptop.",
+        ],
+    );
+}
+
+#[test]
 fn browser_access_error_mapping_does_not_change_other_settings_saves() {
     let unsupported = || RpcCallError::<Value>::NotSent(ClientError::Unsupported("fixture"));
     assert!(

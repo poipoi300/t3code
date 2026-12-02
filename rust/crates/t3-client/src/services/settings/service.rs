@@ -962,7 +962,7 @@ fn summarize_writes(
             Err(SettingsSaveError::DeliveryUnknown) => unknown.push(label),
         }
     }
-    if failed.is_empty() && unknown.is_empty() {
+    if failed.is_empty() && unknown.is_empty() && (refused.is_empty() || saved.is_empty()) {
         return SettingsUpdateOutcome {
             failed: !refused.is_empty(),
             toast: (!refused.is_empty()).then(|| SettingsToast {
@@ -1010,6 +1010,8 @@ fn summarize_writes(
             error: has_failure,
             title: SettingsText::key(if !unknown.is_empty() {
                 "Connection lost. The change may not have applied."
+            } else if !has_failure {
+                "Connection or selection changed. Review and try again."
             } else if saved.is_empty() {
                 "Setting not saved"
             } else {
