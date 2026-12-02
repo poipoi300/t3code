@@ -218,6 +218,26 @@ mod reader_tests {
     }
 
     #[test]
+    fn oversize_write_after_cursor_forward_keeps_only_tail_capacity() {
+        let mut output = TerminalOutput::new(64);
+        let mut reference = TerminalOutput::new(64);
+        output.push("\x1b[5C\x1b7");
+        reference.push("\x1b[5C\x1b7");
+        let payload = "abcde".repeat(4096);
+        output.push(&payload);
+        for offset in (0..payload.len()).step_by(5) {
+            reference.push(&payload[offset..offset + 5]);
+        }
+        assert_eq!(output.snapshot().text, reference.snapshot().text);
+        assert_eq!(output.truncated(), reference.truncated());
+        assert_eq!(output.terminal.screen.col, reference.terminal.screen.col);
+        assert!(
+            output.terminal.screen.lines[0].text.capacity() <= 128,
+            "an oversize write should allocate only for the retained tail"
+        );
+    }
+
+    #[test]
     fn a_trim_or_clear_resets_readers() {
         let mut output = TerminalOutput::new(400);
         let (mut cursor, mut settled) = (SettledCursor::default(), String::new());

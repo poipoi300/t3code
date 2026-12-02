@@ -646,7 +646,7 @@ impl Terminal {
         let mut virtual_prefix = 0;
         let mut stored = text;
         let length = line_len(line);
-        if text.len() > self.max && self.screen.col <= length && length <= self.max {
+        if text.len() > self.max && length <= self.max {
             let skipped = text.len() - self.max;
             stored = &text[skipped..];
             if self.screen.col == length {
