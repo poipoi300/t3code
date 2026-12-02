@@ -62,21 +62,20 @@ pub async fn spawn_detached(
                 }
                 if !inherit_env {
                     command.env_clear();
-                } else {
-                    for key in [
-                        "T3_SERVICE_LAUNCHER_SOCKET",
-                        "T3_SERVICE_LAUNCHER_CONTEXT",
-                        "NODE_CHANNEL_FD",
-                        "NODE_CHANNEL_SERIALIZATION_MODE",
-                    ] {
-                        command.env_remove(key);
-                    }
                 }
                 for (key, value) in &env {
                     match value {
                         Some(value) => command.env(key, value),
                         None => command.env_remove(key),
                     };
+                }
+                for key in [
+                    "T3_SERVICE_LAUNCHER_SOCKET",
+                    "T3_SERVICE_LAUNCHER_CONTEXT",
+                    "NODE_CHANNEL_FD",
+                    "NODE_CHANNEL_SERIALIZATION_MODE",
+                ] {
+                    command.env_remove(key);
                 }
                 command
                     .stdin(Stdio::null())
