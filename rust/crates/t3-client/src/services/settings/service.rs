@@ -1027,21 +1027,16 @@ async fn persist_client_patch<P: Platform + 'static>(
     preferences: &crate::thread_views::composer::preferences::ComposerPreferences<P>,
     patch: SettingsPatch,
 ) -> Result<(), ClientError> {
-    preferences.load().await?;
-    let mut decoded = Ok(());
     preferences
-        .update(|settings| {
-            let mut value = serde_json::to_value(&*settings).unwrap_or_default();
+        .update_checked(|settings| {
+            let mut value = serde_json::to_value(&*settings)?;
             if let Some(fields) = value.as_object_mut() {
                 fields.extend(patch);
             }
-            match serde_json::from_value::<ClientSettingsSchema>(value) {
-                Ok(next) => *settings = next,
-                Err(error) => decoded = Err(ClientError::from(error)),
-            }
+            *settings = serde_json::from_value(value)?;
+            Ok(())
         })
-        .await?;
-    decoded
+        .await
 }
 
 #[cfg(test)]

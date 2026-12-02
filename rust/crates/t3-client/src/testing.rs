@@ -49,6 +49,7 @@ struct FakeInner {
     sleepers: RefCell<Sleepers>,
     timer_id: Cell<u64>,
     write_count: Cell<u64>,
+    next_transaction: RefCell<Option<oneshot::Receiver<()>>>,
     fail_removal_in: RefCell<Option<String>>,
     http: RefCell<VecDeque<Result<HttpResponse, PlatformError>>>,
     http_requests: RefCell<Vec<HttpRequest>>,
@@ -59,6 +60,13 @@ struct FakeInner {
     route_policies: RefCell<Vec<crate::navigation::RoutePolicy>>,
 }
 impl FakePlatform {
+    /// Pause the next transaction before it checks its conditions.
+    pub fn defer_transaction(&self) -> oneshot::Sender<()> {
+        let (release, wait) = oneshot::channel();
+        assert!(self.inner.next_transaction.replace(Some(wait)).is_none());
+        release
+    }
+
     /// Fail the next transaction that removes a record in this namespace.
     pub fn fail_next_removal(&self, namespace: &str) {
         self.inner.fail_removal_in.replace(Some(namespace.into()));
@@ -144,6 +152,10 @@ impl Drop for FakeTimer {
 impl Storage for FakePlatform {
     fn transaction(&self, transaction: StorageTransaction) -> HostFuture<'_, bool> {
         async move {
+            let wait = self.inner.next_transaction.borrow_mut().take();
+            if let Some(wait) = wait {
+                wait.await.map_err(|_| PlatformError::Cancelled)?;
+            }
             let mut fail_removal_in = self.inner.fail_removal_in.borrow_mut();
             if fail_removal_in.as_ref().is_some_and(|namespace| {
                 transaction

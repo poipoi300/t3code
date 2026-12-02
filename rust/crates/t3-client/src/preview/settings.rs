@@ -170,7 +170,6 @@ impl<P: Platform + Clone + 'static> BrowserSettings<P> {
         let service = self.clone();
         let write = async move {
             let preferences = service.runtime.composer_preferences();
-            preferences.load().await?;
             preferences
                 .update_checked(|settings| {
                     if let Some((environment, binding, requires_browser)) = binding {

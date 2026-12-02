@@ -7,7 +7,7 @@ use super::*;
 use crate::{
     services::providers::chatgpt::{SignInSessions, command_error},
     thread_views::{
-        composer::preferences::{ComposerPreferences, SettingsHydration},
+        composer::preferences::SettingsHydration,
         threads::pending_work::background_work_holds_completion,
     },
     types::SyncStatus,
@@ -129,24 +129,13 @@ impl<P: Platform + Clone + 'static> FirstRun<P> {
 
     pub async fn complete(&self) -> Result<(), ClientError> {
         let prefs = self.0.composer_preferences();
-        // A writer without a hydrated cache merges the very record used as its CAS condition.
-        // The mounted cache may predate an edit from another window.
-        let writer = ComposerPreferences::new(Rc::new(self.0.inner.platform.clone()));
         let date = crate::time::iso_from_epoch_ms(self.0.inner.platform.now_epoch_ms());
         // Host navigation may unmount Welcome during a disk write. The runtime owns the
         // update through commit or rollback, even when its original waiter is gone.
         let (reply, saved) = futures::channel::oneshot::channel();
         (self.0.inner.spawn)(
             async move {
-                let result = async {
-                    writer
-                        .update(move |settings| {
-                            settings.onboarding_completed_at.get_or_insert(date);
-                        })
-                        .await?;
-                    prefs.load().await
-                }
-                .await;
+                let result = prefs.complete_onboarding(date).await;
                 let _ = reply.send(result);
             }
             .boxed_local(),

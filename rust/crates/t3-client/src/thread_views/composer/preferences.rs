@@ -5,8 +5,9 @@ use crate::{
     ClientError,
     persistence::{Record, decode_record},
     platform::{Platform, PlatformEvent, StorageArea, StorageKey},
+    services::resources::LocalLimiter,
 };
-use futures::{FutureExt, StreamExt, future::LocalBoxFuture, lock::Mutex, stream::LocalBoxStream};
+use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::LocalBoxStream};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -31,7 +32,7 @@ pub struct ComposerPreferences<P: Platform> {
     error: RefCell<Option<Rc<ClientError>>>,
     hydration: Cell<SettingsHydration>,
     changes: Changes,
-    storage: Mutex<()>,
+    storage: LocalLimiter,
 }
 fn key() -> StorageKey {
     StorageKey::new("client-settings", None, "t3code:client-settings:v1")
@@ -44,7 +45,7 @@ impl<P: Platform + 'static> ComposerPreferences<P> {
             error: RefCell::new(None),
             hydration: Cell::new(SettingsHydration::Pending),
             changes: Changes::default(),
-            storage: Mutex::new(()),
+            storage: LocalLimiter::new(1),
         }
     }
     /// Whether [`Self::snapshot`] is the stored settings yet; [`Self::changes`] fires when it moves.
@@ -99,15 +100,31 @@ impl<P: Platform + 'static> ComposerPreferences<P> {
         &self,
         edit: impl FnOnce(&mut ClientSettingsSchema) -> Result<(), ClientError>,
     ) -> Result<(), ClientError> {
+        self.save(true, edit).await
+    }
+
+    /// The Welcome screen may close as soon as the completion date becomes visible.
+    pub(crate) async fn complete_onboarding(&self, date: String) -> Result<(), ClientError> {
+        self.save(false, |settings| {
+            settings.onboarding_completed_at.get_or_insert(date);
+            Ok(())
+        })
+        .await
+    }
+
+    async fn save(
+        &self,
+        optimistic: bool,
+        edit: impl FnOnce(&mut ClientSettingsSchema) -> Result<(), ClientError>,
+    ) -> Result<(), ClientError> {
         use crate::platform::{StorageCondition, StorageTransaction, StorageWrite};
-        let _lease = self.storage.lock().await;
+        let _lease = self.storage.acquire().await;
         let prior_bytes = self.platform.get(StorageArea::Ordinary, key()).await?;
         let prior = self.snapshot();
-        // Before the first read the snapshot is the defaults: edit the stored record instead, so an
-        // early write (completing onboarding, say) never replaces the user's settings with defaults.
-        let mut next = match (self.hydration.get(), prior_bytes.as_deref()) {
-            (SettingsHydration::Ready, _) | (_, None) => prior.as_ref().clone(),
-            (_, Some(bytes)) => {
+        // Merge the exact record used as the CAS condition, including edits from another window.
+        let mut next = match prior_bytes.as_deref() {
+            None => ClientSettingsSchema::default(),
+            Some(bytes) => {
                 decode_record::<ClientSettingsSchema>(bytes, &key(), 1)
                     .map_err(|e| ClientError::InvalidPayload(e.to_string()))?
                     .payload
@@ -122,8 +139,10 @@ impl<P: Platform + 'static> ComposerPreferences<P> {
             1,
             next.as_ref(),
         ))?;
-        *self.settings.borrow_mut() = next.clone();
-        self.changes.notify();
+        if optimistic {
+            *self.settings.borrow_mut() = next.clone();
+            self.changes.notify();
+        }
         let written = self
             .platform
             .transaction(StorageTransaction {
@@ -140,9 +159,20 @@ impl<P: Platform + 'static> ComposerPreferences<P> {
             })
             .await;
         match written {
-            Ok(true) => Ok(()),
+            Ok(true) => {
+                let had_error = self.error.borrow_mut().take().is_some();
+                let hydrated =
+                    self.hydration.replace(SettingsHydration::Ready) != SettingsHydration::Ready;
+                if !optimistic {
+                    *self.settings.borrow_mut() = next;
+                }
+                if hydrated || had_error || !optimistic {
+                    self.changes.notify();
+                }
+                Ok(())
+            }
             result => {
-                if Rc::ptr_eq(&self.snapshot(), &next) {
+                if optimistic && Rc::ptr_eq(&self.snapshot(), &next) {
                     *self.settings.borrow_mut() = prior;
                     self.changes.notify();
                 }
@@ -156,7 +186,7 @@ impl<P: Platform + 'static> ComposerPreferences<P> {
         }
     }
     pub async fn load(&self) -> Result<(), ClientError> {
-        let _lease = self.storage.lock().await;
+        let _lease = self.storage.acquire().await;
         let settings = match self.platform.get(StorageArea::Ordinary, key()).await? {
             None => ClientSettingsSchema::default(),
             Some(bytes) => {
@@ -223,6 +253,92 @@ mod tests {
             &settings,
         ))
         .unwrap()
+    }
+
+    fn first_run_fixture() -> (
+        futures::executor::LocalPool,
+        FakePlatform,
+        crate::composition::ClientRuntime<FakePlatform>,
+    ) {
+        use futures::task::LocalSpawnExt;
+        let pool = futures::executor::LocalPool::new();
+        let spawner = pool.spawner();
+        let platform = FakePlatform::default();
+        let runtime = crate::composition::ClientRuntime::new(
+            platform.clone(),
+            crate::ClientStore::default(),
+            t3_contracts::orchestration_v2::OrchestrationV2CreationSource::Web,
+            Rc::new(move |task| spawner.spawn_local(task).unwrap()),
+        );
+        (pool, platform, runtime)
+    }
+
+    #[test]
+    fn first_run_keeps_welcome_open_until_completion_is_durable() {
+        let (mut pool, platform, runtime) = first_run_fixture();
+        let prefs = runtime.composer_preferences();
+        pool.run_until(prefs.load()).unwrap();
+        let release = platform.defer_transaction();
+        let first_run = runtime.first_run();
+        let mut complete = Box::pin(first_run.complete());
+        assert!(complete.as_mut().now_or_never().is_none());
+        pool.run_until_stalled();
+        assert!(prefs.snapshot().onboarding_completed_at.is_none());
+        release.send(()).unwrap();
+        pool.run_until(complete).unwrap();
+        assert!(prefs.snapshot().onboarding_completed_at.is_some());
+    }
+
+    #[test]
+    fn first_run_completion_waits_for_an_inflight_settings_save() {
+        let (mut pool, platform, runtime) = first_run_fixture();
+        let prefs = runtime.composer_preferences();
+        let release = platform.defer_transaction();
+        let mut save = Box::pin(prefs.update(|settings| settings.confirm_thread_delete = false));
+        assert!(save.as_mut().now_or_never().is_none());
+        let first_run = runtime.first_run();
+        let mut complete = Box::pin(first_run.complete());
+        assert!(complete.as_mut().now_or_never().is_none());
+        pool.run_until_stalled();
+        release.send(()).unwrap();
+        pool.run_until(save).unwrap();
+        pool.run_until(complete).unwrap();
+        pool.run_until(prefs.load()).unwrap();
+        assert!(!prefs.snapshot().confirm_thread_delete);
+        assert!(prefs.snapshot().onboarding_completed_at.is_some());
+    }
+
+    #[test]
+    fn a_late_settings_save_cannot_overtake_an_older_waiter() {
+        block_on(async {
+            let platform = Rc::new(FakePlatform::default());
+            let prefs = ComposerPreferences::new(platform.clone());
+            let save = |name: &'static str| {
+                Box::pin(prefs.update(move |settings| {
+                    settings.browser_default_profile_id = name.into();
+                }))
+            };
+            let release = platform.defer_transaction();
+            let mut holder = save("holder");
+            let mut first = save("first");
+            let mut second = save("second");
+            assert!(futures::poll!(&mut holder).is_pending());
+            assert!(futures::poll!(&mut first).is_pending());
+            assert!(futures::poll!(&mut second).is_pending());
+            release.send(()).unwrap();
+            holder.await.unwrap();
+            let release = platform.defer_transaction();
+            assert!(futures::poll!(&mut first).is_pending());
+            let mut third = save("third");
+            assert!(futures::poll!(&mut third).is_pending());
+            release.send(()).unwrap();
+            first.await.unwrap();
+            let (latest, earlier) = futures::join!(third, second);
+            earlier.unwrap();
+            latest.unwrap();
+            prefs.load().await.unwrap();
+            assert_eq!(prefs.snapshot().browser_default_profile_id, "third");
+        });
     }
 
     #[test]

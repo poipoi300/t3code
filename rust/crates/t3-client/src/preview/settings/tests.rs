@@ -355,11 +355,8 @@ fn profile_save_rechecks_the_session_after_the_storage_read() {
         .pool
         .run_until(platform.get(StorageArea::Ordinary, fixture.key.clone()))
         .expect("stored bytes");
-    let load = fixture.host.defer_read(fixture.key.clone());
-    let mut save = service.save(Some(&env), BrowserPreference::Profile("work".into()));
-    fixture.pool.run_until_stalled();
     let read = fixture.host.defer_read(fixture.key.clone());
-    load.send(saved.clone()).expect("release the settings load");
+    let mut save = service.save(Some(&env), BrowserPreference::Profile("work".into()));
     fixture.pool.run_until_stalled();
     assert!(
         fixture
@@ -427,11 +424,8 @@ fn profile_save_rechecks_compatibility_without_replacing_the_session() {
         .pool
         .run_until(platform.get(StorageArea::Ordinary, fixture.key.clone()))
         .expect("stored bytes");
-    let load = fixture.host.defer_read(fixture.key.clone());
-    let save = service.save(Some(&env), BrowserPreference::Profile("work".into()));
-    fixture.pool.run_until_stalled();
     let read = fixture.host.defer_read(fixture.key.clone());
-    load.send(saved.clone()).expect("release load");
+    let save = service.save(Some(&env), BrowserPreference::Profile("work".into()));
     fixture.pool.run_until_stalled();
 
     fixture.set_host_browser_capability(false);
@@ -992,6 +986,42 @@ fn concurrent_device_edits_both_persist_when_storage_yields() {
     let settings = fixture.stored_settings();
     assert_eq!(settings.browser_profiles[0].name, "Research");
     assert!(!settings.browser_auto_show_floating_preview);
+}
+
+#[test]
+fn browser_and_scoped_settings_saves_keep_their_place_among_direct_writes() {
+    for browser in [true, false] {
+        let mut fixture = Fixture::new("default");
+        let prefs = fixture.client.composer_preferences();
+        let release = fixture.host.platform().fake.defer_transaction();
+        let mut holder = Box::pin(prefs.update(|_| {}));
+        assert!(holder.as_mut().now_or_never().is_none());
+        let mut earlier = if browser {
+            fixture
+                .client
+                .browser_settings()
+                .save(None, BrowserPreference::AutoShowFloatingPreview(false))
+        } else {
+            fixture.client.settings().update_client(
+                [("browserAutoShowFloatingPreview".into(), json!(false))]
+                    .into_iter()
+                    .collect(),
+            )
+        };
+        assert!(earlier.as_mut().now_or_never().is_none());
+        fixture.pool.run_until_stalled();
+        let mut latest =
+            Box::pin(prefs.update(|settings| settings.browser_auto_show_floating_preview = true));
+        assert!(latest.as_mut().now_or_never().is_none());
+        release.send(()).expect("release holder");
+        fixture.pool.run_until(holder).expect("save holder");
+        let (earlier, latest) = fixture
+            .pool
+            .run_until(async { futures::join!(earlier, latest) });
+        earlier.expect("save from settings");
+        latest.expect("save direct edit");
+        assert!(fixture.stored_settings().browser_auto_show_floating_preview);
+    }
 }
 
 #[test]
