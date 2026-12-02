@@ -2,6 +2,7 @@ use futures::future::ready;
 use nsh_engine::{EngineConfig, Root};
 use nsh_testing::Headless;
 use serde_json::json;
+use std::sync::Mutex;
 use t3_client::{
     ClientStore,
     composition::{ClientRuntime, Spawner},
@@ -18,6 +19,8 @@ use crate::{
     state::nav::{Navigator, ThreadPanel},
     ui::toast::{Position, toast_provider},
 };
+
+static FIXTURE: Mutex<()> = Mutex::new(());
 
 const SUBSCRIBE: &str = "scheduledTasks.subscribe";
 const ENABLE: &str = "scheduledTasks.setEnabled";
@@ -65,13 +68,20 @@ fn RowCallbacks() -> impl IntoElement {
     let panel = Automations::new(Services::new(&client), key.clone());
 
     // Keep the original row for callbacks that may arrive after a stream update.
-    let mut moved = row;
-    moved["threadId"] = json!("beta");
-    on_key("ctrl+shift+m", move |_| {
-        updates
-            .unbounded_send(json!({"tasks":[moved]}))
-            .expect("move task");
-    });
+    for (shortcut, field, value) in [
+        ("ctrl+shift+m", "threadId", "beta"),
+        ("ctrl+shift+j", "projectId", "other"),
+        ("ctrl+shift+k", "createdAt", "2026-11-22T00:00:00Z"),
+    ] {
+        let mut changed = row.clone();
+        changed[field] = json!(value);
+        let updates = updates.clone();
+        on_key(shortcut, move |_| {
+            updates
+                .unbounded_send(json!({"tasks":[changed]}))
+                .expect("replace task");
+        });
+    }
     let edit = task.clone();
     on_key("ctrl+shift+e", move |_| {
         panel.open_editor(Some(edit.clone()))
@@ -87,6 +97,7 @@ fn RowCallbacks() -> impl IntoElement {
             None,
         );
     });
+    let captured = task.clone();
     let route_result = signal("");
     on_key("ctrl+shift+n", move |_| {
         let target = panel.target.get_untracked().expect("live thread target");
@@ -111,12 +122,13 @@ fn RowCallbacks() -> impl IntoElement {
         view()
             .child(text(move || match panel.query.get().value {
                 Some(snapshot) if panel.target.get().is_some() => {
-                    if snapshot.tasks[0]
-                        .thread_id
-                        .as_ref()
-                        .is_some_and(|id| id.0 == "beta")
-                    {
+                    let current = &snapshot.tasks[0];
+                    if current.thread_id != captured.thread_id {
                         "Moved task received"
+                    } else if current.project_id != captured.project_id {
+                        "Project changed"
+                    } else if current.created_at != captured.created_at {
+                        "Task recreated"
                     } else {
                         "Live task ready"
                     }
@@ -149,21 +161,28 @@ fn start() -> Headless {
 
 #[test]
 fn stale_row_callbacks_cannot_open_an_editor_or_send_a_toggle() {
-    let mut app = start();
-    app.press_key("ctrl+shift+m").expect("move row");
-    app.wait_for("Moved task received")
-        .expect("observe same-session move");
-    app.press_key("ctrl+shift+e").expect("invoke stale edit");
-    assert!(app.screen().shows("Editor closed"));
-    app.press_key("ctrl+shift+p").expect("invoke stale toggle");
-    app.wait_for("Connection or selection changed. Review and try again.")
-        .expect("refuse stale row");
-    app.press_key("ctrl+shift+u").expect("observe RPCs");
-    assert!(app.screen().shows("Toggle requests 0"));
+    let _fixture = FIXTURE.lock().unwrap_or_else(|error| error.into_inner());
+    for (shortcut, changed) in [
+        ("ctrl+shift+m", "Moved task received"),
+        ("ctrl+shift+j", "Project changed"),
+        ("ctrl+shift+k", "Task recreated"),
+    ] {
+        let mut app = start();
+        app.press_key(shortcut).expect("replace task");
+        app.wait_for(changed).expect("observe same-session update");
+        app.press_key("ctrl+shift+e").expect("invoke stale edit");
+        assert!(app.screen().shows("Editor closed"), "{changed}");
+        app.press_key("ctrl+shift+p").expect("invoke stale toggle");
+        app.wait_for("Connection or selection changed. Review and try again.")
+            .expect("refuse stale row");
+        app.press_key("ctrl+shift+u").expect("observe RPCs");
+        assert!(app.screen().shows("Toggle requests 0"), "{changed}");
+    }
 }
 
 #[test]
 fn an_answer_from_a_covered_thread_cannot_authorize_deletion() {
+    let _fixture = FIXTURE.lock().unwrap_or_else(|error| error.into_inner());
     let mut app = start();
     app.press_key("ctrl+shift+n")
         .expect("navigate after confirm");

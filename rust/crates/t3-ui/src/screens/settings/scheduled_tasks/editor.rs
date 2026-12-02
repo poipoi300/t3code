@@ -2021,3 +2021,37 @@ fn labeled_field(label: String, control: impl IntoElement) -> impl IntoElement {
         .child(text(label).app_class(tw("text-sm font-medium")))
         .child(control)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn twenty_four_hour_times_use_javascript_whitespace_and_two_digit_components() {
+        assert_eq!(
+            parse_run_time("\u{feff}09:05\u{202f}").map(|time| time.0.format("%H:%M").to_string()),
+            Some("09:05".to_owned())
+        );
+        assert!(parse_run_time("001:2").is_none());
+    }
+
+    #[test]
+    fn webhook_save_error_only_displays_known_diagnostics() {
+        for message in [
+            "That thread no longer exists.",
+            "That thread is archived. Unarchive it or pick another destination.",
+            "That thread belongs to a different project.",
+            "A webhook signature check needs a signing secret.",
+        ] {
+            assert_eq!(webhook_save_error(message), message);
+        }
+        assert_eq!(
+            webhook_save_error("Example Corp's policy does not allow webhook tasks."),
+            "This environment's policy blocks webhook tasks."
+        );
+        assert_eq!(
+            webhook_save_error("Unrecognized diagnostic with private data"),
+            "Could not save scheduled task"
+        );
+    }
+}

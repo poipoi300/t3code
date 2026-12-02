@@ -88,6 +88,7 @@ struct State {
     label: Option<String>,
     permissions: Option<Vec<String>>,
     hold_webhooks_while_offline: Option<bool>,
+    deferred_link_state: Option<oneshot::Receiver<()>>,
     clipboard_allowed: Option<bool>,
     methods: Vec<(&'static str, CallKind)>,
     script: BTreeMap<String, VecDeque<ScriptedReply>>,
@@ -151,6 +152,13 @@ impl FakeEnvironment {
 
     pub fn set_hold_webhooks_while_offline(&self, hold: bool) {
         self.server.state.borrow_mut().hold_webhooks_while_offline = Some(hold);
+    }
+
+    /// Holds the next cloud link-state response until the test releases it.
+    pub fn defer_link_state(&self) -> oneshot::Sender<()> {
+        let (send, receive) = oneshot::channel();
+        self.server.state.borrow_mut().deferred_link_state = Some(receive);
+        send
     }
 
     pub fn script_clipboard_write(&self, allowed: bool) {
@@ -593,11 +601,17 @@ impl Platform for EnvironmentPlatform {
                     }
                     response(200, descriptor)
                 }
-                ("GET", "/api/connect/link-state") => server.state.borrow().hold_webhooks_while_offline
-                    .map_or_else(|| response(503, json!({})), |hold| response(200, json!({
-                        "linked":true,"cloudUserId":"account","relayUrl":null,"relayIssuer":null,
-                        "publishAgentActivity":false,"holdWebhooksWhileOffline":hold
-                    }))),
+                ("GET", "/api/connect/link-state") => {
+                    let held = server.state.borrow_mut().deferred_link_state.take();
+                    if let Some(held) = held {
+                        held.await.map_err(|_| PlatformError::Network("Dropped link-state response".into()))?;
+                    }
+                    server.state.borrow().hold_webhooks_while_offline
+                        .map_or_else(|| response(503, json!({})), |hold| response(200, json!({
+                            "linked":true,"cloudUserId":"account","relayUrl":null,"relayIssuer":null,
+                            "publishAgentActivity":false,"holdWebhooksWhileOffline":hold
+                        })))
+                }
                 ("GET", "/api/auth/session") => response(
                     200,
                     json!({"authenticated":true,"auth":{"policy":"remote-reachable","bootstrapMethods":[],"sessionMethods":[],"sessionCookieName":"session"},"permissions":permissions}),

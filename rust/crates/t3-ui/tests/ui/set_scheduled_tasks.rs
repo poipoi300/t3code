@@ -124,6 +124,7 @@ enum Case {
     WebhookTaskGone,
     WebhookHeld,
     WebhookLive,
+    WebhookAddressMissing,
     TaskRepair,
     TaskScheduleChange,
     TaskScopeChange,
@@ -134,6 +135,7 @@ enum Case {
     BlockedWebhook,
     FixedTime,
     Once,
+    OnceTwelveHour,
     OnceUnscheduled,
     OnceUnscheduledTwelveHour,
     OnceUnknownZone,
@@ -284,9 +286,12 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     let server = FakeEnvironment::new("env", spawn.clone());
     if matches!(props.case, Case::ReadOnly | Case::ThreadReadOnly) {
         server.set_permissions(&["orchestration:read"]);
-    } else if matches!(props.case, Case::WebhookHeld | Case::WebhookLive) {
+    } else if matches!(
+        props.case,
+        Case::WebhookHeld | Case::WebhookLive | Case::WebhookAddressMissing
+    ) {
         server.set_permissions(&["orchestration:read", "orchestration:operate", "relay:read"]);
-        server.set_hold_webhooks_while_offline(props.case == Case::WebhookHeld);
+        server.set_hold_webhooks_while_offline(props.case != Case::WebhookLive);
     } else {
         server.set_permissions(&["orchestration:read", "orchestration:operate"]);
     }
@@ -376,8 +381,8 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                 json!({"before":"2026-11-20T00:00:00Z","asOfSequence":1,"counts":[]});
             server.register(SEARCH, CallKind::Unary);
             let mut threads = fixture_shell(&[
-                ("older", "Older destination"),
-                ("wrong", "Older wrong project"),
+                ("older", "Ólder destination"),
+                ("wrong", "Ólder wrong project"),
             ])["threads"]
                 .clone();
             threads[1]["projectId"] = json!("other");
@@ -452,6 +457,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         if matches!(
             props.case,
             Case::Once
+                | Case::OnceTwelveHour
                 | Case::OnceUnscheduled
                 | Case::OnceUnscheduledTwelveHour
                 | Case::OnceUnknownZone
@@ -610,7 +616,10 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         client.pair(input)
     };
     let pairing_client = client.clone();
-    let cloud_fixture = matches!(props.case, Case::WebhookHeld | Case::WebhookLive);
+    let cloud_fixture = matches!(
+        props.case,
+        Case::WebhookHeld | Case::WebhookLive | Case::WebhookAddressMissing
+    );
     spawn(
         async move {
             let id = primary_pairing.await.expect("pair the fixture");
@@ -878,6 +887,7 @@ fn publish_task(updates: &mpsc::UnboundedSender<Value>, step: usize, case: Case)
             row = webhook_task(false)
         }
         Case::WebhookHeld | Case::WebhookLive => row = webhook_task(true),
+        Case::WebhookAddressMissing => row = webhook_task(false),
         Case::TaskScheduleChange if step > 0 => {
             row["schedule"] = json!({"type":"webhook","signature":null});
         }
@@ -887,7 +897,7 @@ fn publish_task(updates: &mpsc::UnboundedSender<Value>, step: usize, case: Case)
         Case::FixedTime => {
             row["schedule"] = json!({"type":"fixed_time","timeOfDay":"09:00","weekdays":[1]});
         }
-        Case::Once | Case::OnceUnknownZone => {
+        Case::Once | Case::OnceTwelveHour | Case::OnceUnknownZone => {
             row["schedule"] = json!({"type":"once","runAt":"2026-11-01T06:30:17.100Z"});
         }
         _ => {}
@@ -990,6 +1000,7 @@ fn start_with_viewport(
     if matches!(
         case,
         Case::Once
+            | Case::OnceTwelveHour
             | Case::OnceUnscheduled
             | Case::OnceUnscheduledTwelveHour
             | Case::OnceUnknownZone
@@ -1001,11 +1012,12 @@ fn start_with_viewport(
             "America/New_York"
         };
         config.environment.locale_settings.time_zone = TimeZone::parse(zone).expect("host zone");
-        config.environment.locale_settings.hour_cycle = if case == Case::OnceUnscheduledTwelveHour {
-            HourCycle::H12
-        } else {
-            HourCycle::H23
-        };
+        config.environment.locale_settings.hour_cycle =
+            if matches!(case, Case::OnceUnscheduledTwelveHour | Case::OnceTwelveHour) {
+                HourCycle::H12
+            } else {
+                HourCycle::H23
+            };
     }
     Headless::start(config).expect("start settings fixture")
 }
@@ -1582,6 +1594,20 @@ fn public_webhooks_show_the_primary_environments_offline_delivery_mode() {
 }
 
 #[test]
+fn a_webhook_without_a_url_hides_the_delivery_mode() {
+    let _fixture = super::sh_keys::NSH_FIXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut app = edit_task(Case::WebhookAddressMissing);
+    app.wait_for("Webhook URL").expect("endpoint controls");
+    assert_eq!(
+        app.screen()
+            .matches("role:button[Change in Sharing & access]"),
+        Ok(false)
+    );
+}
+
+#[test]
 fn webhook_rotate_error_hides_secrets() {
     let mut app = edit_task(Case::WebhookErrors);
     app.press("role:button[Rotate]").expect("request rotation");
@@ -1742,16 +1768,16 @@ fn older_destination_search_limits_results_to_the_task_project() {
         .expect("open destinations");
     assert!(
         !app.screen()
-            .matches("role:option[Older destination]")
+            .matches("role:option[Ólder destination]")
             .expect("destination selector")
     );
     app.press_key("ctrl+shift+t")
         .expect("release remote search results");
-    app.wait_for("role:option[Older destination]")
+    app.wait_for("role:option[Ólder destination]")
         .expect("load older thread");
     assert!(
         !app.screen()
-            .matches("role:option[Older wrong project]")
+            .matches("role:option[Ólder wrong project]")
             .expect("project option selector")
     );
     app.press_key("Escape").expect("close destination choices");
@@ -1759,14 +1785,23 @@ fn older_destination_search_limits_results_to_the_task_project() {
     app.press("role:combobox[Destination]")
         .expect("open choices before debounce");
     assert_eq!(
-        app.screen().matches("role:option[Older destination]"),
+        app.screen().matches("role:option[Ólder destination]"),
         Ok(true),
         "retain results for a related query during debounce",
     );
-    app.press("role:option[Older destination]")
+    app.press_key("Escape").expect("close destination choices");
+    replace_text(&mut app, "label:Search threads", "Òld");
+    app.press("role:combobox[Destination]")
+        .expect("show the wider search before debounce");
+    assert_eq!(
+        app.screen().matches("role:option[Ólder destination]"),
+        Ok(true),
+        "retain results when backspacing the settled query",
+    );
+    app.press("role:option[Ólder destination]")
         .expect("use older thread");
     app.clear("label:Search threads").expect("clear the search");
-    app.wait_for("Older destination")
+    app.wait_for("Ólder destination")
         .expect("keep the selected title");
     let long_query = "x".repeat(201);
     let mut paste = nsh_core::PasteEvent::default();
@@ -1789,6 +1824,38 @@ fn older_destination_search_limits_results_to_the_task_project() {
         .expect("save destination");
     let [saves, _, _, _, _] = read_calls(&mut app);
     assert_eq!(saves[0]["threadId"], "older");
+}
+
+#[test]
+fn older_destination_search_drops_results_for_empty_folded_queries() {
+    let _fixture = super::sh_keys::NSH_FIXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    const EMPTY_FOLDED: &str = r#""""#;
+    assert!(t3_client::view_logic::shell::search::fold_query(EMPTY_FOLDED).is_empty());
+    for (previous, current) in [("Older", EMPTY_FOLDED), (EMPTY_FOLDED, "Older")] {
+        let mut app = edit_task(Case::OlderDestinations);
+        let search = "label:Search threads";
+        replace_text(&mut app, search, previous);
+        app.fast_forward(Duration::from_millis(120))
+            .expect("start older search");
+        app.press_key("ctrl+shift+t").expect("settle search");
+        app.press("role:combobox[Destination]")
+            .expect("inspect settled results");
+        assert_eq!(
+            app.screen().matches("role:option[Ólder destination]"),
+            Ok(previous == "Older")
+        );
+        app.press_key("Escape").expect("close destination choices");
+        replace_text(&mut app, search, current);
+        app.press("role:combobox[Destination]")
+            .expect("inspect results before debounce");
+        assert_eq!(
+            app.screen().matches("role:option[Ólder destination]"),
+            Ok(false),
+            "do not retain results for {previous:?} → {current:?}",
+        );
+    }
 }
 
 #[test]
@@ -1930,6 +1997,19 @@ fn once_calendar_and_clock_use_host_zone_and_keep_the_saved_fold() {
     app.press("role:button[Save task]")
         .expect("save original time");
     let [saves, _, _, _, _] = read_calls(&mut app);
+    assert_eq!(saves[0]["schedule"]["runAt"], "2026-11-01T06:30:17.100Z");
+}
+
+#[test]
+fn a_saved_once_schedule_keeps_its_instant_in_a_twelve_hour_locale() {
+    let _fixture = super::sh_keys::NSH_FIXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut app = edit_task(Case::OnceTwelveHour);
+    app.press("role:button[Save task]")
+        .expect("save the unchanged schedule");
+    let [saves, _, _, _, _] = read_calls(&mut app);
+    assert_eq!(saves.len(), 1);
     assert_eq!(saves[0]["schedule"]["runAt"], "2026-11-01T06:30:17.100Z");
 }
 

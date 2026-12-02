@@ -444,10 +444,99 @@ pub fn without_scheduled_task_link(search: &str) -> String {
 mod tests {
     use super::*;
 
+    use crate::testing::environment::{EnvironmentPlatform, FakeEnvironment};
+    use futures::{executor::LocalPool, task::LocalSpawnExt};
+
+    fn webhook_fixture() -> (
+        LocalPool,
+        ClientRuntime<EnvironmentPlatform>,
+        FakeEnvironment,
+        EnvironmentId,
+    ) {
+        let mut pool = LocalPool::new();
+        let executor = pool.spawner();
+        let spawn: Spawner = Rc::new(move |future| executor.spawn_local(future).unwrap());
+        let server = FakeEnvironment::new("one", spawn.clone());
+        server.set_permissions(&["orchestration:read", "relay:read"]);
+        server.set_hold_webhooks_while_offline(true);
+        let client = ClientRuntime::new(
+            server.platform(),
+            ClientStore::default(),
+            OrchestrationV2CreationSource::Web,
+            spawn,
+        );
+        let environment = pool.run_until(client.pair(server.pairing())).unwrap();
+        pool.run_until_stalled();
+        (pool, client, server, environment)
+    }
+
+    #[test]
+    fn webhook_delivery_mode_does_not_request_link_state_on_a_non_primary_environment() {
+        let (mut pool, client, server, environment) = webhook_fixture();
+        let release = server.defer_link_state();
+        let mut read = client.webhook_delivery_mode(&environment);
+        assert_eq!(read.as_mut().now_or_never(), Some(None));
+        client.supply_test_primary_route(&environment);
+        let mut read = client.webhook_delivery_mode(&environment);
+        assert_eq!(
+            read.as_mut().now_or_never(),
+            None,
+            "only the primary asks for link state"
+        );
+        release.send(()).unwrap();
+        assert_eq!(pool.run_until(read), Some(true));
+    }
+
+    #[test]
+    fn webhook_delivery_mode_requires_relay_read_even_on_the_primary() {
+        let (mut pool, client, server, environment) = webhook_fixture();
+        server.set_permissions(&["orchestration:read"]);
+        pool.run_until(client.reconnect(&environment)).unwrap();
+        pool.run_until_stalled();
+        client.supply_test_primary_route(&environment);
+        let release = server.defer_link_state();
+        let mut read = client.webhook_delivery_mode(&environment);
+        assert_eq!(read.as_mut().now_or_never(), Some(None));
+        drop(release);
+    }
+
+    #[test]
+    fn webhook_delivery_mode_discards_a_reply_after_the_primary_changes() {
+        let (mut pool, client, server, environment) = webhook_fixture();
+        client.supply_test_primary_route(&environment);
+        let generation = client.automation_session(&environment).unwrap();
+        let release = server.defer_link_state();
+        let mut read = client.webhook_delivery_mode(&environment);
+        assert_eq!(read.as_mut().now_or_never(), None);
+        client.inner.environments.borrow_mut()[0]
+            .routes
+            .retain(|route| route.mode != crate::connection::ConnectionMode::Local);
+        assert_eq!(client.automation_session(&environment), Some(generation));
+        release.send(()).unwrap();
+        assert_eq!(pool.run_until(read), None);
+    }
+
+    #[test]
+    fn webhook_delivery_mode_discards_a_reply_after_the_session_changes() {
+        let (mut pool, client, server, environment) = webhook_fixture();
+        client.supply_test_primary_route(&environment);
+        let release = server.defer_link_state();
+        let mut read = client.webhook_delivery_mode(&environment);
+        assert_eq!(read.as_mut().now_or_never(), None);
+        // Advance the store independently of the HTTP authorization so only the generation
+        // check can reject the successful response.
+        client.store().begin_session(environment.clone());
+        assert_eq!(client.automation_session(&environment), None);
+        assert_eq!(
+            client.settings().primary_environment().as_ref(),
+            Some(&environment)
+        );
+        release.send(()).unwrap();
+        assert_eq!(pool.run_until(read), None);
+    }
+
     #[test]
     fn scheduled_task_send_failure_checks_the_session_when_no_frame_was_written() {
-        use crate::testing::environment::FakeEnvironment;
-        use futures::{executor::LocalPool, task::LocalSpawnExt};
         use t3_rpc::CallKind;
 
         let mut pool = LocalPool::new();
