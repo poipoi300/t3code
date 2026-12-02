@@ -9,7 +9,8 @@ use t3_client::{
     platform::Platform,
     preview::settings::{
         BrowserCompatibility, BrowserPreference, CUSTOM_SEARCH_URL_MAX_LENGTH, ProfileDataAction,
-        ProfileDataOperation, default_profile, profile_catalog, valid_custom_search_url,
+        ProfileDataOperation, ProfileDataUnavailable, default_profile, profile_catalog,
+        valid_custom_search_url,
     },
     services::settings::service::{SettingsScopeView, SettingsUpdateOutcome},
     types::EnvironmentId,
@@ -57,7 +58,7 @@ pub(super) struct Services {
     save: Rc<Save>,
     hydrated: Rc<dyn Fn() -> bool>,
     set_agent_access: Rc<SetAgentAccess>,
-    can_clear_profiles: Rc<dyn Fn() -> bool>,
+    profile_data_availability: Rc<dyn Fn() -> Result<(), ProfileDataUnavailable>>,
     bind_profile: Rc<BindProfile>,
     run_profile: Rc<RunProfile>,
 }
@@ -85,7 +86,7 @@ impl Services {
                 preferences.hydration()
                     == t3_client::thread_views::composer::preferences::SettingsHydration::Ready
             }),
-            can_clear_profiles: Rc::new(move || profile_data.can_clear_profiles()),
+            profile_data_availability: Rc::new(move || profile_data.profile_data_availability()),
             bind_profile: Rc::new(move |operation, id| {
                 profile_binding.bind_profile_data(operation, id)
             }),

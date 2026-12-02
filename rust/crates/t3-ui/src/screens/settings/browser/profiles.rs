@@ -8,8 +8,8 @@ use t3_contracts::browser_profile::{
 };
 
 use super::{
-    BrowserPreference, Page, ProfileDataAction, ProfileDataOperation, SettingsRowProps,
-    default_profile, region, settings_row,
+    BrowserPreference, Page, ProfileDataAction, ProfileDataOperation, ProfileDataUnavailable,
+    SettingsRowProps, default_profile, region, settings_row,
 };
 use crate::{
     i18n::{Text, Value, t, tr},
@@ -58,12 +58,14 @@ impl Profiles {
             })
     }
 
-    fn can_clear(self) -> bool {
+    fn clear_unavailable(self) -> Option<ProfileDataUnavailable> {
         self.page.context.revision();
         self.page.services.with(|services| {
             services
                 .as_ref()
-                .is_some_and(|services| (services.can_clear_profiles)())
+                .map_or(Some(ProfileDataUnavailable::NoBrowser), |services| {
+                    (services.profile_data_availability)().err()
+                })
         })
     }
 
@@ -181,6 +183,22 @@ pub(super) fn manage(page: Page) -> impl IntoElement {
     ))
 }
 
+fn unavailable_message(reason: ProfileDataUnavailable) -> String {
+    match reason {
+        ProfileDataUnavailable::NoBrowser => {
+            t("Connect to an environment with a server browser to clear profile data.")
+        }
+        ProfileDataUnavailable::Offline(name) => tr(
+            "Connect to {name}, or switch it off in Connections to clear profile data.",
+            &[("name", Value::Text(name))],
+        ),
+        ProfileDataUnavailable::Restricted(name) => tr(
+            "Permission to clear profile data is required on {name}.",
+            &[("name", Value::Text(name))],
+        ),
+    }
+}
+
 fn profile_message(template: &'static str, name: &str) -> Text {
     Text::content(tr(template, &[("name", Value::Text(name.to_owned()))]))
 }
@@ -219,7 +237,7 @@ fn row(controls: Profiles, profile_id: String, default: Memo<String>) -> AnyElem
         menu_item(
             t(label),
             ItemOptions {
-                disabled: Prop::bind(move || !controls.can_clear()),
+                disabled: Prop::bind(move || controls.clear_unavailable().is_some()),
                 variant,
                 ..Default::default()
             },
@@ -272,18 +290,17 @@ fn row(controls: Profiles, profile_id: String, default: Memo<String>) -> AnyElem
                     )
                 }))
                 .child(region(
-                    move || controls.can_clear(),
-                    move |available| {
-                        (!available).then(|| {
+                    move || controls.clear_unavailable(),
+                    move |reason| {
+                        reason.map(|reason| {
+                            let label = unavailable_message(reason);
                             menu_item(
-                                t("Connect to an environment to clear profile data"),
+                                label.clone(),
                                 ItemOptions {
                                     disabled: true.into(),
                                     ..Default::default()
                                 },
-                                menu_item_label(t(
-                                    "Connect to an environment to clear profile data",
-                                )),
+                                menu_item_label(label),
                                 || {},
                             )
                         })
@@ -411,8 +428,8 @@ fn confirmation_dialog(controls: Profiles) -> AnyElement {
                 .child(alert_dialog_title(state, move || title.get()))
                 .child(alert_dialog_description(state, move || Text::from(description)))
                 .child(region(move || controls.error.get(), |error| error.map(|error| text(error.resolve()))))
-                .child(region(move || operation == ProfileDataOperation::Remove && !controls.can_clear(), |unavailable| {
-                    unavailable.then(|| text(t("Connect to an environment to remove this profile and its data.")))
+                .child(region(move || controls.clear_unavailable().filter(|_| operation == ProfileDataOperation::Remove), |reason| {
+                    reason.map(|reason| text(unavailable_message(reason)))
                 }));
             let cancel = button(ButtonContent::Label(t("Cancel")), ButtonVariant::Outline, ButtonSize::Default, busy,
                 move || controls.dialog_open.set(false));
@@ -424,7 +441,7 @@ fn confirmation_dialog(controls: Profiles) -> AnyElement {
                 };
                 view().test_id("profile-data-confirmation-action").child(button(
                     ButtonContent::Label(label), ButtonVariant::Destructive, ButtonSize::Default,
-                    move || busy() || (operation == ProfileDataOperation::Remove && !controls.can_clear()),
+                    move || busy() || (operation == ProfileDataOperation::Remove && controls.clear_unavailable().is_some()),
                     move || controls.run(),
                 ))
             });

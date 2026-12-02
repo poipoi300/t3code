@@ -281,7 +281,21 @@ fn BrowserFixture(props: FixtureProps) -> impl IntoElement {
 
     let inspection = signal(String::new());
     {
+        let prefs = client.composer_preferences();
+        on_key("f4", move |_| {
+            let prefs = prefs.clone();
+            spawn(async move {
+                prefs
+                    .update(|settings| settings.browser_profiles[0].name = "Research".into())
+                    .await
+                    .expect("rename from another view");
+            });
+        });
+    }
+    {
         let server = server.clone();
+        let offline = server.clone();
+        on_key("f3", move |_| offline.disconnect_sockets());
         on_key("f7", move |_| {
             let writes = server.calls("server.updateSettings");
             let values = writes
@@ -1097,6 +1111,20 @@ fn busy_confirmation_blocks_normal_press_and_a_delivered_second_press() {
 }
 
 #[test]
+fn profile_data_menu_names_the_unreachable_environment() {
+    let _fixture = super::sh_keys::NSH_FIXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut app = tall_browser(BrowserHost::Ready, Scenario::Default);
+    app.wait_for("Server browser available").expect("connected");
+    app.press_key("f3").expect("disconnect host");
+    app.press("role:button[Work profile options]")
+        .expect("open menu");
+    app.wait_for("Connect to Fake host, or switch it off in Connections to clear profile data.")
+        .expect("show the blocking host");
+}
+
+#[test]
 fn profile_data_menu_disables_clear_and_removal_without_a_browser() {
     let mut app = tall_browser(BrowserHost::Unavailable, Scenario::Default);
     app.wait_for("Browser unavailable").expect("connect");
@@ -1139,19 +1167,30 @@ fn profile_edit_controls_wait_for_settings_hydration() {
 
 #[test]
 fn removal_disables_confirmation_when_the_browser_becomes_unavailable() {
-    let mut app = tall_browser(BrowserHost::Ready, Scenario::Default);
-    app.wait_for("Server browser available").expect("connect");
-    app.press("role:button[Work profile options]")
-        .expect("open options");
-    app.press("role:menuitem[Remove profile and data]")
-        .expect("open removal");
-    app.press_key("f5").expect("withdraw browser capability");
-    app.wait_for("Connect to an environment to remove this profile and its data.")
-        .expect("explain unavailable action");
-    assert_eq!(
-        app.screen().press_target("role:button[Remove profile]"),
-        Ok(None)
-    );
+    for (event, explanation) in [
+        (
+            "f5",
+            "Connect to an environment with a server browser to clear profile data.",
+        ),
+        (
+            "f3",
+            "Connect to Fake host, or switch it off in Connections to clear profile data.",
+        ),
+    ] {
+        let mut app = tall_browser(BrowserHost::Ready, Scenario::Default);
+        app.wait_for("Server browser available").expect("connect");
+        app.press("role:button[Work profile options]")
+            .expect("open options");
+        app.press("role:menuitem[Remove profile and data]")
+            .expect("open removal");
+        app.press_key(event).expect("make the browser unavailable");
+        app.wait_for(explanation)
+            .expect("explain unavailable action");
+        assert_eq!(
+            app.screen().press_target("role:button[Remove profile]"),
+            Ok(None)
+        );
+    }
 }
 
 #[test]
@@ -1177,6 +1216,25 @@ fn interrupted_profile_data_actions_dismiss_the_confirmation() {
         app.wait_for_gone("role:alertdialog", nsh_testing::WAIT)
             .expect("dismiss stale confirmation");
     }
+}
+
+#[test]
+fn mounted_profile_follows_the_saved_name_and_labels() {
+    let _fixture = super::sh_keys::NSH_FIXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut app = tall_browser(BrowserHost::Ready, Scenario::Default);
+    app.wait_for("label:Rename Work profile")
+        .expect("original row");
+    app.press_key("f4").expect("rename from another view");
+    app.wait_for("role:button[Research options]")
+        .expect("options follow the saved name");
+    app.wait_for("label:Rename Research")
+        .expect("editor label follows the saved name");
+    assert_eq!(
+        app.screen().input_text("label:Rename Research"),
+        Ok(Some("Research"))
+    );
 }
 
 #[test]
@@ -1252,6 +1310,11 @@ fn viewport_preset_menu_and_rotation_show_the_current_choices() {
     app.type_text(width, "99999\n")
         .expect("submit invalid width");
     assert_eq!(app.screen().input_text(width), Ok(Some("667")));
+    let height = "label:Default viewport height";
+    app.clear(height).expect("clear height");
+    app.type_text(height, "99999\n")
+        .expect("submit invalid height");
+    assert_eq!(app.screen().input_text(height), Ok(Some("375")));
     assert_inspection(
         &mut app,
         "viewport {\"_tag\":\"preset\",\"width\":667,\"height\":375",

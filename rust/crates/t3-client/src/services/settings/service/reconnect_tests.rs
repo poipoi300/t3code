@@ -116,6 +116,36 @@ fn settings_fixture() -> (
 }
 
 #[test]
+fn invalid_settings_replies_distinguish_bound_writes_from_update_and_clear() {
+    let (mut pool, server, runtime, _) = settings_fixture();
+    let settings = runtime.settings();
+    let all = settings.scope_view(SettingsPage::Threads, &SettingsScopeSearch::default());
+    let project = settings.scope_view(
+        SettingsPage::Threads,
+        &SettingsScopeSearch {
+            project: Some(all.groups[0].project_key.clone()),
+            ..Default::default()
+        },
+    );
+    let update = patch(json!({"autoResumeLimitedThreads": false}));
+    for (save, title) in [
+        (settings.update(&all, update.clone()), "Setting not saved"),
+        (
+            settings.update_bound(&all, update),
+            "Connection lost. The change may not have applied.",
+        ),
+        (
+            settings.clear(&project, &["sidebarAutoSettleOnMerge"]),
+            "Setting not saved",
+        ),
+    ] {
+        server.reply(UPDATE, Ok(json!("invalid settings")));
+        assert_eq!(pool.run_until(save).toast.unwrap().title.english(), title);
+    }
+    assert_eq!(server.calls(UPDATE).len(), 3);
+}
+
+#[test]
 fn a_scoped_settings_write_queued_at_disconnect_reports_session_changed() {
     let (mut pool, server, runtime, _) = settings_fixture();
     let settings = runtime.settings();

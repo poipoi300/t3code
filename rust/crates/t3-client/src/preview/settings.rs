@@ -449,4 +449,4 @@ fn profile_write_error<E: serde::Serialize>(error: RpcCallError<E>) -> ClientErr
 mod tests;
 
 mod profiles;
-pub use profiles::{ProfileDataAction, ProfileDataOperation};
+pub use profiles::{ProfileDataAction, ProfileDataOperation, ProfileDataUnavailable};

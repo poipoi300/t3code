@@ -169,6 +169,16 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                     Time::from_platform(&this.inner.platform),
                 )
                 .await?;
+            if let Some(entry) = this
+                .inner
+                .environments
+                .borrow_mut()
+                .iter_mut()
+                .find(|entry| entry.id == environment)
+            {
+                entry.enabled = enabled;
+            }
+            this.notify();
             // Disabling ends the driver's event loop. A fresh supervisor reads the
             // persisted registration when the user switches the machine back on.
             if enabled && !was_enabled {

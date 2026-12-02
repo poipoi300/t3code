@@ -172,6 +172,7 @@ pub enum SendError {
 }
 
 struct Environment<P: Platform + 'static> {
+    enabled: bool,
     id: EnvironmentId,
     label: String,
     routes: Vec<Route>,
@@ -718,11 +719,17 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                 let reset_catalog = registry.reset_catalog();
                 let saved: Vec<_> = registry
                     .entries()
-                    .map(|registration| (registration.id.clone(), registration.label.clone()))
+                    .map(|registration| {
+                        (
+                            registration.id.clone(),
+                            registration.label.clone(),
+                            registration.enabled,
+                        )
+                    })
                     .collect();
-                for (id, label) in saved {
+                for (id, label, enabled) in saved {
                     if let Err(error) = this.start_saved(&id).await {
-                        this.list(id.clone(), label);
+                        this.list(id.clone(), label, enabled);
                         this.fail(&id, session_failure(&error));
                     }
                 }
@@ -1218,10 +1225,19 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
 
     /// The saved environments, in catalogue order.
     pub fn environments(&self) -> Vec<EnvironmentEntry> {
+        self.environment_entries(false)
+    }
+
+    pub(crate) fn enabled_environments(&self) -> Vec<EnvironmentEntry> {
+        self.environment_entries(true)
+    }
+
+    fn environment_entries(&self, enabled_only: bool) -> Vec<EnvironmentEntry> {
         self.inner
             .environments
             .borrow()
             .iter()
+            .filter(|entry| !enabled_only || entry.enabled)
             .map(|entry| EnvironmentEntry {
                 id: entry.id.clone(),
                 label: entry.label.clone(),
@@ -1229,6 +1245,7 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                     (Some(client), _) => client.state(),
                     (None, failure) => ConnectionState {
                         phase: Phase::Blocked,
+                        desired: entry.enabled,
                         last_failure: failure.clone(),
                         ..ConnectionState::default()
                     },
@@ -1764,14 +1781,16 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                     let Ok(registry) = this.load_registry().await else {
                         continue;
                     };
-                    let Some(label) = registry
-                        .get(&id)
-                        .map(|handle| handle.registration().label.clone())
-                    else {
+                    let Some((label, enabled)) = registry.get(&id).map(|handle| {
+                        (
+                            handle.registration().label.clone(),
+                            handle.registration().enabled,
+                        )
+                    }) else {
                         continue;
                     };
                     if let Err(error) = this.start_saved(&id).await {
-                        this.list(id.clone(), label);
+                        this.list(id.clone(), label, enabled);
                         this.fail(&id, session_failure(&error));
                     }
                 }
@@ -1803,7 +1822,13 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
             Some(self.inner.rpc_activity.clone()),
         )
         .await?;
-        self.attach(client, driver, registration.label, registration.routes);
+        self.attach(
+            client,
+            driver,
+            registration.label,
+            registration.routes,
+            registration.enabled,
+        );
         Ok(())
     }
 
@@ -1895,10 +1920,13 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         }
     }
 
-    fn list(&self, id: EnvironmentId, label: String) {
+    fn list(&self, id: EnvironmentId, label: String, enabled: bool) {
         let mut environments = self.inner.environments.borrow_mut();
-        if !environments.iter().any(|entry| entry.id == id) {
+        if let Some(existing) = environments.iter_mut().find(|entry| entry.id == id) {
+            existing.enabled = enabled;
+        } else {
             environments.push(Environment {
+                enabled,
                 id,
                 label,
                 routes: Vec::new(),
@@ -1944,6 +1972,7 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         driver: ConnectionTask,
         label: String,
         routes: Vec<Route>,
+        enabled: bool,
     ) {
         let id = client.environment().clone();
         let (done, finished) = futures::channel::oneshot::channel();
@@ -2012,6 +2041,7 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         let replaced = {
             let mut environments = self.inner.environments.borrow_mut();
             let entry = Environment {
+                enabled,
                 id: id.clone(),
                 label,
                 routes,
@@ -2144,6 +2174,43 @@ mod action_binding_tests {
     use super::*;
     use crate::testing::environment::FakeEnvironment;
     use futures::{executor::LocalPool, task::LocalSpawnExt};
+
+    #[test]
+    fn switching_off_a_registration_without_a_supervisor_unblocks_profile_data() {
+        use crate::preview::settings::ProfileDataUnavailable;
+        let mut pool = LocalPool::new();
+        let spawner = pool.spawner();
+        let spawn: Spawner = Rc::new(move |task| spawner.spawn_local(task).expect("fixture task"));
+        let peer = FakeEnvironment::new("peer", spawn.clone());
+        let platform = peer.platform();
+        let runtime = || {
+            ClientRuntime::new(
+                platform.clone(),
+                ClientStore::default(),
+                OrchestrationV2CreationSource::Web,
+                spawn.clone(),
+            )
+        };
+        let original = runtime();
+        let id = pool
+            .run_until(original.pair(peer.pairing()))
+            .expect("persist registration");
+        let restarted = runtime();
+        // Restore lists registrations even when start_saved fails before a supervisor exists.
+        restarted.list(id.clone(), "Studio".into(), true);
+        let settings = restarted.browser_settings();
+        assert_eq!(
+            settings.profile_data_availability(),
+            Err(ProfileDataUnavailable::Offline("Studio".into()))
+        );
+        pool.run_until(restarted.set_saved_environment_enabled(&id, false))
+            .expect("switch off");
+        assert_eq!(restarted.environments()[0].state.phase, Phase::Blocked);
+        assert_eq!(
+            settings.profile_data_availability(),
+            Err(ProfileDataUnavailable::NoBrowser)
+        );
+    }
 
     #[test]
     fn action_binding_requires_a_live_session_and_target() {

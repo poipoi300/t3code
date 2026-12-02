@@ -839,6 +839,7 @@ fn disabled_registrations_are_not_profile_data_destinations() {
 #[test]
 fn restored_enabled_host_without_config_blocks_profile_removal() {
     let mut fixture = Fixture::new("work");
+    fixture.peer.set_label("Offline studio");
     fixture
         .pool
         .run_until(fixture.client.pair(fixture.peer.pairing()))
@@ -873,6 +874,10 @@ fn restored_enabled_host_without_config_blocks_profile_removal() {
             .is_none_or(|state| state.config.is_none())
     );
     let service = restarted.browser_settings();
+    assert_eq!(
+        service.profile_data_availability(),
+        Err(ProfileDataUnavailable::Offline("Offline studio".into()))
+    );
     assert!(!service.can_clear_profiles());
     assert!(matches!(
         service.bind_profile_data(ProfileDataOperation::Remove, "work".into()),

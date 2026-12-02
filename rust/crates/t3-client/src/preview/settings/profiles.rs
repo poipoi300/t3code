@@ -8,12 +8,19 @@ use t3_contracts::{
 use super::{BrowserCompatibility, BrowserSettings, profile_write_error, require_profile};
 use crate::{
     ClientError,
-    connection::Phase,
+    composition::EnvironmentEntry,
     platform::Platform,
     rpc::{RpcEndpoint, SessionEndpoint},
     services::sessions::SessionBoundAction,
     types::EnvironmentId,
 };
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProfileDataUnavailable {
+    NoBrowser,
+    Offline(String),
+    Restricted(String),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfileDataOperation {
@@ -29,38 +36,43 @@ pub struct ProfileDataAction {
 }
 
 impl<P: Platform + Clone + 'static> BrowserSettings<P> {
-    fn profile_data_environments(&self) -> Result<Vec<EnvironmentId>, ClientError> {
+    fn profile_data_environments(&self) -> Result<Vec<EnvironmentEntry>, ProfileDataUnavailable> {
         let snapshot = self.runtime.store().snapshot();
         let mut destinations = Vec::new();
-        for entry in self.runtime.environments() {
-            // Connections presents an idle, undesired registration as switched off.
-            if !entry.state.desired && entry.state.phase == Phase::Available {
-                continue;
-            }
+        for entry in self.runtime.enabled_environments() {
             // Unlike the web, this runtime may have no cached capability on restart.
             // Treat an enabled, unconfirmed destination as potentially holding data.
             let config = snapshot
                 .environments
                 .get(&entry.id)
                 .and_then(|state| state.config.as_ref())
-                .ok_or(ClientError::SessionChanged)?;
+                .ok_or_else(|| ProfileDataUnavailable::Offline(entry.label.clone()))?;
             if config.environment.capabilities.server_browser == Some(true) {
-                destinations.push(entry.id);
+                destinations.push(entry);
             }
         }
         Ok(destinations)
     }
 
     pub fn can_clear_profiles(&self) -> bool {
-        self.profile_data_environments().is_ok_and(|environments| {
-            !environments.is_empty()
-                && environments.iter().all(|environment| {
-                    matches!(
-                        self.compatibility(environment),
-                        BrowserCompatibility::Available(_)
-                    )
-                })
-        })
+        self.profile_data_availability().is_ok()
+    }
+
+    pub fn profile_data_availability(&self) -> Result<(), ProfileDataUnavailable> {
+        let environments = self.profile_data_environments()?;
+        if environments.is_empty() {
+            return Err(ProfileDataUnavailable::NoBrowser);
+        }
+        for entry in environments {
+            match self.compatibility(&entry.id) {
+                BrowserCompatibility::Available(_) => {}
+                BrowserCompatibility::Restricted => {
+                    return Err(ProfileDataUnavailable::Restricted(entry.label));
+                }
+                _ => return Err(ProfileDataUnavailable::Offline(entry.label)),
+            }
+        }
+        Ok(())
     }
 
     pub fn bind_profile_data(
@@ -74,9 +86,11 @@ impl<P: Platform + Clone + 'static> BrowserSettings<P> {
             operation == ProfileDataOperation::Clear,
         )?;
         let destinations = self
-            .profile_data_environments()?
+            .profile_data_environments()
+            .map_err(|_| ClientError::SessionChanged)?
             .into_iter()
-            .map(|environment| {
+            .map(|entry| {
+                let environment = entry.id;
                 let binding = self.runtime.bind_action(&environment, profile_id.clone())?;
                 Ok((environment, binding))
             })
@@ -95,12 +109,14 @@ impl<P: Platform + Clone + 'static> BrowserSettings<P> {
         &self,
         action: &ProfileDataAction,
     ) -> Result<Vec<SessionEndpoint>, ClientError> {
-        let environments = self.profile_data_environments()?;
+        let environments = self
+            .profile_data_environments()
+            .map_err(|_| ClientError::SessionChanged)?;
         if !action
             .destinations
             .iter()
             .map(|(environment, _)| environment)
-            .eq(&environments)
+            .eq(environments.iter().map(|entry| &entry.id))
         {
             return Err(ClientError::SessionChanged);
         }
