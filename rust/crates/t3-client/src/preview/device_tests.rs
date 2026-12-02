@@ -27,6 +27,8 @@ const OPEN: &str = "device.open";
 const CLOSE: &str = "device.close";
 const SHUTDOWN: &str = "device.shutdown";
 const CONFIGURE: &str = "device.configure";
+const DETAIL: &str = "device.detail";
+const ACTION: &str = "device.action";
 const GRANTS: &[&str] = &[
     "orchestration:read",
     "orchestration:operate",
@@ -50,7 +52,7 @@ impl Fixture {
         server.set_permissions(scopes);
         if serves_device {
             server.register(STATE, CallKind::Stream);
-            for method in [LIST, OPEN, CLOSE, SHUTDOWN, CONFIGURE] {
+            for method in [LIST, OPEN, CLOSE, SHUTDOWN, CONFIGURE, DETAIL, ACTION] {
                 server.register(method, CallKind::Unary);
             }
         }
@@ -76,7 +78,7 @@ impl Fixture {
     }
 
     fn assert_no_commands(&self) {
-        for method in [LIST, OPEN, CLOSE, SHUTDOWN, CONFIGURE] {
+        for method in [LIST, OPEN, CLOSE, SHUTDOWN, CONFIGURE, DETAIL, ACTION] {
             assert!(
                 self.server.calls(method).is_empty(),
                 "{method} reached the host"
@@ -621,4 +623,212 @@ fn device_rejections_surface_typescript_messages_from_the_wire() {
         );
         assert_eq!(error.to_string(), expected, "{wire}");
     }
+}
+
+fn detail_value() -> Value {
+    json!({"hostId":"local","deviceId":"pixel","settings":{"appearance":"dark"},"foregroundApp":null,"readAt":NOW})
+}
+
+fn dark_mode() -> DeviceActionInput {
+    serde_json::from_value(json!({
+        "hostId":"local","deviceId":"pixel","type":"setAppearance","value":"dark"
+    }))
+    .expect("action")
+}
+
+#[test]
+fn detail_and_actions_refuse_a_changed_selection_before_anything_is_sent() {
+    let mut fixture = Fixture::new(GRANTS, true);
+    let panel = fixture.panel();
+    let access = panel.access().expect("device access");
+    for selected in [
+        None,
+        Some(key("host", "other")),
+        Some(key("other", "thread")),
+    ] {
+        let selected = selected.as_ref();
+        let detail = fixture
+            .pool
+            .run_until(panel.detail(&access, selected, &device()));
+        let action = fixture
+            .pool
+            .run_until(panel.action(&access, selected, dark_mode()));
+        assert!(
+            matches!(detail, Err(ClientError::SessionChanged)),
+            "{detail:?}"
+        );
+        assert!(
+            matches!(action, Err(ClientError::SessionChanged)),
+            "{action:?}"
+        );
+    }
+    let old = panel.access().expect("first session");
+    fixture
+        .pool
+        .run_until(fixture.runtime.reconnect(&fixture.key.environment))
+        .expect("reconnect");
+    fixture.pool.run_until_stalled();
+    let action = fixture
+        .pool
+        .run_until(panel.action(&old, Some(&fixture.key), dark_mode()));
+    assert!(
+        matches!(action, Err(ClientError::SessionChanged)),
+        "{action:?}"
+    );
+    fixture.assert_no_commands();
+}
+
+#[test]
+fn a_read_only_connection_reads_a_device_but_cannot_act_on_it() {
+    let mut fixture = Fixture::new(&["orchestration:read"], true);
+    fixture.server.reply(DETAIL, Ok(detail_value()));
+    let panel = fixture.panel();
+    let access = panel.access().expect("read access");
+    let selected = Some(&fixture.key);
+    let detail = fixture
+        .pool
+        .run_until(panel.detail(&access, selected, &device()))
+        .expect("detail");
+    assert_eq!(detail.device_id.0, "pixel");
+    let action = fixture
+        .pool
+        .run_until(panel.action(&access, selected, dark_mode()));
+    assert!(
+        matches!(action, Err(ClientError::PermissionDenied { .. })),
+        "{action:?}"
+    );
+    assert!(fixture.server.calls(ACTION).is_empty());
+}
+
+#[test]
+fn an_operator_acts_on_the_device_the_action_names() {
+    let mut fixture = Fixture::new(GRANTS, true);
+    fixture.server.reply(ACTION, Ok(detail_value()));
+    let panel = fixture.panel();
+    let access = panel.access().expect("device access");
+    let detail = fixture
+        .pool
+        .run_until(panel.action(&access, Some(&fixture.key), dark_mode()))
+        .expect("action");
+    assert_eq!(detail.device_id.0, "pixel");
+    let calls = fixture.server.calls(ACTION);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["type"], json!("setAppearance"));
+}
+
+#[test]
+fn loss_after_sending_an_action_is_unknown_and_never_replayed() {
+    let mut fixture = Fixture::new(GRANTS, true);
+    let _held = fixture.server.defer_reply(ACTION);
+    let panel = fixture.panel();
+    let access = panel.access().expect("device access");
+    let mut call = panel
+        .action(&access, Some(&fixture.key), dark_mode())
+        .boxed_local();
+    assert!(matches!(
+        call.as_mut()
+            .poll(&mut Context::from_waker(noop_waker_ref())),
+        Poll::Pending
+    ));
+    fixture.pool.run_until_stalled();
+    assert_eq!(fixture.server.calls(ACTION).len(), 1);
+    fixture.server.disconnect_sockets();
+    let answer = fixture.pool.run_until(call);
+    assert!(
+        matches!(answer, Err(ClientError::DeliveryUnknown)),
+        "{answer:?}"
+    );
+    fixture
+        .pool
+        .run_until(fixture.runtime.reconnect(&fixture.key.environment))
+        .expect("reconnect after loss");
+    fixture.pool.run_until_stalled();
+    assert_eq!(fixture.server.calls(ACTION).len(), 1);
+}
+
+#[test]
+fn an_unsent_action_reports_selection_changed() {
+    let mut fixture = Fixture::new(GRANTS, true);
+    let panel = fixture.panel();
+    let access = panel.access().expect("device access");
+    let mut call = pin!(panel.action(&access, Some(&fixture.key), dark_mode()));
+    assert!(matches!(
+        call.as_mut()
+            .poll(&mut Context::from_waker(noop_waker_ref())),
+        Poll::Pending
+    ));
+    fixture
+        .runtime
+        .client(&fixture.key.environment)
+        .expect("connection")
+        .session()
+        .expect("endpoint")
+        .invalidate();
+    let answer = fixture.pool.run_until(call);
+    assert!(
+        matches!(answer, Err(ClientError::SessionChanged)),
+        "{answer:?}"
+    );
+    fixture.assert_no_commands();
+}
+
+#[test]
+fn hub_access_names_the_host_and_belongs_to_the_session_that_asked() {
+    let mut fixture = Fixture::new(GRANTS, true);
+    let panel = fixture.panel();
+    let access = panel.access().expect("device access");
+    let host: DeviceHostId = serde_json::from_value(json!("ssh-mac")).expect("host id");
+    let hub = fixture
+        .pool
+        .run_until(panel.hub_access(&access, Some(&fixture.key), &host))
+        .expect("hub access");
+    let hub = hub.into_inner();
+    assert!(
+        hub.http_base.ends_with("/api/device-hub"),
+        "{}",
+        hub.http_base
+    );
+    assert!(hub.ws_base.starts_with("ws"));
+    assert_eq!(hub.query.get("hostId").map(String::as_str), Some("ssh-mac"));
+    assert!(hub.query.contains_key("wsTicket"));
+    for selected in [None, Some(key("host", "other"))] {
+        let stale = fixture
+            .pool
+            .run_until(panel.hub_access(&access, selected.as_ref(), &host));
+        assert!(matches!(stale, Err(ClientError::SessionChanged)));
+    }
+    let replaced = access.clone();
+    fixture
+        .pool
+        .run_until(fixture.runtime.reconnect(&fixture.key.environment))
+        .expect("reconnect");
+    fixture.pool.run_until_stalled();
+    let stale = fixture
+        .pool
+        .run_until(panel.hub_access(&replaced, Some(&fixture.key), &host));
+    assert!(matches!(stale, Err(ClientError::SessionChanged)));
+}
+
+#[test]
+fn watching_is_all_a_read_only_connection_gets() {
+    let fixture = Fixture::new(&["orchestration:read"], true);
+    let panel = fixture.panel();
+    let access = panel.access().expect("read access");
+    let hub = Sensitive(DeviceHubAccess::default());
+    let stream = panel.stream(&access, hub, &device(), false);
+    drop(stream);
+    let mut fixture = fixture;
+    let hub = Sensitive(DeviceHubAccess::default());
+    let refused = fixture.pool.run_until(panel.set_android_fold(
+        &access,
+        Some(&fixture.key),
+        &hub,
+        &device(),
+        FoldPosture::Closed,
+    ));
+    let error = refused.expect_err("folding needs operate");
+    assert_eq!(
+        error.message,
+        "authorization denied for subscribeDeviceState"
+    );
 }

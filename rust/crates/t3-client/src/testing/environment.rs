@@ -119,6 +119,7 @@ struct Server {
 pub struct FakeEnvironment {
     server: Rc<Server>,
     fake: FakePlatform,
+    hub: super::device_hub::FakeHub,
 }
 
 impl FakeEnvironment {
@@ -136,7 +137,13 @@ impl FakeEnvironment {
                 spawn,
             }),
             fake: FakePlatform::default(),
+            hub: Default::default(),
         }
+    }
+
+    /// The device hub behind `/api/device-hub/…` on this server.
+    pub fn hub(&self) -> super::device_hub::FakeHub {
+        self.hub.clone()
     }
 
     /// The host the client runs on: storage, clock and host actions of a `FakePlatform`,
@@ -145,6 +152,7 @@ impl FakeEnvironment {
         EnvironmentPlatform {
             fake: self.fake.clone(),
             server: self.server.clone(),
+            hub: self.hub.clone(),
             additional: BTreeMap::new(),
             ssh_provisioning: false,
         }
@@ -499,6 +507,10 @@ fn dpop_key() -> (Value, String) {
     (jwk, thumbprint)
 }
 
+fn is_hub_url(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|url| url.path().starts_with("/api/device-hub/"))
+}
+
 fn response(status: u16, body: Value) -> HttpResponse {
     HttpResponse {
         status,
@@ -513,6 +525,7 @@ pub struct EnvironmentPlatform {
     pub ssh_provisioning: bool,
     pub fake: FakePlatform,
     server: Rc<Server>,
+    hub: super::device_hub::FakeHub,
     additional: BTreeMap<String, Rc<Server>>,
 }
 
@@ -582,6 +595,9 @@ impl Platform for EnvironmentPlatform {
         self.fake.set_route_policy(policy);
     }
     fn http(&self, request: HttpRequest) -> HostFuture<'_, HttpResponse> {
+        if is_hub_url(&request.url) {
+            return self.hub.http(request);
+        }
         let server = self.server_for(&request.url);
         async move {
             let url = url::Url::parse(&request.url)
@@ -616,7 +632,7 @@ impl Platform for EnvironmentPlatform {
                     200,
                     json!({"authenticated":true,"auth":{"policy":"remote-reachable","bootstrapMethods":[],"sessionMethods":[],"sessionCookieName":"session"},"permissions":permissions}),
                 ),
-                ("POST", "/api/auth/websocket-ticket" | "/api/auth/websocket-ticket/rpc") => {
+                ("POST", "/api/auth/websocket-ticket" | "/api/auth/websocket-ticket/rpc" | "/api/auth/websocket-ticket/media") => {
                     response(200, json!({"ticket":"ticket","expiresAt":"2036-01-01T00:00:00.000Z"}))
                 }
                 // A DPoP-bound exchange (through the relay) gets a DPoP token, as the server does.
@@ -647,6 +663,9 @@ impl Platform for EnvironmentPlatform {
         .boxed_local()
     }
     fn websocket(&self, request: SocketRequest) -> HostFuture<'_, Box<dyn WebSocket>> {
+        if is_hub_url(&request.url) {
+            return self.hub.websocket(request);
+        }
         let server = self.server_for(&request.url);
         async move {
             let deferred = server.state.borrow_mut().deferred_socket.take();

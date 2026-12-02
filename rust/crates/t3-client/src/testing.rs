@@ -1,5 +1,7 @@
 //! Deterministic host and server scripts; no wall-clock sleeps or network.
 #[cfg(any(test, feature = "testing"))]
+pub mod device_hub;
+#[cfg(any(test, feature = "testing"))]
 pub mod environment;
 /// Wire method kind for registering scripted handlers on a fake environment.
 #[cfg(any(test, feature = "testing"))]

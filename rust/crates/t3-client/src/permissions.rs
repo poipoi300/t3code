@@ -1,10 +1,12 @@
 //! Destination-session checks shared by UI availability and execution.
 pub mod connect_device;
+mod device_hub;
 mod preview_socket;
 use crate::{
     ClientError,
     types::{EnvironmentId, Generation},
 };
+pub use device_hub::DEVICE_HUB_BASE_PATH;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use t3_contracts::{

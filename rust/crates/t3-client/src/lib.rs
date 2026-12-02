@@ -6,6 +6,7 @@ pub mod authorization;
 pub mod composition;
 pub mod connection;
 pub mod device;
+pub mod device_stream;
 pub mod environment;
 pub mod error;
 pub mod guest;

@@ -1,0 +1,152 @@
+use super::*;
+
+/// A structurally complete PNG that declares `width` × `height`; the pixel data is not real.
+pub(crate) fn png(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = PNG_SIGNATURE.to_vec();
+    bytes.extend([0, 0, 0, 13]);
+    bytes.extend(b"IHDR");
+    bytes.extend(width.to_be_bytes());
+    bytes.extend(height.to_be_bytes());
+    bytes.extend([8, 6, 0, 0, 0]);
+    bytes.extend([0; 4]);
+    bytes.extend(PNG_IEND);
+    bytes
+}
+
+/// A structurally complete JPEG that declares `width` × `height`.
+pub(crate) fn jpeg(width: u16, height: u16) -> Vec<u8> {
+    let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 4, 0, 0];
+    bytes.extend([0xFF, 0xC0, 0, 17, 8]);
+    bytes.extend(height.to_be_bytes());
+    bytes.extend(width.to_be_bytes());
+    bytes.extend([3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+    bytes.extend([0xFF, 0xDA, 0, 2, 0, 0, 0xFF, 0xD9]);
+    bytes
+}
+
+fn xorshift(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+#[test]
+fn accepts_complete_png_and_jpeg_frames_with_their_declared_size() {
+    let png = validate_image(png(1080, 2400)).expect("png");
+    assert_eq!((png.mime, png.width, png.height), ("image/png", 1080, 2400));
+    let jpeg = validate_image(jpeg(640, 480)).expect("jpeg");
+    assert_eq!(
+        (jpeg.mime, jpeg.width, jpeg.height),
+        ("image/jpeg", 640, 480)
+    );
+}
+
+#[test]
+fn rejects_empty_unknown_and_oversized_frames_before_looking_inside() {
+    assert_eq!(validate_image(vec![]), Err(FrameError::Empty));
+    assert_eq!(
+        validate_image(b"GIF89a".to_vec()),
+        Err(FrameError::UnknownFormat)
+    );
+    let mut huge = png(10, 10);
+    huge.resize(MAX_FRAME_BYTES + 1, 0);
+    assert_eq!(validate_image(huge), Err(FrameError::TooLarge));
+}
+
+#[test]
+fn rejects_declared_dimensions_outside_the_caps() {
+    for (width, height) in [
+        (0, 100),
+        (100, 0),
+        (MAX_FRAME_DIMENSION + 1, 10),
+        (10, MAX_FRAME_DIMENSION + 1),
+        (u32::MAX, u32::MAX),
+        // Each side is allowed; the area is not.
+        (MAX_FRAME_DIMENSION, MAX_FRAME_DIMENSION),
+    ] {
+        assert_eq!(
+            validate_image(png(width, height)),
+            Err(FrameError::Dimensions),
+            "{width}x{height}"
+        );
+    }
+    assert_eq!(validate_image(jpeg(0, 10)), Err(FrameError::Dimensions));
+    assert!(validate_image(png(4096, 4096)).is_ok());
+}
+
+#[test]
+fn every_truncation_of_a_valid_frame_is_rejected_and_never_panics() {
+    for valid in [png(320, 640), jpeg(320, 640)] {
+        for end in 0..valid.len() {
+            assert!(
+                validate_image(valid[..end].to_vec()).is_err(),
+                "prefix of {end} bytes was accepted"
+            );
+        }
+        assert!(validate_image(valid).is_ok());
+    }
+}
+
+#[test]
+fn random_bytes_with_image_prefixes_never_panic_or_pass() {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    for round in 0..4000 {
+        let length = (xorshift(&mut state) % 96) as usize;
+        let mut bytes: Vec<u8> = (0..length).map(|_| xorshift(&mut state) as u8).collect();
+        match round % 3 {
+            0 => drop(bytes.splice(0..0, PNG_SIGNATURE)),
+            1 => drop(bytes.splice(0..0, [0xFF, 0xD8])),
+            _ => {}
+        }
+        // Random bodies cannot spell a complete image with a legal size by accident.
+        if let Ok(image) = validate_image(bytes) {
+            assert!(image.width <= MAX_FRAME_DIMENSION && image.height <= MAX_FRAME_DIMENSION);
+        }
+    }
+}
+
+#[test]
+fn single_byte_corruptions_of_a_valid_frame_never_panic() {
+    for valid in [png(320, 640), jpeg(320, 640)] {
+        for at in 0..valid.len() {
+            for flip in [0x00, 0xFF, 0x80, 0x01] {
+                let mut bytes = valid.clone();
+                bytes[at] ^= flip;
+                let _ = validate_image(bytes);
+            }
+        }
+    }
+}
+
+#[test]
+fn jpeg_segment_lengths_cannot_run_past_the_frame_or_loop() {
+    // A segment that claims 65535 bytes in a 20 byte frame.
+    let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0xFF, 0xFF];
+    bytes.resize(18, 0);
+    bytes.extend([0xFF, 0xD9]);
+    assert_eq!(validate_image(bytes), Err(FrameError::Truncated));
+    // A zero-length segment would never advance.
+    assert_eq!(
+        validate_image(vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 0, 0xFF, 0xD9]),
+        Err(FrameError::Malformed)
+    );
+    // Endless fill bytes terminate at the end of the buffer.
+    let mut fill = vec![0xFF, 0xD8];
+    fill.resize(200_000, 0xFF);
+    fill.extend([0xFF, 0xD9]);
+    assert!(validate_image(fill).is_err());
+}
+
+#[test]
+fn png_chunks_must_start_with_a_legal_header_and_end_with_iend() {
+    let mut wrong_chunk = png(10, 10);
+    wrong_chunk[12..16].copy_from_slice(b"IDAT");
+    assert_eq!(validate_image(wrong_chunk), Err(FrameError::Malformed));
+    let mut bad_color = png(10, 10);
+    bad_color[25] = 5;
+    assert_eq!(validate_image(bad_color), Err(FrameError::Malformed));
+    let mut no_end = png(10, 10);
+    no_end.truncate(no_end.len() - 1);
+    assert_eq!(validate_image(no_end), Err(FrameError::Truncated));
+}

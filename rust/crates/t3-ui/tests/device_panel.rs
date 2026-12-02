@@ -9,6 +9,7 @@ use t3_client::{
     composition::{ClientRuntime, Spawner},
     testing::{
         CallKind,
+        device_hub::{HubReply, HubSocket},
         environment::{FakeEnvironment, NOW},
     },
     types::{EnvironmentId, ThreadId, ThreadKey},
@@ -22,6 +23,16 @@ use t3_ui::{
     state::nav::{Navigator, Route},
     ui::toast::{Position, toast_provider},
 };
+
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13];
+    bytes.extend(b"IHDR");
+    bytes.extend(width.to_be_bytes());
+    bytes.extend(height.to_be_bytes());
+    bytes.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    bytes.extend([0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82]);
+    bytes
+}
 
 static FIXTURES: Mutex<()> = Mutex::new(());
 const STATE: &str = "subscribeDeviceState";
@@ -40,11 +51,15 @@ enum Scenario {
     ReadOnlyActive,
     Restricted,
     EmptyStream,
+    Mirror,
 }
 
 impl Scenario {
     fn mounts_active_device(self) -> bool {
-        matches!(self, Self::CloseAfterSwitch | Self::ReadOnlyActive)
+        matches!(
+            self,
+            Self::CloseAfterSwitch | Self::ReadOnlyActive | Self::Mirror
+        )
     }
 
     fn grants(self) -> &'static [&'static str] {
@@ -105,6 +120,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         8 => Scenario::ReadOnlyActive,
         9 => Scenario::Restricted,
         10 => Scenario::EmptyStream,
+        11 => Scenario::Mirror,
         _ => panic!("unknown fixture"),
     };
     t3_ui::theme::install(&Default::default());
@@ -115,6 +131,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         });
     });
     let host_server = FakeEnvironment::new("host", run.clone());
+    let socket = HubSocket::default();
     host_server.set_permissions(scenario.grants());
     let ok = state(true, true, false);
     let verified = signal(false);
@@ -132,6 +149,8 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             "device.open",
             "device.close",
             "device.shutdown",
+            "device.detail",
+            "device.action",
         ] {
             host_server.register(method, CallKind::Unary);
         }
@@ -227,6 +246,27 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         }
         Scenario::ReadOnlyActive => {
             host_server.stream_snapshot(STATE, vec![state(true, true, true)]);
+            host_server.hub().push_still(HubReply::Body(png(100, 200)));
+            host_server.hub().push_socket(HubSocket::default());
+        }
+        Scenario::Mirror => {
+            host_server.stream_snapshot(STATE, vec![state(true, true, true)]);
+            let hub = host_server.hub();
+            hub.push_still(HubReply::Body(png(100, 200)));
+            hub.push_socket(socket.clone());
+            let fold = |posture: &str| {
+                HubReply::Body(
+                    json!({"ok":true,"fold":{"supported":true,"posture":posture,"hingeAngle":null}})
+                        .to_string()
+                        .into_bytes(),
+                )
+            };
+            hub.push_for("/vendor/serve-emu/api/fold", fold("opened"));
+            hub.push_for("/vendor/serve-emu/api/fold", fold("closed"));
+            let capture = hub.clone();
+            on_key("f7", move |_| {
+                capture.push_still(HubReply::Body(png(100, 200)))
+            });
         }
         Scenario::EmptyStream => {
             drop(host_server.stream_updates(STATE));
@@ -317,7 +357,50 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                     "the late close dismissed the device tab"
                 );
             }
-            Scenario::ReadOnly | Scenario::ReadOnlyActive | Scenario::EmptyStream => {}
+            Scenario::ReadOnly | Scenario::EmptyStream => {}
+            Scenario::ReadOnlyActive => {
+                // A watcher never opens the input socket and never POSTs a capture it cannot use.
+                assert!(
+                    host_server.hub().socket_urls().is_empty(),
+                    "a read-only session opened the input socket"
+                );
+            }
+            Scenario::Mirror => {
+                let sent = socket.sent_json();
+                assert_eq!(
+                    sent,
+                    [
+                        json!({"type":"home"}),
+                        json!({"type":"back"}),
+                        json!({"type":"recents"})
+                    ]
+                );
+                let urls = host_server.hub().socket_urls();
+                assert_eq!(urls.len(), 1);
+                assert!(
+                    urls[0].contains("/vendor/serve-emu/ws?device="),
+                    "{}",
+                    urls[0]
+                );
+                let folds: Vec<_> = host_server
+                    .hub()
+                    .requests()
+                    .into_iter()
+                    .filter(|request| request.url.contains("/vendor/serve-emu/api/fold"))
+                    .map(|request| (request.method, request.body))
+                    .collect();
+                assert_eq!(
+                    folds,
+                    [
+                        ("GET".to_owned(), Vec::new()),
+                        ("POST".to_owned(), br#"{"posture":"closed"}"#.to_vec()),
+                        // The posture is read again once the change settles.
+                        ("GET".to_owned(), Vec::new()),
+                    ]
+                );
+                // Polling asked for a frame and the capture asked for another.
+                assert!(host_server.hub().screenshot_requests() >= 2);
+            }
             Scenario::SwitchThread | Scenario::ReplaceSession => {
                 assert_eq!(host_server.calls("device.open").len(), 1);
                 assert!(!host.panel(key.get()).with(|panel| {
@@ -361,7 +444,13 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             .child(when(verified, || text("Verified device requests")))
             .child(when(
                 move || panel.with(|p| p.is_open),
-                move || right_panel_tabs(host, key.get(), registry, view()),
+                move || {
+                    // The shell gives the panel a definite height; so does the fixture.
+                    view()
+                        .app_class(t3_ui::theme::tw("flex w-full flex-col"))
+                        .h(px(800.0))
+                        .child(right_panel_tabs(host, key.get(), registry, view()))
+                },
             )),
         Position::BottomRight,
     )
@@ -407,9 +496,11 @@ fn discovery_opens_refreshes_and_powers_off_devices_on_the_selected_host() {
     app.press("role:button[Start Pixel]").expect("open Pixel");
     app.wait_for("Starting device…").expect("pending device");
     app.press_key("f8").expect("reply to open");
-    app.wait_for("Device is open.")
+    app.wait_for("role:button[More device actions]")
         .expect("open device tab scoped to the thread");
-    app.press("role:button[Power off device]")
+    app.press("role:button[More device actions]")
+        .expect("device actions");
+    app.press("role:menuitem[Power off device]")
         .expect("close and power off Pixel");
     app.press("role:button[Mount device panel]")
         .expect("reopen discovery");
@@ -595,20 +686,76 @@ fn a_read_only_device_list_disables_host_retry_open_and_shutdown() {
 fn a_read_only_open_tab_disables_power_off() {
     let _fixture = FIXTURES.lock().unwrap_or_else(|error| error.into_inner());
     let mut app = app(Scenario::ReadOnlyActive);
-    app.wait_for("Device is open.").expect("active device");
-    refuses_press(&mut app, "role:button[Power off device]");
+    app.wait_for("role:button[More device actions]")
+        .expect("active device");
+    app.press("role:button[More device actions]")
+        .expect("device actions");
+    refuses_press(&mut app, "role:menuitem[Power off device]");
 }
 
 #[test]
 fn a_late_power_off_does_not_dismiss_a_tab_after_switching_threads() {
     let _fixture = FIXTURES.lock().unwrap_or_else(|error| error.into_inner());
     let mut app = app(Scenario::CloseAfterSwitch);
-    app.wait_for("Device is open.").expect("active device");
-    app.press("role:button[Power off device]")
+    app.wait_for("role:button[More device actions]")
+        .expect("active device");
+    app.press("role:button[More device actions]")
+        .expect("device actions");
+    app.press("role:menuitem[Power off device]")
         .expect("power off the device");
     app.press_key("f6")
         .expect("switch threads with a pending close");
     app.wait_for("Finding devices…").expect("old thread hidden");
     app.press_key("f8").expect("deliver close response");
+    verify(&mut app);
+}
+
+/// Presses `selector` once it can be: the rail stays disabled until the input socket is up.
+fn press_when_enabled(app: &mut Headless, selector: &str) {
+    for _ in 0..100 {
+        if app.press(selector).is_ok() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("{selector} never became pressable");
+}
+
+#[test]
+fn an_operator_drives_the_mirror_through_the_rail() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = app(Scenario::Mirror);
+    app.wait_for("role:button[Home]").expect("rail");
+    press_when_enabled(&mut app, "role:button[Home]");
+    app.press("role:button[Back]").expect("back");
+    app.press("role:button[Recents]").expect("recents");
+    app.wait_for("role:button[Fold device]")
+        .expect("fold controls once the hub reports a foldable");
+    press_when_enabled(&mut app, "role:button[Fold device]");
+    app.wait_for("role:button[Fold device]")
+        .expect("fold settled");
+    app.press_key("f7").expect("script the capture");
+    // The capture button waits for the first frame.
+    for _ in 0..100 {
+        if app.press("role:button[Save screenshot]").is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // The fake host cannot write files, which the panel says instead of dropping the capture.
+    app.wait_for("This device cannot save screenshots. Try again from the web app.")
+        .expect("capture finished");
+    verify(&mut app);
+}
+
+#[test]
+fn a_watching_session_cannot_drive_the_mirror() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = app(Scenario::ReadOnlyActive);
+    app.wait_for("role:button[More device actions]")
+        .expect("active device");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    refuses_press(&mut app, "role:button[Home]");
+    refuses_press(&mut app, "role:button[Back]");
     verify(&mut app);
 }

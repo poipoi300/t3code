@@ -283,6 +283,12 @@ pub struct ClientRuntime<P: Platform + Clone + 'static> {
 }
 
 impl<P: Platform + Clone + 'static> ClientRuntime<P> {
+    /// The host the runtime was built with, for transports the runtime does not own (the device
+    /// mirror's hub requests).
+    pub(crate) fn host_platform(&self) -> &P {
+        &self.inner.platform
+    }
+
     /// `source` names this client in the threads it creates (web, mobile). Direct, Tailscale
     /// and SSH environments only; [`Self::with_relay`] adds T3 Connect.
     pub fn new(

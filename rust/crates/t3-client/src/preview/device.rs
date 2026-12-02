@@ -1,8 +1,19 @@
 //! Device panel commands and state for one thread.
+pub mod actions;
+
 use crate::{
     ClientError,
+    authorization::Sensitive,
     composition::ClientRuntime,
-    platform::Platform,
+    device::{DeviceHubAccess, DeviceTarget},
+    device_stream::{
+        DeviceStream,
+        hub_api::{
+            AndroidFold, FoldPosture, HubError, capture_screenshot, read_android_fold,
+            set_android_fold,
+        },
+    },
+    platform::{HostResource, Platform, PlatformError},
     rpc::{RpcCallError, RpcEndpoint, RpcMethod, SessionEndpoint},
     services::sessions::SessionBoundAction,
     types::ThreadKey,
@@ -237,6 +248,204 @@ impl<P: Platform + Clone + 'static> DevicePreview<P> {
         .await
     }
 
+    /// The hub address and a fresh ticket for one host, for a stream or a one-off hub request.
+    /// The ticket belongs to the session that minted it: renew it, never reuse it elsewhere.
+    pub async fn hub_access(
+        &self,
+        access: &DeviceAccess,
+        selected: Option<&ThreadKey>,
+        host_id: &DeviceHostId,
+    ) -> Result<Sensitive<DeviceHubAccess>, ClientError> {
+        let selected = selected.filter(|thread| *thread == &self.thread);
+        let endpoint = access.binding.endpoint(&self.runtime, selected)?;
+        require_scope::<WsSubscribeDeviceStateRpc>(
+            &endpoint,
+            AuthEnvironmentScope::OrchestrationRead,
+        )?;
+        let http = self
+            .runtime
+            .client(&self.thread.environment)
+            .and_then(|client| client.pull_request_http())
+            .ok_or(ClientError::Disconnected)?;
+        let hub =
+            http.open_device_hub_access(&host_id.0)
+                .await
+                .map_err(|_| ClientError::Rejected {
+                    message: "Device hub access is unavailable. Try again.".into(),
+                    detail: None,
+                })?;
+        // The session may have been replaced while the ticket was minted.
+        access.binding.check(&self.runtime, selected)?;
+        Ok(hub)
+    }
+
+    /// The live mirror of an open device. A connection that may read but not operate watches only.
+    pub fn stream(
+        &self,
+        access: &DeviceAccess,
+        hub: Sensitive<DeviceHubAccess>,
+        device: &DeviceSummary,
+        serve_sim_only: bool,
+    ) -> DeviceStream<P> {
+        DeviceStream::new(
+            self.runtime.host_platform().clone(),
+            DeviceTarget {
+                platform: device.platform.clone(),
+                device_id: device.id.0.clone(),
+                access: hub.into_inner(),
+                prefer_mjpeg: false,
+                panel_id: None,
+                video_only: !access.can_operate,
+                serve_sim_only,
+            },
+        )
+    }
+
+    fn hub_target(&self, hub: Sensitive<DeviceHubAccess>, device: &DeviceSummary) -> DeviceTarget {
+        DeviceTarget {
+            platform: device.platform.clone(),
+            device_id: device.id.0.clone(),
+            access: hub.into_inner(),
+            prefer_mjpeg: false,
+            panel_id: None,
+            video_only: false,
+            serve_sim_only: false,
+        }
+    }
+
+    /// Captures the device's screen and hands it to the host to save, as `saveScreenshot` does
+    /// with a download. Needs the same grant as watching the device.
+    pub async fn save_screenshot(
+        &self,
+        access: &DeviceAccess,
+        selected: Option<&ThreadKey>,
+        hub: Sensitive<DeviceHubAccess>,
+        device: &DeviceSummary,
+    ) -> Result<(), HubError> {
+        self.require_session(access, selected, AuthEnvironmentScope::OrchestrationRead)?;
+        let platform = self.runtime.host_platform();
+        let bytes = capture_screenshot(platform, &self.hub_target(hub, device)).await?;
+        let extension = if bytes.starts_with(&[0xFF, 0xD8]) {
+            "jpg"
+        } else {
+            "png"
+        };
+        let name = format!(
+            "{}-{}.{extension}",
+            screenshot_stem(&device.name.0),
+            platform.now_epoch_ms()
+        );
+        platform
+            .write_resource(
+                HostResource {
+                    handle: name.clone(),
+                    name,
+                    mime: if extension == "png" {
+                        "image/png"
+                    } else {
+                        "image/jpeg"
+                    }
+                    .into(),
+                },
+                bytes,
+            )
+            .await
+            .map_err(|error| HubError {
+                status: None,
+                message: match error {
+                    PlatformError::Unsupported(_) => {
+                        "This device cannot save screenshots. Try again from the web app.".into()
+                    }
+                    _ => "Screenshot capture failed. Try again.".into(),
+                },
+            })
+    }
+
+    pub async fn android_fold(
+        &self,
+        access: &DeviceAccess,
+        selected: Option<&ThreadKey>,
+        hub: &Sensitive<DeviceHubAccess>,
+        device: &DeviceSummary,
+    ) -> Result<AndroidFold, HubError> {
+        self.require_session(access, selected, AuthEnvironmentScope::OrchestrationRead)?;
+        read_android_fold(self.runtime.host_platform(), hub.expose(), &device.id.0).await
+    }
+
+    /// Folding moves the emulator, so the hub requires `orchestration:operate`.
+    pub async fn set_android_fold(
+        &self,
+        access: &DeviceAccess,
+        selected: Option<&ThreadKey>,
+        hub: &Sensitive<DeviceHubAccess>,
+        device: &DeviceSummary,
+        posture: FoldPosture,
+    ) -> Result<AndroidFold, HubError> {
+        self.require_session(access, selected, AuthEnvironmentScope::OrchestrationOperate)?;
+        set_android_fold(
+            self.runtime.host_platform(),
+            hub.expose(),
+            &device.id.0,
+            posture,
+        )
+        .await
+    }
+
+    fn require_session(
+        &self,
+        access: &DeviceAccess,
+        selected: Option<&ThreadKey>,
+        scope: AuthEnvironmentScope,
+    ) -> Result<(), HubError> {
+        let refused = |error: ClientError| HubError {
+            status: None,
+            message: error.to_string(),
+        };
+        let endpoint = access
+            .binding
+            .endpoint(
+                &self.runtime,
+                selected.filter(|thread| *thread == &self.thread),
+            )
+            .map_err(refused)?;
+        require_scope::<WsSubscribeDeviceStateRpc>(&endpoint, scope).map_err(refused)
+    }
+
+    /// A device's settings and foreground app.
+    pub async fn detail(
+        &self,
+        access: &DeviceAccess,
+        selected: Option<&ThreadKey>,
+        device: &DeviceSummary,
+    ) -> Result<DeviceDetail, ClientError> {
+        self.command::<WsDeviceDetailRpc>(
+            access,
+            selected,
+            AuthEnvironmentScope::OrchestrationRead,
+            DeviceDetailInput {
+                host_id: Some(Some(device.host_id.clone())),
+                device_id: device.id.clone(),
+            },
+        )
+        .await
+    }
+
+    /// One tool action on a device; the answer is its settings afterwards.
+    pub async fn action(
+        &self,
+        access: &DeviceAccess,
+        selected: Option<&ThreadKey>,
+        input: DeviceActionInput,
+    ) -> Result<DeviceDetail, ClientError> {
+        self.command::<WsDeviceActionRpc>(
+            access,
+            selected,
+            AuthEnvironmentScope::OrchestrationOperate,
+            input,
+        )
+        .await
+    }
+
     async fn command<M: t3_contracts::rpc::RpcMethod<Error = WsDeviceTestHostError>>(
         &self,
         access: &DeviceAccess,
@@ -255,6 +464,20 @@ impl<P: Platform + Clone + 'static> DevicePreview<P> {
         require_scope::<M>(&endpoint, scope)?;
         endpoint.call_typed::<M>(input).await.map_err(command_error)
     }
+}
+
+/// `device.name.replace(/[^a-z0-9-]/gi, "-")`: the name as a file name.
+fn screenshot_stem(name: &str) -> String {
+    name.chars()
+        .flat_map(|c| {
+            // One dash per UTF-16 unit, as the regular expression replaces them.
+            let kept = c.is_ascii_alphanumeric() || c == '-';
+            std::iter::repeat_n(
+                if kept { c } else { '-' },
+                if kept { 1 } else { c.len_utf16() },
+            )
+        })
+        .collect()
 }
 
 fn require_scope<M: RpcMethod>(

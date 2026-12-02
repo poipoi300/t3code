@@ -1,8 +1,15 @@
 //! The Device tab, from discovering hosts to opening a thread's device session.
+mod controls;
 #[cfg(test)]
 #[path = "device/panel_tests.rs"]
 mod device_panel;
+mod fold;
+mod layout;
+mod mirror;
+mod rail;
 mod setup;
+mod view;
+mod workspace;
 
 use crate::{
     i18n::{Text, Value, t, tr},
@@ -521,35 +528,21 @@ fn active_device<P: Platform + Clone + 'static>(
     device: &DeviceSummary,
 ) -> impl IntoElement {
     let access = frame.access.clone();
-    let disabled = !access.can_operate;
-    let simlock = hosts(&frame.state)
-        .any(|host| host.id == device.host_id && host.kind == DeviceHostKind::Simlock);
-    loading(
-        device.name.0.clone(),
-        Some(format!(
-            "{} · {}",
-            host_label(&frame.state, device),
-            device.version
-        )),
-        t("Device is open."),
-        false,
-        Some(
-            view()
-                .app_class(tw("flex flex-wrap justify-center gap-2"))
-                .child(action("Close device panel", move || panel.dismiss(false)))
-                .child(button(
-                    ButtonContent::Label(t(if simlock {
-                        "Return device to the pool"
-                    } else {
-                        "Power off device"
-                    })),
-                    ButtonVariant::Outline,
-                    ButtonSize::Sm,
-                    move || disabled || panel.pending.with(Option::is_some),
-                    move || panel.run(access.clone(), Command::Close(session.clone())),
-                ))
-                .into_element(),
-        ),
+    let host = hosts(&frame.state).find(|host| host.id == device.host_id);
+    let host_kind = host.map(|host| host.kind.clone());
+    let host_label = host.map_or_else(|| t("Device host"), |host| host.label.0.clone());
+    let power_off = {
+        let access = access.clone();
+        Rc::new(move || panel.run(access.clone(), Command::Close(session.clone())))
+    };
+    workspace::workspace(
+        panel,
+        access,
+        device.clone(),
+        host_label,
+        host_kind,
+        Rc::new(move || panel.dismiss(false)),
+        power_off,
     )
 }
 
@@ -707,7 +700,19 @@ fn loading(
     error: bool,
     actions: Option<AnyElement>,
 ) -> impl IntoElement {
-    let opening = actions.is_none() && !error;
+    loading_at(name, description, message, error, actions, false)
+}
+
+/// `DeviceLoadingView`; `stream` is its second stage, connecting video to an open device.
+fn loading_at(
+    name: String,
+    description: Option<String>,
+    message: String,
+    error: bool,
+    actions: Option<AnyElement>,
+    stream: bool,
+) -> impl IntoElement {
+    let opening = (actions.is_none() || stream) && !error;
     view().role(if error { AccessibilityRole::Alert } else { AccessibilityRole::Summary })
         .app_class(tw("flex min-h-0 flex-1 items-center justify-center bg-background px-6 py-10"))
         .child(view().app_class(tw("flex max-w-sm flex-col items-center gap-3"))
@@ -720,9 +725,9 @@ fn loading(
                 .child(opening.then(|| spinner(SpinnerSize::Xs, Tone::Muted)))
                 .child(text(message)))
             .child(actions)
-            .child(opening.then(|| view().label(t("Step 1 of 2: open device")).app_class(tw("flex w-24 gap-1"))
+            .child(opening.then(|| view().label(t(if stream { "Step 2 of 2: connect video" } else { "Step 1 of 2: open device" })).app_class(tw("flex w-24 gap-1"))
                 .child(view().app_class(tw("h-1 flex-1 rounded-full bg-foreground/60")))
-                .child(view().app_class(tw("h-1 flex-1 rounded-full bg-muted"))))))
+                .child(view().app_class(tw(if stream { "h-1 flex-1 rounded-full bg-foreground/60" } else { "h-1 flex-1 rounded-full bg-muted" }))))))
 }
 
 fn action(label: &str, press: impl Fn() + 'static) -> impl IntoElement {
