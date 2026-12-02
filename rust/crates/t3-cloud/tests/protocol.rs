@@ -424,6 +424,54 @@ async fn account_link_uses_fresh_challenge_borrows_relay_clock_and_installs_rota
 }
 
 #[tokio::test]
+async fn account_registration_refuses_a_different_environment_before_rotating_credentials() {
+    let (cloud, secrets, relay, time, mint) = cloud().await;
+    relay
+        .add(|r| {
+            assert_eq!(r.url.path(), "/v1/client/environment-link-challenges");
+            Ok(response(
+                200,
+                json!({"challenge":"fixture-challenge","expiresAt":"2027-01-15T08:05:00Z"}),
+            ))
+        })
+        .await;
+    relay.add(move |r| {
+        assert_eq!(r.url.path(), "/v1/client/environment-links");
+        Ok(response(200, json!({
+            "ok":true, "cloudUserId":"user-one", "environmentId":"other-env",
+            "endpoint":{"providerKind":"cloudflare_tunnel","httpBaseUrl":"https://env.test","wsBaseUrl":"wss://env.test"},
+            "endpointRuntime":runtime(), "relayIssuer":"https://issuer.test",
+            "environmentCredential":"marker-wrong-environment", "cloudMintPublicKey":mint.public_key,
+        })))
+    }).await;
+    let client = Client::relay(relay.clone(), "https://relay.test", time).unwrap();
+    let request = Sensitive::new(serde_json::from_value(json!({
+        "challenge":"old", "relayIssuer":"https://issuer.test",
+        "endpoint":{"providerKind":"cloudflare_tunnel","httpBaseUrl":"http://127.0.0.1:3773","wsBaseUrl":"ws://127.0.0.1:3773"},
+        "origin":{"localHttpHost":"127.0.0.1","localHttpPort":3773},
+    })).unwrap());
+    let result = register_account(
+        &client,
+        &Secret::new("fixture"),
+        &cloud,
+        request,
+        RelayEnvironmentLinkChallengeRequest {
+            notifications_enabled: true,
+            live_activities_enabled: true,
+            managed_tunnels_enabled: true,
+        },
+        "http://127.0.0.1:3773",
+    )
+    .await;
+    assert!(matches!(result, Err(Error::Identity)));
+    assert_eq!(
+        secrets.get(CREDENTIAL).await.unwrap().unwrap(),
+        b"marker-environment-secret"
+    );
+    relay.done().await;
+}
+
+#[tokio::test]
 async fn signed_activity_preferences_and_held_webhook_wake_match_relay_contract() {
     let (cloud, _, relay, _, _) = cloud().await;
     assert!(
