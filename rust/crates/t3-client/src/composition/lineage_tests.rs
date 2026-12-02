@@ -466,7 +466,13 @@ fn a_definite_initial_message_refusal_releases_only_the_unused_fork() {
         let outcome = f.pool.run_until(result).expect("result");
         f.pool.run_until_stalled();
         let calls = f.server.calls(WRITE);
-        assert!(matches!(outcome, Err(ClientError::DeliveryUnknown)));
+        if uncertain {
+            assert!(matches!(outcome, Err(ClientError::DeliveryUnknown)));
+        } else {
+            assert!(
+                matches!(outcome, Err(ClientError::Rejected {message, ..}) if message == "refused")
+            );
+        }
         assert_eq!(calls.len(), 3);
         assert_eq!(calls[2]["threadId"], target.0);
         assert_eq!(calls[2]["type"], "thread.delete");
@@ -534,7 +540,7 @@ fn a_mode_acknowledgement_cannot_open_or_seed_a_reparented_child() {
         mode.send(Ok(json!({"sequence":3}))).expect("mode applied");
         assert!(matches!(
             f.pool.run_until(result),
-            Ok(Err(ClientError::DeliveryUnknown))
+            Ok(Err(ClientError::SessionChanged))
         ));
         f.pool.run_until_stalled();
         assert_eq!(f.server.calls(WRITE)[2]["onlyIfUnused"], true);
@@ -567,7 +573,9 @@ fn a_fork_missing_from_the_shell_times_out_without_sending_the_prompt() {
     f.pool.run_until_stalled();
     assert!(matches!(
         result.now_or_never(),
-        Some(Ok(Err(ClientError::DeliveryUnknown)))
+        Some(Ok(Err(ClientError::Unsupported(
+            "The side chat was created, but it did not reach this client."
+        ))))
     ));
     let calls = f.server.calls(WRITE);
     assert_eq!(calls.len(), 2);
@@ -686,91 +694,142 @@ fn delegated_threads_cannot_start_side_chats() {
     );
 }
 
-#[test]
-fn leaving_or_disconnecting_during_each_start_write_never_offers_a_second_fork() {
-    for phase in 0..3 {
-        for disconnect in [false, true] {
-            let mut f = Fixture::new();
-            let drafts = f.client.composer_drafts();
-            let draft = drafts.thread_draft_key(&f.parent.key);
-            drafts
-                .update(|doc| {
-                    doc["draftsByThreadKey"][&draft]["runtimeMode"] = json!("approval-required");
-                    Ok(())
-                })
-                .expect("composer mode");
-            let selected = Rc::new(RefCell::new(Some(f.parent.key.clone())));
-            let active = selected.clone();
-            for n in 0..phase {
-                f.server.reply(WRITE, Ok(json!({"sequence": n+1})));
-            }
-            let ack = f.server.defer_reply(WRITE);
-            let client = f.client.clone();
-            let parent = f.parent.clone();
-            let (done, result) = oneshot::channel();
-            f.pool
-                .spawner()
-                .spawn_local(async move {
-                    done.send(
-                        parent
-                            .start_side_chat(&client, || active.borrow().clone(), "one prompt")
-                            .await,
-                    )
-                    .expect("receiver");
-                })
-                .expect("spawn");
-            f.pool.run_until_stalled();
-            let target = ThreadId(
-                f.server.calls(WRITE)[0]["targetThreadId"]
-                    .as_str()
-                    .expect("fork")
-                    .into(),
-            );
-            f.edit_shell(|s| {
-                let mut row = s.threads[1].clone();
-                row.id = target.clone();
-                s.threads.push(row);
-            });
-            f.pool.run_until_stalled();
-            let writes = f.server.calls(WRITE);
-            assert_eq!(writes.len(), phase + 1);
-            assert_eq!(
-                writes[phase]["type"],
-                ["thread.fork", "thread.runtime-mode.set", "message.dispatch"][phase]
-            );
-            if phase > 0 {
-                assert_eq!(writes[1]["runtimeMode"], "approval-required");
-            }
-            if disconnect {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StartOutcome {
+    NotSent,
+    Rejected,
+    Unknown,
+    AcknowledgedAfterSwitch,
+    DisconnectedInFlight,
+}
+
+fn check_start_write(step: usize, outcome: StartOutcome) {
+    use StartOutcome::*;
+    const COMMANDS: [&str; 3] = ["thread.fork", "thread.runtime-mode.set", "message.dispatch"];
+    let mut f = Fixture::new();
+    let drafts = f.client.composer_drafts();
+    let thread = drafts.thread_draft_key(&f.parent.key);
+    drafts
+        .update(|doc| {
+            doc["draftsByThreadKey"][&thread]["runtimeMode"] = json!("approval-required");
+            Ok(())
+        })
+        .expect("thread mode");
+    let selected = Rc::new(RefCell::new(Some(f.parent.key.clone())));
+    let mut ack = None;
+    for i in 0..=step {
+        if i == step && outcome == NotSent {
+            // Close the endpoint before this write can reach the transport.
+            if i == 0 {
                 f.server.disconnect_sockets();
-                drop(ack);
-            } else {
-                *selected.borrow_mut() = Some(key("other"));
-                ack.send(Ok(json!({"sequence":9}))).expect("reply");
-            }
-            assert!(matches!(
-                f.pool.run_until(result),
-                Ok(Err(ClientError::DeliveryUnknown))
-            ));
-            f.pool.run_until_stalled();
-            if disconnect {
-                f.pool
-                    .run_until(f.client.reconnect(&f.parent.key.environment))
-                    .expect("replacement session");
                 f.pool.run_until_stalled();
-                assert_eq!(
-                    f.server.calls(WRITE).len(),
-                    phase + 1,
-                    "no replay or cleanup on replacement"
-                );
-            } else {
-                let calls = f.server.calls(WRITE);
-                assert_eq!(calls.len(), phase + 2);
-                let delete = calls.last().expect("compensating delete");
-                assert_eq!(delete["type"], "thread.delete");
-                assert_eq!(delete["threadId"], target.0);
-                assert_eq!(delete["onlyIfUnused"], true);
             }
+        } else if i + 1 == step && outcome == NotSent {
+            f.server
+                .reply_then_disconnect(WRITE, json!({"sequence":i+1}));
+        } else if i < step {
+            f.server.reply(WRITE, Ok(json!({"sequence":i+1})));
+        } else {
+            ack = Some(f.server.defer_reply(WRITE));
+        }
+    }
+    let active = selected.clone();
+    let parent = f.parent.clone();
+    let client = f.client.clone();
+    let (done, recv) = oneshot::channel();
+    f.pool
+        .spawner()
+        .spawn_local(async move {
+            let result = parent
+                .start_side_chat(&client, || active.borrow().clone(), "one prompt")
+                .await;
+            done.send(result).expect("receiver");
+        })
+        .expect("spawn");
+    f.pool.run_until_stalled();
+    let fork = f.server.calls(WRITE);
+    let target = fork
+        .first()
+        .map(|c| ThreadId(c["targetThreadId"].as_str().expect("target").into()));
+    if let Some(target) = &target {
+        f.edit_shell(|s| {
+            let mut row = s.threads[1].clone();
+            row.id = target.clone();
+            s.threads.push(row);
+        });
+        f.pool.run_until_stalled();
+    }
+    if let Some(ack) = ack {
+        assert_eq!(f.server.calls(WRITE)[step]["type"], COMMANDS[step]);
+        match outcome {
+            AcknowledgedAfterSwitch => {
+                *selected.borrow_mut() = Some(key("other"));
+                ack.send(Ok(json!({"sequence":9}))).expect("ack");
+            }
+            Rejected => ack.send(Err(json!({"_tag":"OrchestrationV2DispatchCommandError","message":"refused","commandId":"cmd","commandType":COMMANDS[step]}))).expect("refusal"),
+            Unknown => ack.send(Ok(json!({"sequence":"unreadable"}))).expect("lost ack"),
+            DisconnectedInFlight => f.server.disconnect_sockets(),
+            NotSent => unreachable!(),
+        }
+    }
+    let result = f.pool.run_until(recv).expect("result");
+    let expected = match outcome {
+        NotSent => matches!(result, Err(ClientError::SessionChanged)),
+        Rejected => {
+            matches!(&result, Err(ClientError::Rejected {message, ..}) if message == "refused")
+        }
+        Unknown | DisconnectedInFlight if step == 1 => matches!(
+            result,
+            Err(ClientError::Unsupported(
+                "Could not set the side chat's permission mode."
+            ))
+        ),
+        Unknown | DisconnectedInFlight => matches!(result, Err(ClientError::DeliveryUnknown)),
+        AcknowledgedAfterSwitch if step == 2 => result.as_ref().ok() == target.as_ref(),
+        AcknowledgedAfterSwitch => matches!(result, Err(ClientError::SessionChanged)),
+    };
+    assert!(expected, "{step} {outcome:?}: {result:?}");
+    f.pool.run_until_stalled();
+    if matches!(outcome, NotSent | DisconnectedInFlight) {
+        f.pool
+            .run_until(f.client.reconnect(&f.parent.key.environment))
+            .expect("replace endpoint");
+        f.pool.run_until_stalled();
+    }
+    let writes = f.server.calls(WRITE);
+    let sent = if outcome == NotSent { step } else { step + 1 };
+    for (write, command) in writes.iter().zip(&COMMANDS).take(sent) {
+        assert_eq!(write["type"], *command);
+    }
+    let discarded = match outcome {
+        NotSent | DisconnectedInFlight => false, // Cleanup cannot use a replacement session.
+        Rejected | Unknown => step > 0,
+        AcknowledgedAfterSwitch => step < 2,
+    };
+    assert_eq!(
+        writes.len(),
+        sent + usize::from(discarded),
+        "{step} {outcome:?}: {writes:?}"
+    );
+    if discarded {
+        let delete = &writes[sent];
+        assert_eq!(delete["type"], "thread.delete");
+        assert_eq!(delete["threadId"], target.expect("fork").0);
+        assert_eq!(delete["onlyIfUnused"], true);
+    }
+}
+
+#[test]
+fn start_write_outcomes_preserve_delivery_and_only_discard_an_acknowledged_fork() {
+    for step in 0..3 {
+        for outcome in [
+            StartOutcome::NotSent,
+            StartOutcome::Rejected,
+            StartOutcome::Unknown,
+            StartOutcome::AcknowledgedAfterSwitch,
+            StartOutcome::DisconnectedInFlight,
+        ] {
+            check_start_write(step, outcome);
         }
     }
 }
@@ -994,65 +1053,66 @@ fn a_changed_or_unrelated_side_turn_cannot_be_stopped() {
 }
 
 #[test]
-fn a_refused_fork_and_an_uncertain_fork_or_mode_have_different_cleanup() {
-    for phase in ["refused", "fork", "mode"] {
-        let mut f = Fixture::new();
-        if phase == "mode" {
-            f.edit_shell(|s| {
-                s.threads[0].runtime_mode =
-                    t3_contracts::provider_policy::RuntimeMode::ApprovalRequired
-            });
-            f.server.reply(WRITE, Ok(json!({"sequence":1})));
-        }
-        let reply = if phase == "refused" {
-            Err(
-                json!({"_tag":"OrchestrationV2DispatchCommandError","message":"refused","commandId":"cmd","commandType":"thread.fork"}),
+fn pending_question_answer_does_not_override_the_parent_runtime_mode() {
+    let mut f = Fixture::new();
+    let at = crate::testing::environment::NOW;
+    f.client.store().update_thread(&f.parent.key, f.parent.binding.generation(), |state| {
+        let projection = Rc::make_mut(state.projection.as_mut().expect("projection"));
+        projection.runtime_requests = serde_json::from_value(json!([{"id":"request","nodeId":"node","providerTurnId":null,"nativeRequestRef":null,
+            "kind":"user_input","status":"pending","responseCapability":{"type":"live","providerSessionId":"session"},"createdAt":at,"resolvedAt":null}])).expect("request");
+        projection.turn_items = serde_json::from_value(json!([{"type":"user_input_request","id":"item","threadId":"host","runId":null,
+            "nodeId":"node","providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,"parentItemId":null,"ordinal":0,"status":"running","title":null,
+            "startedAt":null,"completedAt":null,"updatedAt":at,"requestId":"request","questions":[{"id":"scope","header":"Scope","question":"Which scope?","options":[]}]}])).expect("question");
+        true
+    });
+    let question = f
+        .client
+        .pending_user_input(&f.parent.key)
+        .view()
+        .expect("pending input");
+    let drafts = f.client.composer_drafts();
+    let thread = drafts.thread_draft_key(&f.parent.key);
+    assert_eq!(
+        drafts.editor_draft_key(&f.parent.key),
+        question.question_draft_key
+    );
+    assert_ne!(thread, question.question_draft_key);
+    drafts
+        .update(|doc| {
+            doc["draftsByThreadKey"][&thread]["runtimeMode"] = json!("approval-required");
+            Ok(())
+        })
+        .expect("thread permission mode");
+    let parent = f.parent.clone();
+    let client = f.client.clone();
+    let (done, recv) = oneshot::channel();
+    f.pool
+        .spawner()
+        .spawn_local(async move {
+            done.send(
+                parent
+                    .start_side_chat(&client, || Some(parent.key.clone()), "hello")
+                    .await,
             )
-        } else {
-            Ok(json!({"sequence":"unreadable"}))
-        };
-        f.server.reply(WRITE, reply);
-        let client = f.client.clone();
-        let parent = f.parent.clone();
-        let (done, result) = oneshot::channel();
-        f.pool
-            .spawner()
-            .spawn_local(async move {
-                done.send(
-                    parent
-                        .start_side_chat(&client, || Some(parent.key.clone()), "hello")
-                        .await,
-                )
-                .expect("receiver");
-            })
-            .expect("spawn");
-        f.pool.run_until_stalled();
-        let target = f.server.calls(WRITE)[0]["targetThreadId"]
-            .as_str()
-            .expect("fork id")
-            .to_owned();
-        if phase == "mode" {
-            f.edit_shell(|s| {
-                let mut row = s.threads[1].clone();
-                row.id = ThreadId(target.clone());
-                s.threads.push(row);
-            });
-        }
-        let result = f.pool.run_until(result).expect("result");
-        f.pool.run_until_stalled();
-        let calls = f.server.calls(WRITE);
-        if phase == "refused" {
-            assert!(matches!(result, Err(ClientError::Rejected { .. })));
-            assert_eq!(calls.len(), 1);
-        } else {
-            assert!(matches!(result, Err(ClientError::DeliveryUnknown)));
-            if phase == "mode" {
-                assert_eq!(calls[1]["type"], "thread.runtime-mode.set");
-            }
-            let cleanup = calls.last().expect("discard");
-            assert_eq!(cleanup["threadId"], target);
-            assert_eq!(cleanup["onlyIfUnused"], true);
-            assert!(calls.iter().all(|c| c["type"] != "message.dispatch"));
-        }
-    }
+            .expect("receiver");
+        })
+        .expect("spawn");
+    f.pool.run_until_stalled();
+    let target = f.server.calls(WRITE)[0]["targetThreadId"]
+        .as_str()
+        .expect("fork")
+        .to_owned();
+    f.edit_shell(|s| {
+        let mut child = s.threads[1].clone();
+        child.id = ThreadId(target.clone());
+        s.threads.push(child);
+    });
+    assert_eq!(
+        f.pool.run_until(recv).expect("result").expect("started").0,
+        target
+    );
+    let calls = f.server.calls(WRITE);
+    assert_eq!(calls[1]["type"], "thread.runtime-mode.set");
+    assert_eq!(calls[1]["runtimeMode"], "approval-required");
+    assert_eq!(calls[2]["type"], "message.dispatch");
 }

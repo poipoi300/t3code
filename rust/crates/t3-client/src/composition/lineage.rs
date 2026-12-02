@@ -310,7 +310,7 @@ impl BoundThread {
             .find(|t| t.id == self.key.thread)
             .ok_or(ClientError::SessionChanged)?;
         let drafts = client.composer_drafts();
-        let draft_key = drafts.editor_draft_key(&self.key);
+        let draft_key = drafts.thread_draft_key(&self.key);
         let mode = serde_json::from_value(
             drafts.document().borrow()["draftsByThreadKey"][draft_key]["runtimeMode"].clone(),
         )
@@ -328,14 +328,8 @@ impl BoundThread {
             "sideChat": true,
             "title": "Side chat",
         });
-        let fork_result = self.dispatch(client, selected().as_ref(), fork).await;
-        let fork_result = match fork_result {
-            Err(error @ ClientError::DeliveryUnknown) => Err(error),
-            Err(error) => return Err(error),
-            Ok(()) => Ok(()),
-        };
+        self.dispatch(client, selected().as_ref(), fork).await?;
         let finish = async {
-            fork_result?;
             let wait = async {
                 loop {
                     self.binding.check(client, selected().as_ref())?;
@@ -365,7 +359,14 @@ impl BoundThread {
                     selected().as_ref(),
                     json!({"type":"thread.runtime-mode.set","threadId":target,"runtimeMode":mode}),
                 )
-                .await?;
+                .await
+                .map_err(|error| match error {
+                    // Even a lost mode acknowledgement precedes the first prompt write.
+                    ClientError::DeliveryUnknown => {
+                        ClientError::Unsupported("Could not set the side chat's permission mode.")
+                    }
+                    error => error,
+                })?;
                 self.binding.check(client, selected().as_ref())?;
                 self.side_chat(client, &target)
                     .ok_or(ClientError::SessionChanged)?;
@@ -378,10 +379,10 @@ impl BoundThread {
                     .composer_models(&child.key)
                     .seed_side_chat_model(&model)?;
             }
-            self.binding.check(client, selected().as_ref())
+            Ok(())
         }
         .await;
-        if finish.is_err() {
+        if let Err(error) = finish {
             // This UUID belongs to this fork attempt. Cleanup follows the original session,
             // even after navigation. The server atomically preserves a child that was used.
             // Like the web client, discard is best effort and is never replayed on reconnect.
@@ -399,7 +400,7 @@ impl BoundThread {
                 }
                 .boxed_local(),
             );
-            return Err(ClientError::DeliveryUnknown);
+            return Err(error);
         }
         Ok(target)
     }
