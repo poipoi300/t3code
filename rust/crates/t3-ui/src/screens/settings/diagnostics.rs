@@ -630,7 +630,11 @@ fn unquoted_executable(command: &str) -> &str {
         .next()
         .unwrap_or_default();
     if !absolute(first) {
-        return first;
+        return if first.contains(['/', '\\', '=']) {
+            ""
+        } else {
+            first
+        };
     }
     let mut can_extend_windows_path = !first.starts_with('/') || first.starts_with("//");
     let program_files_prefix = matches!(first.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
@@ -773,6 +777,10 @@ mod tests {
     fn executable_names_never_include_arguments_or_path_fragments() {
         for (command, name) in [
             ("agent /home/private/project --token fake", "agent"),
+            ("./my app/bin/agent", ""),
+            ("../secret-dir name/agent", ""),
+            ("TOKEN=abc /usr/bin/x", ""),
+            (r"..\secret-dir name\agent.exe", ""),
             ("/usr/bin/agent --token fake", "agent"),
             ("/usr/bin/node /srv/app/main.js", "node"),
             ("/usr/bin/fetch https://host.test/path", "fetch"),

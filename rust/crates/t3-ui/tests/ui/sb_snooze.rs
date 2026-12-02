@@ -354,3 +354,35 @@ fn the_inline_snooze_control_stays_visible_when_tabbed_to() {
     app.wait_for("role:menuitem[In 17 minutes]")
         .expect("snooze menu opens");
 }
+
+#[test]
+fn keyboard_focus_on_the_row_does_not_reveal_the_snooze_trigger() {
+    let _fixture = super::sh_keys::NSH_FIXTURES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut app = super::sb_actions_1::start_live_sidebar(DESKTOP);
+    let row = "role:button[Alpha thread, Project]";
+    app.press(row).expect("focus the row");
+    app.hover("role:button[Beta thread, Project]")
+        .expect("move the pointer away");
+    let trigger = app
+        .screen()
+        .id(&format!("{row} >> role:button[Snooze thread]"))
+        .expect("inline Snooze");
+    let opacity = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let observed = opacity.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let nsh_core::MountItem::ViewStyle { id, style } = item
+                && *id == trigger
+            {
+                *observed.lock().expect("observed style") = Some(style.opacity);
+            }
+        }
+    });
+    app.press_key("tab").expect("focus the trigger by keyboard");
+    assert_eq!(*opacity.lock().expect("observed style"), Some(1.0));
+    app.press_key("shift+tab")
+        .expect("return keyboard focus to the row");
+    assert_eq!(*opacity.lock().expect("observed style"), Some(0.0));
+}

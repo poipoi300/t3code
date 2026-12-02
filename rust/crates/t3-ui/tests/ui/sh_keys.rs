@@ -400,6 +400,61 @@ fn editable_focus_menu_query() {
     assert_editable_focus("menu", "label:Menu query");
 }
 
+struct RawConstructorImports {
+    statement: regex::Regex,
+    name: regex::Regex,
+}
+
+impl RawConstructorImports {
+    fn new() -> Self {
+        Self {
+            statement: regex::Regex::new(r"\buse\s+(?:nsh_base|nsh_core)\b[^;]*;")
+                .expect("NSH import pattern"),
+            name: regex::Regex::new(r"\b(input|number_input|time_field|terminal)\b(\s*::)?")
+                .expect("raw constructor name pattern"),
+        }
+    }
+
+    fn find<'a>(&'a self, source: &'a str) -> impl Iterator<Item = (usize, &'a str)> {
+        self.statement.find_iter(source).flat_map(|statement| {
+            self.name
+                .captures_iter(statement.as_str())
+                // `input::Something` names a module path.
+                .filter(|capture| capture.get(2).is_none())
+                .filter_map(move |capture| {
+                    capture
+                        .get(1)
+                        .map(|name| (statement.start(), name.as_str()))
+                })
+        })
+    }
+}
+
+#[test]
+fn editable_focus_guard_recognizes_terminal_constructor_imports() {
+    let imports = RawConstructorImports::new();
+    for (source, expected) in [
+        (
+            "use nsh_base::terminal; fn demo() { terminal(); }",
+            vec!["terminal"],
+        ),
+        (
+            "use nsh_base::{terminal as create, input}; fn demo() { create(); }",
+            vec!["terminal", "input"],
+        ),
+        ("use nsh_base::input::Input;", vec![]),
+    ] {
+        assert_eq!(
+            imports
+                .find(source)
+                .map(|(_, name)| name)
+                .collect::<Vec<_>>(),
+            expected,
+            "{source}"
+        );
+    }
+}
+
 #[test]
 fn editable_focus_raw_input_constructors_stay_at_the_focus_boundary() {
     use std::{fs, path::Path};
@@ -456,13 +511,8 @@ fn editable_focus_raw_input_constructors_stay_at_the_focus_boundary() {
             }
         }
     }
-    // An import would let a bare `input(` call skip the pattern above, so imports of the
-    // raw constructors are refused outside the focus boundary as well. (The NSH preludes
-    // don't export them, so glob imports can't reach them.)
-    let import =
-        regex::Regex::new(r"\buse\s+(?:nsh_base|nsh_core)\b[^;]*;").expect("NSH import pattern");
-    let name = regex::Regex::new(r"\b(input|number_input|time_field)\b(\s*::)?")
-        .expect("raw constructor name pattern");
+    // A bare call to an imported constructor would evade the checks above.
+    let imports = RawConstructorImports::new();
     let mut dirs = vec![root.clone()];
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(dir).expect("source directory") {
@@ -476,22 +526,15 @@ fn editable_focus_raw_input_constructors_stay_at_the_focus_boundary() {
                 continue;
             }
             let file = path.strip_prefix(&root).expect("path below src");
-            if file == Path::new("ui/input.rs") {
-                continue;
-            }
             let source = fs::read_to_string(&path).expect("read Rust source");
-            for statement in import.find_iter(&source) {
-                // `input::Something` names a module path, not the constructor.
-                let imported = name
-                    .captures_iter(statement.as_str())
-                    .find(|capture| capture.get(2).is_none());
-                if let Some(capture) = imported {
-                    let line = source[..statement.start()]
+            for (start, name) in imports.find(&source) {
+                if file != Path::new("ui/input.rs") || name == "terminal" {
+                    let line = source[..start]
                         .bytes()
                         .filter(|byte| *byte == b'\n')
                         .count()
                         + 1;
-                    violations.push(format!("{}:{line}: use {}", file.display(), &capture[1]));
+                    violations.push(format!("{}:{line}: use {name}", file.display()));
                 }
             }
         }

@@ -1050,7 +1050,7 @@ pub fn sidebar_thread_row(
                 .child(view().app_class(move || Some(class(&cn([
                     Some(if woke() { "pointer-events-auto" } else { "pointer-events-none" }),
                     Some("flex items-center self-center justify-self-end tabular-nums text-secondary-label"),
-                    (can_snooze.get() && !woke()).then_some("group-any-hover/sidebar-row:absolute group-any-hover/sidebar-row:right-0 group-any-hover/sidebar-row:opacity-0 group-focus-visible/sidebar-row:absolute group-focus-visible/sidebar-row:right-0 group-focus-visible/sidebar-row:opacity-0"),
+                    (can_snooze.get() && !woke()).then_some("group-any-hover/sidebar-row:absolute group-any-hover/sidebar-row:right-0 group-any-hover/sidebar-row:opacity-0"),
                 ]))))
                     .child(dynamic(move || presented.get().and_then(|p| p.top).map(|top| {
                         if top.icon == TopStatusIcon::Woke { return woke_button(false).into_element(); }
