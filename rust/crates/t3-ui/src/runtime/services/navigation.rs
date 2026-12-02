@@ -252,21 +252,52 @@ impl<P: Platform + Clone + 'static> ui_project::AddProjectClient for AddProjectB
         }
         .boxed_local()
     }
-    fn pick_folder(
+    fn submit_for_palette(
         &self,
         revision: u64,
-    ) -> LocalBoxFuture<'static, Result<Option<ui_new::Destination>, Text>> {
+    ) -> LocalBoxFuture<'static, Result<Option<ui_new::Destination>, ui_project::SubmitFailure>>
+    {
         let session = self.0.clone();
         async move {
             session
-                .pick_folder(revision)
+                .submit_for_palette(revision)
                 .await
                 .map(|value| value.map(destination))
-                .map_err(project_error)
+                .map_err(palette_failure)
+        }
+        .boxed_local()
+    }
+    fn submit_picked_folder(
+        &self,
+        revision: u64,
+        path: String,
+    ) -> LocalBoxFuture<'static, Result<Option<ui_new::Destination>, ui_project::SubmitFailure>>
+    {
+        let session = self.0.clone();
+        async move {
+            session
+                .submit_picked_folder(revision, path)
+                .await
+                .map(|value| value.map(destination))
+                .map_err(palette_failure)
         }
         .boxed_local()
     }
 }
+fn palette_failure(failure: client_project::SubmitFailure) -> ui_project::SubmitFailure {
+    if matches!(failure.error, t3_client::ClientError::Cancelled) {
+        return ui_project::SubmitFailure::Cancelled;
+    }
+    let message = project_error(failure.error);
+    failure.title.map_or_else(
+        || ui_project::SubmitFailure::Inline(message.clone()),
+        |title| ui_project::SubmitFailure::Toast {
+            title: Text::client_key(title),
+            message: message.clone(),
+        },
+    )
+}
+
 struct IgnoredBinding<P: Platform + Clone + 'static>(client_ignored::IgnoredFilesSession<P>);
 pub fn ignored_files_client<P: Platform + Clone + 'static>(
     session: client_ignored::IgnoredFilesSession<P>,
@@ -309,7 +340,11 @@ impl<P: Platform + Clone + 'static> ui_project::IgnoredFilesClient for IgnoredBi
                         .iter()
                         .map(|choice| ui_project::IgnoredFileChoice {
                             file: choice.file.clone(),
-                            size_label: if choice.too_large {
+                            size_label: if choice.invalid_path {
+                                Text::client_key(
+                                    t3_client::workspace::ignored_files::INVALID_COPY_PATH,
+                                )
+                            } else if choice.too_large {
                                 Text::client_key("Over 1 MB")
                             } else {
                                 Text::content(choice.size.clone())
@@ -317,6 +352,7 @@ impl<P: Platform + Clone + 'static> ui_project::IgnoredFilesClient for IgnoredBi
                             selected: choice.selected,
                             disabled: choice.disabled,
                             too_large: choice.too_large,
+                            invalid_path: choice.invalid_path,
                         })
                         .collect(),
                 })

@@ -31,6 +31,9 @@ use crate::{
 type DraftOptions = Rc<dyn Fn(&ProjectKey) -> Option<(ProjectClonePhase, ToastOptions)>>;
 
 #[derive(Clone)]
+pub(super) struct CloneToastSilencer(pub Rc<dyn Fn(&ProjectKey)>);
+
+#[derive(Clone)]
 pub(super) struct DraftCloneProgress {
     revision: Signal<u64>,
     options: DraftOptions,
@@ -182,6 +185,13 @@ pub(crate) fn mount<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) {
             Some((clone.phase.clone(), coordinator.options(key, &clone)))
         }),
     });
+    let current = Rc::downgrade(&coordinator);
+    provide_context(CloneToastSilencer(Rc::new(move |key| {
+        if let Some(coordinator) = current.upgrade() {
+            coordinator.lifecycle.borrow_mut().silence(key.clone());
+            coordinator.update_route(&coordinator.nav.top());
+        }
+    })));
     let refresh = coordinator.clone();
     effect(move || {
         let route = refresh.nav.top();
@@ -300,12 +310,11 @@ impl<P: Platform + Clone + 'static> Coordinator<P> {
                 Change::Upsert(key, clone) => {
                     let options = self.options(&key, &clone);
                     let mut toasts = self.toasts.borrow_mut();
-                    if let Some(id) = toasts.get(&key).copied()
-                        && self.manager.update(id, options.clone())
-                    {
-                        continue;
+                    if let Some(id) = toasts.get(&key).copied() {
+                        self.manager.update(id, options);
+                    } else {
+                        toasts.insert(key, self.manager.add(options));
                     }
-                    toasts.insert(key, self.manager.add(options));
                 }
                 Change::Close(key) => self.close(&key),
                 Change::KeepUntilExpiry(key) => {

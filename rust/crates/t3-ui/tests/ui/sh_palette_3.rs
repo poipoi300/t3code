@@ -327,7 +327,19 @@ fn ParityWorkspace() -> impl IntoElement {
         "orchestration:read",
         "orchestration:operate",
         "filesystem:read",
+        "source-control:write",
     ]);
+    server.register("projectClone.start", t3_client::testing::CallKind::Unary);
+    server.reply(
+        "projectClone.start",
+        Err(json!({
+            "_tag":"OrchestrationDispatchCommandError", "message":"Destination is not empty."
+        })),
+    );
+    server.register("projects.mutate", t3_client::testing::CallKind::Unary);
+    server.reply("projects.mutate", Err(json!({
+        "_tag":"ProjectMutationError", "commandId":"fixture", "message":"Fixture folder was declined."
+    })));
     server.set_shell(shell(&[
         ("thread", "First parity thread"),
         ("second", "Second parity thread"),
@@ -383,6 +395,15 @@ fn ParityWorkspace() -> impl IntoElement {
     let probe = stored(None);
     let app = app_tree(runtime, Route::Thread(key.clone()), move || {
         provide_client_services(&client);
+        let primary = client.clone();
+        on_key_with(
+            "shift+f4",
+            KeyOptions {
+                when: When::Always,
+                ..Default::default()
+            },
+            move |_| primary.supply_test_primary_route(&EnvironmentId("remote".into())),
+        );
         let panel = workspace_panel_host().panel(key);
         let nav = navigator();
         let status = computed(move || {
@@ -600,8 +621,31 @@ fn CloneWorkspace() -> impl IntoElement {
     let source = FakeEnvironment::at_origin("source", "https://127.0.0.1", spawner.clone());
     source.set_label("Source");
     source.edit_config(|config| {
-        config["environment"]["capabilities"]["ignoredFileListing"] = json!(false)
+        config["environment"]["capabilities"]["ignoredFileListing"] = json!(true)
     });
+    source.register(
+        "projects.listIgnoredFiles",
+        t3_client::testing::CallKind::Unary,
+    );
+    source.reply(
+        "projects.listIgnoredFiles",
+        Ok(json!({
+            "files":[
+                {"path":".env","byteLength":5},
+                {"path":"private.txt","byteLength":5},
+                {"path":"large.txt","byteLength":1048577},
+                {"path":"../../x/.env","byteLength":5}
+            ],
+            "truncated":false
+        })),
+    );
+    source.register("projects.readFile", t3_client::testing::CallKind::Unary);
+    source.reply(
+        "projects.readFile",
+        Ok(json!({
+            "relativePath":".env","contents":"VALUE=local","byteLength":11,"truncated":false
+        })),
+    );
     source.set_permissions(&["orchestration:read", "filesystem:read"]);
     let target = FakeEnvironment::at_origin("target", "https://localhost", spawner.clone());
     target.set_label("Destination");
@@ -609,15 +653,24 @@ fn CloneWorkspace() -> impl IntoElement {
         "subscribeProjectClones",
         t3_client::testing::CallKind::Stream,
     );
+    target.register("projectClone.start", t3_client::testing::CallKind::Unary);
+    target.register("projects.writeFile", t3_client::testing::CallKind::Unary);
+    let reply = stored(std::cell::RefCell::new(Some(
+        target.defer_reply("projectClone.start"),
+    )));
     target.set_permissions(&[
         "orchestration:read",
         "orchestration:operate",
         "source-control:write",
+        "filesystem:write",
     ]);
     let offline = FakeEnvironment::at_origin("read-only", "https://127.0.0.2", spawner.clone());
     offline.set_label("Read only");
     offline.set_permissions(&["orchestration:read"]);
-    target.set_shell(json!({"schemaVersion":1,"snapshotSequence":1,"threads":[],"archivedThreads":[],"projects":[]}));
+    let mut target_shell = shell(&[]);
+    target_shell["projects"][0]["id"] = json!("reused");
+    target_shell["projects"][0]["workspaceRoot"] = json!("/projects/repo");
+    target.set_shell(target_shell);
     offline.set_shell(json!({"schemaVersion":1,"snapshotSequence":1,"threads":[],"archivedThreads":[],"projects":[]}));
     let mut projects = shell(&[("thread", "Source thread")]);
     projects["projects"][0]["repositoryIdentity"] = json!({
@@ -638,7 +691,46 @@ fn CloneWorkspace() -> impl IntoElement {
         "stage":"receiving","percent":40,"detail":"1 MiB/s","error":null,
         "startedAt":"2026-01-01T00:00:00.000Z","endedAt":null,"sequence":1
     });
+    let requested = target.clone();
+    let requested_stream = stream.clone();
+    let requested_template = clone.clone();
+    let requested_frame_sent = signal(false);
+    on_key_with(
+        "f5",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| {
+            let calls = requested.calls("projectClone.start");
+            let first = calls.first().expect("fixture saw a clone request");
+            let mut frame = requested_template.clone();
+            frame["projectId"] = first["projectId"].clone();
+            frame["destinationPath"] = json!("/projects/repo");
+            requested_stream
+                .unbounded_send(json!([frame]))
+                .expect("publish before start reply");
+            requested_frame_sent.set(true);
+        },
+    );
+    on_key_with(
+        "shift+f5",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| {
+            let sender = reply.with(|slot| slot.borrow_mut().take().expect("reply once"));
+            sender
+                .send(Ok(json!({
+                    "projectId":"reused","cwd":"/projects/repo",
+                    "repository":null,"remoteUrl":"https://localhost/team/repo.git"
+                })))
+                .expect("acknowledge clone");
+        },
+    );
     let progress = clone.clone();
+    let percent = signal(39_u8);
     let advance = stream.clone();
     on_key_with(
         "f6",
@@ -647,8 +739,11 @@ fn CloneWorkspace() -> impl IntoElement {
             ..Default::default()
         },
         move |_| {
+            percent.update(|percent| *percent += 1);
+            let mut progress = progress.clone();
+            progress["percent"] = json!(percent.get_untracked());
             advance
-                .unbounded_send(json!([progress.clone()]))
+                .unbounded_send(json!([progress]))
                 .expect("clone feed");
         },
     );
@@ -759,7 +854,9 @@ fn CloneWorkspace() -> impl IntoElement {
         },
     );
     view().w_full().h_full().child(app).child(text(move || {
-        if ready.get() {
+        if requested_frame_sent.get() {
+            "Transfer running frame sent"
+        } else if ready.get() {
             "Transfer target ready"
         } else {
             ""
@@ -826,6 +923,14 @@ fn machine_dialog_offers_only_reachable_targets_and_refuses_a_disconnected_selec
             .matches("label:Machine to add the project to")
             .expect("machine selector")
     );
+    app.wait_for("Copy ignored files")
+        .expect("mount ignored files");
+    app.wait_for("private.txt").expect("normal ignored file");
+    app.wait_for("large.txt").expect("oversized ignored file");
+    app.wait_for("../../x/.env: Path must be relative to the project.")
+        .expect("invalid ignored path has a reason");
+    app.wait_for("+ 1 file")
+        .expect("only a confined env file is selected by default");
     app.press("role:button[SSH]")
         .expect("change clone protocol");
     app.wait_for("git@localhost:team/repo.git")
@@ -838,5 +943,133 @@ fn machine_dialog_offers_only_reachable_targets_and_refuses_a_disconnected_selec
         !app.screen()
             .matches("id:add-project-to-machine-dialog")
             .expect("dialog selector")
+    );
+}
+
+#[test]
+fn palette_clone_rpc_failure_uses_a_toast() {
+    let _fixture = ADD_PROJECT_PALETTE_FIXTURE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut app = start_parity_workspace(DESKTOP);
+    app.press_key("mod+k").expect("open palette");
+    app.type_text("role:combobox[Command palette]", ">add project")
+        .expect("find action");
+    app.press("role:option[Add project]")
+        .expect("enter source selection");
+    app.press("role:button[Git URL]").expect("select Git URL");
+    app.type_text("label:Command palette", "https://localhost/team/repo.git")
+        .unwrap();
+    app.press_key("enter").expect("confirm repository");
+    app.wait_for("Repository").expect("destination step");
+    app.press_key("mod+enter").expect("submit a rejected clone");
+    app.wait_for("Clone failed").expect("failure toast title");
+    app.wait_for("Destination is not empty.")
+        .expect("failure toast description");
+}
+
+#[test]
+fn palette_uses_the_native_folder_picker_only_for_the_local_environment() {
+    let _fixture = ADD_PROJECT_PALETTE_FIXTURE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut app = start_parity_workspace(DESKTOP);
+    app.on_pick_paths(Vec::new())
+        .expect("fake a cancelled native chooser");
+    for local in [false, true] {
+        if local {
+            app.press_key("shift+f4")
+                .expect("register the primary local route");
+        }
+        app.press_key("mod+k").expect("open palette");
+        app.type_text("role:combobox[Command palette]", ">add project")
+            .expect("find action");
+        app.press("role:option[Add project]")
+            .expect("enter source selection");
+        app.press("role:button[Local folder]")
+            .expect("enter folder browsing");
+        app.wait_for("role:button[Add]")
+            .expect("folder submission visible");
+        if local {
+            app.press("role:button[Open in Files]")
+                .expect("request the fake native folder picker");
+            assert!(matches!(
+                app.screen().file_requests(),
+                [nsh_core::file_dialog::FileRequest::OpenDialog(dialog)]
+                    if dialog.picks_folders() && !dialog.picks_files() && !dialog.multiple
+            ));
+            app.wait_for("role:button[Add]")
+                .expect("cancelling keeps the palette open");
+            app.on_pick_paths(vec!["/tmp/s04-local-folder".into()])
+                .unwrap();
+            app.press("role:button[Open in Files]")
+                .expect("confirm the fake native folder");
+            app.wait_for("Failed to add project")
+                .expect("picked folder submitted");
+            app.wait_for("Fixture folder was declined.")
+                .expect("server returned its typed error");
+        } else {
+            assert!(!app.screen().matches("role:button[Open in Files]").unwrap());
+        }
+        app.press_key("escape").expect("close palette");
+        app.wait_for_gone("label:Command palette", std::time::Duration::from_secs(5))
+            .unwrap();
+    }
+}
+
+#[test]
+fn cross_machine_clone_silences_progress_before_start_reply_and_reports_interrupted_copy() {
+    let _fixture = ADD_PROJECT_PALETTE_FIXTURE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut app = start_clone_workspace();
+    app.wait_for("Transfer target ready").unwrap();
+    app.press_key("f4").unwrap();
+    app.wait_for("+ 1 file").expect("select the env file");
+    app.press("role:button[Clone to Destination]")
+        .expect("start clone");
+    app.wait_for("Starting…").expect("wait for clone reply");
+    app.press_key("f5")
+        .expect("publish progress before the start reply");
+    app.wait_for("Transfer running frame sent")
+        .expect("progress frame emitted");
+    assert!(
+        !app.screen().shows("Cloning repo"),
+        "the requested project is already silenced"
+    );
+    app.press_key("shift+f5").expect("acknowledge clone start");
+    app.wait_for_gone(
+        "id:add-project-to-machine-dialog",
+        std::time::Duration::from_secs(5),
+    )
+    .unwrap();
+    app.wait_for("Copying files")
+        .expect("copy is pending in the destination draft");
+    app.press_key("f8")
+        .expect("disconnect the copy destination before Done");
+    app.wait_for("Could not copy 1 file to Destination")
+        .expect("copy failed explicitly");
+    app.wait_for(".env: Connection or selection changed. Review and try again.")
+        .expect("pending file was reported");
+}
+
+#[test]
+fn dismissed_clone_progress_stays_closed_when_the_percentage_changes() {
+    let _fixture = ADD_PROJECT_PALETTE_FIXTURE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut app = start_clone_workspace();
+    app.press_key("f6").unwrap();
+    app.wait_for("Cloning background")
+        .expect("initial progress");
+    app.press("role:button[Dismiss notification]")
+        .expect("dismiss clone progress");
+    app.wait_for_gone("Cloning background", std::time::Duration::from_secs(5))
+        .unwrap();
+    app.press_key("f6")
+        .expect("publish another progress update");
+    assert!(
+        !app.screen().shows("Cloning background"),
+        "manual dismissal survives later progress"
     );
 }

@@ -116,6 +116,7 @@ pub(crate) fn provide<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) 
             let updates = machine.changes();
             let ignored = machine.ignored();
             let start = machine.clone();
+            let silencer = use_context::<super::project_clone_toasts::CloneToastSilencer>();
             let open = machine.clone();
             let exists = machine.clone();
             Ok(Transfer {
@@ -126,7 +127,17 @@ pub(crate) fn provide<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) 
                 changes: updates,
                 start: Rc::new(move |target, remote, path| {
                     let machine = start.clone();
-                    async move { machine.start(target, remote, path).await }.boxed_local()
+                    let silencer = silencer.clone();
+                    async move {
+                        machine
+                            .start_with_silencer(target, remote, path, |key| {
+                                if let Some(silencer) = &silencer {
+                                    (silencer.0)(key);
+                                }
+                            })
+                            .await
+                    }
+                    .boxed_local()
                 }),
                 open: Rc::new(move |key, draft| {
                     let open = open.clone();

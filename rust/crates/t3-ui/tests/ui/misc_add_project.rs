@@ -54,10 +54,6 @@ impl AddProjectClient for RejectedProject {
         self.calls.update(|calls| *calls += 1);
         futures::future::ready(Err("Could not create the project".into())).boxed_local()
     }
-    fn pick_folder(&self, _: u64) -> LocalBoxFuture<'static, Result<Option<Destination>, Text>> {
-        self.calls.update(|calls| *calls += 1);
-        futures::future::ready(Ok(None)).boxed_local()
-    }
 }
 
 #[derive(Clone, PartialEq, Props)]
@@ -232,9 +228,6 @@ impl AddProjectClient for CompletionFlow {
     fn select_item(&self, _: &str) -> LocalBoxFuture<'static, Result<Option<Destination>, Text>> {
         futures::future::ready(Err(Text::content("Unused operation"))).boxed_local()
     }
-    fn pick_folder(&self, _: u64) -> LocalBoxFuture<'static, Result<Option<Destination>, Text>> {
-        futures::future::ready(Err(Text::content("Unused operation"))).boxed_local()
-    }
     fn submit(&self, _: u64) -> LocalBoxFuture<'static, Result<Option<Destination>, Text>> {
         if self.finish {
             self.done.unbounded_send(()).expect("completion listener");
@@ -354,12 +347,6 @@ impl AddProjectClient for DeferredProject {
     }
     fn back(&self) -> Result<(), Text> {
         self.base.back()
-    }
-    fn pick_folder(
-        &self,
-        revision: u64,
-    ) -> LocalBoxFuture<'static, Result<Option<Destination>, Text>> {
-        self.base.pick_folder(revision)
     }
     fn submit(&self, _: u64) -> LocalBoxFuture<'static, Result<Option<Destination>, Text>> {
         let (reply, result) = futures::channel::oneshot::channel();

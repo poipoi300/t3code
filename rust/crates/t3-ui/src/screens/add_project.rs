@@ -12,6 +12,7 @@ use crate::theme::{cn, palette, tw};
 use crate::ui::button::{ButtonContent, ButtonSize, ButtonVariant, button};
 use crate::ui::dialog::{PopupOptions, dialog, dialog_popup};
 use crate::ui::icon::{Icon, icon};
+use crate::ui::toast::{ToastOptions, Variant, stacked_thread_toast, toast_manager};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct IgnoredFileChoice {
@@ -20,6 +21,7 @@ pub struct IgnoredFileChoice {
     pub selected: bool,
     pub disabled: bool,
     pub too_large: bool,
+    pub invalid_path: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -68,10 +70,10 @@ pub(super) fn ignored_files_with_state(
     view().app_class(tw("flex flex-col gap-1.5"))
         .child(view().app_class(tw("flex items-center gap-2"))
             .child(text(t("Copy ignored files")).app_class(tw("flex-1")))
-            .child(text(move || current.get().filter(|value| value.files.iter().any(|file| !file.too_large))
+            .child(text(move || current.get().filter(|value| value.files.iter().any(|file| !file.too_large && !file.invalid_path))
                 .map_or_else(String::new, |value| value.selected_summary.clone()))
                 .app_class(tw("text-muted-foreground text-xs")))
-            .child(dynamic(move || current.get().filter(|value| value.files.iter().any(|file| !file.too_large)).map(|value| {
+            .child(dynamic(move || current.get().filter(|value| value.files.iter().any(|file| !file.too_large && !file.invalid_path)).map(|value| {
                 button(ButtonContent::Label(if value.all_shown_selected { t("None") } else { t("All") }),
                     ButtonVariant::Ghost, ButtonSize::Xs, || false, move || {
                         if let Err(message) = client.get().toggle_shown() { error.set(Some(message)); }
@@ -121,8 +123,12 @@ pub(super) fn ignored_files_with_state(
                                 if current.get_untracked().is_some_and(|value| value.files.iter().any(|file| file.file.path.0 == path && !file.disabled))
                                     && let Err(message) = client.get().toggle_file(&path, *checked) { error.set(Some(message)); }
                             }))
-                        .child(text(choice.file.path.0.clone()).app_class(tw("min-w-0 flex-1 truncate font-mono text-xs")))
-                        .child(text(choice.size_label.resolve()).app_class(tw("shrink-0 text-muted-foreground text-xs tabular-nums"))));
+                        .child(text(if choice.invalid_path {
+                            format!("{}: {}", choice.file.path.0, choice.size_label.resolve())
+                        } else {
+                            choice.file.path.0.clone()
+                        }).app_class(tw("min-w-0 flex-1 truncate font-mono text-xs")))
+                        .children((!choice.invalid_path).then(|| text(choice.size_label.resolve()).app_class(tw("shrink-0 text-muted-foreground text-xs tabular-nums")))));
                 }
                 rows
             }))
@@ -214,6 +220,14 @@ pub struct PublishingView {
     pub publishes: bool,
     pub can_change: bool,
 }
+pub enum SubmitFailure {
+    Inline(Text),
+    Toast { title: Text, message: Text },
+    Cancelled,
+}
+
+type ProjectSubmission = LocalBoxFuture<'static, Result<Option<Destination>, SubmitFailure>>;
+
 pub trait AddProjectClient {
     /// Emits current state first; dropping the stream releases this flow's demand.
     fn watch(&self) -> LocalBoxStream<'static, Rc<AddProjectView>>;
@@ -236,10 +250,15 @@ pub trait AddProjectClient {
     fn select_item(&self, id: &str) -> LocalBoxFuture<'static, Result<Option<Destination>, Text>>;
     fn back(&self) -> Result<(), Text>;
     fn submit(&self, revision: u64) -> LocalBoxFuture<'static, Result<Option<Destination>, Text>>;
-    fn pick_folder(
-        &self,
-        revision: u64,
-    ) -> LocalBoxFuture<'static, Result<Option<Destination>, Text>>;
+    fn submit_for_palette(&self, revision: u64) -> ProjectSubmission {
+        use futures::FutureExt;
+        self.submit(revision)
+            .map(|result| result.map_err(SubmitFailure::Inline))
+            .boxed_local()
+    }
+    fn submit_picked_folder(&self, _revision: u64, _path: String) -> ProjectSubmission {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 #[derive(Clone)]
@@ -427,6 +446,7 @@ pub(super) fn add_project_content(
         }
     });
     let client = stored(client);
+    let is_palette = return_to_palette.is_some();
     let busy = signal(false);
     let error = signal(None::<Text>);
     let nav = navigator();
@@ -439,6 +459,7 @@ pub(super) fn add_project_content(
         }
     });
     let dismiss = close.clone();
+    let submission_mounted = mounted.clone();
     let complete = Rc::new(move |result: Result<Option<Destination>, Text>| {
         if !mounted.get() {
             if let Err(message) = result {
@@ -463,8 +484,33 @@ pub(super) fn add_project_content(
             Err(message) => error.set(Some(message)),
         }
     });
-    let submit = {
+    let finish_submission = {
         let complete = complete.clone();
+        let mounted = submission_mounted.clone();
+        Rc::new(move |result| match result {
+            Ok(destination) => complete(Ok(destination)),
+            Err(SubmitFailure::Inline(message)) => complete(Err(message)),
+            Err(SubmitFailure::Cancelled) => {
+                if mounted.get() {
+                    busy.set(false);
+                }
+            }
+            Err(SubmitFailure::Toast { title, message }) => {
+                if mounted.get() {
+                    busy.set(false);
+                }
+                toast_manager().add(stacked_thread_toast(ToastOptions {
+                    variant: Variant::Error,
+                    title,
+                    description: Some(message),
+                    ..Default::default()
+                }));
+            }
+        })
+    };
+    let submit = {
+        use futures::FutureExt;
+        let finish = finish_submission.clone();
         Rc::new(move || {
             let Some(value) = current.get_untracked() else {
                 return;
@@ -474,15 +520,23 @@ pub(super) fn add_project_content(
             }
             busy.set(true);
             error.set(None);
-            let operation = client.get().submit(value.revision);
-            let complete = complete.clone();
+            let operation = if is_palette {
+                client.get().submit_for_palette(value.revision)
+            } else {
+                client
+                    .get()
+                    .submit(value.revision)
+                    .map(|result| result.map_err(SubmitFailure::Inline))
+                    .boxed_local()
+            };
+            let finish = finish.clone();
             let tasks = if value.step == Step::Repository {
                 form
             } else {
                 retained
             };
             tasks.spawn(async move {
-                complete(operation.await);
+                finish(operation.await);
             });
         })
     };
@@ -604,7 +658,12 @@ pub(super) fn add_project_content(
     let input_submit = submit.clone();
     let button_submit = submit.clone();
     let input_select = select.clone();
-    let folder_complete = complete.clone();
+    let file_manager_label = match nsh_core::element::os() {
+        nsh_core::platform::Os::MacOs => Some(t("Open in Finder")),
+        nsh_core::platform::Os::Windows => Some(t("Open in File Explorer")),
+        nsh_core::platform::Os::Linux => Some(t("Open in Files")),
+        _ => None,
+    };
     let row_select = select;
     view().label(t("Command palette"))
                 .app_class(tw("flex min-h-0 w-full flex-col overflow-hidden"))
@@ -688,16 +747,37 @@ pub(super) fn add_project_content(
                         groups
                     })))
                 .child(dynamic(move || {
-                    let complete = folder_complete.clone();
-                    current.get().and_then(|value| value.folder_picker_label.clone()).map(|label| {
-                        button(ButtonContent::Label(label.resolve().to_string()), ButtonVariant::GhostMuted, ButtonSize::Xs,
+                    let finish = finish_submission.clone();
+                    let label = file_manager_label.clone()?;
+                    current.get().filter(|value| value.folder_picker_label.is_some()).map(|_| {
+                        button(ButtonContent::Label(label), ButtonVariant::GhostMuted, ButtonSize::Xs,
                             move || busy.get() || current.get().is_none_or(|value| !value.can_pick_folder), move || {
                                 let Some(value) = current.get_untracked().filter(|value| value.can_pick_folder) else { return; };
                                 if busy.get_untracked() { return; }
-                                busy.set(true); error.set(None);
-                                let operation = client.get().pick_folder(value.revision);
-                                let complete = complete.clone();
-                                owner.run(move||crate::runtime::tasks::watch(async move { complete(operation.await); }));
+                                busy.set(true);
+                                error.set(None);
+                                let mut dialog = nsh_core::file_dialog::OpenDialog::folders();
+                                let proposed = std::path::Path::new(&value.query);
+                                if proposed.is_absolute() {
+                                    let directory = if value.query.ends_with(['/', '\\']) { Some(proposed) } else { proposed.parent() };
+                                    if let Some(directory) = directory {
+                                        dialog = dialog.directory(directory);
+                                    }
+                                }
+                                let picked = nsh_core::element::pick_paths(dialog);
+                                let finish = finish.clone();
+                                form.spawn(async move {
+                                    let Ok(Some(paths)) = picked.await else {
+                                        busy.set(false);
+                                        return;
+                                    };
+                                    let Some(path) = paths.first() else {
+                                        busy.set(false);
+                                        return;
+                                    };
+                                    let operation = client.get().submit_picked_folder(value.revision, path.to_string_lossy().into_owned());
+                                    retained.spawn(async move { finish(operation.await); });
+                                });
                             })
                     })
                 })).into_element()
