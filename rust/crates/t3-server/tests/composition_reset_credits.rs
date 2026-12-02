@@ -1973,10 +1973,16 @@ async fn r3_shutdown_cancels_queued_and_stops_in_flight_redemptions() {
         tokio::time::sleep(Duration::from_millis(200)).await;
 
         let TestServer { runtime, _temp, .. } = server;
+        let started_at = std::time::Instant::now();
         let shut = tokio::time::timeout(Duration::from_secs(15), runtime.shutdown())
             .await
             .expect("shutdown must finish within bounded grace");
         shut.expect("shutdown ok");
+        let elapsed = started_at.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(4_500),
+            "Finding 4 (F4d, hub={hub}): shutdown with a stuck in-flight redemption must wait the ~5s grace (2s server close + 3s domain grace), took {elapsed:?}"
+        );
         let expected = if hub { (0, 1) } else { (1, 0) };
         assert_eq!(
             (
@@ -2210,4 +2216,151 @@ async fn r3_hub_redeem_ids_are_deterministic_across_retries() {
 
     drop(admin);
     server.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn r4_cancelled_caller_still_publishes_refreshed_snapshot() {
+    use std::time::Duration;
+    const RPC: &str = "provider.consumeResetCredit";
+    const S5: Duration = Duration::from_secs(5);
+    let claude_in = || json!({"instanceId": "claude-a", "creditId": "grant-a"});
+    let hub_a =
+        || json!({"sourceId": "fixture-hub", "accountId": "acct-a.json", "creditId": "credit-a"});
+
+    // Finding 1: when the ONLY caller disconnects or sends Interrupt during post-reset refresh,
+    // the detached task must still publish the refreshed snapshot to both the subscribed stream
+    // AND `server.getConfig` (kills Z14, Z17, Z18 for Claude and verifies hub publication).
+    for hub in [false, true] {
+        for interrupt in [false, true] {
+            let server = TestServer::start().await;
+            let fx = server.effects.clone();
+            let mut admin = server.admin_session().await;
+            ok(admin
+                .call("server.refreshProviders", json!({"fresh": true}))
+                .await);
+            let mut watch = server.admin_session().await;
+            watch.subscribe("subscribeServerConfig", json!({"usageLimitSources": true}));
+            let _ = watch.chunk().await;
+            let _ = watch.chunk().await;
+
+            let (gate, started, release) = if hub {
+                (
+                    &fx.gate_hub_refresh,
+                    &fx.hub_refresh_started,
+                    &fx.hub_refresh_release,
+                )
+            } else {
+                (
+                    &fx.gate_claude_refresh,
+                    &fx.claude_refresh_started,
+                    &fx.claude_refresh_release,
+                )
+            };
+            gate.store(true, Ordering::SeqCst);
+
+            let mut caller = server.admin_session().await;
+            let call_id = caller
+                .start_call(RPC, if hub { hub_a() } else { claude_in() })
+                .await;
+            tokio::time::timeout(S5, started.notified()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            if interrupt {
+                caller.client.interrupt(&call_id);
+                caller.flush().await;
+            } else {
+                drop(caller);
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+
+            gate.store(false, Ordering::SeqCst);
+            release.notify_one();
+
+            let mut published_claude: Option<Value> = None;
+            let mut published_hub: Option<Value> = None;
+            while let Ok(event) = tokio::time::timeout(Duration::from_secs(2), watch.chunk()).await
+            {
+                if event["type"] == "providerStatuses"
+                    && let Some(p) = event["payload"]["providers"]
+                        .as_array()
+                        .and_then(|ps| ps.iter().find(|p| p["instanceId"] == "claude-a"))
+                {
+                    published_claude = Some(p["usageLimits"].clone());
+                }
+                if event["type"] == "usageLimitSourcesUpdated"
+                    && let Some(a) = event["payload"]["sources"]
+                        .as_array()
+                        .and_then(|ss| ss.iter().find(|s| s["id"] == "fixture-hub"))
+                        .and_then(|s| s["accounts"].as_array())
+                        .and_then(|aa| aa.iter().find(|a| a["id"] == "acct-a.json"))
+                {
+                    published_hub = Some(a["usageLimits"].clone());
+                }
+            }
+
+            if hub {
+                let stream_limits = published_hub.unwrap_or_else(|| {
+                    panic!(
+                        "Finding 1 (hub interrupt={interrupt}): expected usageLimitSourcesUpdated stream event after caller cancel"
+                    )
+                });
+                assert_eq!(stream_limits["windows"][0]["usedPercent"], 0);
+                assert!(
+                    stream_limits["resetCredits"].is_null()
+                        || stream_limits["resetCredits"]["availableCount"] == 0,
+                    "hub stream credits not cleared: {stream_limits}"
+                );
+                // A fresh subscriber connecting after the cancel must also see the updated stored
+                // hub snapshot immediately (hub equivalent of `getConfig`).
+                let mut fresh_watch = server.admin_session().await;
+                fresh_watch.subscribe("subscribeServerConfig", json!({"usageLimitSources": true}));
+                let _snap = fresh_watch.chunk().await;
+                let fresh_sources = fresh_watch.chunk().await;
+                let fresh_hub = fresh_sources["payload"]["sources"]
+                    .as_array()
+                    .and_then(|ss| ss.iter().find(|s| s["id"] == "fixture-hub"))
+                    .and_then(|s| s["accounts"].as_array())
+                    .and_then(|aa| aa.iter().find(|a| a["id"] == "acct-a.json"))
+                    .expect("fixture-hub acct-a.json in fresh subscribeServerConfig snapshot");
+                assert_eq!(fresh_hub["usageLimits"]["windows"][0]["usedPercent"], 0);
+                assert!(
+                    fresh_hub["usageLimits"]["resetCredits"].is_null()
+                        || fresh_hub["usageLimits"]["resetCredits"]["availableCount"] == 0,
+                    "hub stored snapshot credits not cleared: {}",
+                    fresh_hub["usageLimits"]
+                );
+                assert_eq!(fx.hub_redeem_posts.load(Ordering::SeqCst), 1);
+                drop(fresh_watch);
+            } else {
+                let cfg = ok(admin.call("server.getConfig", json!({})).await);
+                let stream_limits = published_claude.unwrap_or_else(|| {
+                    panic!(
+                        "Finding 1 (Claude interrupt={interrupt}): expected providerStatuses stream event after caller cancel (kills Z14/Z17/Z18)"
+                    )
+                });
+                assert_eq!(stream_limits["windows"][0]["usedPercent"], 0);
+                assert!(
+                    stream_limits["resetCredits"].is_null()
+                        || stream_limits["resetCredits"]["availableCount"] == 0,
+                    "Claude stream credits not cleared: {stream_limits}"
+                );
+                let cfg_claude = cfg["providers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|p| p["instanceId"] == "claude-a")
+                    .unwrap();
+                assert_eq!(cfg_claude["usageLimits"]["windows"][0]["usedPercent"], 0);
+                assert!(
+                    cfg_claude["usageLimits"]["resetCredits"].is_null()
+                        || cfg_claude["usageLimits"]["resetCredits"]["availableCount"] == 0,
+                    "Claude getConfig credits not cleared (kills Z14/Z17/Z18): {}",
+                    cfg_claude["usageLimits"]
+                );
+                assert_eq!(fx.claude_posts.load(Ordering::SeqCst), 1);
+            }
+
+            drop((watch, admin));
+            server.runtime.shutdown().await.unwrap();
+        }
+    }
 }

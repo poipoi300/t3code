@@ -11,7 +11,7 @@ use std::{
     path::Path,
     sync::{
         Arc, LazyLock, Mutex as StdMutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -30,18 +30,42 @@ const DEFAULT_REDEEM_TIMEOUT: Duration = Duration::from_secs(90);
 
 type FlightResult = Result<Outcome, Arc<dyn Any + Send + Sync>>;
 struct ActiveFlight {
+    id: u64,
     rx: watch::Receiver<Option<FlightResult>>,
-    waiters: Arc<AtomicUsize>,
+    waiters: usize,
+    started: bool,
     no_waiters: Arc<Notify>,
 }
 struct WaiterGuard {
-    waiters: Arc<AtomicUsize>,
-    no_waiters: Arc<Notify>,
+    slot: Arc<AccountSlot>,
+    credit_key: String,
+    flight_id: u64,
 }
 impl Drop for WaiterGuard {
     fn drop(&mut self) {
-        if self.waiters.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.no_waiters.notify_waiters();
+        let notify = {
+            let mut active = self
+                .slot
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(flight) = active.get_mut(&self.credit_key)
+                && flight.id == self.flight_id
+            {
+                flight.waiters = flight.waiters.saturating_sub(1);
+                if flight.waiters == 0 && !flight.started {
+                    // Atomically evict the unstarted flight when its last caller leaves so a
+                    // concurrent repress starts a fresh flight instead of joining a dying one.
+                    active.remove(&self.credit_key).map(|f| f.no_waiters)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(no_waiters) = notify {
+            no_waiters.notify_waiters();
         }
     }
 }
@@ -52,6 +76,7 @@ struct AccountSlot {
     pending: Arc<Mutex<BTreeMap<String, String>>>,
     /// Active server-owned redemptions keyed by credit identifier.
     in_flight: StdMutex<BTreeMap<String, ActiveFlight>>,
+    next_flight_id: AtomicU64,
 }
 impl Default for AccountSlot {
     fn default() -> Self {
@@ -59,34 +84,69 @@ impl Default for AccountSlot {
             serial: Arc::new(Mutex::new(())),
             pending: Arc::new(Mutex::new(BTreeMap::new())),
             in_flight: StdMutex::new(BTreeMap::new()),
+            next_flight_id: AtomicU64::new(1),
         }
+    }
+}
+impl AccountSlot {
+    fn is_flight_live(&self, credit_key: &str, flight_id: u64) -> bool {
+        let active = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        active
+            .get(credit_key)
+            .is_some_and(|flight| flight.id == flight_id && flight.waiters > 0)
+    }
+    fn commit_flight_start(&self, credit_key: &str, flight_id: u64, shutdown: &AtomicBool) -> bool {
+        let mut active = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if shutdown.load(Ordering::SeqCst) {
+            return false;
+        }
+        let Some(flight) = active.get_mut(credit_key) else {
+            return false;
+        };
+        if flight.id != flight_id || flight.waiters == 0 {
+            return false;
+        }
+        flight.started = true;
+        true
     }
 }
 struct FlightGuard {
     slot: Arc<AccountSlot>,
     credit_key: String,
+    flight_id: u64,
     tx: Option<watch::Sender<Option<FlightResult>>>,
 }
 impl FlightGuard {
+    fn remove_if_owned(&self) {
+        let mut active = self
+            .slot
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active
+            .get(&self.credit_key)
+            .is_some_and(|flight| flight.id == self.flight_id)
+        {
+            active.remove(&self.credit_key);
+        }
+    }
     fn finish(mut self, result: FlightResult) {
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(Some(result));
         }
-        self.slot
-            .in_flight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.credit_key);
+        self.remove_if_owned();
     }
 }
 impl Drop for FlightGuard {
     fn drop(&mut self) {
         if self.tx.take().is_some() {
-            self.slot
-                .in_flight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&self.credit_key);
+            self.remove_if_owned();
         }
     }
 }
@@ -221,11 +281,12 @@ impl ResetCreditCoordinator {
                 .in_flight
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(flight) = active.get(&credit_key_owned) {
-                flight.waiters.fetch_add(1, Ordering::SeqCst);
+            if let Some(flight) = active.get_mut(&credit_key_owned) {
+                flight.waiters += 1;
                 let waiter = WaiterGuard {
-                    waiters: flight.waiters.clone(),
-                    no_waiters: flight.no_waiters.clone(),
+                    slot: slot.clone(),
+                    credit_key: credit_key_owned.clone(),
+                    flight_id: flight.id,
                 };
                 (false, flight.rx.clone(), waiter)
             } else {
@@ -236,24 +297,28 @@ impl ResetCreditCoordinator {
                 if self.shutdown.load(Ordering::SeqCst) {
                     return Err(aborted_error);
                 }
+                let flight_id = slot.next_flight_id.fetch_add(1, Ordering::Relaxed);
                 let (tx, rx) = watch::channel(None);
-                let waiters = Arc::new(AtomicUsize::new(1));
                 let no_waiters = Arc::new(Notify::new());
                 active.insert(
                     credit_key_owned.clone(),
                     ActiveFlight {
+                        id: flight_id,
                         rx: rx.clone(),
-                        waiters: waiters.clone(),
+                        waiters: 1,
+                        started: false,
                         no_waiters: no_waiters.clone(),
                     },
                 );
                 let waiter = WaiterGuard {
-                    waiters: waiters.clone(),
-                    no_waiters: no_waiters.clone(),
+                    slot: slot.clone(),
+                    credit_key: credit_key_owned.clone(),
+                    flight_id,
                 };
                 let guard = FlightGuard {
                     slot: slot.clone(),
                     credit_key: credit_key_owned.clone(),
+                    flight_id,
                     tx: Some(tx),
                 };
                 let task_slot = slot.clone();
@@ -270,7 +335,7 @@ impl ResetCreditCoordinator {
                         tokio::pin!(no_waiters_notified);
                         no_waiters_notified.as_mut().enable();
                         if task_shutdown.load(Ordering::SeqCst)
-                            || waiters.load(Ordering::SeqCst) == 0
+                            || !task_slot.is_flight_live(&task_credit_key, flight_id)
                         {
                             guard.finish(Err(Arc::new(task_aborted) as Arc<dyn Any + Send + Sync>));
                             return;
@@ -282,7 +347,7 @@ impl ResetCreditCoordinator {
                                 return;
                             }
                             _ = &mut no_waiters_notified => {
-                                if waiters.load(Ordering::SeqCst) == 0 {
+                                if !task_slot.is_flight_live(&task_credit_key, flight_id) {
                                     guard.finish(Err(Arc::new(task_aborted) as Arc<dyn Any + Send + Sync>));
                                     return;
                                 }
@@ -290,8 +355,9 @@ impl ResetCreditCoordinator {
                             serial = task_slot.serial.lock() => break serial,
                         }
                     };
-                    // Final check after taking the account serialization lock, before sending upstream.
-                    if task_shutdown.load(Ordering::SeqCst) || waiters.load(Ordering::SeqCst) == 0 {
+                    // Atomically commit to starting the upstream POST under `in_flight` lock;
+                    // once committed, caller drops will no longer evict this flight.
+                    if !task_slot.commit_flight_start(&task_credit_key, flight_id, &task_shutdown) {
                         guard.finish(Err(Arc::new(task_aborted) as Arc<dyn Any + Send + Sync>));
                         return;
                     }

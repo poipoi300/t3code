@@ -1903,3 +1903,625 @@ async fn claude_unconfirmed_usage_read_failure_clears_stale_credits_and_blocks_s
         "second press after unconfirmed refresh must not send a second POST"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r4_cancel_then_repress_race_never_spuriously_aborts_or_double_sends() {
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+    use tokio::sync::Notify;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum E {
+        Aborted,
+    }
+    #[derive(Default)]
+    struct Counters {
+        posts: AtomicUsize,
+        after_runs: AtomicUsize,
+        consume_dropped: AtomicUsize,
+    }
+    struct DropFlag(Arc<Counters>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.consume_dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    async fn run_redeem(
+        c: Arc<ResetCreditCoordinator>,
+        account: &'static str,
+        credit: &'static str,
+        counters: Arc<Counters>,
+        gate: Option<Arc<Notify>>,
+        started: Option<Arc<Notify>>,
+    ) -> Result<Outcome, E> {
+        let counters_after = counters.clone();
+        c.redeem_with_refresh(
+            account,
+            credit,
+            move |_key| async move {
+                let _flag = DropFlag(counters.clone());
+                counters.posts.fetch_add(1, Ordering::SeqCst);
+                if let Some(started) = started {
+                    started.notify_one();
+                }
+                if let Some(gate) = gate {
+                    gate.notified().await;
+                }
+                Ok(Outcome::Reset)
+            },
+            |_: &E| true,
+            move |outcome| async move {
+                counters_after.after_runs.fetch_add(1, Ordering::SeqCst);
+                Ok(outcome)
+            },
+            E::Aborted,
+        )
+        .await
+    }
+
+    // 1. Finding 2: 400-iteration repress race on multi-thread runtime must yield 0 spurious
+    //    Aborted errors and 0 double POSTs.
+    let (mut ok, mut aborted, mut double, mut other) = (0usize, 0usize, 0usize, 0usize);
+    for i in 0..400 {
+        let c = Arc::new(ResetCreditCoordinator::default());
+        let a = Arc::new(Counters::default());
+        let b = Arc::new(Counters::default());
+        let gate = Arc::new(Notify::new());
+        let started = Arc::new(Notify::new());
+        let a_task = tokio::spawn(run_redeem(
+            c.clone(),
+            "acct",
+            "a",
+            a.clone(),
+            Some(gate.clone()),
+            Some(started.clone()),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        let b1 = tokio::spawn(run_redeem(c.clone(), "acct", "b", b.clone(), None, None));
+        for _ in 0..(i % 5) {
+            tokio::task::yield_now().await;
+        }
+        b1.abort();
+        for _ in 0..(i % 3) {
+            tokio::task::yield_now().await;
+        }
+        let b2 = tokio::spawn(run_redeem(c.clone(), "acct", "b", b.clone(), None, None));
+        for _ in 0..(i % 4) {
+            tokio::task::yield_now().await;
+        }
+        gate.notify_one();
+        a_task.await.unwrap().unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(5), b2)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        match (&res, b.posts.load(Ordering::SeqCst)) {
+            (Ok(_), 1) => ok += 1,
+            (Err(E::Aborted), 0) => aborted += 1,
+            (_, p) if p > 1 => double += 1,
+            _ => other += 1,
+        }
+    }
+    assert_eq!(double, 0, "a credit must never be sent twice");
+    assert_eq!(
+        aborted, 0,
+        "repress racing a cancelled queued redemption must never return spurious Aborted (ok={ok}, other={other})"
+    );
+    assert_eq!(other, 0, "unexpected repress outcome (ok={ok})");
+    assert_eq!(ok, 400);
+
+    // 2. 500 rapid cancels behind an active flight must never wedge the account.
+    {
+        let c = Arc::new(ResetCreditCoordinator::default());
+        let a = Arc::new(Counters::default());
+        let b = Arc::new(Counters::default());
+        let gate = Arc::new(Notify::new());
+        let started = Arc::new(Notify::new());
+        let a_task = tokio::spawn(run_redeem(
+            c.clone(),
+            "acct",
+            "a",
+            a.clone(),
+            Some(gate.clone()),
+            Some(started.clone()),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        for _ in 0..500 {
+            let t = tokio::spawn(run_redeem(c.clone(), "acct", "b", b.clone(), None, None));
+            tokio::task::yield_now().await;
+            t.abort();
+        }
+        gate.notify_one();
+        a_task.await.unwrap().unwrap();
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_redeem(c.clone(), "acct", "b", b.clone(), None, None),
+        )
+        .await
+        .expect("account must not wedge")
+        .unwrap();
+        assert_eq!(res, Outcome::Reset);
+        assert_eq!(b.posts.load(Ordering::SeqCst), 1);
+    }
+
+    // 3. Once the POST has started, cancelling all callers must neither abort it nor skip `after`.
+    {
+        let c = Arc::new(ResetCreditCoordinator::default());
+        let a = Arc::new(Counters::default());
+        let gate = Arc::new(Notify::new());
+        let started = Arc::new(Notify::new());
+        let leader = tokio::spawn(run_redeem(
+            c.clone(),
+            "acct",
+            "a",
+            a.clone(),
+            Some(gate.clone()),
+            Some(started.clone()),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        let joiner = tokio::spawn(run_redeem(c.clone(), "acct", "a", a.clone(), None, None));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        leader.abort();
+        joiner.abort();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(a.consume_dropped.load(Ordering::SeqCst), 0);
+        gate.notify_one();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(a.posts.load(Ordering::SeqCst), 1);
+        assert_eq!(a.after_runs.load(Ordering::SeqCst), 1);
+    }
+
+    // 4. Concurrent redemptions racing shutdown: zero consumes may start after shutdown returns.
+    {
+        use std::sync::atomic::AtomicBool;
+        let mut late_total = 0usize;
+        for round in 0..40u64 {
+            let c = Arc::new(ResetCreditCoordinator::default());
+            let returned = Arc::new(AtomicBool::new(false));
+            let late = Arc::new(AtomicUsize::new(0));
+            let mut handles = Vec::with_capacity(32);
+            for n in 0..32u64 {
+                let c = c.clone();
+                let returned = returned.clone();
+                let late = late.clone();
+                handles.push(tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_micros((n * 37 + round * 11) % 400)).await;
+                    let account = format!("acct-{n}");
+                    c.redeem_with_refresh(
+                        &account,
+                        "x",
+                        move |_k| async move {
+                            if returned.load(Ordering::SeqCst) {
+                                late.fetch_add(1, Ordering::SeqCst);
+                            }
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                            Ok(Outcome::Reset)
+                        },
+                        |_: &E| true,
+                        |o| async move { Ok(o) },
+                        E::Aborted,
+                    )
+                    .await
+                }));
+            }
+            tokio::time::sleep(Duration::from_micros((round * 53) % 500)).await;
+            c.shutdown(Duration::from_secs(3)).await;
+            returned.store(true, Ordering::SeqCst);
+            for h in handles {
+                let _ = h.await;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            late_total += late.load(Ordering::SeqCst);
+        }
+        assert_eq!(late_total, 0, "no consume may start after shutdown returns");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r4_codex_cancelled_caller_publishes_refreshed_snapshot_through_managed_and_service() {
+    use std::{
+        sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
+        time::Duration,
+    };
+    use t3_contracts::{
+        provider_instance::ProviderInstanceId,
+        provider_usage_limits::{
+            ProviderConsumeResetCreditInput, ProviderInstanceConsumeResetCreditInput,
+        },
+    };
+    use t3_provider::{
+        auth::AuthService,
+        catalog::Manifest,
+        discovery::{Driver, VersionProbe},
+        environment::Environment,
+        instances::InstanceSpec,
+        maintenance::MaintenanceAction,
+        managed_provider::{BackgroundPolicy, ManagedOptions},
+        native_probe::{NativeProbe, ProbeLaunch},
+        native_provider::{ExecutableProbe, NativeProvider, NativeProviderContext},
+        service::{CatalogRefresh, MaintenanceExecutor, ProviderService},
+    };
+
+    struct TickClock(AtomicI64);
+    impl ProviderClock for TickClock {
+        fn now_ms(&self) -> i64 {
+            self.0.fetch_add(1_000, Ordering::SeqCst)
+        }
+    }
+    struct CodexExec;
+    #[async_trait]
+    impl ExecutableProbe for CodexExec {
+        async fn version(
+            &self,
+            _: Driver,
+            binary: &str,
+            _: &Environment,
+            _: &std::path::Path,
+        ) -> ServiceResult<VersionProbe> {
+            Ok(VersionProbe {
+                installed: true,
+                version: Some("0.200.0".into()),
+                status: t3_contracts::server::ServerProviderState::Ready,
+                message: None,
+                resolved_executable: Some(binary.into()),
+            })
+        }
+    }
+    struct NoopExecutor;
+    #[async_trait]
+    impl MaintenanceExecutor for NoopExecutor {
+        async fn execute(&self, _: MaintenanceAction) -> ServiceResult<()> {
+            Ok(())
+        }
+    }
+    struct NoopCatalog;
+    #[async_trait]
+    impl CatalogRefresh for NoopCatalog {
+        async fn refresh(&self) -> ServiceResult<()> {
+            Ok(())
+        }
+    }
+    #[derive(Default)]
+    struct GatedCodex {
+        redeemed: AtomicBool,
+        consumes: AtomicUsize,
+        gate_post: AtomicBool,
+        post_started: tokio::sync::Notify,
+        post_release: tokio::sync::Notify,
+        gate_refresh: AtomicBool,
+        refresh_started: tokio::sync::Notify,
+        refresh_release: tokio::sync::Notify,
+    }
+    #[async_trait]
+    impl NativeProbe for GatedCodex {
+        async fn codex(&self, _: ProbeLaunch) -> ServiceResult<Sensitive<Value>> {
+            let redeemed = self.redeemed.load(Ordering::SeqCst);
+            if redeemed && self.gate_refresh.load(Ordering::SeqCst) {
+                self.refresh_started.notify_one();
+                self.refresh_release.notified().await;
+            }
+            Ok(Sensitive::new(json!({
+                "account": {"type": "chatgpt", "email": "me@example.invalid", "planType": "plus"},
+                "nativeUsage": true,
+                "rateLimits": {
+                    "rateLimits": {
+                        "primary": {
+                            "usedPercent": if redeemed { 0 } else { 100 },
+                            "windowDurationMins": 300,
+                            "resetsAt": 1_893_456_000
+                        }
+                    },
+                    "rateLimitResetCredits": {"availableCount": if redeemed { 1 } else { 2 }}
+                },
+                "models": []
+            })))
+        }
+        async fn claude(&self, _: ProbeLaunch) -> ServiceResult<Sensitive<Value>> {
+            Err(ServiceError::Unavailable)
+        }
+        async fn consume_codex_reset(&self, _: ProbeLaunch, _: String) -> ServiceResult<Outcome> {
+            self.consumes.fetch_add(1, Ordering::SeqCst);
+            if self.gate_post.load(Ordering::SeqCst) {
+                self.post_started.notify_one();
+                self.post_release.notified().await;
+            }
+            self.redeemed.store(true, Ordering::SeqCst);
+            Ok(Outcome::Reset)
+        }
+    }
+
+    // Cancel the ONLY caller during POST and during post-reset refresh; both the subscribed
+    // ProviderService update stream and `get_providers()` (backing `getConfig`) must receive the
+    // refreshed snapshot (kills Z14, Z17, Z18 for Codex).
+    for during_refresh in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let probe = Arc::new(GatedCodex::default());
+        let (_bg_tx, bg_rx) = tokio::sync::watch::channel(BackgroundPolicy::default());
+        let native = NativeProvider::new(
+            Arc::new(InstanceSpec {
+                instance_id: "codex-a".into(),
+                driver: "codex".into(),
+                display_name: Some("Codex".into()),
+                accent_color: None,
+                enabled: true,
+                config: json!({}),
+                variables: vec![],
+            }),
+            NativeProviderContext {
+                environment: Environment::default(),
+                home: tmp.path().to_path_buf(),
+                cwd: tmp.path().to_path_buf(),
+                platform: Platform::Linux,
+                managed_mcp: false,
+                server_version: "0.0.1".into(),
+            },
+            probe.clone(),
+            Arc::new(CodexExec),
+            Arc::new(TickClock(AtomicI64::new(1_800_000_000_000))),
+            Arc::new(Manifest::bundled().unwrap()),
+        )
+        .with_reset_coordinator(Arc::new(ResetCreditCoordinator::default()));
+        let managed = native.into_managed(ManagedOptions::new(bg_rx)).unwrap();
+
+        let service = ProviderService::new(
+            Arc::new(AuthService::default()),
+            Arc::new(NoopExecutor),
+            Arc::new(NoopCatalog),
+            Arc::new(TickClock(AtomicI64::new(1_800_000_000_000))),
+            Arc::new(Manifest::bundled().unwrap()),
+            "0.1.0".into(),
+        );
+        service.register(managed.clone()).await;
+        service
+            .refresh_providers(serde_json::from_value(json!({"fresh": true})).unwrap())
+            .await
+            .unwrap();
+        let mut updates = service.subscribe();
+        let _ = updates.borrow_and_update();
+
+        let (gate, started, release) = if during_refresh {
+            (
+                &probe.gate_refresh,
+                &probe.refresh_started,
+                &probe.refresh_release,
+            )
+        } else {
+            (&probe.gate_post, &probe.post_started, &probe.post_release)
+        };
+        gate.store(true, Ordering::SeqCst);
+
+        let caller = tokio::spawn({
+            let service = service.clone();
+            async move {
+                service
+                    .consume_reset_credit(
+                        ProviderConsumeResetCreditInput::ProviderInstanceConsumeResetCreditInput(
+                            ProviderInstanceConsumeResetCreditInput {
+                                instance_id: ProviderInstanceId("codex-a".into()),
+                                credit_id: None,
+                            },
+                        ),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        gate.store(false, Ordering::SeqCst);
+        release.notify_one();
+
+        let mut published_refreshed = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if tokio::time::timeout(remaining, updates.changed())
+                .await
+                .is_err()
+            {
+                break;
+            }
+            let _ = updates.borrow_and_update();
+            let providers = service.get_providers().await;
+            if let Some(codex) = providers.0.iter().find(|p| p.instance_id.0 == "codex-a")
+                && let Some(Some(limits)) = &codex.usage_limits
+                && let Some(Some(credits)) = &limits.reset_credits
+                && credits.available_count == 1
+                && serde_json::to_value(&limits.windows[0].used_percent).unwrap() == json!(0)
+            {
+                published_refreshed = true;
+                break;
+            }
+        }
+        assert!(
+            published_refreshed,
+            "Finding 1 (Codex during_refresh={during_refresh}): cancelled caller's refreshed snapshot must publish through ManagedProvider & ProviderService (kills Z14/Z17/Z18)"
+        );
+        let providers = service.get_providers().await;
+        let codex = providers
+            .0
+            .iter()
+            .find(|p| p.instance_id.0 == "codex-a")
+            .unwrap();
+        let limits = codex.usage_limits.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(
+            serde_json::to_value(&limits.windows[0].used_percent).unwrap(),
+            json!(0)
+        );
+        assert_eq!(
+            limits
+                .reset_credits
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .available_count,
+            1
+        );
+        assert_eq!(probe.consumes.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn r4_managed_provider_publishes_synchronously_on_ok_and_refresh_failure() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use t3_contracts::{provider_instance::ProviderInstanceId, server::ServerProvider};
+    use t3_provider::{
+        managed_provider::{BackgroundPolicy, ManagedOptions, ManagedProvider},
+        service::{ProviderInstanceService, ResetCreditFailure},
+    };
+
+    // Mock source WITHOUT `subscribe_reset_snapshots()` so `ManagedProvider::consume_reset_credit`'s
+    // direct `publish_snapshot` path is exercised exclusively (kills R5 and N16a).
+    struct DirectSource {
+        id: ProviderInstanceId,
+        snapshot: Mutex<ServerProvider>,
+        fail_refresh: AtomicBool,
+        step: AtomicUsize,
+    }
+    #[async_trait]
+    impl ProviderInstanceService for DirectSource {
+        fn instance_id(&self) -> &ProviderInstanceId {
+            &self.id
+        }
+        async fn current_snapshot(&self) -> Option<ServerProvider> {
+            Some(self.snapshot.lock().await.clone())
+        }
+        async fn snapshot(&self, _: Option<&str>, _: bool) -> ServiceResult<ServerProvider> {
+            Ok(self.snapshot.lock().await.clone())
+        }
+        async fn consume_reset_credit(
+            &self,
+            _: Option<&str>,
+        ) -> Result<Outcome, ResetCreditFailure> {
+            let n = self.step.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut snap = self.snapshot.lock().await;
+            snap.usage_limits = Some(Some(
+                serde_json::from_value(json!({
+                    "checkedAt": format!("2026-06-20T00:00:0{n}Z"),
+                    "windows": [{"id":"five_hour","kind":"session","label":"Session","usedPercent":0}],
+                    "resetCredits": null
+                }))
+                .unwrap(),
+            ));
+            if self.fail_refresh.load(Ordering::SeqCst) {
+                Err(ResetCreditFailure::ClaudeRefreshFailed)
+            } else {
+                Ok(Outcome::Reset)
+            }
+        }
+    }
+
+    let initial: ServerProvider = serde_json::from_value(json!({
+        "instanceId": "claude-direct",
+        "driver": "claudeAgent",
+        "enabled": true,
+        "installed": true,
+        "version": "2.1.301",
+        "status": "ready",
+        "auth": {"status": "authenticated"},
+        "checkedAt": "2026-06-20T00:00:00Z",
+        "models": [],
+        "skills": [],
+        "slashCommands": [],
+        "usageLimits": {
+            "checkedAt": "2026-06-20T00:00:00Z",
+            "windows": [{"id":"five_hour","kind":"session","label":"Session","usedPercent":100}],
+            "resetCredits": {"availableCount": 1, "nextCreditId": "grant-1"}
+        }
+    }))
+    .unwrap();
+    let source = Arc::new(DirectSource {
+        id: ProviderInstanceId("claude-direct".into()),
+        snapshot: Mutex::new(initial.clone()),
+        fail_refresh: AtomicBool::new(false),
+        step: AtomicUsize::new(0),
+    });
+    let (_bg_tx, bg_rx) = tokio::sync::watch::channel(BackgroundPolicy::default());
+    let managed = ManagedProvider::new(source.clone(), initial, ManagedOptions::new(bg_rx))
+        .expect("managed provider");
+    let mut sub = managed.subscribe_snapshots().unwrap();
+    let _ = sub.borrow_and_update();
+
+    // 1. Ok(Outcome::Reset) publishes synchronously (kills N16a).
+    let ok_res = managed.consume_reset_credit(None).await.unwrap();
+    assert_eq!(ok_res, Outcome::Reset);
+    assert!(
+        sub.has_changed().unwrap(),
+        "N16a: ManagedProvider must publish updated snapshot on Ok(Reset)"
+    );
+    let published_ok = sub.borrow_and_update().clone().unwrap();
+    assert_eq!(
+        published_ok
+            .usage_limits
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .checked_at
+            .0,
+        "2026-06-20T00:00:01Z"
+    );
+    assert_eq!(
+        managed
+            .current()
+            .await
+            .usage_limits
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .checked_at
+            .0,
+        "2026-06-20T00:00:01Z"
+    );
+
+    // 2. Err(ClaudeRefreshFailed) ALSO publishes synchronously (kills R5 and N16a).
+    source.fail_refresh.store(true, Ordering::SeqCst);
+    let err_res = managed.consume_reset_credit(None).await.unwrap_err();
+    assert_eq!(err_res, ResetCreditFailure::ClaudeRefreshFailed);
+    assert!(
+        sub.has_changed().unwrap(),
+        "R5: ManagedProvider must publish updated snapshot on ClaudeRefreshFailed"
+    );
+    let published_err = sub.borrow_and_update().clone().unwrap();
+    assert_eq!(
+        published_err
+            .usage_limits
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .checked_at
+            .0,
+        "2026-06-20T00:00:02Z"
+    );
+    assert_eq!(
+        managed
+            .current()
+            .await
+            .usage_limits
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .checked_at
+            .0,
+        "2026-06-20T00:00:02Z"
+    );
+}

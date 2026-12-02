@@ -1046,3 +1046,256 @@ async fn cancelled_queued_hub_redemption_and_shutdown_send_zero_extra_consumes()
         );
     }
 }
+
+struct R4RaceHubProbe {
+    a_consumes: AtomicUsize,
+    b_consumes: AtomicUsize,
+    a_started: tokio::sync::Notify,
+    a_release: tokio::sync::Notify,
+    consume_dropped: AtomicUsize,
+}
+struct R4DropFlag<'a>(&'a AtomicUsize);
+impl Drop for R4DropFlag<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+impl LimitSourceProbe for R4RaceHubProbe {
+    fn accounts<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+    ) -> ProbeFuture<'a, Vec<UsageLimitSourceAccount>> {
+        Box::pin(async {
+            Ok(["a", "b"]
+                .iter()
+                .map(|id| {
+                    serde_json::from_value(json!({
+                        "id": format!("acct-{id}"),
+                        "driver": "codex",
+                        "usageLimits": {
+                            "checkedAt": AT,
+                            "windows": [],
+                            "resetCredits": {
+                                "availableCount": 1,
+                                "nextCreditId": format!("credit-{id}")
+                            }
+                        }
+                    }))
+                    .unwrap()
+                })
+                .collect())
+        })
+    }
+    fn consume<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        account_id: &'a str,
+        _: &'a str,
+    ) -> ProbeFuture<'a, ProviderConsumeResetCreditResult> {
+        let account = account_id.to_owned();
+        Box::pin(async move {
+            let _flag = R4DropFlag(&self.consume_dropped);
+            if account == "acct-a" {
+                self.a_consumes.fetch_add(1, Ordering::SeqCst);
+                self.a_started.notify_one();
+                self.a_release.notified().await;
+            } else {
+                self.b_consumes.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(serde_json::from_value(json!({"outcome":"reset"})).unwrap())
+        })
+    }
+}
+
+fn new_r4_race_hub_probe() -> Arc<R4RaceHubProbe> {
+    Arc::new(R4RaceHubProbe {
+        a_consumes: AtomicUsize::new(0),
+        b_consumes: AtomicUsize::new(0),
+        a_started: tokio::sync::Notify::new(),
+        a_release: tokio::sync::Notify::new(),
+        consume_dropped: AtomicUsize::new(0),
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r4_hub_cancel_then_repress_race_never_spuriously_aborts_or_double_sends() {
+    use std::time::Duration;
+    let cfg = config("hub", "https://hub.invalid");
+    let (mut ok, mut aborted, mut double, mut other) = (0usize, 0usize, 0usize, 0usize);
+    for i in 0..300 {
+        let probe = new_r4_race_hub_probe();
+        let sources = Arc::new(UsageLimitSources::new(probe.clone()));
+        sources
+            .refresh(std::slice::from_ref(&cfg), AT)
+            .await
+            .unwrap();
+        let a = tokio::spawn({
+            let sources = sources.clone();
+            let cfg = cfg.clone();
+            async move {
+                sources
+                    .consume_reset_credit(&[cfg], "hub", "acct-a", "credit-a", AT)
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), probe.a_started.notified())
+            .await
+            .unwrap();
+        let b1 = tokio::spawn({
+            let sources = sources.clone();
+            let cfg = cfg.clone();
+            async move {
+                sources
+                    .consume_reset_credit(&[cfg], "hub", "acct-b", "credit-b", AT)
+                    .await
+            }
+        });
+        for _ in 0..(i % 5) {
+            tokio::task::yield_now().await;
+        }
+        b1.abort();
+        for _ in 0..(i % 3) {
+            tokio::task::yield_now().await;
+        }
+        let b2 = tokio::spawn({
+            let sources = sources.clone();
+            let cfg = cfg.clone();
+            async move {
+                sources
+                    .consume_reset_credit(&[cfg], "hub", "acct-b", "credit-b", AT)
+                    .await
+            }
+        });
+        for _ in 0..(i % 4) {
+            tokio::task::yield_now().await;
+        }
+        probe.a_release.notify_one();
+        a.await.unwrap().unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(5), b2)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        match (res.is_ok(), probe.b_consumes.load(Ordering::SeqCst)) {
+            (true, 1) => ok += 1,
+            (false, 0) => aborted += 1,
+            (_, n) if n > 1 => double += 1,
+            _ => other += 1,
+        }
+    }
+    assert_eq!(double, 0, "hub credit must never be sent twice");
+    assert_eq!(
+        aborted, 0,
+        "repress racing a cancelled queued hub redemption must never return spurious Aborted (ok={ok}, other={other})"
+    );
+    assert_eq!(other, 0, "unexpected repress outcome (ok={ok})");
+    assert_eq!(ok, 300);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r4_hub_joiner_cancel_does_not_cancel_leaders_queued_redemption() {
+    use std::time::Duration;
+    let cfg = config("hub", "https://hub.invalid");
+    let probe = new_r4_race_hub_probe();
+    let sources = Arc::new(UsageLimitSources::new(probe.clone()));
+    sources
+        .refresh(std::slice::from_ref(&cfg), AT)
+        .await
+        .unwrap();
+    let a = tokio::spawn({
+        let sources = sources.clone();
+        let cfg = cfg.clone();
+        async move {
+            sources
+                .consume_reset_credit(&[cfg], "hub", "acct-a", "credit-a", AT)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), probe.a_started.notified())
+        .await
+        .unwrap();
+    let leader = tokio::spawn({
+        let sources = sources.clone();
+        let cfg = cfg.clone();
+        async move {
+            sources
+                .consume_reset_credit(&[cfg], "hub", "acct-b", "credit-b", AT)
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let joiner = tokio::spawn({
+        let sources = sources.clone();
+        let cfg = cfg.clone();
+        async move {
+            sources
+                .consume_reset_credit(&[cfg], "hub", "acct-b", "credit-b", AT)
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    joiner.abort();
+    assert!(joiner.await.unwrap_err().is_cancelled());
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    probe.a_release.notify_one();
+    a.await.unwrap().unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), leader)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        result.is_ok(),
+        "F2g-hub: joiner cancellation must not count the leader's caller out"
+    );
+    assert_eq!(probe.b_consumes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r4_hub_started_post_survives_all_callers_cancelling_until_shutdown() {
+    use std::time::Duration;
+    let cfg = config("hub", "https://hub.invalid");
+    let probe = new_r4_race_hub_probe();
+    let sources = Arc::new(UsageLimitSources::new(probe.clone()));
+    sources
+        .refresh(std::slice::from_ref(&cfg), AT)
+        .await
+        .unwrap();
+    let a = tokio::spawn({
+        let sources = sources.clone();
+        let cfg = cfg.clone();
+        async move {
+            sources
+                .consume_reset_credit(&[cfg], "hub", "acct-a", "credit-a", AT)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), probe.a_started.notified())
+        .await
+        .unwrap();
+    let a2 = tokio::spawn({
+        let sources = sources.clone();
+        let cfg = cfg.clone();
+        async move {
+            sources
+                .consume_reset_credit(&[cfg], "hub", "acct-a", "credit-a", AT)
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    a.abort();
+    a2.abort();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        probe.consume_dropped.load(Ordering::SeqCst),
+        0,
+        "started hub POST must survive all callers cancelling"
+    );
+    sources.shutdown(Duration::from_millis(150)).await;
+    assert_eq!(
+        probe.consume_dropped.load(Ordering::SeqCst),
+        1,
+        "stuck hub POST must be aborted after shutdown grace"
+    );
+}

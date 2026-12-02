@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use t3_contracts::provider_usage_limits::{
@@ -54,48 +54,76 @@ fn detail(error: Error) -> String {
 type InFlightKey = (String, String, String);
 type InFlightResult = Result<ProviderConsumeResetCreditResult, String>;
 struct ActiveHubFlight {
+    id: u64,
     rx: watch::Receiver<Option<InFlightResult>>,
-    waiters: Arc<AtomicUsize>,
+    waiters: usize,
+    started: bool,
     no_waiters: Arc<Notify>,
 }
+type InFlightMap = Arc<StdMutex<BTreeMap<InFlightKey, ActiveHubFlight>>>;
 struct HubWaiterGuard {
-    waiters: Arc<AtomicUsize>,
-    no_waiters: Arc<Notify>,
+    map: InFlightMap,
+    key: InFlightKey,
+    flight_id: u64,
 }
 impl Drop for HubWaiterGuard {
     fn drop(&mut self) {
-        if self.waiters.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.no_waiters.notify_waiters();
+        let notify = {
+            let mut map = self
+                .map
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(flight) = map.get_mut(&self.key)
+                && flight.id == self.flight_id
+            {
+                flight.waiters = flight.waiters.saturating_sub(1);
+                if flight.waiters == 0 && !flight.started {
+                    // Atomically evict the unstarted flight when its last caller leaves so a
+                    // concurrent repress starts a fresh flight instead of joining a dying one.
+                    map.remove(&self.key).map(|f| f.no_waiters)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(no_waiters) = notify {
+            no_waiters.notify_waiters();
         }
     }
 }
-type InFlightMap = Arc<StdMutex<BTreeMap<InFlightKey, ActiveHubFlight>>>;
 
 struct InFlightGuard {
     map: InFlightMap,
     key: InFlightKey,
+    flight_id: u64,
     tx: Option<watch::Sender<Option<InFlightResult>>>,
 }
 impl InFlightGuard {
-    fn finish(mut self, result: InFlightResult) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(Some(result));
-        }
+    fn remove_if_owned(&self) {
         let mut map = self
             .map
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.remove(&self.key);
+        if map
+            .get(&self.key)
+            .is_some_and(|flight| flight.id == self.flight_id)
+        {
+            map.remove(&self.key);
+        }
+    }
+    fn finish(mut self, result: InFlightResult) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
+        self.remove_if_owned();
     }
 }
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         if self.tx.take().is_some() {
-            let mut map = self
-                .map
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.remove(&self.key);
+            self.remove_if_owned();
         }
     }
 }
@@ -105,6 +133,7 @@ pub struct UsageLimitSources {
     probe: Arc<dyn LimitSourceProbe>,
     lock: Arc<Mutex<()>>,
     in_flight: InFlightMap,
+    next_flight_id: Arc<AtomicU64>,
     snapshots: Arc<watch::Sender<Vec<UsageLimitSourceSnapshot>>>,
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
@@ -176,11 +205,37 @@ impl UsageLimitSources {
             probe,
             lock: Arc::new(Mutex::new(())),
             in_flight: Arc::new(StdMutex::new(BTreeMap::new())),
+            next_flight_id: Arc::new(AtomicU64::new(1)),
             snapshots: Arc::new(snapshots),
             shutdown: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(Notify::new()),
             tasks: Arc::new(StdMutex::new(Vec::new())),
         }
+    }
+    fn is_flight_live(&self, key: &InFlightKey, flight_id: u64) -> bool {
+        let map = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(key)
+            .is_some_and(|flight| flight.id == flight_id && flight.waiters > 0)
+    }
+    fn commit_flight_start(&self, key: &InFlightKey, flight_id: u64) -> bool {
+        let mut map = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.shutdown.load(Ordering::SeqCst) {
+            return false;
+        }
+        let Some(flight) = map.get_mut(key) else {
+            return false;
+        };
+        if flight.id != flight_id || flight.waiters == 0 {
+            return false;
+        }
+        flight.started = true;
+        true
     }
     /// Stops accepting new hub redemptions, cancels queued unsent ones immediately, and waits
     /// up to `grace` for in-flight hub redemptions to finish before aborting and joining them.
@@ -321,11 +376,12 @@ impl UsageLimitSources {
                 .in_flight
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(flight) = map.get(&key) {
-                flight.waiters.fetch_add(1, Ordering::SeqCst);
+            if let Some(flight) = map.get_mut(&key) {
+                flight.waiters += 1;
                 let waiter = HubWaiterGuard {
-                    waiters: flight.waiters.clone(),
-                    no_waiters: flight.no_waiters.clone(),
+                    map: self.in_flight.clone(),
+                    key: key.clone(),
+                    flight_id: flight.id,
                 };
                 (false, flight.rx.clone(), waiter)
             } else {
@@ -336,24 +392,28 @@ impl UsageLimitSources {
                 if self.shutdown.load(Ordering::SeqCst) {
                     return Err(Error::Probe(ABORTED.into()));
                 }
+                let flight_id = self.next_flight_id.fetch_add(1, Ordering::Relaxed);
                 let (tx, rx) = watch::channel(None);
-                let waiters = Arc::new(AtomicUsize::new(1));
                 let no_waiters = Arc::new(Notify::new());
                 map.insert(
                     key.clone(),
                     ActiveHubFlight {
+                        id: flight_id,
                         rx: rx.clone(),
-                        waiters: waiters.clone(),
+                        waiters: 1,
+                        started: false,
                         no_waiters: no_waiters.clone(),
                     },
                 );
                 let waiter = HubWaiterGuard {
-                    waiters: waiters.clone(),
-                    no_waiters: no_waiters.clone(),
+                    map: self.in_flight.clone(),
+                    key: key.clone(),
+                    flight_id,
                 };
                 let guard = InFlightGuard {
                     map: self.in_flight.clone(),
-                    key,
+                    key: key.clone(),
+                    flight_id,
                     tx: Some(tx),
                 };
                 let task_self = self.clone();
@@ -362,6 +422,7 @@ impl UsageLimitSources {
                 let task_account_id = account_id.to_owned();
                 let task_credit_id = credit_id.to_owned();
                 let task_checked_at = checked_at.to_owned();
+                let task_key = key;
                 // Spawn a server-owned task that stays cancellable while queued behind `self.lock`
                 // and detaches only once the upstream hub consume request starts.
                 let handle = tokio::spawn(async move {
@@ -372,7 +433,8 @@ impl UsageLimitSources {
                             &task_account_id,
                             &task_credit_id,
                             &task_checked_at,
-                            waiters,
+                            &task_key,
+                            flight_id,
                             no_waiters,
                         )
                         .await;
@@ -408,7 +470,8 @@ impl UsageLimitSources {
         account_id: &str,
         credit_id: &str,
         checked_at: &str,
-        waiters: Arc<AtomicUsize>,
+        key: &InFlightKey,
+        flight_id: u64,
         no_waiters: Arc<Notify>,
     ) -> Result<ProviderConsumeResetCreditResult, Error> {
         let _guard = loop {
@@ -418,21 +481,21 @@ impl UsageLimitSources {
             let no_waiters_notified = no_waiters.notified();
             tokio::pin!(no_waiters_notified);
             no_waiters_notified.as_mut().enable();
-            if self.shutdown.load(Ordering::SeqCst) || waiters.load(Ordering::SeqCst) == 0 {
+            if self.shutdown.load(Ordering::SeqCst) || !self.is_flight_live(key, flight_id) {
                 return Err(Error::Probe(ABORTED.into()));
             }
             tokio::select! {
                 biased;
                 _ = &mut shutdown_notified => return Err(Error::Probe(ABORTED.into())),
                 _ = &mut no_waiters_notified => {
-                    if waiters.load(Ordering::SeqCst) == 0 {
+                    if !self.is_flight_live(key, flight_id) {
                         return Err(Error::Probe(ABORTED.into()));
                     }
                 }
                 guard = self.lock.lock() => break guard,
             }
         };
-        if self.shutdown.load(Ordering::SeqCst) || waiters.load(Ordering::SeqCst) == 0 {
+        if self.shutdown.load(Ordering::SeqCst) || !self.is_flight_live(key, flight_id) {
             return Err(Error::Probe(ABORTED.into()));
         }
         let config = configs
@@ -480,7 +543,9 @@ impl UsageLimitSources {
             };
             return Err(Error::Probe(message.into()));
         }
-        if self.shutdown.load(Ordering::SeqCst) || waiters.load(Ordering::SeqCst) == 0 {
+        // Atomically commit to starting the upstream hub POST under `in_flight` lock; once
+        // committed, caller drops will no longer evict this flight.
+        if !self.commit_flight_start(key, flight_id) {
             return Err(Error::Probe(ABORTED.into()));
         }
         let result = tokio::time::timeout(
