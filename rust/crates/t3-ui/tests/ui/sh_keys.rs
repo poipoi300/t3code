@@ -408,6 +408,14 @@ fn editable_focus_raw_input_constructors_stay_at_the_focus_boundary() {
         r"\b(?:nsh_base|nsh_core(?:::element)?)\s*::\s*(input|number_input|time_field)\s*\(",
     )
     .expect("raw input constructor pattern");
+    let terminal = regex::Regex::new(r"\bnsh_base\s*::\s*terminal\s*\(")
+        .expect("terminal constructor pattern");
+    let bounded_terminal = regex::Regex::new(
+        r#"(?xms) ^[\x20\t]* \.element_ref\(&crate::ui::input::editable_input_boundary\(\)\) \s*
+          (?: \.app_class\(tw\(\s*"[^"]*"\s*,?\s*\)\) \s*)? (?: \.h\([^\n]*?\) \s*)?
+          \.child\( \s* (nsh_base\s*::\s*terminal\s*\()"#,
+    )
+    .expect("terminal with its editable-focus parent");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut dirs = vec![root.clone()];
     let mut violations = Vec::new();
@@ -424,6 +432,16 @@ fn editable_focus_raw_input_constructors_stay_at_the_focus_boundary() {
             }
             let file = path.strip_prefix(&root).expect("path below src");
             let source = fs::read_to_string(&path).expect("read Rust source");
+            let bounded = bounded_terminal
+                .captures_iter(&source)
+                .filter_map(|capture| capture.get(1).map(|call| call.start()))
+                .collect::<std::collections::BTreeSet<_>>();
+            for call in terminal.find_iter(&source) {
+                if !bounded.contains(&call.start()) {
+                    let line = source[..call.start()].lines().count();
+                    violations.push(format!("{}:{line}: terminal", file.display()));
+                }
+            }
             for capture in raw.captures_iter(&source) {
                 let kind = &capture[1];
                 if file != Path::new("ui/input.rs") {

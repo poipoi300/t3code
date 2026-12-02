@@ -53,6 +53,12 @@ impl Activity {
         }
     }
 
+    #[cfg(any(test, target_arch = "wasm32"))]
+    fn browser_input(&self) {
+        // After an idle timeout while a frame has focus, there is no pending timer to reset.
+        self.focus_changed();
+    }
+
     fn focus_changed(&self) {
         if self.0.armed.get() {
             self.note();
@@ -165,13 +171,24 @@ pub(crate) fn monitor_input(content: impl IntoElement) -> AnyElement {
     content.into_element()
 }
 
-async fn wait_for_idle(
+async fn wait_for_idle(platform: &impl Platform, activity: Activity, changes: mpsc::Receiver<()>) {
+    #[cfg(target_arch = "wasm32")]
+    let _browser_activity = browser::listen(activity.clone());
+    wait_for_idle_while(platform, activity, changes, || {
+        #[cfg(target_arch = "wasm32")]
+        return browser::focused();
+        #[cfg(not(target_arch = "wasm32"))]
+        true
+    })
+    .await;
+}
+
+async fn wait_for_idle_while(
     platform: &impl Platform,
     activity: Activity,
     mut changes: mpsc::Receiver<()>,
+    browser_focused: impl Fn() -> bool,
 ) {
-    #[cfg(target_arch = "wasm32")]
-    let _browser_activity = browser::listen(activity.clone());
     activity.0.armed.set(true);
     activity.note();
     loop {
@@ -180,9 +197,7 @@ async fn wait_for_idle(
                 .monotonic_ms()
                 .saturating_sub(activity.0.last.get()),
         );
-        let focused = activity.0.focused.get();
-        #[cfg(target_arch = "wasm32")]
-        let focused = focused && browser::focused();
+        let focused = activity.0.focused.get() && browser_focused();
         if remaining == 0 && activity.0.foreground.get() && focused {
             activity.0.armed.set(false);
             return;
@@ -322,4 +337,61 @@ fn star<P: Platform + Clone + 'static>(
             prompt.open_repository().await;
         }
     });
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+    use t3_client::testing::FakePlatform;
+
+    #[test]
+    fn input_after_leaving_an_embedded_frame_restarts_the_idle_timer() {
+        let platform = FakePlatform::default();
+        let clock = platform.clone();
+        let (wake, changes) = mpsc::channel(0);
+        let activity = Activity(Rc::new(ActivityState {
+            clock: Box::new(move || clock.monotonic_ms()),
+            armed: Cell::new(false),
+            last: Cell::new(0),
+            focused: Cell::new(true),
+            foreground: Cell::new(true),
+            wake: RefCell::new(wake),
+        }));
+        let browser_focused = Cell::new(false);
+        let mut pool = futures::executor::LocalPool::new();
+        let done = Rc::new(Cell::new(false));
+        let completed = done.clone();
+        let focus = Rc::new(browser_focused);
+        let read_focus = focus.clone();
+        let running_activity = activity.clone();
+        let timer = platform.clone();
+        use futures::task::LocalSpawnExt;
+        pool.spawner()
+            .spawn_local(async move {
+                wait_for_idle_while(&timer, running_activity, changes, || read_focus.get()).await;
+                completed.set(true);
+            })
+            .expect("spawn idle task");
+
+        pool.run_until_stalled();
+        platform.advance(IDLE_MS);
+        pool.run_until_stalled();
+        assert!(!done.get(), "an embedded frame keeps the prompt idle");
+        assert_eq!(platform.pending_timers(), 0, "the waiter is parked");
+
+        focus.set(true);
+        activity.browser_input();
+        pool.run_until_stalled();
+        assert_eq!(
+            platform.pending_timers(),
+            1,
+            "body input restarts the timer"
+        );
+        platform.advance(IDLE_MS - 1);
+        pool.run_until_stalled();
+        assert!(!done.get());
+        platform.advance(1);
+        pool.run_until_stalled();
+        assert!(done.get());
+    }
 }

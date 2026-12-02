@@ -26,7 +26,7 @@ impl Listeners {
 pub(super) fn listen(activity: Activity) -> Option<Listeners> {
     let window = window()?;
     let focus_activity = activity.clone();
-    let input = Closure::new(move |_: Event| activity.note());
+    let input = Closure::new(move |_: Event| activity.browser_input());
     let focus = Closure::new(move |_: Event| focus_activity.focus_changed());
     let options = AddEventListenerOptions::new();
     options.set_capture(true);

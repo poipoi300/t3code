@@ -829,6 +829,8 @@ fn diff_font_preview_line(
     )
 }
 
+// Kept public for the headless shortcut test in tests/ui/term_3.rs.
+#[doc(hidden)]
 pub fn terminal_font_preview(
     family: impl Fn() -> String + 'static,
     size: impl Fn() -> f32 + 'static,
