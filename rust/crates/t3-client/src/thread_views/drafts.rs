@@ -167,7 +167,10 @@ pub fn storage_key(format: DraftFormat) -> StorageKey {
     }
 }
 pub fn web_has_user_content(draft: &Value) -> bool {
-    web_has_message_content(draft)
+    draft["prompt"]
+        .as_str()
+        .is_some_and(|s| !t3_contracts::wire::trim_js(s).is_empty())
+        || web_has_attachments_or_reply(draft)
         || web_draft_has_records(
             draft,
             &[
@@ -180,18 +183,46 @@ pub fn web_has_user_content(draft: &Value) -> bool {
         )
 }
 
-/// Context chips contribute through the prompt. Their undo records can outlive their chips.
-pub(crate) fn web_has_message_content(draft: &Value) -> bool {
-    use crate::view_logic::JsTrim;
+pub(crate) fn web_has_sendable_message_content(draft: &Value) -> bool {
+    use crate::view_logic::{
+        chat_view::terminal_context_has_text, context_references::kind_scoped_id,
+    };
+    use t3_contracts::wire::trim_js;
 
-    draft["prompt"]
-        .as_str()
-        .is_some_and(|s| !s.js_trim().is_empty())
-        || web_draft_has_records(
-            draft,
-            &["attachments", "files", "images", "persistedAttachments"],
-        )
-        || draft.get("replyTo").is_some_and(|v| !v.is_null())
+    if web_has_attachments_or_reply(draft) {
+        return true;
+    }
+    let prompt = draft["prompt"].as_str().unwrap_or_default();
+    let mut cursor = 0;
+    for reference in t3_shared::composer_context_references::references(prompt) {
+        if reference.kind != "terminal" || !trim_js(&prompt[cursor..reference.start]).is_empty() {
+            return true;
+        }
+        if draft["terminalContexts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|context| {
+                context["id"]
+                    .as_str()
+                    .is_some_and(|id| kind_scoped_id("terminal", id) == reference.context_id)
+                    && context["text"]
+                        .as_str()
+                        .is_some_and(terminal_context_has_text)
+            })
+        {
+            return true;
+        }
+        cursor = reference.end;
+    }
+    !trim_js(&prompt[cursor..]).is_empty()
+}
+
+fn web_has_attachments_or_reply(draft: &Value) -> bool {
+    web_draft_has_records(
+        draft,
+        &["attachments", "files", "images", "persistedAttachments"],
+    ) || draft.get("replyTo").is_some_and(|v| !v.is_null())
 }
 
 fn web_draft_has_records(draft: &Value, fields: &[&str]) -> bool {

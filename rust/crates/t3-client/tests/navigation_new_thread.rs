@@ -232,6 +232,59 @@ fn empty_logical_drafts_are_reused_while_invested_drafts_remain_reachable() {
     );
 }
 #[test]
+fn new_thread_send_requires_terminal_context_with_text() {
+    let (mut host, _client, service, drafts) = setup();
+    let open = service.clone();
+    let id = host
+        .run(async move { open.open_project(project("project"), None, None).await })
+        .unwrap();
+    let target = Target::Draft(id.clone());
+    let has_content = |host: &mut Harness| {
+        let service = service.clone();
+        let target = target.clone();
+        let NewThreadView::Draft(view) = host
+            .run(async move { service.resolve(&target).await })
+            .unwrap()
+        else {
+            panic!("expected a draft");
+        };
+        view.has_content
+    };
+    for (prompt, text, expected) in [
+        ("[T](t3-context://v1/terminal/terminal_x)", "", false),
+        ("[T](t3-context://v1/terminal/terminal_x)", "\r\n\n", false),
+        (
+            "[T](t3-context://v1/terminal/terminal_x)",
+            "command output",
+            true,
+        ),
+        ("[T](t3-context://v1/terminal/terminal_x)", " ", true),
+        (
+            "[T](t3-context://v1/terminal/terminal_missing)",
+            "unreferenced output",
+            false,
+        ),
+        ("", "unreferenced output", false),
+        (
+            "Check this [T](t3-context://v1/terminal/terminal_x)",
+            "",
+            true,
+        ),
+        ("[Thread](t3-context://v1/thread/thread-1)", "", true),
+    ] {
+        let id = id.clone();
+        drafts.update(Box::new(move |doc| {
+            doc["draftsByThreadKey"][id] = json!({
+                "prompt": prompt,
+                "terminalContexts": [{"id":"x","terminalLabel":"T","lineStart":1,"lineEnd":1,"text":text}]
+            });
+            Ok(())
+        })).unwrap();
+        assert_eq!(has_content(&mut host), expected, "{prompt:?}, {text:?}");
+    }
+}
+
+#[test]
 fn project_retarget_preserves_content_and_empty_drafts_open_the_destinations_existing_session() {
     let (mut h, _client, s, d) = setup();
     let source = h
@@ -2036,6 +2089,7 @@ fn palette_caps_ranked_message_matches_at_ten() {
 }
 
 type DraftLaunchResult = Result<t3_client::types::ThreadKey, ClientError>;
+type HeldDiscard = Rc<RefCell<Option<futures::channel::oneshot::Receiver<()>>>>;
 
 struct WorktreeDraft {
     host: Harness,
@@ -2048,6 +2102,7 @@ struct WorktreeDraft {
     frames: futures::channel::mpsc::UnboundedSender<Value>,
     cancel_result: Option<futures::channel::oneshot::Sender<Value>>,
     discard_ack: Rc<Cell<bool>>,
+    pending_discard: HeldDiscard,
     result: Rc<RefCell<Option<DraftLaunchResult>>>,
 }
 
@@ -2111,6 +2166,8 @@ impl WorktreeDraft {
         let original_reply = RefCell::new(original_reply);
         let discard_ack = Rc::new(Cell::new(true));
         let acknowledge_discard = discard_ack.clone();
+        let pending_discard = HeldDiscard::default();
+        let discard = pending_discard.clone();
         host.server().state.borrow_mut().extra_rpc = Some(Rc::new(move |request| {
             use t3_rpc::{Exit, HandlerOutput};
             let payload = &request.payload;
@@ -2160,7 +2217,16 @@ impl WorktreeDraft {
                     if acknowledge_discard.get() {
                         reply["discardedUnstartedDraft"] = true.into();
                     }
-                    HandlerOutput::Unary(futures::future::ready(Exit::success(reply)).boxed_local())
+                    let held = discard.borrow_mut().take();
+                    HandlerOutput::Unary(
+                        async move {
+                            if let Some(held) = held {
+                                held.await.expect("release discard acknowledgement");
+                            }
+                            Exit::success(reply)
+                        }
+                        .boxed_local(),
+                    )
                 }
                 "worktreeSetup.cancel" => {
                     let reply = cancel_reply
@@ -2208,6 +2274,7 @@ impl WorktreeDraft {
             frames,
             cancel_result: Some(cancel_result),
             discard_ack,
+            pending_discard,
             result,
         };
         this.frame("running", 2, false);
@@ -2271,6 +2338,33 @@ impl WorktreeDraft {
                 .act_on_draft_setup(id, snapshot, DraftSetupAction::WorkLocally)
                 .await
         }
+    }
+
+    fn hold_discard(&self) -> futures::channel::oneshot::Sender<()> {
+        let (release, held) = futures::channel::oneshot::channel();
+        self.pending_discard.borrow_mut().replace(held);
+        release
+    }
+
+    fn retry(&mut self) -> Rc<RefCell<Option<DraftLaunchResult>>> {
+        let revision = self.draft_view().revision;
+        let service = self.drafts.clone();
+        let id = self.id.clone();
+        let result = Rc::new(RefCell::new(None));
+        let outcome = result.clone();
+        self.host.spawn(async move {
+            *outcome.borrow_mut() = Some(
+                service
+                    .submit(
+                        id,
+                        revision,
+                        t3_client::operations::ComposerDispatchMode::Auto,
+                    )
+                    .await,
+            );
+        });
+        self.host.settle();
+        result
     }
 
     fn reply_cancel(&mut self, cancelled: Value) {
@@ -2801,6 +2895,108 @@ fn replacing_a_draft_requires_an_explicit_discard_acknowledgement() {
     assert_eq!(h.requests("orchestration.launchThread").len(), 1);
     assert_eq!(h.drafts.draft_key(&h.id), Some(h.key.clone()));
     assert_eq!(h.draft_view().prompt, "run this once");
+}
+
+#[test]
+fn an_unsettled_draft_submission_refuses_even_a_direct_retry() {
+    let mut h = WorktreeDraft::start();
+    h.frames.close_channel();
+    h.host.settle();
+    assert!(matches!(
+        &*h.result.borrow(),
+        Some(Err(ClientError::DeliveryUnknown))
+    ));
+    assert_eq!(
+        h.client.composer_drafts().document().borrow()["draftThreadsByThreadKey"][&h.id]["rustWorktreeDraftSubmission"]
+            ["settled"],
+        false
+    );
+    let outcome = h.retry();
+    assert!(
+        matches!(&*outcome.borrow(), Some(Err(ClientError::InvalidPayload(message)))
+        if message == "This draft is already being sent.")
+    );
+    assert!(h.requests("orchestration.dispatchCommand").is_empty());
+    assert_eq!(h.requests("orchestration.launchThread").len(), 1);
+    assert_eq!(h.draft_view().prompt, "run this once");
+}
+
+#[test]
+fn editing_while_a_retry_discards_the_original_prevents_a_second_launch() {
+    let mut h = WorktreeDraft::start();
+    h.frame("failed", 3, false);
+    let discard = h.hold_discard();
+    let outcome = h.retry();
+    assert_eq!(h.requests("orchestration.dispatchCommand").len(), 1);
+    assert!(outcome.borrow().is_none());
+    h.drafts.set_prompt(&h.id, "new intent".into(), 10).unwrap();
+    discard.send(()).unwrap();
+    h.host.settle();
+    assert!(matches!(
+        &*outcome.borrow(),
+        Some(Err(ClientError::SessionChanged))
+    ));
+    assert_ne!(h.drafts.draft_key(&h.id), Some(h.key.clone()));
+    assert_eq!(h.requests("orchestration.launchThread").len(), 1);
+    assert_eq!(h.draft_view().prompt, "new intent");
+}
+
+#[test]
+fn editing_after_requesting_work_locally_prevents_discarding_the_original() {
+    let mut h = WorktreeDraft::start();
+    let view = h.view().unwrap();
+    let action = h.work_locally(&view);
+    h.host.spawn(async move { action.await.unwrap() });
+    h.host.settle();
+    assert_eq!(h.requests("worktreeSetup.cancel").len(), 1);
+    h.reply_cancel(json!({"cancelled":true}));
+    h.drafts.set_prompt(&h.id, "new intent".into(), 10).unwrap();
+    h.frame("cancelled", 3, false);
+    assert!(matches!(
+        &*h.result.borrow(),
+        Some(Err(ClientError::SessionChanged))
+    ));
+    assert!(h.requests("orchestration.dispatchCommand").is_empty());
+    assert_eq!(h.requests("orchestration.launchThread").len(), 1);
+    assert_eq!(h.draft_view().prompt, "new intent");
+}
+
+#[test]
+fn editing_while_work_locally_discards_the_original_prevents_local_launch() {
+    let mut h = WorktreeDraft::start();
+    let view = h.view().unwrap();
+    let discard = h.hold_discard();
+    let action = h.work_locally(&view);
+    h.host.spawn(async move { action.await.unwrap() });
+    h.host.settle();
+    h.reply_cancel(json!({"cancelled":true}));
+    h.frame("cancelled", 3, false);
+    assert_eq!(h.requests("orchestration.dispatchCommand").len(), 1);
+    assert!(h.result.borrow().is_none());
+    h.drafts.set_prompt(&h.id, "new intent".into(), 10).unwrap();
+    discard.send(()).unwrap();
+    h.host.settle();
+    assert!(matches!(
+        &*h.result.borrow(),
+        Some(Err(ClientError::SessionChanged))
+    ));
+    assert_ne!(h.drafts.draft_key(&h.id), Some(h.key.clone()));
+    assert_eq!(h.requests("orchestration.launchThread").len(), 1);
+    assert_eq!(h.draft_view().prompt, "new intent");
+}
+
+#[test]
+fn setup_stream_error_after_handoff_exits_without_waiting_for_the_shell() {
+    let mut h = WorktreeDraft::start();
+    h.frame("done", 3, true);
+    assert!(h.result.borrow().is_none(), "still waiting for the shell");
+    h.frames.unbounded_send(json!({"invalid":true})).unwrap();
+    h.host.settle();
+    assert!(matches!(
+        &*h.result.borrow(),
+        Some(Err(ClientError::DeliveryUnknown))
+    ));
+    assert!(h.draft_view().setup.is_none());
 }
 
 #[test]

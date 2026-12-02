@@ -645,13 +645,13 @@ pub struct TerminalContextDraft {
     pub text: String,
 }
 
+pub(crate) fn terminal_context_has_text(text: &str) -> bool {
+    !text.replace("\r\n", "\n").trim_matches('\n').is_empty()
+}
+
 impl TerminalContextDraft {
     pub fn has_text(&self) -> bool {
-        !self
-            .text
-            .replace("\r\n", "\n")
-            .trim_matches('\n')
-            .is_empty()
+        terminal_context_has_text(&self.text)
     }
     pub fn label(&self) -> String {
         if self.line_start == self.line_end {
