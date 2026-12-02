@@ -627,11 +627,7 @@ pub async fn prepare_and_start_trial_with_uid(
     let ServiceUpdate::Pending { id, db_path, .. } = pending else {
         return Err(Error::Invalid);
     };
-    if id.is_empty()
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
+    if !crate::service_launcher::backup::is_valid_backup_id(id) {
         return Err(Error::Invalid);
     }
     let db_path_ref = Path::new(db_path);
@@ -643,7 +639,7 @@ pub async fn prepare_and_start_trial_with_uid(
     crate::pinned_runtime::ensure_private_directory(&root, expected_uid).map_err(|_| Error::Io)?;
     // A directory named exactly `<id>` is a complete backup: it only ever appears by the atomic
     // rename of a finished `<id>.partial`. Its contents are not inspected.
-    if !crate::service_launcher::backup::direct_backup_child(&backup)? {
+    if !crate::service_launcher::backup::direct_backup_child(&root, &backup)? {
         crate::service_launcher::backup::remove_leftover(&partial)?;
         fs::create_dir(&partial).map_err(|_| Error::Io)?;
         #[cfg(unix)]

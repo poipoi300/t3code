@@ -13,6 +13,7 @@ use t3_host::{
     service_launcher::*,
 };
 
+#[cfg(target_os = "linux")]
 const KILLSHIM_C: &str = include_str!("launcher_crash_matrix_killshim.c");
 
 struct NoopTrialHost;
@@ -298,6 +299,7 @@ async fn item1_leftover_partial_backup_directory_recovers_without_crash_loop() {
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
+#[cfg(target_os = "linux")]
 enum Scenario {
     /// The trial migrates the database and exits 1.
     Rollback,
@@ -312,6 +314,7 @@ enum Scenario {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg(target_os = "linux")]
 enum Disk {
     /// `CARGO_TARGET_TMPDIR`: the build's own filesystem.
     Build,
@@ -320,6 +323,7 @@ enum Disk {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(target_os = "linux")]
 enum DirOrder {
     Native,
     Ascending,
@@ -327,6 +331,7 @@ enum DirOrder {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(target_os = "linux")]
 enum Kills {
     Single,
     /// After the first kill, more kills at the 1st, 3rd and 6th mutating call of the recovery.
@@ -337,33 +342,48 @@ const OLD_MAIN: &str = "MAIN-OLD";
 const OLD_WAL: &str = "WAL-OLD";
 const OLD_SHM: &str = "SHM-OLD";
 
+#[cfg(target_os = "linux")]
 fn killshim_so() -> &'static Path {
-    static SHIM: std::sync::OnceLock<(tempfile::TempDir, PathBuf)> = std::sync::OnceLock::new();
-    &SHIM
-        .get_or_init(|| {
-            let dir = tempfile::tempdir().unwrap();
-            let shim_c = dir.path().join("killshim.c");
-            let shim_so = dir.path().join("killshim.so");
-            fs::write(&shim_c, KILLSHIM_C).unwrap();
-            let cc = Command::new("cc")
-                .args([
-                    "-shared",
-                    "-fPIC",
-                    "-O2",
-                    shim_c.to_str().unwrap(),
-                    "-o",
-                    shim_so.to_str().unwrap(),
-                    "-ldl",
-                    "-lpthread",
-                ])
-                .status()
-                .expect("cc must be installed to compile killshim.so");
-            assert!(cc.success(), "failed to compile killshim.so");
-            (dir, shim_so)
-        })
-        .1
+    // Built once per source text, next to the test binaries (never in /tmp), and reused by every
+    // later run: nothing is left behind in a temporary directory.
+    static SHIM: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    SHIM.get_or_init(|| {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        KILLSHIM_C.hash(&mut hasher);
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+        let shim_so = dir.join(format!("launcher-killshim-{:016x}.so", hasher.finish()));
+        if shim_so.exists() {
+            return shim_so;
+        }
+        let scratch = tempfile::Builder::new()
+            .prefix("launcher-killshim-build-")
+            .tempdir_in(&dir)
+            .unwrap();
+        let shim_c = scratch.path().join("killshim.c");
+        let built = scratch.path().join("killshim.so");
+        fs::write(&shim_c, KILLSHIM_C).unwrap();
+        let cc = Command::new("cc")
+            .args([
+                "-shared",
+                "-fPIC",
+                "-O2",
+                shim_c.to_str().unwrap(),
+                "-o",
+                built.to_str().unwrap(),
+                "-ldl",
+                "-lpthread",
+            ])
+            .status()
+            .expect("cc must be installed to compile killshim.so");
+        assert!(cc.success(), "failed to compile killshim.so");
+        // Concurrent test processes may race here; a rename is atomic and the content is identical.
+        fs::rename(&built, &shim_so).unwrap();
+        shim_so
+    })
 }
 
+#[cfg(target_os = "linux")]
 fn matrix_case_dir(disk: Disk) -> tempfile::TempDir {
     match disk {
         Disk::Build => tempfile::Builder::new()
@@ -388,6 +408,7 @@ fn matrix_case_dir(disk: Disk) -> tempfile::TempDir {
 }
 
 /// Runs the launcher driver once, optionally under the shim. `env` is extra shim configuration.
+#[cfg(target_os = "linux")]
 fn run_matrix_driver(
     base: &Path,
     kill_at: Option<usize>,
@@ -406,8 +427,11 @@ fn run_matrix_driver(
     ])
     .env("R3_CRASH_DRIVER_MODE", "run")
     .env("R3_CRASH_DRIVER_BASE", base);
-    let shimmed =
-        kill_at.is_some() || kill_log.is_some() || order != DirOrder::Native || ebusy_dst.is_some();
+    let shimmed = kill_at.is_some()
+        || kill_log.is_some()
+        || order != DirOrder::Native
+        || ebusy_dst.is_some()
+        || !env.is_empty();
     if shimmed {
         cmd.env("LD_PRELOAD", killshim_so()).env(
             "KILL_AT",
@@ -437,6 +461,7 @@ fn run_matrix_driver(
 
 /// Creates the backup the way a first trial attempt does, then migrates the live database the
 /// way the trial would have.
+#[cfg(target_os = "linux")]
 fn take_backup_and_migrate_database(base: &Path) {
     let st = read_service_state(&base.join("runtime/service-state.json")).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -457,6 +482,7 @@ fn take_backup_and_migrate_database(base: &Path) {
     fs::remove_file(data.join("db.sqlite-shm")).unwrap();
 }
 
+#[cfg(target_os = "linux")]
 fn setup_scenario(base: &Path, ev: &Path, scenario: Scenario) {
     match scenario {
         Scenario::Rollback | Scenario::RollbackEbusy => {
@@ -491,6 +517,7 @@ fn setup_scenario(base: &Path, ev: &Path, scenario: Scenario) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn expects_trial_boots(scenario: Scenario) -> bool {
     matches!(
         scenario,
@@ -509,6 +536,7 @@ fn read_backup_root_names(base: &Path) -> Vec<String> {
 }
 
 /// Runs one scenario through every kill point. Returns the number of kill points exercised.
+#[cfg(target_os = "linux")]
 fn run_kill_matrix(scenario: Scenario, disk: Disk, order: DirOrder, kills: Kills) -> usize {
     use std::os::unix::process::ExitStatusExt;
     let label = format!("{scenario:?}/{disk:?}/{order:?}/{kills:?}");
@@ -663,6 +691,7 @@ fn run_kill_matrix(scenario: Scenario, disk: Disk, order: DirOrder, kills: Kills
     points
 }
 
+#[cfg(target_os = "linux")]
 fn run_scenario_everywhere(scenario: Scenario, min_points: usize) {
     for disk in [Disk::Build, Disk::Tmpfs] {
         for order in [DirOrder::Native, DirOrder::Ascending, DirOrder::Descending] {
@@ -1834,6 +1863,7 @@ async fn run_launcher_to_active(
     opts.shutdown_grace = Duration::from_millis(400);
     opts.backup_headroom_bytes = 0;
     opts.free_bytes_override = Some(1 << 30);
+    opts.state_dir_poll_interval = Duration::from_millis(15);
     let stop = t3_process::CancellationToken::new();
     let stop_clone = stop.clone();
     let task = tokio::spawn(async move { Launcher::run(opts, stop_clone).await });
@@ -2126,12 +2156,32 @@ fn r5_startup_sweep_removes_only_partial_and_discarding_leftovers_under_a_safe_r
     // A leftover that is a symlink or a regular file is removed itself, never followed.
     symlink(&outside, root.join("u5.partial")).unwrap();
     fs::write(root.join("u6.discarding"), b"file").unwrap();
+    // A dangling link is removed too (a `metadata` that follows links would not see it).
+    symlink("/nonexistent/t3-sweep-target", root.join("u7.partial")).unwrap();
 
     // Unsafe or foreign root: nothing is touched.
     fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
     sweep_backup_leftovers(&base, uid);
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     sweep_backup_leftovers(&base, uid + 1);
+    // A root that a group member can write to is skipped, and its mode is not repaired: whoever
+    // planted an entry while the root was writable still owns it.
+    for mode in [0o775u32, 0o770, 0o757] {
+        fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
+        sweep_backup_leftovers(&base, uid);
+        assert_eq!(
+            fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            mode,
+            "the sweep must not repair the root's mode"
+        );
+        for name in leftovers.iter().chain(&kept) {
+            assert!(
+                root.join(name).exists(),
+                "{name} must survive a {mode:04o} root"
+            );
+        }
+    }
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     for name in leftovers.iter().chain(&kept) {
         assert!(
             root.join(name).exists(),
@@ -2145,6 +2195,7 @@ fn r5_startup_sweep_removes_only_partial_and_discarding_leftovers_under_a_safe_r
     }
     assert!(fs::symlink_metadata(root.join("u5.partial")).is_err());
     assert!(!root.join("u6.discarding").exists());
+    assert!(fs::symlink_metadata(root.join("u7.partial")).is_err());
     assert_eq!(fs::read(outside.join("precious")).unwrap(), b"keep");
     for name in kept {
         assert!(
@@ -2152,6 +2203,15 @@ fn r5_startup_sweep_removes_only_partial_and_discarding_leftovers_under_a_safe_r
             "{name} is not a launcher leftover"
         );
     }
+    // A symlinked root is not swept through, even to a private directory of our own.
+    let linked_base = temp.path().join("linked-home");
+    private_dir(&linked_base.join("runtime"));
+    let target = temp.path().join("linked-target");
+    private_dir(&target);
+    private_dir(&target.join("u1.partial"));
+    symlink(&target, linked_base.join("runtime/db-backup")).unwrap();
+    sweep_backup_leftovers(&linked_base, uid);
+    assert!(target.join("u1.partial").exists());
     // No root at all is fine.
     sweep_backup_leftovers(&temp.path().join("nowhere"), uid);
 }
@@ -2248,6 +2308,13 @@ fn r5_lifecycle_syscall_order_copy_fsync_file_fsync_dir_rename_fsync_parent() {
         "root fsync must follow the publish directly: {log}"
     );
 
+    // The marker file's own bytes are flushed before its directory entry, which is before staging.
+    let marker_file_sync = find(
+        &|(op, a, _)| op == "fsync" && a.ends_with("u1/.restore-pending"),
+        marker_open,
+    )
+    .expect("the restore marker is fsynced");
+
     // The marker's directory entry is durable before the restore touches the database.
     let marker_dir_sync = find(
         &|(op, a, _)| op == "fsync" && a.ends_with(&format!("{backup_root}/u1")),
@@ -2263,6 +2330,39 @@ fn r5_lifecycle_syscall_order_copy_fsync_file_fsync_dir_rename_fsync_parent() {
         marker_dir_sync < first_staged,
         "marker must be durable before staging: {log}"
     );
+    assert!(
+        marker_file_sync < marker_dir_sync,
+        "marker bytes before its entry: {log}"
+    );
+
+    // Each staged file is fsynced before it is renamed over the database, and `userdata` is
+    // fsynced after the last of those renames.
+    let mut last_db_rename = 0;
+    for suffix in ["", "-wal", "-shm"] {
+        let db_name = format!("/userdata/db.sqlite{suffix}");
+        let staged_prefix = format!("/userdata/.db.sqlite{suffix}.restore-");
+        let rename = find(
+            &|(op, a, b)| op == "rename" && a.contains(&staged_prefix) && b.ends_with(&db_name),
+            first_staged,
+        )
+        .unwrap_or_else(|| panic!("restore renames the staged db.sqlite{suffix}: {log}"));
+        let staged_path = ops[rename].1.clone();
+        let staged_sync = find(
+            &|(op, a, _)| op == "fsync" && *a == staged_path,
+            first_staged,
+        )
+        .unwrap_or_else(|| panic!("the staged db.sqlite{suffix} is fsynced: {log}"));
+        assert!(
+            staged_sync < rename,
+            "staged db.sqlite{suffix} must be fsynced before the rename: {log}"
+        );
+        last_db_rename = last_db_rename.max(rename);
+    }
+    let userdata_sync = find(
+        &|(op, a, _)| op == "fsync" && a.ends_with("/probe-home/userdata"),
+        last_db_rename,
+    )
+    .expect("userdata is fsynced after the database renames");
 
     // Discard: rename away atomically, make that durable, only then delete.
     let discard = find(
@@ -2274,7 +2374,10 @@ fn r5_lifecycle_syscall_order_copy_fsync_file_fsync_dir_rename_fsync_parent() {
         0,
     )
     .expect("discard renames u1 to u1.discarding");
-    assert!(discard > first_staged, "restore, then state, then discard");
+    assert!(
+        discard > userdata_sync,
+        "restore, then state, then discard: {log}"
+    );
     let discard_sync = find(
         &|(op, a, _)| op == "fsync" && a.ends_with(backup_root),
         discard,
@@ -2339,4 +2442,296 @@ async fn r5_restore_never_widens_database_modes_and_drops_special_bits() {
     restore_database_backup(&base, "u1", &db, uid).unwrap();
     assert_eq!(mode("db.sqlite"), 0o400);
     assert_eq!(mode("db.sqlite-wal"), 0o644);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Round 6
+// ---------------------------------------------------------------------------------------------
+
+/// Puts a directory's mode back on drop, so a failed assertion still lets the temp dir go.
+struct ModeGuard(PathBuf);
+impl Drop for ModeGuard {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+    }
+}
+
+#[test]
+fn r6_item1_only_not_found_means_no_backup() {
+    let uid = current_euid();
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("probe-home");
+    let data = base.join("userdata");
+    let root = base.join("runtime/db-backup");
+    private_dir(&data);
+    private_dir(&base.join("runtime"));
+    private_dir(&root);
+    private_dir(&root.join("u1"));
+    for (name, text) in [("database", "OLD"), ("database-wal", "OLD-WAL")] {
+        fs::write(root.join("u1").join(name), text).unwrap();
+    }
+    let db = data.join("db.sqlite");
+    fs::write(&db, b"MIGRATED").unwrap();
+
+    // The root cannot be searched: the backup may well exist, so this is an error (EACCES), not
+    // "nothing to restore" or "nothing to discard".
+    {
+        let _guard = ModeGuard(root.clone());
+        for mode in [0o600u32, 0o000] {
+            fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(
+                restore_database_backup(&base, "u1", &db, uid).is_err(),
+                "restore with a {mode:04o} root must fail, not report no backup"
+            );
+            assert!(
+                discard_database_backup_with_uid(&base, "u1", uid).is_err(),
+                "discard with a {mode:04o} root must fail, not report no backup"
+            );
+        }
+    }
+    assert_eq!(fs::read_to_string(&db).unwrap(), "MIGRATED");
+    assert!(
+        root.join("u1/database").exists(),
+        "the backup must still be there"
+    );
+
+    // An unsearchable `runtime` directory hides the root itself: an error, not "no backup".
+    {
+        let runtime = base.join("runtime");
+        let _guard = ModeGuard(runtime.clone());
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(restore_database_backup(&base, "u1", &db, uid).is_err());
+        assert!(discard_database_backup_with_uid(&base, "u1", uid).is_err());
+    }
+    assert!(root.join("u1/database").exists());
+
+    // A symlinked root is refused before anything is looked up through it.
+    let real = temp.path().join("elsewhere");
+    private_dir(&real);
+    let linked = temp.path().join("linked-home");
+    private_dir(&linked.join("userdata"));
+    private_dir(&linked.join("runtime"));
+    symlink(&real, linked.join("runtime/db-backup")).unwrap();
+    let linked_db = linked.join("userdata/db.sqlite");
+    fs::write(&linked_db, b"LIVE").unwrap();
+    assert!(restore_database_backup(&linked, "u1", &linked_db, uid).is_err());
+    assert!(discard_database_backup_with_uid(&linked, "u1", uid).is_err());
+    // So is a root that is not a directory.
+    let filed = temp.path().join("filed-home");
+    private_dir(&filed.join("userdata"));
+    private_dir(&filed.join("runtime"));
+    fs::write(filed.join("runtime/db-backup"), b"x").unwrap();
+    let filed_db = filed.join("userdata/db.sqlite");
+    fs::write(&filed_db, b"LIVE").unwrap();
+    assert!(restore_database_backup(&filed, "u1", &filed_db, uid).is_err());
+    assert!(discard_database_backup_with_uid(&filed, "u1", uid).is_err());
+
+    // No root at all, and a 0777 root with no `<id>` in it, still mean "nothing to do".
+    let bare = temp.path().join("bare-home");
+    private_dir(&bare.join("userdata"));
+    let bare_db = bare.join("userdata/db.sqlite");
+    fs::write(&bare_db, b"LIVE").unwrap();
+    restore_database_backup(&bare, "u1", &bare_db, uid).unwrap();
+    discard_database_backup_with_uid(&bare, "u1", uid).unwrap();
+    private_dir(&bare.join("runtime"));
+    fs::create_dir(bare.join("runtime/db-backup")).unwrap();
+    fs::set_permissions(
+        bare.join("runtime/db-backup"),
+        fs::Permissions::from_mode(0o777),
+    )
+    .unwrap();
+    restore_database_backup(&bare, "u1", &bare_db, uid).unwrap();
+    discard_database_backup_with_uid(&bare, "u1", uid).unwrap();
+}
+
+#[tokio::test]
+async fn r6_item1a_unsearchable_backup_root_during_rollback_keeps_the_update_pending() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("probe-home");
+    let ev = temp.path().join("ev");
+    setup_matrix_fixture(&base, &ev, false, 0o700);
+    let data = base.join("userdata");
+    let db = data.join("db.sqlite");
+    let root = base.join("runtime/db-backup");
+    let _guard = ModeGuard(root.clone());
+    // The trial migrates the database, then something makes the backup root unsearchable.
+    install_sh_runtime(
+        &base,
+        "1.1.0",
+        0o700,
+        &format!(
+            "{boot}\nprintf 'MAIN-MIGRATED' > {db:?}\nprintf 'WAL-MIGRATED' > \"{db_s}-wal\"\nrm -f \"{db_s}-shm\"\nchmod 0600 {root:?}\nexit 1",
+            boot = sh_boot_record(&ev, &db, "trial"),
+            db = db,
+            db_s = db.display(),
+            root = root,
+        ),
+    );
+    let first = run_launcher_to_active(&base, &ev).await;
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        matches!(first, Err(Err(_))),
+        "the rollback cannot run, so the launcher must fail instead of booting the old server: {first:?}"
+    );
+    let st = read_service_state(&base.join("runtime/service-state.json")).unwrap();
+    assert!(
+        matches!(st.update, Some(ServiceUpdate::Pending { .. })),
+        "the update must stay pending: {st:?}"
+    );
+    assert!(
+        root.join("u1/database").exists(),
+        "the real backup must survive"
+    );
+    assert!(
+        !fs::read_to_string(ev.join("boots.log"))
+            .unwrap()
+            .lines()
+            .any(|l| l.starts_with("active|")),
+        "the old server must not boot on the migrated database"
+    );
+
+    // Once the root is searchable again the next start restores the old database.
+    install_sh_runtime(
+        &base,
+        "1.1.0",
+        0o700,
+        &format!("{}\nexit 1", sh_boot_record(&ev, &db, "trial")),
+    );
+    run_launcher_to_active(&base, &ev)
+        .await
+        .expect("the launcher boots the old server once the root is searchable")
+        .unwrap();
+    assert_eq!(read_db_triple(&data), [OLD_MAIN, OLD_WAL, OLD_SHM]);
+}
+
+#[tokio::test]
+async fn r6_item1b_exit_78_with_an_unsearchable_backup_root_does_not_keep_a_stale_backup_pending() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("probe-home");
+    let ev = temp.path().join("ev");
+    setup_matrix_fixture(&base, &ev, false, 0o700);
+    let data = base.join("userdata");
+    let db = data.join("db.sqlite");
+    let root = base.join("runtime/db-backup");
+    let _guard = ModeGuard(root.clone());
+    let flag = ev.join("exited-78-once");
+    // Another owner migrates the database and the backup root becomes unsearchable, then exit 78.
+    install_sh_runtime(
+        &base,
+        "1.1.0",
+        0o700,
+        &format!(
+            "{boot}\nif [ ! -f \"{flag}\" ]; then\n  touch \"{flag}\"\n  printf 'OTHER-OWNER-MIGRATED' > {db:?}\n  chmod 0600 {root:?}\n  exit 78\nfi\nprintf 'BROKEN-TRIAL-2' > {db:?}\nexit 1",
+            boot = sh_boot_record(&ev, &db, "trial"),
+            flag = flag.display(),
+            db = db,
+            root = root,
+        ),
+    );
+    let result = run_launcher_to_active(&base, &ev).await;
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    result.expect("the launcher boots the old server").unwrap();
+    let st = read_service_state(&base.join("runtime/service-state.json")).unwrap();
+    assert!(
+        matches!(
+            &st.update,
+            Some(ServiceUpdate::Failed { reason: Some(r), .. }) if r == "state-dir-owned"
+        ),
+        "a stale backup that could not be discarded must fail the update, not leave it pending: {st:?}"
+    );
+    let trials = fs::read_to_string(ev.join("boots.log"))
+        .unwrap()
+        .lines()
+        .filter(|l| l.starts_with("trial|"))
+        .count();
+    assert_eq!(trials, 1, "no second trial may run on the stale backup");
+    assert_eq!(
+        fs::read_to_string(&db).unwrap(),
+        "OTHER-OWNER-MIGRATED",
+        "the other owner's database must not be overwritten"
+    );
+}
+
+#[tokio::test]
+async fn r6_item5_prepare_checks_the_backup_id_cap_and_the_blocker_sweeps_leftovers() {
+    let uid = current_euid();
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("probe-home");
+    let ev = temp.path().join("ev");
+    setup_matrix_fixture(&base, &ev, false, 0o700);
+    let db = base.join("userdata/db.sqlite");
+
+    let long_id = "a".repeat(129);
+    let mut state = read_service_state(&base.join("runtime/service-state.json")).unwrap();
+    state.update = Some(ServiceUpdate::Pending {
+        id: long_id,
+        from_version: "1.0.0".into(),
+        target_version: "1.1.0".into(),
+        db_path: db.to_string_lossy().into_owned(),
+    });
+    assert!(
+        prepare_and_start_trial(
+            &base,
+            &state,
+            &NativeBackupCopy,
+            &NoopTrialHost,
+            t3_process::CancellationToken::new()
+        )
+        .await
+        .is_err(),
+        "a 129-byte id is not a valid backup id"
+    );
+    assert_eq!(read_backup_root_names(&base), Vec::<String>::new());
+
+    // The request-time check removes crash leftovers before it measures free space.
+    let root = base.join("runtime/db-backup");
+    private_dir(&root);
+    for name in ["u8.partial", "u9.discarding"] {
+        private_dir(&root.join(name));
+        fs::write(root.join(name).join("database"), b"x").unwrap();
+    }
+    private_dir(&root.join("keep"));
+    assert_eq!(
+        database_backup_blocker(&base, &db, 0, Some(1 << 30), uid).unwrap(),
+        None
+    );
+    let mut names = read_backup_root_names(&base);
+    names.sort();
+    assert_eq!(names, vec!["keep".to_owned()]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn r6_item4_a_failed_fsync_of_the_database_directory_fails_the_restore_and_is_retried() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("probe-home");
+    let ev = temp.path().join("ev");
+    setup_matrix_fixture(&base, &ev, false, 0o700);
+    // `fsync(userdata)` fails with EIO after the database files were renamed into place.
+    let first = run_matrix_driver(
+        &base,
+        None,
+        None,
+        DirOrder::Native,
+        &[("FSYNC_FAIL", Path::new("/probe-home/userdata"))],
+        None,
+    );
+    assert!(
+        !first.status.success(),
+        "a failed fsync of the database directory must not be reported as a finished rollback: {first:?}"
+    );
+    let st = read_service_state(&base.join("runtime/service-state.json")).unwrap();
+    assert!(
+        matches!(st.update, Some(ServiceUpdate::Pending { .. })),
+        "the update must stay pending for the retry: {st:?}"
+    );
+    assert!(base.join("runtime/db-backup/u1/.restore-pending").exists());
+    // The retry restores again from the kept backup.
+    let second = run_matrix_driver(&base, None, None, DirOrder::Native, &[], None);
+    assert!(second.status.success(), "{second:?}");
+    assert_eq!(
+        read_db_triple(&base.join("userdata")),
+        [OLD_MAIN, OLD_WAL, OLD_SHM]
+    );
+    assert_eq!(read_backup_root_names(&base), Vec::<String>::new());
 }

@@ -200,16 +200,27 @@ pub fn database_backup_dir(base_dir: &Path, update_id: &str) -> Result<PathBuf> 
     Ok(base_dir.join("runtime/db-backup").join(update_id))
 }
 
-/// Whether `target` is a backup directory directly under the backup root. Absent is `Ok(false)`;
-/// a symbolic link or a non-directory is refused.
-pub(crate) fn direct_backup_child(target: &Path) -> Result<bool> {
-    let Ok(meta) = fs::symlink_metadata(target) else {
-        return Ok(false);
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(Error::Refused("backup directory is a symbolic link"));
+/// Whether `target` is a backup directory directly under the backup root `root`. Like the TS
+/// `pathExists`, only "not found" means "no backup": every other error is an error, so an
+/// unreadable or unsearchable root can never be mistaken for an empty one. The root is looked
+/// at first, without following a symbolic link, so a link cannot redirect the lookup.
+pub(crate) fn direct_backup_child(root: &Path, target: &Path) -> Result<bool> {
+    match fs::symlink_metadata(root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(Error::Io),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(Error::Refused("unsafe backup root directory"));
+        }
+        Ok(_) => {}
     }
-    Ok(true)
+    match fs::symlink_metadata(target) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(Error::Io),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            Err(Error::Refused("backup directory is a symbolic link"))
+        }
+        Ok(_) => Ok(true),
+    }
 }
 
 pub(crate) fn backup_root(base_dir: &Path) -> PathBuf {
@@ -226,9 +237,18 @@ fn discarding_backup_dir(root: &Path, update_id: &str) -> PathBuf {
 
 /// Flushes a directory's entries (creates, renames, removals) to disk.
 pub(crate) fn sync_directory(path: &Path) -> Result<()> {
-    fs::File::open(path)
-        .and_then(|dir| dir.sync_all())
-        .map_err(|_| Error::Io)
+    #[cfg(unix)]
+    {
+        fs::File::open(path)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|_| Error::Io)
+    }
+    // Windows cannot open a directory to flush it.
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
 }
 
 /// Deletes whatever sits at `path` without following a symbolic link. Absent is fine.
@@ -268,6 +288,8 @@ pub fn database_backup_blocker(
     ensure_private_directory(&runtime_dir, expected_uid).map_err(|_| Error::Io)?;
     let root = runtime_dir.join("db-backup");
     ensure_private_directory(&root, expected_uid).map_err(|_| Error::Io)?;
+    // Leftovers of an earlier crash or failed delete must not count against the free space.
+    sweep_backup_leftovers(base_dir, expected_uid);
 
     let resolved_db = resolve_database_target_path(db_path)?;
     let mut needed = 0u64;
@@ -315,12 +337,37 @@ fn available_disk_bytes(target: &Path) -> Option<u64> {
         .map(|(_, avail)| avail)
 }
 
+/// A read-only check: `root` is a directory (not a link) owned by `expected_uid` that no group
+/// or other user can write to. Unlike `verify_owned_directory` it never repairs the mode: a
+/// group member who could write the root may have planted entries that are still theirs.
+fn is_private_backup_root(root: &Path, expected_uid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let Ok(dir) = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(root)
+        else {
+            return false;
+        };
+        dir.metadata().is_ok_and(|meta| {
+            meta.is_dir() && meta.uid() == expected_uid && meta.mode() & 0o022 == 0
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root, expected_uid);
+        false
+    }
+}
+
 /// Startup sweep: deletes the `<id>.partial` and `<id>.discarding` directories (and the
 /// `<id>.staging` ones of the TypeScript launcher) that a crash left in the backup root. Neither is ever read, so removing them loses nothing. Does nothing
 /// unless the backup root is a directory owned by `expected_uid` that nobody else can write to.
 pub fn sweep_backup_leftovers(base_dir: &Path, expected_uid: u32) {
     let root = backup_root(base_dir);
-    if verify_owned_directory(&root, expected_uid).is_err() {
+    if !is_private_backup_root(&root, expected_uid) {
         return;
     }
     let Ok(entries) = fs::read_dir(&root) else {
@@ -360,7 +407,7 @@ pub fn discard_database_backup_with_uid(
 ) -> Result<()> {
     let root = backup_root(base_dir);
     let backup = database_backup_dir(base_dir, update_id)?;
-    if !direct_backup_child(&backup)? {
+    if !direct_backup_child(&root, &backup)? {
         return Ok(());
     }
     verify_owned_directory(&root, expected_uid)
@@ -399,7 +446,7 @@ pub fn restore_database_backup_with_uids(
     let backup = database_backup_dir(base_dir, update_id)?;
     // Only a complete `<id>` is ever read. With none there is nothing to restore, so an unsafe
     // backup root must not turn "nothing to restore" into a launcher that cannot start.
-    if !direct_backup_child(&backup)? {
+    if !direct_backup_child(&root, &backup)? {
         return Ok(());
     }
     verify_owned_directory(&root, expected_runtime_uid)
@@ -556,9 +603,13 @@ pub fn restore_database_backup_with_uids(
             }
         }
     }
-    #[cfg(unix)]
-    if let Ok(dir_file) = fs::File::open(target_parent) {
-        let _ = dir_file.sync_all();
+    sync_directory(target_parent)?;
+    if let Some(link_parent) = db_path.parent()
+        && resolved_db != db_path
+        && link_parent != target_parent
+    {
+        // The removal of stale sidecar links happened in the symlink's own directory.
+        sync_directory(link_parent)?;
     }
     Ok(())
 }

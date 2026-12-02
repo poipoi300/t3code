@@ -18,6 +18,7 @@
  *   EBUSY_DST=text   fail rename(staged `.restore-` file, dst) with EBUSY when dst contains text and exists
  *   EBUSY_LOG=file   append every injected EBUSY
  *   READDIR_ORDER=asc|desc   serve every directory listing sorted by name, so the order is the same on every filesystem
+ *   FSYNC_FAIL=suffix        fsync(2) of a path ending in suffix fails with EIO
  */
 static long counter = 0, kill_at = -1;
 static pid_t main_pid = 0;
@@ -25,6 +26,7 @@ static FILE *logf = NULL, *ebusy_logf = NULL;
 static const char *marker = "probe-home";
 static const char *ebusy_dst = NULL;
 static int order = 0; /* 0 native, 1 asc, -1 desc */
+static const char *fsync_fail = NULL;
 
 __attribute__((constructor)) static void init(void) {
   const char *k = getenv("KILL_AT");
@@ -35,6 +37,7 @@ __attribute__((constructor)) static void init(void) {
   ebusy_dst = getenv("EBUSY_DST");
   const char *el = getenv("EBUSY_LOG");
   if (el) ebusy_logf = fopen(el, "a");
+  fsync_fail = getenv("FSYNC_FAIL");
   const char *o = getenv("READDIR_ORDER");
   if (o && !strcmp(o, "asc")) order = 1;
   if (o && !strcmp(o, "desc")) order = -1;
@@ -75,16 +78,22 @@ int unlink(const char *a) { hit("unlink", a, ""); REAL(unlink,int,(const char*))
 int unlinkat(int d, const char *a, int f) { hit("unlinkat", a, d==AT_FDCWD?"cwd":"dirfd"); REAL(unlinkat,int,(int,const char*,int)); return real_unlinkat(d,a,f); }
 int rmdir(const char *a) { hit("rmdir", a, ""); REAL(rmdir,int,(const char*)); return real_rmdir(a); }
 int mkdir(const char *a, mode_t m) { hit("mkdir", a, ""); REAL(mkdir,int,(const char*,mode_t)); return real_mkdir(a,m); }
-static void hit_fd(const char *op, int fd) {
+/* Counts the call and returns 1 when it must fail (FSYNC_FAIL matches the fd's path). */
+static int hit_fd(const char *op, int fd) {
   char link[64], path[4096];
   snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
   ssize_t n = readlink(link, path, sizeof path - 1);
-  if (n <= 0) return;
+  if (n <= 0) return 0;
   path[n] = 0;
-  if (path[0] != '/') return; /* pipes, sockets, anonymous inodes: not our files */
+  if (path[0] != '/') return 0; /* pipes, sockets, anonymous inodes: not our files */
   hit(op, path, "");
+  if (fsync_fail && getpid() == main_pid && strstr(path, marker)) {
+    size_t pl = strlen(path), sl = strlen(fsync_fail);
+    return pl >= sl && !strcmp(path + pl - sl, fsync_fail);
+  }
+  return 0;
 }
-int fsync(int fd) { hit_fd("fsync", fd); REAL(fsync,int,(int)); return real_fsync(fd); }
+int fsync(int fd) { if (hit_fd("fsync", fd)) { errno = EIO; return -1; } REAL(fsync,int,(int)); return real_fsync(fd); }
 int fdatasync(int fd) { hit_fd("fdatasync", fd); REAL(fdatasync,int,(int)); return real_fdatasync(fd); }
 int chmod(const char *a, mode_t m) { hit("chmod", a, ""); REAL(chmod,int,(const char*,mode_t)); return real_chmod(a,m); }
 int fchmod(int fd, mode_t m) { hit_fd("fchmod", fd); REAL(fchmod,int,(int,mode_t)); return real_fchmod(fd,m); }
