@@ -25,7 +25,6 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use t3_contracts::log_safe::LogText;
 use tokio::io::BufReader;
 
 const SERVICE_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
@@ -168,12 +167,12 @@ impl LauncherLog {
     /// Writes only static event names and non-secret identifiers (`version`, `updateId`, `role`, `code`).
     fn info(&self, event: &'static str, fields: &[(&'static str, &str)]) {
         self.write_line("INFO", event, fields);
-        t3_contracts::log::info!(event = LogText::new(event.to_owned()), "service launcher");
+        t3_contracts::log::info!(event = event, "service launcher");
     }
 
     fn warn(&self, event: &'static str, fields: &[(&'static str, &str)]) {
         self.write_line("WARN", event, fields);
-        t3_contracts::log::warn!(event = LogText::new(event.to_owned()), "service launcher");
+        t3_contracts::log::warn!(event = event, "service launcher");
     }
 
     fn write_line(
