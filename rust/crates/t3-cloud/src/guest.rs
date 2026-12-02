@@ -378,7 +378,7 @@ pub struct Upload<'a> {
     pub size: u64,
     pub header: &'a [u8],
 }
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttachmentDraft {
     pub image: bool,
     pub name: String,
@@ -394,6 +394,41 @@ pub fn image_signature(mime: &str, header: &[u8]) -> bool {
         _ => false,
     }
 }
+/// Control characters and separators would break the name in headers and on disk, and direction
+/// overrides would let `invoice\u{202e}fdp.exe` show as a PDF (`safeName` in `guestAttachments.ts`).
+fn safe_upload_name(name: &str, fallback: &str) -> String {
+    let replaced: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\\' | '/' | '\u{061c}' | '\u{200e}' | '\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    // `slice(0, 255)` counts UTF-16 units; a pair is kept or dropped whole.
+    let mut units = 0;
+    let name: String = t3_contracts::wire::trim_js(&replaced)
+        .chars()
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= 255
+        })
+        .collect();
+    if name.is_empty() {
+        fallback.into()
+    } else {
+        name
+    }
+}
+
+/// What the files of one message become, as `classifyGuestUploads` decides: supported images as
+/// images, anything else that is not an image as a file; other image types, empty files, too many
+/// files and too many bytes are refused.
 pub fn classify_uploads(uploads: &[Upload<'_>]) -> Result<Vec<AttachmentDraft>> {
     if uploads.len() > GUEST_MESSAGE_MAX_ATTACHMENTS {
         return Err(fail(GuestFailure::TooManyFiles));
@@ -405,12 +440,41 @@ pub fn classify_uploads(uploads: &[Upload<'_>]) -> Result<Vec<AttachmentDraft>> 
     if total > GUEST_MESSAGE_MAX_ATTACHMENT_BYTES {
         return Err(fail(GuestFailure::TooLarge));
     }
-    uploads.iter().map(|u|{
-        let mime=u.content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-        let image=mime.starts_with("image/");
-        if u.size==0 || image && !image_signature(&mime,u.header){return Err(fail(GuestFailure::UnsupportedFile));}
-        let name=u.name.chars().map(|c|if c.is_control() || matches!(c,'\\'|'/'|'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'){'_'}else{c}).collect::<String>();
-        let name=name.trim().chars().take(255).collect::<String>();
-        Ok(AttachmentDraft {image,name:if name.is_empty(){if image{"image"}else{"file"}.to_owned()}else{name},mime_type:if mime.is_empty() || mime.len()>100 {"application/octet-stream".into()}else{mime},size:u.size})
-    }).collect()
+    uploads
+        .iter()
+        .map(|upload| {
+            let mime =
+                t3_contracts::wire::trim_js(upload.content_type.split(';').next().unwrap_or(""))
+                    .to_lowercase();
+            let mime = if mime.is_empty() {
+                "application/octet-stream".to_owned()
+            } else {
+                mime
+            };
+            if upload.size == 0 {
+                return Err(fail(GuestFailure::UnsupportedFile));
+            }
+            if mime.starts_with("image/") {
+                if !image_signature(&mime, upload.header) {
+                    return Err(fail(GuestFailure::UnsupportedFile));
+                }
+                return Ok(AttachmentDraft {
+                    image: true,
+                    name: safe_upload_name(upload.name, "image"),
+                    mime_type: mime,
+                    size: upload.size,
+                });
+            }
+            Ok(AttachmentDraft {
+                image: false,
+                name: safe_upload_name(upload.name, "file"),
+                mime_type: if mime.encode_utf16().count() <= 100 {
+                    mime
+                } else {
+                    "application/octet-stream".to_owned()
+                },
+                size: upload.size,
+            })
+        })
+        .collect()
 }
