@@ -49,11 +49,18 @@ impl ManagerOptions {
         Self {
             logs_dir: logs_dir.into(),
             env: std::env::vars_os()
-                .map(|(k, v)| {
-                    (
-                        k.to_string_lossy().into_owned(),
-                        v.to_string_lossy().into_owned(),
-                    )
+                .filter_map(|(k, v)| {
+                    let key = k.to_string_lossy().into_owned();
+                    if matches!(
+                        key.as_str(),
+                        "T3_SERVICE_LAUNCHER_SOCKET"
+                            | "T3_SERVICE_LAUNCHER_CONTEXT"
+                            | "NODE_CHANNEL_FD"
+                            | "NODE_CHANNEL_SERIALIZATION_MODE"
+                    ) {
+                        return None;
+                    }
+                    Some((key, v.to_string_lossy().into_owned()))
                 })
                 .collect(),
             home: std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
@@ -2010,5 +2017,43 @@ mod tests {
                 .is_empty()
         );
         manager.shutdown().await.expect("terminal shutdown");
+    }
+
+    #[test]
+    fn manager_options_scrubs_inherited_service_launcher_environment_variables() {
+        if std::env::var_os("T3_TEST_TERMINAL_SCRUB_CHILD").is_some() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let opts = ManagerOptions::new(root.path());
+            for key in [
+                "T3_SERVICE_LAUNCHER_SOCKET",
+                "T3_SERVICE_LAUNCHER_CONTEXT",
+                "NODE_CHANNEL_FD",
+                "NODE_CHANNEL_SERIALIZATION_MODE",
+            ] {
+                assert!(
+                    !opts.env.contains_key(key),
+                    "ManagerOptions leaked {key} into terminal env"
+                );
+            }
+            assert_eq!(
+                opts.env.get("T3_TEST_KEEP_VAR").map(String::as_str),
+                Some("kept")
+            );
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "manager::tests::manager_options_scrubs_inherited_service_launcher_environment_variables",
+            ])
+            .env("T3_TEST_TERMINAL_SCRUB_CHILD", "1")
+            .env("T3_TEST_KEEP_VAR", "kept")
+            .env("T3_SERVICE_LAUNCHER_SOCKET", "/tmp/secret.sock")
+            .env("T3_SERVICE_LAUNCHER_CONTEXT", "{\"protocol\":4}")
+            .env("NODE_CHANNEL_FD", "9")
+            .env("NODE_CHANNEL_SERIALIZATION_MODE", "json")
+            .status()
+            .expect("spawn child test");
+        assert!(status.success());
     }
 }

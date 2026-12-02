@@ -287,6 +287,15 @@ pub fn spawn(options: &ProcessOptions) -> Result<SpawnedProcess, ProcessError> {
         }
         if !options.inherit_env {
             command.env_clear();
+        } else {
+            for key in [
+                "T3_SERVICE_LAUNCHER_SOCKET",
+                "T3_SERVICE_LAUNCHER_CONTEXT",
+                "NODE_CHANNEL_FD",
+                "NODE_CHANNEL_SERIALIZATION_MODE",
+            ] {
+                command.env_remove(key);
+            }
         }
         for (key, value) in &options.env {
             if let Some(value) = value {
