@@ -965,9 +965,9 @@ mod tests {
 
     #[test]
     fn emphasis_shapes_cost_grows_linearly_with_the_reply() {
-        // Every closing marker looked back over every sequence before it, and every match moved
-        // the sequences after it: 128 KB of `~~a~~` cost 95 s in a debug build, and 8 to 12 s
-        // for the others, of which about 1 s is the cost of reading 128 KB at all.
+        // Every closing marker looked back over every sequence, and every match moved the
+        // sequences after it: 128 KB of `~~a~~` cost 95 s in a debug build, and 8 to 12 s for the
+        // others. They now cost 3 to 7 s there, which is linear.
         for unit in ["~~a~~", "~a~", "*a*", "a_ "] {
             assert_reads_in_linear_time(unit);
         }
