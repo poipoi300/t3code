@@ -949,6 +949,29 @@ pub fn markdown_math(
     formula: Memo<nsh_base::text_view::TextViewMath>,
     focusable: bool,
 ) -> impl IntoElement {
+    markdown_math_with_source(formula, focusable, None)
+}
+
+pub(super) fn markdown_math_with_source(
+    formula: Memo<nsh_base::text_view::TextViewMath>,
+    focusable: bool,
+    source: Option<nsh_base::text_view::TextViewSource>,
+) -> impl IntoElement {
+    let text = text(move || formula.with(|f| SharedString::from(math_source(&f.tex, f.display))))
+        .select_text();
+    let text = match source {
+        Some(source) => formula.with(|formula| {
+            let tex = formula.tex.trim_matches(js_space);
+            let start = formula.tex.len() - formula.tex.trim_start_matches(js_space).len();
+            let mounted = math_source(&formula.tex, formula.display);
+            let prefix = if formula.display { 3 } else { 2 };
+            match source.slice(start..start + tex.len()) {
+                Some(source) => source.tag(text, &mounted, prefix..prefix + tex.len()),
+                None => text,
+            }
+        }),
+        None => text,
+    };
     let result = view()
         // The block timeline has one scroller; long fallback TeX wraps inside its block.
         .app_class(move || {
@@ -961,12 +984,7 @@ pub fn markdown_math(
         .child(
             view()
                 .app_class(tw("block max-w-full px-0.5 py-0.75"))
-                .child(
-                    text(move || {
-                        formula.with(|f| SharedString::from(math_source(&f.tex, f.display)))
-                    })
-                    .select_text(),
-                ),
+                .child(text),
         );
     if focusable {
         result.role(AccessibilityRole::Group).label(move || {

@@ -14,7 +14,7 @@ use crate::screens::composer::send::{ComposerSendClient, PendingMessages, pendin
 use crate::screens::thread::citations::{CitationDocument, ThreadCitations, selection_toolbar};
 use crate::screens::thread::find::{FindKind, FindState, ThreadFind, thread_find_bar};
 use crate::screens::thread::markdown::base::{
-    ChatMarkdownSettings, MarkdownCitationMark, MarkdownTableBudget, chat_markdown,
+    ChatMarkdownSettings, MarkdownCitation, MarkdownTableBudget, chat_markdown,
     chat_markdown_blocks, chat_markdown_leaf, parse_chat_markdown, starts_with_heading,
 };
 use crate::screens::thread::markdown::code_block::{
@@ -539,7 +539,7 @@ impl BlockListModel {
                             .with(PreserveLineBreaks(leaf.preserve_line_breaks)),
                     );
                     links.decorate_document(&mut parsed);
-                    document.add_markdown(block.id.clone(), &parsed);
+                    document.add(block.id.clone(), &parsed.plain_text());
                 }
             }
         }
@@ -1394,12 +1394,15 @@ fn prose_cell(
         .as_ref()
         .and_then(|thread| thread.citations.clone())
         .filter(|_| assistant);
-    let mark = citations.as_ref().map(|citations| {
+    let citation = citations.as_ref().map(|citations| {
         let mark = citations.mark;
-        MarkdownCitationMark(computed(move || {
-            let mark = mark.get()?;
-            cell.with(|cell| (cell.id == CellId::Block(mark.block.clone())).then_some(mark))
-        }))
+        MarkdownCitation {
+            source: signal(None),
+            mark: computed(move || {
+                let mark = mark.get()?;
+                cell.with(|cell| (cell.id == CellId::Block(mark.block.clone())).then_some(mark))
+            }),
+        }
     });
     let table_budget = MarkdownTableBudget(computed(move || {
         leaf.with(|leaf| leaf.as_ref().map_or(0, |leaf| leaf.block.table_cell_budget))
@@ -1413,8 +1416,8 @@ fn prose_cell(
             untracked(|| {
                 provide_context(plugins.clone().with(PreserveLineBreaks(preserve)));
                 provide_context(table_budget);
-                if let Some(mark) = mark {
-                    provide_context(mark);
+                if let Some(citation) = citation {
+                    provide_context(citation);
                 }
                 chat_markdown(
                     move || {
@@ -1429,7 +1432,7 @@ fn prose_cell(
             })
         }))
         .into_element();
-    let Some(citations) = citations else {
+    let (Some(citations), Some(citation)) = (citations, citation) else {
         return prose;
     };
     let key = options.thread.as_ref().map(|thread| thread.key.clone());
@@ -1438,6 +1441,7 @@ fn prose_cell(
     let links = markdown_link_context();
     selection_toolbar(prose, citations, move |selection| {
         let key = key.as_ref()?;
+        let source = citation.source.get_untracked()?;
         cell.with_untracked(|cell| {
             let MessagesTimelineRowContent::Message { message, .. } = &cell.row.content else {
                 return None;
@@ -1458,7 +1462,7 @@ fn prose_cell(
                             context: links.get_untracked(),
                         },
                     )?
-                    .capture(key, message_id.clone(), block, selection)
+                    .capture(key, message_id.clone(), block, &source, selection)
             })
         })
     })

@@ -1291,26 +1291,42 @@ fn start_citation_fixture() -> Headless {
     app
 }
 
-// Headless NSH simulates inputs, but doesn't synthesize native selectable-view
-// events from a drag. Feed the platform event at the mounted selectable scope.
+// The headless engine exposes what mounted. The native selection model
+// uses those same runs, and the engine decodes the reported mounted positions.
 fn citation_selection(app: &mut Headless, start: Option<u32>, selected: &str) {
-    use nsh_core::PayloadValue;
-    let id = app
-        .screen()
-        .id("id:assistant-citation-source")
-        .expect("selectable source");
-    // GTK and the web send exactly these two fields, with no page bounds.
-    let mut payload = vec![("text", PayloadValue::Str(selected.into()))];
+    use nsh_core::{
+        PayloadValue,
+        selection::{SelectionModel, SelectionTexts, TextPosition},
+    };
+    let id = app.screen().id("id:assistant-citation-source").unwrap();
+    let mounted = MountedCitationTexts::within(app.screen(), id);
+    let mut runs = String::new();
     if let Some(start) = start {
-        payload.push(("start", PayloadValue::Number(f64::from(start))));
+        let mut model = SelectionModel::default();
+        for i in 0..mounted.len() {
+            for (byte, _) in mounted.content(i).match_indices(selected) {
+                let from = mounted.content(i)[..byte].encode_utf16().count() as u32;
+                let to = from + selected.encode_utf16().count() as u32;
+                model.select_range(
+                    &mounted,
+                    TextPosition::new(i, from),
+                    TextPosition::new(i, to),
+                );
+                if model.start_offset(&mounted) == start {
+                    runs = model.selection_runs(&mounted);
+                }
+            }
+        }
     }
     app.engine().control().dispatch_event(
         id,
         EventKind::SelectionChange,
-        EventPayload::Map(payload),
+        EventPayload::Map(vec![
+            ("text", PayloadValue::Str(selected.into())),
+            ("selectionRuns", PayloadValue::Str(runs)),
+        ]),
     );
-    app.next_frame(std::time::Duration::from_secs(2))
-        .expect("selection frame");
+    app.next_frame(std::time::Duration::from_secs(2)).unwrap();
 }
 
 #[test]
@@ -1489,50 +1505,6 @@ fn citation_stale_selection_and_comment_cannot_modify_a_replacement() {
     );
 }
 
-#[test]
-fn citation_capture_requires_the_native_offset_and_its_exact_text() {
-    use crate::screens::thread::{blocks::flatten::BlockId, citations::CitationDocument};
-    use t3_contracts::base_schemas::MessageId;
-
-    let key = ThreadKey {
-        environment: EnvironmentId("env".into()),
-        thread: ThreadId("thread".into()),
-    };
-    let block = BlockId {
-        message_id: "assistant-row".into(),
-        index: 1,
-    };
-    let id = MessageId("assistant-message".into());
-    let mut document = CitationDocument::default();
-    document.add(block.clone(), "Before 🦀 selected words after");
-    let mut selection = nsh_core::element::TextSelectionEvent::default();
-    selection.text = "selected words".into();
-
-    assert!(
-        document
-            .capture(&key, id.clone(), &block, &selection)
-            .is_none()
-    );
-    selection.start = Some(0);
-    assert!(
-        document
-            .capture(&key, id.clone(), &block, &selection)
-            .is_none()
-    );
-    selection.start = Some(8); // Half of the crab's UTF-16 surrogate pair.
-    assert!(
-        document
-            .capture(&key, id.clone(), &block, &selection)
-            .is_none()
-    );
-    selection.start = Some(10);
-    let quote = document
-        .capture(&key, id, &block, &selection)
-        .expect("exact source");
-    assert_eq!((quote.start, quote.end), (10, 24));
-    assert_eq!(quote.prefix, "Before 🦀 ");
-}
-
 fn open_selected_comment(app: &mut Headless) {
     citation_selection(app, Some(10), "selected words");
     app.wait_for("id:assistant-selection-cite")
@@ -1561,127 +1533,43 @@ fn citation_code_lines_and_table_cells_share_their_selection_scopes() {
     }
 }
 
-#[test]
-fn citation_native_prose_offsets_align_across_markers_breaks_and_decorated_links() {
-    use crate::screens::thread::{
-        blocks::flatten::BlockId,
-        citations::CitationDocument,
-        markdown::links::{MarkdownLinkContext, MarkdownLinkPlugin},
-    };
-    use nsh_base::text_view::Parser;
-    use t3_contracts::base_schemas::MessageId;
-
-    let key = ThreadKey {
-        environment: EnvironmentId("env".into()),
-        thread: ThreadId("thread".into()),
-    };
-    let block = BlockId {
-        message_id: "row".into(),
-        index: 0,
-    };
-    let links = MarkdownLinkPlugin {
-        context: MarkdownLinkContext {
-            cwd: Some(Rc::from("/repo")),
-            ..Default::default()
-        },
-    };
-    for (source, start, selected, expected) in [
-        ("- first\n- second", 8, "second", Some("second")),
-        ("1. first\n2. second", 9, "second", Some("second")),
-        (
-            "> [!NOTE]\n> Watch out",
-            0,
-            "i\tWatch out",
-            Some("Watch out"),
-        ),
-        ("> first\n>\n> second", 6, "second", Some("second")),
-        (
-            "> first\n>\n> second",
-            0,
-            "first\nsecond",
-            Some("first\n\nsecond"),
-        ),
-        ("- [x] Task done", 0, "✓\tTask done", Some("Task done")),
-        ("> [!NOTE]\n> Use i only", 0, "i", None),
-        ("> [!NOTE]\n> Use i only", 1, "i", None),
-        ("> [!NOTE]\n> Use i only", 1, "\u{fffc}i", None),
-        ("Open `src/a.rs` later", 0, "Open  later", None),
-        ("- word\n- word", 2, "word", None),
-    ] {
-        let mut parsed = Parser::new().markdown(source);
-        links.decorate_document(&mut parsed);
-        let mut document = CitationDocument::default();
-        document.add_markdown(block.clone(), &parsed);
-        let mut selection = TextSelectionEvent::default();
-        selection.text = selected.into();
-        selection.start = Some(start);
-        let capture = document.capture(&key, MessageId("m".into()), &block, &selection);
-        assert_eq!(
-            capture.as_ref().map(|quote| quote.text.as_str()),
-            expected,
-            "{source}"
-        );
-        if let Some(capture) = capture {
-            let mark = document
-                .resolve(&capture)
-                .expect("the captured text resolves in the same cell");
-            assert_eq!(&mark.rendered[mark.range], expected.unwrap());
-        }
-    }
-}
-
-const BULLET_SOURCE: &str = "- first item\n- second item";
-const ORDERED_SOURCE: &str = "1. first item\n2. second item";
-const LOOSE_LIST_SOURCE: &str = "- first item\n\n  extra paragraph\n\n- second item";
-const REPEATED_START_SOURCE: &str = "- token\n- token";
-const REPEATED_LIST_SOURCE: &str =
-    "- Client: validates the token before sending\n- Server: validates the token on receipt";
-
-#[component]
-fn CitationListSelectionFixture() -> impl IntoElement {
-    crate::theme::install(&Default::default());
-    view().children(
-        [
-            ("bullets", BULLET_SOURCE),
-            ("ordered", ORDERED_SOURCE),
-            ("loose", LOOSE_LIST_SOURCE),
-            ("repeated", REPEATED_LIST_SOURCE),
-            ("repeated-start", REPEATED_START_SOURCE),
-        ]
-        .into_iter()
-        .map(|(id, source)| {
-            view()
-                .test_id(id)
-                .child(nsh_base::text_view().markdown(source).selectable(true))
-        }),
-    )
-}
-
-/// Reconstruct the selectable text order and frames from the mounted NSH subtree.
-struct MountedCitationTexts(Vec<nsh_testing::LayoutText>);
+/// The selectable texts and their stable mount identities.
+struct MountedCitationTexts(Vec<nsh_testing::LayoutText>, Vec<nsh_core::NodeId>);
 
 impl MountedCitationTexts {
     fn read(screen: &nsh_testing::Screen, scope: &str) -> Self {
-        let id = screen.id(scope).unwrap();
+        Self::within(screen, screen.id(scope).unwrap())
+    }
+
+    fn within(screen: &nsh_testing::Screen, id: nsh_core::NodeId) -> Self {
         let mut descendants = std::collections::BTreeSet::from([id]);
-        let mut texts = Vec::new();
-        for node in screen.layout_nodes() {
-            if !node.hidden && descendants.contains(&node.parent) {
-                descendants.insert(node.id);
-                if let Some(text) = node.text
-                    && text.text.selectable != Some(false)
-                {
-                    texts.push(text);
+        let (texts, ids) = screen
+            .layout_nodes()
+            .into_iter()
+            .filter_map(|node| {
+                if node.hidden || !descendants.contains(&node.parent) {
+                    return None;
                 }
-            }
-        }
-        Self(texts)
+                descendants.insert(node.id);
+                let text = node.text?;
+                (text.text.selectable != Some(false)).then_some((text, node.id))
+            })
+            .unzip();
+        Self(texts, ids)
     }
 }
 
 impl nsh_core::selection::SelectionTexts for MountedCitationTexts {
     fn len(&self) -> usize {
         self.0.len()
+    }
+
+    fn key(&self, i: usize) -> u64 {
+        u64::from(self.1[i])
+    }
+
+    fn selection_revision(&self, i: usize) -> u32 {
+        self.0[i].text.selection_revision
     }
 
     fn content(&self, i: usize) -> &str {
@@ -1701,532 +1589,11 @@ impl nsh_core::selection::SelectionTexts for MountedCitationTexts {
     }
 }
 
-fn capture_prose_probe(
-    parsed: &nsh_base::text_view::Document,
-    from: u32,
-    selected: &str,
-) -> t3_contracts::assistant_citations::AssistantCitation {
-    use crate::screens::thread::{blocks::flatten::BlockId, citations::CitationDocument};
-    let key = ThreadKey {
-        environment: EnvironmentId("env".into()),
-        thread: ThreadId("thread".into()),
-    };
-    let block = BlockId {
-        message_id: "row".into(),
-        index: 0,
-    };
-    let mut document = CitationDocument::default();
-    document.add_markdown(block.clone(), parsed);
-    let mut event = TextSelectionEvent::default();
-    event.start = Some(from);
-    event.text = selected.into();
-    document
-        .capture(
-            &key,
-            t3_contracts::base_schemas::MessageId("m".into()),
-            &block,
-            &event,
-        )
-        .unwrap_or_else(|| {
-            panic!(
-                "selection {selected:?} at {from} in {:?}",
-                parsed.plain_text()
-            )
-        })
-}
-
-#[test]
-fn citation_capture_uses_the_mounted_list_copy_order_and_item_offsets() {
-    use nsh_base::text_view::Parser;
-    use nsh_core::selection::{SelectionModel, SelectionTexts, TextPosition};
-
-    let mut app = Headless::start(EngineConfig {
-        ui_sets: crate::registries(),
-        ..EngineConfig::new(Root::of::<CitationListSelectionFixture>())
-    })
-    .unwrap();
-    app.first_render().unwrap();
-    let bullets = MountedCitationTexts::read(app.screen(), "id:bullets");
-    let ordered = MountedCitationTexts::read(app.screen(), "id:ordered");
-    let repeated = MountedCitationTexts::read(app.screen(), "id:repeated");
-    let mut model = SelectionModel::default();
-    let parser = Parser::new();
-    let bullets_doc = parser.markdown(BULLET_SOURCE);
-    assert_eq!(
-        (0..bullets.len())
-            .map(|i| bullets.content(i))
-            .collect::<Vec<_>>(),
-        ["first item", "•", "second item", "•"]
-    );
-    model.select_all(&bullets);
-    assert_eq!(model.text(&bullets), "first item\t•\nsecond item\t•");
-    let quote = capture_prose_probe(
-        &bullets_doc,
-        model.start_offset(&bullets),
-        &model.text(&bullets),
-    );
-    assert_eq!(quote.text, "first item\nsecond item");
-
-    for (mounted, source, expected_copy) in [
-        (&bullets, BULLET_SOURCE, "item\t•\nsecond"),
-        (&ordered, ORDERED_SOURCE, "item\t1.\nsecond"),
-    ] {
-        model.select_range(mounted, TextPosition::new(0, 6), TextPosition::new(2, 6));
-        assert_eq!(model.text(mounted), expected_copy);
-        let quote = capture_prose_probe(
-            &parser.markdown(source),
-            model.start_offset(mounted),
-            &model.text(mounted),
-        );
-        assert_eq!((quote.text.as_str(), quote.start), ("item\nsecond", 6));
-    }
-    model.select_range(&bullets, TextPosition::new(2, 0), TextPosition::new(2, 11));
-    let quote = capture_prose_probe(
-        &bullets_doc,
-        model.start_offset(&bullets),
-        &model.text(&bullets),
-    );
-    assert_eq!((quote.text.as_str(), quote.start), ("second item", 11));
-
-    for (item, prefix) in [(0, "Client: "), (2, "Server: ")] {
-        model.select_range(
-            &repeated,
-            TextPosition::new(item, 8),
-            TextPosition::new(item, 27),
-        );
-        let quote = capture_prose_probe(
-            &parser.markdown(REPEATED_LIST_SOURCE),
-            model.start_offset(&repeated),
-            &model.text(&repeated),
-        );
-        assert_eq!(quote.text, "validates the token");
-        assert!(quote.prefix.ends_with(prefix), "{}", quote.prefix);
-    }
-}
-
-#[test]
-fn citation_capture_strips_list_markers_on_separate_native_lines() {
-    use nsh_base::text_view::Parser;
-    use nsh_core::selection::SelectionModel;
-    let mut app = Headless::start(EngineConfig {
-        ui_sets: crate::registries(),
-        ..EngineConfig::new(Root::of::<CitationListSelectionFixture>())
-    })
-    .unwrap();
-    app.first_render().unwrap();
-    let mounted = MountedCitationTexts::read(app.screen(), "id:loose");
-    let mut model = SelectionModel::default();
-    model.select_all(&mounted);
-    let copy = model.text(&mounted);
-    assert_eq!(copy, "first item\nextra paragraph\n•\nsecond item\t•");
-    let quote = capture_prose_probe(&Parser::new().markdown(LOOSE_LIST_SOURCE), 0, &copy);
-    assert_eq!(quote.text, "first item\nextra paragraph\nsecond item");
-}
-
-#[test]
-fn citation_capture_keeps_web_start_of_item_offsets_for_repeated_text() {
-    use nsh_base::text_view::Parser;
-    use nsh_core::selection::{SelectionModel, TextPosition};
-    let mut app = Headless::start(EngineConfig {
-        ui_sets: crate::registries(),
-        ..EngineConfig::new(Root::of::<CitationListSelectionFixture>())
-    })
-    .unwrap();
-    app.first_render().unwrap();
-    let mounted = MountedCitationTexts::read(app.screen(), "id:repeated-start");
-    let mut model = SelectionModel::default();
-    model.select_range(&mounted, TextPosition::new(2, 0), TextPosition::new(2, 5));
-    let from = model.start_offset(&mounted);
-    assert_eq!(from, 8);
-    // The web prefix ends at the previous item's marker before it adds a newline.
-    let quote = capture_prose_probe(
-        &Parser::new().markdown(REPEATED_START_SOURCE),
-        from - 1,
-        &model.text(&mounted),
-    );
-    assert_eq!(
-        (quote.text.as_str(), quote.start, quote.prefix.as_str()),
-        ("token", 6, "token ")
-    );
-}
-
-#[test]
-fn citation_capture_preserves_occurrences_in_plain_prose_and_file_chips() {
-    use crate::screens::thread::markdown::links::{MarkdownLinkContext, MarkdownLinkPlugin};
-    use nsh_base::text_view::{MarkdownOptions, Parser};
-    let links = MarkdownLinkPlugin {
-        context: MarkdownLinkContext {
-            cwd: Some(Rc::from("/repo")),
-            ..Default::default()
-        },
-    };
-    for (source, copy, selected, expected_prefix) in [
-        (
-            "The parser validates input before the parser runs. See `src/main.rs`.",
-            "The parser validates input before the parser runs. See .",
-            "parser",
-            "The ",
-        ),
-        (
-            "Open `src/main.rs` to inspect the main loop.",
-            "Open  to inspect the main loop.\tmain.rs",
-            "main",
-            "Open main.rs to inspect the ",
-        ),
-        (
-            "- Look at this\n- Run a test",
-            "Look at this\t•\nRun a test\t•",
-            "at",
-            "Look ",
-        ),
-    ] {
-        let mut parsed = Parser::new()
-            .options(MarkdownOptions {
-                math: true,
-                ..Default::default()
-            })
-            .markdown(source);
-        links.decorate_document(&mut parsed);
-        let from = copy.find(selected).unwrap();
-        let quote = capture_prose_probe(
-            &parsed,
-            copy[..from].encode_utf16().count() as u32,
-            selected,
-        );
-        assert_eq!(quote.text, selected);
-        assert!(
-            quote.prefix.ends_with(expected_prefix),
-            "{source}: {:?}",
-            quote.prefix
-        );
-    }
-}
-
-const STOPGAP_MARKDOWN: &[(&str, &str)] = &[
-    (
-        "thread-auto",
-        "See <t3-thread://v1/abc>: `a/ab.rs` or `b/ab.rs`.",
-    ),
-    (
-        "thread-url-label",
-        "See [t3-thread://v1/abc](t3-thread://v1/abc): `a/ab.rs` or `b/ab.rs`.",
-    ),
-    (
-        "thread-web-auto",
-        "See <https://app.t3.codes/threads/env/abc>: `a/ab.rs` or `b/ab.rs`.",
-    ),
-    ("footnote-one", "> Note[^1] aaa\n>\n> [^1]: body"),
-    (
-        "footnote-two",
-        "> Note[^1][^2] foo foo\n>\n> [^1]: first\n> [^2]: second",
-    ),
-    (
-        "image-empty-alt",
-        "> Header\n>\n> ![](http://127.0.0.1:9/a.png)\n>\n> aa",
-    ),
-    (
-        "image-four",
-        "> A\n>\n> ![](http://127.0.0.1:9/a.png)\n>\n> B\n>\n> ![](http://127.0.0.1:9/a.png)\n>\n> C\n>\n> ![](http://127.0.0.1:9/a.png)\n>\n> D\n>\n> ![](http://127.0.0.1:9/a.png)\n>\n> foo foo",
-    ),
-    (
-        "image-alt",
-        "Header\n\n![alt](http://127.0.0.1:9/a.png)\n\naa",
-    ),
-    (
-        "image-html",
-        "Header\n\n<img src=\"http://127.0.0.1:9/a.png\">\n\naa",
-    ),
-    (
-        "image-fallback",
-        "Check ![](local.png): `a/seventeen_char.rs` or `b/seventeen_char.rs`.",
-    ),
-    ("quote-empty", "> Header\n>\n> >\n>\n> aa"),
-    (
-        "quote-four",
-        "> A\n>\n> >\n>\n> B\n>\n> >\n>\n> C\n>\n> >\n>\n> D\n>\n> >\n>\n> foo foo",
-    ),
-    ("alert-empty", "Header\n\n> [!NOTE]\n\naa"),
-    ("item-empty", "-\n- aa"),
-    (
-        "table-chip",
-        "> | Col |\n> | --- |\n> | `a/b.rs` |\n>\n> aa",
-    ),
-    (
-        "table-four",
-        "> | Col |\n> | --- |\n> | `a/b.rs` |\n> | `c/d.rs` |\n> | `e/f.rs` |\n> | `g/h.rs` |\n>\n> foo foo",
-    ),
-    ("heading-unsafe", "# aa [phone](tel:5550123)"),
-    ("list-unsafe", "- aa [phone](tel:5550123)"),
-    ("link-child-unsafe", "aa [![](local.png)](#anchor)"),
-    ("html-rule", "Header\n\n<hr>\n\naa"),
-    ("rule", "Header\n\n---\n\naa"),
-    (
-        "rules",
-        "A\n\n---\n\nB\n\n---\n\nC\n\n---\n\nD\n\n---\n\nfoo foo",
-    ),
-    (
-        "inline-math",
-        "Check $x + 1$: `a/barbaz.rs` or `b/barbaz.rs`.",
-    ),
-    ("display-math", "$$\na\n$$\n\nhello hello"),
-    (
-        "details",
-        "<details open><summary>Header</summary>\n\nHidden body\n</details>",
-    ),
-    ("external", "Visit **[OpenAI](https://openai.com)** today."),
-    (
-        "descriptive-file",
-        "See [the guide](/repo/docs/guide.md) and check the guide again.",
-    ),
-    (
-        "nested-table",
-        "See the table.\n\n| Topic |\n| --- |\n| [OpenAI](https://openai.com) |",
-    ),
-];
-
-fn stopgap_link_context() -> crate::screens::thread::markdown::links::MarkdownLinkContext {
+fn citation_link_context() -> crate::screens::thread::markdown::links::MarkdownLinkContext {
     crate::screens::thread::markdown::links::MarkdownLinkContext {
         cwd: Some(Rc::from("/repo")),
         ..Default::default()
     }
-}
-
-#[derive(Clone, PartialEq, Props)]
-struct StopgapFixtureProps {
-    source: String,
-}
-
-#[component]
-fn CitationStopgapFixture(props: StopgapFixtureProps) -> impl IntoElement {
-    use crate::screens::thread::markdown::base::{ChatMarkdownSettings, chat_markdown};
-    crate::theme::install(&Default::default());
-    provide_context(stopgap_link_context());
-    provide_context(ChatMarkdownSettings {
-        math_enabled: computed(|| true),
-    });
-    view()
-        .test_id("citation-stopgap-probe")
-        .child(chat_markdown(move || props.source.clone(), || false))
-}
-
-fn assert_mounted_citation_declined(scope: &str, run_text: &str, quote: &str, offsets: &[u32]) {
-    use crate::screens::thread::{
-        blocks::flatten::BlockId,
-        citations::{CitationDocument, CitationMark, mark_document},
-        markdown::{base::parse_chat_markdown, links::MarkdownLinkPlugin},
-    };
-    use nsh_core::selection::{SelectionModel, SelectionTexts, TextPosition};
-    use t3_client::thread_views::composer::reply::{
-        create_assistant_text_selector, resolve_assistant_text,
-    };
-    use t3_contracts::{assistant_citations::AssistantCitation, base_schemas::MessageId};
-
-    let source = STOPGAP_MARKDOWN
-        .iter()
-        .find(|(id, _)| *id == scope)
-        .unwrap()
-        .1;
-    let mut app = Headless::start(EngineConfig {
-        ui_sets: crate::registries(),
-        viewport: size(px(1000.0), px(900.0)),
-        ..EngineConfig::new(Root::new::<CitationStopgapFixture>(move || {
-            StopgapFixtureProps {
-                source: source.into(),
-            }
-        }))
-    })
-    .unwrap();
-    app.first_render().unwrap();
-    let texts = MountedCitationTexts::read(app.screen(), "id:citation-stopgap-probe");
-    let mut parsed = parse_chat_markdown(source, false, true, &Default::default());
-    MarkdownLinkPlugin {
-        context: stopgap_link_context(),
-    }
-    .decorate_document(&mut parsed);
-    let block = BlockId {
-        message_id: "row".into(),
-        index: 0,
-    };
-    let key = ThreadKey {
-        environment: EnvironmentId("env".into()),
-        thread: ThreadId("thread".into()),
-    };
-    let id = MessageId("message".into());
-    let mut document = CitationDocument::default();
-    document.add_markdown(block.clone(), &parsed);
-    let mut observed = Vec::new();
-    let mut model = SelectionModel::default();
-    for index in 0..texts.len() {
-        let run = texts.content(index);
-        if !run.contains(run_text) {
-            continue;
-        }
-        for (byte, _) in run.match_indices(quote) {
-            let from = run[..byte].encode_utf16().count() as u32;
-            let to = from + quote.encode_utf16().count() as u32;
-            assert!(model.select_range(
-                &texts,
-                TextPosition::new(index, from),
-                TextPosition::new(index, to)
-            ));
-            let mut event = TextSelectionEvent::default();
-            event.start = Some(model.start_offset(&texts));
-            event.text = model.text(&texts);
-            assert_eq!(event.text, quote, "{scope}");
-            observed.push(event.start.unwrap());
-            assert!(
-                document.capture(&key, id.clone(), &block, &event).is_none(),
-                "{scope} at {:?}",
-                event.start
-            );
-        }
-    }
-    assert_eq!(observed, offsets, "{scope}");
-
-    let rendered = parsed.plain_text();
-    assert!(rendered.contains(quote));
-    for (from, _) in rendered.match_indices(quote) {
-        let to = from + quote.len();
-        let selector = create_assistant_text_selector(
-            &rendered,
-            rendered[..from].encode_utf16().count(),
-            rendered[..to].encode_utf16().count(),
-        )
-        .unwrap();
-        let saved = AssistantCitation {
-            version: 1,
-            environment_id: key.environment.clone(),
-            thread_id: key.thread.clone(),
-            message_id: id.clone(),
-            text: selector.text,
-            comment: None,
-            start: selector.start as u64,
-            end: selector.end as u64,
-            prefix: selector.prefix,
-            suffix: selector.suffix,
-        };
-        assert_eq!(resolve_assistant_text(&rendered, &saved), Some(from..to));
-        assert!(
-            document.resolve(&saved).is_none(),
-            "saved citation in {scope} resolved to a mark"
-        );
-        let mut live = parsed.clone();
-        let retained = CitationMark {
-            block: block.clone(),
-            rendered: rendered.clone(),
-            range: from..to,
-        };
-        assert!(
-            !mark_document(&mut live, &retained),
-            "retained mark painted in {scope}"
-        );
-        assert_eq!(live, parsed);
-    }
-}
-
-#[test]
-fn citation_declines_repeated_letters_after_a_rule() {
-    assert_mounted_citation_declined("rule", "aa", "a", &[7, 8]);
-}
-
-#[test]
-fn citation_declines_repeated_words_after_four_rules() {
-    assert_mounted_citation_declined("rules", "foo foo", "foo", &[8, 12]);
-}
-
-#[test]
-fn citation_declines_identical_file_chips_after_inline_math() {
-    assert_mounted_citation_declined("inline-math", "barbaz.rs", "barbaz.rs", &[24, 34]);
-}
-
-#[test]
-fn citation_declines_repeated_prose_after_display_math() {
-    assert_mounted_citation_declined("display-math", "hello hello", "hello", &[8, 14]);
-}
-
-#[test]
-fn citation_declines_a_disclosure_body() {
-    assert_mounted_citation_declined("details", "Hidden body", "Hidden body", &[10]);
-}
-
-#[test]
-fn citation_declines_prose_in_a_cell_with_an_external_link() {
-    assert_mounted_citation_declined("external", "Visit", "Visit", &[0]);
-}
-
-#[test]
-fn citation_declines_prose_in_a_cell_with_a_descriptive_file_link() {
-    assert_mounted_citation_declined("descriptive-file", "See", "See", &[0]);
-}
-
-#[test]
-fn citation_declines_prose_when_a_nested_table_contains_an_external_link() {
-    assert_mounted_citation_declined("nested-table", "See", "See", &[0]);
-}
-
-#[test]
-fn citation_declines_thread_autolinks_and_url_labels() {
-    for case in ["thread-auto", "thread-url-label", "thread-web-auto"] {
-        assert_mounted_citation_declined(case, "ab.rs", "ab.rs", &[19, 25]);
-    }
-}
-
-#[test]
-fn citation_declines_footnote_references() {
-    assert_mounted_citation_declined("footnote-one", "aaa", "a", &[6, 7, 8]);
-    assert_mounted_citation_declined("footnote-two", "foo foo", "foo", &[7, 11]);
-}
-
-#[test]
-fn citation_declines_markdown_and_html_images() {
-    for case in ["image-empty-alt", "image-alt", "image-html"] {
-        assert_mounted_citation_declined(case, "aa", "a", &[7, 8]);
-    }
-    assert_mounted_citation_declined("image-four", "foo foo", "foo", &[8, 12]);
-}
-
-#[test]
-fn citation_declines_inline_image_unavailable_text() {
-    assert_mounted_citation_declined(
-        "image-fallback",
-        "seventeen_char.rs",
-        "seventeen_char.rs",
-        &[32, 50],
-    );
-}
-
-#[test]
-fn citation_declines_empty_quotes_and_alerts() {
-    assert_mounted_citation_declined("quote-empty", "aa", "a", &[7, 8]);
-    assert_mounted_citation_declined("quote-four", "foo foo", "foo", &[8, 12]);
-    assert_mounted_citation_declined("alert-empty", "aa", "a", &[9, 10]);
-}
-
-#[test]
-fn citation_declines_empty_list_items() {
-    assert_mounted_citation_declined("item-empty", "aa", "a", &[2, 3]);
-}
-
-#[test]
-fn citation_declines_nested_tables_with_file_chips() {
-    assert_mounted_citation_declined("table-chip", "aa", "a", &[10, 11]);
-    assert_mounted_citation_declined("table-four", "foo foo", "foo", &[28, 32]);
-}
-
-#[test]
-fn citation_declines_unsupported_link_destinations_inside_headings_and_lists() {
-    assert_mounted_citation_declined("heading-unsafe", "aa", "aa", &[0]);
-    assert_mounted_citation_declined("list-unsafe", "aa", "aa", &[0]);
-}
-
-#[test]
-fn citation_declines_unsupported_content_in_an_allowed_link() {
-    assert_mounted_citation_declined("link-child-unsafe", "aa", "aa", &[0]);
-}
-
-#[test]
-fn citation_declines_html_thematic_breaks() {
-    assert_mounted_citation_declined("html-rule", "aa", "a", &[7, 8]);
 }
 
 fn citation_mouse_contact(app: &Headless, selector: &str, phase: nsh_core::TouchPhase) {
@@ -2460,7 +1827,7 @@ fn citation_reply_card_keeps_a_partially_highlighted_file_link_active() {
     app.press(reply).unwrap();
     app.wait_until("a marked file label", nsh_testing::WAIT, |screen| {
         screen
-            .span_style("id:cited-file-label")
+            .span_style("role:button[File options for main.rs] >> text:main")
             .is_ok_and(|style| style.background.is_some())
     })
     .unwrap();
@@ -2911,5 +2278,5 @@ fn citation_oversized_comment_blocks_switching_to_another_pencil() {
     app.wait_for("Open quote: selected words").unwrap();
 }
 
-#[path = "citation_allowlist_tests.rs"]
-mod citation_allowlist;
+#[path = "citation_offsets_tests.rs"]
+mod citation_offsets;

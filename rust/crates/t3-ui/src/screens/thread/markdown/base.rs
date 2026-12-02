@@ -10,13 +10,14 @@
 
 use nsh_base::text_view::{
     Block, CodeBlock, CustomNode, Document, Image, ImageLength, MarkdownOptions, MarkdownPlugins,
-    Parser, TextViewClasses, TextViewLinkPressEvent, TextViewMath,
+    Parser, TextViewClasses, TextViewLinkPressEvent, TextViewMath, TextViewSource,
 };
 use nsh_core::prelude::*;
 
 use super::code_block::{
     CodeBlockOptions, CodeBlockProps, CodeBlockState, extract_fence_title, markdown_code_block,
 };
+use crate::runtime::tasks::watch;
 use crate::theme::{cn, tw};
 
 /// ChatMarkdown over `text` (the whole source; see ui-package-addendum.md "Streaming text" for
@@ -53,7 +54,7 @@ pub fn chat_markdown_with_root_classes(
     let parse_streaming = streaming.clone();
     let math = use_context::<ChatMarkdownSettings>().map(|settings| settings.math_enabled);
     let math_enabled = move || math.is_some_and(|math| math.get());
-    let mark = use_context::<MarkdownCitationMark>();
+    let citation = use_context::<MarkdownCitation>();
     let table_budget = use_context::<MarkdownTableBudget>().map(|budget| budget.0);
     let parsed =
         computed(move || parse_chat_markdown(&text(), parse_streaming(), math_enabled(), &plugins));
@@ -68,12 +69,42 @@ pub fn chat_markdown_with_root_classes(
             context: context.get(),
         }
         .decorate_document(&mut document);
-        if let Some(mark) = mark.and_then(|mark| mark.0.get()) {
-            super::super::citations::mark_document(&mut document, &mark);
-        }
         document
     });
+    let area = element_ref();
+    let citation_source = citation.map(|citation| {
+        let highlight = signal(None::<std::ops::Range<usize>>);
+        let style = computed(move || {
+            highlight
+                .get()
+                .map(|range| (range, nsh_base::theme().primary.opacity(0.45)))
+        });
+        let source = computed(move || {
+            TextViewSource::new(document.with(Document::plain_text)).with_highlight(style)
+        });
+
+        effect(move || {
+            let source = source.get();
+            citation.source.set(Some(source.clone()));
+            highlight.set(None);
+            let Some(mark) = citation.mark.get() else {
+                return;
+            };
+            if source.plain_text() != mark.rendered {
+                return;
+            }
+            let task = watch(async move {
+                if source.is_mounted(area, mark.range.clone()).await {
+                    highlight.set(Some(mark.range.clone()));
+                }
+            });
+            cleanup(move || task.cancel());
+        });
+        source
+    });
     nsh_base::text_view()
+        .element_ref(&area)
+        .source(move || citation_source.map(|source| source.get()))
         .document(move || Some(document.get()))
         .options(move || MarkdownOptions {
             streaming: streaming(),
@@ -91,7 +122,12 @@ pub fn chat_markdown_with_root_classes(
         .render_code_block(|code: &CodeBlock| fenced_code_block(code))
         .render_math(|formula: &TextViewMath| {
             let formula = formula.clone();
-            super::rich::markdown_math(computed(move || formula.clone()), true).into_element()
+            super::rich::markdown_math_with_source(
+                computed(move || formula.clone()),
+                true,
+                TextViewSource::rendering(),
+            )
+            .into_element()
         })
         .render_image(move |image: &Image| match &images {
             Some(renderer) => (renderer.0)(image),
@@ -112,9 +148,10 @@ pub fn chat_markdown_with_root_classes(
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::screens::thread) struct MarkdownCitationMark(
-    pub Memo<Option<std::rc::Rc<super::super::citations::CitationMark>>>,
-);
+pub(in crate::screens::thread) struct MarkdownCitation {
+    pub source: Signal<Option<TextViewSource>>,
+    pub mark: Memo<Option<std::rc::Rc<super::super::citations::CitationMark>>>,
+}
 
 /// Remaining UI table cell budget granted to a flattened block leaf within a single message.
 #[derive(Clone, Copy)]

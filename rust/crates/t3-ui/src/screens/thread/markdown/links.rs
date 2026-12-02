@@ -9,7 +9,7 @@ use futures::{StreamExt, stream::LocalBoxStream};
 
 use nsh_base::text_view::{
     Block, CustomNode, Document, Image, Inline, MarkdownPlugin, ParseContext, Parser,
-    TextViewClasses, mdast,
+    TextViewClasses, TextViewSource, mdast,
 };
 use nsh_core::element::Renderer;
 use nsh_core::prelude::*;
@@ -278,6 +278,7 @@ impl MarkdownLinkPlugin {
         images: Option<super::base::MarkdownImageRenderer>,
         presses: Option<super::base::MarkdownPressHandlers>,
     ) -> Option<AnyElement> {
+        let source = TextViewSource::rendering();
         match node.name.as_str() {
             "markdown-external-link" => {
                 let content = Document::new(vec![Block::paragraph(node.content.clone())]);
@@ -303,6 +304,7 @@ impl MarkdownLinkPlugin {
                     .child(
                         super::base::nested_text_view(images.clone())
                             .document(Some(content))
+                            .source(source)
                             .classes(TextViewClasses {
                                 root: Some(tw("text-sm leading-relaxed text-info-foreground")),
                                 paragraph: Some(tw("m-0")),
@@ -335,48 +337,46 @@ impl MarkdownLinkPlugin {
                         .get("inline-code")
                         .is_some_and(|v| v == "true"),
                 )?;
-                let (label, description, padding) = match node.content.split_last() {
+                let description = match node.content.split_last() {
                     Some((Inline::Custom(label), description))
                         if label.name == "markdown-file-chip-label" =>
                     {
-                        (label, description, 1)
+                        description
                     }
-                    _ => (node, node.content.as_slice(), 0),
+                    _ => node.content.as_slice(),
                 };
-                let highlight =
-                    label
-                        .attributes
-                        .get("citation-highlight-start")
-                        .and_then(|start| {
-                            let end = label
-                                .attributes
-                                .get("citation-highlight-end")?
-                                .parse::<usize>()
-                                .ok()?;
-                            Some(
-                                start.parse::<usize>().ok()?.saturating_sub(padding)
-                                    ..end.checked_sub(padding)?,
-                            )
-                        });
+                let has_description = !description.is_empty();
+                let description = Document::new(vec![Block::paragraph(description.to_vec())]);
+                let description_len = description.plain_text().len();
+                let label_source = source.as_ref().and_then(|source| {
+                    let from = description_len + usize::from(has_description);
+                    source.slice(from..source.plain_text().len())
+                });
                 let chip =
-                    markdown_file_link_in_context(meta, Some(self.context.clone()), highlight);
-                if description.is_empty() {
+                    markdown_file_link_in_context(meta, Some(self.context.clone()), label_source);
+                if !has_description {
                     return Some(chip.into_element());
                 }
+                let description_source = source
+                    .as_ref()
+                    .and_then(|source| source.slice(0..description_len));
+                let spacer = match &source {
+                    Some(source) => source.decoration(text(SharedString::from(" "))),
+                    None => text(SharedString::from(" ")),
+                };
                 Some(
                     text(SharedString::default())
                         .child(
                             super::base::nested_text_view(images)
-                                .document(Some(Document::new(vec![Block::paragraph(
-                                    description.to_vec(),
-                                )])))
+                                .document(Some(description))
+                                .source(description_source)
                                 .classes(TextViewClasses {
                                     root: Some(tw("text-sm leading-relaxed text-foreground/90")),
                                     paragraph: Some(tw("m-0")),
                                     ..Default::default()
                                 }),
                         )
-                        .child(text(SharedString::from(" ")))
+                        .child(spacer)
                         .child(chip)
                         .into_element(),
                 )
@@ -402,15 +402,20 @@ impl MarkdownLinkPlugin {
                 )
             }
             "markdown-external-leading" => {
+                let label = text(SharedString::from(node.text.clone()));
+                let label = match source {
+                    Some(source) => source.tag(label, &node.text, 0..node.text.len()),
+                    None => label,
+                };
                 if images.is_some() {
-                    return Some(text(SharedString::from(node.text.clone())).into_element());
+                    return Some(label.into_element());
                 }
                 let host = node.attributes.get("host")?.clone();
                 // Native text retains a single no-break inline box for the favicon and prefix.
                 Some(
                     text(SharedString::default())
                         .child(markdown_link_favicon(host))
-                        .child(text(SharedString::from(node.text.clone())))
+                        .child(label)
                         .into_element(),
                 )
             }
@@ -651,11 +656,11 @@ pub fn markdown_file_link(meta: MarkdownFileLinkMeta) -> impl IntoElement {
 fn markdown_file_link_in_context(
     meta: MarkdownFileLinkMeta,
     context: Option<MarkdownLinkContext>,
-    highlight: Option<std::ops::Range<usize>>,
+    source: Option<TextViewSource>,
 ) -> impl IntoElement {
     // Popup state belongs to the mounted chip, outside TextView's rendering computation.
     file_link_chip().content(move |_: &bool| {
-        render_file_link_chip(meta.clone(), context.clone(), highlight.clone())
+        render_file_link_chip(meta.clone(), context.clone(), source.clone())
     })
 }
 
@@ -675,7 +680,7 @@ fn FileLinkChip(props: FileLinkChipProps) -> impl IntoElement {
 fn render_file_link_chip(
     meta: MarkdownFileLinkMeta,
     context: Option<MarkdownLinkContext>,
-    highlight: Option<std::ops::Range<usize>>,
+    source: Option<TextViewSource>,
 ) -> impl IntoElement {
     let panel = use_context::<crate::screens::panel::PanelHost>();
     let thread = context.as_ref().and_then(|context| context.thread.clone());
@@ -706,7 +711,7 @@ fn render_file_link_chip(
             .accessibility_label(Some(SharedString::from(label.clone())))
             .gap(px(MARKDOWN_FONT_SIZE * 0.2)).line_height(nsh_core::LineHeight::Normal)
         .app_class(tw("inline-block max-w-full items-center font-medium text-(--context-chip-mention) cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-current rounded-sm disabled:cursor-default"))
-            .child(file_tag_chip_content(label, hovered, highlight))
+            .child(file_tag_chip_content(label, hovered, source))
             .on_open(move |_: &SharedString| open_file_in_panel(panel, &thread, &target))
             .into_element()
     } else {
@@ -718,7 +723,7 @@ fn render_file_link_chip(
         // `.chat-markdown-file-link` overrides inline-flex to inline-block in index.css.
         .gap(px(MARKDOWN_FONT_SIZE * 0.2)).line_height(nsh_core::LineHeight::Normal)
         .app_class(tw("inline-block max-w-full items-center font-medium text-(--context-chip-mention) cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-current rounded-sm disabled:cursor-default select-text"))
-        .child(file_tag_chip_content(label, hovered, highlight)),
+        .child(file_tag_chip_content(label, hovered, source)),
             MenuOptions { align: Align::Start, ..Default::default() }, make_popup()).into_element()
     };
     view()
@@ -789,27 +794,15 @@ fn file_copy_menu(meta: &MarkdownFileLinkMeta) -> impl IntoElement + use<> {
 fn file_tag_chip_content(
     label: String,
     hovered: Signal<bool>,
-    highlight: Option<std::ops::Range<usize>>,
+    source: Option<TextViewSource>,
 ) -> impl IntoElement + use<> {
     // Pierre file artwork and metadata are not exposed yet; this is the exact File fallback
     // glyph already in ui/icon.rs, rather than an invented icon or another platform branch.
-    let fragments = highlight.and_then(|range| {
-        Some((
-            label.get(..range.start)?.to_owned(),
-            label.get(range.clone())?.to_owned(),
-            label.get(range.end..)?.to_owned(),
-        ))
-    });
-    let label = match fragments {
-        Some((before, middle, after)) => context_chip_label(SharedString::default, hovered, true)
-            .child(text(before))
-            .child(
-                text(middle)
-                    .test_id("cited-file-label")
-                    .app_class(tw("rounded-sm bg-warning/25")),
-            )
-            .child(text(after)),
-        None => context_chip_label(move || SharedString::from(label.clone()), hovered, true),
+    let value = label.clone();
+    let label_text = context_chip_label(move || SharedString::from(value.clone()), hovered, true);
+    let label = match source {
+        Some(source) => source.tag(label_text, &label, 0..label.len()),
+        None => label_text,
     };
     text(SharedString::default())
         .writing_direction(WritingDirection::Ltr)
