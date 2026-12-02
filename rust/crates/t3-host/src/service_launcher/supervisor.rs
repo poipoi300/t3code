@@ -9,9 +9,9 @@ use crate::{
         SERVICE_LAUNCHER_SOCKET_ENV, ServiceChildRole, ServiceLauncherChildMessage,
         ServiceLauncherContext, ServiceLauncherParentMessage, ServiceState, ServiceUpdate,
         TrialHost, acquire_service_selection_lock, compare_exact_service_versions,
-        database_backup_blocker, decode_child_message, discard_database_backup, has_restore_marker,
-        is_exact_service_version, prepare_and_start_trial, read_bounded_frame,
-        read_service_environment, read_service_state, repoint_service_unit,
+        database_backup_blocker, decode_child_message, discard_database_backup_with_uid,
+        has_restore_marker, is_exact_service_version, prepare_and_start_trial_with_uid,
+        read_bounded_frame, read_service_environment, read_service_state, repoint_service_unit,
         restore_database_backup, validate_managed_database_path, write_json_frame,
         write_service_state,
     },
@@ -432,9 +432,6 @@ impl Launcher {
         let runtime_dir = options.base_dir.join("runtime");
         ensure_private_directory(&runtime_dir, options.expected_uid).map_err(|e| e.reason.0)?;
         let _ = fs::remove_file(runtime_dir.join(".service-stopping"));
-        crate::service_launcher::backup::clean_stale_restore_staging_in_dir(
-            &options.base_dir.join("userdata"),
-        );
 
         let log = LauncherLog::open(options.log_file.clone(), options.expected_uid);
         let state_path = runtime_dir.join("service-state.json");
@@ -460,10 +457,10 @@ impl Launcher {
                 )?;
                 if let Ok(resolved_db) =
                     crate::service_launcher::resolve_database_target_path(Path::new(&db_path))
-                    && let Some(target_parent) = resolved_db.parent()
                 {
-                    crate::service_launcher::backup::clean_stale_restore_staging_in_dir(
-                        target_parent,
+                    crate::service_launcher::backup::clean_stale_restore_staging_for_db(
+                        &resolved_db,
+                        options.expected_uid,
                     );
                 }
                 let restore_pending = has_restore_marker(&options.base_dir, &id)
@@ -509,7 +506,11 @@ impl Launcher {
                     | ServiceUpdate::Failed { id, .. },
                 ) = &other
                 {
-                    let _ = discard_database_backup(&options.base_dir, id);
+                    let _ = discard_database_backup_with_uid(
+                        &options.base_dir,
+                        id,
+                        options.expected_uid,
+                    );
                 }
                 repoint_unit_if_configured(&options, &state.active_version, &log).await;
                 NextStep::RunActive
@@ -528,12 +529,13 @@ impl Launcher {
                 }
                 NextStep::RunTrial => {
                     let marker = TrialMarker(std::sync::Mutex::new(None));
-                    let prepared = prepare_and_start_trial(
+                    let prepared = prepare_and_start_trial_with_uid(
                         &options.base_dir,
                         &state,
                         options.backup_copy.as_ref(),
                         &marker,
                         stop_signal.clone(),
+                        options.expected_uid,
                     )
                     .await;
                     match prepared {
@@ -546,29 +548,16 @@ impl Launcher {
                             return Ok(());
                         }
                         Err(_) => {
-                            if let Some(ServiceUpdate::Pending {
-                                id,
-                                from_version,
-                                target_version,
-                                ..
-                            }) = state.update.clone()
-                            {
-                                let _lock =
-                                    acquire_service_selection_lock(&state_path).await.map_err(
-                                        |_| "Could not acquire service selection lock.".to_owned(),
-                                    )?;
-                                state.active_version = from_version.clone();
-                                state.update = Some(ServiceUpdate::Failed {
-                                    id: id.clone(),
-                                    from_version,
-                                    target_version,
-                                    reason: Some("backup-failed".into()),
-                                });
-                                write_service_state(&state_path, &state)
-                                    .map_err(|_| "Could not write service state.".to_owned())?;
-                                let _ = discard_database_backup(&options.base_dir, &id);
-                                log.warn("trial-backup-failed", &[("updateId", &id)]);
-                            }
+                            Self::return_to_previous(
+                                &options,
+                                &state_path,
+                                &mut state,
+                                false,
+                                "db-backup-failed",
+                                "trial-backup-failed",
+                                &log,
+                            )
+                            .await?;
                             step = NextStep::RunActive;
                             continue;
                         }
@@ -616,76 +605,105 @@ impl Launcher {
                 _ => return Err("Trial requested without a pending update.".into()),
             },
         };
-        let entry =
-            verify_installed_runtime(&options.base_dir, &child_version, options.expected_uid)?;
-        let (parent_std, child_std) = std::os::unix::net::UnixStream::pair()
-            .map_err(|_| "IPC transport failed.".to_owned())?;
-        parent_std
-            .set_nonblocking(true)
-            .map_err(|_| "IPC transport failed.".to_owned())?;
-        let parent_stream = tokio::net::UnixStream::from_std(parent_std)
-            .map_err(|_| "IPC transport failed.".to_owned())?;
-        let child_fd: std::os::fd::OwnedFd = child_std.into();
-        let child_fd = if std::os::fd::AsRawFd::as_raw_fd(&child_fd) < 3 {
-            rustix::io::fcntl_dupfd_cloexec(&child_fd, 3)
-                .map_err(|_| "IPC transport failed.".to_owned())?
-        } else {
-            child_fd
+        let spawned: std::result::Result<(tokio::process::Child, tokio::net::UnixStream), String> =
+            (|| {
+                let entry = verify_installed_runtime(
+                    &options.base_dir,
+                    &child_version,
+                    options.expected_uid,
+                )?;
+                let (parent_std, child_std) = std::os::unix::net::UnixStream::pair()
+                    .map_err(|_| "IPC transport failed.".to_owned())?;
+                parent_std
+                    .set_nonblocking(true)
+                    .map_err(|_| "IPC transport failed.".to_owned())?;
+                let parent_stream = tokio::net::UnixStream::from_std(parent_std)
+                    .map_err(|_| "IPC transport failed.".to_owned())?;
+                let child_fd: std::os::fd::OwnedFd = child_std.into();
+                let child_fd = if std::os::fd::AsRawFd::as_raw_fd(&child_fd) < 3 {
+                    rustix::io::fcntl_dupfd_cloexec(&child_fd, 3)
+                        .map_err(|_| "IPC transport failed.".to_owned())?
+                } else {
+                    child_fd
+                };
+                rustix::io::fcntl_setfd(&child_fd, rustix::io::FdFlags::empty())
+                    .map_err(|_| "IPC transport failed.".to_owned())?;
+                let raw_child_fd = std::os::fd::AsRawFd::as_raw_fd(&child_fd);
+
+                let unit_label = options
+                    .service_unit
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .map(str::to_owned)
+                    .or_else(|| options.inherited_env.get("T3_BOOT_SERVICE_UNIT").cloned());
+                let context = ServiceLauncherContext {
+                    protocol: CURRENT_LAUNCHER_PROTOCOL,
+                    role,
+                    child_version: child_version.clone(),
+                    service_unit: unit_label.clone(),
+                    update: state.update.clone(),
+                };
+                let context_json = serde_json::to_string(&context)
+                    .map_err(|_| "Could not encode service launcher context.".to_owned())?;
+
+                let mut env = read_service_environment(&options.base_dir, &options.inherited_env)
+                    .map_err(|_| "Could not read service.env.".to_owned())?;
+                env.remove(SERVICE_LAUNCHER_SOCKET_ENV);
+                env.insert(NODE_CHANNEL_FD_ENV.into(), raw_child_fd.to_string());
+                env.insert(NODE_CHANNEL_SERIALIZATION_MODE_ENV.into(), "json".into());
+                env.insert(
+                    "T3CODE_HOME".into(),
+                    options.base_dir.to_string_lossy().into_owned(),
+                );
+                if let Some(unit) = unit_label {
+                    env.insert("T3_BOOT_SERVICE_UNIT".into(), unit);
+                }
+                env.insert(SERVICE_LAUNCHER_CONTEXT_ENV.into(), context_json);
+
+                let work_dir = env
+                    .get("HOME")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_dir())
+                    .unwrap_or_else(|| options.base_dir.clone());
+
+                let mut command = tokio::process::Command::new(&entry);
+                command
+                    .arg("serve")
+                    .current_dir(work_dir)
+                    .env_clear()
+                    .envs(&env)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit())
+                    .kill_on_drop(true);
+                let spawn_result = command.spawn();
+                drop(child_fd);
+                let child =
+                    spawn_result.map_err(|_| format!("Could not start t3@{child_version}."))?;
+                Ok((child, parent_stream))
+            })();
+        let (mut child, parent_stream) = match spawned {
+            Ok(pair) => pair,
+            Err(_) if stop_signal.is_cancelled() => {
+                write_stopping_marker(&options.base_dir, options.expected_uid);
+                return Ok(NextStep::Stopped);
+            }
+            Err(_) if role == ServiceChildRole::Trial => {
+                Self::return_to_previous(
+                    options,
+                    state_path,
+                    state,
+                    false,
+                    "candidate-start-failed",
+                    "trial-start-failed",
+                    log,
+                )
+                .await?;
+                return Ok(NextStep::RunActive);
+            }
+            Err(err) => return Err(err),
         };
-        rustix::io::fcntl_setfd(&child_fd, rustix::io::FdFlags::empty())
-            .map_err(|_| "IPC transport failed.".to_owned())?;
-        let raw_child_fd = std::os::fd::AsRawFd::as_raw_fd(&child_fd);
-
-        let unit_label = options
-            .service_unit
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            .map(str::to_owned)
-            .or_else(|| options.inherited_env.get("T3_BOOT_SERVICE_UNIT").cloned());
-        let context = ServiceLauncherContext {
-            protocol: CURRENT_LAUNCHER_PROTOCOL,
-            role,
-            child_version: child_version.clone(),
-            service_unit: unit_label.clone(),
-            update: state.update.clone(),
-        };
-        let context_json = serde_json::to_string(&context)
-            .map_err(|_| "Could not encode service launcher context.".to_owned())?;
-
-        let mut env = read_service_environment(&options.base_dir, &options.inherited_env)
-            .map_err(|_| "Could not read service.env.".to_owned())?;
-        env.remove(SERVICE_LAUNCHER_SOCKET_ENV);
-        env.insert(NODE_CHANNEL_FD_ENV.into(), raw_child_fd.to_string());
-        env.insert(NODE_CHANNEL_SERIALIZATION_MODE_ENV.into(), "json".into());
-        env.insert(
-            "T3CODE_HOME".into(),
-            options.base_dir.to_string_lossy().into_owned(),
-        );
-        if let Some(unit) = unit_label {
-            env.insert("T3_BOOT_SERVICE_UNIT".into(), unit);
-        }
-        env.insert(SERVICE_LAUNCHER_CONTEXT_ENV.into(), context_json);
-
-        let work_dir = env
-            .get("HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(|| options.base_dir.clone());
-
-        let mut command = tokio::process::Command::new(&entry);
-        command
-            .arg("serve")
-            .current_dir(work_dir)
-            .env_clear()
-            .envs(&env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true);
-        let spawn_result = command.spawn();
-        drop(child_fd);
-        let mut child = spawn_result.map_err(|_| format!("Could not start t3@{child_version}."))?;
 
         let role_str = match role {
             ServiceChildRole::Active => "active",
@@ -816,7 +834,11 @@ impl Launcher {
                                     write_service_state(state_path, state)
                                         .map_err(|_| "Could not persist committed service state.".to_owned())?;
                                 }
-                                let _ = discard_database_backup(&options.base_dir, &id);
+                                let _ = discard_database_backup_with_uid(
+                                    &options.base_dir,
+                                    &id,
+                                    options.expected_uid,
+                                );
                                 if let Some(w) = writer.as_mut() {
                                     let _ = write_json_frame(
                                         w,
@@ -886,7 +908,11 @@ impl Launcher {
                     }
                     if code == Some(EXIT_STATE_DIR_OWNED) {
                         Self::wait_until_state_dir_free(options, state_path, state, stop_signal, log).await?;
-                        return Ok(NextStep::RunActive);
+                        return Ok(if matches!(state.update, Some(ServiceUpdate::Pending { .. })) {
+                            NextStep::RunTrial
+                        } else {
+                            NextStep::RunActive
+                        });
                     }
                     if role == ServiceChildRole::Trial {
                         let reason = format!("candidate-exited:{code_str}");
@@ -1054,7 +1080,7 @@ impl Launcher {
         });
         write_service_state(state_path, state)
             .map_err(|_| "Could not persist recovery service state.".to_owned())?;
-        let _ = discard_database_backup(&options.base_dir, &id);
+        let _ = discard_database_backup_with_uid(&options.base_dir, &id, options.expected_uid);
         repoint_unit_if_configured(options, &state.active_version, log).await;
         log.warn(log_event, &[("updateId", &id), ("reason", reason)]);
         Ok(())
@@ -1094,6 +1120,8 @@ impl Launcher {
             target_version,
             ..
         }) = state.update.clone()
+            && discard_database_backup_with_uid(&options.base_dir, &id, options.expected_uid)
+                .is_err()
         {
             let _lock = acquire_service_selection_lock(state_path)
                 .await
@@ -1106,7 +1134,7 @@ impl Launcher {
                 reason: Some("state-dir-owned".into()),
             });
             let _ = write_service_state(state_path, state);
-            let _ = discard_database_backup(&options.base_dir, &id);
+            repoint_unit_if_configured(options, &state.active_version, log).await;
         }
         log.warn("state-dir-owned-idling", &[]);
         let mut free_streak = 0usize;

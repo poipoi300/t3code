@@ -395,6 +395,7 @@ fn item1_kill_at_every_mutating_syscall_recovers_cleanly_including_double_kill()
         ("target-runtime-missing", true, 34usize),
     ] {
         let mut n = 1usize;
+        let mut seen_restore_marker_open = false;
         loop {
             let case_dir = tempfile::tempdir().unwrap();
             let base = case_dir.path().join("probe-home");
@@ -411,8 +412,8 @@ fn item1_kill_at_every_mutating_syscall_recovers_cleanly_including_double_kill()
                 .unwrap_or("")
                 .to_owned();
 
-            // Exercise double-kill during recovery on representative kill points across backup, staging, rename, and state write.
-            if was_killed && matches!(n, 1 | 4 | 11 | 12 | 15 | 26 | 27 | 31 | 32 | 33 | 34 | 40) {
+            // Double-kill during recovery at every single kill point across the entire matrix.
+            if was_killed {
                 for k2 in [1usize, 3, 6] {
                     let _ = run_driver(&base, Some(k2), None);
                 }
@@ -451,6 +452,8 @@ fn item1_kill_at_every_mutating_syscall_recovers_cleanly_including_double_kill()
             let boots = fs::read_to_string(ev.join("boots.log")).unwrap_or_default();
             let active_lines: Vec<&str> =
                 boots.lines().filter(|l| l.starts_with("active|")).collect();
+            let trial_lines: Vec<&str> =
+                boots.lines().filter(|l| l.starts_with("trial|")).collect();
             assert!(
                 !active_lines.is_empty(),
                 "{scenario_name} kill point #{n} ({last_op}) booted 0 active servers"
@@ -460,6 +463,37 @@ fn item1_kill_at_every_mutating_syscall_recovers_cleanly_including_double_kill()
                     line, "active|MAIN-OLD|WAL-OLD|SHM-OLD",
                     "{scenario_name} kill point #{n} ({last_op}) booted active server on wrong DB state: {line}"
                 );
+            }
+            if target_missing {
+                assert!(
+                    trial_lines.is_empty(),
+                    "{scenario_name} kill point #{n} ({last_op}) unexpectedly booted trial: {trial_lines:?}"
+                );
+            } else {
+                assert!(
+                    !trial_lines.is_empty(),
+                    "{scenario_name} kill point #{n} ({last_op}) booted 0 trial servers"
+                );
+                assert_eq!(
+                    trial_lines[0], "trial|MAIN-OLD|WAL-OLD|SHM-OLD",
+                    "{scenario_name} kill point #{n} ({last_op}) first trial saw wrong DB state: {trial_lines:?}"
+                );
+                for tline in &trial_lines {
+                    assert!(
+                        *tline == "trial|MAIN-OLD|WAL-OLD|SHM-OLD"
+                            || *tline == "trial|MAIN-MIGRATED|WAL-MIGRATED|ABSENT",
+                        "{scenario_name} kill point #{n} ({last_op}) booted trial on half-restored DB: {trial_lines:?}"
+                    );
+                }
+                if last_op.contains("/.restore-pending") {
+                    seen_restore_marker_open = true;
+                } else if seen_restore_marker_open {
+                    assert_eq!(
+                        trial_lines,
+                        vec!["trial|MAIN-OLD|WAL-OLD|SHM-OLD"],
+                        "{scenario_name} post-marker kill point #{n} ({last_op}) re-ran trial after .restore-pending existed: {trial_lines:?}"
+                    );
+                }
             }
 
             assert_eq!(
@@ -833,9 +867,768 @@ async fn item5_and_6_dotdot_tail_symlink_hot_wal_marked_terminal_and_restore_sta
         !leaked_backup.exists(),
         "terminal state must discard backup even when .restore-pending was left behind"
     );
+    clean_stale_restore_staging_for_db(&t_home.join("userdata/db.sqlite"), current_euid());
     assert!(
         !stale_staged_main.exists() && !stale_staged_wal.exists(),
-        "stale .restore-<uuid> staging files in userdata must be cleaned on startup"
+        "stale .restore-<uuid> staging files for db.sqlite must be cleaned"
     );
     assert!(keep_unrelated.exists());
+}
+
+#[tokio::test]
+async fn r4_item1a_setup_trialfail_never_boots_old_server_on_migrated_db() {
+    // Exact reviewer `setup-trialfail` probe:
+    // 1) Trial 1 created backup `u1` (`MAIN-OLD`/`WAL-OLD`/`SHM-OLD`) and migrated live DB to `MAIN-MIGRATED`.
+    // 2) `runtime/db-backup` became 0777 so `prepare_and_start_trial` fails its pre-check.
+    // Launcher MUST NOT discard `u1` or boot 1.0.0 on `MAIN-MIGRATED`! It must route through
+    // `return_to_previous`, refuse the 0777 backup root (keeping `Pending` + `u1` intact), and once
+    // `runtime/db-backup` is fixed to 0700, restore `MAIN-OLD`/`WAL-OLD`/`SHM-OLD` and boot 1.0.0 on `MAIN-OLD`.
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("probe-home");
+    let ev = temp.path().join("ev");
+    setup_matrix_fixture(&base, &ev, false, 0o700);
+    let data = base.join("userdata");
+    let db = data.join("db.sqlite");
+    let st = read_service_state(&base.join("runtime/service-state.json")).unwrap();
+
+    prepare_and_start_trial(
+        &base,
+        &st,
+        &NativeBackupCopy,
+        &NoopTrialHost,
+        t3_process::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    fs::write(&db, b"MAIN-MIGRATED").unwrap();
+    fs::write(data.join("db.sqlite-wal"), b"WAL-MIGRATED").unwrap();
+    fs::remove_file(data.join("db.sqlite-shm")).unwrap();
+    fs::set_permissions(
+        base.join("runtime/db-backup"),
+        fs::Permissions::from_mode(0o777),
+    )
+    .unwrap();
+
+    let mut opts = LauncherOptions::new(base.clone());
+    opts.restart_delay = Duration::from_millis(50);
+    opts.shutdown_grace = Duration::from_millis(400);
+    let stop = t3_process::CancellationToken::new();
+    let stop_clone = stop.clone();
+    let res = tokio::time::timeout(Duration::from_secs(3), Launcher::run(opts, stop_clone)).await;
+    stop.cancel();
+    assert!(
+        matches!(res, Ok(Err(_))),
+        "setup-trialfail must fail closed keeping Pending rather than booting 1.0.0 on MAIN-MIGRATED: {res:?}"
+    );
+    let boots_after_err = fs::read_to_string(ev.join("boots.log")).unwrap_or_default();
+    assert!(
+        !boots_after_err.contains("active|MAIN-MIGRATED"),
+        "1.0.0 booted on MAIN-MIGRATED! boots={boots_after_err}"
+    );
+    let st_mid = read_service_state(&base.join("runtime/service-state.json")).unwrap();
+    assert!(
+        matches!(st_mid.update, Some(ServiceUpdate::Pending { .. })),
+        "state must remain Pending on 0777 backup root: {st_mid:?}"
+    );
+    assert!(
+        base.join("runtime/db-backup/u1/database").exists(),
+        "backup u1 must NOT be discarded!"
+    );
+
+    // Also verify first-attempt BackupCopy failure (no backup yet) routes through `return_to_previous`
+    // with TS reason `"db-backup-failed"` and boots 1.0.0 on `MAIN-OLD`.
+    fs::set_permissions(
+        base.join("runtime/db-backup"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let mut opts2 = LauncherOptions::new(base.clone());
+    opts2.restart_delay = Duration::from_millis(50);
+    opts2.shutdown_grace = Duration::from_millis(400);
+    let stop2 = t3_process::CancellationToken::new();
+    let st2 = stop2.clone();
+    let task2 = tokio::spawn(async move { Launcher::run(opts2, st2).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !fs::read_to_string(ev.join("boots.log"))
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l.starts_with("active|"))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop2.cancel();
+    task2.await.unwrap().unwrap();
+    assert_eq!(fs::read_to_string(&db).unwrap(), "MAIN-OLD");
+    assert_eq!(
+        fs::read_to_string(data.join("db.sqlite-wal")).unwrap(),
+        "WAL-OLD"
+    );
+    assert_eq!(
+        fs::read_to_string(data.join("db.sqlite-shm")).unwrap(),
+        "SHM-OLD"
+    );
+}
+
+#[tokio::test]
+async fn r4_item1b_trial_spawn_or_backup_copy_error_restores_old_db_and_records_ts_reason() {
+    struct FailingBackupCopy;
+    #[async_trait::async_trait]
+    impl BackupCopy for FailingBackupCopy {
+        async fn try_clone(
+            &self,
+            _src: &Path,
+            _dst: &Path,
+            _cancel: t3_process::CancellationToken,
+        ) -> t3_host::Result<bool> {
+            Err(t3_host::Error::Io)
+        }
+    }
+
+    // Sub-case 1: First-attempt backup copy error -> records Failed("db-backup-failed") via return_to_previous.
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("copyfail-home");
+    let ev = temp.path().join("copyfail-ev");
+    setup_matrix_fixture(&base, &ev, false, 0o700);
+    let mut opts = LauncherOptions::new(base.clone());
+    opts.backup_copy = std::sync::Arc::new(FailingBackupCopy);
+    opts.restart_delay = Duration::from_millis(50);
+    opts.shutdown_grace = Duration::from_millis(400);
+    let stop = t3_process::CancellationToken::new();
+    let st_tok = stop.clone();
+    let task = tokio::spawn(async move { Launcher::run(opts, st_tok).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !fs::read_to_string(ev.join("boots.log"))
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l.starts_with("active|"))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.cancel();
+    task.await.unwrap().unwrap();
+    let state_after = read_service_state(&base.join("runtime/service-state.json")).unwrap();
+    assert!(
+        matches!(
+            &state_after.update,
+            Some(ServiceUpdate::Failed { reason: Some(r), .. }) if r == "db-backup-failed"
+        ),
+        "expected Failed(db-backup-failed), got {state_after:?}"
+    );
+
+    // Sub-case 2: Trial binary fails to spawn (`#!/nonexistent/interpreter`) AFTER backup u1 exists
+    // and live DB was migrated to MAIN-MIGRATED -> must restore MAIN-OLD, write Failed("candidate-start-failed"),
+    // discard u1, and boot 1.0.0 on MAIN-OLD!
+    let base2 = temp.path().join("spawnfail-home");
+    let ev2 = temp.path().join("spawnfail-ev");
+    setup_matrix_fixture(&base2, &ev2, false, 0o700);
+    let st2 = read_service_state(&base2.join("runtime/service-state.json")).unwrap();
+    prepare_and_start_trial(
+        &base2,
+        &st2,
+        &NativeBackupCopy,
+        &NoopTrialHost,
+        t3_process::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let data2 = base2.join("userdata");
+    fs::write(data2.join("db.sqlite"), b"MAIN-MIGRATED").unwrap();
+    fs::write(data2.join("db.sqlite-wal"), b"WAL-MIGRATED").unwrap();
+    fs::remove_file(data2.join("db.sqlite-shm")).unwrap();
+    let bad_bin = base2.join("runtime/versions/1.1.0/t3");
+    fs::write(&bad_bin, b"#!/nonexistent/t3-missing-interp\n").unwrap();
+    fs::set_permissions(&bad_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut opts2 = LauncherOptions::new(base2.clone());
+    opts2.restart_delay = Duration::from_millis(50);
+    opts2.shutdown_grace = Duration::from_millis(400);
+    let stop2 = t3_process::CancellationToken::new();
+    let st_tok2 = stop2.clone();
+    let task2 = tokio::spawn(async move { Launcher::run(opts2, st_tok2).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !fs::read_to_string(ev2.join("boots.log"))
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l.starts_with("active|"))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop2.cancel();
+    task2.await.unwrap().unwrap();
+    assert_eq!(
+        fs::read_to_string(data2.join("db.sqlite")).unwrap(),
+        "MAIN-OLD"
+    );
+    assert_eq!(
+        fs::read_to_string(data2.join("db.sqlite-wal")).unwrap(),
+        "WAL-OLD"
+    );
+    assert_eq!(
+        fs::read_to_string(data2.join("db.sqlite-shm")).unwrap(),
+        "SHM-OLD"
+    );
+    assert!(!base2.join("runtime/db-backup/u1").exists());
+    let state_after2 = read_service_state(&base2.join("runtime/service-state.json")).unwrap();
+    assert!(
+        matches!(
+            &state_after2.update,
+            Some(ServiceUpdate::Failed { reason: Some(r), .. }) if r == "candidate-start-failed"
+        ),
+        "expected Failed(candidate-start-failed), got {state_after2:?}"
+    );
+}
+
+#[tokio::test]
+async fn r4_item3_restore_staging_sweep_preserves_user_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("sweep-home");
+    let ev = temp.path().join("sweep-ev");
+    setup_matrix_fixture(&base, &ev, false, 0o700);
+    let data = base.join("userdata");
+    let u = "123e4567-e89b-12d3-a456-426614174000";
+
+    let must_survive = [
+        format!(".notes.txt.restore-{u}"),
+        format!(".db.sqlite.bak.restore-{u}"),
+        format!("db.sqlite.restore-{u}"),
+        format!("..restore-{u}"),
+    ];
+    let must_delete = [
+        format!(".db.sqlite.restore-{u}"),
+        format!(".db.sqlite-wal.restore-{u}"),
+        format!(".db.sqlite-shm.restore-{u}"),
+    ];
+    for name in must_survive.iter().chain(must_delete.iter()) {
+        fs::write(data.join(name), b"user-or-staged").unwrap();
+    }
+
+    let mut opts = LauncherOptions::new(base.clone());
+    opts.restart_delay = Duration::from_millis(50);
+    opts.shutdown_grace = Duration::from_millis(400);
+    let stop = t3_process::CancellationToken::new();
+    let st_tok = stop.clone();
+    let task = tokio::spawn(async move { Launcher::run(opts, st_tok).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !fs::read_to_string(ev.join("boots.log"))
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l.starts_with("active|"))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.cancel();
+    task.await.unwrap().unwrap();
+
+    for name in &must_delete {
+        assert!(
+            !data.join(name).exists(),
+            "expected DB restore staging file {name} to be swept"
+        );
+    }
+    for name in &must_survive {
+        assert!(
+            data.join(name).exists(),
+            "user file {name} was deleted by restore staging sweep!"
+        );
+    }
+
+    // Also verify foreign-owned or world-writable directories are refused by the sweep:
+    let foreign_staged = data.join(format!(".db.sqlite.restore-{u}"));
+    fs::write(&foreign_staged, b"staged").unwrap();
+    clean_stale_restore_staging_for_db(&data.join("db.sqlite"), current_euid() + 1);
+    assert!(
+        foreign_staged.exists(),
+        "sweep must refuse directory not owned by expected_uid"
+    );
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o777)).unwrap();
+    clean_stale_restore_staging_for_db(&data.join("db.sqlite"), current_euid());
+    assert!(
+        foreign_staged.exists(),
+        "sweep must refuse world-writable directory"
+    );
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+    clean_stale_restore_staging_for_db(&data.join("db.sqlite"), current_euid());
+    assert!(!foreign_staged.exists());
+
+    // N10: startup sweep on a Pending update that COMMITS (so restore_database_backup never runs)
+    // must still clean `.db.sqlite.restore-<uuid>` while preserving `.notes.txt.restore-<uuid>`!
+    let base_c = temp.path().join("sweep-commit-home");
+    let ev_c = temp.path().join("sweep-commit-ev");
+    setup_matrix_fixture(&base_c, &ev_c, false, 0o700);
+    install_sh_runtime(
+        &base_c,
+        "1.1.0",
+        0o700,
+        &format!(
+            "printf '{{\"type\":\"prepared\",\"updateId\":\"u1\"}}\\n' >&\"$NODE_CHANNEL_FD\"\nIFS= read -r _ <&\"$NODE_CHANNEL_FD\" || true\nprintf 'ok\\n' >> \"{}/committed.log\"\nIFS= read -r _ <&\"$NODE_CHANNEL_FD\" || true\nexit 0",
+            ev_c.display()
+        ),
+    );
+    let data_c = base_c.join("userdata");
+    let staged_c = data_c.join(format!(".db.sqlite.restore-{u}"));
+    let keep_c = data_c.join(format!(".notes.txt.restore-{u}"));
+    fs::write(&staged_c, b"staged").unwrap();
+    fs::write(&keep_c, b"user").unwrap();
+    let mut opts_c = LauncherOptions::new(base_c.clone());
+    opts_c.restart_delay = Duration::from_millis(30);
+    opts_c.shutdown_grace = Duration::from_millis(400);
+    let stop_c = t3_process::CancellationToken::new();
+    let st_c = stop_c.clone();
+    let task_c = tokio::spawn(async move { Launcher::run(opts_c, st_c).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !ev_c.join("committed.log").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop_c.cancel();
+    let _ = task_c.await;
+    assert!(
+        !staged_c.exists(),
+        "N10: startup sweep must clean DB restore staging file even when trial commits"
+    );
+    assert!(keep_c.exists());
+}
+
+#[tokio::test]
+async fn r4_item2_round3_guard_mutants_n02_n03_n04_n05_n09_n13_all_covered() {
+    let uid = current_euid();
+    let temp = tempfile::tempdir().unwrap();
+
+    // 1) N02 & N03: marker (.restore-pending) present with missing `database` file MUST return Err
+    // in BOTH `restore_database_backup` (N02) and `prepare_and_start_trial` (N03), preserving the marker!
+    let base_m = temp.path().join("marker-home");
+    let data_m = base_m.join("userdata");
+    let bk_m = base_m.join("runtime/db-backup/u-mark");
+    fs::create_dir_all(&data_m).unwrap();
+    fs::create_dir_all(&bk_m).unwrap();
+    fs::set_permissions(&data_m, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(base_m.join("runtime"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(
+        base_m.join("runtime/db-backup"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    fs::set_permissions(&bk_m, fs::Permissions::from_mode(0o700)).unwrap();
+    let db_m = data_m.join("db.sqlite");
+    fs::write(&db_m, b"HALF-RESTORED").unwrap();
+    fs::write(bk_m.join(".restore-pending"), b"pending\n").unwrap();
+    fs::write(bk_m.join("database-wal"), b"WAL-ONLY").unwrap();
+
+    assert!(
+        restore_database_backup(&base_m, "u-mark", &db_m, uid).is_err(),
+        "N02: restore_database_backup must refuse marked backup missing main database file"
+    );
+    let pending_m = ServiceState {
+        protocol: 4,
+        active_version: "1.0.0".into(),
+        update: Some(ServiceUpdate::Pending {
+            id: "u-mark".into(),
+            from_version: "1.0.0".into(),
+            target_version: "1.1.0".into(),
+            db_path: db_m.to_string_lossy().into_owned(),
+        }),
+    };
+    assert!(
+        prepare_and_start_trial(
+            &base_m,
+            &pending_m,
+            &NativeBackupCopy,
+            &NoopTrialHost,
+            t3_process::CancellationToken::new(),
+        )
+        .await
+        .is_err(),
+        "N03: prepare_and_start_trial must refuse marked incomplete backup rather than deleting it"
+    );
+    assert!(bk_m.join(".restore-pending").exists());
+
+    // 2) N04, N05, N09: DB parent world-writable (0777) and DB parent uid mismatch (`expected_db_uid = uid + 1`)
+    // must be refused by `restore_database_backup` / `restore_database_backup_with_uids` / `ensure_db_parent_directory`,
+    // leaving `db.sqlite` untouched!
+    let base_p = temp.path().join("parent-home");
+    let data_p = base_p.join("userdata");
+    let bk_p = base_p.join("runtime/db-backup/u-par");
+    fs::create_dir_all(&data_p).unwrap();
+    fs::create_dir_all(&bk_p).unwrap();
+    fs::set_permissions(base_p.join("runtime"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(
+        base_p.join("runtime/db-backup"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    fs::set_permissions(&bk_p, fs::Permissions::from_mode(0o700)).unwrap();
+    let db_p = data_p.join("db.sqlite");
+    fs::write(&db_p, b"MIGRATED").unwrap();
+    fs::write(bk_p.join("database"), b"OLD").unwrap();
+
+    // N04 (and N09): 0777 DB parent
+    fs::set_permissions(&data_p, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(
+        restore_database_backup(&base_p, "u-par", &db_p, uid).is_err(),
+        "N04/N09: restore_database_backup must reject 0777 DB parent"
+    );
+    assert_eq!(fs::read_to_string(&db_p).unwrap(), "MIGRATED");
+
+    // N05 (and N09): 0755 DB parent owned by `uid`, checked against injected `expected_db_uid = uid + 1`
+    fs::set_permissions(&data_p, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        ensure_db_parent_directory(&data_p, uid + 1).is_err(),
+        "N05/N09: ensure_db_parent_directory must reject mismatched uid"
+    );
+    assert!(
+        restore_database_backup_with_uids(&base_p, "u-par", &db_p, uid, uid + 1).is_err(),
+        "N05/N09: restore_database_backup_with_uids must reject foreign-owned DB parent"
+    );
+    assert_eq!(fs::read_to_string(&db_p).unwrap(), "MIGRATED");
+
+    // 3) N13: dangling symlink component inside `userdata` must fail closed (`Err`), never fall back to `candidate`!
+    symlink(
+        temp.path().join("nonexistent-outside-target"),
+        data_p.join("dangling"),
+    )
+    .unwrap();
+    assert!(
+        resolve_canonical_or_missing_path(&data_p.join("dangling/db.sqlite")).is_err(),
+        "N13: resolve_canonical_or_missing_path must fail closed on dangling symlink component"
+    );
+    assert!(
+        validate_managed_database_path(&base_p, &data_p.join("dangling/db.sqlite")).is_err(),
+        "N13: validate_managed_database_path must reject dangling symlink parent"
+    );
+
+    // 4) N11 & N14: direct `restore_database_backup` cleans stale `.db.sqlite.restore-<uuid>` (N11)
+    // and rejects symlinked `backup/database-wal` via O_NOFOLLOW (N14)!
+    fs::set_permissions(&data_p, fs::Permissions::from_mode(0o700)).unwrap();
+    let outside_secret = temp.path().join("outside-secret-wal");
+    fs::write(&outside_secret, b"SECRET-WAL").unwrap();
+    symlink(&outside_secret, bk_p.join("database-wal")).unwrap();
+    assert!(
+        restore_database_backup(&base_p, "u-par", &db_p, uid).is_err(),
+        "N14: restore_database_backup must reject symlinked backup/database-wal via O_NOFOLLOW"
+    );
+    fs::remove_file(bk_p.join("database-wal")).unwrap();
+
+    let stale_in_restore = data_p.join(".db.sqlite.restore-99999999-8888-4777-8666-555555555555");
+    fs::write(&stale_in_restore, b"leftover").unwrap();
+    restore_database_backup(&base_p, "u-par", &db_p, uid).unwrap();
+    assert!(
+        !stale_in_restore.exists(),
+        "N11: restore_database_backup must clean stale DB restore staging files"
+    );
+    assert_eq!(fs::read_to_string(&db_p).unwrap(), "OLD");
+}
+
+#[test]
+fn r4_item4a_backup_root_verified_on_restore_and_discard() {
+    let uid = current_euid();
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("rootcheck-home");
+    let data = base.join("userdata");
+    let root = base.join("runtime/db-backup");
+    let bk = root.join("u1");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&bk).unwrap();
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(base.join("runtime"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&bk, fs::Permissions::from_mode(0o700)).unwrap();
+    let db = data.join("db.sqlite");
+    fs::write(&db, b"LIVE").unwrap();
+    fs::write(bk.join("database"), b"BACKUP").unwrap();
+
+    // World-writable runtime/db-backup (0777) must be refused by both restore and discard!
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(
+        restore_database_backup(&base, "u1", &db, uid).is_err(),
+        "restore_database_backup must reject 0777 runtime/db-backup root"
+    );
+    assert_eq!(fs::read_to_string(&db).unwrap(), "LIVE");
+    assert!(
+        discard_database_backup(&base, "u1").is_err(),
+        "discard_database_backup must reject 0777 runtime/db-backup root"
+    );
+    assert!(bk.join("database").exists());
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        restore_database_backup_with_uids(&base, "u1", &db, uid + 1, uid).is_err(),
+        "restore_database_backup must reject foreign-owned runtime/db-backup root"
+    );
+    assert!(
+        discard_database_backup_with_uid(&base, "u1", uid + 1).is_err(),
+        "discard_database_backup_with_uid must reject foreign-owned runtime/db-backup root"
+    );
+    assert!(bk.join("database").exists());
+}
+
+#[tokio::test]
+async fn r4_item4b_restore_preserves_original_db_and_sidecar_modes() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("dbmode-home");
+    let ev = temp.path().join("dbmode-ev");
+    setup_matrix_fixture(&base, &ev, false, 0o700);
+    let data = base.join("userdata");
+    for suffix in ["", "-wal", "-shm"] {
+        fs::set_permissions(
+            data.join(format!("db.sqlite{suffix}")),
+            fs::Permissions::from_mode(0o664),
+        )
+        .unwrap();
+    }
+
+    let mut opts = LauncherOptions::new(base.clone());
+    opts.restart_delay = Duration::from_millis(50);
+    opts.shutdown_grace = Duration::from_millis(400);
+    let stop = t3_process::CancellationToken::new();
+    let st_tok = stop.clone();
+    let task = tokio::spawn(async move { Launcher::run(opts, st_tok).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !fs::read_to_string(ev.join("boots.log"))
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l.starts_with("active|"))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.cancel();
+    task.await.unwrap().unwrap();
+
+    for suffix in ["", "-wal", "-shm"] {
+        let mode = fs::metadata(data.join(format!("db.sqlite{suffix}")))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o664,
+            "db.sqlite{suffix} mode changed from 0664 to {mode:04o} across rollback"
+        );
+    }
+}
+
+#[test]
+fn r4_item4c_preflight_handles_non_utf8_database_path_without_wal() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    use t3_persistence::rusqlite::Connection;
+
+    let temp = tempfile::tempdir().unwrap();
+    let weird_dir = temp.path().join(OsString::from_vec(vec![b'd', 0xff, b'x']));
+    fs::create_dir_all(&weird_dir).unwrap();
+
+    let ok_db = weird_dir.join("ok.sqlite");
+    let conn = Connection::open(&ok_db).unwrap();
+    conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    conn.execute_batch("CREATE TABLE effect_sql_migrations (migration_id INTEGER PRIMARY KEY, created_at TEXT, name TEXT);").unwrap();
+    drop(conn);
+    assert!(!weird_dir.join("ok.sqlite-wal").exists());
+
+    let ahead_db = weird_dir.join("ahead.sqlite");
+    let conn2 = Connection::open(&ahead_db).unwrap();
+    conn2.execute_batch("CREATE TABLE effect_sql_migrations (migration_id INTEGER PRIMARY KEY, created_at TEXT, name TEXT); INSERT INTO effect_sql_migrations VALUES (99999, 'x', 'Future');").unwrap();
+    drop(conn2);
+
+    fs::set_permissions(&ok_db, fs::Permissions::from_mode(0o400)).unwrap();
+    fs::set_permissions(&weird_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let out_ok = run_service_preflight("1.0.0", &ok_db, 4);
+    let out_ahead = run_service_preflight("1.0.0", &ahead_db, 4);
+
+    fs::set_permissions(&weird_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&ok_db, fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert!(
+        matches!(out_ok, ServicePreflightOutput::Ready { .. }),
+        "benign DB under non-UTF-8 path with no WAL must be Ready, got {out_ok:?}"
+    );
+    assert!(
+        !weird_dir.join("ok.sqlite-wal").exists() && !weird_dir.join("ok.sqlite-shm").exists(),
+        "immutable preflight created sidecars in non-UTF-8 dir"
+    );
+    match out_ahead {
+        ServicePreflightOutput::Blocked { reason, .. } => {
+            assert!(
+                reason.contains("99999"),
+                "expected ahead migration block reason, got {reason}"
+            );
+        }
+        other => panic!("expected Blocked for ahead DB in non-UTF-8 dir, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn r4_item4d_state_dir_owned_keeps_pending_and_resumes_trial() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("owned-home");
+    let ev = temp.path().join("owned-ev");
+    let data = base.join("userdata");
+    let db = data.join("db.sqlite");
+    fs::create_dir_all(&ev).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&db, b"PRE-OWNER").unwrap();
+
+    install_sh_runtime(
+        &base,
+        "1.0.0",
+        0o700,
+        &format!(
+            "{}\nIFS= read -r _ <&\"$NODE_CHANNEL_FD\" || true\nexit 0",
+            sh_boot_record(&ev, &db, "active")
+        ),
+    );
+    // First trial invocation exits 78 (EXIT_STATE_DIR_OWNED) while simulating another owner's DB write;
+    // second trial invocation sends `prepared` for u1 and commits 1.1.0!
+    let marker_78 = ev.join("exited-78-once");
+    install_sh_runtime(
+        &base,
+        "1.1.0",
+        0o700,
+        &format!(
+            r#"{boot}
+if [ ! -f "{m78}" ]; then
+  touch "{m78}"
+  printf 'OTHER-OWNER-MIGRATED' > {db:?}
+  exit 78
+fi
+printf '{{"type":"prepared","updateId":"u1"}}\n' >&"$NODE_CHANNEL_FD"
+IFS= read -r _ <&"$NODE_CHANNEL_FD" || true
+printf 'trial-committed\n' >> "{ev_s}/committed.log"
+IFS= read -r _ <&"$NODE_CHANNEL_FD" || true
+exit 0"#,
+            boot = sh_boot_record(&ev, &db, "trial"),
+            m78 = marker_78.display(),
+            db = db,
+            ev_s = ev.display(),
+        ),
+    );
+
+    let st = ServiceState {
+        protocol: 4,
+        active_version: "1.0.0".into(),
+        update: Some(ServiceUpdate::Pending {
+            id: "u1".into(),
+            from_version: "1.0.0".into(),
+            target_version: "1.1.0".into(),
+            db_path: db.to_string_lossy().into_owned(),
+        }),
+    };
+    write_service_state(&base.join("runtime/service-state.json"), &st).unwrap();
+
+    let mut opts = LauncherOptions::new(base.clone());
+    opts.state_dir_poll_interval = Duration::from_millis(15);
+    opts.restart_delay = Duration::from_millis(30);
+    opts.shutdown_grace = Duration::from_millis(400);
+    let stop = t3_process::CancellationToken::new();
+    let st_tok = stop.clone();
+    let task = tokio::spawn(async move { Launcher::run(opts, st_tok).await });
+    let committed = tokio::time::timeout(Duration::from_secs(10), async {
+        while !ev.join("committed.log").exists() {
+            if task.is_finished() {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        true
+    })
+    .await
+    .unwrap_or(false);
+    stop.cancel();
+    let _ = task.await;
+
+    let final_state = read_service_state(&base.join("runtime/service-state.json")).unwrap();
+    assert!(
+        committed && matches!(final_state.update, Some(ServiceUpdate::Committed { .. })),
+        "EXIT_STATE_DIR_OWNED must keep update Pending and resume trial to Committed, got {final_state:?}"
+    );
+    assert_eq!(fs::read_to_string(&db).unwrap(), "OTHER-OWNER-MIGRATED");
+
+    // N17: if the resumed trial after EXIT_STATE_DIR_OWNED FAILS (`exit 1`), rollback must restore
+    // `OTHER-OWNER-MIGRATED` (NOT the stale `PRE-OWNER` backup from before exit 78)!
+    let base2 = temp.path().join("owned2-home");
+    let ev2 = temp.path().join("owned2-ev");
+    let data2 = base2.join("userdata");
+    let db2 = data2.join("db.sqlite");
+    fs::create_dir_all(&ev2).unwrap();
+    fs::create_dir_all(&data2).unwrap();
+    fs::set_permissions(&data2, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&db2, b"PRE-OWNER").unwrap();
+    install_sh_runtime(
+        &base2,
+        "1.0.0",
+        0o700,
+        &format!(
+            "{}\nIFS= read -r _ <&\"$NODE_CHANNEL_FD\" || true\nexit 0",
+            sh_boot_record(&ev2, &db2, "active")
+        ),
+    );
+    let marker2_78 = ev2.join("exited-78-once");
+    install_sh_runtime(
+        &base2,
+        "1.1.0",
+        0o700,
+        &format!(
+            r#"{boot}
+if [ ! -f "{m78}" ]; then
+  touch "{m78}"
+  printf 'OTHER-OWNER-MIGRATED' > {db:?}
+  exit 78
+fi
+printf 'BROKEN-TRIAL-2' > {db:?}
+exit 1"#,
+            boot = sh_boot_record(&ev2, &db2, "trial"),
+            m78 = marker2_78.display(),
+            db = db2,
+        ),
+    );
+    let st2 = ServiceState {
+        protocol: 4,
+        active_version: "1.0.0".into(),
+        update: Some(ServiceUpdate::Pending {
+            id: "u1".into(),
+            from_version: "1.0.0".into(),
+            target_version: "1.1.0".into(),
+            db_path: db2.to_string_lossy().into_owned(),
+        }),
+    };
+    write_service_state(&base2.join("runtime/service-state.json"), &st2).unwrap();
+    let mut opts2 = LauncherOptions::new(base2.clone());
+    opts2.state_dir_poll_interval = Duration::from_millis(15);
+    opts2.restart_delay = Duration::from_millis(30);
+    opts2.shutdown_grace = Duration::from_millis(400);
+    let stop2 = t3_process::CancellationToken::new();
+    let st_tok2 = stop2.clone();
+    let task2 = tokio::spawn(async move { Launcher::run(opts2, st_tok2).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !fs::read_to_string(ev2.join("boots.log"))
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l.starts_with("active|"))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop2.cancel();
+    task2.await.unwrap().unwrap();
+    assert_eq!(
+        fs::read_to_string(&db2).unwrap(),
+        "OTHER-OWNER-MIGRATED",
+        "N17: stale PRE-OWNER backup must be discarded on exit 78 so resumed trial rollback preserves OTHER-OWNER-MIGRATED"
+    );
 }

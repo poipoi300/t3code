@@ -80,20 +80,40 @@ fn blocked(version: &str, reason: impl Into<String>) -> ServicePreflightOutput {
 }
 
 fn sqlite_immutable_uri(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let normalized = if cfg!(windows) {
-        raw.replace('\\', "/")
-    } else {
-        raw.into_owned()
-    };
-    let escaped = normalized
-        .replace('%', "%25")
-        .replace('?', "%3f")
-        .replace('#', "%23");
-    if cfg!(windows) && !escaped.starts_with('/') {
-        format!("file:///{escaped}?immutable=1")
-    } else {
+    #[cfg(unix)]
+    {
+        use std::{fmt::Write as _, os::unix::ffi::OsStrExt};
+        let bytes = path.as_os_str().as_bytes();
+        let mut escaped = String::with_capacity(bytes.len() + 16);
+        for &b in bytes {
+            match b {
+                b'%' => escaped.push_str("%25"),
+                b'?' => escaped.push_str("%3f"),
+                b'#' => escaped.push_str("%23"),
+                b if b.is_ascii_alphanumeric()
+                    || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':') =>
+                {
+                    escaped.push(b as char);
+                }
+                b => {
+                    let _ = write!(escaped, "%{b:02x}");
+                }
+            }
+        }
         format!("file:{escaped}?immutable=1")
+    }
+    #[cfg(not(unix))]
+    {
+        let raw = path.to_string_lossy().replace('\\', "/");
+        let escaped = raw
+            .replace('%', "%25")
+            .replace('?', "%3f")
+            .replace('#', "%23");
+        if !escaped.starts_with('/') {
+            format!("file:///{escaped}?immutable=1")
+        } else {
+            format!("file:{escaped}?immutable=1")
+        }
     }
 }
 
@@ -101,8 +121,9 @@ fn inspect_database(version: &str, database_path: &Path) -> std::result::Result<
     let inspect_err = || "Could not inspect the server database before updating.".to_owned();
     let resolved = crate::service_launcher::resolve_database_target_path(database_path)
         .map_err(|_| inspect_err())?;
-    let wal_exists =
-        std::path::PathBuf::from(format!("{}-wal", resolved.to_string_lossy())).exists();
+    let mut wal_os = resolved.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_exists = Path::new(&wal_os).exists();
     let base_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = if !wal_exists && base_flags.contains(OpenFlags::SQLITE_OPEN_READ_ONLY) {
         rusqlite::Connection::open_with_flags(

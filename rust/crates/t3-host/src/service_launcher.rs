@@ -604,6 +604,25 @@ pub async fn prepare_and_start_trial(
     host: &dyn TrialHost,
     cancel: t3_process::CancellationToken,
 ) -> Result<bool> {
+    prepare_and_start_trial_with_uid(
+        base,
+        state,
+        copy,
+        host,
+        cancel,
+        crate::pinned_runtime::current_euid(),
+    )
+    .await
+}
+
+pub async fn prepare_and_start_trial_with_uid(
+    base: &Path,
+    state: &ServiceState,
+    copy: &dyn BackupCopy,
+    host: &dyn TrialHost,
+    cancel: t3_process::CancellationToken,
+    expected_uid: u32,
+) -> Result<bool> {
     let pending = state.update.as_ref().ok_or(Error::Invalid)?;
     let ServiceUpdate::Pending { id, db_path, .. } = pending else {
         return Err(Error::Invalid);
@@ -618,12 +637,10 @@ pub async fn prepare_and_start_trial(
     let db_path_ref = Path::new(db_path);
     validate_managed_database_path(base, db_path_ref)?;
     let resolved_db = resolve_database_target_path(db_path_ref)?;
-    let resolved_db_str = resolved_db.to_string_lossy().into_owned();
     let root = base.join("runtime/db-backup");
     let backup = root.join(id);
     let staging = root.join(format!("{id}.staging"));
-    crate::pinned_runtime::ensure_private_directory(&root, crate::pinned_runtime::current_euid())
-        .map_err(|_| Error::Io)?;
+    crate::pinned_runtime::ensure_private_directory(&root, expected_uid).map_err(|_| Error::Io)?;
     let backup_complete = if backup.try_exists().map_err(|_| Error::Io)? {
         if !crate::service_launcher::backup::direct_backup_child(&root, &backup)? {
             return Err(Error::Refused("database backup is missing"));
@@ -648,15 +665,7 @@ pub async fn prepare_and_start_trial(
     };
     if !backup_complete {
         if staging.try_exists().map_err(|_| Error::Io)? {
-            if fs::symlink_metadata(&staging)
-                .map_err(|_| Error::Io)?
-                .file_type()
-                .is_symlink()
-                || dunce::canonicalize(&staging).map_err(|_| Error::Io)?
-                    != dunce::canonicalize(&root)
-                        .map_err(|_| Error::Io)?
-                        .join(format!("{id}.staging"))
-            {
+            if !crate::service_launcher::backup::direct_backup_child(&root, &staging)? {
                 return Err(Error::Refused("backup staging is a symbolic link"));
             }
             fs::remove_dir_all(&staging).map_err(|_| Error::Io)?;
@@ -673,7 +682,9 @@ pub async fn prepare_and_start_trial(
                 if cancel.is_cancelled() {
                     return Err(Error::Refused("service is stopping"));
                 }
-                let source = std::path::PathBuf::from(format!("{resolved_db_str}{suffix}"));
+                let mut src_os = resolved_db.as_os_str().to_os_string();
+                src_os.push(suffix);
+                let source = std::path::PathBuf::from(src_os);
                 if !suffix.is_empty() && !source.try_exists().map_err(|_| Error::Io)? {
                     continue;
                 }
