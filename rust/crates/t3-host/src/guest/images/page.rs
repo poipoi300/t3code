@@ -104,3 +104,35 @@ fn keeps_content(url: &str) -> bool {
     });
     web && !url.starts_with("https://app.t3.codes/threads/")
 }
+
+#[cfg(test)]
+mod tests {
+    /// The page's own table caps, read from `t3-ui`'s source: `t3-host` cannot depend on
+    /// `t3-ui`, and a cap lowered there without lowering it here would authorise images the
+    /// page no longer draws.
+    const UI_RICH: &str = include_str!("../../../../t3-ui/src/screens/thread/markdown/rich.rs");
+
+    fn ui_cap(name: &str) -> usize {
+        let line = UI_RICH
+            .lines()
+            .find(|line| line.contains(&format!("const {name}: usize = ")))
+            .unwrap_or_else(|| panic!("rich.rs no longer declares {name}"));
+        let value = line.rsplit_once('=').expect("a constant").1;
+        value
+            .trim()
+            .trim_end_matches(';')
+            .replace('_', "")
+            .parse()
+            .expect("a number")
+    }
+
+    #[test]
+    fn table_caps_match_the_page() {
+        assert_eq!(super::MAX_UI_TABLE_COLUMNS, ui_cap("MAX_UI_TABLE_COLUMNS"));
+        assert_eq!(super::MAX_UI_TABLE_CELLS, ui_cap("MAX_UI_TABLE_CELLS"));
+        assert_eq!(
+            super::MAX_UI_MESSAGE_TABLE_CELLS,
+            ui_cap("MAX_UI_MESSAGE_TABLE_CELLS")
+        );
+    }
+}
