@@ -19,6 +19,7 @@ use t3_client::{
 use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
 
 static FIXTURE: Mutex<()> = Mutex::new(());
+const PARENT_INPUT: &str = "id:composer-editor";
 const CHILD_INPUT: &str = "label:Side chat message";
 const TITLES: &str = "orchestration.getThreadTitles";
 const WRITE: &str = "orchestration.dispatchCommand";
@@ -78,8 +79,11 @@ enum Scenario {
     DelayedRejection,
     TabMetadata,
     FinishedChild,
+    RealComposer,
+    RefusedMessage,
     SlashOk,
     SlashFlip,
+    EditedSlash,
     DroppedSlash,
     RefusedSlash,
 }
@@ -295,15 +299,25 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
                 .send(if props.case == RefusedSlash {Err(json!({"_tag":"OrchestrationV2DispatchCommandError","message":"refused","commandId":"cmd","commandType":"thread.fork"}))} else {Ok(json!({"sequence":9}))});
         });
     }
-    if matches!(props.case, SlashOk | SlashFlip | DroppedSlash) {
+    if matches!(
+        props.case,
+        SlashOk | SlashFlip | DroppedSlash | RealComposer | RefusedMessage
+    ) {
         local.reply(WRITE, Ok(json!({"sequence":2})));
-        if props.case == SlashOk {
+        if props.case == RefusedMessage {
+            local.reply(WRITE, Err(json!({"_tag":"OrchestrationV2DispatchCommandError","message":"Prompt refused by server","commandId":"cmd","commandType":"message.dispatch"})));
+        } else if props.case == SlashOk {
             local.reply(WRITE, Ok(json!({"sequence":3})));
         } else {
             let held = std::cell::RefCell::new(Some(local.defer_reply(WRITE)));
             on_key("shift+f9", move |_| {
                 if let Some(send) = held.borrow_mut().take() {
-                    let _ = send.send(Ok(json!({"sequence":3})));
+                    let ack = if props.case == DroppedSlash {
+                        json!({"sequence":"lost"})
+                    } else {
+                        json!({"sequence":3})
+                    };
+                    let _ = send.send(Ok(ack));
                 }
             });
         }
@@ -374,7 +388,7 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
             });
         });
     }
-    if props.case == ReconnectDraft {
+    if matches!(props.case, ReconnectDraft | RejectFirstCommand) {
         let client = client.clone();
         on_key("shift+f8", move |_| {
             let client = client.clone();
@@ -482,6 +496,22 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
     on_key("f12", move |_| {
         raw_history.set(format!("raw {}", json!(raw_wire.calls(WRITE))));
     });
+    if props.case == CollidingIds {
+        let drafts = client.composer_drafts();
+        let reader = drafts.clone();
+        on_key("shift+f1", move |_| {
+            raw_history.set(format!(
+                "child drafts [{}] [{}]",
+                reader.view(&key("local", "side")).prompt,
+                reader.view(&key("remote", "side")).prompt
+            ));
+        });
+        on_key("shift+f8", move |_| {
+            drafts
+                .set_prompt(&key("remote", "side"), "remote revision".into(), 15)
+                .expect("external draft edit");
+        });
+    }
     let new_chat = registration.open.clone();
     let unavailable = registration.unavailable;
     let history = signal(String::new());
@@ -530,9 +560,11 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
         super::super::right_panel_tabs(host, origin.clone(), registry, view())
     });
     let submitted = signal(String::new());
+    let composer = matches!(props.case, RealComposer | RefusedMessage)
+        .then(|| crate::screens::thread::composer::thread_composer(client.clone(), origin.clone()));
     let slash = matches!(
         props.case,
-        UncertainSlash | SlashOk | SlashFlip | DroppedSlash | RefusedSlash
+        UncertainSlash | SlashOk | SlashFlip | DroppedSlash | RefusedSlash | EditedSlash
     )
     .then(|| {
         control(
@@ -540,9 +572,14 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
             Icon::Send,
             || false,
             move || {
+                let draft = if props.case == EditedSlash {
+                    "new draft"
+                } else {
+                    "/btw one question"
+                };
                 client
                     .composer_drafts()
-                    .set_prompt(&key("local", "fork"), "/btw one question".into(), 17)
+                    .set_prompt(&key("local", "fork"), draft.into(), draft.len())
                     .expect("parent editor draft");
                 let result = crate::screens::composer::send::send_message(
                     &client,
@@ -614,6 +651,7 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
             .child(text(move || history.get()))
             .child(text(move || raw_history.get()))
             .child(text(move || submitted.get()))
+            .child(composer)
             .child(slash)
             .child(peer_view)
             .child(control(
@@ -1240,7 +1278,7 @@ fn slash_command_happy_path_opens_tab_and_sends_prompt() {
 }
 
 #[test]
-fn slash_flip_selection_while_prompt_in_flight() {
+fn selection_switch_after_message_ack_consumes_the_command_without_touching_tabs() {
     let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
     let mut app = start(SlashFlip);
     app.press("role:button[Send message]").expect("submit");
@@ -1257,8 +1295,14 @@ fn slash_flip_selection_while_prompt_in_flight() {
         .to_string();
     app.wait_for("Composer consumed command true")
         .expect("command consumed");
-    app.wait_for("Connection lost. The change may not have applied.")
-        .expect("delivery warning");
+    assert!(
+        !app.screen()
+            .shows("Connection lost. The change may not have applied.")
+    );
+    assert!(!log.contains("thread.delete"), "{log}");
+    app.press_key("f1").expect("return to original parent");
+    app.wait_for_gone(CHILD_INPUT, WAIT)
+        .expect("completion did not open the old tab");
     assert_eq!(log.matches("message.dispatch").count(), 1);
     assert_eq!(log.matches("thread.fork").count(), 1);
 }
@@ -1504,4 +1548,149 @@ fn losing_the_connection_after_leaving_the_side_chat_still_warns_once() {
         .expect("standalone warning");
     app.wait_for_gone("text:Could not send the side chat message.", WAIT)
         .expect("no failure headline");
+}
+
+#[test]
+fn definite_slash_message_refusal_restores_the_draft_and_shows_the_server_reason() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(RefusedMessage);
+    app.type_text(PARENT_INPUT, "/btw one question")
+        .expect("parent draft");
+    app.press_key("enter").expect("submit");
+    app.press_key("f4").expect("publish child");
+    app.wait_for("Prompt refused by server")
+        .expect("thread composer validation");
+    app.press_key("shift+f3").expect("read parent draft");
+    app.wait_for("parent draft [/btw one question]")
+        .expect("draft restored");
+    app.wait_for_gone("id:toast-title", WAIT)
+        .expect("no connection warning or error toast");
+    app.press_key("f12").expect("read write log");
+    let log = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|s| s.starts_with("raw "))
+        .expect("writes");
+    assert_eq!(log.matches("thread.delete").count(), 1);
+    assert!(log.contains(r#""onlyIfUnused":true"#));
+}
+
+#[test]
+fn the_thread_composer_keeps_text_entered_during_a_slash_send() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(RealComposer);
+    app.type_text(PARENT_INPUT, "/btw one question")
+        .expect("slash");
+    app.press_key("enter").expect("submit");
+    app.press_key("f4").expect("publish child");
+    app.type_text(PARENT_INPUT, "new text")
+        .expect("edit in flight");
+    app.press_key("shift+f9").expect("acknowledge message");
+    app.wait_for(CHILD_INPUT).expect("side tab opened");
+    app.type_text(PARENT_INPUT, "!")
+        .expect("append to current editor");
+    app.press_key("shift+f3").expect("read parent draft");
+    app.wait_for("parent draft [new text!]")
+        .expect("successful slash retained newer editor contents");
+}
+
+#[test]
+fn unsent_child_drafts_stay_with_their_environment_and_follow_external_edits() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(CollidingIds);
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("open local child");
+    app.type_text(CHILD_INPUT, "local draft")
+        .expect("local edit");
+    app.press_key("f5").expect("open remote child with same id");
+    app.wait_for("Remote child with the same ID")
+        .expect("remote subscription");
+    app.type_text(CHILD_INPUT, "remote draft")
+        .expect("remote edit");
+    app.press_key("shift+f1")
+        .expect("inspect both persisted drafts");
+    app.wait_for("child drafts [local draft] [remote draft]")
+        .expect("separate environment keys");
+    app.press_key("f1").expect("back to local child");
+    app.type_text(CHILD_INPUT, "!").expect("append locally");
+    app.press_key("enter").expect("send local draft");
+    app.press_key("f5").expect("back to remote");
+    app.wait_for("Remote child with the same ID")
+        .expect("remote active");
+    app.press_key("shift+f8")
+        .expect("replace persisted remote draft while mounted");
+    app.type_text(CHILD_INPUT, "!")
+        .expect("append to external edit");
+    app.press_key("enter").expect("send remote");
+    app.press_key("f6").expect("inspect writes");
+    app.wait_for(r#"local writes [["message.dispatch","side","local draft!"]] · remote writes [["side","remote revision!"]]"#).expect("each socket received its scoped draft");
+}
+
+#[test]
+fn a_refused_start_shows_its_reason_only_in_the_original_session() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(RejectFirstCommand);
+    app.press("role:button[Side chat]").expect("start");
+    app.wait_for("text:rejected")
+        .expect("server reason in details");
+    app.wait_for_gone("id:toast-title", WAIT)
+        .expect("no global toast");
+    app.press_key("shift+f8").expect("replace session");
+    app.wait_for_gone("text:rejected", WAIT)
+        .expect("old response hidden");
+    app.wait_for("text:Previous agents")
+        .expect("replacement details");
+    assert!(!app.screen().shows("rejected"));
+}
+
+#[test]
+fn leaving_before_the_slash_prompt_is_sent_restores_the_draft_without_a_toast() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(SlashFlip);
+    app.press("role:button[Send message]").expect("fork");
+    app.press_key("f7").expect("leave before shell arrives");
+    app.press_key("f4").expect("publish shell");
+    app.wait_for("Composer consumed command false")
+        .expect("definite non-send");
+    app.press_key("shift+f3").expect("inspect parent draft");
+    app.wait_for("parent draft [/btw one question]")
+        .expect("draft restored");
+    app.wait_for_gone("id:toast-title", WAIT)
+        .expect("interrupted start stays silent");
+}
+
+#[test]
+fn a_submitted_slash_snapshot_cannot_consume_an_already_replaced_parent_draft() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(EditedSlash);
+    app.press("role:button[Send message]")
+        .expect("submit earlier snapshot");
+    app.press_key("f4").expect("publish child");
+    app.wait_for("Composer consumed command true")
+        .expect("sent");
+    app.press_key("shift+f3").expect("inspect parent draft");
+    app.wait_for("parent draft [new draft]")
+        .expect("newer draft retained");
+}
+
+#[test]
+fn interrupting_a_button_start_keeps_the_failure_off_the_next_thread() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(Ready);
+    app.press("role:button[Side chat]").expect("start");
+    app.press_key("f7").expect("leave before shell arrives");
+    app.press_key("f4").expect("publish child");
+    app.press_key("f6").expect("inspect commands");
+    app.wait_for("text:/writes .*thread.delete/")
+        .expect("interrupted fork discarded");
+    app.wait_for_gone("id:toast-title", WAIT)
+        .expect("no global interruption toast");
+    app.press_key("f1").expect("return to details");
+    app.wait_for("text:Previous agents")
+        .expect("original parent");
+    assert!(
+        !app.screen()
+            .shows("Connection or selection changed. Review and try again.")
+    );
 }

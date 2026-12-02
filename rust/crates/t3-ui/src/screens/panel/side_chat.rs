@@ -179,6 +179,7 @@ pub fn registration<P: Platform + Clone + 'static>(
     host: PanelHost,
 ) -> PanelRegistration {
     let c = stored(client.clone());
+    let start_error = signal(None::<(BoundThread, String)>);
     provide_context(DetailsRelationships(Rc::new(
         move |key, active, lineage, side, present| {
             let bound = binding(c, key, active);
@@ -188,7 +189,17 @@ pub fn registration<P: Platform + Clone + 'static>(
                     return None;
                 };
                 Some(untracked(|| {
-                    relationship_list(c, origin, host, active, lineage, side, present)
+                    let rows =
+                        relationship_list(c, origin.clone(), host, active, lineage, side, present);
+                    view().child(rows).child(dynamic(move || {
+                        start_error
+                            .get()
+                            .filter(|(parent, _)| *parent == origin)
+                            .map(|(_, reason)| {
+                                text(SharedString::from(reason))
+                                    .app_class(tw("text-destructive text-sm"))
+                            })
+                    }))
                 }))
             })
             .into_element()
@@ -241,7 +252,9 @@ pub fn registration<P: Platform + Clone + 'static>(
                 };
                 let current = || selected(&key, nav).then(|| key.clone());
                 let child = parent.start_side_chat(&client, current, &prompt).await?;
-                open(host, &key, child);
+                if parent.current(&client, current().as_ref()) {
+                    open(host, &key, child);
+                }
                 Ok(())
             })
         }),
@@ -290,17 +303,16 @@ pub fn registration<P: Platform + Clone + 'static>(
                 .map(Text::from)
         }),
         move |key| {
-            let future = (starter.0)(key.clone(), String::new());
+            let Some(parent) = BoundThread::capture(&c.get(), key.clone()) else {
+                return;
+            };
+            start_error.set(None);
+            let future = (starter.0)(key, String::new());
             owner.spawn(async move {
-                if let Err(error) = future.await
-                    && !crate::ui::toast::report_interrupted_write(&error)
-                    && selected(&key, nav)
-                {
-                    notice(
-                        "Could not start a side chat.",
-                        Variant::Error,
-                        Some(error_message(&error)),
-                    );
+                match future.await {
+                    Err(ClientError::DeliveryUnknown) => crate::ui::toast::show_unknown_delivery(),
+                    Ok(()) | Err(ClientError::SessionChanged | ClientError::Cancelled) => {}
+                    Err(error) => start_error.set(Some((parent, error_message(&error)))),
                 }
             });
         },
@@ -353,7 +365,6 @@ impl SideChatStarter {
                     Ok(())
                 }
                 Err(error) => {
-                    crate::ui::toast::report_interrupted_write(&error);
                     if submitted && drafts.view_key(&draft).revision == revision {
                         let _ =
                             drafts.set_prompt_key(&draft, prior.prompt.to_string(), prior.cursor);
