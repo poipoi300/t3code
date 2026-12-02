@@ -854,12 +854,17 @@ fn member_row<P: Platform + Clone + 'static>(
         thread: ThreadId(id.clone()),
     });
     let title = member.title.clone();
+    let status = t3_client::thread_views::relationships::item_status(&member.status);
     nsh_base::button()
-        .accessibility_label(tr("Open {title} chat", &[("title", Value::Text(title.clone()))]))
+        .accessibility_label(tr(
+            "Open {title} chat, {status}",
+            &[("title", Value::Text(title.clone())), ("status", Value::Text(t(status)))],
+        ))
         .disabled(target.is_none())
         .app_class(tw("flex w-full items-center gap-2 rounded-md px-2 py-1 hover:bg-accent focus-visible:ring-2"))
         .child(icon_with_class(Icon::Bot, "size-4"))
         .child(text(SharedString::from(title)).app_class(tw("min-w-0 flex-1 truncate text-sm")))
+        .child(text(t(status_label(Some(status)))).app_class(tw("shrink-0 text-xs text-muted-foreground")))
         .child(elapsed(timing(member), environment.clone()))
         .on_press(move || {
             if actions.current(&c.get())

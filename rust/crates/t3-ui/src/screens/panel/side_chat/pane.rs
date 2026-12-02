@@ -249,7 +249,7 @@ fn side_conversation<P: Platform + Clone + 'static>(
                     t3_contracts::wire::trim_js(&saved.prompt).to_owned(),
                 )?;
                 set_text(String::new())?;
-                let revision = service.view_key(&key).revision;
+                let revision = service.prompt_revision(&key);
                 match origin
                     .send_side_submission(&client, || actions.selected(), message)
                     .await
@@ -257,8 +257,7 @@ fn side_conversation<P: Platform + Clone + 'static>(
                     Ok(()) => Ok(()),
                     Err(failure) => {
                         if !failure.message_may_have_been_sent
-                            && actions.current(&client)
-                            && service.view_key(&key).revision == revision
+                            && service.prompt_revision(&key) == revision
                         {
                             let _ = service.set_prompt_key(
                                 &key,
@@ -517,6 +516,13 @@ fn side_conversation<P: Platform + Clone + 'static>(
                     })
                     .unwrap_or(false)
             }));
+            #[cfg(test)]
+            if let Some(probe) = use_context::<ModelPickProbe>() {
+                let guarded = guarded.clone();
+                (probe.0)(Rc::new(move |selection| {
+                    guarded.set_model_selection(selection)
+                }));
+            }
             let mut picker = crate::runtime::services::composer::model_picker_for_session(
                 guarded,
                 model_picker_create_handle(),

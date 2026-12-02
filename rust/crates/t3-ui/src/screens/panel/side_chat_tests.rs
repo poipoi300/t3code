@@ -56,11 +56,17 @@ enum Scenario {
     #[default]
     Ready,
     ActiveAgent,
+    DelayedAgentStop,
+    FailedAgent,
+    ReadOnlyWorkflow,
+    ReadOnlyAgent,
+    DelayedWorkflowStop,
     Workflow,
     WorkflowPhases,
     HiddenRelations,
     AttachmentDraft,
     AttachmentSend,
+    AttachmentReconnect,
     ManagedPermissions,
     Delegated,
     DelayedMerge,
@@ -117,9 +123,56 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
         remote.set_shell(shell(&[("fork", "Remote fork")]));
         remote.edit_config(|c| c["environment"]["capabilities"]["sideChats"] = json!(true));
     }
-    if matches!(props.case, Workflow | WorkflowPhases) {
+    if matches!(
+        props.case,
+        Workflow | WorkflowPhases | ReadOnlyWorkflow | DelayedWorkflowStop
+    ) {
         local.register("orchestration.stopWorkflow", CallKind::Unary);
-        local.reply("orchestration.stopWorkflow", Ok(Json::Null));
+        if props.case != DelayedWorkflowStop {
+            local.reply("orchestration.stopWorkflow", Ok(Json::Null));
+        }
+    }
+    if props.case == ActiveAgent {
+        local.register("orchestration.getThreadProjection", CallKind::Unary);
+        local.reply(
+            "orchestration.getThreadProjection",
+            Ok(projection(
+                "active-child",
+                "Review Agent",
+                json!([]),
+                json!([]),
+            )),
+        );
+    }
+    if matches!(props.case, DelayedAgentStop | DelayedWorkflowStop) {
+        let method = if props.case == DelayedAgentStop {
+            WRITE
+        } else {
+            "orchestration.stopWorkflow"
+        };
+        let held = std::cell::RefCell::new(Some(local.defer_reply(method)));
+        on_key("ctrl+f2", move |_| {
+            if let Some(send) = held.borrow_mut().take() {
+                let _ = send.send(Ok(if method == WRITE {
+                    json!({"sequence": 1})
+                } else {
+                    Json::Null
+                }));
+            }
+        });
+    }
+    if props.case == AttachmentReconnect {
+        local.register("assets.createUrl", CallKind::Unary);
+        local.reply(
+            "assets.createUrl",
+            Ok(json!({"relativeUrl":"/api/assets/photo","expiresAt":1})),
+        );
+        let held = std::cell::RefCell::new(Some(local.defer_reply("assets.createUrl")));
+        on_key("ctrl+f2", move |_| {
+            if let Some(send) = held.borrow_mut().take() {
+                let _ = send.send(Ok(json!({"relativeUrl":"/api/assets/photo","expiresAt":1})));
+            }
+        });
     }
     if props.case == ManagedPermissions {
         local.edit_config(|config| {
@@ -156,7 +209,7 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
             }]);
         });
     }
-    if props.case == ReadOnly {
+    if matches!(props.case, ReadOnly | ReadOnlyWorkflow | ReadOnlyAgent) {
         local.set_permissions(&["orchestration:read"]);
     }
     for env in [&local, &remote] {
@@ -230,6 +283,18 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
         });
         rows["threads"][1]["tags"] = json!(["private"]);
     }
+    if props.case == DelayedAgentStop {
+        let mut child_row = rows["threads"][1].clone();
+        child_row["id"] = json!("active-child");
+        child_row["title"] = json!("Subagent: /root/review_agent");
+        child_row["lineage"] = json!({"rootThreadId":"fork","parentThreadId":"fork","relationshipToParent":"subagent"});
+        child_row["activeRunId"] = json!("child-run");
+        child_row["status"] = json!("running");
+        rows["threads"]
+            .as_array_mut()
+            .expect("threads")
+            .push(child_row);
+    }
     local.set_shell(rows);
     let mut detail = projection("fork", "Fork", json!([]), json!([]));
     detail["thread"]["lineage"] = fork;
@@ -244,7 +309,17 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
     run["ordinal"] = json!(1);
     run["status"] = json!("completed");
     detail["runs"] = json!([run]);
-    if matches!(props.case, ActiveAgent | Workflow | WorkflowPhases) {
+    if matches!(
+        props.case,
+        ActiveAgent
+            | ReadOnlyAgent
+            | DelayedAgentStop
+            | FailedAgent
+            | Workflow
+            | WorkflowPhases
+            | ReadOnlyWorkflow
+            | DelayedWorkflowStop
+    ) {
         let mut active = agent(false);
         active["id"] = json!("active-agent");
         active["runId"] = json!("outcome");
@@ -253,7 +328,15 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
         active["status"] = json!("running");
         active["startedAt"] = json!(NOW);
         active["completedAt"] = Json::Null;
-        if matches!(props.case, Workflow | WorkflowPhases) {
+        if props.case == FailedAgent {
+            active["status"] = json!("failed");
+            active["startedAt"] = json!("2026-02-03T04:05:00.000Z");
+            active["completedAt"] = json!("2026-02-03T04:05:42.000Z");
+        }
+        if matches!(
+            props.case,
+            Workflow | WorkflowPhases | ReadOnlyWorkflow | DelayedWorkflowStop
+        ) {
             active["origin"] = json!("provider_native");
             active["driver"] = json!("claudeAgent");
             active["workflow"] = json!({"name":"Review workflow", "phases":[], "agents":[]});
@@ -475,7 +558,10 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
             });
         });
     }
-    if matches!(props.case, ReconnectDraft | RejectFirstCommand) {
+    if matches!(
+        props.case,
+        ReconnectDraft | RejectFirstCommand | AttachmentReconnect | Workflow
+    ) {
         let client = client.clone();
         on_key("shift+f8", move |_| {
             let client = client.clone();
@@ -508,6 +594,10 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
         setup.open_thread(&key("local", "fork"));
     });
     let active = computed(move || nav.top() == Route::Thread(key("local", "fork")));
+    let show_lineage = signal(true);
+    on_key("ctrl+f4", move |_| {
+        show_lineage.update(|show| *show = !*show)
+    });
     on_key("f7", move |_| nav.open(Route::Home));
     on_key("f1", move |_| nav.open(Route::Thread(key("local", "fork"))));
     let wire = local.clone();
@@ -570,7 +660,8 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
     let raw_wire = local.clone();
     let title_wire = local.clone();
     let drafts = client.composer_drafts();
-    if props.case == AttachmentSend {
+    let probe_drafts = drafts.clone();
+    if matches!(props.case, AttachmentSend | AttachmentReconnect) {
         let attachments = drafts.clone();
         on_key("shift+f4", move |_| {
             let key = attachments.thread_draft_key(&key("local", "side"));
@@ -593,6 +684,41 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
     }
     let read_drafts = drafts.clone();
     let raw_history = signal(String::new());
+    on_key("ctrl+f6", move |_| {
+        raw_history.set(format!(
+            "live elapsed timers {}",
+            crate::screens::thread::subagents::live_elapsed_timers()
+        ));
+    });
+    if props.case == AttachmentDraft {
+        let saved = Rc::new(std::cell::RefCell::new(None::<Rc<GuardedModelPick>>));
+        let capture = saved.clone();
+        provide_context(ModelPickProbe(Rc::new(move |pick| {
+            *capture.borrow_mut() = Some(pick);
+        })));
+        on_key("ctrl+f5", move |_| {
+            let pick = saved.borrow_mut().take().expect("mounted picker");
+            owner.spawn(async move {
+                let result = pick(t3_contracts::model_selection::ModelSelection {
+                    instance_id: t3_contracts::provider_instance::ProviderInstanceId(
+                        "codex".into(),
+                    ),
+                    model: "picked-model".into(),
+                    options: None,
+                })
+                .await;
+                let message = result
+                    .err()
+                    .map_or_else(|| "accepted".into(), |error| error.to_string());
+                raw_history.set(format!("retained model pick {message}"));
+            });
+        });
+    }
+
+    on_key("ctrl+f3", move |_| {
+        let view = probe_drafts.view(&key("local", "side"));
+        raw_history.set(format!("child draft [{}]", view.prompt));
+    });
     on_key("shift+f2", move |_| {
         raw_history.set(format!("lookups {}", json!(title_wire.calls(TITLES))));
     });
@@ -794,7 +920,7 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
             .child((renderer.0)(
                 origin,
                 Prop::bind(move || active.get()),
-                true.into(),
+                Prop::bind(move || show_lineage.get()),
                 true.into(),
                 signal(false),
             ))
@@ -1488,6 +1614,7 @@ fn stop_targets_the_running_side_turn_and_paging_reveals_six_then_twelve() {
         .find(|t| t.starts_with("raw "))
         .expect("history");
     assert!(log.contains("run.interrupt") && log.contains("replacement-run"));
+    assert!(log.contains(r#""holdQueue":true"#), "{log}");
     drop(app);
     let mut app = start(ManyChats);
     app.wait_for("role:button[Show 12 more]")
@@ -1573,7 +1700,7 @@ fn a_reconnected_side_chat_retains_its_unsent_text_and_an_unfinished_reply_disab
 }
 
 #[test]
-fn a_late_message_rejection_cannot_restore_a_draft_on_the_new_selection() {
+fn a_late_message_rejection_restores_only_the_original_child_draft() {
     let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
     let mut app = start(DelayedRejection);
     app.press(&format!("role:button[{SIDE}]")).expect("child");
@@ -1584,15 +1711,12 @@ fn a_late_message_rejection_cannot_restore_a_draft_on_the_new_selection() {
     app.press_key("f5").expect("release rejected write");
     app.press_key("f1").expect("return");
     app.wait_for(CHILD_INPUT).expect("editor again");
-    app.type_text(CHILD_INPUT, "fresh").expect("new input");
-    app.press_key("enter").expect("send");
-    app.press_key("f6").expect("inspect");
-    assert!(
-        app.screen()
-            .texts()
-            .iter()
-            .any(|s| s.contains(r#"["message.dispatch","side","fresh"]"#))
-    );
+    app.press_key("ctrl+f3").expect("read original draft");
+    app.wait_for("text:child draft [old message]")
+        .expect("original draft restored");
+    app.press_key("shift+f3").expect("inspect the parent draft");
+    app.wait_for("text:parent draft []")
+        .expect("parent draft untouched");
 }
 
 #[test]
@@ -1967,26 +2091,33 @@ fn workflow_phases_default_open_only_while_running_and_can_open_member_threads()
         .expect("running phase opens");
     assert!(
         app.screen()
-            .matches("role:button[Open Inspector chat]")
+            .matches("role:button[Open Inspector chat, running]")
             .expect("inspector selector")
     );
     assert!(
         app.screen()
-            .accessibility_state("role:button[Open Waiting member chat]")
+            .accessibility_state("role:button[Open Waiting member chat, pending]")
             .expect("queued member")
             .disabled
     );
     assert!(
         !app.screen()
-            .matches("role:button[Open Summarizer chat]")
+            .matches("role:button[Open Summarizer chat, completed]")
             .expect("summarizer selector")
     );
+    app.wait_for("text:Running")
+        .expect("visible workflow member status");
+    app.wait_for("text:Queued")
+        .expect("visible unfinished member status");
+    app.press_key("ctrl+f6").expect("count workflow timers");
+    app.wait_for("text:live elapsed timers 3")
+        .expect("only running entries tick");
     assert!(!app.screen().shows("Unused"));
     app.press("role:button[Expand Summarize phase, done]")
         .expect("open completed phase");
-    app.wait_for("role:button[Open Summarizer chat]")
+    app.wait_for("role:button[Open Summarizer chat, completed]")
         .expect("settled member");
-    app.press("role:button[Open Inspector chat]")
+    app.press("role:button[Open Inspector chat, running]")
         .expect("navigate to its child");
     app.wait_for("text:local/other")
         .expect("member thread selected");
@@ -2131,4 +2262,225 @@ fn managed_permission_ceiling_blocks_send_until_a_compatible_mode_is_selected() 
             .expect("send")
             .disabled
     );
+}
+
+#[test]
+fn replacing_the_session_during_an_attachment_send_keeps_the_original_draft() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    for newer_edit in [false, true] {
+        let mut app = start(AttachmentReconnect);
+        app.press(&format!("role:button[{SIDE}]")).expect("open");
+        app.wait_for(CHILD_INPUT).expect("composer");
+        app.press_key("shift+f4").expect("stage");
+        app.wait_for("role:button[Remove side-picture.png]")
+            .expect("attachment");
+        app.type_text(CHILD_INPUT, "keep me").expect("type");
+        app.press("role:button[Send message]").expect("send");
+        app.press_key("ctrl+f3").expect("in-flight draft");
+        app.wait_for("text:child draft []")
+            .expect("send is in flight");
+        assert!(
+            app.screen()
+                .accessibility_state("role:button[Remove side-picture.png]")
+                .expect("attachment")
+                .disabled
+        );
+        if newer_edit {
+            app.type_text(CHILD_INPUT, "new draft")
+                .expect("edit while the upload is in flight");
+        }
+        app.press_key("f9").expect("disconnect");
+        app.wait_for_gone(CHILD_INPUT, WAIT).expect("old pane gone");
+        app.press_key("shift+f8").expect("reconnect");
+        app.wait_for(CHILD_INPUT).expect("new pane");
+        app.press_key("ctrl+f2").expect("release upload check");
+        app.press_key("ctrl+f3").expect("read draft");
+        app.wait_for(if newer_edit {
+            "text:child draft [new draft]"
+        } else {
+            "text:child draft [keep me]"
+        })
+        .expect("unsent text kept");
+        app.press_key("f6").expect("writes");
+        app.wait_for("text:writes [] · reads []")
+            .expect("message was not sent");
+        app.wait_for("role:button[Remove side-picture.png]")
+            .expect("attachment kept");
+    }
+}
+
+#[test]
+fn staged_attachments_and_text_survive_navigation_in_the_child_draft() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(AttachmentSend);
+    app.press(&format!("role:button[{SIDE}]")).expect("open");
+    app.wait_for(CHILD_INPUT).expect("composer");
+    app.press_key("shift+f4").expect("stage");
+    app.wait_for("role:button[Remove side-picture.png]")
+        .expect("attachment");
+    app.type_text(CHILD_INPUT, "pending words").expect("type");
+    app.press_key("f7").expect("leave");
+    app.wait_for_gone(CHILD_INPUT, WAIT).expect("pane gone");
+    app.press_key("f1").expect("return");
+    app.wait_for(CHILD_INPUT).expect("pane back");
+    app.wait_for("role:button[Remove side-picture.png]")
+        .expect("attachment kept");
+    app.press_key("ctrl+f3").expect("read child draft");
+    app.wait_for("text:child draft [pending words]")
+        .expect("text kept");
+    app.press_key("shift+f3").expect("read parent draft");
+    app.wait_for("text:parent draft []")
+        .expect("parent untouched");
+    app.press_key("f6").expect("writes");
+    app.wait_for("text:writes [] · reads []").expect("no sends");
+}
+
+#[test]
+fn navigating_during_a_subagent_stop_prevents_the_child_write() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(DelayedAgentStop);
+    app.press("role:button[Stop subagent Review Agent]")
+        .expect("stop");
+    app.press_key("f6").expect("parent write");
+    app.wait_for(r#"text:writes [["subagent.stop","fork","outcome"]] · reads []"#)
+        .expect("parent stop in flight");
+    app.press_key("f7").expect("leave");
+    app.wait_for_gone("role:button[Stop subagent Review Agent]", WAIT)
+        .expect("origin gone");
+    app.press_key("ctrl+f2").expect("accept parent stop");
+    app.wait_for("Connection or selection changed. Review and try again.")
+        .expect("stop rechecked navigation before attempting the child write");
+    app.press_key("f6").expect("wire after reply");
+    app.wait_for(r#"text:writes [["subagent.stop","fork","outcome"]] · reads []"#)
+        .expect("only the parent write");
+}
+
+#[test]
+fn workflow_stop_spinner_clears_when_the_acknowledgement_arrives() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(DelayedWorkflowStop);
+    app.press("role:button[Stop workflow Review workflow]")
+        .expect("stop");
+    app.wait_for("role:summary[Loading]")
+        .expect("pending stop spinner");
+    app.press_key("ctrl+f2").expect("acknowledge");
+    app.wait_for_gone("role:summary[Loading]", WAIT)
+        .expect("spinner cleared");
+}
+
+#[test]
+fn workflow_stop_is_not_offered_without_operate_scope() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(ReadOnlyWorkflow);
+    app.wait_for("text:Review workflow")
+        .expect("workflow visible");
+    assert!(
+        !app.screen()
+            .matches("role:button[Stop workflow Review workflow]")
+            .expect("stop selector")
+    );
+    let mut app = start(ReadOnlyAgent);
+    app.wait_for("role:button[Stop subagent Review Agent]")
+        .expect("subagent stop");
+    assert!(
+        app.screen()
+            .accessibility_state("role:button[Stop subagent Review Agent]")
+            .expect("stop state")
+            .disabled
+    );
+}
+
+#[test]
+fn a_failed_relationship_shows_its_status_without_elapsed_time() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(FailedAgent);
+    app.press("role:button[Previous agents]")
+        .expect("show failed agent");
+    app.wait_for("text:Review Agent").expect("failed agent");
+    app.wait_for("text:Failed").expect("failed status");
+    assert!(!app.screen().shows("42s"));
+}
+
+#[test]
+fn reopening_the_child_during_upload_keeps_its_shared_send_lock() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(AttachmentReconnect);
+    app.press(&format!("role:button[{SIDE}]")).expect("open");
+    app.wait_for(CHILD_INPUT).expect("composer");
+    app.press_key("shift+f4").expect("stage");
+    app.wait_for("role:button[Remove side-picture.png]")
+        .expect("attachment");
+    app.type_text(CHILD_INPUT, "in flight").expect("type");
+    app.press("role:button[Send message]").expect("send");
+    app.press_key("ctrl+f3").expect("in-flight draft");
+    app.wait_for("text:child draft []")
+        .expect("send in progress");
+    app.press_key("f7").expect("leave");
+    app.wait_for_gone(CHILD_INPUT, WAIT).expect("old pane gone");
+    app.press_key("f1").expect("return");
+    app.wait_for(CHILD_INPUT).expect("new pane");
+    assert!(
+        app.screen()
+            .accessibility_state("role:button[Remove side-picture.png]")
+            .expect("attachment")
+            .disabled
+    );
+    app.press_key("ctrl+f2").expect("settle upload check");
+    app.press_key("f6").expect("writes");
+    app.wait_for("text:writes [] · reads []")
+        .expect("stale send kept off the wire");
+}
+
+#[test]
+fn a_retained_model_pick_cannot_write_after_leaving_its_parent_surface() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(AttachmentDraft);
+    app.press(&format!("role:button[{SIDE}]")).expect("open");
+    app.wait_for(CHILD_INPUT).expect("composer");
+    app.wait_for("role:button[GPT 5.4]").expect("picker");
+    app.press_key("f7").expect("leave parent");
+    app.wait_for_gone(CHILD_INPUT, WAIT).expect("pane gone");
+    app.press_key("ctrl+f5")
+        .expect("invoke the captured picker action");
+    app.wait_for("text:retained model pick Connection or selection changed. Review and try again.")
+        .expect("original surface refused");
+    app.press_key("f6").expect("writes");
+    app.wait_for("text:writes [] · reads []")
+        .expect("no model write");
+}
+
+#[test]
+fn elapsed_timers_end_with_the_panel_route_and_replaced_session() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(Workflow);
+    let check = |app: &mut Headless, expected: usize| {
+        app.press_key("ctrl+f6").expect("count");
+        app.wait_for(&format!("text:live elapsed timers {expected}"))
+            .expect("live timer count");
+    };
+    app.wait_for("text:Review workflow").expect("workflow");
+    check(&mut app, 1);
+    app.press_key("ctrl+f4").expect("close lineage");
+    app.wait_for_gone("text:Review workflow", WAIT)
+        .expect("closed");
+    check(&mut app, 0);
+    app.press_key("ctrl+f4").expect("reopen lineage");
+    app.wait_for("text:Review workflow")
+        .expect("workflow reopens");
+    check(&mut app, 1);
+    app.press_key("f7").expect("navigate");
+    app.wait_for_gone("text:Review workflow", WAIT)
+        .expect("left");
+    check(&mut app, 0);
+    app.press_key("f1").expect("return");
+    app.wait_for("text:Review workflow")
+        .expect("workflow returns");
+    check(&mut app, 1);
+    app.press_key("f9").expect("disconnect");
+    app.wait_for_gone("text:Review workflow", WAIT)
+        .expect("old session gone");
+    check(&mut app, 0);
+    app.press_key("shift+f8").expect("reconnect");
+    app.wait_for("text:Review workflow").expect("new session");
+    check(&mut app, 1);
 }

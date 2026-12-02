@@ -398,6 +398,36 @@ fn thread_hover_card(title: Text, children: impl IntoElement) -> impl IntoElemen
         .child(children)
 }
 
+#[cfg(test)]
+thread_local! {
+    static LIVE_ELAPSED_TIMERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn live_elapsed_timers() -> usize {
+    LIVE_ELAPSED_TIMERS.get()
+}
+
+#[cfg(test)]
+struct ElapsedTimerProbe;
+
+#[cfg(test)]
+impl ElapsedTimerProbe {
+    fn new() -> Self {
+        LIVE_ELAPSED_TIMERS.set(live_elapsed_timers() + 1);
+        Self
+    }
+
+    fn tick(&self) {}
+}
+
+#[cfg(test)]
+impl Drop for ElapsedTimerProbe {
+    fn drop(&mut self) {
+        LIVE_ELAPSED_TIMERS.set(live_elapsed_timers() - 1);
+    }
+}
+
 /// Port of AgentElapsed.tsx: only the visible live label ticks, using the destination's clock.
 pub(crate) fn subagent_elapsed(
     agent: AgentTiming,
@@ -417,7 +447,13 @@ pub(crate) fn subagent_elapsed(
     };
     let now = signal(if live { read() } else { 0 });
     if live {
-        set_interval(std::time::Duration::from_secs(1), move || now.set(read()));
+        #[cfg(test)]
+        let probe = ElapsedTimerProbe::new();
+        set_interval(std::time::Duration::from_secs(1), move || {
+            #[cfg(test)]
+            probe.tick();
+            now.set(read());
+        });
     }
     text(move || {
         let now = now.get();

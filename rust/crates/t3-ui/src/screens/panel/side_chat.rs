@@ -37,6 +37,15 @@ pub(super) struct SideChatTabTitle(pub Rc<ReadTabTitle>);
 type Release = dyn Fn(&ThreadKey, &ThreadId);
 #[derive(Clone)]
 pub(super) struct ReleaseUnused(pub Rc<Release>);
+#[cfg(test)]
+type GuardedModelPick = dyn Fn(
+    t3_contracts::model_selection::ModelSelection,
+) -> LocalBoxFuture<'static, Result<(), ClientError>>;
+
+#[cfg(test)]
+#[derive(Clone)]
+struct ModelPickProbe(Rc<dyn Fn(Rc<GuardedModelPick>)>);
+
 #[derive(Clone, Copy)]
 struct CommandOwner(TaskOwner);
 
