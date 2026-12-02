@@ -8,8 +8,13 @@ use crate::{
 };
 use reqwest::Method;
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
-use t3_contracts::{environment::ExecutionEnvironmentDescriptor, relay::*};
+use std::{
+    sync::{Arc, PoisonError, RwLock},
+    time::Duration,
+};
+use t3_contracts::{
+    base_schemas::EnvironmentId, environment::ExecutionEnvironmentDescriptor, relay::*,
+};
 use tokio::sync::Mutex;
 
 pub const RELAY_URL: &str = "cloud-relay-url";
@@ -107,7 +112,8 @@ struct Installed {
 }
 #[derive(Clone)]
 pub struct CloudLink {
-    pub descriptor: ExecutionEnvironmentDescriptor,
+    environment_id: EnvironmentId,
+    descriptor: Arc<RwLock<ExecutionEnvironmentDescriptor>>,
     pub signing_key: Arc<EnvironmentKey>,
     secrets: SecretStore,
     http: crate::http::Http,
@@ -134,7 +140,8 @@ impl CloudLink {
     ) -> Result<Self> {
         let signing_key = Arc::new(EnvironmentKey::load(secrets.as_ref()).await?);
         Ok(Self {
-            descriptor,
+            environment_id: descriptor.environment_id.clone(),
+            descriptor: Arc::new(RwLock::new(descriptor)),
             signing_key,
             secrets,
             http,
@@ -143,8 +150,27 @@ impl CloudLink {
             recovery_lock: Arc::new(Mutex::new(Default::default())),
         })
     }
-    fn id(&self) -> &str {
-        &self.descriptor.environment_id.0
+    pub(crate) fn id(&self) -> &str {
+        &self.environment_id.0
+    }
+
+    /// Publish late-bound capabilities without changing the environment identity in proofs.
+    pub fn replace_descriptor(&self, descriptor: ExecutionEnvironmentDescriptor) -> Result<()> {
+        if descriptor.environment_id != self.environment_id {
+            return Err(Error::Identity);
+        }
+        *self
+            .descriptor
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = descriptor;
+        Ok(())
+    }
+
+    pub fn descriptor(&self) -> ExecutionEnvironmentDescriptor {
+        self.descriptor
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
     fn claims(&self, issuer: &str, lifetime: i64) -> Value {
         let now = self.clock.now_ms().div_euclid(1000);
@@ -210,7 +236,7 @@ impl CloudLink {
         payload["iat"] = json!(iat);
         payload["exp"] = json!(iat + 300);
         payload["challenge"] = json!(request.challenge);
-        payload["descriptor"] = encode(&self.descriptor)?;
+        payload["descriptor"] = encode(&self.descriptor())?;
         payload["environmentPublicKey"] = json!(self.signing_key.public_key.trim());
         payload["endpoint"] = encode(&request.endpoint)?;
         payload["origin"] = encode(&request.origin)?;
@@ -632,14 +658,15 @@ impl CloudLink {
         let mut response = self.claims(&config.issuer, 300);
         response["requestNonce"] = encode(&payload.nonce)?;
         response["status"] = json!("online");
-        response["descriptor"] = encode(&self.descriptor)?;
+        let descriptor = self.descriptor();
+        response["descriptor"] = encode(&descriptor)?;
         response["checkedAt"] = json!(iso(now)?);
         let response: RelayEnvironmentHealthResponseProofPayload = decode(response)?;
         let signed = self.signing_key.sign(crypto::HEALTH_RESPONSE, &response)?;
         Ok(Sensitive::new(RelayEnvironmentHealthResponse {
-            environment_id: self.descriptor.environment_id.clone(),
+            environment_id: self.environment_id.clone(),
             status: RelayOnlineStatus::Online,
-            descriptor: self.descriptor.clone(),
+            descriptor,
             checked_at: crate::text(iso(now)?),
             proof: crate::text(signed.expose()),
         }))
@@ -920,7 +947,7 @@ pub async fn register_account(
             Duration::from_secs(120),
         )
         .await?;
-    if !response.ok || response.environment_id != link.descriptor.environment_id {
+    if !response.ok || response.environment_id != link.environment_id {
         return Err(Error::Identity);
     }
     link.install(Sensitive::new(RelayEnvironmentConfigRequest {

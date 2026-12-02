@@ -274,6 +274,7 @@ async fn start_configured(
         )
         .await?;
         let handlers = crate::handlers::registry_with(&domains)?;
+        finalize_environment_descriptor(&mut local, &domains, &handlers)?;
         crate::Result::Ok((pairing_credential, handlers))
     }
     .await;
@@ -292,28 +293,6 @@ async fn start_configured(
                 errors.join("; ")
             )));
         }
-    };
-    debug_assert_eq!(
-        local.environment.capabilities.linked_thread_refreshes,
-        handlers
-            .disposition("pullRequests.subscribeLinkedThreadRefreshes")
-            .filter(|served| *served)
-    );
-    #[cfg(feature = "storage-cleanup")]
-    let local = {
-        let mut local = local;
-        local.environment.capabilities.storage_cleanup = handlers
-            .disposition("server.getStorageCleanupReport")
-            .filter(|served| *served);
-        local.environment.capabilities.storage_cleanup_run = handlers
-            .disposition("server.runStorageCleanup")
-            .filter(|served| *served);
-        local
-    };
-    let local = {
-        let mut local = local;
-        local.advertise_secret_features(&domains, &handlers);
-        local
     };
     let unserved_methods: Vec<&'static str> = t3_contracts::rpc::WS_METHODS
         .iter()
@@ -362,6 +341,38 @@ async fn start_configured(
         phase,
         task: Some(task),
     })
+}
+
+fn finalize_environment_descriptor(
+    local: &mut LocalServices,
+    domains: &Domains,
+    handlers: &crate::registry::HandlerRegistry,
+) -> crate::Result<()> {
+    debug_assert_eq!(
+        local.environment.capabilities.linked_thread_refreshes,
+        handlers
+            .disposition("pullRequests.subscribeLinkedThreadRefreshes")
+            .filter(|served| *served)
+    );
+    #[cfg(feature = "storage-cleanup")]
+    {
+        local.environment.capabilities.storage_cleanup = handlers
+            .disposition("server.getStorageCleanupReport")
+            .filter(|served| *served);
+        local.environment.capabilities.storage_cleanup_run = handlers
+            .disposition("server.runStorageCleanup")
+            .filter(|served| *served);
+    }
+    local.advertise_secret_features(domains, handlers);
+    #[cfg(feature = "cloud")]
+    if let Some(cloud) = domains.get::<crate::adapters::cloud::CloudAdapter>() {
+        cloud
+            .service
+            .link
+            .replace_descriptor(local.environment.clone())
+            .map_err(|error| crate::Error::Service(error.to_string()))?;
+    }
+    Ok(())
 }
 
 /// TypeScript's tail of `serverRuntimeStartup`: once recovery has finished and HTTP listens,

@@ -387,7 +387,7 @@ impl CloudService {
         url.set_query(None);
         url.query_pairs_mut()
             .extend_pairs(existing)
-            .append_pair("environment", &self.link.descriptor.environment_id.0);
+            .append_pair("environment", self.link.id());
         Ok(Secret::new(url.to_string()))
     }
     pub async fn shutdown(&self) -> Result<()> {

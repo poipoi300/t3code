@@ -15,6 +15,62 @@ use t3_contracts::relay::*;
 fn health_claims() -> Value {
     json!({"iss":"https://issuer.test","aud":"t3-env:env-one","sub":"user-one","jti":"health-jti","iat":NOW/1000,"exp":NOW/1000+120,"environmentId":"env-one","nonce":"health-nonce","scope":["environment:status"]})
 }
+#[tokio::test(start_paused = true)]
+async fn a_cloned_link_signs_and_returns_the_replaced_descriptor() {
+    let (link, _, _, _, mint) = cloud().await;
+    let active = link.as_ref().clone();
+    let mut updated = descriptor("env-one");
+    updated.capabilities.secret_source_check = Some(true);
+    updated.capabilities.otlp_endpoint_check = Some(true);
+    updated.capabilities.storage_cleanup = Some(true);
+    link.replace_descriptor(updated.clone()).unwrap();
+    assert!(matches!(
+        link.replace_descriptor(descriptor("different-environment")),
+        Err(Error::Identity)
+    ));
+
+    let request = mint.sign(crypto::HEALTH_REQUEST, &health_claims()).unwrap();
+    let answer = active.health(request).await.unwrap();
+    let signed: RelayEnvironmentHealthResponseProofPayload = crypto::verify(
+        &active.signing_key.public_key,
+        &Secret::new(&answer.expose().proof.0),
+        crypto::HEALTH_RESPONSE,
+        "t3-env:env-one",
+        "https://issuer.test",
+        NOW / 1000,
+    )
+    .unwrap();
+    assert_eq!(answer.expose().descriptor, updated);
+    assert_eq!(signed.descriptor, updated);
+
+    let request = Sensitive::new(
+        serde_json::from_value(json!({
+            "challenge": "challenge",
+            "relayIssuer": "https://issuer.test",
+            "endpoint": {
+                "providerKind": "manual",
+                "httpBaseUrl": "https://env.test",
+                "wsBaseUrl": "wss://env.test",
+            },
+            "origin": {"localHttpHost": "127.0.0.1", "localHttpPort": 3773},
+        }))
+        .unwrap(),
+    );
+    let proof = active
+        .link_proof(&request, "http://127.0.0.1:3773", false)
+        .unwrap();
+    let signed: RelayEnvironmentLinkProofPayload = crypto::verify(
+        &active.signing_key.public_key,
+        &proof,
+        crypto::LINK,
+        "t3-env:env-one",
+        "https://issuer.test",
+        NOW / 1000,
+    )
+    .unwrap();
+    assert_eq!(signed.descriptor, updated);
+}
+
 #[cfg(feature = "auth")]
 fn mint_claims() -> Value {
     let mut v = health_claims();

@@ -210,6 +210,38 @@ async fn domains(home: &Path) -> (LocalServices, Domains, CancellationToken) {
     (local, domains, shutdown)
 }
 
+#[cfg(feature = "cloud")]
+#[tokio::test]
+async fn cloud_receives_the_descriptor_after_handlers_advertise_their_capabilities() {
+    let Some(root) = isolated_path(concat!(
+        module_path!(),
+        "::cloud_receives_the_descriptor_after_handlers_advertise_their_capabilities"
+    )) else {
+        return;
+    };
+    let (mut local, mut domains, shutdown) = domains(&root.join("descriptor")).await;
+    let cloud = domains
+        .get::<crate::adapters::cloud::CloudAdapter>()
+        .unwrap();
+    assert_eq!(
+        cloud.service.link.descriptor().capabilities.storage_cleanup,
+        None
+    );
+
+    let handlers = crate::handlers::registry_with(&domains).unwrap();
+    finalize_environment_descriptor(&mut local, &domains, &handlers).unwrap();
+    let completed = cloud.service.link.descriptor();
+    assert_eq!(completed.capabilities.storage_cleanup, Some(true));
+    assert_eq!(completed.capabilities.otlp_endpoint_check, Some(true));
+    assert_eq!(completed, local.environment);
+
+    shutdown.cancel();
+    let errors = domains.shutdown().await;
+    assert!(errors.is_empty(), "{errors:?}");
+    drop((cloud, handlers, domains));
+    local.shutdown().await.unwrap();
+}
+
 fn deleted_worktree(home: &Path, project: &Path, tree: &Path) {
     let db =
         t3_persistence::rusqlite::Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
