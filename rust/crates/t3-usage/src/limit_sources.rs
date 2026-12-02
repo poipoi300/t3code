@@ -585,3 +585,195 @@ fn account_has_credit(
             .and_then(Option::as_ref)
             .is_some_and(|options| options.iter().any(|o| o.credit_id.0 == credit_id))
 }
+
+#[cfg(test)]
+mod r4_flight_state_machine_tests {
+    use super::*;
+    use crate::sources::ProbeFuture;
+    use t3_contracts::provider_usage_limits::UsageLimitSourceAccount;
+
+    struct Dead;
+    impl LimitSourceProbe for Dead {
+        fn accounts<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+        ) -> ProbeFuture<'a, Vec<UsageLimitSourceAccount>> {
+            Box::pin(async { Err(Error::Probe("unused".into())) })
+        }
+        fn consume<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+        ) -> ProbeFuture<'a, ProviderConsumeResetCreditResult> {
+            Box::pin(async { Err(Error::Probe("unused".into())) })
+        }
+    }
+    fn key() -> InFlightKey {
+        ("s".into(), "a".into(), "c".into())
+    }
+    fn flight(id: u64, waiters: usize, started: bool) -> (ActiveHubFlight, Arc<Notify>) {
+        let (_tx, rx) = watch::channel(None);
+        let no_waiters = Arc::new(Notify::new());
+        (
+            ActiveHubFlight {
+                id,
+                rx,
+                waiters,
+                started,
+                no_waiters: no_waiters.clone(),
+            },
+            no_waiters,
+        )
+    }
+    fn sources_with(id: u64, waiters: usize, started: bool) -> UsageLimitSources {
+        let s = UsageLimitSources::new(Arc::new(Dead));
+        s.in_flight
+            .lock()
+            .unwrap()
+            .insert(key(), flight(id, waiters, started).0);
+        s
+    }
+    fn entry(s: &UsageLimitSources) -> Option<(u64, usize, bool)> {
+        s.in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key())
+            .map(|f| (f.id, f.waiters, f.started))
+    }
+
+    #[test]
+    fn commit_refuses_a_stale_flight_id_without_touching_the_newer_flight() {
+        let s = sources_with(2, 1, false);
+        assert!(!s.commit_flight_start(&key(), 1));
+        assert_eq!(entry(&s), Some((2, 1, false)));
+    }
+    #[test]
+    fn commit_refuses_a_flight_without_callers() {
+        let s = sources_with(1, 0, false);
+        assert!(!s.commit_flight_start(&key(), 1));
+        assert_eq!(entry(&s), Some((1, 0, false)));
+    }
+    #[test]
+    fn commit_refuses_after_shutdown() {
+        let s = sources_with(1, 1, false);
+        s.shutdown.store(true, Ordering::SeqCst);
+        assert!(!s.commit_flight_start(&key(), 1));
+        assert_eq!(entry(&s), Some((1, 1, false)));
+    }
+    #[test]
+    fn commit_marks_started_and_a_started_flight_survives_its_last_caller() {
+        let s = sources_with(1, 1, false);
+        assert!(s.commit_flight_start(&key(), 1));
+        assert_eq!(entry(&s), Some((1, 1, true)));
+        drop(HubWaiterGuard {
+            map: s.in_flight.clone(),
+            key: key(),
+            flight_id: 1,
+        });
+        assert_eq!(
+            entry(&s),
+            Some((1, 0, true)),
+            "started flight must stay joinable"
+        );
+    }
+    #[tokio::test(start_paused = true)]
+    async fn last_caller_of_an_unstarted_flight_evicts_it_and_wakes_the_task() {
+        let s = UsageLimitSources::new(Arc::new(Dead));
+        let (f, no_waiters) = flight(1, 1, false);
+        s.in_flight.lock().unwrap().insert(key(), f);
+        let notified = no_waiters.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        drop(HubWaiterGuard {
+            map: s.in_flight.clone(),
+            key: key(),
+            flight_id: 1,
+        });
+        assert_eq!(entry(&s), None);
+        tokio::time::timeout(std::time::Duration::from_secs(1), notified)
+            .await
+            .expect("eviction must notify the queued task");
+    }
+    #[test]
+    fn a_stale_waiter_guard_never_touches_a_newer_flight() {
+        let s = sources_with(2, 1, false);
+        drop(HubWaiterGuard {
+            map: s.in_flight.clone(),
+            key: key(),
+            flight_id: 1,
+        });
+        assert_eq!(entry(&s), Some((2, 1, false)));
+    }
+    #[test]
+    fn is_flight_live_requires_the_same_id_and_a_caller() {
+        let s = sources_with(2, 1, false);
+        assert!(s.is_flight_live(&key(), 2));
+        assert!(!s.is_flight_live(&key(), 1));
+        assert!(!s.is_flight_live(&("x".into(), "a".into(), "c".into()), 2));
+        s.in_flight.lock().unwrap().get_mut(&key()).unwrap().waiters = 0;
+        assert!(!s.is_flight_live(&key(), 2));
+    }
+    #[test]
+    fn remove_if_owned_only_removes_its_own_flight() {
+        let s = sources_with(2, 1, true);
+        let (tx, _rx) = watch::channel(None);
+        let guard = InFlightGuard {
+            map: s.in_flight.clone(),
+            key: key(),
+            flight_id: 1,
+            tx: Some(tx),
+        };
+        guard.remove_if_owned();
+        assert_eq!(entry(&s), Some((2, 1, true)));
+        drop(guard);
+        assert_eq!(entry(&s), Some((2, 1, true)));
+    }
+    #[tokio::test]
+    async fn repress_after_eviction_gets_a_new_flight_id() {
+        use std::task::{Context, Waker};
+
+        let sources = UsageLimitSources::new(Arc::new(Dead));
+        let press = || sources.consume_reset_credit(&[], "s", "a", "c", "");
+        let mut context = Context::from_waker(Waker::noop());
+        let mut first = Box::pin(press());
+        assert!(first.as_mut().poll(&mut context).is_pending());
+        let first_id = entry(&sources).unwrap().0;
+        drop(first);
+
+        let mut second = Box::pin(press());
+        assert!(second.as_mut().poll(&mut context).is_pending());
+        assert_ne!(entry(&sources).unwrap().0, first_id);
+    }
+
+    #[test]
+    fn poisoned_in_flight_lock_does_not_wedge_commit_or_drop() {
+        let s = sources_with(1, 1, false);
+        let map = s.in_flight.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = map.lock().unwrap();
+            panic!("poison the in_flight mutex");
+        })
+        .join();
+        assert!(s.in_flight.is_poisoned());
+        assert!(s.is_flight_live(&key(), 1));
+        assert!(s.commit_flight_start(&key(), 1));
+        drop(HubWaiterGuard {
+            map: s.in_flight.clone(),
+            key: key(),
+            flight_id: 1,
+        });
+        assert_eq!(entry(&s), Some((1, 0, true)));
+        let (tx, _rx) = watch::channel(None);
+        InFlightGuard {
+            map: s.in_flight.clone(),
+            key: key(),
+            flight_id: 1,
+            tx: Some(tx),
+        }
+        .remove_if_owned();
+        assert_eq!(entry(&s), None);
+    }
+}

@@ -1,11 +1,18 @@
 #![allow(clippy::unwrap_used)]
 use serde_json::json;
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    task::{Context, Waker},
+    time::Duration,
 };
 use t3_contracts::provider_usage_limits::{
-    ProviderConsumeResetCreditResult, UsageLimitSourceAccount,
+    ProviderConsumeResetCreditOutcome as Outcome, ProviderConsumeResetCreditResult,
+    UsageLimitSourceAccount,
 };
 use t3_usage::{
     Error,
@@ -1051,7 +1058,9 @@ struct R4RaceHubProbe {
     a_consumes: AtomicUsize,
     b_consumes: AtomicUsize,
     a_started: tokio::sync::Notify,
-    a_release: tokio::sync::Notify,
+    a_release: tokio::sync::Semaphore,
+    b_release: tokio::sync::Semaphore,
+    panic_next_consume: AtomicBool,
     consume_dropped: AtomicUsize,
 }
 struct R4DropFlag<'a>(&'a AtomicUsize);
@@ -1096,13 +1105,18 @@ impl LimitSourceProbe for R4RaceHubProbe {
     ) -> ProbeFuture<'a, ProviderConsumeResetCreditResult> {
         let account = account_id.to_owned();
         Box::pin(async move {
+            assert!(
+                !self.panic_next_consume.swap(false, Ordering::SeqCst),
+                "fake hub consume panicked"
+            );
             let _flag = R4DropFlag(&self.consume_dropped);
             if account == "acct-a" {
                 self.a_consumes.fetch_add(1, Ordering::SeqCst);
                 self.a_started.notify_one();
-                self.a_release.notified().await;
+                self.a_release.acquire().await.unwrap().forget();
             } else {
                 self.b_consumes.fetch_add(1, Ordering::SeqCst);
+                self.b_release.acquire().await.unwrap().forget();
             }
             Ok(serde_json::from_value(json!({"outcome":"reset"})).unwrap())
         })
@@ -1114,14 +1128,15 @@ fn new_r4_race_hub_probe() -> Arc<R4RaceHubProbe> {
         a_consumes: AtomicUsize::new(0),
         b_consumes: AtomicUsize::new(0),
         a_started: tokio::sync::Notify::new(),
-        a_release: tokio::sync::Notify::new(),
+        a_release: tokio::sync::Semaphore::new(0),
+        b_release: tokio::sync::Semaphore::new(0),
+        panic_next_consume: AtomicBool::new(false),
         consume_dropped: AtomicUsize::new(0),
     })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r4_hub_cancel_then_repress_race_never_spuriously_aborts_or_double_sends() {
-    use std::time::Duration;
     let cfg = config("hub", "https://hub.invalid");
     let (mut ok, mut aborted, mut double, mut other) = (0usize, 0usize, 0usize, 0usize);
     for i in 0..300 {
@@ -1159,25 +1174,24 @@ async fn r4_hub_cancel_then_repress_race_never_spuriously_aborts_or_double_sends
         for _ in 0..(i % 3) {
             tokio::task::yield_now().await;
         }
-        let b2 = tokio::spawn({
-            let sources = sources.clone();
-            let cfg = cfg.clone();
-            async move {
-                sources
-                    .consume_reset_credit(&[cfg], "hub", "acct-b", "credit-b", AT)
-                    .await
-            }
-        });
-        for _ in 0..(i % 4) {
-            tokio::task::yield_now().await;
-        }
-        probe.a_release.notify_one();
+        probe.a_release.add_permits(1);
+
+        // The abort may still be pending when B starts. Keep B's consume open until
+        // the repress registers so it cannot legitimately start a second flight.
+        let mut b2 = Box::pin(sources.consume_reset_credit(
+            std::slice::from_ref(&cfg),
+            "hub",
+            "acct-b",
+            "credit-b",
+            AT,
+        ));
+        assert_redeem_pending(b2.as_mut());
+        assert!(b1.await.unwrap_err().is_cancelled());
+        probe.b_release.add_permits(2);
         a.await.unwrap().unwrap();
         let res = tokio::time::timeout(Duration::from_secs(5), b2)
             .await
-            .unwrap()
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(2)).await;
         match (res.is_ok(), probe.b_consumes.load(Ordering::SeqCst)) {
             (true, 1) => ok += 1,
             (false, 0) => aborted += 1,
@@ -1196,7 +1210,6 @@ async fn r4_hub_cancel_then_repress_race_never_spuriously_aborts_or_double_sends
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r4_hub_joiner_cancel_does_not_cancel_leaders_queued_redemption() {
-    use std::time::Duration;
     let cfg = config("hub", "https://hub.invalid");
     let probe = new_r4_race_hub_probe();
     let sources = Arc::new(UsageLimitSources::new(probe.clone()));
@@ -1239,7 +1252,8 @@ async fn r4_hub_joiner_cancel_does_not_cancel_leaders_queued_redemption() {
     joiner.abort();
     assert!(joiner.await.unwrap_err().is_cancelled());
     tokio::time::sleep(Duration::from_millis(30)).await;
-    probe.a_release.notify_one();
+    probe.b_release.add_permits(1);
+    probe.a_release.add_permits(1);
     a.await.unwrap().unwrap();
     let result = tokio::time::timeout(Duration::from_secs(5), leader)
         .await
@@ -1254,7 +1268,6 @@ async fn r4_hub_joiner_cancel_does_not_cancel_leaders_queued_redemption() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r4_hub_started_post_survives_all_callers_cancelling_until_shutdown() {
-    use std::time::Duration;
     let cfg = config("hub", "https://hub.invalid");
     let probe = new_r4_race_hub_probe();
     let sources = Arc::new(UsageLimitSources::new(probe.clone()));
@@ -1298,4 +1311,100 @@ async fn r4_hub_started_post_survives_all_callers_cancelling_until_shutdown() {
         1,
         "stuck hub POST must be aborted after shutdown grace"
     );
+}
+
+fn assert_redeem_pending(redeem: Pin<&mut impl Future>) {
+    assert!(
+        redeem
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+}
+
+#[tokio::test]
+async fn hub_repress_joins_started_flight_after_all_callers_leave() {
+    let configs = [config("hub", "https://hub.invalid")];
+    let probe = new_r4_race_hub_probe();
+    let sources = UsageLimitSources::new(probe.clone());
+    sources.refresh(&configs, AT).await.unwrap();
+    let press = || sources.consume_reset_credit(&configs, "hub", "acct-a", "credit-a", AT);
+
+    let mut first = Box::pin(press());
+    assert_redeem_pending(first.as_mut());
+    tokio::time::timeout(Duration::from_secs(5), probe.a_started.notified())
+        .await
+        .unwrap();
+    let mut joiner = Box::pin(press());
+    assert_redeem_pending(joiner.as_mut());
+    drop(first);
+    drop(joiner);
+
+    let mut repress = Box::pin(press());
+    assert_redeem_pending(repress.as_mut());
+    probe.a_release.add_permits(2);
+    let result = tokio::time::timeout(Duration::from_secs(5), repress)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.outcome, Outcome::AlreadyRedeemed);
+    assert_eq!(probe.a_consumes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn hub_panicking_consume_releases_the_flight_for_a_retry() {
+    let configs = [config("hub", "https://hub.invalid")];
+    let probe = new_r4_race_hub_probe();
+    let sources = UsageLimitSources::new(probe.clone());
+    sources.refresh(&configs, AT).await.unwrap();
+    let press = || sources.consume_reset_credit(&configs, "hub", "acct-b", "credit-b", AT);
+
+    probe.panic_next_consume.store(true, Ordering::SeqCst);
+    let first = tokio::time::timeout(Duration::from_secs(5), press())
+        .await
+        .unwrap();
+    assert!(first.is_err(), "the caller must see the detached task fail");
+
+    probe.b_release.add_permits(2);
+    for _ in 0..2 {
+        let result = tokio::time::timeout(Duration::from_secs(5), press())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.outcome, Outcome::Reset);
+    }
+    assert_eq!(probe.b_consumes.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn hub_cancel_at_each_poll_depth_leaves_the_credit_redeemable() {
+    for depth in 0..14 {
+        let configs = [config("hub", "https://hub.invalid")];
+        let probe = new_r4_race_hub_probe();
+        let sources = UsageLimitSources::new(probe.clone());
+        sources.refresh(&configs, AT).await.unwrap();
+        let press = || sources.consume_reset_credit(&configs, "hub", "acct-b", "credit-b", AT);
+
+        let mut first = Box::pin(press());
+        assert_redeem_pending(first.as_mut());
+        for _ in 0..depth {
+            tokio::task::yield_now().await;
+        }
+        drop(first);
+        // This test runs on one thread, so the task cannot start another consume
+        // between reading the counter and polling the repress.
+        let expected = match probe.b_consumes.load(Ordering::SeqCst) {
+            0 => Outcome::Reset,
+            1 => Outcome::AlreadyRedeemed,
+            count => panic!("one caller started {count} consumes"),
+        };
+        let mut repress = Box::pin(press());
+        assert_redeem_pending(repress.as_mut());
+        probe.b_release.add_permits(2);
+        let result = tokio::time::timeout(Duration::from_secs(5), repress)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.outcome, expected, "after {depth} scheduler yields");
+        assert_eq!(probe.b_consumes.load(Ordering::SeqCst), 1);
+    }
 }
