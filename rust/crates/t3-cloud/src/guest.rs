@@ -59,6 +59,22 @@ struct SessionClaims {
     thread_id: ThreadId,
     share_id: GuestShareId,
 }
+/// What a grant for one agent page carries: one share, its thread, one item, and an end.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RenderClaims {
+    kind: String,
+    thread_id: ThreadId,
+    share_id: GuestShareId,
+    item_id: String,
+    expires_at: i64,
+}
+/// How long a frame can be loaded or reloaded under one grant.
+pub const RENDER_GRANT_TTL_MS: i64 = 5 * 60 * 1000;
+const RENDER_GRANT_KIND: &str = "render";
+/// A grant is signed over this and its payload, so no session token is a grant or the other way
+/// round, whatever its claims say.
+const RENDER_GRANT_DOMAIN: &str = "guest-render:";
 pub struct GuestSharing {
     threads: Arc<dyn GuestThreads>,
     secrets: SecretStore,
@@ -167,7 +183,18 @@ impl GuestSharing {
         if claims.kind != "session" {
             return Err(fail(GuestFailure::Invalid));
         }
-        let thread = self.threads.read(&claims.thread_id).await?;
+        self.live_thread(&claims.thread_id, &claims.share_id, invite)
+            .await
+    }
+    /// The thread, if this share is still the thread's open one: enabled, not archived or deleted,
+    /// not expired, on the linked host, and (but for an invite) redeemed by a named guest.
+    async fn live_thread(
+        &self,
+        thread_id: &ThreadId,
+        share_id: &GuestShareId,
+        invite: bool,
+    ) -> Result<GuestThread> {
+        let thread = self.threads.read(thread_id).await?;
         let share = thread.share.as_ref().ok_or(fail(GuestFailure::Inactive))?;
         let expires = chrono::DateTime::parse_from_rfc3339(&share.expires_at.0)
             .map_err(|_| fail(GuestFailure::Inactive))?
@@ -175,7 +202,7 @@ impl GuestSharing {
         if !self.threads.enabled().await?
             || thread.archived
             || thread.deleted
-            || share.id != claims.share_id
+            || &share.id != share_id
             || self.clock.now_ms() >= expires
             || (!invite && share.guest_name.is_none())
             || self.threads.connect_hostname().await?.as_deref() != Some(share.host.0.as_str())
@@ -183,6 +210,75 @@ impl GuestSharing {
             return Err(fail(GuestFailure::Inactive));
         }
         Ok(thread)
+    }
+    /// A grant to load one page of the shared thread in a frame that sends no cookie. Only a live
+    /// session can have one, and the thread and item are the ones the share is for.
+    pub async fn render_grant(
+        &self,
+        session: &Secret,
+        share: &GuestShareId,
+        item: &str,
+    ) -> Result<Secret> {
+        let thread = self.authorize(session, false).await?;
+        thread
+            .share
+            .as_ref()
+            .filter(|current| &current.id == share)
+            .ok_or(fail(GuestFailure::Invalid))?;
+        let claims = RenderClaims {
+            kind: RENDER_GRANT_KIND.into(),
+            thread_id: thread.thread_id.clone(),
+            share_id: share.clone(),
+            item_id: item.to_owned(),
+            expires_at: self.clock.now_ms() + RENDER_GRANT_TTL_MS,
+        };
+        let payload = crypto::b64(serde_json::to_vec(&claims).map_err(|_| Error::Protocol)?);
+        let signature = self
+            .signature(&format!("{RENDER_GRANT_DOMAIN}{payload}"), false)
+            .await?;
+        Ok(Secret::new(format!("{payload}.{signature}")))
+    }
+    /// The thread a grant opens `item` of, if the grant is genuine, in date and for exactly this
+    /// share and item, and the share is still open now.
+    pub async fn thread_for_render_grant(
+        &self,
+        grant: &Secret,
+        share: &GuestShareId,
+        item: &str,
+    ) -> Result<ThreadId> {
+        if grant.expose().len() > 16 * 1024 {
+            return Err(fail(GuestFailure::Invalid));
+        }
+        let mut parts = grant.expose().split('.');
+        let (Some(payload), Some(signature), None) = (
+            parts.next().filter(|part| !part.is_empty()),
+            parts.next().filter(|part| !part.is_empty()),
+            parts.next(),
+        ) else {
+            return Err(fail(GuestFailure::Invalid));
+        };
+        let expected = self
+            .signature(&format!("{RENDER_GRANT_DOMAIN}{payload}"), false)
+            .await?;
+        let actual = crypto::unb64(signature).map_err(|_| fail(GuestFailure::Invalid))?;
+        let expected = crypto::unb64(&expected).map_err(|_| fail(GuestFailure::Invalid))?;
+        if !bool::from(actual.ct_eq(&expected)) {
+            return Err(fail(GuestFailure::Invalid));
+        }
+        let claims = serde_json::from_slice::<RenderClaims>(
+            &crypto::unb64(payload).map_err(|_| fail(GuestFailure::Invalid))?,
+        )
+        .map_err(|_| fail(GuestFailure::Invalid))?;
+        if claims.kind != RENDER_GRANT_KIND
+            || &claims.share_id != share
+            || claims.item_id != item
+            || self.clock.now_ms() >= claims.expires_at
+        {
+            return Err(fail(GuestFailure::Invalid));
+        }
+        self.live_thread(&claims.thread_id, &claims.share_id, false)
+            .await?;
+        Ok(claims.thread_id)
     }
     pub async fn create(
         &self,
@@ -424,6 +520,218 @@ fn safe_upload_name(name: &str, fallback: &str) -> String {
     } else {
         name
     }
+}
+
+/// What a multipart part's `Content-Disposition` says, read as the TypeScript server's parser reads
+/// it (`parseDisposition` in the `effect` multipart parser): the disposition type, the `name`, and
+/// the file name, `filename*` (RFC 8187) taking the place of `filename`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Disposition {
+    pub kind: String,
+    pub name: Option<String>,
+    pub filename: Option<String>,
+}
+
+/// The characters of a token, with and without the backtick that parameters allow and media types
+/// do not.
+fn is_parameter_token(c: char) -> bool {
+    is_media_token(c) || c == '`'
+}
+fn is_media_token(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            '_' | '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '.' | '^' | '|' | '~' | '-'
+        )
+}
+/// The end of a quoted string that starts at `at`: text and quoted pairs, which stay as written.
+fn quoted_end(chars: &[char], at: usize) -> Option<usize> {
+    let mut i = at + 1;
+    while let Some(&c) = chars.get(i) {
+        match c {
+            '"' => return Some(i + 1),
+            '\\' => match chars.get(i + 1) {
+                Some('\t' | '\u{20}'..='\u{10ffff}') => i += 2,
+                _ => return None,
+            },
+            '\t'
+            | '\u{20}'
+            | '\u{21}'
+            | '\u{23}'..='\u{5b}'
+            | '\u{5d}'..='\u{7e}'
+            | '\u{80}'..='\u{10ffff}' => i += 1,
+            _ => return None,
+        }
+    }
+    None
+}
+/// The parameters of `header` from its first `;`, each `; key=value` right after the one before
+/// and the last at the end, or none when anything else is in the way. `blanks` is what may stand
+/// around them, and `spaced` whether it may stand before `=`.
+fn parameters(
+    chars: &[char],
+    start: usize,
+    blanks: &[char],
+    spaced: bool,
+) -> Option<Vec<(String, String)>> {
+    let skip = |mut i: usize| {
+        while chars.get(i).is_some_and(|c| blanks.contains(c)) {
+            i += 1;
+        }
+        i
+    };
+    let token = |i: usize| {
+        let mut end = i;
+        while chars.get(end).is_some_and(|c| is_parameter_token(*c)) {
+            end += 1;
+        }
+        (end > i).then_some(end)
+    };
+    let mut found = Vec::new();
+    let mut i = start;
+    while i < chars.len() {
+        if chars[i] != ';' {
+            return None;
+        }
+        let key_at = skip(i + 1);
+        let key_end = token(key_at)?;
+        let equals = if spaced { skip(key_end) } else { key_end };
+        if chars.get(equals) != Some(&'=') {
+            return None;
+        }
+        let value_at = if spaced { skip(equals + 1) } else { equals + 1 };
+        let (value, value_end) = if chars.get(value_at) == Some(&'"') {
+            let end = quoted_end(chars, value_at)?;
+            (chars[value_at + 1..end - 1].iter().collect::<String>(), end)
+        } else {
+            let end = token(value_at)?;
+            (chars[value_at..end].iter().collect::<String>(), end)
+        };
+        found.push((
+            chars[key_at..key_end]
+                .iter()
+                .collect::<String>()
+                .to_ascii_lowercase(),
+            value,
+        ));
+        i = skip(value_end);
+    }
+    Some(found)
+}
+/// An RFC 8187 value (`filename*`): UTF-8 or ISO-8859-1, percent-encoded.
+fn decode_extended(value: &str) -> Option<String> {
+    let (charset, rest) = value.split_once('\'')?;
+    let (language, encoded) = rest.split_once('\'')?;
+    let utf8 = charset.eq_ignore_ascii_case("utf-8");
+    if !(utf8 || charset.eq_ignore_ascii_case("iso-8859-1"))
+        || !language
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return None;
+    }
+    let bytes = encoded.as_bytes();
+    let mut decoded = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                let hex = encoded.get(i + 1..i + 3)?;
+                if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                decoded.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
+            }
+            b if b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'&'
+                        | b'+'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                        | b'-'
+                ) =>
+            {
+                decoded.push(b);
+                i += 1;
+            }
+            _ => return None,
+        }
+    }
+    if utf8 {
+        String::from_utf8(decoded).ok()
+    } else {
+        Some(decoded.into_iter().map(char::from).collect())
+    }
+}
+/// `None` is a header the TypeScript server's parser refuses: a repeated parameter, a quoted
+/// string that never closes (a file name that ends in a backslash), a `filename*` that does not
+/// decode, or anything that is not a disposition at all.
+pub fn parse_disposition(header: &str) -> Option<Disposition> {
+    let chars: Vec<char> = header.chars().collect();
+    let semicolon = chars.iter().position(|c| *c == ';');
+    let kind: String = chars[..semicolon.unwrap_or(chars.len())].iter().collect();
+    let kind = t3_contracts::wire::trim_js(&kind);
+    if kind.is_empty() || !kind.chars().all(is_media_token) {
+        return None;
+    }
+    let mut found = std::collections::BTreeMap::new();
+    if let Some(start) = semicolon {
+        for (key, value) in parameters(&chars, start, &[' ', '\t'], true)? {
+            if found.insert(key, value).is_some() {
+                return None;
+            }
+        }
+    }
+    let mut filename = found.get("filename").cloned();
+    if let Some(extended) = found.get("filename*") {
+        filename = Some(decode_extended(extended)?);
+    }
+    Some(Disposition {
+        kind: kind.to_ascii_lowercase(),
+        name: found.get("name").cloned(),
+        filename,
+    })
+}
+/// The type a part is taken to have: its `Content-Type`'s media type when the whole header is
+/// well formed, else the default of a part with a file name (raw bytes) or without (text).
+pub fn part_content_type(header: Option<&str>, has_filename: bool) -> String {
+    let parsed = header.and_then(|header| {
+        let chars: Vec<char> = header.chars().collect();
+        let semicolon = chars.iter().position(|c| *c == ';');
+        let kind: String = chars[..semicolon.unwrap_or(chars.len())].iter().collect();
+        let kind = t3_contracts::wire::trim_js(&kind);
+        let (kind_ok, _) = kind.split_once('/').map_or((false, ()), |(kind, subtype)| {
+            (
+                !kind.is_empty()
+                    && !subtype.is_empty()
+                    && kind.chars().all(is_media_token)
+                    && subtype.chars().all(is_media_token),
+                (),
+            )
+        });
+        if !kind_ok {
+            return None;
+        }
+        if let Some(start) = semicolon {
+            parameters(&chars, start, &[' '], false)?;
+        }
+        Some(kind.to_ascii_lowercase())
+    });
+    parsed.unwrap_or_else(|| {
+        if has_filename {
+            "application/octet-stream".to_owned()
+        } else {
+            "text/plain".to_owned()
+        }
+    })
 }
 
 /// What the files of one message become, as `classifyGuestUploads` decides: supported images as
