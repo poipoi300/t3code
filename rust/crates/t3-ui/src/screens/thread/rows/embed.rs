@@ -16,14 +16,29 @@ pub(crate) use guest::{PageLinks, html_document};
 pub type TimelineRow = Memo<Option<Shared<MessagesTimelineRow>>>;
 
 #[derive(Clone, Copy)]
-pub(crate) struct GuestAvailability(pub Signal<nsh_core::guest::GuestCapabilities>);
+pub(crate) struct GuestAvailability(
+    pub Signal<nsh_core::guest::GuestCapabilities>,
+    /// The platform has answered. Until it has, `available` only means "not yet", and a guest
+    /// mounted then would claim the page's credentials as if no other could share them.
+    pub Signal<bool>,
+);
 
+/// What the platform's guests can do, asked once for the page below this call; every guest under
+/// it waits for the answer (`guest_ready`).
 pub(crate) fn provide_guest_availability() {
     let capabilities = signal(nsh_core::guest::GuestCapabilities::default());
-    provide_context(GuestAvailability(capabilities));
+    let resolved = signal(false);
+    provide_context(GuestAvailability(capabilities, resolved));
     crate::runtime::tasks::watch(async move {
         capabilities.set(sandboxed_guest_capabilities().await);
+        resolved.set(true);
     });
+}
+
+/// Whether a guest may be mounted under this context: where guests of one page share one
+/// credential store (the web), only once the platform has said how.
+pub(crate) fn guest_ready() -> bool {
+    use_context::<GuestAvailability>().is_none_or(|availability| availability.1.get())
 }
 
 pub(crate) fn html_render_dialog_host() -> Option<AnyElement> {

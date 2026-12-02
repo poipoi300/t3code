@@ -109,6 +109,14 @@ fn activated(activation: Option<bool>) -> bool {
     activation == Some(true)
 }
 
+/// Whether the reader is using this frame, for a link it asks to open: the platform says so, or,
+/// where it cannot (the web attests no activation), the frame has the page's focus, as a page
+/// that opens a link only while its frame is focused (`GuestHtmlRender.tsx`). The reader is
+/// asked either way.
+fn using_frame(activation: Option<bool>, focused: bool) -> bool {
+    activation.unwrap_or(focused)
+}
+
 fn appearance() -> &'static str {
     if dark() { "dark" } else { "light" }
 }
@@ -202,9 +210,11 @@ fn unavailable(title: String) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screens::thread::rows::embed::GuestAvailability;
     use nsh_core::guest::GuestTermination;
     use nsh_engine::{EngineConfig, Root};
     use nsh_testing::Headless;
+    use t3_client::thread_views::embedded_content::HtmlRenderReference;
 
     #[component]
     fn DocumentProbe() -> impl IntoElement {
@@ -249,5 +259,61 @@ mod tests {
         assert!(!activated(None));
         assert!(!activated(Some(false)));
         assert!(activated(Some(true)));
+    }
+
+    #[test]
+    fn a_page_on_the_web_may_ask_to_open_a_link_only_while_its_frame_has_the_focus() {
+        // The web attests no activation: the page's focus stands in for it.
+        assert!(using_frame(None, true));
+        assert!(!using_frame(None, false));
+        // Where the engine attests activation, that decides, whatever the focus.
+        assert!(using_frame(Some(true), false));
+        assert!(!using_frame(Some(false), true));
+    }
+
+    #[component]
+    fn WaitsForPlatform() -> impl IntoElement {
+        let resolved = signal(false);
+        provide_context(GuestAvailability(
+            signal(nsh_core::guest::GuestCapabilities::default()),
+            resolved,
+        ));
+        let page = HtmlRenderReference {
+            attachment_id: "a".into(),
+            title: "Chart".into(),
+            height: 100.0,
+            heights: Vec::new(),
+        };
+        let links = PageLinks::web(crate::runtime::services::links::link_opener_here());
+        view()
+            .child(
+                view()
+                    .role(AccessibilityRole::Button)
+                    .label("Platform answered")
+                    .child(text("Platform answered"))
+                    .on_press(move || resolved.set(true)),
+            )
+            .child(html_document("https://x.test/p", page, links))
+    }
+
+    #[test]
+    fn no_guest_is_mounted_before_the_platform_has_said_how_guests_share_credentials() {
+        let mut registry = Registry::new();
+        registry.register::<WaitsForPlatform>();
+        let mut app = Headless::start(EngineConfig {
+            ui_sets: vec![registry],
+            ..EngineConfig::new(Root::of::<WaitsForPlatform>())
+        })
+        .expect("starts");
+        app.wait_for("role:button[Platform answered]")
+            .expect("the page");
+        // The headless engine cannot host a sandboxed guest: a guest that was mounted says so.
+        assert!(
+            !app.screen().shows("Unable to load Chart"),
+            "mounted before the answer"
+        );
+        app.press("role:button[Platform answered]").expect("answer");
+        app.wait_for("Unable to load Chart")
+            .expect("mounted after the answer");
     }
 }

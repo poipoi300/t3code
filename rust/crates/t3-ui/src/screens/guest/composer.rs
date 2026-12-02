@@ -172,18 +172,24 @@ pub(super) fn composer(
                     }
                 }
             }
-            // More than a message takes: none is attached, as the browser's input does.
-            if !picked.truncated {
-                draft.add(added);
-            }
-            if problem.is_some() {
-                draft.problem.set(problem);
+            // One that cannot go (too many, too big, unreadable) attaches none of the batch, as
+            // the browser's input refuses the whole selection: a message that quietly lacks a
+            // file the guest chose would be sent and read as complete.
+            match problem {
+                Some(problem) => draft.problem.set(Some(problem)),
+                None => draft.add(added),
             }
         });
     };
     // Pasted images attach; other files attach when no text came along. NSH inserts a paste's text
     // itself, so text pasted beside an image is inserted too.
     let paste = move |event: &nsh_core::PasteEvent| {
+        // A file the platform left out (past its limits) is told, and nothing of the paste is
+        // attached: the rest would be sent as if it were all of it.
+        if event.dropped.files > 0 {
+            draft.problem.set(Some(TOO_LARGE.to_owned()));
+            return;
+        }
         let has_image = event
             .files
             .iter()

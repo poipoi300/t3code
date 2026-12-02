@@ -26,8 +26,8 @@ use crate::{
 
 use super::super::HtmlRenderRow;
 use super::{
-    GuestChannelKind, GuestEvent, GuestSession, activated, appearance, ask, guest_view,
-    theme_variables, unavailable,
+    GuestChannelKind, GuestEvent, GuestSession, appearance, ask, guest_view, theme_variables,
+    unavailable, using_frame,
 };
 
 type LinkCheck = std::rc::Rc<dyn Fn(&str) -> Option<String>>;
@@ -292,6 +292,11 @@ pub(crate) fn html_document(
         if stopped.get() {
             return unavailable(title.clone()).into_element();
         }
+        // Not before the platform has said how guests share credentials: a guest mounted now
+        // would be taken for the page's only one, and every other guest refused.
+        if !super::super::guest_ready() {
+            return view().into_element();
+        }
         untracked(|| {
             let page = page.clone();
             let session = session.clone();
@@ -320,7 +325,7 @@ pub(crate) fn html_document(
                     };
                     if let Some(height) = read_html_render_content_height(&data) {
                         content.set(Some(height));
-                    } else if activated(message.activated)
+                    } else if using_frame(message.activated, message.focused)
                         && !asking.get_untracked()
                         && data["jsonrpc"] == "2.0"
                         && data["method"] == "ui/open-link"

@@ -241,6 +241,30 @@ impl GuestTransport for Wire {
     fn sleep(&self, _millis: u64) -> LocalBoxFuture<'_, ()> {
         Box::pin(std::future::pending())
     }
+    fn render_src(&self, share: &str, item: &str) -> GuestFuture<'_, String> {
+        self.probe
+            .calls
+            .lock()
+            .unwrap()
+            .push(format!("render-src {share} {item}"));
+        let reachable = !self
+            .probe
+            .no_resources
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let src =
+            format!("https://guest.example/api/guest/render?share={share}&item={item}&grant=g");
+        Box::pin(async move {
+            if reachable {
+                Ok(src)
+            } else {
+                Err(GuestError::Rejected {
+                    status: 403,
+                    reason: GuestFailure::Unavailable,
+                    message: "This item is not available.".into(),
+                })
+            }
+        })
+    }
     fn resource_url(&self, path: &str) -> Option<String> {
         if self
             .probe
@@ -1336,6 +1360,87 @@ mod composer {
         );
     }
 
+    /// What the open-link question needs: a host that shows it. `request_confirm_dialog` answers
+    /// `None` on a page that mounts none, and a page asked to open a link then never opens one.
+    #[test]
+    fn the_guest_page_can_ask_before_it_opens_a_link() {
+        struct Asks(Arc<Mutex<Option<bool>>>);
+        impl PickerBackend for Asks {
+            fn pick_images(&self, _: PickRequest) -> PickFuture {
+                unreachable!("a guest attaches files, not images")
+            }
+            fn pick_files(&self, _: FilePickRequest) -> FilePickFuture {
+                let hosted =
+                    t3_ui::ui::confirm::request_confirm_dialog("Open https://example.com?", None)
+                        .is_some();
+                *self.0.lock().unwrap() = Some(hosted);
+                Box::pin(std::future::ready(Ok(FilePickSelection::default())))
+            }
+        }
+        let answer = Arc::new(Mutex::new(None));
+        let probe = install("guest_confirm", true);
+        let config = EngineConfig {
+            ui_sets: t3_ui::registries(),
+            viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
+            picker: Some(Arc::new(Asks(answer.clone()))),
+            ..EngineConfig::new(Root::of::<t3_ui::App>().url_schemes(["t3code"]))
+        };
+        let mut app =
+            Headless::start_at_page(config, "https://guest.example/guest?share=guest_confirm")
+                .expect("the engine starts on a page");
+        stream_open(&mut app, &probe);
+        probe.push(view_frame(&[]));
+        probe.push(snapshot("thread:shared", "Ready."));
+        app.wait_for("Ready.").expect("the live thread");
+        // The picker runs on the engine's thread, where the dialog host would be found.
+        app.press("role:button[Attach files]").expect("picker");
+        assert_eq!(*answer.lock().unwrap(), Some(true));
+    }
+
+    #[test]
+    fn a_batch_with_a_file_that_is_too_big_stages_none_of_it() {
+        let (mut app, _, picks) = live(DESKTOP, "guest_mixed");
+        picks.queue(vec![
+            ("good.txt", "text/plain", b"fine".to_vec()),
+            (
+                "huge.bin",
+                "application/octet-stream",
+                vec![1; 11 * 1024 * 1024],
+            ),
+        ]);
+        app.press("role:button[Attach files]").expect("picker");
+        app.wait_for("Attached files can total up to 10 MB per message.")
+            .expect("the problem");
+        assert!(!app.screen().shows("good.txt"), "the good file was kept");
+        assert_eq!(app.screen().enabled("role:button[Send]"), Ok(false));
+    }
+
+    #[test]
+    fn a_paste_with_files_left_out_says_so_and_stages_none() {
+        let (mut app, _, _) = live(DESKTOP, "guest_dropped");
+        app.type_text("label:Message", "").expect("focus");
+        // A file the platform could not take, and one it could: neither is attached.
+        let mut paste = nsh_core::PasteEvent::default();
+        paste.dropped.files = 1;
+        paste.files.push(nsh_core::PastedFile::new(
+            "shot.png",
+            "image/png",
+            PNG.to_vec(),
+        ));
+        app.paste("label:Message", &paste).expect("paste");
+        app.wait_for("Attached files can total up to 10 MB per message.")
+            .expect("the problem");
+        assert!(!app.screen().shows("shot.png"));
+        // Alone, a file that was left out is also an answer, not silence.
+        let (mut app, _, _) = live(DESKTOP, "guest_dropped_alone");
+        app.type_text("label:Message", "").expect("focus");
+        let mut paste = nsh_core::PasteEvent::default();
+        paste.dropped.files = 2;
+        app.paste("label:Message", &paste).expect("paste");
+        app.wait_for("Attached files can total up to 10 MB per message.")
+            .expect("the problem");
+    }
+
     #[test]
     fn an_agents_html_page_is_a_row_of_its_own() {
         for reachable in [true, false] {
@@ -1377,8 +1482,16 @@ mod composer {
             app.wait_for("After the page").expect("the transcript");
             // A page the share cannot serve, and one the headless engine cannot frame, both say so
             // by the page's own title; the rest of the transcript carries on. (The frame's address
-            // is the client's `render_url`, tested with the route in `t3-client`.)
-            assert!(app.screen().shows("Unable to load Quarterly chart"));
+            // is the client's `render_src`, tested with the routes in `t3-client`.)
+            app.wait_for("Unable to load Quarterly chart")
+                .expect("the page's own title in the fallback");
+            // The frame's address is asked for with the page's own session when the row shows:
+            // a frame sends no cookie, so it cannot be let in by one.
+            assert!(
+                probe.calls().contains(&format!("render-src {share} page")),
+                "{:?}",
+                probe.calls()
+            );
         }
     }
 }

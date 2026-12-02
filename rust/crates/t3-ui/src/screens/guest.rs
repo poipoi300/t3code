@@ -85,9 +85,14 @@ pub(crate) fn boot(mut location: Option<GuestAddress>) -> AnyElement {
         let credential = location.take_credential().map(GuestCredential::new);
         replace_address(location);
         return theme::with_saved_theme(move || {
+            // Once for the page: every agent page in the thread asks the same question, and one
+            // that asked before the answer came would be taken for the page's only guest. The
+            // question before a link opens needs its host, which only the owner's app mounts.
+            provide_guest_availability();
             view()
                 .app_class(tw("flex h-full flex-col bg-background text-foreground"))
                 .child(live_page(transport, share, credential))
+                .child(crate::ui::confirm::confirm_dialog_host())
                 .into_element()
         });
     }
@@ -519,28 +524,39 @@ fn assistant_row(row: Memo<TranscriptRow>, client: GuestClient) -> AnyElement {
 }
 
 /// An agent's HTML page, in the sandboxed frame the share serves it for (`GuestHtmlRender`).
+///
+/// The frame sends none of the page's cookies, so its address carries a grant that only this
+/// session can ask for. It is asked for when the row shows, so it is fresh, and the frame's
+/// address is not made from the row again, so a streamed delta elsewhere never reloads the page.
 fn page_row(row: Memo<TranscriptRow>, client: GuestClient) -> AnyElement {
     let (id, page) = row.with_untracked(|row| (row.id.clone(), row.page.clone()));
     let Some(page) = page else {
         return view().into_element();
     };
-    provide_guest_availability();
-    let Some(src) = client.render_url(&id) else {
-        return text(tr(
+    // `None` while the grant is on its way, `Err` when it was refused.
+    let src = signal(None::<Result<String, ()>>);
+    TaskOwner::here().spawn(async move {
+        src.set(Some(client.render_src(&id).await.map_err(|_| ())));
+    });
+    let title = page.title.clone();
+    dynamic(move || match src.get() {
+        None => view().into_element(),
+        Some(Ok(src)) => view()
+            .app_class(tw("w-full min-w-0 max-w-prose"))
+            .child(html_document(
+                &src,
+                page.clone(),
+                PageLinks::web(link_opener_here()),
+            ))
+            .into_element(),
+        Some(Err(())) => text(tr(
             "Unable to load {title}",
-            &[("title", Value::Text(page.title.clone()))],
+            &[("title", Value::Text(title.clone()))],
         ))
         .app_class(tw("px-3 py-2 text-xs text-muted-foreground"))
-        .into_element();
-    };
-    view()
-        .app_class(tw("w-full min-w-0 max-w-prose"))
-        .child(html_document(
-            &src,
-            page,
-            PageLinks::web(link_opener_here()),
-        ))
-        .into_element()
+        .into_element(),
+    })
+    .into_element()
 }
 
 fn preview_label(name: &str) -> String {
