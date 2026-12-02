@@ -1393,23 +1393,40 @@ async fn service_launcher_cli_supervises_serve_over_ipc_and_commits_trial_on_rea
     assert_eq!(committed_state["update"]["status"], "committed");
     assert_eq!(committed_state["update"]["id"], "cli-trial-1");
 
-    // Unknown/old launcher protocol in T3_SERVICE_LAUNCHER_CONTEXT is refused cleanly by `t3 serve`.
-    let sock_dir = root.path().join("bad-proto-sock");
+    // Unknown/old launcher protocol in T3_SERVICE_LAUNCHER_CONTEXT over NODE_CHANNEL_FD is refused cleanly by `t3 serve`,
+    // whereas legacy T3_SERVICE_LAUNCHER_SOCKET without NODE_CHANNEL_FD is ignored.
+    let sock_dir = root.path().join("ignored-sock");
     std::fs::create_dir(&sock_dir).unwrap();
     std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let sock_path = sock_dir.join("s");
     let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
     std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let bad_serve = command(root.path())
-        .env("T3_SERVICE_LAUNCHER_SOCKET", &sock_path)
-        .env(
-            "T3_SERVICE_LAUNCHER_CONTEXT",
-            json!({"protocol": 2, "role": "active", "childVersion": version}).to_string(),
-        )
-        .args(["serve", "--host", "127.0.0.1", "--port", "0"])
+
+    let py_bad_proto = format!(
+        r#"
+import os, socket, subprocess, sys
+a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+os.set_inheritable(b.fileno(), True)
+env = dict(os.environ)
+env["NODE_CHANNEL_FD"] = str(b.fileno())
+env["T3_SERVICE_LAUNCHER_CONTEXT"] = {ctx:?}
+p = subprocess.run([{t3:?}, "serve", "--host", "127.0.0.1", "--port", "0"], env=env, pass_fds=(b.fileno(),), capture_output=True, text=True)
+sys.stderr.write(p.stderr)
+sys.exit(p.returncode)
+"#,
+        ctx = json!({"protocol": 2, "role": "active", "childVersion": version}).to_string(),
+        t3 = env!("CARGO_BIN_EXE_t3"),
+    );
+    let bad_serve = program(root.path(), "python3")
+        .args(["-c", &py_bad_proto])
         .output()
         .await
         .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
     drop(listener);
     assert_eq!(bad_serve.status.code(), Some(1));
     assert!(stderr(&bad_serve).contains("Unsupported service launcher protocol"));
@@ -1439,16 +1456,21 @@ async fn typescript_service_launcher_supervises_rust_serve_over_node_channel_fd(
         .and_then(|p| p.parent())
         .unwrap();
     let ts_launcher = repo_root.join("apps/server/src/serviceLauncher.ts");
-    if !ts_launcher.is_file()
-        || std::process::Command::new("node")
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_err_and(|_| true)
-    {
-        return;
-    }
+    assert!(
+        ts_launcher.is_file(),
+        "missing TypeScript serviceLauncher at {}",
+        ts_launcher.display()
+    );
+    let node_status = std::process::Command::new("node")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("`node` must be available in PATH for TS serviceLauncher integration test");
+    assert!(
+        node_status.success(),
+        "`node --version` failed with {node_status:?}"
+    );
 
     let root = TempDir::new().unwrap();
     std::fs::create_dir_all(root.path().join("account")).unwrap();
@@ -1550,4 +1572,67 @@ async fn typescript_service_launcher_supervises_rust_serve_over_node_channel_fd(
         let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
     }
     let _ = tokio::time::timeout(Duration::from_secs(15), ts_proc.wait()).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn device_agent_spawner_and_commands_scrub_launcher_ipc_variables() {
+    use t3_device::io::{
+        Command as DeviceCommand, Commands, NativeCommands, NativeSpawner, Secret, Spawner,
+    };
+
+    let root = TempDir::new().unwrap();
+    let dump_file = root.path().join("spawned-device-env.txt");
+    let launcher_vars = [
+        ("T3_SERVICE_LAUNCHER_SOCKET", "/tmp/launcher.sock"),
+        ("T3_SERVICE_LAUNCHER_CONTEXT", "{\"protocol\":4}"),
+        ("NODE_CHANNEL_FD", "9"),
+        ("NODE_CHANNEL_SERIALIZATION_MODE", "json"),
+    ];
+
+    // 1. NativeCommands::run with explicit env map built like t3_device::local::device_environment:
+    let mut cmd = DeviceCommand::new("/usr/bin/env", std::iter::empty::<&str>());
+    for (k, v) in std::env::vars() {
+        cmd.env.insert(k, Some(Secret::new(v)));
+    }
+    cmd.env
+        .insert("DEVICE_KEEP_MARKER".into(), Some(Secret::new("present")));
+    for (k, v) in launcher_vars {
+        cmd.env.insert(k.into(), Some(Secret::new(v)));
+    }
+    let out = NativeCommands.run(cmd).await.unwrap();
+    assert_eq!(out.code, 0);
+    assert!(out.stdout.contains("DEVICE_KEEP_MARKER=present"));
+    for (k, _) in launcher_vars {
+        assert!(
+            !out.stdout.lines().any(|l| l.starts_with(&format!("{k}="))),
+            "NativeCommands leaked {k} through explicit env map: {}",
+            out.stdout
+        );
+    }
+
+    // 2. NativeSpawner::spawn (exact path LocalDeviceHost::ensure uses to start the device hub/agent):
+    let mut spawn_cmd = DeviceCommand::new(
+        "/bin/sh",
+        ["-c".to_owned(), format!("/usr/bin/env > {:?}", dump_file)],
+    );
+    for (k, v) in std::env::vars() {
+        spawn_cmd.env.insert(k, Some(Secret::new(v)));
+    }
+    spawn_cmd
+        .env
+        .insert("DEVICE_SPAWNER_KEEP".into(), Some(Secret::new("ok")));
+    for (k, v) in launcher_vars {
+        spawn_cmd.env.insert(k.into(), Some(Secret::new(v)));
+    }
+    let mut child = NativeSpawner.spawn(spawn_cmd).await.unwrap();
+    child.exited().await.unwrap();
+    let dumped = std::fs::read_to_string(&dump_file).unwrap();
+    assert!(dumped.contains("DEVICE_SPAWNER_KEEP=ok"), "{dumped}");
+    for (k, _) in launcher_vars {
+        assert!(
+            !dumped.lines().any(|l| l.starts_with(&format!("{k}="))),
+            "NativeSpawner leaked {k} through explicit env map: {dumped}"
+        );
+    }
 }

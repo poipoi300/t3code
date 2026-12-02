@@ -904,23 +904,15 @@ pub async fn run(invocation: Invocation) -> Result<(), CliError> {
         }
         Invocation::Serve(mut inputs) => {
             #[cfg(unix)]
-            let inherited_ipc = if inputs
+            let inherited_ipc = match inputs
                 .env
-                .get(t3_host::service_launcher::SERVICE_LAUNCHER_SOCKET_ENV)
-                .is_none_or(|s| s.trim().is_empty())
+                .get(t3_host::service_launcher::NODE_CHANNEL_FD_ENV)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
             {
-                match inputs
-                    .env
-                    .get(t3_host::service_launcher::NODE_CHANNEL_FD_ENV)
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(fd) => bootstrap::open_inherited_node_ipc_stream(fd)
-                        .map_err(|e| CliError::Usage(e.to_owned()))?,
-                    None => None,
-                }
-            } else {
-                None
+                Some(fd) => bootstrap::open_inherited_node_ipc_stream(fd)
+                    .map_err(|e| CliError::Usage(e.to_owned()))?,
+                None => None,
             };
             #[cfg(not(unix))]
             let inherited_ipc = None;

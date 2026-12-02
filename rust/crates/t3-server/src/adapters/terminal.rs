@@ -77,20 +77,24 @@ mod enabled {
             std::sync::Weak<t3_orchestration::composition::OrchestrationRuntime>,
         >,
     }
+    fn sanitize_manager_options(options: &mut ManagerOptions) {
+        for key in [
+            t3_host::service_launcher::SERVICE_LAUNCHER_SOCKET_ENV,
+            t3_host::service_launcher::SERVICE_LAUNCHER_CONTEXT_ENV,
+            t3_host::service_launcher::NODE_CHANNEL_FD_ENV,
+            t3_host::service_launcher::NODE_CHANNEL_SERIALIZATION_MODE_ENV,
+        ] {
+            options.env.remove(key);
+        }
+        options.max_queued_output = options.max_queued_output.min(64 * 1024);
+    }
+
     impl TerminalAdapter {
         pub fn new(
             mut options: ManagerOptions,
             launch: Arc<dyn TerminalLaunchPreparation>,
         ) -> crate::Result<Self> {
-            for key in [
-                t3_host::service_launcher::SERVICE_LAUNCHER_SOCKET_ENV,
-                t3_host::service_launcher::SERVICE_LAUNCHER_CONTEXT_ENV,
-                t3_host::service_launcher::NODE_CHANNEL_FD_ENV,
-                t3_host::service_launcher::NODE_CHANNEL_SERIALIZATION_MODE_ENV,
-            ] {
-                options.env.remove(key);
-            }
-            options.max_queued_output = options.max_queued_output.min(64 * 1024);
+            sanitize_manager_options(&mut options);
             let manager =
                 TerminalManager::new(options).map_err(|e| crate::Error::Service(e.to_string()))?;
             Ok(Self {
@@ -552,6 +556,40 @@ mod enabled {
             Err(error) => Failure::Defect(ServerDefect::Internal {
                 message: format!("terminal error encoding failed: {error}"),
             }),
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn terminal_adapter_scrubs_explicit_service_launcher_variables() {
+            let temp = tempfile::tempdir().unwrap();
+            let mut opts = ManagerOptions::new(temp.path().join("logs"));
+            for key in [
+                t3_host::service_launcher::SERVICE_LAUNCHER_SOCKET_ENV,
+                t3_host::service_launcher::SERVICE_LAUNCHER_CONTEXT_ENV,
+                t3_host::service_launcher::NODE_CHANNEL_FD_ENV,
+                t3_host::service_launcher::NODE_CHANNEL_SERIALIZATION_MODE_ENV,
+            ] {
+                opts.env.insert(key.into(), "leaked-value".into());
+            }
+            opts.env.insert("KEEP_TERMINAL_VAR".into(), "yes".into());
+            sanitize_manager_options(&mut opts);
+            assert_eq!(
+                opts.env.get("KEEP_TERMINAL_VAR").map(String::as_str),
+                Some("yes")
+            );
+            for key in [
+                t3_host::service_launcher::SERVICE_LAUNCHER_SOCKET_ENV,
+                t3_host::service_launcher::SERVICE_LAUNCHER_CONTEXT_ENV,
+                t3_host::service_launcher::NODE_CHANNEL_FD_ENV,
+                t3_host::service_launcher::NODE_CHANNEL_SERIALIZATION_MODE_ENV,
+            ] {
+                assert!(!opts.env.contains_key(key), "failed to scrub {key}");
+            }
         }
     }
 }
