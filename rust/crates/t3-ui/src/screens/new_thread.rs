@@ -494,6 +494,18 @@ fn draft_chat_view(
         .get()
         .attachments(&initial.id)
         .map(|session| ComposerAttachments::new(session, disabled));
+    let progress = use_context::<super::project_clone_toasts::DraftCloneProgress>();
+    let clone_block = {
+        let progress = progress.clone();
+        computed(move || {
+            let project = draft(current)?.project.clone()?;
+            progress.as_ref()?.block_reason(&project)
+        })
+    };
+    let clone_banner = dynamic(move || {
+        let project = draft(current)?.project.clone()?;
+        untracked(|| progress.as_ref()).and_then(|progress| progress.banner(project))
+    });
     let busy = signal(false);
     let submit_error = signal(None::<Text>);
     let setup_busy = signal(false);
@@ -518,6 +530,7 @@ fn draft_chat_view(
             return;
         };
         if !can_submit(&value, busy.get_untracked())
+            || clone_block.get_untracked().is_some()
             || attachments.is_some_and(|a| a.block_reason().is_some())
         {
             return;
@@ -605,7 +618,10 @@ fn draft_chat_view(
                 .map_or_else(PrimaryActionState::default, |value| value.actions.clone());
             actions.compact = crate::state::layout::layout_class().is_compact();
             actions.is_send_busy |= busy.get();
-            if let Some(reason) = attachments.and_then(ComposerAttachments::block_reason) {
+            if let Some(reason) = clone_block
+                .get()
+                .or_else(|| attachments.and_then(ComposerAttachments::block_reason))
+            {
                 actions.send_disabled_reason = Some(reason);
             }
             actions
@@ -744,6 +760,7 @@ fn draft_chat_view(
                                                 .child(setup_card),
                                         ),
                                 )
+                                .child(clone_banner)
                                 .child(surface)
                                 .child(dynamic(move || {
                                     let message = |message: Text| {

@@ -121,6 +121,7 @@ fn project_view(value: &client_project::View) -> ui_project::AddProjectView {
                         icon: match item.glyph {
                             client_project::Glyph::Environment => Icon::Monitor,
                             client_project::Glyph::Folder => Icon::Folder,
+                            client_project::Glyph::ParentFolder => Icon::CornerLeftUp,
                             client_project::Glyph::NewRepository => Icon::FolderGit,
                             client_project::Glyph::Repository => Icon::Link,
                             client_project::Glyph::Settings => Icon::Settings,
@@ -166,6 +167,12 @@ pub fn add_project_runtime<P: Platform + Clone + 'static>(
 ) -> ui_project::AddProjectRuntime {
     ui_project::AddProjectRuntime(Rc::new(AddProjectBinding(session)))
 }
+fn project_error(failure: t3_client::ClientError) -> Text {
+    match failure {
+        t3_client::ClientError::InvalidPayload(message) => Text::client_key(message),
+        failure => error(failure),
+    }
+}
 impl<P: Platform + Clone + 'static> ui_project::AddProjectClient for AddProjectBinding<P> {
     fn watch(&self) -> LocalBoxStream<'static, Rc<ui_project::AddProjectView>> {
         self.0
@@ -202,13 +209,19 @@ impl<P: Platform + Clone + 'static> ui_project::AddProjectClient for AddProjectB
             .boxed_local()
     }
     fn set_publishing(&self, value: bool, kind: Option<String>) -> Result<(), Text> {
-        self.0.set_publishing(value, kind).map_err(error)
+        self.0.set_publishing(value, kind).map_err(project_error)
+    }
+    fn set_route(&self, route: &Route) {
+        self.0.set_route(route);
+    }
+    fn complete_path(&self, highlighted: Option<String>) -> Result<(), Text> {
+        self.0.complete_path(highlighted).map_err(project_error)
     }
     fn set_query(&self, query: String) -> Result<(), Text> {
-        self.0.set_query(query).map_err(error)
+        self.0.set_query(query).map_err(project_error)
     }
     fn back(&self) -> Result<(), Text> {
-        self.0.back().map_err(error)
+        self.0.back().map_err(project_error)
     }
     fn select_item(
         &self,
@@ -221,7 +234,7 @@ impl<P: Platform + Clone + 'static> ui_project::AddProjectClient for AddProjectB
                 .select_item(&id)
                 .await
                 .map(|value| value.map(destination))
-                .map_err(error)
+                .map_err(project_error)
         }
         .boxed_local()
     }
@@ -235,7 +248,7 @@ impl<P: Platform + Clone + 'static> ui_project::AddProjectClient for AddProjectB
                 .submit(revision)
                 .await
                 .map(|value| value.map(destination))
-                .map_err(error)
+                .map_err(project_error)
         }
         .boxed_local()
     }
@@ -249,7 +262,7 @@ impl<P: Platform + Clone + 'static> ui_project::AddProjectClient for AddProjectB
                 .pick_folder(revision)
                 .await
                 .map(|value| value.map(destination))
-                .map_err(error)
+                .map_err(project_error)
         }
         .boxed_local()
     }
@@ -262,9 +275,10 @@ pub fn ignored_files_client<P: Platform + Clone + 'static>(
 }
 impl<P: Platform + Clone + 'static> ui_project::IgnoredFilesClient for IgnoredBinding<P> {
     fn watch(&self) -> LocalBoxStream<'static, Rc<ui_project::IgnoredFilesView>> {
+        let session = self.0.clone();
         self.0
             .watch()
-            .map(|value| {
+            .map(move |value| {
                 let mut selected_summary = crate::i18n::tr(
                     "{count} of {total}",
                     &[
@@ -287,6 +301,8 @@ impl<P: Platform + Clone + 'static> ui_project::IgnoredFilesClient for IgnoredBi
                     truncated: value.truncated,
                     all_shown_selected: value.all_shown_selected,
                     selected_summary,
+                    selected_count: value.selected_count,
+                    base_loading: session.base_loading(),
                     error: value.error.as_ref().map(|e| Text::client_key(e.clone())),
                     files: value
                         .files
@@ -300,6 +316,7 @@ impl<P: Platform + Clone + 'static> ui_project::IgnoredFilesClient for IgnoredBi
                             },
                             selected: choice.selected,
                             disabled: choice.disabled,
+                            too_large: choice.too_large,
                         })
                         .collect(),
                 })

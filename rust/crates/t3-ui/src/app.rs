@@ -212,6 +212,7 @@ fn themed_tree(nav: Navigator) -> AnyElement {
         // ConfirmDialogHost at the root, as the web mounts it: every confirm request needs one.
         .child(crate::ui::confirm::confirm_dialog_host())
         .child(crate::screens::guest_share_dialog::guest_share_dialog_host())
+        .child(crate::screens::add_project_to_machine::host())
         .child(crate::screens::palette::link_pr_dialog::link_pull_request_dialog_host())
         // CONN-1: pairing links handed to the running app (confirmed by origin, through the
         // confirm host above) and the storage notice, once; nothing on the demo backend.
@@ -280,6 +281,11 @@ pub fn provide_client_services<P: Platform + Clone + 'static>(client: &ClientRun
     provide_context(thread_ops::approval_services(client));
     provide_context(navigation::new_thread_runtime(client));
     provide_context(navigation::add_project_runtime(client.add_project()));
+    provide_context(crate::screens::add_project::AddProjectTasks(
+        crate::runtime::tasks::TaskOwner::here(),
+    ));
+    crate::screens::project_clone_toasts::mount(client);
+    crate::screens::add_project_to_machine::provide(client);
     provide_context(files::files(client));
     provide_context(files::file_viewer(client));
     // Every address opened outside the app goes through the client's policy (`links.rs`).

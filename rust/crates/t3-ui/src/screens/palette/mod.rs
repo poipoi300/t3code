@@ -27,7 +27,7 @@ use crate::runtime::tasks::{TaskOwner, watch};
 use crate::runtime::{Rt, Shared, services::navigation::PaletteClient};
 use crate::screens::panel::{Action as PanelAction, workspace_panel_host};
 use crate::state::{
-    nav::Navigator,
+    nav::{Navigator, Route},
     url::{Location, UrlRequest, UrlState},
 };
 use crate::theme::{cn, palette, tw};
@@ -481,6 +481,19 @@ fn show_host_result(
     }
 }
 
+fn toggle_project_row_pin(
+    tasks: TaskOwner,
+    client: Rc<dyn PaletteClient>,
+    project: t3_client::workspace::ProjectKey,
+) {
+    let manager = toast_manager();
+    tasks.spawn(async move {
+        if let Err(failure) = client.toggle_project_pin(project).await {
+            show_host_result(Some(manager), Err(failure));
+        }
+    });
+}
+
 fn show_host_command_error(
     toast: Option<crate::ui::toast::ToastManager>,
     result: Result<(), t3_client::ClientError>,
@@ -518,6 +531,10 @@ fn open_command_palette_dialog(palette: Palette) -> impl IntoElement {
     let results = computed(move || results::Results::new(groups.get()));
     let session_slot = stored(None::<PaletteSession>);
     let operation_pending = signal(false);
+    let add_project = use_context::<crate::screens::add_project::AddProjectRuntime>();
+    let add_project_open =
+        signal(matches!(initial.intent, Some(Intent::AddProject)) && add_project.is_some());
+    let can_add_project = add_project.is_some();
     let activation = service.clone();
     let state = CommandState::new(
         move || results.with(results::Results::command_items),
@@ -573,6 +590,9 @@ fn open_command_palette_dialog(palette: Palette) -> impl IntoElement {
                     }
                     Ok(Action::Content) => {
                         palette.open_child_search(OverlayMode::Content, session.return_context())
+                    }
+                    Ok(Action::Navigate(Route::AddProject)) if can_add_project => {
+                        add_project_open.set(true);
                     }
                     Ok(Action::Navigate(route)) => {
                         palette.close();
@@ -727,6 +747,32 @@ fn open_command_palette_dialog(palette: Palette) -> impl IntoElement {
             });
         },
     );
+    if let (Some(keys), Some(client)) = (keys, service.clone()) {
+        keys.register(Scope::default().command("thread.pin", move |event| {
+            if add_project_open.get_untracked() || !palette.state().open {
+                return false;
+            }
+            let active = state.highlighted.get_untracked();
+            let project = groups.with_untracked(|groups| {
+                groups
+                    .iter()
+                    .flat_map(|group| &group.items)
+                    .find(|item| {
+                        active.as_deref() == Some(&item.value)
+                            && !item.disabled
+                            && item.pinned.is_some()
+                            && item.value.starts_with("project:")
+                    })
+                    .and_then(|item| item.project.clone())
+            });
+            let Some(project) = project else {
+                return false;
+            };
+            event.claim();
+            toggle_project_row_pin(host_tasks, client.clone(), project);
+            true
+        }));
+    }
     let initial_intent = initial.intent.clone();
     let session = PaletteSession::new(state.query, initial.intent, initial.restored_search);
     session_slot.replace(Some(session));
@@ -780,6 +826,20 @@ fn open_command_palette_dialog(palette: Palette) -> impl IntoElement {
         session.search.with(|search| search.views.len())
     });
     dynamic(move || {
+        if add_project_open.get()
+            && let Some(runtime) = add_project.clone()
+        {
+            return Some(untracked(|| {
+                if let Some(nav) = nav {
+                    runtime.0.set_route(&nav.top());
+                }
+                crate::screens::add_project::add_project_content(
+                    runtime.0,
+                    Rc::new(move || palette.close()),
+                    Some(Rc::new(move || add_project_open.set(false))),
+                )
+            }));
+        }
         depth.get();
         Some(untracked(move || {
             let submenu = session.is_submenu();
@@ -844,6 +904,7 @@ fn open_command_palette_dialog(palette: Palette) -> impl IntoElement {
                 })
                 .unwrap_or_else(|| view().into_element()),
             )
+            .into_element()
         }))
     })
 }

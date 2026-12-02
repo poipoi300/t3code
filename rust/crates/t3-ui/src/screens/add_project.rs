@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use futures::{StreamExt, future::LocalBoxFuture, stream::LocalBoxStream};
-use nsh_core::prelude::*;
+use nsh_core::{keymap::When, prelude::*};
 
 use super::new_thread::Destination;
 use crate::i18n::{Text, Value, t, tr};
@@ -19,6 +19,7 @@ pub struct IgnoredFileChoice {
     pub size_label: Text,
     pub selected: bool,
     pub disabled: bool,
+    pub too_large: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -31,6 +32,8 @@ pub struct IgnoredFilesView {
     pub truncated: bool,
     pub all_shown_selected: bool,
     pub selected_summary: String,
+    pub selected_count: usize,
+    pub base_loading: bool,
     pub error: Option<Text>,
     pub files: Vec<IgnoredFileChoice>,
 }
@@ -45,11 +48,19 @@ pub trait IgnoredFilesClient {
 
 /// Port of AddProjectToMachineDialog.tsx's Copy ignored files section and IgnoredFileRow.
 pub fn ignored_files(client: Rc<dyn IgnoredFilesClient>) -> AnyElement {
+    ignored_files_with_state(client, |_| {})
+}
+
+pub(super) fn ignored_files_with_state(
+    client: Rc<dyn IgnoredFilesClient>,
+    on_change: impl Fn(&IgnoredFilesView) + 'static,
+) -> AnyElement {
     let mut changes = client.watch();
     let current = signal(None::<Rc<IgnoredFilesView>>);
     let error = signal(None::<Text>);
     crate::runtime::tasks::watch(async move {
         while let Some(value) = changes.next().await {
+            on_change(&value);
             current.set(Some(value));
         }
     });
@@ -57,9 +68,10 @@ pub fn ignored_files(client: Rc<dyn IgnoredFilesClient>) -> AnyElement {
     view().app_class(tw("flex flex-col gap-1.5"))
         .child(view().app_class(tw("flex items-center gap-2"))
             .child(text(t("Copy ignored files")).app_class(tw("flex-1")))
-            .child(text(move || current.get().map_or_else(String::new, |value| value.selected_summary.clone()))
+            .child(text(move || current.get().filter(|value| value.files.iter().any(|file| !file.too_large))
+                .map_or_else(String::new, |value| value.selected_summary.clone()))
                 .app_class(tw("text-muted-foreground text-xs")))
-            .child(dynamic(move || current.get().filter(|value| !value.files.is_empty()).map(|value| {
+            .child(dynamic(move || current.get().filter(|value| value.files.iter().any(|file| !file.too_large)).map(|value| {
                 button(ButtonContent::Label(if value.all_shown_selected { t("None") } else { t("All") }),
                     ButtonVariant::Ghost, ButtonSize::Xs, || false, move || {
                         if let Err(message) = client.get().toggle_shown() { error.set(Some(message)); }
@@ -87,7 +99,8 @@ pub fn ignored_files(client: Rc<dyn IgnoredFilesClient>) -> AnyElement {
                 t("No ignored files match.")
             } else { t("No ignored files to copy.") }).app_class(tw("text-muted-foreground text-xs")).into_element())
         }))
-        .child(scroll().app_class(tw("max-h-52 rounded-md border"))
+        .child(when(move || error.get().is_none() && current.get().is_some_and(|value| value.error.is_none() && !value.files.is_empty()), move || {
+            scroll().app_class(tw("max-h-52 rounded-md border"))
             .child(dynamic(move || {
                 let mut rows = view();
                 let Some(value) = current.get() else { return rows; };
@@ -112,7 +125,8 @@ pub fn ignored_files(client: Rc<dyn IgnoredFilesClient>) -> AnyElement {
                         .child(text(choice.size_label.resolve()).app_class(tw("shrink-0 text-muted-foreground text-xs tabular-nums"))));
                 }
                 rows
-            })))
+            }))
+        }))
         .child(dynamic(move || current.get().filter(|value| value.truncated).map(|value| {
             text(if value.can_search {
                 tr("Showing the first {count} files. Search to find the rest.", &[("count", Value::Int(value.files.len() as i64))])
@@ -213,6 +227,10 @@ pub trait AddProjectClient {
         Err(Text::client_key(
             t3_client::ClientError::Unsupported("new-project publication").to_string(),
         ))
+    }
+    fn set_route(&self, _route: &Route) {}
+    fn complete_path(&self, _highlighted: Option<String>) -> Result<(), Text> {
+        Ok(())
     }
     fn set_query(&self, query: String) -> Result<(), Text>;
     fn select_item(&self, id: &str) -> LocalBoxFuture<'static, Result<Option<Destination>, Text>>;
@@ -342,7 +360,57 @@ fn new_project_publication(
 }
 
 pub fn command_palette_add_project(client: Rc<dyn AddProjectClient>) -> AnyElement {
+    let open = signal(true);
+    let nav = navigator();
+    let origin = nav.top();
+    let route = nav
+        .stack
+        .with_untracked(|stack| stack.iter().rev().nth(1).cloned());
+    if let Some(route) = route {
+        client.set_route(&route);
+    }
+    dialog(open, move |state| {
+        let dismiss = origin.clone();
+        state.on_open_change(move |next| {
+            open.set(next);
+            if !next && nav.top() == dismiss && dismiss == Route::AddProject {
+                nav.back();
+            }
+        });
+        let close: Rc<dyn Fn()> = Rc::new(move || {
+            open.set(false);
+            if nav.top() == origin && origin == Route::AddProject {
+                nav.back();
+            }
+        });
+        dialog_popup(
+            state,
+            PopupOptions {
+                show_close_button: false,
+                ..Default::default()
+            },
+            move || add_project_content(client.clone(), close.clone(), None),
+        )
+    })
+    .into_element()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AddProjectTasks(pub crate::runtime::tasks::TaskOwner);
+
+pub(super) fn add_project_content(
+    client: Rc<dyn AddProjectClient>,
+    close: Rc<dyn Fn()>,
+    return_to_palette: Option<Rc<dyn Fn()>>,
+) -> AnyElement {
+    use crate::runtime::tasks::TaskOwner;
+
     let owner = Owner::current();
+    let form = TaskOwner::here();
+    let retained = use_context::<AddProjectTasks>().map_or_else(TaskOwner::here, |tasks| tasks.0);
+    let mounted = Rc::new(std::cell::Cell::new(true));
+    let disposed = mounted.clone();
+    cleanup(move || disposed.set(false));
     let mut changes = client.watch();
     let mut completed = client.completed();
     let mut publishing = client.publishing();
@@ -361,23 +429,34 @@ pub fn command_palette_add_project(client: Rc<dyn AddProjectClient>) -> AnyEleme
     let client = stored(client);
     let busy = signal(false);
     let error = signal(None::<Text>);
-    let open = signal(true);
     let nav = navigator();
     let origin = nav.top();
+    let completion_close = close.clone();
     let completion_origin = origin.clone();
     crate::runtime::tasks::watch(async move {
-        if completed.next().await.is_some() {
-            open.set(false);
-            if nav.top() == completion_origin && completion_origin == Route::AddProject {
-                nav.back();
-            }
+        if completed.next().await.is_some() && nav.top() == completion_origin {
+            completion_close();
         }
     });
+    let dismiss = close.clone();
     let complete = Rc::new(move |result: Result<Option<Destination>, Text>| {
+        if !mounted.get() {
+            if let Err(message) = result {
+                let Text::Key(message) = message else {
+                    return;
+                };
+                if message.as_str() == t3_client::ClientError::DeliveryUnknown.to_string() {
+                    crate::ui::toast::show_unknown_delivery();
+                } else if message.as_str() == crate::ui::toast::SESSION_REFUSAL_NOTICE {
+                    crate::ui::toast::show_session_refusal();
+                }
+            }
+            return;
+        }
         busy.set(false);
         match result {
             Ok(Some(destination)) if nav.top() == origin => {
-                open.set(false);
+                close();
                 nav.open(destination.route());
             }
             Ok(_) => {}
@@ -397,6 +476,60 @@ pub fn command_palette_add_project(client: Rc<dyn AddProjectClient>) -> AnyEleme
             error.set(None);
             let operation = client.get().submit(value.revision);
             let complete = complete.clone();
+            let tasks = if value.step == Step::Repository {
+                form
+            } else {
+                retained
+            };
+            tasks.spawn(async move {
+                complete(operation.await);
+            });
+        })
+    };
+    on_key_with(
+        "escape",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| dismiss(),
+    );
+    let focused = signal(false);
+    let highlighted = signal(None::<String>);
+    let selectable = computed(move || {
+        current.get().map_or_else(Vec::new, |value| {
+            value
+                .groups
+                .iter()
+                .flat_map(|group| &group.items)
+                .filter(|item| !item.disabled)
+                .map(|item| item.id.clone())
+                .collect::<Vec<_>>()
+        })
+    });
+    let selected = computed(move || {
+        let value = current.get()?;
+        selectable.with(|items| {
+            highlighted
+                .get()
+                .filter(|id| items.contains(id))
+                .or_else(|| {
+                    matches!(value.step, Step::Environments | Step::Sources)
+                        .then(|| items.first().cloned())
+                        .flatten()
+                })
+        })
+    });
+    let select = {
+        let complete = complete.clone();
+        Rc::new(move |id: &str| {
+            if busy.get_untracked() || !item_available(current.get_untracked().as_deref(), id) {
+                return;
+            }
+            busy.set(true);
+            error.set(None);
+            let operation = client.get().select_item(id);
+            let complete = complete.clone();
             owner.run(move || {
                 crate::runtime::tasks::watch(async move {
                     complete(operation.await);
@@ -404,33 +537,101 @@ pub fn command_palette_add_project(client: Rc<dyn AddProjectClient>) -> AnyEleme
             });
         })
     };
-    let input_ref = element_ref();
-    dialog(open, move |state| {
-        state.on_open_change(move |next| {
-            open.set(next);
-            if !next && nav.top() == Route::AddProject { nav.back(); }
-        });
-        dialog_popup(state, PopupOptions { show_close_button: false, initial_focus: Some(input_ref), ..Default::default() }, move || {
-            let input_submit = submit.clone();
-            let button_submit = submit.clone();
-            let completed = complete.clone();
-            let folder_complete = complete.clone();
-            view().label(t("Command palette"))
+    let can_go_back = computed(move || current.get().is_some_and(|value| value.can_go_back));
+    let has_parent = return_to_palette.is_some();
+    let back = Rc::new(move || {
+        if busy.get_untracked() {
+            return;
+        }
+        if can_go_back.get_untracked() {
+            highlighted.set(None);
+            error.set(None);
+            if let Err(message) = client.get().back() {
+                error.set(Some(message));
+            }
+        } else if let Some(return_to_palette) = &return_to_palette {
+            return_to_palette();
+        }
+    });
+    let keys_back = back.clone();
+    let keys_submit = submit.clone();
+    effect(move || {
+        if !focused.get() || busy.get() {
+            return;
+        }
+        let focus = KeyOptions {
+            when: When::Always,
+            for_focus: true,
+            ..Default::default()
+        };
+        for (key, forward) in [("down", true), ("up", false)] {
+            on_key_with(key, focus, move |_| {
+                selectable.with_untracked(|items| {
+                    if items.is_empty() {
+                        return;
+                    }
+                    let current = highlighted
+                        .get_untracked()
+                        .and_then(|current| items.iter().position(|id| *id == current));
+                    let next = match (current, forward) {
+                        (Some(index), true) => (index + 1) % items.len(),
+                        (Some(index), false) => index.checked_sub(1).unwrap_or(items.len() - 1),
+                        (None, true) => 0,
+                        (None, false) => items.len() - 1,
+                    };
+                    highlighted.set(Some(items[next].clone()));
+                });
+            });
+        }
+        let Some(value) = current.get() else {
+            return;
+        };
+        if value.query.is_empty() && (has_parent || value.can_go_back) {
+            let back = keys_back.clone();
+            on_key_with("backspace", focus, move |_| back());
+        }
+        if matches!(value.step, Step::LocalFolder | Step::CloneDestination) {
+            on_key_with("tab", focus, move |_| {
+                if let Err(message) = client.get().complete_path(highlighted.get_untracked()) {
+                    error.set(Some(message));
+                }
+                highlighted.set(None);
+            });
+            let submit = keys_submit.clone();
+            on_key_with("mod+enter", focus, move |_| submit());
+        }
+    });
+    let input_submit = submit.clone();
+    let button_submit = submit.clone();
+    let input_select = select.clone();
+    let folder_complete = complete.clone();
+    let row_select = select;
+    view().label(t("Command palette"))
                 .app_class(tw("flex min-h-0 w-full flex-col overflow-hidden"))
                 .child(view().app_class(tw("relative flex items-center gap-2 px-4 py-3"))
-                    .child(dynamic(move || current.get().filter(|value| value.can_go_back).map(|_| {
+                    .child(dynamic(move || (has_parent || can_go_back.get()).then(|| {
+                        let back = back.clone();
                         button(ButtonContent::Icon { icon: Icon::ArrowLeft, label: t("Back") }, ButtonVariant::Ghost, ButtonSize::IconSm,
-                            move || busy.get(), move || { if !busy.get_untracked() && let Err(message) = client.get().back() { error.set(Some(message)); } })
+                            move || busy.get(), move || back())
                     })))
                     .child(view().app_class(tw("min-w-0 flex-1"))
-                        .child(crate::ui::input::editable_input().element_ref(&input_ref)
+                        .child(crate::ui::input::editable_input().auto_focus(true)
+                            .on_focus(move || focused.set(true)).on_blur(move || focused.set(false))
                             .label(t("Command palette"))
+                            .disabled(move || busy.get())
                             .value(move || current.get().map_or_else(String::new, |value| value.query.clone()))
                             .placeholder(move || current.get().map_or_else(String::new, |value| value.placeholder.resolve().to_string()))
                             .on_change(move |query: &str| {
-                                if !busy.get_untracked() && let Err(message) = client.get().set_query(query.into()) { error.set(Some(message)); }
+                                if !busy.get_untracked() {
+                                    highlighted.set(None);
+                                    error.set(None);
+                                    if let Err(message) = client.get().set_query(query.into()) { error.set(Some(message)); }
+                                }
                             })
-                            .on_submit(move |_: &str| input_submit())
+                            .on_submit(move |_: &str| {
+                                if let Some(id) = selected.get_untracked() { input_select(&id); }
+                                else { input_submit(); }
+                            })
                             .submit_behavior(SubmitBehavior::Submit)
                             .text_color(move || palette().foreground)
                             .app_class(tw("w-full bg-transparent text-base sm:text-sm outline-none"))))
@@ -463,18 +664,16 @@ pub fn command_palette_add_project(client: Rc<dyn AddProjectClient>) -> AnyEleme
                             groups = groups.child(text(group.label.resolve()).app_class(tw("px-2 py-1.5 font-medium text-muted-foreground text-xs")));
                             for item in &group.items {
                                 let id = item.id.clone();
-                                let complete = completed.clone();
+                                let choose = row_select.clone();
                                 let id_for_disabled = id.clone();
+                                let id_for_highlight = id.clone();
                                 let row = nsh_base::button().accessibility_label(Some(item.title.resolve()))
                                     .disabled(move || busy.get() || !item_available(current.get().as_deref(), &id_for_disabled))
-                                    .on_press(move || {
-                                        if busy.get_untracked() || !item_available(current.get_untracked().as_deref(), &id) { return; }
-                                        busy.set(true); error.set(None);
-                                        let operation = client.get().select_item(&id);
-                                        let complete = complete.clone();
-                                        owner.run(move||crate::runtime::tasks::watch(async move { complete(operation.await); }));
-                                    })
-                                    .app_class(tw("flex min-h-8 cursor-default select-none items-center gap-2 rounded-sm px-2 py-1 text-base outline-none hover:bg-accent disabled:opacity-64 sm:min-h-7 sm:text-sm"))
+                                    .on_press(move || choose(&id))
+                                    .app_class(move || tw(&cn([
+                                        Some("flex min-h-8 cursor-default select-none items-center gap-2 rounded-sm px-2 py-1 text-base outline-none hover:bg-accent disabled:opacity-64 sm:min-h-7 sm:text-sm"),
+                                        selected.with(|selected| selected.as_ref() == Some(&id_for_highlight)).then_some("bg-accent"),
+                                    ])))
                                     .child(view().app_class(tw("flex h-5 shrink-0 items-center self-start pt-0.5"))
                                         .child(icon(item.icon, 16.0, || palette().muted_foreground)))
                                     .child(view().app_class(tw("flex min-w-0 flex-1 flex-col"))
@@ -502,8 +701,6 @@ pub fn command_palette_add_project(client: Rc<dyn AddProjectClient>) -> AnyEleme
                             })
                     })
                 })).into_element()
-        })
-    }).into_element()
 }
 
 fn item_available(value: Option<&AddProjectView>, id: &str) -> bool {

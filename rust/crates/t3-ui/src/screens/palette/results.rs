@@ -8,6 +8,7 @@ use t3_client::view_logic::shell::palette::{self as client, Group, Item};
 use crate::i18n::{Text, t};
 use crate::keys::bindings::Keybindings;
 use crate::runtime::Shared;
+use crate::state::layout::{Pointer, pointer};
 use crate::theme::{cn, tw};
 use crate::ui::command::{self, CommandState};
 use crate::ui::icon::{Icon, icon_with_class};
@@ -418,6 +419,7 @@ fn command_palette_result_row(
             .app_class(tw("flex min-w-0 flex-1 items-center gap-2"))
             .child(item_icon(item))
             .child(row_contents(item))
+            .child(project_row_actions(state, item))
             // CommandShortcut's String slot translates again; formatted shortcuts are content.
             .child(
                 text(move || {
@@ -442,6 +444,54 @@ fn command_palette_result_row(
                 },
             )),
     )
+}
+
+fn project_row_actions(state: CommandState, item: Memo<Option<Shared<Item>>>) -> impl IntoElement {
+    use crate::i18n::{Value, tr};
+    use crate::runtime::services::navigation::PaletteClient;
+    let service = use_context::<Rc<dyn PaletteClient>>();
+    let tasks = use_context::<super::PaletteHostOwner>()
+        .map_or_else(crate::runtime::tasks::TaskOwner::here, |owner| owner.0);
+    dynamic(move || {
+        let row = item.get()?;
+        if !row.value.starts_with("project:") {
+            return None;
+        }
+        let selected = state.highlighted.get().as_deref() == Some(&row.value);
+        let control = row
+            .pinned
+            .zip(row.project.as_ref())
+            .zip(service.clone())
+            .filter(|((pinned, _), _)| *pinned || selected || pointer() == Pointer::Coarse);
+        let button = control.map(|((pinned, project), client)| {
+            let key = project.clone();
+            let action = tr(
+                if pinned {
+                    "Unpin {project}"
+                } else {
+                    "Pin {project}"
+                },
+                &[("project", Value::Text(row.title.clone()))],
+            );
+            view()
+                .role(AccessibilityRole::Button)
+                .label(action)
+                .focusable(false)
+                .on_press(move || super::toggle_project_row_pin(tasks, client.clone(), key.clone()))
+                .app_class(tw("size-7 shrink-0 rounded-md hover:bg-accent sm:size-6"))
+                .child(icon_with_class(
+                    if pinned { Icon::PinOff } else { Icon::Pin },
+                    "size-3.5",
+                ))
+                .into_element()
+        });
+        Some(
+            view()
+                .app_class(tw("ml-auto flex size-7 shrink-0 sm:size-6"))
+                .children(button)
+                .into_element(),
+        )
+    })
 }
 
 fn item_icon(item: Memo<Option<Shared<Item>>>) -> impl IntoElement {

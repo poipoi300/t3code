@@ -266,6 +266,7 @@ pub(super) fn thread_details_panel_with_activity(
     });
     let shell = runtime.store.shell(key.environment.clone());
     let thread = key.thread.clone();
+    let project_environment = key.environment.clone();
     let context = computed(move || {
         shell.with(|shell| {
             let shell = shell.as_ref()?;
@@ -277,6 +278,10 @@ pub(super) fn thread_details_panel_with_activity(
             Some((
                 thread.worktree_path.as_ref().map(|path| path.0.clone()),
                 project.workspace_root.0.clone(),
+                t3_client::workspace::ProjectKey {
+                    environment: project_environment.clone(),
+                    project: project.id.clone(),
+                },
             ))
         })
     });
@@ -431,9 +436,17 @@ pub(super) fn thread_details_panel_with_activity(
                         return None;
                     }
                     let label = label.get()?;
-                    let (worktree, workspace_root) = context.get()?;
+                    let (worktree, workspace_root, project) = context.get()?;
                     Some(untracked(|| {
-                        run_context_selector(label, worktree, workspace_root, config).into_element()
+                        view()
+                            .child(run_context_selector(
+                                label,
+                                worktree,
+                                workspace_root,
+                                config,
+                            ))
+                            .child(crate::screens::add_project_to_machine::action(project))
+                            .into_element()
                     }))
                 }))
                 .child(editors.map(|editors| {

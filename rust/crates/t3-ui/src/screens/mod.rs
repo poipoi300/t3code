@@ -1,6 +1,7 @@
 //! Screens. Each package owns its module; `router` maps every route to one.
 
 pub mod add_project;
+pub mod add_project_to_machine;
 pub mod agent;
 pub mod archived;
 pub(crate) mod chatgpt_sign_in;
@@ -22,6 +23,7 @@ pub mod onboarding;
 pub mod palette;
 pub mod panel;
 pub mod preview;
+pub(crate) mod project_clone_toasts;
 pub mod project_link;
 pub mod pull_requests;
 pub mod router;

@@ -101,6 +101,7 @@ pub(super) fn header(
                 .unwrap_or_default()
         })
     };
+    let machines = use_context::<crate::screens::add_project_to_machine::MachineDialogRuntime>();
     let menu_client = client.clone();
     let menu = computed(move || {
         let group = group.get()?;
@@ -108,7 +109,10 @@ pub(super) fn header(
             .as_ref()
             .filter(|client| client.can_pin_project(&group.member_project_refs))
             .map(|_| group.pinned);
-        Some(folder_menu(menu_client.is_some(), pinned))
+        let can_clone = machines
+            .as_ref()
+            .is_some_and(|runtime| runtime.can_open(&group.representative.key()));
+        Some(folder_menu(menu_client.is_some(), pinned, can_clone))
     });
     let show_menu = move |id: String| {
         let Some(group) = group.get_untracked() else {
@@ -137,6 +141,9 @@ pub(super) fn header(
                         Err(error) => super::actions::failed("Failed to copy path", error),
                     }
                 });
+            }
+            "add-to-machine" => {
+                crate::screens::add_project_to_machine::open(group.representative.key(), None)
             }
             "project-settings" => {
                 nav.open(Route::ProjectLink(logical_project_scope_key(&group.key)))
@@ -243,7 +250,7 @@ pub(super) fn header(
                 .child(icon(Icon::SquarePen, 14.0, move || palette().sidebar_icon))))
 }
 
-fn folder_menu(can_start: bool, pinned: Option<bool>) -> ThreadActionMenu {
+fn folder_menu(can_start: bool, pinned: Option<bool>, can_clone: bool) -> ThreadActionMenu {
     let mut items = vec![
         item("new-thread", "New thread", None, !can_start),
         item("copy-path", "Copy path", None, false),
@@ -254,6 +261,14 @@ fn folder_menu(can_start: bool, pinned: Option<bool>) -> ThreadActionMenu {
         } else {
             item("pin", "Pin project", Some("pin"), false)
         });
+    }
+    if can_clone {
+        items.push(item(
+            "add-to-machine",
+            "Add to another machine",
+            Some("monitor"),
+            false,
+        ));
     }
     items.push(item(
         "project-settings",
@@ -311,7 +326,7 @@ mod tests {
             (Some(true), Some("pin-off")),
             (None, None),
         ] {
-            let menu = folder_menu(true, pinned);
+            let menu = folder_menu(true, pinned, false);
             let icons = menu
                 .items
                 .iter()

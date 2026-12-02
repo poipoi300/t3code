@@ -506,3 +506,337 @@ fn parity_content_search_desktop() {
 fn parity_content_search_phone() {
     search_contents_through_palette(PHONE);
 }
+
+static ADD_PROJECT_PALETTE_FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn palette_add_project_keeps_the_workspace_and_supports_back_and_escape() {
+    let _fixture = ADD_PROJECT_PALETTE_FIXTURE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut app = start_parity_workspace(DESKTOP);
+    app.press_key("mod+k").expect("open palette");
+    app.type_text("role:combobox[Command palette]", ">add project")
+        .expect("find add project");
+    app.press("role:option[Add project]")
+        .expect("enter the add project flow");
+    app.wait_for("Local folder").expect("source selection");
+    assert!(app.screen().shows("Active thread thread"));
+    app.type_text("label:Command palette", "git url")
+        .expect("filter the sources");
+    assert!(
+        !app.screen()
+            .matches("role:button[Local folder]")
+            .expect("folder selector")
+    );
+    app.press_key("enter")
+        .expect("choose the only matching source");
+    app.wait_for("role:button[Continue]")
+        .expect("repository step");
+    app.press_key("backspace")
+        .expect("back from the empty repository step");
+    app.wait_for("Git URL").expect("source selection restored");
+    app.press_key("enter").expect("select Git URL again");
+    app.wait_for("role:button[Continue]")
+        .expect("repository step");
+    app.type_text("label:Command palette", "https://localhost/team/repo.git")
+        .expect("type a localhost URL");
+    app.press_key("enter").expect("confirm repository");
+    app.wait_for("Repository")
+        .expect("clone destination summary");
+    assert!(
+        app.screen()
+            .input_text("label:Command palette")
+            .expect("destination input")
+            .is_some_and(|path| path.ends_with("/repo"))
+    );
+    app.press("role:button[Back]")
+        .expect("back from confirmation");
+    app.wait_for("Git URL")
+        .expect("back returns to the source step");
+    assert!(
+        !app.screen()
+            .matches("role:button[Continue]")
+            .expect("repository selector")
+    );
+    app.press_key("escape").expect("close the repository flow");
+    app.wait_for_gone("label:Command palette", std::time::Duration::from_secs(5))
+        .expect("close");
+    app.press_key("mod+k").expect("reopen the palette");
+    app.type_text("role:combobox[Command palette]", ">add project")
+        .expect("find add project");
+    app.press("role:option[Add project]")
+        .expect("enter sources");
+    app.press("role:button[Local folder]")
+        .expect("enter the folder stage");
+    app.wait_for("role:button[Add]")
+        .expect("folder submission available");
+
+    app.press_key("escape").expect("cancel add project");
+    app.wait_for_gone("label:Command palette", std::time::Duration::from_secs(5))
+        .expect("palette leaves after Escape");
+    assert!(app.screen().shows("Active thread thread"));
+}
+
+#[component]
+fn CloneWorkspace() -> impl IntoElement {
+    use futures::FutureExt;
+    use nsh_core::keymap::When;
+    use serde_json::json;
+    use t3_client::{ClientStore, composition::ClientRuntime, testing::environment::*};
+    use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
+    use t3_ui::{
+        app::{app_tree, provide_client_services},
+        runtime::{Rt, host::Choice},
+        state::nav::{Route, SettingsPage, navigator},
+    };
+
+    let owner = Owner::current();
+    let spawner: t3_client::composition::Spawner = Rc::new(move |future| {
+        owner.run(|| {
+            spawn(future);
+        });
+    });
+    let source = FakeEnvironment::at_origin("source", "https://127.0.0.1", spawner.clone());
+    source.set_label("Source");
+    source.edit_config(|config| {
+        config["environment"]["capabilities"]["ignoredFileListing"] = json!(false)
+    });
+    source.set_permissions(&["orchestration:read", "filesystem:read"]);
+    let target = FakeEnvironment::at_origin("target", "https://localhost", spawner.clone());
+    target.set_label("Destination");
+    target.register(
+        "subscribeProjectClones",
+        t3_client::testing::CallKind::Stream,
+    );
+    target.set_permissions(&[
+        "orchestration:read",
+        "orchestration:operate",
+        "source-control:write",
+    ]);
+    let offline = FakeEnvironment::at_origin("read-only", "https://127.0.0.2", spawner.clone());
+    offline.set_label("Read only");
+    offline.set_permissions(&["orchestration:read"]);
+    target.set_shell(json!({"schemaVersion":1,"snapshotSequence":1,"threads":[],"archivedThreads":[],"projects":[]}));
+    offline.set_shell(json!({"schemaVersion":1,"snapshotSequence":1,"threads":[],"archivedThreads":[],"projects":[]}));
+    let mut projects = shell(&[("thread", "Source thread")]);
+    projects["projects"][0]["repositoryIdentity"] = json!({
+        "canonicalKey":"localhost/team/repo",
+        "locator":{"source":"git-remote","remoteName":"origin","remoteUrl":"https://localhost/team/repo.git"},
+        "rootPath":"/workspace/project",
+        "displayName":"team/repo"
+    });
+    source.set_shell(projects);
+    source.set_thread(
+        "thread",
+        projection("thread", "Source thread", json!([]), json!([])),
+    );
+    let stream = target.stream_updates("subscribeProjectClones");
+    let mut clone = json!({
+        "projectId":"background","remoteUrl":"https://localhost/team/background.git",
+        "destinationPath":"/projects/background","repository":null,"phase":"running",
+        "stage":"receiving","percent":40,"detail":"1 MiB/s","error":null,
+        "startedAt":"2026-01-01T00:00:00.000Z","endedAt":null,"sequence":1
+    });
+    let progress = clone.clone();
+    let advance = stream.clone();
+    on_key_with(
+        "f6",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| {
+            advance
+                .unbounded_send(json!([progress.clone()]))
+                .expect("clone feed");
+        },
+    );
+    clone["phase"] = json!("failed");
+    clone["error"] = json!("Local fixture stopped");
+    clone["sequence"] = json!(2);
+    on_key_with(
+        "f7",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| {
+            stream
+                .unbounded_send(json!([clone.clone()]))
+                .expect("clone feed");
+        },
+    );
+    let prepare = target.clone();
+    on_key_with(
+        "f8",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| {
+            prepare.disconnect_sockets();
+        },
+    );
+    let store = ClientStore::default();
+    let platform = source
+        .platform()
+        .with_environment(&target)
+        .with_environment(&offline);
+    let client = ClientRuntime::new(
+        platform,
+        store.clone(),
+        OrchestrationV2CreationSource::Web,
+        spawner.clone(),
+    );
+    let pairing = client.clone();
+    spawner(
+        async move {
+            for input in [source.pairing(), target.pairing(), offline.pairing()] {
+                pairing.pair(input).await.expect("pair localhost fake");
+            }
+        }
+        .boxed_local(),
+    );
+    let runtime = Rt::new(store, Rc::new(client.clone()), Choice::Client);
+    let ready = signal(false);
+    let monitor = client.clone();
+    spawner(
+        async move {
+            let source = t3_client::workspace::ProjectKey {
+                environment: EnvironmentId("source".into()),
+                project: "project".into(),
+            };
+            let mut changes = monitor.store().subscribe();
+            while changes.next().await.is_some() {
+                if !t3_client::navigation::add_project_to_machine::machine_targets(
+                    &monitor, &source,
+                )
+                .is_empty()
+                {
+                    ready.set(true);
+                    break;
+                }
+            }
+        }
+        .boxed_local(),
+    );
+    let app = app_tree(
+        runtime,
+        Route::Thread(ThreadKey {
+            environment: EnvironmentId("source".into()),
+            thread: ThreadId("thread".into()),
+        }),
+        move || {
+            provide_client_services(&client);
+            on_key_with(
+                "f4",
+                KeyOptions {
+                    when: When::Always,
+                    ..Default::default()
+                },
+                move |_| {
+                    t3_ui::screens::add_project_to_machine::open(
+                        t3_client::workspace::ProjectKey {
+                            environment: EnvironmentId("source".into()),
+                            project: "project".into(),
+                        },
+                        None,
+                    )
+                },
+            );
+            let nav = navigator();
+            on_key_with(
+                "f9",
+                KeyOptions {
+                    when: When::Always,
+                    ..Default::default()
+                },
+                move |_| {
+                    nav.open(Route::Settings(SettingsPage::General));
+                },
+            );
+        },
+    );
+    view().w_full().h_full().child(app).child(text(move || {
+        if ready.get() {
+            "Transfer target ready"
+        } else {
+            ""
+        }
+    }))
+}
+
+fn start_clone_workspace() -> Headless {
+    let mut fixture = Registry::new();
+    fixture.register::<CloneWorkspace>();
+    let mut sets = t3_ui::registries();
+    sets.push(fixture);
+    let mut config = EngineConfig {
+        ui_sets: sets,
+        viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
+        ..EngineConfig::new(Root::of::<CloneWorkspace>())
+    };
+    config.environment.os = nsh_core::platform::Os::Linux;
+    config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    let mut app = Headless::start(config).expect("clone workspace");
+    app.wait_for("Source thread")
+        .expect("source environment paired");
+    app
+}
+
+#[test]
+fn project_clone_toast_follows_subscription_updates_across_settings_navigation() {
+    let _fixture = ADD_PROJECT_PALETTE_FIXTURE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut app = start_clone_workspace();
+    app.press_key("f6").expect("publish receiving frame");
+    app.wait_for("Cloning background")
+        .expect("global progress toast");
+    app.wait_for("Receiving objects · 40% · 1 MiB/s")
+        .expect("full progress summary");
+    app.press_key("f9").expect("navigate to settings");
+    app.wait_for("Cloning background")
+        .expect("progress survives route change");
+    app.press_key("f7").expect("publish failure frame");
+    app.wait_for("Failed to clone background")
+        .expect("failure replaces progress");
+    app.wait_for("Local fixture stopped")
+        .expect("failure detail");
+    assert!(!app.screen().shows("Cloning background"));
+    app.wait_for("role:button[Retry]").expect("retry action");
+    app.wait_for("role:button[Remove project]")
+        .expect("remove action");
+}
+
+#[test]
+fn machine_dialog_offers_only_reachable_targets_and_refuses_a_disconnected_selection() {
+    let _fixture = ADD_PROJECT_PALETTE_FIXTURE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut app = start_clone_workspace();
+    app.wait_for("Transfer target ready")
+        .expect("connected target ready");
+    app.press_key("f4").expect("open the machine dialog");
+    app.wait_for("Clone to Destination")
+        .expect("writable target");
+    assert!(
+        !app.screen()
+            .matches("label:Machine to add the project to")
+            .expect("machine selector")
+    );
+    app.press("role:button[SSH]")
+        .expect("change clone protocol");
+    app.wait_for("git@localhost:team/repo.git")
+        .expect("SSH URL");
+    app.press_key("f8").expect("disconnect this target");
+    app.wait_for("Connection or selection changed. Review and try again.")
+        .expect("stale selection");
+    app.press("role:button[Cancel]").expect("dismiss transfer");
+    assert!(
+        !app.screen()
+            .matches("id:add-project-to-machine-dialog")
+            .expect("dialog selector")
+    );
+}
