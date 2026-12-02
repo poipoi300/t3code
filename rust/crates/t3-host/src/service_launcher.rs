@@ -314,7 +314,7 @@ pub fn parse_service_state(raw: &str) -> Result<ServiceState> {
                 target_version,
                 db_path,
             } => {
-                if db_path.trim().is_empty() {
+                if db_path.trim().is_empty() || !Path::new(db_path).is_absolute() {
                     return Err(Error::Invalid);
                 }
                 (id, from_version, target_version, from_version, None)
@@ -615,6 +615,10 @@ pub async fn prepare_and_start_trial(
     {
         return Err(Error::Invalid);
     }
+    let db_path_ref = Path::new(db_path);
+    validate_managed_database_path(base, db_path_ref)?;
+    let resolved_db = resolve_database_target_path(db_path_ref)?;
+    let resolved_db_str = resolved_db.to_string_lossy().into_owned();
     let root = base.join("runtime/db-backup");
     let backup = root.join(id);
     let staging = root.join(format!("{id}.staging"));
@@ -646,7 +650,7 @@ pub async fn prepare_and_start_trial(
                 if cancel.is_cancelled() {
                     return Err(Error::Refused("service is stopping"));
                 }
-                let source = std::path::PathBuf::from(format!("{db_path}{suffix}"));
+                let source = std::path::PathBuf::from(format!("{resolved_db_str}{suffix}"));
                 if !suffix.is_empty() && !source.try_exists().map_err(|_| Error::Io)? {
                     continue;
                 }

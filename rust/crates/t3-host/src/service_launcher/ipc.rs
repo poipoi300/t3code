@@ -167,6 +167,19 @@ impl ServiceLauncherContext {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawServiceLauncherContext {
+    protocol: u32,
+    #[serde(default)]
+    role: Option<ServiceChildRole>,
+    child_version: String,
+    #[serde(default)]
+    service_unit: Option<String>,
+    #[serde(default)]
+    update: Option<ServiceUpdate>,
+}
+
 pub fn parse_launcher_context(
     raw: &str,
     expected_child_version: Option<&str>,
@@ -184,11 +197,24 @@ pub fn parse_launcher_context(
     if !matches!(protocol, 3 | 4) {
         return Err("Unsupported service launcher protocol.");
     }
-    if value.get("update").is_some_and(serde_json::Value::is_null) {
+    if value.get("update").is_some_and(serde_json::Value::is_null)
+        || value.get("role").is_some_and(serde_json::Value::is_null)
+    {
         return Err("The service launcher supplied invalid startup context.");
     }
-    let context: ServiceLauncherContext = serde_json::from_value(value)
+    let raw_context: RawServiceLauncherContext = serde_json::from_value(value)
         .map_err(|_| "The service launcher supplied invalid startup context.")?;
+    let derived_role = match &raw_context.update {
+        Some(ServiceUpdate::Pending { .. }) => ServiceChildRole::Trial,
+        _ => ServiceChildRole::Active,
+    };
+    let context = ServiceLauncherContext {
+        protocol: raw_context.protocol,
+        role: raw_context.role.unwrap_or(derived_role),
+        child_version: raw_context.child_version,
+        service_unit: raw_context.service_unit,
+        update: raw_context.update,
+    };
     if !is_exact_service_version(&context.child_version) {
         return Err("The service launcher supplied invalid startup context.");
     }
@@ -348,12 +374,20 @@ pub fn decode_parent_message(
 pub async fn read_bounded_frame<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
 ) -> std::result::Result<Option<Vec<u8>>, IpcError> {
+    let first = reader.fill_buf().await.map_err(|_| IpcError::Io)?;
+    if first.is_empty() {
+        return Ok(None);
+    }
     let mut buf = Vec::with_capacity(256);
-    let read = (&mut *reader)
-        .take((MAX_IPC_FRAME_BYTES + 1) as u64)
-        .read_until(b'\n', &mut buf)
-        .await
-        .map_err(|_| IpcError::Io)?;
+    let read = tokio::time::timeout(
+        Duration::from_secs(2),
+        (&mut *reader)
+            .take((MAX_IPC_FRAME_BYTES + 1) as u64)
+            .read_until(b'\n', &mut buf),
+    )
+    .await
+    .map_err(|_| IpcError::Io)?
+    .map_err(|_| IpcError::Io)?;
     if read == 0 {
         return Ok(None);
     }
@@ -398,6 +432,7 @@ pub struct IpcServer {
     socket_path: PathBuf,
     listener: tokio::net::UnixListener,
     expected_uid: u32,
+    expected_pid: Option<u32>,
 }
 
 #[cfg(unix)]
@@ -469,6 +504,7 @@ impl IpcServer {
             socket_path,
             listener,
             expected_uid,
+            expected_pid: None,
         })
     }
 
@@ -481,13 +517,44 @@ impl IpcServer {
         self
     }
 
+    pub fn with_expected_peer_pid(mut self, expected_pid: u32) -> Self {
+        self.expected_pid = Some(expected_pid);
+        self
+    }
+
+    pub fn set_expected_peer_pid(&mut self, expected_pid: u32) {
+        self.expected_pid = Some(expected_pid);
+    }
+
     pub async fn accept_verified(&self) -> std::result::Result<tokio::net::UnixStream, IpcError> {
         let (stream, _) = self.listener.accept().await.map_err(|_| IpcError::Io)?;
         let cred = stream.peer_cred().map_err(|_| IpcError::UnauthorizedPeer)?;
         if cred.uid() != self.expected_uid {
             return Err(IpcError::UnauthorizedPeer);
         }
+        if let Some(expected_pid) = self.expected_pid
+            && cred.pid().and_then(|pid| u32::try_from(pid).ok()) != Some(expected_pid)
+        {
+            return Err(IpcError::UnauthorizedPeer);
+        }
         Ok(stream)
+    }
+
+    pub async fn accept_verified_for_pid(
+        &self,
+        expected_pid: u32,
+    ) -> std::result::Result<tokio::net::UnixStream, IpcError> {
+        loop {
+            let (stream, _) = self.listener.accept().await.map_err(|_| IpcError::Io)?;
+            let Ok(cred) = stream.peer_cred() else {
+                continue;
+            };
+            if cred.uid() == self.expected_uid
+                && cred.pid().and_then(|pid| u32::try_from(pid).ok()) == Some(expected_pid)
+            {
+                return Ok(stream);
+            }
+        }
     }
 }
 
@@ -507,7 +574,7 @@ pub fn verify_strict_dir(
         if mode & 0o077 != 0 {
             return Err(IpcError::UnsafeSocketPermissions);
         }
-    } else if mode & 0o002 != 0 {
+    } else if mode & 0o022 != 0 {
         return Err(IpcError::UnsafeSocketPermissions);
     }
     Ok(())

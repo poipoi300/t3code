@@ -79,12 +79,39 @@ fn blocked(version: &str, reason: impl Into<String>) -> ServicePreflightOutput {
     }
 }
 
+fn sqlite_immutable_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let normalized = if cfg!(windows) {
+        raw.replace('\\', "/")
+    } else {
+        raw.into_owned()
+    };
+    let escaped = normalized
+        .replace('%', "%25")
+        .replace('?', "%3f")
+        .replace('#', "%23");
+    if cfg!(windows) && !escaped.starts_with('/') {
+        format!("file:///{escaped}?immutable=1")
+    } else {
+        format!("file:{escaped}?immutable=1")
+    }
+}
+
 fn inspect_database(version: &str, database_path: &Path) -> std::result::Result<(), String> {
     let inspect_err = || "Could not inspect the server database before updating.".to_owned();
-    let conn = rusqlite::Connection::open_with_flags(
-        database_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
+    let resolved = crate::service_launcher::resolve_database_target_path(database_path)
+        .map_err(|_| inspect_err())?;
+    let wal_exists =
+        std::path::PathBuf::from(format!("{}-wal", resolved.to_string_lossy())).exists();
+    let base_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = if !wal_exists && base_flags.contains(OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        rusqlite::Connection::open_with_flags(
+            sqlite_immutable_uri(&resolved),
+            base_flags | OpenFlags::SQLITE_OPEN_URI,
+        )
+    } else {
+        rusqlite::Connection::open_with_flags(&resolved, base_flags)
+    }
     .map_err(|_| inspect_err())?;
     let _ = conn.busy_timeout(Duration::from_secs(5));
     let _ = conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_VDBE_OP, 1_000_000);

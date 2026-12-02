@@ -426,8 +426,11 @@ async fn launcher_supervisor_commits_trial_rejects_downgrades_rolls_back_failed_
         r#"
 import json, os, socket, sys, time
 ctx = json.loads(os.environ["T3_SERVICE_LAUNCHER_CONTEXT"])
-sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-sock.connect(os.environ["T3_SERVICE_LAUNCHER_SOCKET"])
+if "NODE_CHANNEL_FD" in os.environ:
+    sock = socket.socket(fileno=int(os.environ["NODE_CHANNEL_FD"]))
+else:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.connect(os.environ["T3_SERVICE_LAUNCHER_SOCKET"])
 f = sock.makefile("rwb", buffering=0)
 def send(obj):
     f.write((json.dumps(obj) + "\n").encode())
@@ -471,8 +474,11 @@ while True:
         r#"
 import json, os, socket, sqlite3, sys
 ctx = json.loads(os.environ["T3_SERVICE_LAUNCHER_CONTEXT"])
-sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-sock.connect(os.environ["T3_SERVICE_LAUNCHER_SOCKET"])
+if "NODE_CHANNEL_FD" in os.environ:
+    sock = socket.socket(fileno=int(os.environ["NODE_CHANNEL_FD"]))
+else:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.connect(os.environ["T3_SERVICE_LAUNCHER_SOCKET"])
 f = sock.makefile("rwb", buffering=0)
 def send(obj):
     f.write((json.dumps(obj) + "\n").encode())

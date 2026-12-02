@@ -5,12 +5,78 @@ use crate::{
 use std::{
     fs,
     io::Write,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 pub const DEFAULT_BACKUP_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
 const RESTORE_MARKER: &str = ".restore-pending";
 const DB_SUFFIXES: [&str; 3] = ["", "-wal", "-shm"];
+
+fn resolve_deepest_existing_ancestor(path: &Path) -> Result<PathBuf> {
+    let mut missing = Vec::new();
+    let mut cursor = path;
+    loop {
+        match fs::symlink_metadata(cursor) {
+            Ok(_) => {
+                let mut base = dunce::canonicalize(cursor).map_err(|_| Error::Io)?;
+                for part in missing.into_iter().rev() {
+                    base.push(part);
+                }
+                return Ok(base);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = cursor.file_name() else {
+                    return Ok(cursor.to_path_buf());
+                };
+                missing.push(name.to_os_string());
+                cursor = cursor.parent().ok_or(Error::Invalid)?;
+            }
+            Err(_) => return Err(Error::Io),
+        }
+    }
+}
+
+pub fn validate_managed_database_path(base_dir: &Path, db_path: &Path) -> Result<()> {
+    if !db_path.is_absolute()
+        || db_path.file_name().is_none()
+        || db_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err(Error::Refused("database path is invalid"));
+    }
+    let parent = db_path.parent().ok_or(Error::Invalid)?;
+    let userdata = base_dir.join("userdata");
+    let real_userdata = resolve_deepest_existing_ancestor(&userdata)?;
+    let real_parent = resolve_deepest_existing_ancestor(parent)?;
+    if !real_parent.starts_with(&real_userdata) {
+        return Err(Error::Refused("database path is outside service userdata"));
+    }
+    Ok(())
+}
+
+pub fn resolve_database_target_path(db_path: &Path) -> Result<PathBuf> {
+    let mut current = db_path.to_path_buf();
+    for _ in 0..40 {
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link = fs::read_link(&current).map_err(|_| Error::Io)?;
+                current = if link.is_absolute() {
+                    link
+                } else {
+                    let parent = current.parent().ok_or(Error::Invalid)?;
+                    resolve_deepest_existing_ancestor(parent)?.join(link)
+                };
+            }
+            Ok(_) => return dunce::canonicalize(&current).map_err(|_| Error::Io),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(current),
+            Err(_) => return Err(Error::Io),
+        }
+    }
+    Err(Error::Refused(
+        "too many symbolic links resolving database path",
+    ))
+}
 
 pub fn is_valid_backup_id(id: &str) -> bool {
     !id.is_empty()
@@ -56,6 +122,7 @@ pub fn database_backup_blocker(
     free_bytes_override: Option<u64>,
     expected_uid: u32,
 ) -> Result<Option<String>> {
+    validate_managed_database_path(base_dir, db_path)?;
     let runtime_dir = base_dir.join("runtime");
     ensure_private_directory(&runtime_dir, expected_uid).map_err(|_| Error::Io)?;
     let root = runtime_dir.join("db-backup");
@@ -73,8 +140,9 @@ pub fn database_backup_blocker(
         }
     }
 
+    let resolved_db = resolve_database_target_path(db_path)?;
     let mut needed = 0u64;
-    let db_str = db_path.to_string_lossy();
+    let db_str = resolved_db.to_string_lossy();
     for suffix in DB_SUFFIXES {
         let candidate = PathBuf::from(format!("{db_str}{suffix}"));
         match fs::metadata(&candidate) {
@@ -148,8 +216,14 @@ pub fn restore_database_backup(
     if !db_path.is_absolute() {
         return Err(Error::Invalid);
     }
+    validate_managed_database_path(base_dir, db_path)?;
     let root = base_dir.join("runtime/db-backup");
     let backup = database_backup_dir(base_dir, update_id)?;
+    match fs::symlink_metadata(&backup) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(Error::Io),
+        Ok(_) => {}
+    }
     if !direct_backup_child(&root, &backup)? {
         return Err(Error::Refused("database backup is missing"));
     }
@@ -178,17 +252,11 @@ pub fn restore_database_backup(
         f.sync_all().map_err(|_| Error::Io)?;
     }
 
-    let resolved_db = match fs::symlink_metadata(db_path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            dunce::canonicalize(db_path).map_err(|_| Error::Io)?
-        }
-        Ok(_) => db_path.to_path_buf(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => db_path.to_path_buf(),
-        Err(_) => return Err(Error::Io),
-    };
+    let resolved_db = resolve_database_target_path(db_path)?;
     let target_parent = resolved_db.parent().ok_or(Error::Invalid)?;
     ensure_private_directory(target_parent, expected_uid).map_err(|_| Error::Io)?;
     let resolved_str = resolved_db.to_string_lossy().into_owned();
+    let raw_db_str = db_path.to_string_lossy().into_owned();
     let base_name = resolved_db
         .file_name()
         .ok_or(Error::Invalid)?
@@ -197,12 +265,13 @@ pub fn restore_database_backup(
     let nonce = uuid::Uuid::new_v4();
 
     let mut staged_pairs = Vec::new();
+    let mut absent_dsts = Vec::new();
     for suffix in DB_SUFFIXES {
         let src = backup.join(format!("database{suffix}"));
         let dst = PathBuf::from(format!("{resolved_str}{suffix}"));
         if !src.try_exists().map_err(|_| Error::Io)? {
-            if !suffix.is_empty() && dst.try_exists().map_err(|_| Error::Io)? {
-                fs::remove_file(&dst).map_err(|_| Error::Io)?;
+            if !suffix.is_empty() {
+                absent_dsts.push(dst);
             }
             continue;
         }
@@ -246,10 +315,24 @@ pub fn restore_database_backup(
             return Err(Error::Io);
         }
     }
+    for dst in absent_dsts {
+        if dst.try_exists().map_err(|_| Error::Io)? {
+            fs::remove_file(&dst).map_err(|_| Error::Io)?;
+        }
+    }
+    if resolved_db != db_path {
+        for suffix in ["-wal", "-shm"] {
+            let link_sidecar = PathBuf::from(format!("{raw_db_str}{suffix}"));
+            if link_sidecar.try_exists().unwrap_or(false) {
+                let _ = fs::remove_file(&link_sidecar);
+            }
+        }
+    }
     #[cfg(unix)]
     if let Ok(dir_file) = fs::File::open(target_parent) {
         let _ = dir_file.sync_all();
     }
-    discard_database_backup(base_dir, update_id)?;
+    let _ = fs::remove_file(&marker);
+    let _ = discard_database_backup(base_dir, update_id);
     Ok(())
 }

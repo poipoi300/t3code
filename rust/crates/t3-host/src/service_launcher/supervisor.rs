@@ -4,15 +4,16 @@ use crate::{
         current_euid, ensure_private_directory, verify_owned_directory, verify_runtime_executable,
     },
     service_launcher::{
-        BackupCopy, CURRENT_LAUNCHER_PROTOCOL, DEFAULT_BACKUP_HEADROOM_BYTES, IpcServer,
-        NativeBackupCopy, SERVICE_LAUNCHER_CONTEXT_ENV, SERVICE_LAUNCHER_SOCKET_ENV,
-        ServiceChildRole, ServiceLauncherChildMessage, ServiceLauncherContext,
-        ServiceLauncherParentMessage, ServiceState, ServiceUpdate, TrialHost,
-        acquire_service_selection_lock, compare_exact_service_versions, database_backup_blocker,
-        decode_child_message, discard_database_backup, has_restore_marker,
+        BackupCopy, CURRENT_LAUNCHER_PROTOCOL, DEFAULT_BACKUP_HEADROOM_BYTES, NODE_CHANNEL_FD_ENV,
+        NODE_CHANNEL_SERIALIZATION_MODE_ENV, NativeBackupCopy, SERVICE_LAUNCHER_CONTEXT_ENV,
+        SERVICE_LAUNCHER_SOCKET_ENV, ServiceChildRole, ServiceLauncherChildMessage,
+        ServiceLauncherContext, ServiceLauncherParentMessage, ServiceState, ServiceUpdate,
+        TrialHost, acquire_service_selection_lock, compare_exact_service_versions,
+        database_backup_blocker, decode_child_message, discard_database_backup, has_restore_marker,
         is_exact_service_version, prepare_and_start_trial, read_bounded_frame,
         read_service_environment, read_service_state, repoint_service_unit,
-        restore_database_backup, write_json_frame, write_service_state,
+        restore_database_backup, validate_managed_database_path, write_json_frame,
+        write_service_state,
     },
 };
 use std::{
@@ -97,8 +98,39 @@ struct LauncherLog {
 impl LauncherLog {
     fn open(path: Option<PathBuf>, expected_uid: u32) -> Self {
         let logger = Self { path, expected_uid };
+        logger.tighten_existing_permissions();
         logger.rotate_if_needed();
         logger
+    }
+
+    fn tighten_existing_permissions(&self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+            let Some(path) = &self.path else {
+                return;
+            };
+            let Some(parent) = path.parent() else {
+                return;
+            };
+            if ensure_private_directory(parent, self.expected_uid).is_err() {
+                return;
+            }
+            let Ok(file) = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)
+            else {
+                return;
+            };
+            if let Ok(meta) = file.metadata()
+                && meta.is_file()
+                && meta.uid() == self.expected_uid
+                && meta.permissions().mode() & 0o777 != 0o600
+            {
+                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            }
+        }
     }
 
     fn rotate_if_needed(&self) {
@@ -289,7 +321,7 @@ async fn repoint_unit_if_configured(options: &LauncherOptions, version: &str, lo
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if meta.uid() != options.expected_uid || meta.permissions().mode() & 0o002 != 0 {
+        if meta.uid() != options.expected_uid || meta.permissions().mode() & 0o022 != 0 {
             log.warn("service-unit-unsafe-permissions", &[]);
             return;
         }
@@ -355,14 +387,10 @@ async fn terminate_child(
     if tokio::time::timeout(half_grace, child.wait()).await.is_ok() {
         return;
     }
-    if let Some(pid) = child.id() {
-        let _ = tokio::process::Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
+    if let Some(raw_pid) = child.id().and_then(|id| i32::try_from(id).ok())
+        && let Some(pid) = rustix::process::Pid::from_raw(raw_pid)
+    {
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
     }
     if tokio::time::timeout(grace.saturating_sub(half_grace), child.wait())
         .await
@@ -412,23 +440,29 @@ impl Launcher {
         let mut step = match state.update.clone() {
             Some(ServiceUpdate::Pending {
                 id,
-                from_version,
                 target_version,
+                db_path,
                 ..
             }) => {
-                if has_restore_marker(&options.base_dir, &id).unwrap_or(false) {
-                    let _lock = acquire_service_selection_lock(&state_path)
-                        .await
-                        .map_err(|_| "Could not acquire service selection lock.".to_owned())?;
-                    state.update = Some(ServiceUpdate::Failed {
-                        id: id.clone(),
-                        from_version,
-                        target_version,
-                        reason: Some("rollback-interrupted".into()),
-                    });
-                    write_service_state(&state_path, &state)
-                        .map_err(|_| "Could not persist failed recovery state.".to_owned())?;
-                    log.warn("recovery-rollback-interrupted", &[("updateId", &id)]);
+                validate_managed_database_path(&options.base_dir, Path::new(&db_path)).map_err(
+                    |_| {
+                        "Refusing to start service launcher: database path is outside service userdata."
+                            .to_owned()
+                    },
+                )?;
+                let restore_pending = has_restore_marker(&options.base_dir, &id)
+                    .map_err(|_| "Could not inspect database restore marker.".to_owned())?;
+                if restore_pending {
+                    Self::return_to_previous(
+                        &options,
+                        &state_path,
+                        &mut state,
+                        false,
+                        "rollback-interrupted",
+                        "recovery-rollback-interrupted",
+                        &log,
+                    )
+                    .await?;
                     NextStep::RunActive
                 } else if verify_installed_runtime(
                     &options.base_dir,
@@ -437,19 +471,16 @@ impl Launcher {
                 )
                 .is_err()
                 {
-                    let _lock = acquire_service_selection_lock(&state_path)
-                        .await
-                        .map_err(|_| "Could not acquire service selection lock.".to_owned())?;
-                    let _ = discard_database_backup(&options.base_dir, &id);
-                    state.update = Some(ServiceUpdate::Failed {
-                        id: id.clone(),
-                        from_version,
-                        target_version,
-                        reason: Some("target-runtime-missing".into()),
-                    });
-                    write_service_state(&state_path, &state)
-                        .map_err(|_| "Could not persist failed recovery state.".to_owned())?;
-                    log.warn("recovery-target-missing", &[("updateId", &id)]);
+                    Self::return_to_previous(
+                        &options,
+                        &state_path,
+                        &mut state,
+                        false,
+                        "target-runtime-missing",
+                        "recovery-target-missing",
+                        &log,
+                    )
+                    .await?;
                     NextStep::RunActive
                 } else {
                     NextStep::RunTrial
@@ -461,6 +492,7 @@ impl Launcher {
                     | ServiceUpdate::RolledBack { id, .. }
                     | ServiceUpdate::Failed { id, .. },
                 ) = &other
+                    && !has_restore_marker(&options.base_dir, id).unwrap_or(true)
                 {
                     let _ = discard_database_backup(&options.base_dir, id);
                 }
@@ -566,8 +598,24 @@ impl Launcher {
         };
         let entry =
             verify_installed_runtime(&options.base_dir, &child_version, options.expected_uid)?;
-        let ipc = IpcServer::bind(&options.base_dir, options.expected_uid)
-            .map_err(|e| e.safe_reason().to_owned())?;
+        let (parent_std, child_std) = std::os::unix::net::UnixStream::pair()
+            .map_err(|_| "IPC transport failed.".to_owned())?;
+        parent_std
+            .set_nonblocking(true)
+            .map_err(|_| "IPC transport failed.".to_owned())?;
+        let parent_stream = tokio::net::UnixStream::from_std(parent_std)
+            .map_err(|_| "IPC transport failed.".to_owned())?;
+        let child_fd: std::os::fd::OwnedFd = child_std.into();
+        let child_fd = if std::os::fd::AsRawFd::as_raw_fd(&child_fd) < 3 {
+            rustix::io::fcntl_dupfd_cloexec(&child_fd, 3)
+                .map_err(|_| "IPC transport failed.".to_owned())?
+        } else {
+            child_fd
+        };
+        rustix::io::fcntl_setfd(&child_fd, rustix::io::FdFlags::empty())
+            .map_err(|_| "IPC transport failed.".to_owned())?;
+        let raw_child_fd = std::os::fd::AsRawFd::as_raw_fd(&child_fd);
+
         let unit_label = options
             .service_unit
             .as_ref()
@@ -587,8 +635,9 @@ impl Launcher {
 
         let mut env = read_service_environment(&options.base_dir, &options.inherited_env)
             .map_err(|_| "Could not read service.env.".to_owned())?;
-        env.remove("NODE_CHANNEL_FD");
-        env.remove("NODE_CHANNEL_SERIALIZATION_MODE");
+        env.remove(SERVICE_LAUNCHER_SOCKET_ENV);
+        env.insert(NODE_CHANNEL_FD_ENV.into(), raw_child_fd.to_string());
+        env.insert(NODE_CHANNEL_SERIALIZATION_MODE_ENV.into(), "json".into());
         env.insert(
             "T3CODE_HOME".into(),
             options.base_dir.to_string_lossy().into_owned(),
@@ -596,10 +645,6 @@ impl Launcher {
         if let Some(unit) = unit_label {
             env.insert("T3_BOOT_SERVICE_UNIT".into(), unit);
         }
-        env.insert(
-            SERVICE_LAUNCHER_SOCKET_ENV.into(),
-            ipc.socket_path().to_string_lossy().into_owned(),
-        );
         env.insert(SERVICE_LAUNCHER_CONTEXT_ENV.into(), context_json);
 
         let work_dir = env
@@ -618,9 +663,9 @@ impl Launcher {
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
-        let mut child = command
-            .spawn()
-            .map_err(|_| format!("Could not start t3@{child_version}."))?;
+        let spawn_result = command.spawn();
+        drop(child_fd);
+        let mut child = spawn_result.map_err(|_| format!("Could not start t3@{child_version}."))?;
 
         let role_str = match role {
             ServiceChildRole::Active => "active",
@@ -631,9 +676,10 @@ impl Launcher {
             &[("version", &child_version), ("role", role_str)],
         );
 
-        let mut reader: Option<BufReader<tokio::net::unix::OwnedReadHalf>> = None;
-        let mut writer: Option<tokio::net::unix::OwnedWriteHalf> = None;
-        let mut accepting = true;
+        let (read_half, write_half) = parent_stream.into_split();
+        let mut reader: Option<BufReader<tokio::net::unix::OwnedReadHalf>> =
+            Some(BufReader::new(read_half));
+        let mut writer: Option<tokio::net::unix::OwnedWriteHalf> = Some(write_half);
         let mut handoff_deadline: Option<tokio::time::Instant> = None;
         let mut trial_deadline = (role == ServiceChildRole::Trial)
             .then(|| tokio::time::Instant::now() + options.prepared_timeout);
@@ -649,13 +695,6 @@ impl Launcher {
                 match trial_deadline {
                     Some(at) => tokio::time::sleep_until(at).await,
                     None => std::future::pending::<()>().await,
-                }
-            };
-            let accept_next = async {
-                if accepting {
-                    Some(ipc.accept_verified().await)
-                } else {
-                    std::future::pending().await
                 }
             };
             let read_next = async {
@@ -686,19 +725,6 @@ impl Launcher {
                         log,
                     ).await?;
                     return Ok(NextStep::RunActive);
-                }
-                Some(accepted) = accept_next => {
-                    match accepted {
-                        Ok(stream) => {
-                            let (r, w) = stream.into_split();
-                            reader = Some(BufReader::new(r));
-                            writer = Some(w);
-                            accepting = false;
-                        }
-                        Err(err) => {
-                            log.warn("ipc-accept-rejected", &[("reason", err.safe_reason())]);
-                        }
-                    }
                 }
                 frame = read_next => {
                     match frame {
@@ -901,6 +927,11 @@ impl Launcher {
         if !db.is_absolute() {
             return reject("The requested database path is not absolute.");
         }
+        if validate_managed_database_path(&options.base_dir, db).is_err() {
+            return reject(
+                "The requested database path must reside inside the service data directory.",
+            );
+        }
         if let Err(reason) =
             verify_installed_runtime(&options.base_dir, target_version, options.expected_uid)
         {
@@ -952,11 +983,13 @@ impl Launcher {
     }
 
     #[cfg(unix)]
-    async fn rollback_trial(
+    async fn return_to_previous(
         options: &LauncherOptions,
         state_path: &Path,
         state: &mut ServiceState,
+        rolled_back: bool,
         reason: &str,
+        log_event: &'static str,
         log: &LauncherLog,
     ) -> std::result::Result<(), String> {
         let Some(ServiceUpdate::Pending {
@@ -968,41 +1001,63 @@ impl Launcher {
         else {
             return Ok(());
         };
-        let restored = restore_database_backup(
+        if restore_database_backup(
             &options.base_dir,
             &id,
             Path::new(&db_path),
             options.expected_uid,
-        );
+        )
+        .is_err()
+        {
+            log.warn("trial-rollback-failed", &[("updateId", &id)]);
+            return Err("Database rollback failed; keeping pending update for retry.".into());
+        }
         let _lock = acquire_service_selection_lock(state_path)
             .await
             .map_err(|_| "Could not acquire service selection lock.".to_owned())?;
         state.protocol = CURRENT_LAUNCHER_PROTOCOL as u8;
         state.active_version = from_version.clone();
-        if restored.is_err() {
-            state.update = Some(ServiceUpdate::Failed {
+        state.update = Some(if rolled_back {
+            ServiceUpdate::RolledBack {
                 id: id.clone(),
                 from_version,
                 target_version,
-                reason: Some("rollback-failed".into()),
-            });
-            let _ = write_service_state(state_path, state);
-            log.warn("trial-rollback-failed", &[("updateId", &id)]);
-            return Err("Database rollback failed after trial failure.".into());
-        }
-        state.update = Some(ServiceUpdate::RolledBack {
-            id: id.clone(),
-            from_version,
-            target_version,
-            reason: Some(reason.to_owned()),
+                reason: Some(reason.to_owned()),
+            }
+        } else {
+            ServiceUpdate::Failed {
+                id: id.clone(),
+                from_version,
+                target_version,
+                reason: Some(reason.to_owned()),
+            }
         });
         write_service_state(state_path, state)
-            .map_err(|_| "Could not persist rolled-back service state.".to_owned())?;
-        log.warn(
-            "trial-rolled-back",
-            &[("updateId", &id), ("reason", reason)],
-        );
+            .map_err(|_| "Could not persist recovery service state.".to_owned())?;
+        let _ = discard_database_backup(&options.base_dir, &id);
+        repoint_unit_if_configured(options, &state.active_version, log).await;
+        log.warn(log_event, &[("updateId", &id), ("reason", reason)]);
         Ok(())
+    }
+
+    #[cfg(unix)]
+    async fn rollback_trial(
+        options: &LauncherOptions,
+        state_path: &Path,
+        state: &mut ServiceState,
+        reason: &str,
+        log: &LauncherLog,
+    ) -> std::result::Result<(), String> {
+        Self::return_to_previous(
+            options,
+            state_path,
+            state,
+            true,
+            reason,
+            "trial-rolled-back",
+            log,
+        )
+        .await
     }
 
     #[cfg(unix)]

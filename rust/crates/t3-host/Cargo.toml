@@ -58,7 +58,7 @@ unsafe_code = "deny"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 junction = "2"

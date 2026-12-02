@@ -127,7 +127,17 @@ pub fn parse_checksums(text: &str) -> std::collections::BTreeMap<String, String>
         if rest.len() == after_hash.len() {
             continue;
         }
-        let candidate = rest.strip_prefix('*').unwrap_or(rest);
+        let candidate = match rest.strip_prefix('*') {
+            Some(after_star)
+                if after_star
+                    .chars()
+                    .next()
+                    .is_some_and(|c| !is_js_whitespace(c)) =>
+            {
+                after_star
+            }
+            _ => rest,
+        };
         if !candidate
             .chars()
             .next()
@@ -149,9 +159,15 @@ struct ExecutableIdentity {
     #[cfg(unix)]
     ino: u64,
     #[cfg(unix)]
+    nlink: u64,
+    #[cfg(unix)]
     mtime_sec: i64,
     #[cfg(unix)]
     mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
 }
 
 pub fn ensure_private_directory(path: &Path, expected_uid: u32) -> UpdateResult<()> {
@@ -196,8 +212,10 @@ pub fn verify_owned_directory(path: &Path, expected_uid: u32) -> UpdateResult<()
                 "Pinned runtime directory is owned by another user.",
             ));
         }
-        if metadata.permissions().mode() & 0o002 != 0 {
-            return Err(update_error("Pinned runtime directory is world-writable."));
+        if metadata.permissions().mode() & 0o022 != 0 {
+            return Err(update_error(
+                "Pinned runtime directory is group- or world-writable.",
+            ));
         }
     }
     #[cfg(not(unix))]
@@ -248,8 +266,20 @@ fn open_verified_executable(
             ));
         }
         let mode = metadata.permissions().mode();
-        if mode & 0o002 != 0 {
-            return Err(update_error("Pinned runtime executable is world-writable."));
+        if mode & 0o022 != 0 {
+            return Err(update_error(
+                "Pinned runtime executable is group- or world-writable.",
+            ));
+        }
+        if mode & 0o6000 != 0 {
+            return Err(update_error(
+                "Pinned runtime executable has setuid or setgid bits set.",
+            ));
+        }
+        if metadata.nlink() != 1 {
+            return Err(update_error(
+                "Pinned runtime executable has multiple hard links.",
+            ));
         }
         if require_exec_bit && mode & 0o111 == 0 {
             return Err(update_error("Pinned runtime executable is not executable."));
@@ -260,8 +290,11 @@ fn open_verified_executable(
                 len: metadata.len(),
                 dev: metadata.dev(),
                 ino: metadata.ino(),
+                nlink: metadata.nlink(),
                 mtime_sec: metadata.mtime(),
                 mtime_nsec: metadata.mtime_nsec(),
+                ctime_sec: metadata.ctime(),
+                ctime_nsec: metadata.ctime_nsec(),
             },
         ))
     }
@@ -414,9 +447,7 @@ impl PinnedRuntimeInstaller {
             self.validate(&entry, entry_name, &root, &request).await?;
             return Ok(entry);
         }
-        let staging = tempfile::Builder::new()
-            .prefix(".staging-")
-            .tempdir_in(&root)
+        let staging = private_tempdir_in(".staging-", &root)
             .map_err(|_| update_error("Could not prepare the pinned runtime directory."))?;
         verify_owned_directory(staging.path(), self.expected_uid)?;
         let archive = self
@@ -516,14 +547,12 @@ impl PinnedRuntimeInstaller {
         let require_exec = !self.platform_key.starts_with("win32-");
         let (mut verified_file, before_identity) =
             open_verified_executable(entry, self.expected_uid, require_exec)?;
-        let exec_dir = tempfile::Builder::new()
-            .prefix(".preflight-")
-            .tempdir_in(root)
+        let exec_dir = private_tempdir_in(".preflight-", root)
             .map_err(|_| update_error("Could not prepare the staged service preflight."))?;
         verify_owned_directory(exec_dir.path(), self.expected_uid)?;
         let stage_exec = exec_dir.path().join(".stage");
         let exec_path = exec_dir.path().join(entry_name);
-        {
+        let before_digest = {
             let mut open = fs::OpenOptions::new();
             open.write(true).create_new(true);
             #[cfg(unix)]
@@ -534,11 +563,23 @@ impl PinnedRuntimeInstaller {
             let mut out = open
                 .open(&stage_exec)
                 .map_err(|_| update_error("Could not prepare the staged service preflight."))?;
-            std::io::copy(&mut verified_file, &mut out)
-                .map_err(|_| update_error("Could not prepare the staged service preflight."))?;
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = verified_file
+                    .read(&mut buf)
+                    .map_err(|_| update_error("Could not prepare the staged service preflight."))?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                out.write_all(&buf[..n])
+                    .map_err(|_| update_error("Could not prepare the staged service preflight."))?;
+            }
             out.sync_all()
                 .map_err(|_| update_error("Could not prepare the staged service preflight."))?;
-        }
+            hasher.finalize()
+        };
         drop(verified_file);
         fs::rename(&stage_exec, &exec_path)
             .map_err(|_| update_error("Could not prepare the staged service preflight."))?;
@@ -593,14 +634,33 @@ impl PinnedRuntimeInstaller {
                 "The staged service preflight protocol does not match.",
             ));
         }
-        let (_, after_identity) = open_verified_executable(entry, self.expected_uid, require_exec)?;
+        let (mut after_file, after_identity) =
+            open_verified_executable(entry, self.expected_uid, require_exec)?;
         if after_identity != before_identity {
+            return Err(update_error(
+                "Pinned runtime executable changed during verification.",
+            ));
+        }
+        let mut after_hasher = Sha256::new();
+        std::io::copy(&mut after_file, &mut after_hasher)
+            .map_err(|_| update_error("Could not inspect the staged service runtime."))?;
+        if after_hasher.finalize() != before_digest {
             return Err(update_error(
                 "Pinned runtime executable changed during verification.",
             ));
         }
         Ok(())
     }
+}
+fn private_tempdir_in(prefix: &str, root: &Path) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir_in(root)
 }
 fn unpublished(request: &RuntimeRequest) -> ServerError {
     update_error(if let Some(organization) = &request.mirror_organization {
