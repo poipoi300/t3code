@@ -337,9 +337,8 @@ fn available_disk_bytes(target: &Path) -> Option<u64> {
         .map(|(_, avail)| avail)
 }
 
-/// A read-only check: `root` is a directory (not a link) owned by `expected_uid` that no group
-/// or other user can write to. Unlike `verify_owned_directory` it never repairs the mode: a
-/// group member who could write the root may have planted entries that are still theirs.
+/// Requires a real directory. On Unix the root must belong to `expected_uid`, with group and
+/// other write bits clear. Repairing the mode would leave entries planted by earlier writers.
 fn is_private_backup_root(root: &Path, expected_uid: u32) -> bool {
     #[cfg(unix)]
     {
@@ -357,14 +356,19 @@ fn is_private_backup_root(root: &Path, expected_uid: u32) -> bool {
     }
     #[cfg(not(unix))]
     {
-        let _ = (root, expected_uid);
-        false
+        let _ = expected_uid;
+        is_backup_directory(root)
     }
+}
+
+#[cfg(any(not(unix), test))]
+fn is_backup_directory(root: &Path) -> bool {
+    fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_dir())
 }
 
 /// Startup sweep: deletes the `<id>.partial` and `<id>.discarding` directories (and the
 /// `<id>.staging` ones of the TypeScript launcher) that a crash left in the backup root. Neither is ever read, so removing them loses nothing. Does nothing
-/// unless the backup root is a directory owned by `expected_uid` that nobody else can write to.
+/// unless the backup root passes the platform directory check.
 pub fn sweep_backup_leftovers(base_dir: &Path, expected_uid: u32) {
     let root = backup_root(base_dir);
     if !is_private_backup_root(&root, expected_uid) {
@@ -612,4 +616,28 @@ pub fn restore_database_backup_with_uids(
         sync_directory(link_parent)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod backup_directory_tests {
+    use super::*;
+
+    #[test]
+    fn portable_backup_root_requires_a_real_directory() {
+        let temp = tempfile::tempdir().expect("backup root fixture");
+        assert!(is_backup_directory(temp.path()));
+
+        let file = temp.path().join("file");
+        fs::write(&file, "").expect("regular file fixture");
+        assert!(!is_backup_directory(&file));
+        assert!(!is_backup_directory(&temp.path().join("missing")));
+
+        #[cfg(unix)]
+        {
+            let symlink = temp.path().join("link");
+            std::os::unix::fs::symlink(temp.path(), &symlink).expect("directory symlink fixture");
+            assert!(symlink.is_dir(), "the link resolves to a directory");
+            assert!(!is_backup_directory(&symlink));
+        }
+    }
 }
