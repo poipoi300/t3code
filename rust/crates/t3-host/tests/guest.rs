@@ -505,3 +505,54 @@ async fn uploads_enforce_limits_and_roll_back_real_files_on_later_copy_or_dispat
         Err(Error::Guest(GuestFailure::TooLarge))
     ));
 }
+
+/// A staged file is the file itself: a link to something else, a second name for a file, or
+/// anything but a regular file is refused before a byte of it is read or stored.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_upload_that_is_not_a_regular_file_of_its_own_is_refused_before_it_is_stored() {
+    let f = fixture().await;
+    let dest = tempfile::tempdir().unwrap();
+    let files = Files {
+        dir: dest.path().into(),
+        count: AtomicUsize::new(0),
+        fail_after: usize::MAX,
+    };
+    let real = f._dir.path().join("real");
+    fs::write(&real, b"hello").unwrap();
+    let symlink = f._dir.path().join("symlink");
+    std::os::unix::fs::symlink(&real, &symlink).unwrap();
+    // A file with a second name of its own: the link is the one thing wrong with it.
+    let linked = f._dir.path().join("linked");
+    fs::write(&linked, b"hello").unwrap();
+    let hardlink = f._dir.path().join("hardlink");
+    fs::hard_link(&linked, &hardlink).unwrap();
+    let directory = f._dir.path().join("directory");
+    fs::create_dir(&directory).unwrap();
+    let missing = f._dir.path().join("missing");
+    for (what, path) in [
+        ("a symbolic link", &symlink),
+        ("a second name for a file", &hardlink),
+        ("a directory", &directory),
+        ("nothing", &missing),
+    ] {
+        let upload = GuestUpload {
+            name: "a.txt".into(),
+            content_type: "text/plain".into(),
+            path: path.clone(),
+        };
+        let request = GuestSubmitRequest {
+            share_id: f.host.share().id,
+            text: TrimmedString("t".into()),
+        };
+        assert!(
+            matches!(
+                f.service.submit(&f.token, request, &[upload], &files).await,
+                Err(Error::Guest(GuestFailure::Rejected))
+            ),
+            "{what}"
+        );
+    }
+    assert_eq!(files.count.load(Ordering::SeqCst), 0, "a file was stored");
+    assert!(f.host.submitted.lock().unwrap().is_empty());
+}

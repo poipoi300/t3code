@@ -236,18 +236,8 @@ impl GuestShareContent {
         let mut headers = Vec::with_capacity(uploads.len());
         let mut sizes = Vec::with_capacity(uploads.len());
         for upload in uploads {
-            let metadata = std::fs::symlink_metadata(&upload.path)
-                .map_err(|_| denied(GuestFailure::Rejected))?;
-            if !metadata.is_file() {
-                return Err(denied(GuestFailure::Rejected));
-            }
-            let mut file = File::open(&upload.path).map_err(|_| denied(GuestFailure::Rejected))?;
-            let mut header = vec![0_u8; 12];
-            let count = file
-                .read(&mut header)
-                .map_err(|_| denied(GuestFailure::Rejected))?;
-            header.truncate(count);
-            sizes.push(metadata.len());
+            let (size, header) = inspect_upload(&upload.path)?;
+            sizes.push(size);
             headers.push(header);
         }
         for (index, upload) in uploads.iter().enumerate() {
@@ -502,6 +492,28 @@ fn visible_image(
                 .first()
                 .is_some_and(|current| Arc::ptr_eq(current, reply) || shows(current))
     })
+}
+/// The size and first bytes of a staged file, read from the one handle that is checked: a regular
+/// file that is not a link and has no second name, so the bytes judged are the bytes stored.
+fn inspect_upload(path: &Path) -> GuestResult<(u64, Vec<u8>)> {
+    let refused = || denied(GuestFailure::Rejected);
+    let named = std::fs::symlink_metadata(path).map_err(|_| refused())?;
+    let mut file = File::open(path).map_err(|_| refused())?;
+    let opened = file.metadata().map_err(|_| refused())?;
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        named.dev() == opened.dev() && named.ino() == opened.ino() && opened.nlink() == 1
+    };
+    #[cfg(not(unix))]
+    let same = true;
+    if !named.is_file() || !opened.is_file() || !same {
+        return Err(refused());
+    }
+    let mut header = vec![0_u8; 12];
+    let count = file.read(&mut header).map_err(|_| refused())?;
+    header.truncate(count);
+    Ok((opened.len(), header))
 }
 struct UploadRollback<'a> {
     store: &'a dyn GuestUploadStore,
