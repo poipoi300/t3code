@@ -22,6 +22,8 @@ use t3_ui::{
 struct FixtureProps {
     writable: bool,
     one_pool: bool,
+    /// 0: no managed tools; 1: stale tools and an operator; 2: stale tools and no operate scope.
+    tools: u32,
 }
 #[component]
 fn Fixture(props: FixtureProps) -> impl IntoElement {
@@ -38,6 +40,9 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     if props.writable {
         scopes.push("settings:write");
     }
+    if props.tools == 1 {
+        scopes.push("orchestration:operate");
+    }
     server.set_permissions(&scopes);
     server.edit_config(|c|{c["settings"]["enableDeviceSupport"]=json!(true);c["settings"]["enableAgentDeviceAccess"]=json!(true);c["settings"]["simlockDeviceHostsEnabled"]=json!(true);
         c["settings"]["easDeviceHosts"]=json!([{"kind":"eas","id":"expo","label":"Expo team","accessToken":"********","maxSessionMinutes":30,"idleMinutes":10,"maxConcurrentSessions":2}]);
@@ -52,6 +57,20 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     server.register("device.simlockIdentity", CallKind::Unary);
     let state = json!({"supportsEasHosts":true,"supportsSimlockHosts":true,"supportsToolInspection":true,
         "hostStatus":"ready","hostStatuses":{},"devices":[],"sessions":[],"hosts":[],"onboardingCompleted":true,"agentAccessEnabled":true,"hubBasePath":"/api/device-hub","revision":1});
+    let mut state = state;
+    if props.tools != 0 {
+        let tool = |installed: &[&str]| json!({"requiredVersion":"2.0.0","installedVersions":installed,"runningVersion":null});
+        let tools = |installed: &[&str]| {
+            let mut next = state.clone();
+            next["supportsToolUpdate"] = json!(true);
+            next["hosts"] = json!([{"id":"local","label":"This machine","kind":"local","agentDeviceInstalled":true,"hubInstalled":true,
+                "platforms":[],"tools":{"hub":tool(installed),"agent":tool(&["2.0.0"])}}]);
+            next
+        };
+        server.register("device.list", CallKind::Unary);
+        server.reply("device.list", Ok(tools(&["2.0.0"])));
+        state = tools(&["1.0.0"]);
+    }
     server.register("subscribeDeviceState", CallKind::Stream);
     server.stream_snapshot("subscribeDeviceState", vec![state.clone()]);
     server.register("device.configure", CallKind::Unary);
@@ -110,6 +129,10 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             observed.set("Added pool and preserved existing source".into());
         }
     });
+    let listed = server.clone();
+    on_key("ctrl+shift+l", move |_| {
+        observed.set(format!("device.list {:?}", listed.calls("device.list")));
+    });
     on_key("ctrl+shift+u", move |_| {
         let calls = server.calls("device.configure");
         observed.set(
@@ -132,12 +155,16 @@ fn start(window: (f32, f32), writable: bool) -> Headless {
     start_with(window, writable, false)
 }
 fn start_with(window: (f32, f32), writable: bool, one_pool: bool) -> Headless {
+    start_tools(window, writable, one_pool, 0)
+}
+fn start_tools(window: (f32, f32), writable: bool, one_pool: bool, tools: u32) -> Headless {
     let mut config = EngineConfig {
         ui_sets: t3_ui::registries(),
         viewport: size(px(window.0), px(window.1)),
         ..EngineConfig::new(Root::new::<Fixture>(move || FixtureProps {
             writable,
             one_pool,
+            tools,
         }))
     };
     config.environment.idiom = if window == PHONE {
@@ -258,4 +285,29 @@ fn uncommitted_reference_selection_preserves_saved_expo_token() {
         app.wait_for("Saved Expo credential preserved")
             .expect("original token");
     }
+}
+
+#[test]
+fn an_operator_updates_the_stale_hub_once_and_the_row_follows_the_new_state() {
+    let mut app = start_tools(DESKTOP, true, false, 1);
+    app.wait_for("role:button[Update]")
+        .expect("hub is behind its required version");
+    app.press("role:button[Update]").expect("update the hub");
+    app.wait_for_gone("role:button[Update]", std::time::Duration::from_secs(5))
+        .expect("the answer installed the required version");
+    app.press_key("ctrl+shift+l").expect("observe");
+    app.wait_for("device.list [Object {\"updateTool\": String(\"hub\")}]")
+        .expect("exactly one update call");
+}
+
+#[test]
+fn a_watcher_cannot_send_a_tool_update() {
+    let mut app = start_tools(DESKTOP, true, false, 2);
+    app.wait_for("role:button[Update]")
+        .expect("offered by the state");
+    app.press("role:button[Update]").expect("press");
+    app.settle();
+    app.press_key("ctrl+shift+l").expect("observe");
+    app.wait_for("device.list []")
+        .expect("nothing reached the host");
 }

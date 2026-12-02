@@ -832,3 +832,157 @@ fn watching_is_all_a_read_only_connection_gets() {
         "authorization denied for subscribeDeviceState"
     );
 }
+
+fn tool(installed: &[&str]) -> Value {
+    json!({"requiredVersion":"2.0.0","installedVersions":installed,"runningVersion":null})
+}
+
+fn tools_state(update: Value, installed: &[&str]) -> DeviceServiceState {
+    let mut state = state_value();
+    state["supportsToolUpdate"] = update;
+    state["supportsToolInspection"] = json!(true);
+    state["hosts"] = json!([
+        {"id":"local","label":"This machine","kind":"local","agentDeviceInstalled":true,"hubInstalled":true,
+         "platforms":[],"tools":{"hub":tool(installed),"agent":tool(&["2.0.0"])}},
+        {"id":"mac","label":"Mac","kind":"ssh","agentDeviceInstalled":true,"hubInstalled":true,
+         "platforms":[],"tools":{"hub":tool(&[]),"agent":tool(&[])}}
+    ]);
+    serde_json::from_value(state).expect("tools state")
+}
+
+fn settings_session(fixture: &Fixture) -> crate::services::settings::devices::DeviceSession {
+    let access = fixture.panel().access().expect("device access");
+    crate::services::settings::devices::DeviceSession(
+        access
+            .binding
+            .endpoint(&fixture.runtime, Some(&fixture.key))
+            .expect("session endpoint"),
+    )
+}
+
+#[test]
+fn a_tool_update_is_offered_only_for_the_local_host_when_the_server_supports_it_and_a_version_is_missing()
+ {
+    use crate::services::settings::devices::{ToolActions, tool_actions};
+    let offered = |state: &DeviceServiceState| tool_actions(state, &DeviceUpdateTool::Hub);
+    assert_eq!(
+        offered(&tools_state(json!(true), &["1.0.0"])),
+        ToolActions {
+            update: true,
+            inspect: true
+        }
+    );
+    // The required version is installed, or the server does not advertise updates.
+    assert!(!offered(&tools_state(json!(true), &["1.0.0", "2.0.0"])).update);
+    assert!(!offered(&tools_state(json!(null), &["1.0.0"])).update);
+    assert!(!offered(&tools_state(json!(false), &["1.0.0"])).update);
+    // The SSH host's missing tools do not count: the row is the local host's.
+    assert!(
+        !tool_actions(
+            &tools_state(json!(true), &["2.0.0"]),
+            &DeviceUpdateTool::Hub
+        )
+        .update
+    );
+    // Agent device is current on this host.
+    assert!(
+        !tool_actions(
+            &tools_state(json!(true), &["1.0.0"]),
+            &DeviceUpdateTool::Agent
+        )
+        .update
+    );
+}
+
+#[test]
+fn updating_a_tool_needs_operate_access_and_a_state_that_still_offers_the_update() {
+    let mut fixture = Fixture::new(GRANTS, true);
+    let session = settings_session(&fixture);
+    let stale = tools_state(json!(true), &["2.0.0"]);
+    let result = fixture
+        .pool
+        .run_until(session.update_tool(&stale, DeviceUpdateTool::Hub));
+    assert!(
+        matches!(result, Err(ClientError::SessionChanged)),
+        "{result:?}"
+    );
+    fixture.assert_no_commands();
+
+    let current = tools_state(json!(true), &["1.0.0"]);
+    fixture.server.reply(LIST, Ok(state_value()));
+    fixture
+        .pool
+        .run_until(session.update_tool(&current, DeviceUpdateTool::Hub))
+        .expect("update");
+    assert_eq!(fixture.server.calls(LIST), [json!({"updateTool":"hub"})]);
+
+    let mut watcher = Fixture::new(&["orchestration:read", "settings:write"], true);
+    let session = settings_session(&watcher);
+    let result = watcher
+        .pool
+        .run_until(session.update_tool(&current, DeviceUpdateTool::Hub));
+    assert!(
+        matches!(result, Err(ClientError::PermissionDenied { .. })),
+        "{result:?}"
+    );
+    watcher.assert_no_commands();
+}
+
+#[test]
+fn checking_versions_only_reads_and_needs_the_server_to_offer_it() {
+    let mut fixture = Fixture::new(&["orchestration:read"], true);
+    let session = settings_session(&fixture);
+    let mut unsupported = tools_state(json!(true), &["1.0.0"]);
+    unsupported.supports_tool_inspection = None;
+    let result = fixture.pool.run_until(session.inspect_tools(&unsupported));
+    assert!(
+        matches!(result, Err(ClientError::SessionChanged)),
+        "{result:?}"
+    );
+    fixture.assert_no_commands();
+    fixture.server.reply(LIST, Ok(state_value()));
+    fixture
+        .pool
+        .run_until(session.inspect_tools(&tools_state(json!(true), &["1.0.0"])))
+        .expect("inspect");
+    assert_eq!(fixture.server.calls(LIST), [json!({"inspectOnly":true})]);
+}
+
+#[test]
+fn the_settings_page_retries_a_failed_host_only_with_operate_access_and_advertised_support() {
+    let mut fixture = Fixture::new(GRANTS, true);
+    let session = settings_session(&fixture);
+    let host = DeviceHostId::from("local");
+    let mut failed = tools_state(json!(true), &["2.0.0"]);
+    failed.hosts[0].tools = None;
+    failed.host_statuses.insert(
+        host.clone(),
+        serde_json::from_value(json!({"status":"failed"})).expect("status"),
+    );
+    // Not advertised: nothing is sent.
+    failed.supports_host_retry = None;
+    let result = fixture
+        .pool
+        .run_until(session.retry_host(&failed, host.clone()));
+    assert!(
+        matches!(result, Err(ClientError::SessionChanged)),
+        "{result:?}"
+    );
+    fixture.assert_no_commands();
+    failed.supports_host_retry = Some(Some(true));
+    fixture.server.reply(LIST, Ok(state_value()));
+    fixture
+        .pool
+        .run_until(session.retry_host(&failed, host.clone()))
+        .expect("retry");
+    assert_eq!(fixture.server.calls(LIST), [json!({"retryHostId":"local"})]);
+
+    let mut watcher = Fixture::new(&["orchestration:read", "settings:write"], true);
+    let session = settings_session(&watcher);
+    let result = watcher.pool.run_until(session.retry_host(&failed, host));
+    assert!(
+        matches!(result, Err(ClientError::PermissionDenied { .. })),
+        "{result:?}"
+    );
+    watcher.assert_no_commands();
+}

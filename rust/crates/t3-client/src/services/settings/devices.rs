@@ -16,9 +16,102 @@ use std::{
 };
 use t3_contracts::{auth::AuthEnvironmentScope, device::*, rpc::*};
 
+/// What the tool rows of the Devices page offer for one tool of the local host (`versionActions`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolActions {
+    /// The host can update the tool and the required version is not installed.
+    pub update: bool,
+    pub inspect: bool,
+}
+
+pub fn tool_actions(state: &DeviceServiceState, tool: &DeviceUpdateTool) -> ToolActions {
+    let needs_update = state
+        .hosts
+        .iter()
+        .find(|host| host.kind == DeviceHostKind::Local)
+        .and_then(|host| host.tools.as_ref()?.as_ref())
+        .map(|tools| match tool {
+            DeviceUpdateTool::Hub => &tools.hub,
+            DeviceUpdateTool::Agent => &tools.agent,
+        })
+        .is_some_and(|version| {
+            !version
+                .installed_versions
+                .contains(&version.required_version)
+        });
+    ToolActions {
+        update: state.supports_tool_update.flatten() == Some(true) && needs_update,
+        inspect: state.supports_tool_inspection.flatten() == Some(true),
+    }
+}
+
 #[derive(Clone)]
 pub struct DeviceSession(pub SessionEndpoint);
 impl DeviceSession {
+    /// Updating a managed tool changes the host, which the server answers only to
+    /// `orchestration:operate` (`requiredScopeForDeviceList`).
+    pub fn can_operate(&self) -> bool {
+        self.0
+            .grants_scope(AuthEnvironmentScope::OrchestrationOperate)
+            == Some(true)
+    }
+    /// Updates `tool` when `state` still offers it; never sends an update the page would not show.
+    pub async fn update_tool(
+        &self,
+        state: &DeviceServiceState,
+        tool: DeviceUpdateTool,
+    ) -> Result<DeviceServiceState, ClientError> {
+        if !self.can_operate() {
+            return Err(ClientError::PermissionDenied {
+                method: "device.list".into(),
+            });
+        }
+        if !tool_actions(state, &tool).update {
+            return Err(ClientError::SessionChanged);
+        }
+        self.list(DeviceListInput {
+            update_tool: Some(Some(tool)),
+            inspect_only: None,
+            retry_host_id: None,
+        })
+        .await
+    }
+    /// Starts a failed host again, when the server advertises it and the host is failed.
+    pub async fn retry_host(
+        &self,
+        state: &DeviceServiceState,
+        host: DeviceHostId,
+    ) -> Result<DeviceServiceState, ClientError> {
+        if !self.can_operate() {
+            return Err(ClientError::PermissionDenied {
+                method: "device.list".into(),
+            });
+        }
+        if !crate::preview::device::can_retry_host(state, &host) {
+            return Err(ClientError::SessionChanged);
+        }
+        self.list(DeviceListInput {
+            update_tool: None,
+            inspect_only: None,
+            retry_host_id: Some(Some(host)),
+        })
+        .await
+    }
+    /// Re-reads the installed versions without changing anything.
+    pub async fn inspect_tools(
+        &self,
+        state: &DeviceServiceState,
+    ) -> Result<DeviceServiceState, ClientError> {
+        if state.supports_tool_inspection.flatten() != Some(true) {
+            return Err(ClientError::SessionChanged);
+        }
+        self.list(DeviceListInput {
+            update_tool: None,
+            inspect_only: Some(Some(true)),
+            retry_host_id: None,
+        })
+        .await
+    }
     pub fn state(&self) -> LocalBoxStream<'static, Result<DeviceServiceState, ClientError>> {
         self.0.subscribe::<WsSubscribeDeviceStateRpc>(Empty {})
     }

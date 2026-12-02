@@ -52,13 +52,14 @@ enum Scenario {
     Restricted,
     EmptyStream,
     Mirror,
+    Refused,
 }
 
 impl Scenario {
     fn mounts_active_device(self) -> bool {
         matches!(
             self,
-            Self::CloseAfterSwitch | Self::ReadOnlyActive | Self::Mirror
+            Self::CloseAfterSwitch | Self::ReadOnlyActive | Self::Mirror | Self::Refused
         )
     }
 
@@ -121,6 +122,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         9 => Scenario::Restricted,
         10 => Scenario::EmptyStream,
         11 => Scenario::Mirror,
+        12 => Scenario::Refused,
         _ => panic!("unknown fixture"),
     };
     t3_ui::theme::install(&Default::default());
@@ -249,6 +251,14 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             host_server.hub().push_still(HubReply::Body(png(100, 200)));
             host_server.hub().push_socket(HubSocket::default());
         }
+        Scenario::Refused => {
+            host_server.stream_snapshot(STATE, vec![state(true, true, true)]);
+            for _ in 0..10 {
+                host_server
+                    .hub()
+                    .push_still(HubReply::Response(401, Vec::new()));
+            }
+        }
         Scenario::Mirror => {
             host_server.stream_snapshot(STATE, vec![state(true, true, true)]);
             let hub = host_server.hub();
@@ -364,6 +374,11 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                     host_server.hub().socket_urls().is_empty(),
                     "a read-only session opened the input socket"
                 );
+            }
+            Scenario::Refused => {
+                // The first attempt and three renewals, then the panel stops asking.
+                assert_eq!(host_server.hub().screenshot_requests(), 4);
+                assert!(host_server.hub().socket_urls().is_empty());
             }
             Scenario::Mirror => {
                 let sent = socket.sent_json();
@@ -757,5 +772,16 @@ fn a_watching_session_cannot_drive_the_mirror() {
     std::thread::sleep(std::time::Duration::from_millis(500));
     refuses_press(&mut app, "role:button[Home]");
     refuses_press(&mut app, "role:button[Back]");
+    verify(&mut app);
+}
+
+#[test]
+fn a_hub_that_keeps_refusing_tickets_is_asked_a_bounded_number_of_times() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = app(Scenario::Refused);
+    app.wait_for("Device hub access was refused. Reconnect to try again.")
+        .expect("the panel gives up");
+    app.wait_for("role:button[Reconnect]")
+        .expect("and offers a retry");
     verify(&mut app);
 }

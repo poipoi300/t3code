@@ -1,6 +1,7 @@
 //! DevicesSettingsPanel and DeviceSourcesSettings.
 mod editor;
 mod sources;
+mod versions;
 use super::shell::{
     SettingsContext, SettingsRowProps, region, settings_page_container, settings_row,
     settings_section, use_settings,
@@ -21,7 +22,7 @@ use serde_json::{Value, json};
 use std::rc::Rc;
 use t3_client::{
     services::settings::{
-        devices::{DeviceSession, HostKind, HostRow, SourceWriter, busy},
+        devices::{DeviceSession, HostKind, HostRow, SourceWriter, busy, tool_actions},
         scope::settings_scope_environment_label,
         sessions::SettingsSessions,
     },
@@ -50,6 +51,10 @@ struct Page {
     members: Stored<Vec<Live>>,
     primary: Option<Live>,
     pending: Signal<bool>,
+    /// The tool command in flight: `update-hub`, `update-agent` or `check`.
+    tool_pending: Signal<Option<&'static str>>,
+    /// The last failed update, by tool (`hub` when true).
+    tool_error: Signal<Option<(bool, String)>>,
     tasks: TaskOwner,
 }
 impl Page {
@@ -154,6 +159,8 @@ pub fn screen() -> AnyElement {
                 primary,
                 members: stored(members),
                 pending: signal(false),
+                tool_pending: signal(None),
+                tool_error: signal(None),
                 tasks: TaskOwner::here(),
             };
             view()
@@ -161,7 +168,10 @@ pub fn screen() -> AnyElement {
                 .child(settings_section(
                     "devices",
                     Text::from("Devices"),
-                    view().child(control(p, true)).child(control(p, false)),
+                    view()
+                        .child(control(p, true))
+                        .child(control(p, false))
+                        .child(versions::host_updates(p)),
                 ))
                 .child(sources::section(p))
         },
@@ -243,7 +253,7 @@ fn control(p: Page, hub: bool) -> AnyElement {
             .control(move || {
                 view()
                     .app_class(tw("flex flex-row items-center gap-2"))
-                    .child(tool_actions(p, hub))
+                    .child(tool_row(p, hub))
                     .child(switch(
                         label,
                         ControlState {
@@ -318,70 +328,81 @@ fn control(p: Page, hub: bool) -> AnyElement {
     )
     .into_element()
 }
-fn tool_actions(p: Page, hub: bool) -> AnyElement {
+fn tool_row(p: Page, hub: bool) -> AnyElement {
     let Some(primary) = p.primary else {
         return view().into_element();
     };
+    let tool = move || {
+        if hub {
+            DeviceUpdateTool::Hub
+        } else {
+            DeviceUpdateTool::Agent
+        }
+    };
+    let update_key = if hub { "update-hub" } else { "update-agent" };
     region(
         move || {
-            primary.state.get().map(|s| {
-                let tools = s
-                    .hosts
-                    .iter()
-                    .find(|h| h.kind == DeviceHostKind::Local)
-                    .and_then(|h| h.tools.as_ref()?.as_ref())
-                    .map(|t| if hub { &t.hub } else { &t.agent });
-                (
-                    s.supports_tool_inspection.flatten() == Some(true),
-                    s.supports_tool_update.flatten() == Some(true)
-                        && tools
-                            .is_some_and(|t| !t.installed_versions.contains(&t.required_version)),
-                    busy(&s),
-                )
-            })
+            primary
+                .state
+                .get()
+                .map(|s| (tool_actions(&s, &tool()), busy(&s)))
         },
         move |state| {
-            state.map(|(inspect, update, busy)| {
+            state.map(|(offered, busy)| {
                 let run = move |check: bool| {
-                    if p.pending.get_untracked() || busy {
+                    if p.pending.get_untracked() || p.tool_pending.get_untracked().is_some() || busy
+                    {
                         return;
                     }
-                    p.pending.set(true);
-                    let session = primary.session.get();
-                    let input = DeviceListInput {
-                        inspect_only: check.then_some(Some(true)),
-                        update_tool: (!check).then_some(Some(if hub {
-                            DeviceUpdateTool::Hub
-                        } else {
-                            DeviceUpdateTool::Agent
-                        })),
-                        retry_host_id: None,
+                    let Some(state) = primary.state.get_untracked() else {
+                        return;
                     };
+                    p.tool_pending
+                        .set(Some(if check { "check" } else { update_key }));
+                    p.tool_error.set(None);
+                    let session = primary.session.get();
                     p.tasks.spawn(async move {
-                        match session.list(input).await {
+                        let result = if check {
+                            session.inspect_tools(&state).await
+                        } else {
+                            session.update_tool(&state, tool()).await
+                        };
+                        match result {
                             Ok(state) => primary.state.set(Some(Rc::new(state))),
-                            Err(err) if !check => error("Update", err.to_string()),
+                            Err(err) if !check => {
+                                p.tool_error.set(Some((hub, err.to_string())));
+                            }
                             _ => {}
                         }
-                        p.pending.set(false);
+                        p.tool_pending.set(None);
                     });
                 };
+                let disabled = move || busy || p.pending.get() || p.tool_pending.get().is_some();
                 view()
                     .app_class(tw("flex flex-wrap gap-2"))
-                    .child(update.then(|| {
+                    .child(offered.update.then(|| {
                         btn(
-                            "Update",
-                            move || busy || p.pending.get(),
+                            if p.tool_pending.get() == Some(update_key) {
+                                "Updating…"
+                            } else {
+                                "Update"
+                            },
+                            disabled,
                             move || run(false),
                         )
                     }))
-                    .child(inspect.then(|| {
+                    .child(offered.inspect.then(|| {
                         btn(
-                            "Check versions",
-                            move || busy || p.pending.get(),
+                            if p.tool_pending.get() == Some("check") {
+                                "Checking…"
+                            } else {
+                                "Check versions"
+                            },
+                            disabled,
                             move || run(true),
                         )
                     }))
+                    .child(versions::versions(p, hub))
             })
         },
     )
