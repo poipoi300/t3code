@@ -506,6 +506,54 @@ fn prepared_projection() -> OrchestrationV2ThreadProjection {
     projection
 }
 
+fn discard_draft(status: &str, prompt: &str) -> t3_orchestration::error::Result<Decision> {
+    let discard = command(
+        json!({"type":"thread.delete","commandId":"discard","threadId":"thread",
+        "onlyIfUnused":true,"onlyIfUnstartedMessageId":"message:draft"}),
+    );
+    let mut draft = projection();
+    draft.runs = vec![change(
+        &run("draft", 1, status),
+        json!({"workspacePreparation":{"type":"worktree","baseRef":"main"}}),
+    )];
+    draft.messages = vec![super::command_policy_test::message(prompt)];
+    let inputs = DecisionInputs {
+        attachment_ids: vec![(ThreadId("thread".into()), vec![])],
+        ..Default::default()
+    };
+    PureDecisionEngine.decide_prepared(&context(Some(draft)).with_inputs(inputs), &discard)
+}
+
+#[test]
+fn discard_accepts_the_unstarted_draft_with_its_only_message() {
+    assert!(
+        !discard_draft("preparing", "draft")
+            .unwrap()
+            .events
+            .is_empty()
+    );
+}
+
+#[test]
+fn discard_refuses_the_wrong_message_even_when_the_run_is_unstarted() {
+    assert!(
+        discard_draft("preparing", "other")
+            .unwrap_err()
+            .to_string()
+            .contains("draft thread now has activity")
+    );
+}
+
+#[test]
+fn discard_refuses_an_already_started_run_even_if_its_only_message_matches() {
+    assert!(
+        discard_draft("running", "draft")
+            .unwrap_err()
+            .to_string()
+            .contains("draft thread now has activity")
+    );
+}
+
 #[test]
 fn preparation_failure_ends_all_execution_records_and_retry_clears_stale_results() {
     let projection = prepared_projection();
