@@ -2343,6 +2343,74 @@ fn citation_first_pencil_mouse_click_closes_the_inserted_comment() {
     app.wait_for(COMMENT_INPUT).unwrap();
 }
 
+const FIRST_PENCIL: &str = "id:citation-comment-trigger >> nth=0";
+const SECOND_PENCIL: &str = "id:citation-comment-trigger >> nth=1";
+
+fn citation_press_pencil(app: &mut Headless, selector: &str) {
+    // Keyboard activation sends Press without the outside pointer event.
+    let node = app.screen().press_target(selector).unwrap().unwrap();
+    app.engine()
+        .control()
+        .dispatch_event(node, EventKind::Press, EventPayload::None);
+    assert!(app.settle());
+}
+
+fn citation_open_first_of_two_comments() -> Headless {
+    let mut app = start_citation_fixture();
+    open_selected_comment(&mut app);
+    app.type_text(COMMENT_INPUT, "First note").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for_gone(COMMENT_INPUT, nsh_testing::WAIT).unwrap();
+    citation_selection(&mut app, Some(25), "after");
+    app.wait_for("id:assistant-selection-cite").unwrap();
+    app.press("id:assistant-selection-cite").unwrap();
+    app.wait_for(COMMENT_INPUT).unwrap();
+    app.type_text(COMMENT_INPUT, "Second note").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for_gone(COMMENT_INPUT, nsh_testing::WAIT).unwrap();
+    app.wait_for(SECOND_PENCIL).unwrap();
+    citation_press_pencil(&mut app, FIRST_PENCIL);
+    app.wait_for(COMMENT_INPUT).unwrap();
+    assert_eq!(
+        app.screen().input_text(COMMENT_INPUT).unwrap(),
+        Some("First note")
+    );
+    app
+}
+
+#[test]
+fn citation_other_pencil_layout_does_not_reanchor_open_comment() {
+    let mut app = citation_open_first_of_two_comments();
+    let node = app.screen().id(SECOND_PENCIL).unwrap();
+    let nodes = app.screen().layout_nodes();
+    let parent = nodes.iter().find(|view| view.id == node).unwrap().parent;
+    let bounds = nodes.iter().find(|view| view.id == parent).unwrap().bounds;
+    app.engine()
+        .control()
+        .dispatch_event(parent, EventKind::Layout, EventPayload::Layout(bounds));
+    assert!(app.settle());
+
+    citation_mouse_contact(&app, FIRST_PENCIL, nsh_core::TouchPhase::Start);
+    assert!(app.settle());
+    assert_eq!(
+        app.screen().input_text(COMMENT_INPUT).unwrap(),
+        Some("First note")
+    );
+    citation_mouse_contact(&app, FIRST_PENCIL, nsh_core::TouchPhase::End);
+    assert!(app.settle());
+}
+
+#[test]
+fn citation_other_pencil_switches_open_comment() {
+    let mut app = citation_open_first_of_two_comments();
+    citation_press_pencil(&mut app, SECOND_PENCIL);
+    app.wait_for(COMMENT_INPUT).unwrap();
+    assert_eq!(
+        app.screen().input_text(COMMENT_INPUT).unwrap(),
+        Some("Second note")
+    );
+}
+
 #[test]
 fn citation_pencil_press_dismisses_an_unchanged_open_editor() {
     let mut app = start_citation_fixture();
