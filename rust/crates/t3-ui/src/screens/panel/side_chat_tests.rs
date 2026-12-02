@@ -45,7 +45,7 @@ fn agent(remote: bool) -> Json {
     if remote {
         a["id"] = json!("remote-agent");
         a["childThreadId"] = Json::Null;
-        a["title"] = json!(REMOTE_AGENT);
+        a["title"] = json!(format!("Subagent: {REMOTE_AGENT}"));
         a["remoteChild"] = json!({"environmentId":"remote","threadId":"agent","label":MACHINE});
     }
     a
@@ -55,6 +55,13 @@ fn agent(remote: bool) -> Json {
 enum Scenario {
     #[default]
     Ready,
+    ActiveAgent,
+    Workflow,
+    WorkflowPhases,
+    HiddenRelations,
+    AttachmentDraft,
+    AttachmentSend,
+    ManagedPermissions,
     Delegated,
     DelayedMerge,
     ReconnectDraft,
@@ -109,6 +116,45 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
     if props.case == PendingForks {
         remote.set_shell(shell(&[("fork", "Remote fork")]));
         remote.edit_config(|c| c["environment"]["capabilities"]["sideChats"] = json!(true));
+    }
+    if matches!(props.case, Workflow | WorkflowPhases) {
+        local.register("orchestration.stopWorkflow", CallKind::Unary);
+        local.reply("orchestration.stopWorkflow", Ok(Json::Null));
+    }
+    if props.case == ManagedPermissions {
+        local.edit_config(|config| {
+            config["managedPolicy"] = json!({
+                "organization":"Acme","lockedSettings":[],
+                "limits":{"maxRuntimeMode":"approval-required"}
+            });
+        });
+    }
+    if props.case == AttachmentSend {
+        local.register("assets.createUrl", CallKind::Unary);
+        for _ in 0..2 {
+            local.reply(
+                "assets.createUrl",
+                Ok(json!({"relativeUrl":"/api/assets/photo","expiresAt":1})),
+            );
+        }
+    }
+    if props.case == AttachmentDraft {
+        let platform = local.platform().fake;
+        on_key("shift+f5", move |_| {
+            platform.push_host(Ok(t3_client::platform::HostReply::Bytes(
+                b"dropped".to_vec(),
+            )));
+        });
+        local.edit_config(|config| {
+            config["environment"]["capabilities"]["fileAttachments"] = json!({"maxUploadBytes":4096});
+            config["providers"] = json!([{
+                "instanceId":"codex","driver":"codex","enabled":true,"installed":true,"version":null,
+                "status":"ready","auth":{"status":"authenticated"},"checkedAt":"","models":[
+                    {"slug":"gpt-5.4","name":"GPT 5.4","isCustom":false,"capabilities":null},
+                    {"slug":"picked-model","name":"Picked model","isCustom":false,"capabilities":null}
+                ],"slashCommands":[],"skills":[]
+            }]);
+        });
     }
     if props.case == ReadOnly {
         local.set_permissions(&["orchestration:read"]);
@@ -177,6 +223,13 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
             rows["threads"].as_array_mut().expect("threads").push(row);
         }
     }
+    if props.case == HiddenRelations {
+        local.edit_config(|config| {
+            config["settings"]["hideTaggedThreads"] = json!(true);
+            config["settings"]["hiddenThreadTags"] = json!(["private"]);
+        });
+        rows["threads"][1]["tags"] = json!(["private"]);
+    }
     local.set_shell(rows);
     let mut detail = projection("fork", "Fork", json!([]), json!([]));
     detail["thread"]["lineage"] = fork;
@@ -191,6 +244,36 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
     run["ordinal"] = json!(1);
     run["status"] = json!("completed");
     detail["runs"] = json!([run]);
+    if matches!(props.case, ActiveAgent | Workflow | WorkflowPhases) {
+        let mut active = agent(false);
+        active["id"] = json!("active-agent");
+        active["runId"] = json!("outcome");
+        active["childThreadId"] = json!("active-child");
+        active["title"] = json!("Subagent: /root/review_agent");
+        active["status"] = json!("running");
+        active["startedAt"] = json!(NOW);
+        active["completedAt"] = Json::Null;
+        if matches!(props.case, Workflow | WorkflowPhases) {
+            active["origin"] = json!("provider_native");
+            active["driver"] = json!("claudeAgent");
+            active["workflow"] = json!({"name":"Review workflow", "phases":[], "agents":[]});
+            if props.case == WorkflowPhases {
+                let start = t3_client::time::epoch_ms(NOW).expect("fixture time");
+                active["workflow"]["phases"] = json!([
+                    {"index":0,"title":"Inspect"}, {"index":1,"title":"Summarize"}, {"index":2,"title":"Unused"}
+                ]);
+                active["workflow"]["agents"] = json!([
+                    {"index":0,"label":"Inspector","state":"running","phaseIndex":0,"childThreadId":"other","startedAt":start},
+                    {"index":1,"label":"Waiting member","state":"queued","phaseIndex":0},
+                    {"index":2,"label":"Summarizer","state":"completed","phaseIndex":1,"startedAt":start,"completedAt":start + 1000}
+                ]);
+            }
+        }
+        detail["subagents"]
+            .as_array_mut()
+            .expect("agents")
+            .push(active);
+    }
     let mut session = sample(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../fixtures/samples/OrchestrationV2ProviderSession.jsonl"
@@ -487,6 +570,27 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
     let raw_wire = local.clone();
     let title_wire = local.clone();
     let drafts = client.composer_drafts();
+    if props.case == AttachmentSend {
+        let attachments = drafts.clone();
+        on_key("shift+f4", move |_| {
+            let key = attachments.thread_draft_key(&key("local", "side"));
+            attachments
+                .update(|document| {
+                    t3_client::thread_views::composer::web_content::add_images(
+                        document,
+                        &key,
+                        &[json!({
+                            "id":"draft-picture","type":"image","name":"side-picture.png",
+                            "mimeType":"image/png","sizeBytes":68,"previewUrl":"",
+                            "uploadedAttachmentId":"stored-picture","uploadEnvironmentId":"local"
+                        })],
+                        true,
+                    );
+                    Ok(())
+                })
+                .expect("stage child image");
+        });
+    }
     let read_drafts = drafts.clone();
     let raw_history = signal(String::new());
     on_key("shift+f2", move |_| {
@@ -504,7 +608,12 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
             .expect("new edit");
     });
     on_key("f12", move |_| {
-        raw_history.set(format!("raw {}", json!(raw_wire.calls(WRITE))));
+        let calls = if props.case == Workflow {
+            raw_wire.calls("orchestration.stopWorkflow")
+        } else {
+            raw_wire.calls(WRITE)
+        };
+        raw_history.set(format!("raw {}", json!(calls)));
     });
     if props.case == CollidingIds {
         let drafts = client.composer_drafts();
@@ -530,7 +639,15 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
         let writes = local
             .calls(WRITE)
             .iter()
-            .map(|v| json!([v["type"], v["threadId"], v["text"]]))
+            .map(|v| {
+                let summary = match v["type"].as_str() {
+                    Some("subagent.stop") => &v["runId"],
+                    Some("thread.runtime-mode.set") => &v["runtimeMode"],
+                    Some("thread.model-selection.set") => &v["modelSelection"]["model"],
+                    _ => &v["text"],
+                };
+                json!([v["type"], v["threadId"], summary])
+            })
             .collect::<Vec<_>>();
         if props.case == PendingForks {
             history.set(format!(
@@ -703,6 +820,15 @@ fn start(case: Scenario) -> Headless {
             ..Default::default()
         },
         ui_sets: crate::registries(),
+        picker: (case == AttachmentDraft).then(|| std::sync::Arc::new(SideChatFilePicker) as _),
+        clock: if matches!(case, Workflow | WorkflowPhases) {
+            let started = t3_client::time::epoch_ms(NOW).expect("fixture start") as u64;
+            nsh_core::time::Clock::manual(
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(started),
+            )
+        } else {
+            nsh_core::time::Clock::system()
+        },
         ..EngineConfig::new(Root::new::<LineageFixture>(move || FixtureProps { case }))
     })
     .expect("headless");
@@ -1731,5 +1857,278 @@ fn interrupting_a_button_start_keeps_the_failure_off_the_next_thread() {
     assert!(
         !app.screen()
             .shows("Connection or selection changed. Review and try again.")
+    );
+}
+
+#[test]
+fn relationship_subagent_uses_the_display_title_and_stops_its_owning_run() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(ActiveAgent);
+    app.wait_for("Review Agent")
+        .expect("formatted subagent title");
+    app.press("role:button[Stop subagent Review Agent]")
+        .expect("stop subagent");
+    app.press_key("f6").expect("inspect writes");
+    app.wait_for(r#"writes [["subagent.stop","fork","outcome"]] · reads []"#)
+        .expect("owning run targeted");
+}
+
+#[test]
+fn relationship_workflow_can_expand_even_before_agents_appear() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(Workflow);
+    app.wait_for("Review workflow").expect("workflow name");
+    app.wait_for("text:0s").expect("initial elapsed time");
+    app.wait(std::time::Duration::from_secs(2))
+        .expect("advance manual clock");
+    app.wait_for("text:2s").expect("live elapsed time");
+    app.press("role:button[Stop workflow Review workflow]")
+        .expect("stop workflow");
+    app.press_key("f12").expect("inspect");
+    app.wait_for(r#"raw [{"threadId":"fork","subagentId":"active-agent"}]"#)
+        .expect("stop the workflow by its own ID");
+    app.press("role:button[Expand Review workflow]")
+        .expect("expand workflow");
+    app.wait_for("No agents yet").expect("empty workflow");
+    app.press("role:button[Collapse Review workflow]")
+        .expect("collapse workflow");
+    app.wait_for_gone("No agents yet", WAIT)
+        .expect("workflow collapsed");
+}
+
+#[test]
+fn relationship_hiding_applies_to_known_and_unloaded_forks_but_keeps_omitted_agents() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(HiddenRelations);
+    assert!(!app.screen().shows(SOURCE));
+    assert!(!app.screen().shows("Unloaded fork"));
+    app.press("role:button[Previous agents]").expect("expand");
+    app.wait_for("Idle child")
+        .expect("omitted agent is visible");
+}
+
+#[test]
+fn side_chat_footer_mounts_its_model_and_permission_controls() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(Ready);
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("open side chat");
+    app.wait_for(CHILD_INPUT).expect("child projection mounted");
+    app.wait_for("label:Permissions: Full access")
+        .expect("side chat permissions picker");
+    app.press("label:Permissions: Full access")
+        .expect("open permissions");
+    app.wait_for("text:Permissions")
+        .expect("permission options");
+    app.press("label:Supervised").expect("edit permissions");
+    app.wait_for("label:Permissions: Supervised")
+        .expect("draft mode reflected");
+    app.type_text(CHILD_INPUT, "use the new mode")
+        .expect("type");
+    app.press_key("enter").expect("send");
+    app.press_key("f6").expect("inspect writes");
+    app.wait_for(r#"writes [["thread.runtime-mode.set","side","approval-required"],["message.dispatch","side","use the new mode"]] · reads []"#)
+        .expect("mode and message sent to child in order");
+}
+
+#[test]
+fn side_chat_clipboard_image_uses_the_shared_strip_and_can_be_removed() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(AttachmentDraft);
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("open side chat");
+    app.wait_for(CHILD_INPUT).expect("child projection mounted");
+    let mut paste = nsh_core::PasteEvent::default();
+    paste.files.push(nsh_core::PastedFile::new(
+        "side-photo.png",
+        "image/png",
+        vec![
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 4, 0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 252, 255, 31,
+            0, 3, 3, 2, 0, 239, 154, 21, 139, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ],
+    ));
+    app.paste(CHILD_INPUT, &paste).expect("paste image");
+    app.wait_for("role:button[Preview side-photo.png]")
+        .expect("shared preview");
+    app.press("role:button[Remove side-photo.png]")
+        .expect("remove");
+    app.wait_for_gone("role:button[Preview side-photo.png]", WAIT)
+        .expect("strip cleared");
+}
+
+#[test]
+fn workflow_phases_default_open_only_while_running_and_can_open_member_threads() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(WorkflowPhases);
+    app.press("role:button[Expand Review workflow]")
+        .expect("open workflow");
+    app.wait_for("role:button[Collapse Inspect phase, running]")
+        .expect("running phase opens");
+    assert!(
+        app.screen()
+            .matches("role:button[Open Inspector chat]")
+            .expect("inspector selector")
+    );
+    assert!(
+        app.screen()
+            .accessibility_state("role:button[Open Waiting member chat]")
+            .expect("queued member")
+            .disabled
+    );
+    assert!(
+        !app.screen()
+            .matches("role:button[Open Summarizer chat]")
+            .expect("summarizer selector")
+    );
+    assert!(!app.screen().shows("Unused"));
+    app.press("role:button[Expand Summarize phase, done]")
+        .expect("open completed phase");
+    app.wait_for("role:button[Open Summarizer chat]")
+        .expect("settled member");
+    app.press("role:button[Open Inspector chat]")
+        .expect("navigate to its child");
+    app.wait_for("text:local/other")
+        .expect("member thread selected");
+    app.wait(std::time::Duration::from_secs(2))
+        .expect("advance after navigation");
+    assert!(!app.screen().shows("Review workflow"));
+}
+
+struct SideChatFilePicker;
+impl nsh_core::picker::PickerBackend for SideChatFilePicker {
+    fn pick_images(&self, _: nsh_core::picker::PickRequest) -> nsh_core::picker::PickFuture {
+        unreachable!("Attach files uses the shared file picker")
+    }
+    fn pick_files(&self, _: nsh_core::picker::FilePickRequest) -> nsh_core::picker::FilePickFuture {
+        Box::pin(std::future::ready(Ok(
+            nsh_core::picker::FilePickSelection::new(vec![nsh_core::picker::PickedFile::new(
+                "side-note.txt",
+                "text/plain",
+                nsh_core::ImageData::new(b"side".to_vec()),
+            )]),
+        )))
+    }
+}
+
+#[test]
+fn side_chat_file_picker_edits_its_own_strip_and_model_picker_writes_to_the_child() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(AttachmentDraft);
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("open side chat");
+    app.wait_for(CHILD_INPUT).expect("child projection mounted");
+    app.press("role:button[Attach files]")
+        .expect("open file picker");
+    app.wait_for("role:button[Remove side-note.txt]")
+        .expect("file was staged in child");
+    app.press("role:button[Remove side-note.txt]")
+        .expect("remove file");
+    app.wait_for_gone("role:button[Remove side-note.txt]", WAIT)
+        .expect("file removed");
+    app.press_key("shift+f5")
+        .expect("script the dropped file bytes");
+    app.drop_files(
+        "id:side-chat-composer",
+        vec!["file:///side-drop.txt".into()],
+    )
+    .expect("drop on child composer");
+    app.wait_for("role:button[Remove side-drop.txt]")
+        .expect("dropped file staged");
+    app.press("role:button[Remove side-drop.txt]")
+        .expect("remove dropped file");
+    app.wait_for_gone("role:button[Remove side-drop.txt]", WAIT)
+        .expect("drop removed");
+    app.press("role:button[GPT 5.4]")
+        .expect("shared model picker");
+    app.press("text:Picked model").expect("pick model");
+    app.wait_for("role:button[Picked model]")
+        .expect("new model");
+    app.press_key("escape").expect("close picker");
+    app.type_text(CHILD_INPUT, "model request").expect("edit");
+    app.press_key("enter").expect("send");
+    app.press_key("f6").expect("inspect writes");
+    app.wait_for(r#"writes [["thread.model-selection.set","side","picked-model"],["message.dispatch","side","model request"]] · reads []"#)
+        .expect("both writes target the side chat");
+}
+
+#[test]
+fn permissions_menu_accepts_horizontal_keyboard_navigation() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(Ready);
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("open side chat");
+    app.wait_for(CHILD_INPUT).expect("composer");
+    app.press("label:Permissions: Full access")
+        .expect("open permissions");
+    app.press_key("home").expect("focus first permission");
+    app.press_key("right").expect("focus second permission");
+    app.press_key("enter").expect("choose focused permission");
+    app.wait_for("label:Permissions: Auto-accept edits")
+        .expect("horizontal selection");
+}
+
+#[test]
+fn side_chat_can_submit_a_staged_image_without_text() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(AttachmentSend);
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("open side chat");
+    app.wait_for(CHILD_INPUT).expect("composer");
+    app.press_key("shift+f4")
+        .expect("publish staged attachment");
+    app.wait_for("role:button[Remove side-picture.png]")
+        .expect("attachment ready");
+    app.press("role:button[Send message]")
+        .expect("send attachment");
+    app.wait_for_gone("role:button[Remove side-picture.png]", WAIT)
+        .expect("accepted attachment removed");
+    app.press_key("f12").expect("inspect the dispatch");
+    let snapshot = app.screen().texts();
+    let calls = snapshot
+        .iter()
+        .find_map(|text| text.strip_prefix("raw "))
+        .expect("wire log");
+    let calls: Vec<Json> = serde_json::from_str(calls).expect("dispatch JSON");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["type"], "message.dispatch");
+    assert_eq!(calls[0]["threadId"], "side");
+    assert_eq!(calls[0]["text"], "");
+    assert_eq!(calls[0]["attachments"][0]["id"], "stored-picture");
+}
+
+#[test]
+fn managed_permission_ceiling_blocks_send_until_a_compatible_mode_is_selected() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(ManagedPermissions);
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("open side chat");
+    app.wait_for(CHILD_INPUT).expect("composer");
+    app.type_text(CHILD_INPUT, "permission test").expect("edit");
+    app.wait_for("text:Acme limits threads to Supervised.")
+        .expect("policy reason");
+    assert!(
+        app.screen()
+            .accessibility_state("role:button[Send message]")
+            .expect("send")
+            .disabled
+    );
+    app.press("label:Permissions: Full access")
+        .expect("open permissions");
+    assert!(
+        app.screen()
+            .accessibility_state("label:Full access")
+            .expect("restricted permission")
+            .disabled
+    );
+    app.press("label:Supervised")
+        .expect("select permitted mode");
+    app.wait_for("label:Permissions: Supervised")
+        .expect("mode reflected");
+    assert!(
+        !app.screen()
+            .accessibility_state("role:button[Send message]")
+            .expect("send")
+            .disabled
     );
 }

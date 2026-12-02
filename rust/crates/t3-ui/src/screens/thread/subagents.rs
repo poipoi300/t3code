@@ -359,7 +359,7 @@ fn inspector_view(
                         .child(icon_with_class(glyph, "size-3 shrink-0"))
                         .child(text(move || Text::client_key(label).resolve())),
                 )
-                .child(subagent_elapsed(timing, parent.environment.clone())),
+                .child(subagent_elapsed(timing, parent.environment.clone(), false)),
         );
     for (label, value) in metadata.workspace {
         details = details.child(
@@ -399,35 +399,55 @@ fn thread_hover_card(title: Text, children: impl IntoElement) -> impl IntoElemen
 }
 
 /// Port of AgentElapsed.tsx: only the visible live label ticks, using the destination's clock.
-fn subagent_elapsed(
+pub(crate) fn subagent_elapsed(
     agent: AgentTiming,
     environment: t3_client::types::EnvironmentId,
+    compact: bool,
 ) -> impl IntoElement {
-    let live = timeline_events::active(&agent.status);
-    let client = rt().backend().client();
+    let live = agent.started_at.is_some() && timeline_events::active(&agent.status);
+    let connection = rt().backend().history_connection(&environment);
     let read = move || {
-        client
-            .as_ref()?
-            .client(&environment)?
-            .session()
-            .map(|session| session.to_server_clock(nsh_core::time::unix_ms() as f64) as i64)
+        let local = nsh_core::time::unix_ms() as i64;
+        connection
+            .as_ref()
+            .and_then(|client| client.session())
+            .map_or(local, |session| {
+                session.to_server_clock(local as f64) as i64
+            })
     };
-    let now = signal(if live { read() } else { None });
+    let now = signal(if live { read() } else { 0 });
     if live {
         set_interval(std::time::Duration::from_secs(1), move || now.set(read()));
     }
     text(move || {
-        SharedString::from(
-            if live {
-                now.get()
-                    .and_then(|now| timeline_events::subagent_elapsed(&agent, now))
-            } else {
-                timeline_events::subagent_elapsed(&agent, 0)
-            }
-            .unwrap_or_default(),
-        )
+        let now = now.get();
+        let label = if compact {
+            timeline_events::subagent_elapsed_seconds(&agent, now)
+                .map(format_compact_elapsed_seconds)
+        } else {
+            timeline_events::subagent_elapsed(&agent, now)
+        };
+        SharedString::from(label.unwrap_or_default())
     })
     .app_class(tw("tabular-nums"))
+}
+
+pub(crate) fn format_compact_elapsed_seconds(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    let minutes = seconds / 60;
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if minutes < 60 {
+        format!("{minutes}m")
+    } else {
+        let hours = minutes / 60;
+        let tenths = minutes / 6 % 10;
+        if hours < 10 && tenths > 0 {
+            format!("{hours}.{tenths}h")
+        } else {
+            format!("{hours}h")
+        }
+    }
 }
 
 /// Port of components/Icons.tsx UltrafastIcon.

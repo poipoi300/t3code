@@ -148,6 +148,11 @@ impl ComposerAttachments {
     pub fn error(self) -> Option<UiText> {
         self.error.get()
     }
+    pub(crate) fn side_chat_sending(self) -> bool {
+        self.revision.get();
+        self.client.with(|client| client.side_chat_sending())
+    }
+
     pub fn block_reason(self) -> Option<UiText> {
         self.revision.get();
         self.client

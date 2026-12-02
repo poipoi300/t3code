@@ -1,4 +1,35 @@
 use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+use t3_client::thread_views::{
+    threads::{
+        subagent_display::format_subagent_display_title,
+        subagent_runtime::{
+            RuntimeSubagent, SubagentWorkflowGroup, WorkflowPhase, WorkflowPhaseState,
+            derive_workflow_groups,
+        },
+    },
+    timeline_events::AgentTiming,
+};
+use t3_contracts::{
+    base_schemas::NodeId, orchestration_v2::OrchestrationV2TurnItemStatus as Status,
+};
+
+#[derive(Clone, Copy)]
+struct RowControls {
+    workflow_open: Signal<BTreeSet<NodeId>>,
+    phase_open: Signal<BTreeMap<(NodeId, u64), bool>>,
+    stopping: Signal<Option<t3_client::composition::lineage::LineageStop>>,
+}
+
+impl RowControls {
+    fn new() -> Self {
+        Self {
+            workflow_open: signal(BTreeSet::new()),
+            phase_open: signal(BTreeMap::new()),
+            stopping: signal(None),
+        }
+    }
+}
 
 #[derive(Clone, Default, PartialEq)]
 struct TitleLookups {
@@ -50,6 +81,8 @@ pub(super) fn relationship_list<P: Platform + Clone + 'static>(
     let data = computed(move || {
         shell.with(|_| ());
         projection.with(|_| ());
+        rt().store.track_environments();
+        rt().environments_signal().with(|_| ());
         actions
             .origin
             .with(|bound| c.with(|client| bound.lineage(client)))
@@ -100,6 +133,7 @@ pub(super) fn relationship_list<P: Platform + Clone + 'static>(
         let _ = present.try_set(false);
     });
     let expanded = signal(false);
+    let controls = RowControls::new();
     let related_limit = signal(6usize);
     let active_limit = signal(6usize);
     let previous_limit = signal(6usize);
@@ -111,6 +145,9 @@ pub(super) fn relationship_list<P: Platform + Clone + 'static>(
             && (data.rows.iter().any(|r| r.kind != Relation::SideChat)
                 || data.can_detach && !data.rows.is_empty());
         let scope = actions;
+        let workflows = derive_workflow_groups(&data.agents, |time| {
+            t3_client::time::epoch_ms(&time.0).unwrap_or_default()
+        });
         let mut panel = view().app_class(tw("flex flex-col px-2"));
         if show_lineage {
             let running = data
@@ -243,7 +280,15 @@ pub(super) fn relationship_list<P: Platform + Clone + 'static>(
             }
             panel = panel.child(show_more(related.len(), related_limit));
             for row in agents.iter().copied().take(active_limit.get()) {
-                panel = panel.child(relation_row(c, scope, host, row.clone()));
+                panel = panel.child(agent_row(
+                    c,
+                    scope,
+                    host,
+                    row,
+                    &data.agents,
+                    &workflows,
+                    controls,
+                ));
             }
             panel = panel.child(show_more(agents.len(), active_limit));
             if data.rows.iter().any(|r| r.previous) {
@@ -256,7 +301,15 @@ pub(super) fn relationship_list<P: Platform + Clone + 'static>(
                 if expanded.get() {
                     let previous: Vec<_> = data.rows.iter().filter(|r| r.previous).collect();
                     for row in previous.iter().copied().take(previous_limit.get()) {
-                        panel = panel.child(relation_row(c, scope, host, row.clone()));
+                        panel = panel.child(agent_row(
+                            c,
+                            scope,
+                            host,
+                            row,
+                            &data.agents,
+                            &workflows,
+                            controls,
+                        ));
                     }
                     panel = panel.child(show_more(previous.len(), previous_limit));
                 }
@@ -392,7 +445,16 @@ fn relation_row<P: Platform + Clone + 'static>(
                 .get();
             parent.title(&c.get())
         });
-    let label = current_title.unwrap_or_else(|| row.title.clone());
+    let label = current_title.unwrap_or_else(|| {
+        if matches!(
+            row.kind,
+            Relation::Agent | Relation::ParentAgent | Relation::RemoteAgent
+        ) {
+            format_subagent_display_title(&row.title)
+        } else {
+            row.title.clone()
+        }
+    });
     let tooltip_text = format!("{label}\n{hint}");
     let disabled = dest.is_none();
     let mark = row
@@ -482,9 +544,376 @@ fn relation_row<P: Platform + Clone + 'static>(
         .into_element()
 }
 
+fn agent_row<P: Platform + Clone + 'static>(
+    c: Stored<ClientRuntime<P>>,
+    actions: Actions,
+    host: PanelHost,
+    row: &RelatedThread,
+    agents: &[RuntimeSubagent],
+    workflows: &[SubagentWorkflowGroup<'_>],
+    controls: RowControls,
+) -> AnyElement {
+    let link = relation_row(c, actions, host, row.clone());
+    let Some(id) = &row.agent else { return link };
+    let agent = agents.iter().find(|agent| agent.id == id.0);
+    let workflow = workflows.iter().find(|group| group.workflow.id == id.0);
+    let label = format_subagent_display_title(&row.title);
+    let mut header = view()
+        .app_class(tw("flex min-w-0 items-center gap-1"))
+        .child(view().app_class(tw("min-w-0 flex-1")).child(link));
+    if let Some(agent) = agent
+        && row.status != Some("failed")
+    {
+        header = header.child(crate::screens::thread::subagents::subagent_elapsed(
+            timing(agent),
+            row.target.environment.clone(),
+            true,
+        ));
+    }
+    if let Some(stop) = row.stop.clone() {
+        let workflow = stop.is_workflow();
+        let enabled = actions
+            .origin
+            .with(|origin| c.with(|client| origin.can_operate(client)));
+        if enabled || !workflow {
+            let same = stop.clone();
+            let label = tr(
+                if workflow {
+                    "Stop workflow {title}"
+                } else {
+                    "Stop subagent {title}"
+                },
+                &[("title", Value::Text(label.clone()))],
+            );
+            let hint = t(if workflow {
+                "Stop entire workflow"
+            } else {
+                "Stop subagent"
+            });
+            let owner = actions;
+            let stop_button = nsh_base::button()
+                .accessibility_label(label)
+                .disabled(move || !enabled || owner.busy.get())
+                .app_class(tw("size-7 shrink-0 rounded-md text-destructive hover:bg-accent focus-visible:ring-2"))
+                .child(dynamic(move || {
+                    if controls.stopping.with(|current| current.as_ref() == Some(&same)) {
+                        crate::ui::skeleton::spinner(
+                            crate::ui::skeleton::SpinnerSize::Xs, crate::ui::skeleton::Tone::Muted
+                        ).into_element()
+                    } else {
+                        icon_with_class(Icon::Square, "size-3 fill-current").into_element()
+                    }
+                }))
+                .on_press(move || {
+                    if !enabled || owner.busy.get_untracked() { return; }
+                    let stop = stop.clone();
+                    owner.run(
+                        c,
+                        if workflow { "Could not stop workflow" } else { "Could not stop subagent" },
+                        move |client, origin| async move {
+                            controls.stopping.set(Some(stop.clone()));
+                            let result = origin.stop_lineage(&client, || owner.selected(), &stop).await;
+                            controls.stopping.try_set(None);
+                            result
+                        },
+                    );
+                });
+            header = header.child(
+                view()
+                    .tooltip(tooltip(
+                        tooltip_create_handle(),
+                        TooltipOptions::default(),
+                        text(hint),
+                    ))
+                    .child(stop_button),
+            );
+        }
+    }
+    let Some(group) = workflow else {
+        return header.into_element();
+    };
+    let id = stored(id.clone());
+    let open = move || controls.workflow_open.with(|rows| rows.contains(&id.get()));
+    header = header.child(
+        view()
+            .role(AccessibilityRole::Button)
+            .label(move || disclosure_label(open(), &label))
+            .accessibility_state(move || nsh_core::AccessibilityState {
+                expanded: Some(open()),
+                ..Default::default()
+            })
+            .app_class(tw(
+                "size-7 shrink-0 rounded-md hover:bg-accent focus-visible:ring-2",
+            ))
+            .child(icon_with_class(Icon::ChevronDown, "size-4"))
+            .on_press(move || {
+                controls.workflow_open.update(|rows| {
+                    let id = id.get();
+                    if !rows.remove(&id) {
+                        rows.insert(id);
+                    }
+                })
+            }),
+    );
+    let environment = row.target.environment.clone();
+    let members = group
+        .unphased_members
+        .iter()
+        .map(|agent| (*agent).clone())
+        .collect::<Vec<_>>();
+    let phases = group
+        .phases
+        .iter()
+        .filter(|phase| !phase.members.is_empty())
+        .map(|phase| PhaseRow {
+            index: phase.index,
+            title: phase.title.clone(),
+            running: phase.state == WorkflowPhaseState::Running,
+            status: phase_status(phase),
+            settled: phase.settled_count,
+            timing: phase_timing(phase),
+            members: phase
+                .members
+                .iter()
+                .map(|member| (*member).clone())
+                .collect(),
+        })
+        .collect::<Vec<_>>();
+    view()
+        .app_class(tw("flex min-w-0 flex-col"))
+        .child(header)
+        .child(when(open, move || {
+            let mut content = view().app_class(tw("flex flex-col ps-6"));
+            if phases.is_empty() && members.is_empty() {
+                content = content.child(
+                    text(t("No agents yet"))
+                        .app_class(tw("px-2 py-1 text-xs text-muted-foreground")),
+                );
+            }
+            for phase in &phases {
+                content = content.child(phase_row(
+                    c,
+                    actions,
+                    controls,
+                    id,
+                    &environment,
+                    phase.clone(),
+                ));
+            }
+            for member in &members {
+                content = content.child(member_row(c, actions, &environment, member));
+            }
+            content
+        }))
+        .into_element()
+}
+
+fn disclosure_label(open: bool, title: &str) -> SharedString {
+    SharedString::from(tr(
+        if open {
+            "Collapse {title}"
+        } else {
+            "Expand {title}"
+        },
+        &[("title", Value::Text(title.to_owned()))],
+    ))
+}
+
+fn timing(agent: &RuntimeSubagent) -> AgentTiming {
+    AgentTiming {
+        status: agent.status.clone(),
+        started_at: agent.started_at.clone(),
+        completed_at: agent.completed_at.clone(),
+    }
+}
+
+fn elapsed(timing: AgentTiming, environment: t3_client::types::EnvironmentId) -> impl IntoElement {
+    crate::screens::thread::subagents::subagent_elapsed(timing, environment, false)
+}
+
+fn phase_status(phase: &WorkflowPhase<'_>) -> &'static str {
+    if phase.state == WorkflowPhaseState::Running {
+        "running"
+    } else if phase
+        .members
+        .iter()
+        .any(|member| member.status == Status::Failed)
+    {
+        "failed"
+    } else if phase
+        .members
+        .iter()
+        .any(|member| matches!(member.status, Status::Cancelled | Status::Interrupted))
+    {
+        "stopped"
+    } else if phase.state == WorkflowPhaseState::Done {
+        "done"
+    } else {
+        "not started"
+    }
+}
+
+fn phase_timing(phase: &WorkflowPhase<'_>) -> AgentTiming {
+    let running = phase.state == WorkflowPhaseState::Running;
+    let completed_at = (!running)
+        .then(|| {
+            phase
+                .members
+                .iter()
+                .filter_map(|member| member.completed_at.as_ref())
+                .max_by(|a, b| a.0.cmp(&b.0))
+                .cloned()
+        })
+        .flatten();
+    let started_at = (running || completed_at.is_some())
+        .then(|| {
+            phase
+                .members
+                .iter()
+                .filter_map(|member| member.started_at.as_ref())
+                .min_by(|a, b| a.0.cmp(&b.0))
+                .cloned()
+        })
+        .flatten();
+    AgentTiming {
+        status: if running {
+            Status::Running
+        } else {
+            Status::Completed
+        },
+        started_at,
+        completed_at,
+    }
+}
+
+#[derive(Clone)]
+struct PhaseRow {
+    index: u64,
+    title: String,
+    running: bool,
+    status: &'static str,
+    settled: usize,
+    timing: AgentTiming,
+    members: Vec<RuntimeSubagent>,
+}
+
+fn phase_row<P: Platform + Clone + 'static>(
+    c: Stored<ClientRuntime<P>>,
+    actions: Actions,
+    controls: RowControls,
+    workflow: Stored<NodeId>,
+    environment: &t3_client::types::EnvironmentId,
+    phase: PhaseRow,
+) -> impl IntoElement {
+    let phase_key = move || (workflow.get(), phase.index);
+    let open = move || {
+        controls
+            .phase_open
+            .with(|rows| rows.get(&phase_key()).copied().unwrap_or(phase.running))
+    };
+    let environment = environment.clone();
+    let title = phase.title.clone();
+    let count = phase.members.len() as u32;
+    let header = view()
+        .role(AccessibilityRole::Button)
+        .label(move || SharedString::from(tr(
+            if open() { "Collapse {title} phase, {status}" } else { "Expand {title} phase, {status}" },
+            &[("title", Value::Text(title.clone())), ("status", Value::Text(t(phase.status)))],
+        )))
+        .accessibility_state(move || nsh_core::AccessibilityState { expanded: Some(open()), ..Default::default() })
+        .app_class(tw("flex w-full items-center gap-2 rounded-md px-2 py-1 hover:bg-accent focus-visible:ring-2"))
+        .child(icon_with_class(Icon::ChevronDown, "size-4"))
+        .child(text(SharedString::from(phase.title)).app_class(tw("min-w-0 flex-1 truncate text-xs")))
+        .child((phase.status == "failed").then(|| text(t("Failed")).app_class(tw("text-xs text-destructive"))))
+        .child(text(tr(
+            if count == 1 { "{settled}/{count} agent" } else { "{settled}/{count} agents" },
+            &[("settled", Value::from(phase.settled as u32)), ("count", Value::from(count))],
+        )).app_class(tw("text-xs text-muted-foreground")))
+        .child(elapsed(phase.timing, environment.clone()))
+        .on_press(move || {
+            let next = !open();
+            controls.phase_open.update(|rows| { rows.insert(phase_key(), next); });
+        });
+    view().child(header).child(when(open, move || {
+        let mut list = view().app_class(tw("flex flex-col"));
+        for member in &phase.members {
+            list = list.child(member_row(c, actions, &environment, member));
+        }
+        list
+    }))
+}
+
+fn member_row<P: Platform + Clone + 'static>(
+    c: Stored<ClientRuntime<P>>,
+    actions: Actions,
+    environment: &t3_client::types::EnvironmentId,
+    member: &RuntimeSubagent,
+) -> impl IntoElement {
+    let target = member.child_thread_id.as_ref().map(|id| ThreadKey {
+        environment: environment.clone(),
+        thread: ThreadId(id.clone()),
+    });
+    let title = member.title.clone();
+    nsh_base::button()
+        .accessibility_label(tr("Open {title} chat", &[("title", Value::Text(title.clone()))]))
+        .disabled(target.is_none())
+        .app_class(tw("flex w-full items-center gap-2 rounded-md px-2 py-1 hover:bg-accent focus-visible:ring-2"))
+        .child(icon_with_class(Icon::Bot, "size-4"))
+        .child(text(SharedString::from(title)).app_class(tw("min-w-0 flex-1 truncate text-sm")))
+        .child(elapsed(timing(member), environment.clone()))
+        .on_press(move || {
+            if actions.current(&c.get())
+                && let (Some(nav), Some(target)) = (actions.nav, target.clone())
+            {
+                nav.open(Route::Thread(target));
+            }
+        })
+}
+
 #[cfg(test)]
 mod lookup_tests {
     use super::*;
+
+    #[test]
+    fn relationship_elapsed_uses_the_typescript_compact_labels() {
+        use serde_json::{Value, json};
+        let prefix = "apps/web/src/components/chat/AgentElapsed.tsx";
+        let oracle = format!(
+            r#"
+            import {{ readFileSync }} from 'node:fs';
+            import {{ stripTypeScriptTypes }} from 'node:module';
+            const content = readFileSync('{prefix}', 'utf8');
+            const helpers = content.slice(content.indexOf('function formatCompactElapsedSeconds'), content.indexOf('export function AgentElapsed'));
+            const run = new Function('seconds', stripTypeScriptTypes(helpers) +
+                'return seconds.map(formatCompactElapsedSeconds);');
+            console.log(JSON.stringify(run(JSON.parse(process.argv[1]))));
+        "#
+        );
+        let seconds = [
+            -1, 0, 59, 60, 3599, 3600, 3899, 4200, 11000, 35999, 36000, 87500,
+        ];
+        let output = std::process::Command::new("node")
+            .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
+            .args([
+                "--disable-warning=ExperimentalWarning",
+                "--input-type=module",
+                "-e",
+                &oracle,
+                &json!(seconds).to_string(),
+            ])
+            .output()
+            .expect("run elapsed oracle");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let expected: Value = serde_json::from_slice(&output.stdout).expect("elapsed labels");
+        let actual = seconds.map(|seconds| {
+            crate::screens::thread::subagents::format_compact_elapsed_seconds(seconds)
+        });
+        assert_eq!(json!(actual), expected);
+    }
 
     #[test]
     fn a_late_title_reply_cannot_hide_new_rows_and_missing_parent_agents_remain() {
@@ -501,6 +930,8 @@ mod lookup_tests {
             machine: None,
             lookup: true,
             driver: None,
+            agent: None,
+            stop: None,
         };
         lookup.begin();
         lookup.finish(lookup.generation, Some(Default::default()));
@@ -529,5 +960,91 @@ mod lookup_tests {
             lookup.update_row(&mut row),
             "missing parent-agent title keeps the row"
         );
+    }
+
+    #[test]
+    fn phase_status_and_elapsed_endpoints_match_typescript() {
+        use serde_json::{Value, json};
+        use t3_client::thread_views::threads::subagent_runtime::projected_subagents_to_runtime;
+        use t3_contracts::{orchestration_v2::OrchestrationV2Subagent, wire::WireDateTime};
+        let sample = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/samples/OrchestrationV2Subagent.jsonl"
+        ));
+        let template: OrchestrationV2Subagent =
+            serde_json::from_str(sample.lines().next().expect("agent sample")).expect("agent");
+        let time = |seconds| WireDateTime(format!("2026-01-01T00:00:{seconds:02}Z"));
+        let active = [
+            (Status::Running, Some(time(10)), None),
+            (Status::Waiting, Some(time(1)), None),
+        ];
+        let settled = [
+            (Status::Interrupted, Some(time(4)), Some(time(15))),
+            (Status::Failed, Some(time(7)), Some(time(20))),
+        ];
+        let mut inputs = Vec::new();
+        let mut actual = Vec::new();
+        for (state, wire_state, entries) in [
+            (WorkflowPhaseState::Pending, "pending", [].as_slice()),
+            (WorkflowPhaseState::Running, "running", active.as_slice()),
+            (WorkflowPhaseState::Done, "done", settled.as_slice()),
+            (WorkflowPhaseState::Done, "done", &settled[..1]),
+        ] {
+            let entries: Vec<_> = entries
+                .iter()
+                .map(|(status, started_at, completed_at)| {
+                    let mut agent = template.clone();
+                    agent.workflow = None;
+                    agent.status = status.clone();
+                    agent.started_at = started_at.clone();
+                    agent.completed_at = completed_at.clone();
+                    agent
+                })
+                .collect();
+            let agents = projected_subagents_to_runtime(&entries, |ms| {
+                WireDateTime(t3_client::time::iso_from_epoch_ms(ms))
+            });
+            let phase = WorkflowPhase {
+                index: 0,
+                title: "Phase".into(),
+                state,
+                settled_count: 0,
+                members: agents.iter().collect(),
+            };
+            inputs.push(json!({ "state": wire_state, "members": agents.iter().map(|member| json!({
+            "status": member.status, "startedAt": member.started_at, "completedAt": member.completed_at,
+        })).collect::<Vec<_>>() }));
+            let elapsed = phase_timing(&phase);
+            actual.push(json!([phase_status(&phase), {
+            "status":elapsed.status,"startedAt":elapsed.started_at,"completedAt":elapsed.completed_at,
+        }]));
+        }
+        let oracle = r#"
+        import { readFileSync } from 'node:fs';
+        import { stripTypeScriptTypes } from 'node:module';
+        const content = readFileSync('apps/web/src/components/chat/ThreadLineageWorkflowRow.tsx', 'utf8');
+        const helpers = content.slice(content.indexOf('function phaseElapsed'), content.indexOf('function WorkflowMemberRow'));
+        const run = new Function('phases', stripTypeScriptTypes(helpers) +
+            'return phases.map(phase => [phaseStatusLabel(phase), phaseElapsed(phase)]);');
+        console.log(JSON.stringify(run(JSON.parse(process.argv[1]))));
+    "#;
+        let output = std::process::Command::new("node")
+            .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
+            .args([
+                "--disable-warning=ExperimentalWarning",
+                "--input-type=module",
+                "-e",
+                oracle,
+                &json!(inputs).to_string(),
+            ])
+            .output()
+            .expect("run workflow oracle");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let expected: Value = serde_json::from_slice(&output.stdout).expect("phase oracle result");
+        assert_eq!(json!(actual), expected);
     }
 }

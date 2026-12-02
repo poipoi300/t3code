@@ -1,4 +1,17 @@
 use super::*;
+use crate::screens::composer::{
+    attachments::{
+        ComposerAttachments, composer_active_attach_button, composer_attachment_strip,
+        left_out_files_toast, left_out_text_toast,
+    },
+    model_picker::{model_picker_create_handle, provider_model_picker},
+};
+use t3_client::{
+    composition::lineage::SideChatModes,
+    services::settings::models::{runtime_mode_description, runtime_mode_label},
+    thread_views::composer::{attachment_intake::resource_from_uri, target::ComposerTarget},
+};
+use t3_contracts::provider_policy::RuntimeMode;
 
 pub(super) fn pane<P: Platform + Clone + 'static>(
     c: Stored<ClientRuntime<P>>,
@@ -159,33 +172,103 @@ fn side_conversation<P: Platform + Clone + 'static>(
         draft.set(value);
         Ok::<_, ClientError>(())
     };
+    let attachments = signal(None::<ComposerAttachments>);
+    let attachments_disabled = signal(true);
+    let attachment_owner = Owner::current();
+    effect(move || {
+        attachments_disabled.set(
+            !can_operate.get()
+                || !writable.get()
+                || actions.busy.get()
+                || attachments
+                    .get()
+                    .is_some_and(ComposerAttachments::side_chat_sending),
+        );
+        if writable.get() && attachments.get_untracked().is_none() {
+            let target = ComposerTarget::Thread(child.get().key);
+            if let Ok(session) = c.with(|client| client.composer_attachments(&target)) {
+                attachments
+                    .set(Some(attachment_owner.run(|| {
+                        ComposerAttachments::new(session, attachments_disabled)
+                    })));
+            }
+        }
+    });
+    let model_session = c.with(|client| client.composer_models(&child.get().key));
+    let mut model_changes = model_session.changes();
+    let modes = signal(None);
+    let update_modes =
+        move || modes.set(child.with(|chat| c.with(|client| chat.side_chat_modes(client))));
+    update_modes();
+    crate::runtime::tasks::watch(async move {
+        use futures::StreamExt;
+        while model_changes.next().await.is_some() {
+            update_modes();
+        }
+    });
+    let model_session = stored(model_session);
+    let mode_denial = move || {
+        modes.with(|state| {
+            let state = state.as_ref()?;
+            state
+                .options
+                .iter()
+                .find(|(mode, _)| *mode == state.selected)
+                .and_then(|(_, denial)| denial.clone())
+        })
+    };
+    let can_send = move || {
+        !attachments_disabled.get()
+            && mode_denial().is_none()
+            && attachments.get().is_some_and(|state| {
+                use t3_client::thread_views::composer::attachment_intake::UploadState;
+                let items = state.items();
+                state.block_reason().is_none()
+                    && !items
+                        .iter()
+                        .any(|item| item.upload == UploadState::Preparing || item.needs_reattach)
+                    && (!draft.with(|text| t3_contracts::wire::trim_js(text).is_empty())
+                        || !items.is_empty())
+            })
+    };
     let send = move || {
-        let message = draft.get_untracked().trim().to_owned();
-        if message.is_empty() {
+        if !untracked(can_send) {
             return;
         }
         actions.run(
             c,
             "Could not send the side chat message.",
             move |client, origin| async move {
-                // Consume the submitted text before delivery. Restore it only on a definite refusal.
-                let saved = draft.get_untracked();
+                let service = client.composer_drafts();
+                let key = draft_key.get();
+                let saved = service.view_key(&key);
+                let message = origin.prepare_side_message(
+                    &client,
+                    actions.selected().as_ref(),
+                    child.get(),
+                    t3_contracts::wire::trim_js(&saved.prompt).to_owned(),
+                )?;
                 set_text(String::new())?;
-                let result = origin
-                    .send_side_message(
-                        &client,
-                        actions.selected().as_ref(),
-                        &child.get().key.thread,
-                        &message,
-                    )
-                    .await;
-                if matches!(&result,Err(error) if !matches!(error,ClientError::DeliveryUnknown))
-                    && actions.current(&client)
-                    && draft.with_untracked(String::is_empty)
+                let revision = service.view_key(&key).revision;
+                match origin
+                    .send_side_submission(&client, || actions.selected(), message)
+                    .await
                 {
-                    set_text(saved)?;
+                    Ok(()) => Ok(()),
+                    Err(failure) => {
+                        if !failure.message_may_have_been_sent
+                            && actions.current(&client)
+                            && service.view_key(&key).revision == revision
+                        {
+                            let _ = service.set_prompt_key(
+                                &key,
+                                saved.prompt.to_string(),
+                                saved.cursor,
+                            );
+                        }
+                        Err(failure.error)
+                    }
                 }
-                result
             },
         );
     };
@@ -334,6 +417,7 @@ fn side_conversation<P: Platform + Clone + 'static>(
                     view()
                 },
             );
+            let input = element_ref();
             let editor = text_field(
                 draft,
                 t("Message"),
@@ -350,7 +434,23 @@ fn side_conversation<P: Platform + Clone + 'static>(
                     );
                 }
             })
+            .element_ref(&input)
             .multiline(true)
+            .paste_behavior(nsh_core::PasteBehavior::ReportWithPlainTextShortcut)
+            .on_paste(move |paste: &nsh_core::PasteEvent| {
+                let state = attachments.get_untracked();
+                if paste.dropped.text {
+                    left_out_text_toast(state);
+                }
+                if paste.dropped.files > 0 || paste.dropped.uris > 0 {
+                    left_out_files_toast();
+                }
+                if (paste.plain || !state.is_some_and(|state| state.paste(paste)))
+                    && !paste.text.is_empty()
+                {
+                    input.insert_text(paste.text.clone());
+                }
+            })
             .submit_behavior(move || {
                 if modifier() {
                     SubmitBehavior::Newline
@@ -391,23 +491,122 @@ fn side_conversation<P: Platform + Clone + 'static>(
                     )
                 })
             });
-            let submit = control(
-                t("Send message"),
-                Icon::Send,
-                move || {
-                    actions.busy.get() || !can_operate.get() || draft.with(|s| s.trim().is_empty())
-                },
-                send,
+            let submit = control(t("Send message"), Icon::Send, move || !can_send(), send);
+            let focus_owner = TaskOwner::here();
+            let focus = Rc::new(move || {
+                focus_owner.spawn(async move {
+                    next_frame().await;
+                    input.focus();
+                });
+            });
+            let guarded = model_session.get().with_current(Rc::new(move || {
+                let selected = actions.selected();
+                actions
+                    .origin
+                    .try_with(|origin| {
+                        child
+                            .try_with(|chat| {
+                                c.try_with(|client| {
+                                    origin
+                                        .check_side_chat(client, selected.as_ref(), chat)
+                                        .is_ok()
+                                })
+                                .unwrap_or(false)
+                            })
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false)
+            }));
+            let mut picker = crate::runtime::services::composer::model_picker_for_session(
+                guarded,
+                model_picker_create_handle(),
+                true,
             );
+            picker.disabled_reason = Prop::bind(move || {
+                attachments_disabled
+                    .get()
+                    .then(|| t("This connection cannot change threads."))
+            });
+            let select_mode = {
+                let focus = focus.clone();
+                Rc::new(move |mode| {
+                    let selected = actions.selected();
+                    let result = actions.origin.with(|origin| {
+                        c.with(|client| {
+                            origin.set_side_chat_mode(client, selected.as_ref(), &child.get(), mode)
+                        })
+                    });
+                    match result {
+                        Ok(()) => focus(),
+                        Err(error) if crate::ui::toast::report_interrupted_write(&error) => {}
+                        Err(error) => {
+                            notice(
+                                "Could not set the side chat's permission mode.",
+                                Variant::Error,
+                                Some(error_message(&error)),
+                            );
+                        }
+                    }
+                })
+            };
+            let model_mode = select_mode.clone();
+            picker.footer = Some(Rc::new(move || {
+                permissions_menu(modes, attachments_disabled, model_mode.clone()).into_element()
+            }));
+            let permissions = permissions_menu(modes, attachments_disabled, select_mode);
+            let attach = composer_active_attach_button(attachments, move || focus());
+            let strip = dynamic(move || {
+                attachments
+                    .get()
+                    .map(|state| untracked(|| composer_attachment_strip(state)))
+            });
+            let error = dynamic(move || {
+                let state = attachments.get()?;
+                let message = state
+                    .error()
+                    .or_else(|| state.block_reason())
+                    .or_else(|| mode_denial().map(Text::content))?;
+                Some(
+                    text(move || message.resolve())
+                        .role(AccessibilityRole::Alert)
+                        .app_class(tw("px-3 text-xs text-destructive")),
+                )
+            });
             view()
                 .app_class(tw("flex flex-1 min-h-0 flex-col"))
                 .child(view().app_class(tw("flex flex-1 min-h-0 flex-col")).child(
                     crate::screens::thread::timeline::thread_timeline(child.get().key, true),
                 ))
                 .child(shortcut)
-                .child(editor)
-                .child(stop)
-                .child(submit)
+                .child(
+                    view()
+                        .test_id("side-chat-composer")
+                        .app_class(tw("flex min-w-0 flex-col gap-1"))
+                        .on_file_drop(move |event: &nsh_core::element::FileDropEvent| {
+                            if let Some(state) = attachments.get_untracked() {
+                                state.drop_resources(
+                                    event
+                                        .uris
+                                        .iter()
+                                        .filter_map(|uri| resource_from_uri(uri))
+                                        .collect(),
+                                );
+                            }
+                        })
+                        .child(strip)
+                        .child(editor)
+                        .child(error)
+                        .child(
+                            view()
+                                .app_class(tw("flex min-w-0 items-center gap-1"))
+                                .child(attach)
+                                .child(provider_model_picker(picker))
+                                .child(permissions)
+                                .child(view().app_class(tw("flex-1")))
+                                .child(stop)
+                                .child(submit),
+                        ),
+                )
         },
     );
     view()
@@ -417,4 +616,85 @@ fn side_conversation<P: Platform + Clone + 'static>(
         .child(confirm_delete)
         .child(conversation)
         .into_element()
+}
+
+fn permissions_menu(
+    modes: Signal<Option<SideChatModes>>,
+    disabled: Signal<bool>,
+    select: Rc<dyn Fn(RuntimeMode)>,
+) -> impl IntoElement {
+    use crate::ui::menu::{
+        ItemOptions, MenuOptions, menu, menu_horizontal_radio_group, menu_popup_with,
+        menu_radio_item,
+    };
+    let mode = move || {
+        modes.with(|modes| {
+            modes
+                .as_ref()
+                .map_or(RuntimeMode::ApprovalRequired, |modes| modes.selected)
+        })
+    };
+    let trigger = nsh_base::button()
+        .accessibility_label(move || Some(SharedString::from(tr("Permissions: {mode}", &[("mode", Value::Text(t(runtime_mode_label(&mode()))))]))))
+        .disabled(move || disabled.get() || modes.with(Option::is_none))
+        .app_class(tw("flex min-w-0 items-center gap-1 rounded-md px-2 py-1 hover:bg-accent focus-visible:ring-2"))
+        .child(dynamic(move || icon_with_class(mode_icon(mode()), "size-4")))
+        .child(text(move || SharedString::from(t(runtime_mode_label(&mode())))));
+    menu(
+        trigger,
+        MenuOptions::default(),
+        menu_popup_with(move || {
+            let mut options = view().app_class(tw("flex gap-1 px-2 py-1"));
+            for (value, denial) in modes.get().map_or_else(Vec::new, |modes| modes.options) {
+                let label = t(runtime_mode_label(&value));
+                let hint = denial
+                    .clone()
+                    .unwrap_or_else(|| t(runtime_mode_description(&value)));
+                let select = select.clone();
+                let item = menu_radio_item(
+                    label.clone(),
+                    label,
+                    ItemOptions {
+                        disabled: Prop::new(denial.is_some()),
+                        ..Default::default()
+                    },
+                    icon_with_class(mode_icon(value), "size-4"),
+                    move || select(value),
+                );
+                options = options.child(
+                    view()
+                        .tooltip(tooltip(
+                            tooltip_create_handle(),
+                            TooltipOptions::default(),
+                            text(hint),
+                        ))
+                        .child(item),
+                );
+            }
+            view()
+                .app_class(tw("flex flex-col gap-1 p-2"))
+                .child(text(t("Permissions")).app_class(tw("text-xs text-muted-foreground")))
+                .child(menu_horizontal_radio_group(
+                    t("Permissions"),
+                    move || t(runtime_mode_label(&mode())),
+                    options,
+                ))
+                .child(text(move || {
+                    SharedString::from(t(runtime_mode_label(&mode())))
+                }))
+                .child(
+                    text(move || SharedString::from(t(runtime_mode_description(&mode()))))
+                        .app_class(tw("text-xs text-muted-foreground")),
+                )
+        }),
+    )
+}
+
+fn mode_icon(mode: RuntimeMode) -> Icon {
+    match mode {
+        RuntimeMode::ApprovalRequired => Icon::Lock,
+        RuntimeMode::AutoAcceptEdits => Icon::PenLine,
+        RuntimeMode::Auto => Icon::ShieldCheck,
+        RuntimeMode::FullAccess => Icon::ShieldOff,
+    }
 }

@@ -362,6 +362,20 @@ impl SearchRows {
         }
     }
 
+    fn focus_adjacent(&self, offset: isize) {
+        let focused = self.focused.get_untracked();
+        let rows = self.rows.borrow();
+        let next = rows
+            .iter()
+            .position(|row| Some(row.node) == focused)
+            .and_then(|index| index.checked_add_signed(offset))
+            .and_then(|index| rows.get(index))
+            .filter(|row| !row.disabled.get_untracked());
+        if let Some(row) = next {
+            row.node.focus();
+        }
+    }
+
     fn typeahead(&self, key: &str) {
         if self.focused.get_untracked().is_none() || self.editing.get_untracked() {
             return;
@@ -979,6 +993,18 @@ pub fn menu_radio_group(
         .child(children)
 }
 
+pub(crate) fn menu_horizontal_radio_group(
+    label: String,
+    value: impl Fn() -> String + 'static,
+    children: impl IntoElement,
+) -> impl IntoElement {
+    radio_group()
+        .label(label)
+        .value(move || SharedString::from(value()))
+        .horizontal(true)
+        .child(children)
+}
+
 #[derive(Clone)]
 struct RadioSelection {
     value: Prop<SharedString>,
@@ -992,6 +1018,8 @@ struct RadioChecked(Prop<Option<bool>>);
 struct RadioGroupProps {
     label: Prop<SharedString>,
     value: Prop<SharedString>,
+    #[prop(default)]
+    horizontal: Prop<bool>,
     children: Prop<Children>,
 }
 
@@ -1006,7 +1034,33 @@ fn RadioGroup(props: RadioGroupProps, cx: Scope<RadioGroupEvent>) -> impl IntoEl
         value: props.value,
         choose: Rc::new(move |value| cx.emit(RadioGroupEvent::Change(value))),
     });
+    let group = element_ref();
+    if props.horizontal.get_untracked()
+        && let Some(rows) = use_context::<SearchRows>()
+    {
+        let focused = signal(false);
+        group.on_focus_in(move || focused.set(true));
+        group.on_focus_out(move || focused.set(false));
+        effect(move || {
+            if focused.get() {
+                for (key, direction) in [("left", -1), ("right", 1)] {
+                    let rows = rows.clone();
+                    on_key_with(
+                        key,
+                        KeyOptions {
+                            when: When::Always,
+                            ..Default::default()
+                        },
+                        move |_| {
+                            rows.focus_adjacent(direction);
+                        },
+                    );
+                }
+            }
+        });
+    }
     view()
+        .element_ref(&group)
         .role(AccessibilityRole::Group)
         .label(props.label)
         .child(props.children)

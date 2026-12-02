@@ -682,10 +682,17 @@ pub fn thread_model_picker<P: Platform + Clone + 'static>(
     key: &ThreadKey,
     handle: crate::screens::composer::model_picker::PickerHandle,
 ) -> crate::screens::composer::model_picker::PickerProps {
+    model_picker_for_session(runtime.composer_models(key), handle, false)
+}
+
+pub(crate) fn model_picker_for_session<P: Platform + Clone + 'static>(
+    session: t3_client::thread_views::composer::model_service::ComposerModelsSession<P>,
+    handle: crate::screens::composer::model_picker::PickerHandle,
+    report_interruption: bool,
+) -> crate::screens::composer::model_picker::PickerProps {
     use crate::screens::composer::model_picker::{CatalogState, PickerProps};
     use futures::StreamExt;
     use nsh_core::prelude::*;
-    let session = runtime.composer_models(key);
     let mut changes = session.changes();
     let current = signal(session.snapshot());
     let failure = signal(None::<String>);
@@ -701,7 +708,9 @@ pub fn thread_model_picker<P: Platform + Clone + 'static>(
         move |operation: futures::future::LocalBoxFuture<'static, Result<(), ClientError>>| {
             failure.set(None);
             tasks.spawn(async move {
-                if let Err(error) = operation.await {
+                if let Err(error) = operation.await
+                    && (!report_interruption || !crate::ui::toast::report_interrupted_write(&error))
+                {
                     failure.set(Some(error.to_string()));
                 }
             });
@@ -716,7 +725,7 @@ pub fn thread_model_picker<P: Platform + Clone + 'static>(
                     model: model.model,
                     options: None,
                 }),
-            )
+            );
         },
     );
     props.catalog = computed(move || {
@@ -739,9 +748,13 @@ pub fn thread_model_picker<P: Platform + Clone + 'static>(
     props.on_refresh = Some(Rc::new(move || {
         if current.get_untracked().can_refresh {
             let refresh = session.refresh_model_catalog();
-            tasks.spawn(async move {
-                let _ = refresh.await;
-            });
+            if report_interruption {
+                report(refresh);
+            } else {
+                tasks.spawn(async move {
+                    let _ = refresh.await;
+                });
+            }
         }
     }));
     props.handle = Some(handle);
