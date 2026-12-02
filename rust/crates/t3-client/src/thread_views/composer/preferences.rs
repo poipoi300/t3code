@@ -419,6 +419,42 @@ mod tests {
     }
 
     #[test]
+    fn the_first_optimistic_save_notifies_observers_when_hydration_finishes() {
+        block_on(async {
+            let platform = Rc::new(FakePlatform::default());
+            let prefs = ComposerPreferences::new(platform.clone());
+            let mut changes = prefs.changes();
+            assert_eq!(changes.next().now_or_never(), Some(Some(())));
+            let release = platform.defer_transaction();
+            let mut save = Box::pin(prefs.update(|settings| {
+                settings.browser_default_profile_id = "work".into();
+            }));
+            assert!(futures::poll!(&mut save).is_pending());
+            assert_eq!(changes.next().now_or_never(), Some(Some(())));
+            assert_eq!(prefs.hydration(), SettingsHydration::Pending);
+
+            release.send(()).unwrap();
+            save.await.unwrap();
+            assert_eq!(changes.next().now_or_never(), Some(Some(())));
+            assert_eq!(prefs.hydration(), SettingsHydration::Ready);
+            assert_eq!(changes.next().now_or_never(), None);
+        });
+    }
+
+    #[test]
+    fn a_committed_optimistic_save_keeps_the_published_snapshot() {
+        block_on(async {
+            let prefs = ComposerPreferences::new(Rc::new(FakePlatform::default()));
+            prefs.load().await.unwrap();
+            prefs
+                .update(|settings| settings.browser_default_profile_id = "work".into())
+                .await
+                .unwrap();
+            assert_eq!(prefs.snapshot().browser_default_profile_id, "work");
+        });
+    }
+
+    #[test]
     fn a_write_before_the_first_read_keeps_the_stored_settings() {
         let platform = FakePlatform::default();
         let saved = ClientSettingsSchema {
