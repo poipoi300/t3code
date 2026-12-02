@@ -2,12 +2,15 @@ use crate::{Error, limits::LimitSourceProbe};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 use t3_contracts::provider_usage_limits::{
     ProviderConsumeResetCreditOutcome, ProviderConsumeResetCreditResult, UsageLimitSourceSnapshot,
 };
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, Notify, watch};
 
 /// The caller resolves secret references before supplying the management key.
 #[derive(Clone)]
@@ -50,7 +53,23 @@ fn detail(error: Error) -> String {
 
 type InFlightKey = (String, String, String);
 type InFlightResult = Result<ProviderConsumeResetCreditResult, String>;
-type InFlightMap = Arc<StdMutex<BTreeMap<InFlightKey, watch::Receiver<Option<InFlightResult>>>>>;
+struct ActiveHubFlight {
+    rx: watch::Receiver<Option<InFlightResult>>,
+    waiters: Arc<AtomicUsize>,
+    no_waiters: Arc<Notify>,
+}
+struct HubWaiterGuard {
+    waiters: Arc<AtomicUsize>,
+    no_waiters: Arc<Notify>,
+}
+impl Drop for HubWaiterGuard {
+    fn drop(&mut self) {
+        if self.waiters.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.no_waiters.notify_waiters();
+        }
+    }
+}
+type InFlightMap = Arc<StdMutex<BTreeMap<InFlightKey, ActiveHubFlight>>>;
 
 struct InFlightGuard {
     map: InFlightMap,
@@ -87,6 +106,9 @@ pub struct UsageLimitSources {
     lock: Arc<Mutex<()>>,
     in_flight: InFlightMap,
     snapshots: Arc<watch::Sender<Vec<UsageLimitSourceSnapshot>>>,
+    shutdown: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
+    tasks: Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 pub fn hub_pool_reset_at(
     sources: &[UsageLimitSourceSnapshot],
@@ -155,6 +177,33 @@ impl UsageLimitSources {
             lock: Arc::new(Mutex::new(())),
             in_flight: Arc::new(StdMutex::new(BTreeMap::new())),
             snapshots: Arc::new(snapshots),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown_notify: Arc::new(Notify::new()),
+            tasks: Arc::new(StdMutex::new(Vec::new())),
+        }
+    }
+    /// Stops accepting new hub redemptions, cancels queued unsent ones immediately, and waits
+    /// up to `grace` for in-flight hub redemptions to finish before aborting and joining them.
+    pub async fn shutdown(&self, grace: std::time::Duration) {
+        let mut handles = {
+            let mut tasks = self
+                .tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.shutdown.store(true, Ordering::SeqCst);
+            std::mem::take(&mut *tasks)
+        };
+        self.shutdown_notify.notify_waiters();
+        let deadline = tokio::time::Instant::now() + grace;
+        for handle in &mut handles {
+            if handle.is_finished() {
+                continue;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() || tokio::time::timeout(remaining, &mut *handle).await.is_err() {
+                handle.abort();
+                let _ = handle.await;
+            }
         }
     }
     pub fn current(&self) -> Vec<UsageLimitSourceSnapshot> {
@@ -259,21 +308,49 @@ impl UsageLimitSources {
         credit_id: &str,
         checked_at: &str,
     ) -> Result<ProviderConsumeResetCreditResult, Error> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err(Error::Probe(ABORTED.into()));
+        }
         let key = (
             source_id.to_owned(),
             account_id.to_owned(),
             credit_id.to_owned(),
         );
-        let (is_leader, mut rx) = {
+        let (is_leader, mut rx, _waiter) = {
             let mut map = self
                 .in_flight
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(rx) = map.get(&key) {
-                (false, rx.clone())
+            if let Some(flight) = map.get(&key) {
+                flight.waiters.fetch_add(1, Ordering::SeqCst);
+                let waiter = HubWaiterGuard {
+                    waiters: flight.waiters.clone(),
+                    no_waiters: flight.no_waiters.clone(),
+                };
+                (false, flight.rx.clone(), waiter)
             } else {
+                let mut tasks = self
+                    .tasks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self.shutdown.load(Ordering::SeqCst) {
+                    return Err(Error::Probe(ABORTED.into()));
+                }
                 let (tx, rx) = watch::channel(None);
-                map.insert(key.clone(), rx.clone());
+                let waiters = Arc::new(AtomicUsize::new(1));
+                let no_waiters = Arc::new(Notify::new());
+                map.insert(
+                    key.clone(),
+                    ActiveHubFlight {
+                        rx: rx.clone(),
+                        waiters: waiters.clone(),
+                        no_waiters: no_waiters.clone(),
+                    },
+                );
+                let waiter = HubWaiterGuard {
+                    waiters: waiters.clone(),
+                    no_waiters: no_waiters.clone(),
+                };
                 let guard = InFlightGuard {
                     map: self.in_flight.clone(),
                     key,
@@ -285,9 +362,9 @@ impl UsageLimitSources {
                 let task_account_id = account_id.to_owned();
                 let task_credit_id = credit_id.to_owned();
                 let task_checked_at = checked_at.to_owned();
-                // Spawn a detached server-owned task so dropping or cancelling the caller future
-                // never aborts an in-flight hub redemption or lets a waiter send a duplicate POST.
-                tokio::spawn(async move {
+                // Spawn a server-owned task that stays cancellable while queued behind `self.lock`
+                // and detaches only once the upstream hub consume request starts.
+                let handle = tokio::spawn(async move {
                     let result = task_self
                         .consume_reset_credit_leader(
                             &task_configs,
@@ -295,6 +372,8 @@ impl UsageLimitSources {
                             &task_account_id,
                             &task_credit_id,
                             &task_checked_at,
+                            waiters,
+                            no_waiters,
                         )
                         .await;
                     guard.finish(result.as_ref().cloned().map_err(|error| match error {
@@ -302,7 +381,9 @@ impl UsageLimitSources {
                         _ => "The hub management request failed.".into(),
                     }));
                 });
-                (true, rx)
+                tasks.retain(|h| !h.is_finished());
+                tasks.push(handle);
+                (true, rx, waiter)
             }
         };
         let Ok(value) = rx.wait_for(Option::is_some).await else {
@@ -319,6 +400,7 @@ impl UsageLimitSources {
             None => Err(Error::Probe(ABORTED.into())),
         }
     }
+    #[allow(clippy::too_many_arguments)]
     async fn consume_reset_credit_leader(
         &self,
         configs: &[SourceConfig],
@@ -326,8 +408,33 @@ impl UsageLimitSources {
         account_id: &str,
         credit_id: &str,
         checked_at: &str,
+        waiters: Arc<AtomicUsize>,
+        no_waiters: Arc<Notify>,
     ) -> Result<ProviderConsumeResetCreditResult, Error> {
-        let _guard = self.lock.lock().await;
+        let _guard = loop {
+            let shutdown_notified = self.shutdown_notify.notified();
+            tokio::pin!(shutdown_notified);
+            shutdown_notified.as_mut().enable();
+            let no_waiters_notified = no_waiters.notified();
+            tokio::pin!(no_waiters_notified);
+            no_waiters_notified.as_mut().enable();
+            if self.shutdown.load(Ordering::SeqCst) || waiters.load(Ordering::SeqCst) == 0 {
+                return Err(Error::Probe(ABORTED.into()));
+            }
+            tokio::select! {
+                biased;
+                _ = &mut shutdown_notified => return Err(Error::Probe(ABORTED.into())),
+                _ = &mut no_waiters_notified => {
+                    if waiters.load(Ordering::SeqCst) == 0 {
+                        return Err(Error::Probe(ABORTED.into()));
+                    }
+                }
+                guard = self.lock.lock() => break guard,
+            }
+        };
+        if self.shutdown.load(Ordering::SeqCst) || waiters.load(Ordering::SeqCst) == 0 {
+            return Err(Error::Probe(ABORTED.into()));
+        }
         let config = configs
             .iter()
             .find(|c| c.id == source_id && c.enabled)
@@ -372,6 +479,9 @@ impl UsageLimitSources {
                 "That reset credit is not available on this account."
             };
             return Err(Error::Probe(message.into()));
+        }
+        if self.shutdown.load(Ordering::SeqCst) || waiters.load(Ordering::SeqCst) == 0 {
+            return Err(Error::Probe(ABORTED.into()));
         }
         let result = tokio::time::timeout(
             HUB_CONSUME_CEILING,

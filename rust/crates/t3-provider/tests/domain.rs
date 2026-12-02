@@ -205,6 +205,25 @@ async fn startup_publishes_real_registry_keeps_checks_deferred_and_watches_curre
             .filter(|provider| provider.driver.0 != "codex")
             .all(|provider| !provider.enabled && provider.availability.is_some())
     );
+    // Finding 7 (N11): ProviderDomain::open's `blocked` map disables disallowed drivers in
+    // InstanceRegistry, so `providers.consume_reset_credit` refuses them directly with 0 calls.
+    let blocked_err = domain
+        .providers
+        .consume_reset_credit(
+            t3_contracts::provider_usage_limits::ProviderConsumeResetCreditInput::ProviderInstanceConsumeResetCreditInput(
+                t3_contracts::provider_usage_limits::ProviderInstanceConsumeResetCreditInput {
+                    instance_id: ProviderInstanceId("claudeAgent".into()),
+                    credit_id: None,
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        blocked_err.to_string().contains("disabled"),
+        "expected disabled error for blocked driver, got {blocked_err}"
+    );
+    assert_eq!(effects.probes.load(Ordering::SeqCst), 0);
 
     assert!(
         providers

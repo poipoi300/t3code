@@ -22,7 +22,10 @@ use t3_contracts::{
     provider_instance::ProviderInstanceId,
     server::{ServerProvider, ServerProviderModel},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
+
+const REFRESH_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(25);
+const REFRESH_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[async_trait]
 pub trait ExecutableProbe: Send + Sync {
@@ -74,6 +77,9 @@ pub struct NativeProvider {
     /// read cached grant metadata and coalesce in `reset_coordinator` without blocking behind an
     /// in-flight `snapshot()` refresh.
     latest_machine: Arc<std::sync::RwLock<Option<ServerProvider>>>,
+    /// Publishes refreshed or stale-credit-cleared snapshots produced by detached post-reset
+    /// work so `ManagedProvider` and `ProviderService` receive them even if the caller dropped.
+    reset_updates: Arc<watch::Sender<Option<ServerProvider>>>,
     probe_cache: Arc<crate::claude_probe_cache::ClaudeProbeCache>,
     reset_client: Option<Arc<crate::reset_credits::ClaudeResetClient>>,
     reset_coordinator: Arc<crate::reset_credits::ResetCreditCoordinator>,
@@ -107,6 +113,7 @@ impl NativeProvider {
             clock.clone(),
             account,
         ));
+        let (reset_updates, _) = watch::channel(None);
         Self {
             spec,
             context,
@@ -117,6 +124,7 @@ impl NativeProvider {
             manifest: manifest.into(),
             machine: Arc::new(Mutex::new(None)),
             latest_machine: Arc::new(std::sync::RwLock::new(None)),
+            reset_updates: Arc::new(reset_updates),
             reset_client: None,
             reset_coordinator: crate::reset_credits::ResetCreditCoordinator::shared(),
             maintenance: None,
@@ -733,6 +741,9 @@ impl ProviderInstanceService for NativeProvider {
     async fn current_snapshot(&self) -> Option<ServerProvider> {
         self.cached_machine()
     }
+    fn subscribe_reset_snapshots(&self) -> Option<watch::Receiver<Option<ServerProvider>>> {
+        Some(self.reset_updates.subscribe())
+    }
     fn catalogs_per_cwd(&self) -> bool {
         true
     }
@@ -843,41 +854,54 @@ impl ProviderInstanceService for NativeProvider {
                        outcome: Outcome,
                        before: Option<t3_contracts::base_schemas::IsoDateTime>,
                        refresh_failure: ResetCreditFailure| async move {
-            let mut last_snapshot = None;
-            for attempt in 0..4 {
-                provider.probe_cache.invalidate().await;
-                if let Ok(snapshot) = provider.snapshot(None, true).await {
-                    let usage = snapshot.usage_limits.as_ref().and_then(Option::as_ref);
-                    let confirmed = outcome != Outcome::Reset
-                        || usage.is_some_and(|u| {
-                            Some(&u.checked_at) != before.as_ref()
-                                && u.unavailable
-                                    .as_ref()
-                                    .and_then(Option::as_ref)
-                                    .is_none_or(|e| {
-                                        e.reason
-                                            != ServerProviderUsageUnavailableReason::ProbeFailed
-                                    })
-                        });
-                    last_snapshot = Some(snapshot);
-                    if confirmed {
-                        return Ok(outcome);
+            let confirmed_snapshot = tokio::time::timeout(REFRESH_TOTAL_TIMEOUT, async {
+                for attempt in 0..4 {
+                    provider.probe_cache.invalidate().await;
+                    if let Ok(Ok(snapshot)) =
+                        tokio::time::timeout(REFRESH_ATTEMPT_TIMEOUT, provider.snapshot(None, true))
+                            .await
+                    {
+                        let usage = snapshot.usage_limits.as_ref().and_then(Option::as_ref);
+                        let confirmed = outcome != Outcome::Reset
+                            || usage.is_some_and(|u| {
+                                Some(&u.checked_at) != before.as_ref()
+                                    && u.unavailable.as_ref().and_then(Option::as_ref).is_none_or(
+                                        |e| {
+                                            e.reason
+                                                != ServerProviderUsageUnavailableReason::ProbeFailed
+                                        },
+                                    )
+                            });
+                        if confirmed {
+                            return Some(snapshot);
+                        }
+                    }
+                    if attempt < 3 {
+                        tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
                     }
                 }
-                if attempt < 3 {
-                    tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
-                }
+                None
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(snapshot) = confirmed_snapshot {
+                let _ = provider.reset_updates.send(Some(snapshot));
+                return Ok(outcome);
             }
-            if outcome == Outcome::Reset && last_snapshot.is_none() {
+            if outcome == Outcome::Reset {
                 let mut guard = provider.machine.lock().await;
                 if let Some(snapshot) = guard.as_mut()
                     && let Some(Some(limits)) = snapshot.usage_limits.as_mut()
                 {
                     limits.reset_credits = Some(None);
-                    provider.publish_machine(Some(snapshot.clone()));
+                    let cleared = snapshot.clone();
+                    provider.publish_machine(Some(cleared.clone()));
+                    let _ = provider.reset_updates.send(Some(cleared));
                 }
+                return Err(refresh_failure);
             }
-            Err(refresh_failure)
+            Ok(outcome)
         };
         match self.spec.driver.0.as_str() {
             "codex" => {

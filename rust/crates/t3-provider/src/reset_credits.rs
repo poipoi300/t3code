@@ -9,13 +9,16 @@ use std::{
     collections::BTreeMap,
     future::Future,
     path::Path,
-    sync::{Arc, LazyLock, Mutex as StdMutex},
+    sync::{
+        Arc, LazyLock, Mutex as StdMutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use t3_contracts::provider_usage_limits::{
     ProviderConsumeResetCreditOutcome as Outcome, ServerProviderResetCredits,
 };
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, Notify, watch};
 
 const MAX_RESET_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_RESET_JSON_DEPTH: usize = 32;
@@ -26,13 +29,29 @@ const MAX_ORG_LEN: usize = 128;
 const DEFAULT_REDEEM_TIMEOUT: Duration = Duration::from_secs(90);
 
 type FlightResult = Result<Outcome, Arc<dyn Any + Send + Sync>>;
+struct ActiveFlight {
+    rx: watch::Receiver<Option<FlightResult>>,
+    waiters: Arc<AtomicUsize>,
+    no_waiters: Arc<Notify>,
+}
+struct WaiterGuard {
+    waiters: Arc<AtomicUsize>,
+    no_waiters: Arc<Notify>,
+}
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        if self.waiters.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.no_waiters.notify_waiters();
+        }
+    }
+}
 struct AccountSlot {
     /// Serializes distinct credit redemptions for the same account so they never interleave.
     serial: Arc<Mutex<()>>,
     /// Per-credit idempotency key retained across unsettled failures, timeouts, and panics.
     pending: Arc<Mutex<BTreeMap<String, String>>>,
     /// Active server-owned redemptions keyed by credit identifier.
-    in_flight: StdMutex<BTreeMap<String, watch::Receiver<Option<FlightResult>>>>,
+    in_flight: StdMutex<BTreeMap<String, ActiveFlight>>,
 }
 impl Default for AccountSlot {
     fn default() -> Self {
@@ -75,12 +94,39 @@ impl Drop for FlightGuard {
 #[derive(Default)]
 pub struct ResetCreditCoordinator {
     accounts: Mutex<BTreeMap<String, Arc<AccountSlot>>>,
+    shutdown: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
+    tasks: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 impl ResetCreditCoordinator {
     pub fn shared() -> Arc<Self> {
         static SHARED: LazyLock<Arc<ResetCreditCoordinator>> =
             LazyLock::new(|| Arc::new(ResetCreditCoordinator::default()));
         SHARED.clone()
+    }
+    /// Stops accepting new redemptions, cancels queued unsent redemptions immediately, and waits
+    /// up to `grace` for in-flight redemptions to finish before aborting and joining any stragglers.
+    pub async fn shutdown(&self, grace: Duration) {
+        let mut handles = {
+            let mut tasks = self
+                .tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.shutdown.store(true, Ordering::SeqCst);
+            std::mem::take(&mut *tasks)
+        };
+        self.shutdown_notify.notify_waiters();
+        let deadline = tokio::time::Instant::now() + grace;
+        for handle in &mut handles {
+            if handle.is_finished() {
+                continue;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() || tokio::time::timeout(remaining, &mut *handle).await.is_err() {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
     }
     pub async fn redeem<E, F, Fut>(
         &self,
@@ -106,12 +152,14 @@ impl ResetCreditCoordinator {
         )
         .await
     }
-    /// Runs a server-owned redemption in a detached task that dropping or cancelling the caller
-    /// cannot abort.
+    /// Runs a server-owned redemption that stays cancellable while queued behind another credit
+    /// on the same account, and detaches once the upstream `consume` request starts.
     ///
     /// Concurrent callers for the same `(account, credit_key)` await the running task and never
     /// take over or send a second upstream request. Callers for a different `credit_key` on the
-    /// same account queue behind the account's serialization lock and run sequentially.
+    /// same account queue behind the account's serialization lock and run sequentially; if all
+    /// callers for a queued credit leave before its upstream request begins, it is skipped with
+    /// zero upstream calls.
     pub async fn redeem_with_refresh<E, F, Fut, A, AFut>(
         &self,
         account: &str,
@@ -157,6 +205,9 @@ impl ResetCreditCoordinator {
         A: FnOnce(Outcome) -> AFut + Send + 'static,
         AFut: Future<Output = Result<Outcome, E>> + Send + 'static,
     {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err(aborted_error);
+        }
         let slot = self
             .accounts
             .lock()
@@ -165,16 +216,41 @@ impl ResetCreditCoordinator {
             .or_default()
             .clone();
         let credit_key_owned = credit_key.to_owned();
-        let (is_leader, mut rx) = {
+        let (is_leader, mut rx, _waiter) = {
             let mut active = slot
                 .in_flight
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(rx) = active.get(&credit_key_owned) {
-                (false, rx.clone())
+            if let Some(flight) = active.get(&credit_key_owned) {
+                flight.waiters.fetch_add(1, Ordering::SeqCst);
+                let waiter = WaiterGuard {
+                    waiters: flight.waiters.clone(),
+                    no_waiters: flight.no_waiters.clone(),
+                };
+                (false, flight.rx.clone(), waiter)
             } else {
+                let mut tasks = self
+                    .tasks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self.shutdown.load(Ordering::SeqCst) {
+                    return Err(aborted_error);
+                }
                 let (tx, rx) = watch::channel(None);
-                active.insert(credit_key_owned.clone(), rx.clone());
+                let waiters = Arc::new(AtomicUsize::new(1));
+                let no_waiters = Arc::new(Notify::new());
+                active.insert(
+                    credit_key_owned.clone(),
+                    ActiveFlight {
+                        rx: rx.clone(),
+                        waiters: waiters.clone(),
+                        no_waiters: no_waiters.clone(),
+                    },
+                );
+                let waiter = WaiterGuard {
+                    waiters: waiters.clone(),
+                    no_waiters: no_waiters.clone(),
+                };
                 let guard = FlightGuard {
                     slot: slot.clone(),
                     credit_key: credit_key_owned.clone(),
@@ -183,8 +259,42 @@ impl ResetCreditCoordinator {
                 let task_slot = slot.clone();
                 let task_credit_key = credit_key_owned.clone();
                 let task_aborted = aborted_error.clone();
-                tokio::spawn(async move {
-                    let _serial = task_slot.serial.lock().await;
+                let task_shutdown = self.shutdown.clone();
+                let task_shutdown_notify = self.shutdown_notify.clone();
+                let handle = tokio::spawn(async move {
+                    let _serial = loop {
+                        let shutdown_notified = task_shutdown_notify.notified();
+                        tokio::pin!(shutdown_notified);
+                        shutdown_notified.as_mut().enable();
+                        let no_waiters_notified = no_waiters.notified();
+                        tokio::pin!(no_waiters_notified);
+                        no_waiters_notified.as_mut().enable();
+                        if task_shutdown.load(Ordering::SeqCst)
+                            || waiters.load(Ordering::SeqCst) == 0
+                        {
+                            guard.finish(Err(Arc::new(task_aborted) as Arc<dyn Any + Send + Sync>));
+                            return;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = &mut shutdown_notified => {
+                                guard.finish(Err(Arc::new(task_aborted) as Arc<dyn Any + Send + Sync>));
+                                return;
+                            }
+                            _ = &mut no_waiters_notified => {
+                                if waiters.load(Ordering::SeqCst) == 0 {
+                                    guard.finish(Err(Arc::new(task_aborted) as Arc<dyn Any + Send + Sync>));
+                                    return;
+                                }
+                            }
+                            serial = task_slot.serial.lock() => break serial,
+                        }
+                    };
+                    // Final check after taking the account serialization lock, before sending upstream.
+                    if task_shutdown.load(Ordering::SeqCst) || waiters.load(Ordering::SeqCst) == 0 {
+                        guard.finish(Err(Arc::new(task_aborted) as Arc<dyn Any + Send + Sync>));
+                        return;
+                    }
                     let key = {
                         let mut pending = task_slot.pending.lock().await;
                         pending
@@ -192,20 +302,20 @@ impl ResetCreditCoordinator {
                             .or_insert_with(|| uuid::Uuid::new_v4().to_string())
                             .clone()
                     };
-                    let result = match tokio::time::timeout(timeout, async {
-                        let consumed = consume(key).await;
-                        if consumed.as_ref().err().is_none_or(&settled) {
-                            task_slot.pending.lock().await.remove(&task_credit_key);
+                    // Time-box ONLY the upstream consume request. Post-reset refresh runs under its
+                    // own deadline so a slow refresh never turns a spent credit into a failed POST.
+                    let consumed = match tokio::time::timeout(timeout, consume(key)).await {
+                        Ok(result) => {
+                            if result.as_ref().err().is_none_or(&settled) {
+                                task_slot.pending.lock().await.remove(&task_credit_key);
+                            }
+                            result
                         }
-                        match consumed {
-                            Ok(outcome) => after(outcome).await,
-                            Err(error) => Err(error),
-                        }
-                    })
-                    .await
-                    {
-                        Ok(result) => result,
                         Err(_) => Err(task_aborted),
+                    };
+                    let result = match consumed {
+                        Ok(outcome) => after(outcome).await,
+                        Err(error) => Err(error),
                     };
                     let shared = match &result {
                         Ok(outcome) => Ok(outcome.clone()),
@@ -213,7 +323,9 @@ impl ResetCreditCoordinator {
                     };
                     guard.finish(shared);
                 });
-                (true, rx)
+                tasks.retain(|h| !h.is_finished());
+                tasks.push(handle);
+                (true, rx, waiter)
             }
         };
         let Ok(value) = rx.wait_for(Option::is_some).await else {

@@ -1301,3 +1301,605 @@ async fn provider_service_refuses_disabled_cached_instance_and_publishes_on_ok_a
         "ProviderService must also publish updated snapshot on ClaudeRefreshFailed (Finding 4)"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn coordinator_timeout_only_bounds_consume_and_preserves_key_on_consume_timeout() {
+    use std::time::Duration;
+    let coordinator = ResetCreditCoordinator::default();
+    let keys = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+    // Finding 1: `timeout` wraps ONLY `consume`, NEVER `after`. A slow `after` (91s > 90s)
+    // after a successful `consume` must still return `Ok(Outcome::Reset)`.
+    let result: Result<Outcome, &'static str> = coordinator
+        .redeem_with_timeout(
+            "acct-slow-after",
+            "grant-1",
+            Duration::from_secs(90),
+            {
+                let keys = keys.clone();
+                move |key| async move {
+                    keys.lock().unwrap().push(key);
+                    Ok(Outcome::Reset)
+                }
+            },
+            |_| true,
+            |outcome| async move {
+                tokio::time::sleep(Duration::from_secs(91)).await;
+                Ok(outcome)
+            },
+            "unconfirmed",
+        )
+        .await;
+    assert_eq!(result, Ok(Outcome::Reset));
+    assert_eq!(keys.lock().unwrap().len(), 1);
+
+    // When `consume` itself times out, the idempotency key is retained EVEN if `settled` returns
+    // `true` for the aborted error, so the retry reuses the exact same key.
+    let timeout_keys = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let timed_out: Result<Outcome, &'static str> = coordinator
+        .redeem_with_timeout(
+            "acct-timeout",
+            "grant-2",
+            Duration::from_secs(90),
+            {
+                let timeout_keys = timeout_keys.clone();
+                move |key| async move {
+                    timeout_keys.lock().unwrap().push(key);
+                    std::future::pending::<Result<Outcome, &'static str>>().await
+                }
+            },
+            |_| true,
+            |outcome| async move { Ok(outcome) },
+            "unconfirmed",
+        )
+        .await;
+    assert_eq!(timed_out, Err("unconfirmed"));
+
+    let retry: Result<Outcome, &'static str> = coordinator
+        .redeem_with_timeout(
+            "acct-timeout",
+            "grant-2",
+            Duration::from_secs(90),
+            {
+                let timeout_keys = timeout_keys.clone();
+                move |key| async move {
+                    timeout_keys.lock().unwrap().push(key);
+                    Ok(Outcome::Reset)
+                }
+            },
+            |_| true,
+            |outcome| async move { Ok(outcome) },
+            "unconfirmed",
+        )
+        .await;
+    assert_eq!(retry, Ok(Outcome::Reset));
+    let recorded = timeout_keys.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[0], recorded[1],
+        "consume timeout must retain idempotency key regardless of settled()"
+    );
+}
+
+#[tokio::test]
+async fn coordinator_cancelled_queued_redemption_sends_zero_upstream_calls() {
+    use std::time::Duration;
+    let coordinator = Arc::new(ResetCreditCoordinator::default());
+    let sent = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let a_started = Arc::new(tokio::sync::Notify::new());
+    let a_release = Arc::new(tokio::sync::Notify::new());
+
+    let task_a = tokio::spawn({
+        let coordinator = coordinator.clone();
+        let sent = sent.clone();
+        let a_started = a_started.clone();
+        let a_release = a_release.clone();
+        async move {
+            coordinator
+                .redeem(
+                    "acct-queue",
+                    "grant-a",
+                    move |_| async move {
+                        sent.lock().unwrap().push("grant-a".into());
+                        a_started.notify_one();
+                        a_release.notified().await;
+                        Ok::<Outcome, &'static str>(Outcome::Reset)
+                    },
+                    |_| true,
+                    "aborted",
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), a_started.notified())
+        .await
+        .unwrap();
+
+    // Queue grant-b behind grant-a, then cancel caller B before grant-a completes.
+    let task_b = tokio::spawn({
+        let coordinator = coordinator.clone();
+        let sent = sent.clone();
+        async move {
+            coordinator
+                .redeem(
+                    "acct-queue",
+                    "grant-b",
+                    move |_| async move {
+                        sent.lock().unwrap().push("grant-b".into());
+                        Ok::<Outcome, &'static str>(Outcome::Reset)
+                    },
+                    |_| true,
+                    "aborted",
+                )
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    task_b.abort();
+    assert!(task_b.await.unwrap_err().is_cancelled());
+
+    // Queue grant-c with TWO callers; cancel only one so grant-c still runs once for the remaining caller.
+    let task_c1 = tokio::spawn({
+        let coordinator = coordinator.clone();
+        let sent = sent.clone();
+        async move {
+            coordinator
+                .redeem(
+                    "acct-queue",
+                    "grant-c",
+                    move |_| async move {
+                        sent.lock().unwrap().push("grant-c".into());
+                        Ok::<Outcome, &'static str>(Outcome::Reset)
+                    },
+                    |_| true,
+                    "aborted",
+                )
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let task_c2 = tokio::spawn({
+        let coordinator = coordinator.clone();
+        let sent = sent.clone();
+        async move {
+            coordinator
+                .redeem(
+                    "acct-queue",
+                    "grant-c",
+                    move |_| async move {
+                        sent.lock().unwrap().push("grant-c-dup".into());
+                        Ok::<Outcome, &'static str>(Outcome::Reset)
+                    },
+                    |_| true,
+                    "aborted",
+                )
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    task_c1.abort();
+    assert!(task_c1.await.unwrap_err().is_cancelled());
+
+    a_release.notify_one();
+    assert_eq!(task_a.await.unwrap(), Ok(Outcome::Reset));
+    assert_eq!(task_c2.await.unwrap(), Ok(Outcome::AlreadyRedeemed));
+    assert_eq!(
+        *sent.lock().unwrap(),
+        vec!["grant-a".to_owned(), "grant-c".to_owned()],
+        "Finding 2: cancelled queued grant-b must not send; grant-c with live waiter still runs once"
+    );
+}
+
+#[tokio::test]
+async fn coordinator_shutdown_cancels_queued_and_aborts_stuck_in_flight_after_grace() {
+    use std::time::Duration;
+    let coordinator = Arc::new(ResetCreditCoordinator::default());
+    let sent = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let a_started = Arc::new(tokio::sync::Notify::new());
+    let a_release = Arc::new(tokio::sync::Notify::new());
+
+    let task_a = tokio::spawn({
+        let coordinator = coordinator.clone();
+        let sent = sent.clone();
+        let a_started = a_started.clone();
+        let a_release = a_release.clone();
+        async move {
+            coordinator
+                .redeem(
+                    "acct-shutdown",
+                    "grant-a",
+                    move |_| async move {
+                        sent.lock().unwrap().push("grant-a".into());
+                        a_started.notify_one();
+                        a_release.notified().await;
+                        Ok::<Outcome, &'static str>(Outcome::Reset)
+                    },
+                    |_| true,
+                    "aborted",
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), a_started.notified())
+        .await
+        .unwrap();
+
+    let task_b = tokio::spawn({
+        let coordinator = coordinator.clone();
+        let sent = sent.clone();
+        async move {
+            coordinator
+                .redeem(
+                    "acct-shutdown",
+                    "grant-b",
+                    move |_| async move {
+                        sent.lock().unwrap().push("grant-b".into());
+                        Ok::<Outcome, &'static str>(Outcome::Reset)
+                    },
+                    |_| true,
+                    "aborted",
+                )
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let started_at = std::time::Instant::now();
+    coordinator.shutdown(Duration::from_millis(150)).await;
+    assert!(
+        started_at.elapsed() < Duration::from_secs(2),
+        "shutdown must complete within bounded grace"
+    );
+    assert_eq!(task_a.await.unwrap(), Err("aborted"));
+    assert_eq!(task_b.await.unwrap(), Err("aborted"));
+
+    // Releasing gate after shutdown must never allow grant-b to run.
+    a_release.notify_one();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(*sent.lock().unwrap(), vec!["grant-a".to_owned()]);
+
+    // New redemptions after shutdown are refused immediately with zero upstream calls.
+    let after_shutdown = coordinator
+        .redeem(
+            "acct-shutdown",
+            "grant-c",
+            {
+                let sent = sent.clone();
+                move |_| async move {
+                    sent.lock().unwrap().push("grant-c".into());
+                    Ok::<Outcome, &'static str>(Outcome::Reset)
+                }
+            },
+            |_| true,
+            "aborted",
+        )
+        .await;
+    assert_eq!(after_shutdown, Err("aborted"));
+    assert_eq!(*sent.lock().unwrap(), vec!["grant-a".to_owned()]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn codex_unconfirmed_usage_failure_and_slow_refresh_clear_stale_credits() {
+    use std::{
+        sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+        time::Duration,
+    };
+    use t3_provider::{
+        catalog::Manifest,
+        discovery::{Driver, VersionProbe},
+        environment::Environment,
+        instances::InstanceSpec,
+        native_probe::{NativeProbe, ProbeLaunch},
+        native_provider::{ExecutableProbe, NativeProvider, NativeProviderContext},
+        service::{ProviderInstanceService, ResetCreditFailure},
+    };
+
+    struct TickClock(AtomicI64);
+    impl ProviderClock for TickClock {
+        fn now_ms(&self) -> i64 {
+            self.0.fetch_add(1_000, Ordering::SeqCst)
+        }
+    }
+    struct CodexExec;
+    #[async_trait]
+    impl ExecutableProbe for CodexExec {
+        async fn version(
+            &self,
+            _: Driver,
+            binary: &str,
+            _: &Environment,
+            _: &std::path::Path,
+        ) -> ServiceResult<VersionProbe> {
+            Ok(VersionProbe {
+                installed: true,
+                version: Some("0.200.0".into()),
+                status: t3_contracts::server::ServerProviderState::Ready,
+                message: None,
+                resolved_executable: Some(binary.into()),
+            })
+        }
+    }
+    #[derive(Default)]
+    struct CodexProbe {
+        redeemed: AtomicBool,
+        drop_usage_after: AtomicBool,
+        slow_after_ms: AtomicU64,
+        keys: std::sync::Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl NativeProbe for CodexProbe {
+        async fn codex(&self, _: ProbeLaunch) -> ServiceResult<Sensitive<Value>> {
+            let redeemed = self.redeemed.load(Ordering::SeqCst);
+            if redeemed {
+                tokio::time::sleep(Duration::from_millis(
+                    self.slow_after_ms.load(Ordering::SeqCst),
+                ))
+                .await;
+            }
+            let mut raw = json!({
+                "account": {"type": "chatgpt", "email": "me@example.invalid", "planType": "plus"},
+                "nativeUsage": true,
+                "rateLimits": {
+                    "rateLimits": {"primary": {"usedPercent": if redeemed {0} else {100}, "windowDurationMins": 300, "resetsAt": 1_893_456_000}},
+                    "rateLimitResetCredits": {"availableCount": if redeemed {1} else {2}}
+                },
+                "models": []
+            });
+            if redeemed && self.drop_usage_after.load(Ordering::SeqCst) {
+                raw.as_object_mut().unwrap().remove("rateLimits");
+            }
+            Ok(Sensitive::new(raw))
+        }
+        async fn claude(&self, _: ProbeLaunch) -> ServiceResult<Sensitive<Value>> {
+            Err(ServiceError::Unavailable)
+        }
+        async fn consume_codex_reset(&self, _: ProbeLaunch, key: String) -> ServiceResult<Outcome> {
+            self.keys.lock().unwrap().push(key);
+            self.redeemed.store(true, Ordering::SeqCst);
+            Ok(Outcome::Reset)
+        }
+    }
+
+    for (label, drop_usage, slow_ms) in [
+        ("CODEX-STALE", true, 0u64),
+        ("CODEX-SLOW", true, 23_000),
+        ("CODEX-SLOW-OK", false, 95_000),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let probe = Arc::new(CodexProbe::default());
+        let codex = NativeProvider::new(
+            Arc::new(InstanceSpec {
+                instance_id: "codex-a".into(),
+                driver: "codex".into(),
+                display_name: Some("Codex".into()),
+                accent_color: None,
+                enabled: true,
+                config: json!({}),
+                variables: vec![],
+            }),
+            NativeProviderContext {
+                environment: Environment::default(),
+                home: tmp.path().to_path_buf(),
+                cwd: tmp.path().to_path_buf(),
+                platform: Platform::Linux,
+                managed_mcp: false,
+                server_version: "0.0.1".into(),
+            },
+            probe.clone(),
+            Arc::new(CodexExec),
+            Arc::new(TickClock(AtomicI64::new(1_800_000_000_000))),
+            Arc::new(Manifest::bundled().unwrap()),
+        )
+        .with_reset_coordinator(Arc::new(ResetCreditCoordinator::default()));
+
+        let mut reset_sub = codex.subscribe_reset_snapshots().unwrap();
+        codex.snapshot(None, false).await.unwrap();
+        probe.drop_usage_after.store(drop_usage, Ordering::SeqCst);
+        probe.slow_after_ms.store(slow_ms, Ordering::SeqCst);
+
+        let t = tokio::time::Instant::now();
+        let first = codex.consume_reset_credit(None).await;
+        assert_eq!(
+            first,
+            Err(ResetCreditFailure::CodexRefreshFailed),
+            "{label}: spent credit with unconfirmed/slow refresh must return CodexRefreshFailed, never CodexFailed"
+        );
+        assert!(
+            t.elapsed() < Duration::from_secs(80),
+            "{label}: refresh must stop at its own 60s deadline, elapsed {:?}",
+            t.elapsed()
+        );
+        let stored = codex.current_snapshot().await.unwrap();
+        let credits = stored
+            .usage_limits
+            .as_ref()
+            .and_then(Option::as_ref)
+            .and_then(|u| u.reset_credits.as_ref())
+            .and_then(Option::as_ref);
+        assert!(
+            credits.is_none(),
+            "{label}: Z01 / Finding 3 must unconditionally clear stale reset_credits after unconfirmed Reset, got {credits:?}"
+        );
+        assert!(
+            reset_sub.has_changed().unwrap(),
+            "{label}: reset_updates channel must publish cleared snapshot"
+        );
+        let pushed = reset_sub.borrow_and_update().clone().unwrap();
+        assert!(
+            pushed
+                .usage_limits
+                .as_ref()
+                .and_then(Option::as_ref)
+                .and_then(|u| u.reset_credits.as_ref())
+                .and_then(Option::as_ref)
+                .is_none(),
+            "{label}: published reset snapshot must also have cleared reset_credits"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn claude_unconfirmed_usage_read_failure_clears_stale_credits_and_blocks_second_spend() {
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+    use t3_provider::{
+        catalog::Manifest,
+        discovery::{Driver, VersionProbe},
+        environment::Environment,
+        instances::InstanceSpec,
+        native_probe::{NativeProbe, ProbeLaunch},
+        native_provider::{ExecutableProbe, NativeProvider, NativeProviderContext},
+        service::{ProviderInstanceService, ResetCreditFailure},
+    };
+
+    struct TickClock(AtomicI64);
+    impl ProviderClock for TickClock {
+        fn now_ms(&self) -> i64 {
+            self.0.fetch_add(1_000, Ordering::SeqCst)
+        }
+    }
+    struct ClaudeExec;
+    #[async_trait]
+    impl ExecutableProbe for ClaudeExec {
+        async fn version(
+            &self,
+            _: Driver,
+            binary: &str,
+            _: &Environment,
+            _: &std::path::Path,
+        ) -> ServiceResult<VersionProbe> {
+            Ok(VersionProbe {
+                installed: true,
+                version: Some("2.1.301".into()),
+                status: t3_contracts::server::ServerProviderState::Ready,
+                message: None,
+                resolved_executable: Some(binary.into()),
+            })
+        }
+    }
+    struct SharedClaudeProbe(Arc<AtomicBool>);
+    #[async_trait]
+    impl NativeProbe for SharedClaudeProbe {
+        async fn codex(&self, _: ProbeLaunch) -> ServiceResult<Sensitive<Value>> {
+            Err(ServiceError::Unavailable)
+        }
+        async fn claude(&self, _: ProbeLaunch) -> ServiceResult<Sensitive<Value>> {
+            let mut raw = json!({
+                "initialize": {
+                    "account": {"email": "a@example.invalid", "subscriptionType": "max", "organizationUuid": "org-a"},
+                    "models": [],
+                    "commands": []
+                },
+                "workspaceId": "org-a",
+                "usageCheckedAt": "2026-06-20T00:00:00.000Z"
+            });
+            if !self.0.load(Ordering::SeqCst) {
+                raw["usage"] = json!({
+                    "rate_limits_available": true,
+                    "rate_limits": {
+                        "five_hour": {"utilization": 100, "resets_at": "2026-06-20T05:00:00Z"}
+                    }
+                });
+            }
+            Ok(Sensitive::new(raw))
+        }
+    }
+    struct ClaudeHttp {
+        redeemed: Arc<AtomicBool>,
+        posts: AtomicUsize,
+    }
+    #[async_trait]
+    impl HttpTransport for ClaudeHttp {
+        async fn send(&self, request: HttpRequest) -> ServiceResult<HttpResponse> {
+            if request.method == "POST" {
+                self.posts.fetch_add(1, Ordering::SeqCst);
+                self.redeemed.store(true, Ordering::SeqCst);
+                Ok(HttpResponse {
+                    status: 200,
+                    body: Sensitive::new(json!({"result": "reset"})),
+                })
+            } else {
+                Ok(HttpResponse {
+                    status: 200,
+                    body: Sensitive::new(json!({
+                        "cedar_ember": {
+                            "eligible": true,
+                            "next_grant_id": "grant-a",
+                            "grants": [{"id": "grant-a", "resets_left": 1, "usable_now": true, "clears": ["five_hour"]}]
+                        }
+                    })),
+                })
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join(".credentials.json"),
+        json!({"claudeAiOauth":{"accessToken":"secret-token"}}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join(".claude.json"),
+        json!({"oauthAccount":{"organizationUuid":"org-a"}}).to_string(),
+    )
+    .unwrap();
+    let redeemed = Arc::new(AtomicBool::new(false));
+    let http = Arc::new(ClaudeHttp {
+        redeemed: redeemed.clone(),
+        posts: AtomicUsize::new(0),
+    });
+    let provider = NativeProvider::new(
+        Arc::new(InstanceSpec {
+            instance_id: "claude-a".into(),
+            driver: "claudeAgent".into(),
+            display_name: Some("Claude".into()),
+            accent_color: None,
+            enabled: true,
+            config: json!({"homePath": tmp.path()}),
+            variables: vec![],
+        }),
+        NativeProviderContext {
+            environment: Environment::default(),
+            home: tmp.path().to_path_buf(),
+            cwd: tmp.path().to_path_buf(),
+            platform: Platform::Linux,
+            managed_mcp: false,
+            server_version: "0.0.1".into(),
+        },
+        Arc::new(SharedClaudeProbe(redeemed)),
+        Arc::new(ClaudeExec),
+        Arc::new(TickClock(AtomicI64::new(1_800_000_000_000))),
+        Arc::new(Manifest::bundled().unwrap()),
+    )
+    .with_reset_coordinator(Arc::new(ResetCreditCoordinator::default()))
+    .with_reset_client(Arc::new(ClaudeResetClient {
+        http: http.clone(),
+        clock: Arc::new(TickClock(AtomicI64::new(1_800_000_000_000))),
+        platform: Platform::Linux,
+    }));
+
+    provider.snapshot(None, false).await.unwrap();
+    let first = provider.consume_reset_credit(Some("grant-a")).await;
+    assert_eq!(first, Err(ResetCreditFailure::ClaudeRefreshFailed));
+    let stored = provider.current_snapshot().await.unwrap();
+    assert!(
+        stored
+            .usage_limits
+            .as_ref()
+            .and_then(Option::as_ref)
+            .and_then(|u| u.reset_credits.as_ref())
+            .and_then(Option::as_ref)
+            .is_none(),
+        "Z01: Claude stale reset_credits must be cleared even when snapshot() preserved old usage"
+    );
+    let second = provider
+        .consume_reset_credit(Some("grant-a"))
+        .await
+        .unwrap();
+    assert_eq!(second, Outcome::NoCredit);
+    assert_eq!(
+        http.posts.load(Ordering::SeqCst),
+        1,
+        "second press after unconfirmed refresh must not send a second POST"
+    );
+}

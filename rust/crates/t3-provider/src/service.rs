@@ -78,6 +78,9 @@ pub trait ProviderInstanceService: Send + Sync {
     fn subscribe_snapshots(&self) -> Option<watch::Receiver<Option<ServerProvider>>> {
         None
     }
+    fn subscribe_reset_snapshots(&self) -> Option<watch::Receiver<Option<ServerProvider>>> {
+        None
+    }
     async fn hydrate_cached_snapshot(&self, _cached: ServerProvider) -> Option<ServerProvider> {
         None
     }
@@ -138,6 +141,7 @@ pub trait GlobalProviderSources: Send + Sync {
         &self,
         providers: ServerProviders,
     ) -> ServiceResult<ServerProviders>;
+    async fn shutdown(&self) {}
 }
 #[async_trait]
 pub trait CatalogRefresh: Send + Sync {
@@ -264,6 +268,11 @@ impl ProviderService {
     }
     pub async fn set_global_sources(&self, sources: Arc<dyn GlobalProviderSources>) {
         *self.sources.write().await = Some(sources);
+    }
+    pub async fn shutdown_global_sources(&self) {
+        if let Some(sources) = self.sources.read().await.clone() {
+            sources.shutdown().await;
+        }
     }
     pub async fn consume_reset_credit(
         &self,

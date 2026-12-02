@@ -452,6 +452,11 @@ pub(super) mod provider_sources {
                 ),
             ))
         }
+        async fn shutdown(&self) {
+            self.snapshots
+                .shutdown(std::time::Duration::from_secs(3))
+                .await;
+        }
     }
     fn refresh_references(
         settings: Option<&t3_contracts::settings::ServerSettings>,

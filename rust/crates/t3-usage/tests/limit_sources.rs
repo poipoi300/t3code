@@ -533,7 +533,9 @@ async fn concurrent_redemptions_for_same_account_spend_at_most_one_credit() {
                 .await
         }
     });
-    probe.started.notified().await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), probe.started.notified())
+        .await
+        .expect("cold-start hub redemption must fetch snapshot and reach probe.consume (Z09)");
     let second = tokio::spawn({
         let sources = sources.clone();
         let cfg = cfg.clone();
@@ -615,7 +617,9 @@ async fn cancelled_hub_leader_keeps_detached_task_and_waiter_never_redeems_twice
                 .await
         }
     });
-    probe.started.notified().await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), probe.started.notified())
+        .await
+        .expect("cold-start hub redemption must fetch snapshot and reach probe.consume (Z09)");
 
     let second = tokio::spawn({
         let sources = sources.clone();
@@ -725,7 +729,9 @@ async fn refuses_unknown_credit_id_and_queues_distinct_credits_sequentially() {
                 .await
         }
     });
-    probe.started.notified().await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), probe.started.notified())
+        .await
+        .expect("cold-start hub redemption must fetch snapshot and reach probe.consume (Z09)");
     let second = tokio::spawn({
         let sources = sources.clone();
         let cfg = cfg.clone();
@@ -824,4 +830,219 @@ async fn slow_cooldown_clear_past_15s_still_reports_reset_and_publishes_snapshot
             .and_then(Option::as_ref)
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn cold_start_hub_redemption_fetches_snapshot_before_consuming() {
+    struct ColdProbe {
+        reads: AtomicUsize,
+        consumes: AtomicUsize,
+    }
+    impl LimitSourceProbe for ColdProbe {
+        fn accounts<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+        ) -> ProbeFuture<'a, Vec<UsageLimitSourceAccount>> {
+            Box::pin(async {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![
+                    serde_json::from_value(json!({
+                        "id": "acct-a",
+                        "driver": "codex",
+                        "usageLimits": {
+                            "checkedAt": AT,
+                            "windows": [],
+                            "resetCredits": { "availableCount": 1, "nextCreditId": "credit-cold" }
+                        }
+                    }))
+                    .unwrap(),
+                ])
+            })
+        }
+        fn consume<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+        ) -> ProbeFuture<'a, ProviderConsumeResetCreditResult> {
+            self.consumes.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(serde_json::from_value(json!({"outcome":"reset"})).unwrap()) })
+        }
+    }
+    let probe = Arc::new(ColdProbe {
+        reads: AtomicUsize::new(0),
+        consumes: AtomicUsize::new(0),
+    });
+    let sources = UsageLimitSources::new(probe.clone());
+    let cfg = config("hub-a", "https://hub-a.invalid");
+    // No prior refresh(): cold-start redemption must fetch snapshot first (kills Z09 immediately).
+    let res = sources
+        .consume_reset_credit(&[cfg], "hub-a", "acct-a", "credit-cold", AT)
+        .await
+        .expect("Z09: cold-start hub redemption must succeed after initial snapshot read");
+    assert_eq!(json!(res)["outcome"], "reset");
+    assert_eq!(probe.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(probe.consumes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn cancelled_queued_hub_redemption_and_shutdown_send_zero_extra_consumes() {
+    struct GatedHubProbe {
+        consumed: std::sync::Mutex<Vec<String>>,
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+    impl LimitSourceProbe for GatedHubProbe {
+        fn accounts<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+        ) -> ProbeFuture<'a, Vec<UsageLimitSourceAccount>> {
+            Box::pin(async {
+                Ok(vec![
+                    serde_json::from_value(json!({
+                        "id": "acct-a",
+                        "driver": "codex",
+                        "usageLimits": {
+                            "checkedAt": AT,
+                            "windows": [],
+                            "resetCredits": { "availableCount": 1, "nextCreditId": "credit-a" }
+                        }
+                    }))
+                    .unwrap(),
+                    serde_json::from_value(json!({
+                        "id": "acct-b",
+                        "driver": "codex",
+                        "usageLimits": {
+                            "checkedAt": AT,
+                            "windows": [],
+                            "resetCredits": { "availableCount": 1, "nextCreditId": "credit-b" }
+                        }
+                    }))
+                    .unwrap(),
+                ])
+            })
+        }
+        fn consume<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            account_id: &'a str,
+            _: &'a str,
+        ) -> ProbeFuture<'a, ProviderConsumeResetCreditResult> {
+            let account = account_id.to_owned();
+            Box::pin(async move {
+                self.consumed.lock().unwrap().push(account.clone());
+                if account == "acct-a" {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(serde_json::from_value(json!({"outcome":"reset"})).unwrap())
+            })
+        }
+    }
+
+    // Finding 2: cancelled queued hub redemption sends 0 upstream consumes.
+    {
+        let probe = Arc::new(GatedHubProbe {
+            consumed: std::sync::Mutex::new(vec![]),
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let sources = Arc::new(UsageLimitSources::new(probe.clone()));
+        let cfg = config("hub-a", "https://hub-a.invalid");
+        sources
+            .refresh(std::slice::from_ref(&cfg), AT)
+            .await
+            .unwrap();
+
+        let first = tokio::spawn({
+            let sources = sources.clone();
+            let cfg = cfg.clone();
+            async move {
+                sources
+                    .consume_reset_credit(&[cfg], "hub-a", "acct-a", "credit-a", AT)
+                    .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), probe.started.notified())
+            .await
+            .unwrap();
+
+        let queued = tokio::spawn({
+            let sources = sources.clone();
+            let cfg = cfg.clone();
+            async move {
+                sources
+                    .consume_reset_credit(&[cfg], "hub-a", "acct-b", "credit-b", AT)
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        queued.abort();
+        assert!(queued.await.unwrap_err().is_cancelled());
+
+        probe.release.notify_one();
+        assert_eq!(json!(first.await.unwrap().unwrap())["outcome"], "reset");
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(
+            *probe.consumed.lock().unwrap(),
+            vec!["acct-a".to_owned()],
+            "Finding 2: cancelled queued hub redemption must not execute after lock release"
+        );
+    }
+
+    // Finding 4: shutdown() cancels queued hub tasks immediately and aborts stuck in-flight ones.
+    {
+        let probe = Arc::new(GatedHubProbe {
+            consumed: std::sync::Mutex::new(vec![]),
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let sources = Arc::new(UsageLimitSources::new(probe.clone()));
+        let cfg = config("hub-a", "https://hub-a.invalid");
+        sources
+            .refresh(std::slice::from_ref(&cfg), AT)
+            .await
+            .unwrap();
+
+        let first = tokio::spawn({
+            let sources = sources.clone();
+            let cfg = cfg.clone();
+            async move {
+                sources
+                    .consume_reset_credit(&[cfg], "hub-a", "acct-a", "credit-a", AT)
+                    .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), probe.started.notified())
+            .await
+            .unwrap();
+
+        let queued = tokio::spawn({
+            let sources = sources.clone();
+            let cfg = cfg.clone();
+            async move {
+                sources
+                    .consume_reset_credit(&[cfg], "hub-a", "acct-b", "credit-b", AT)
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        sources
+            .shutdown(std::time::Duration::from_millis(150))
+            .await;
+        assert!(first.await.unwrap().is_err());
+        assert!(queued.await.unwrap().is_err());
+        probe.release.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            *probe.consumed.lock().unwrap(),
+            vec!["acct-a".to_owned()],
+            "Finding 4: queued hub redemption must never run after shutdown() returns"
+        );
+    }
 }

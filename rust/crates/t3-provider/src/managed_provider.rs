@@ -124,6 +124,7 @@ impl ManagedProvider {
         }
         let (changes, _) = watch::channel(Some(initial.clone()));
         let mut source_changes = source.subscribe_snapshots();
+        let mut reset_changes = source.subscribe_reset_snapshots();
         let core = Arc::new(Core {
             source,
             state: Mutex::new(State {
@@ -172,6 +173,23 @@ impl ManagedProvider {
                     }
                     if changes.changed().await.is_err() {
                         break;
+                    }
+                }
+            })));
+        }
+        if let Some(mut changes) = reset_changes.take() {
+            let weak = Arc::downgrade(&provider.core);
+            tasks.push(Task(tokio::spawn(async move {
+                // Skip any initial value; publish only new reset-credit updates.
+                changes.borrow_and_update();
+                while changes.changed().await.is_ok() {
+                    let value = changes.borrow_and_update().clone();
+                    if let Some(value) = value {
+                        let Some(provider) = weak.upgrade() else {
+                            break;
+                        };
+                        let generation = provider.generation().await;
+                        let _ = provider.publish_snapshot(generation, value, false).await;
                     }
                 }
             })));
@@ -671,26 +689,24 @@ impl ProviderInstanceService for ManagedProvider {
         t3_contracts::provider_usage_limits::ProviderConsumeResetCreditOutcome,
         crate::service::ResetCreditFailure,
     > {
-        let core = self.core.clone();
-        let credit = credit.map(str::to_owned);
-        // Spawn a detached task so cancelling or dropping the caller RPC never interrupts
-        // snapshot publication once the redemption completes.
-        let handle = tokio::spawn(async move {
-            let result = core.source.consume_reset_credit(credit.as_deref()).await;
-            let should_publish = matches!(
-                result,
-                Ok(_)
-                    | Err(crate::service::ResetCreditFailure::ClaudeRefreshFailed
-                        | crate::service::ResetCreditFailure::CodexRefreshFailed)
-            );
-            if should_publish && let Some(snapshot) = core.source.current_snapshot().await {
-                let generation = core.generation().await;
-                let _ = core.publish_snapshot(generation, snapshot, false).await;
-            }
-            result
-        });
-        handle
-            .await
-            .unwrap_or(Err(crate::service::ResetCreditFailure::Aborted))
+        // Await directly so dropping a queued caller immediately cancels its waiter guard
+        // in `ResetCreditCoordinator` before any upstream POST starts. Once a POST starts,
+        // `NativeProvider` detaches it and pushes its final snapshot over `reset_updates` so
+        // `ManagedProvider` still publishes even if the caller dropped mid-flight.
+        let result = self.core.source.consume_reset_credit(credit).await;
+        let should_publish = matches!(
+            result,
+            Ok(_)
+                | Err(crate::service::ResetCreditFailure::ClaudeRefreshFailed
+                    | crate::service::ResetCreditFailure::CodexRefreshFailed)
+        );
+        if should_publish && let Some(snapshot) = self.core.source.current_snapshot().await {
+            let generation = self.core.generation().await;
+            let _ = self
+                .core
+                .publish_snapshot(generation, snapshot, false)
+                .await;
+        }
+        result
     }
 }

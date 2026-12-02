@@ -173,6 +173,7 @@ pub struct ProviderDomain {
     /// Live ACP Registry instances, for the application's session host.
     pub acp_instances: Arc<crate::acp_registry_factory::AcpRegistryInstances>,
     pub managed_codex: Arc<ManagedCodexFactory>,
+    reset_coordinator: Arc<crate::reset_credits::ResetCreditCoordinator>,
     broker_listener: Arc<BrokerListener>,
     cancel: CancellationToken,
     settings_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -315,6 +316,7 @@ impl ProviderDomain {
             background: ports.background.clone(),
             runtimes: RwLock::new(BTreeMap::new()),
         });
+        let reset_coordinator = Arc::new(crate::reset_credits::ResetCreditCoordinator::default());
         let native = Arc::new(DomainNativeFactory {
             context: options.context.clone(),
             protocols: ports.protocols,
@@ -327,6 +329,7 @@ impl ProviderDomain {
             update_checks: settings.enable_provider_update_checks,
             background: ports.background.clone(),
             managed: managed_codex.clone(),
+            reset_coordinator: reset_coordinator.clone(),
         });
         let registry_catalog = Arc::new(RegistryAgentCatalog::new(
             RegistryCatalogOptions {
@@ -471,6 +474,7 @@ impl ProviderDomain {
             coordinator,
             acp_instances,
             managed_codex,
+            reset_coordinator,
             broker_listener,
             cancel,
             settings_task: Mutex::new(Some(settings_task)),
@@ -533,6 +537,10 @@ impl ProviderDomain {
         if let Some(task) = self.settings_task.lock().await.take() {
             let _ = task.await;
         }
+        self.reset_coordinator
+            .shutdown(Duration::from_secs(3))
+            .await;
+        self.providers.shutdown_global_sources().await;
         self.host.close().await?;
         self.auth.close().await;
         self.broker_listener.close().await;
@@ -671,6 +679,7 @@ struct DomainNativeFactory {
     update_checks: bool,
     background: watch::Receiver<BackgroundPolicy>,
     managed: Arc<ManagedCodexFactory>,
+    reset_coordinator: Arc<crate::reset_credits::ResetCreditCoordinator>,
 }
 #[async_trait]
 impl ProviderFactory for DomainNativeFactory {
@@ -723,6 +732,7 @@ impl ProviderFactory for DomainNativeFactory {
             self.manifest.clone(),
         )
         .with_maintenance(maintenance, self.update_checks)
+        .with_reset_coordinator(self.reset_coordinator.clone())
         .with_reset_client(Arc::new(crate::reset_credits::ClaudeResetClient {
             http: self.http.clone(),
             clock: self.clock.clone(),
