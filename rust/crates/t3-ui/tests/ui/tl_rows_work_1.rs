@@ -38,7 +38,10 @@ fn source_entry(id: &str, suffix: &str) -> Rc<TimelineEntry> {
         }
         work["projectedItem"] = json!({"position":0,"visibility":"local","sourceThreadId":"thread","sourceItemId":id,"item":item});
     }
-    if matches!(id, "file-change" | "file-change-metadata") {
+    if matches!(
+        id,
+        "file-change" | "file-change-metadata" | "file-change-failed"
+    ) {
         work["itemType"] = json!("file_change");
         work["label"] = json!("Edited example.rs");
         work["projectedItem"] = json!({
@@ -50,6 +53,15 @@ fn source_entry(id: &str, suffix: &str) -> Rc<TimelineEntry> {
                 "fileName":"src/example.rs","additions":1,"deletions":1,
                 "diffStr":"diff --git a/src/example.rs b/src/example.rs\n--- a/src/example.rs\n+++ b/src/example.rs\n@@ -3 +3 @@\n-old_sample\n+new_sample\n"}
         });
+    }
+    if id == "file-change-failed" {
+        let item = &mut work["projectedItem"]["item"];
+        item["status"] = json!("failed");
+        item["diffStr"] = json!("String to replace not found");
+    }
+    if id == "file-change" {
+        work["projectedItem"]["item"]["changes"] =
+            json!([{"operation":"update","path":"src/example.rs"}]);
     }
     if id == "file-change-metadata" {
         let item = &mut work["projectedItem"]["item"];
@@ -157,6 +169,7 @@ fn WorkFixture() -> impl IntoElement {
         ("Custom icon example", "custom"),
         ("File change example", "file-change"),
         ("File metadata example", "file-change-metadata"),
+        ("Failed file example", "file-change-failed"),
     ] {
         root = root.child(control(label, id, move || selected.set(id)));
     }
@@ -361,19 +374,15 @@ fn untintable_tool_icons_keep_the_separate_failure_marker() {
 }
 
 #[test]
-fn file_change_expands_into_a_styled_diff() {
-    static UI: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = UI.lock().expect("UI fixture");
+fn a_successful_file_edit_has_metadata_without_inline_code() {
     let mut app = fixture(DESKTOP);
     app.press("id:file-change").expect("select file edit");
-    assert!(!app.screen().matches("id:work-inline-diff").unwrap());
     app.press("id:work-entry-file-change")
         .expect("expand file edit");
-    app.wait_for("id:work-inline-diff").expect("styled diff");
-    app.wait_for("old_sample").expect("removed line");
-    app.wait_for("new_sample").expect("added line");
-    app.press("id:work-entry-file-change")
-        .expect("collapse file edit");
+    app.wait_for("text:src/example.rs").expect("file path");
+    app.wait_for("text:update src/example.rs")
+        .expect("recorded operations even with a patch");
+    assert!(!app.screen().shows("new_sample"));
     assert!(!app.screen().matches("id:work-inline-diff").unwrap());
 }
 
@@ -390,4 +399,15 @@ fn a_metadata_only_file_edit_lists_all_recorded_operations() {
         "text:update src/example.rs\nrename src/before.rs → src/after.rs (Rust, text/plain)",
     )
     .expect("both recorded operations in order");
+}
+
+#[test]
+fn a_failed_file_edit_shows_the_original_error_text() {
+    let mut app = fixture(DESKTOP);
+    app.press("id:file-change-failed")
+        .expect("select file edit");
+    app.press("id:work-entry-file-change-failed")
+        .expect("expand file edit");
+    app.wait_for("text:String to replace not found")
+        .expect("the documented failure");
 }

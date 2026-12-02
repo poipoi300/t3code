@@ -1,5 +1,6 @@
 //! The diff lane's binding: `screens::panel::diff::DiffPanelBackend` over the client's
 //! `DiffPanelService`. Mount with `diff::diff_panel_runtime(&client)`.
+use crate::runtime::Rt;
 use crate::screens::panel::diff::{DiffPanelBackend, DiffPanelRuntime};
 use futures::{future::LocalBoxFuture, stream::LocalBoxStream};
 use std::rc::Rc;
@@ -10,10 +11,12 @@ use t3_client::{
     types::ThreadKey,
     workspace::diff_panel::{
         BaseRefChoice, BaseRefTarget, BranchCommitsView, DiffPanelService, DiffPanelSnapshot,
-        comments::{CommentAnnotation, Side},
+        comments::Side,
     },
 };
-use t3_contracts::{base_schemas::RunId, settings::DiffLayout};
+use t3_contracts::{
+    base_schemas::RunId, orchestration_v2::OrchestrationV2GetTurnItemInput, settings::DiffLayout,
+};
 
 struct DiffBinding<P: Platform + Clone + 'static>(DiffPanelService<P>);
 
@@ -25,7 +28,16 @@ pub fn diff_panel_runtime<P: Platform + Clone + 'static>(
 
 impl<P: Platform + Clone + 'static> DiffPanelBackend for DiffBinding<P> {
     fn watch(&self, key: ThreadKey) -> LocalBoxStream<'static, Rc<DiffPanelSnapshot>> {
-        self.0.watch(key)
+        let Some(runtime) = nsh_core::prelude::use_context::<Rt>() else {
+            return self.0.watch(key);
+        };
+        let backend = runtime.backend();
+        let service = self.0.clone();
+        self.0.watch_with_tool_detail(key, move |key, input| {
+            backend
+                .file_change_detail(key.clone(), input.clone())
+                .unwrap_or_else(|| service.file_change_detail(key, input))
+        })
     }
     fn watch_repository(&self, key: ThreadKey) -> LocalBoxStream<'static, bool> {
         self.0.watch_repository(key)
@@ -53,6 +65,13 @@ impl<P: Platform + Clone + 'static> DiffPanelBackend for DiffBinding<P> {
         value: &str,
     ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
         self.0.select_scope(key, value)
+    }
+    fn select_tool_call(
+        &self,
+        key: &ThreadKey,
+        input: OrchestrationV2GetTurnItemInput,
+    ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
+        self.0.select_tool_call(key, input)
     }
     fn select_turn(
         &self,
@@ -86,13 +105,13 @@ impl<P: Platform + Clone + 'static> DiffPanelBackend for DiffBinding<P> {
     fn refresh(&self, key: &ThreadKey) {
         self.0.refresh(key);
     }
-    fn draft_comment(
+    fn draft_comment_label(
         &self,
         snapshot: &DiffPanelSnapshot,
         side: Side,
         lines: (usize, usize),
-    ) -> Option<CommentAnnotation> {
-        self.0.draft_comment(snapshot, side, lines)
+    ) -> Option<String> {
+        self.0.draft_comment_label(snapshot, side, lines)
     }
     fn add_review_comment(
         &self,
@@ -103,14 +122,6 @@ impl<P: Platform + Clone + 'static> DiffPanelBackend for DiffBinding<P> {
         text: &str,
     ) -> Result<(), ClientError> {
         self.0.add_review_comment(key, snapshot, side, lines, text)
-    }
-    fn edit_review_comment(
-        &self,
-        key: &ThreadKey,
-        id: &str,
-        text: &str,
-    ) -> Result<(), ClientError> {
-        self.0.edit_review_comment(key, id, text)
     }
     fn remove_review_comment(&self, key: &ThreadKey, id: &str) -> Result<(), ClientError> {
         self.0.remove_review_comment(key, id)

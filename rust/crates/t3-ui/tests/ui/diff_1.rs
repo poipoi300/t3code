@@ -233,6 +233,13 @@ impl DiffPanelBackend for Fake {
         record(format!("scope:{value}"));
         self.done()
     }
+    fn select_tool_call(
+        &self,
+        _: &ThreadKey,
+        _: t3_contracts::orchestration_v2::OrchestrationV2GetTurnItemInput,
+    ) -> LocalBoxFuture<'static, Result<(), t3_client::ClientError>> {
+        unreachable!("the standalone diff fixture has no timeline")
+    }
     fn select_turn(
         &self,
         _: &ThreadKey,
@@ -309,20 +316,14 @@ impl DiffPanelBackend for Fake {
     fn refresh(&self, _: &ThreadKey) {
         record("refresh".into());
     }
-    fn draft_comment(
+    fn draft_comment_label(
         &self,
         _: &DiffPanelSnapshot,
         side: Side,
         lines: (usize, usize),
-    ) -> Option<CommentAnnotation> {
+    ) -> Option<String> {
         record(format!("range:{side:?}:{}-{}", lines.0, lines.1));
-        Some(CommentAnnotation {
-            id: "draft".into(),
-            side,
-            line: lines.1,
-            range_label: "+11".into(),
-            text: String::new(),
-        })
+        Some("+11".into())
     }
     fn add_review_comment(
         &self,
@@ -340,23 +341,6 @@ impl DiffPanelBackend for Fake {
             range_label: "+11".into(),
             text: text.into(),
         });
-        self.publish();
-        Ok(())
-    }
-    fn edit_review_comment(
-        &self,
-        _: &ThreadKey,
-        id: &str,
-        text: &str,
-    ) -> Result<(), t3_client::ClientError> {
-        record(format!("edit:{id}:{text}"));
-        self.inputs
-            .borrow_mut()
-            .comments
-            .iter_mut()
-            .find(|comment| comment.id == id)
-            .expect("saved comment")
-            .text = text.to_owned();
         self.publish();
         Ok(())
     }
@@ -772,7 +756,7 @@ fn an_inline_range_comment_has_keyboard_submit_and_cancel() {
 }
 
 #[test]
-fn a_saved_range_comment_can_be_edited_and_deleted_inline() {
+fn a_saved_range_comment_has_only_delete() {
     let (mut app, _guard) = start(
         DESKTOP,
         Inputs {
@@ -787,17 +771,10 @@ fn a_saved_range_comment_can_be_edited_and_deleted_inline() {
         },
     );
     app.wait_for("Original range note").expect("saved comment");
-    app.press("role:button[Edit comment]").expect("edit inline");
-    app.clear("id:review-comment-editor")
-        .expect("clear the current text");
-    app.type_text("id:review-comment-editor", "Updated range note")
-        .expect("replace draft text");
-    app.press("role:button[Save comment]").expect("save it");
-    app.wait_for("Updated range note")
-        .expect("updated annotation");
-    assert!(calls().contains(&"edit:c1:Updated range note".to_owned()));
+    assert!(!app.screen().matches("role:button[Edit comment]").unwrap());
+    assert!(!app.screen().matches("role:button[Save comment]").unwrap());
     app.press("role:button[Delete comment]").expect("delete it");
-    app.wait_for_gone("Updated range note", nsh_testing::WAIT)
+    app.wait_for_gone("Original range note", nsh_testing::WAIT)
         .expect("comment removed");
 }
 
@@ -833,4 +810,131 @@ fn a_refresh_that_removes_the_selected_lines_releases_the_comment_editor() {
         app.screen().input_text("id:review-comment-editor").unwrap(),
         Some("")
     );
+}
+
+#[test]
+fn comment_editor_submits_with_command_enter_and_keeps_a_blank_draft_open() {
+    let (mut app, _guard) = start(DESKTOP, Inputs::default());
+    app.wait_for("src/a.ts").expect("diff");
+    app.press("text:10 >> nth=1").expect("select a line");
+    app.press("role:button[Add comment]")
+        .expect("start a comment");
+    app.press_key("Meta+Enter").expect("blank keyboard submit");
+    assert!(app.screen().matches("id:review-comment-editor").unwrap());
+    assert!(!calls().iter().any(|call| call.starts_with("comment:")));
+    app.type_text("id:review-comment-editor", "Command Enter note")
+        .expect("type");
+    app.press_key("Meta+Enter").expect("submit");
+    assert!(calls().contains(&"comment:Command Enter note".to_owned()));
+}
+
+fn gutter_child_count(app: &Headless, line: &str) -> usize {
+    let number = app.screen().id(line).expect("gutter number");
+    let nodes = app.screen().layout_nodes();
+    let parent = |id| {
+        nodes
+            .iter()
+            .find(|node| node.id == id)
+            .expect("laid out gutter")
+            .parent
+    };
+    let gutter_row = parent(parent(parent(number)));
+    nodes
+        .iter()
+        .filter(|node| node.parent == gutter_row)
+        .count()
+}
+
+#[test]
+fn the_gutter_keeps_the_draft_selection_highlight_when_another_line_is_pressed() {
+    let (mut app, _guard) = start(DESKTOP, Inputs::default());
+    app.wait_for("src/a.ts").expect("diff");
+    let selected = "text:10 >> nth=1";
+    let before = gutter_child_count(&app, selected);
+    app.press(selected).expect("select the first line");
+    app.press("role:button[Add comment]").expect("open a draft");
+    assert!(
+        gutter_child_count(&app, selected) > before,
+        "NSH mounted a selection tint"
+    );
+    let with_draft = gutter_child_count(&app, selected);
+    app.press("text:12 >> nth=1")
+        .expect("press a different line");
+    assert_eq!(
+        gutter_child_count(&app, selected),
+        with_draft,
+        "the selected tint remains"
+    );
+}
+
+#[test]
+fn an_open_editor_only_allows_one_draft() {
+    let (mut app, _guard) = start(DESKTOP, Inputs::default());
+    app.wait_for("src/a.ts").expect("diff");
+    app.press("text:10 >> nth=1").expect("select a line");
+    app.press("role:button[Add comment]").expect("open a draft");
+    app.press("text:12 >> nth=1")
+        .expect("try to select another line");
+    assert!(!app.screen().matches("role:button[Add comment]").unwrap());
+    app.press_key("Escape").expect("clear the first draft");
+    app.press("text:12 >> nth=1")
+        .expect("select a line after cancel");
+    app.press("role:button[Add comment]")
+        .expect("open the next draft");
+    assert!(calls().contains(&"range:New:2-2".to_owned()));
+}
+
+#[test]
+fn a_cross_side_shift_selection_cannot_start_a_narrowed_comment() {
+    let (mut app, _guard) = start(DESKTOP, Inputs::default());
+    app.wait_for("src/a.ts").expect("diff");
+    app.press("text:11 >> nth=0")
+        .expect("select a removed line");
+    app.hold_keys("Shift", true).unwrap();
+    app.press("text:11 >> nth=1")
+        .expect("extend onto the added side");
+    app.hold_keys("Shift", false).unwrap();
+    assert!(!app.screen().matches("role:button[Add comment]").unwrap());
+}
+
+fn line_y(app: &Headless, selector: &str) -> Points {
+    let id = app.screen().id(selector).expect("diff row element");
+    app.screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|node| node.id == id)
+        .expect("mounted diff row")
+        .bounds
+        .origin
+        .y
+}
+
+#[test]
+fn an_upward_drag_places_the_draft_and_saved_comment_on_the_top_line() {
+    let (mut app, _guard) = start(DESKTOP, Inputs::default());
+    app.wait_for("src/a.ts").expect("diff");
+    let bottom = "text:12 >> nth=1";
+    let dy = line_y(&app, "text:10 >> nth=1") - line_y(&app, bottom);
+    app.drag(bottom, point(px(0.0), dy))
+        .expect("drag up to line 10");
+    app.press("role:button[Add comment]")
+        .expect("open the upward selection");
+    assert!(line_y(&app, "id:review-comment-editor") < line_y(&app, "text:new"));
+    app.type_text("id:review-comment-editor", "Top line note")
+        .expect("type");
+    app.press_key("Ctrl+Enter").expect("submit");
+    assert!(line_y(&app, "text:Top line note") < line_y(&app, "text:new"));
+}
+
+#[test]
+fn a_drag_to_an_opposite_side_cannot_create_a_single_line_comment() {
+    let (mut app, _guard) = start(DESKTOP, Inputs::default());
+    app.wait_for("src/a.ts").expect("diff");
+    let old = "text:11 >> nth=0";
+    app.press(old)
+        .expect("select the original line before dragging");
+    let dy = line_y(&app, "text:11 >> nth=1") - line_y(&app, old);
+    app.drag(old, point(px(0.0), dy))
+        .expect("drag across the replacement");
+    assert!(!app.screen().matches("role:button[Add comment]").unwrap());
 }

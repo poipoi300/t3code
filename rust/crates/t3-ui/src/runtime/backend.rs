@@ -10,15 +10,15 @@ use std::rc::Rc;
 use futures::future::LocalBoxFuture;
 use futures::stream::LocalBoxStream;
 use futures::{FutureExt, StreamExt};
-use t3_client::ClientError;
 use t3_client::composition::{ClientRuntime, CommandOutputLease, QueryLease};
 use t3_client::connection::{ConnectedClient, ConnectionFailure, FailureKind, PairingInput};
 use t3_client::platform::Platform;
 use t3_client::services::resources::ResourcePolicy;
 use t3_client::types::{EnvironmentId, ThreadKey};
+use t3_client::workspace::diff_panel::FileChangeDetail;
 use t3_contracts::base_schemas::TurnItemId;
 use t3_contracts::orchestration_v2::{
-    OrchestrationV2GetTurnItemInput, OrchestrationV2GetTurnItemResult, TurnItemFileChange,
+    OrchestrationV2GetTurnItemInput, OrchestrationV2GetTurnItemResult,
 };
 use t3_contracts::rpc::WsOrchestrationV2GetTurnItemRpc;
 
@@ -35,8 +35,6 @@ use super::services::{
 pub type HostClient = ClientRuntime<t3_platform::NativePlatform>;
 #[cfg(target_arch = "wasm32")]
 pub type HostClient = ClientRuntime<t3_platform::WebPlatform>;
-
-type FileChangeDetail = LocalBoxFuture<'static, Result<Option<TurnItemFileChange>, ClientError>>;
 
 pub trait Backend {
     /// Pairs with the server the user described and registers it. Validation and its messages

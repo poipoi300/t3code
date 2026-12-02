@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use t3_contracts::orchestration_v2::TurnItemFileChange;
+use t3_contracts::orchestration_v2::{OrchestrationV2TurnItemStatus, TurnItemFileChange};
 
 use super::files::{RenderablePatch, complete_patch_prefix, renderable_patch};
 use crate::view_logic::JsTrim;
@@ -10,6 +10,7 @@ use crate::view_logic::JsTrim;
 const TRANSPORT_LIMIT: usize = 256 * 1024;
 const TRANSPORT_MARKER: &str = "\n… output truncated for transport";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCallPreview {
     pub patch: Option<RenderablePatch>,
     pub before: Option<String>,
@@ -26,6 +27,15 @@ fn recorded(value: Option<&str>) -> (Option<&str>, bool) {
         Some(text) => (Some(&text[..end.min(text.len())]), true),
         None => (Some(&value[..end]), end < value.len()),
     }
+}
+
+pub fn failed_file_change_text(item: &TurnItemFileChange) -> Option<&str> {
+    if item.status != OrchestrationV2TurnItemStatus::Failed {
+        return None;
+    }
+    recorded(item.diff_str.as_ref().and_then(|s| s.as_deref()))
+        .0
+        .filter(|text| !text.js_trim().is_empty())
 }
 
 pub fn tool_call_preview(item: &TurnItemFileChange) -> ToolCallPreview {

@@ -38,7 +38,7 @@ fn oracle(script: &str, payload: Value) -> Value {
 #[test]
 fn rust_range_comments_match_the_typescript_formatting_and_normalization() {
     let ranges = json!([
-        {"start":10,"side":"additions","end":12,"endSide":"additions"},
+        {"start":12,"side":"additions","end":10,"endSide":"additions"},
         {"start":11,"side":"deletions","end":91,"endSide":"additions"},
         {"start":91,"side":"additions","end":11,"endSide":"deletions"},
         {"start":91,"side":"additions","end":12,"endSide":"additions"},
@@ -188,4 +188,21 @@ fn a_truncated_tool_patch_without_complete_hunks_keeps_its_recorded_text() {
             Some(RenderablePatch::Raw(Rc::from(recorded_text)))
         );
     }
+}
+
+#[test]
+fn recorded_tool_content_is_capped_at_a_utf8_boundary() {
+    let source = format!("x{}", "é".repeat(256 * 1024));
+    let item = json!({
+        "id":"edit","threadId":"thread","runId":null,"nodeId":null,"providerThreadId":null,
+        "providerTurnId":null,"nativeItemRef":null,"parentItemId":null,"ordinal":1,
+        "title":null,"startedAt":null,"completedAt":null,"updatedAt":"2026-12-02T00:00:00Z",
+        "type":"file_change","status":"completed","fileName":"src/a.ts","newStr":source
+    });
+    let OrchestrationV2TurnItem::FileChange(item) = serde_json::from_value(item).unwrap() else {
+        panic!("file edit");
+    };
+    let preview = tool_call_preview(&item);
+    assert!(preview.truncated);
+    assert_eq!(preview.after.as_deref(), Some(&source[..256 * 1024 - 1]));
 }

@@ -2,14 +2,15 @@
 
 use std::rc::Rc;
 
-use nsh_base::{DiffAnnotation, DiffLineRange, DiffSide, DiffView, DiffViewApi};
+use nsh_base::{DiffAnnotation, DiffLine, DiffLineRange, DiffSide, DiffView, DiffViewApi};
 use nsh_core::prelude::*;
+use nsh_core::{TouchEvent, TouchPhase};
 use t3_client::{
     types::ThreadKey,
     view_logic::JsTrim,
     workspace::diff_panel::{
         DiffPanelSnapshot, FilePatchStatus,
-        comments::{CommentAnnotation, CommentRange, Side},
+        comments::{CommentRange, Side},
     },
 };
 
@@ -22,57 +23,111 @@ use crate::ui::icon::{Icon, icon_with_class};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct CommentDraft {
-    target: DraftTarget,
+    range: CommentRange,
     scope: String,
-    annotation: CommentAnnotation,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum DraftTarget {
-    New(CommentRange),
-    Edit(String),
+    label: String,
+    ends_at_start: bool,
 }
 
 impl CommentDraft {
     pub(super) fn file_still_present(&self, snapshot: &DiffPanelSnapshot) -> bool {
         self.scope == snapshot.resolved.collapse_scope
-            && match &self.target {
-                DraftTarget::New(range) => {
-                    snapshot.comment_view_range(range).is_some()
-                        || snapshot.file_patches.as_ref().is_some_and(|patches| {
-                            snapshot.shown_files.iter().any(|(key, path)| {
-                                key == &range.file_key
-                                    && matches!(
-                                        patches.status(path),
-                                        Some(FilePatchStatus::Waiting | FilePatchStatus::Loading)
-                                    )
-                            })
-                        })
-                }
-                DraftTarget::Edit(id) => snapshot.annotations.iter().any(|a| a.id == *id),
-            }
+            && (snapshot.comment_view_range(&self.range).is_some()
+                || snapshot.file_patches.as_ref().is_some_and(|patches| {
+                    snapshot.shown_files.iter().any(|(key, path)| {
+                        key == &self.range.file_key
+                            && matches!(
+                                patches.status(path),
+                                Some(FilePatchStatus::Waiting | FilePatchStatus::Loading)
+                            )
+                    })
+                }))
     }
 
     pub(super) fn selection(&self, snapshot: Option<&DiffPanelSnapshot>) -> Option<DiffLineRange> {
-        let DraftTarget::New(range) = &self.target else {
-            return None;
-        };
         let snapshot = snapshot.filter(|s| self.scope == s.resolved.collapse_scope)?;
-        let (start, end) = snapshot.comment_view_range(range)?;
+        let (start, end) = snapshot.comment_view_range(&self.range)?;
         let mut selection = DiffLineRange::default();
-        selection.side = diff_side(range.side);
+        selection.side = diff_side(self.range.side);
         selection.start = u32::try_from(start).ok()?;
         selection.end = u32::try_from(end).ok()?;
         Some(selection)
     }
 
     fn line(&self, snapshot: &DiffPanelSnapshot) -> Option<u32> {
-        match &self.target {
-            DraftTarget::New(_) => Some(self.selection(Some(snapshot))?.end),
-            DraftTarget::Edit(id) => {
-                u32::try_from(snapshot.annotations.iter().find(|a| a.id == *id)?.line).ok()
+        let selection = self.selection(Some(snapshot))?;
+        Some(if self.ends_at_start {
+            selection.start
+        } else {
+            selection.end
+        })
+    }
+}
+
+/// The native range is normalised. Remember its first line while the pointer moves so the
+/// annotation can sit at the head, and reject an opposite-side extension reported as a point.
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct LineGesture {
+    selection: Option<DiffLineRange>,
+    anchor: Option<(DiffSide, u32)>,
+    pointer: Option<(u32, Points)>,
+    pointer_selected: bool,
+    dragged: bool,
+    blocked: bool,
+}
+
+impl LineGesture {
+    pub(super) fn touch(&mut self, event: &TouchEvent) {
+        let Some(point) = event.points.iter().find(|point| point.changed) else {
+            return;
+        };
+        match event.phase {
+            TouchPhase::Start => {
+                self.pointer = Some((point.id, point.page.y));
+                self.pointer_selected = false;
+                self.dragged = false;
             }
+            TouchPhase::End | TouchPhase::Cancel => {
+                let Some((_, origin)) = self.pointer.filter(|(id, _)| *id == point.id) else {
+                    return;
+                };
+                self.pointer = None;
+                self.dragged = (point.page.y - origin).0.abs() > 8.0;
+                // NSH ignores rows without a line on the anchor's side. If a drag could
+                // not extend past that point, leave it without an annotation control.
+                if self.dragged && self.selection.is_some_and(|r| r.start == r.end) {
+                    self.blocked = true;
+                }
+            }
+            TouchPhase::Move => {}
         }
+    }
+
+    pub(super) fn selection_changed(&mut self, selection: Option<DiffLineRange>) {
+        let Some(range) = selection else {
+            *self = Self::default();
+            return;
+        };
+        let opposite = self.selection.is_some_and(|prior| prior.side != range.side);
+        if range.start == range.end && !self.pointer_selected {
+            self.anchor = Some((range.side, range.start));
+            self.blocked = opposite;
+        } else if !opposite {
+            self.blocked = false;
+        }
+        self.pointer_selected |= self.pointer.is_some();
+        self.selection = selection;
+    }
+
+    pub(super) fn line_pressed(&mut self, line: DiffLine) {
+        if !self.dragged {
+            self.anchor = Some((line.side, line.line));
+            self.blocked = false;
+        }
+    }
+
+    fn ends_at_start(&self, range: DiffLineRange) -> bool {
+        range.start != range.end && self.anchor == Some((range.side, range.end))
     }
 }
 
@@ -93,8 +148,8 @@ impl ReviewComments {
         }
     }
 
-    fn open(self, draft: CommentDraft, text: String) {
-        self.text.set(text);
+    fn open(self, draft: CommentDraft) {
+        self.text.set(String::new());
         self.error.set(None);
         self.draft.set(Some(draft));
     }
@@ -138,14 +193,9 @@ pub(super) fn view_annotations(
     let Some(snapshot) = snapshot else {
         return Vec::new();
     };
-    let editing = draft.and_then(|draft| match &draft.target {
-        DraftTarget::Edit(id) => Some(id),
-        DraftTarget::New(_) => None,
-    });
     let mut annotations: Vec<_> = snapshot
         .annotations
         .iter()
-        .filter(|saved| Some(&saved.id) != editing)
         .filter_map(|saved| {
             Some(view_annotation(
                 &saved.id,
@@ -157,7 +207,7 @@ pub(super) fn view_annotations(
     if let Some(draft) = draft.filter(|draft| draft.file_still_present(snapshot))
         && let Some(line) = draft.line(snapshot)
     {
-        annotations.push(view_annotation("draft", draft.annotation.side, line));
+        annotations.push(view_annotation("draft", draft.range.side, line));
     }
     annotations
 }
@@ -166,12 +216,13 @@ pub(super) fn add_comment_control(
     runtime: DiffPanelRuntime,
     snapshot: Signal<Option<Shared<DiffPanelSnapshot>>>,
     comments: ReviewComments,
+    gesture: Signal<LineGesture>,
     range: DiffLineRange,
 ) -> impl IntoElement {
     let side = side_of(range.side);
     let lines = (range.start as usize, range.end as usize);
     let anchor = computed(move || {
-        if comments.draft.with(Option::is_some) {
+        if comments.draft.with(Option::is_some) || gesture.with(|gesture| gesture.blocked) {
             return None;
         }
         snapshot.with(|snapshot| snapshot.as_ref()?.capture_comment_range(side, lines))
@@ -191,18 +242,19 @@ pub(super) fn add_comment_control(
                 let Some(s) = snapshot.get_untracked() else {
                     return;
                 };
-                if s.capture_comment_range(side, lines).as_ref() != Some(&anchor) {
+                if gesture.with_untracked(|state| state.blocked)
+                    || s.capture_comment_range(side, lines).as_ref() != Some(&anchor)
+                {
                     return;
                 }
-                if let Some(annotation) = runtime.0.draft_comment(&s.0, side, lines) {
-                    comments.open(
-                        CommentDraft {
-                            target: DraftTarget::New(anchor.clone()),
-                            scope: s.resolved.collapse_scope.clone(),
-                            annotation,
-                        },
-                        String::new(),
-                    );
+                if let Some(label) = runtime.0.draft_comment_label(&s.0, side, lines) {
+                    comments.open(CommentDraft {
+                        range: anchor.clone(),
+                        scope: s.resolved.collapse_scope.clone(),
+                        label,
+                        ends_at_start: gesture
+                            .with_untracked(|gesture| gesture.ends_at_start(range)),
+                    });
                 }
             },
         ))
@@ -222,8 +274,7 @@ pub(super) fn comment_annotation(
         let Some(draft) = comments.draft.get_untracked() else {
             return view().into_element();
         };
-        let label = draft.annotation.range_label.clone();
-        let editing = matches!(draft.target, DraftTarget::Edit(_));
+        let label = draft.label.clone();
         let submit = move || {
             let text = comments
                 .text
@@ -237,18 +288,16 @@ pub(super) fn comment_annotation(
             else {
                 return;
             };
-            let result = match &draft.target {
-                DraftTarget::New(anchor) => {
-                    let Some(lines) = s.comment_view_range(anchor) else {
-                        return;
-                    };
-                    runtime
-                        .0
-                        .add_review_comment(&key, &s.0, anchor.side, lines, &text)
-                }
-                DraftTarget::Edit(id) => runtime.0.edit_review_comment(&key, id, &text),
+            let Some(mut lines) = s.comment_view_range(&draft.range) else {
+                return;
             };
-            match result {
+            if draft.ends_at_start {
+                lines = (lines.1, lines.0);
+            }
+            match runtime
+                .0
+                .add_review_comment(&key, &s.0, draft.range.side, lines, &text)
+            {
                 Ok(()) => comments.clear(diff),
                 Err(error) => comments.error.set(Some(error.to_string())),
             }
@@ -257,7 +306,6 @@ pub(super) fn comment_annotation(
             .app_class(tw("py-1"))
             .child(diff_comment_draft(
                 label,
-                editing,
                 comments,
                 move || comments.clear(diff),
                 submit,
@@ -267,50 +315,28 @@ pub(super) fn comment_annotation(
     let saved = computed(move || {
         snapshot.with(|s| {
             let s = s.as_ref()?;
-            let entry = s.annotations.iter().find(|a| a.id == id)?.clone();
-            Some((entry, s.resolved.collapse_scope.clone()))
+            s.annotations.iter().find(|a| a.id == id).cloned()
         })
     });
     view()
         .app_class(tw("border-y border-border/30"))
         .child(dynamic(move || {
-            let (saved, scope) = saved.get()?;
+            let saved = saved.get()?;
             let runtime = runtime.clone();
             let key = key.clone();
-            let id = saved.id.clone();
-            let text = saved.text.clone();
-            Some(diff_comment(
-                text.clone(),
-                move || comments.draft.with(Option::is_some),
-                move || {
-                    comments.open(
-                        CommentDraft {
-                            target: DraftTarget::Edit(saved.id.clone()),
-                            scope: scope.clone(),
-                            annotation: saved.clone(),
-                        },
-                        text.clone(),
-                    );
-                },
-                move || {
-                    if let Some(api) = diff.api::<DiffViewApi>() {
-                        api.set_selected_lines(None);
-                    }
-                    if let Err(error) = runtime.0.remove_review_comment(&key, &id) {
-                        comments.error.set(Some(error.to_string()));
-                    }
-                },
-            ))
+            Some(diff_comment(saved.text, move || {
+                if let Some(api) = diff.api::<DiffViewApi>() {
+                    api.set_selected_lines(None);
+                }
+                if let Err(error) = runtime.0.remove_review_comment(&key, &saved.id) {
+                    comments.error.set(Some(error.to_string()));
+                }
+            }))
         }))
         .into_element()
 }
 
-fn diff_comment(
-    text_value: String,
-    edit_disabled: impl Fn() -> bool + 'static,
-    on_edit: impl Fn() + 'static,
-    on_delete: impl Fn() + 'static,
-) -> impl IntoElement {
+fn diff_comment(text_value: String, on_delete: impl Fn() + 'static) -> impl IntoElement {
     view()
         .app_class(tw(
             "flex flex-row min-w-0 items-start gap-2.5 border-s-2 border-primary/55 bg-primary/[0.045] px-3 py-2.5 font-sans text-foreground",
@@ -327,13 +353,6 @@ fn diff_comment(
         .child(
             view().app_class(tw("-my-1 -mr-1 flex flex-row shrink-0"))
                 .child(button(
-                    ButtonContent::Icon { label: t("Edit comment"), icon: Icon::SquarePen },
-                    ButtonVariant::GhostMuted,
-                    ButtonSize::IconXs,
-                    edit_disabled,
-                    on_edit,
-                ))
-                .child(button(
                     ButtonContent::Icon { label: t("Delete comment"), icon: Icon::Trash2 },
                     ButtonVariant::GhostMuted,
                     ButtonSize::IconXs,
@@ -345,7 +364,6 @@ fn diff_comment(
 
 fn diff_comment_draft(
     range_label: String,
-    editing: bool,
     comments: ReviewComments,
     on_cancel: impl Fn() + 'static,
     on_comment: impl Fn() + 'static,
@@ -417,7 +435,7 @@ fn diff_comment_draft(
                     move || on_cancel(),
                 ))
                 .child(button(
-                    ButtonContent::Label(if editing { t("Save comment") } else { t("Comment") }),
+                    ButtonContent::Label(t("Comment")),
                     ButtonVariant::Default,
                     ButtonSize::Xs,
                     move || comments.text.with(|text| text.js_trim().is_empty()),

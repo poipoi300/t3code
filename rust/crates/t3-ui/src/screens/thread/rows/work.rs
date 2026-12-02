@@ -531,7 +531,8 @@ fn work_entry_log_row(
                 details = details.child(reasoning_trace_content(row, context.state));
             } else {
                 let context = context.clone();
-                let environment = context.thread.as_ref().map(|thread| thread.key.environment.clone());
+                let thread = context.thread.as_ref().map(|thread| thread.key.clone());
+                let environment = thread.as_ref().map(|key| key.environment.clone());
                 details = details.child(dynamic(move || row.get().map(|row| {
                     let mut root = view();
                     if work_entry_viewed_image_path(&row.entry).is_some() {
@@ -539,7 +540,7 @@ fn work_entry_log_row(
                     }
                     if let Some(answer) = &row.question_answer {
                         root = root.child(question_answer_history(answer, &row, &context));
-                    } else if !command && !file_change {
+                    } else if !command {
                         root = root.child(expanded_tool_content(&row));
                     }
                     root
@@ -554,7 +555,7 @@ fn work_entry_log_row(
                     details = details.child(work_log_details(
                         "panel",
                         file_change::file_change_inspector(
-                            row, environment,
+                            row, thread,
                         ).into_element(),
                     ));
                 }

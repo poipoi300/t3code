@@ -11,5 +11,5 @@ pub mod tree;
 pub use lazy::{FilePatchStatus, FilePatchesView};
 pub use service::{
     BaseRefChoice, BaseRefTarget, BranchCommitsView, DiffPanelService, DiffPanelSnapshot,
-    DiffPanelState, ShownFiles,
+    DiffPanelState, FileChangeDetail, ShownFiles,
 };

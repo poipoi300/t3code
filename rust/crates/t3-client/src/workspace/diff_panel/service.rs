@@ -9,6 +9,7 @@ use super::{
         DiffBodyView, DiffQuery, FileAccess, GitScope, PatchState, ResolvedSelection, ScopeAction,
         TurnSummary, ordered_turn_summaries, resolve_body, resolve_selection, scope_action,
     },
+    tool_call::{ToolCallPreview, tool_call_preview},
 };
 use crate::{
     ClientError,
@@ -17,13 +18,13 @@ use crate::{
     persistence::{Record, decode_record},
     platform::{Platform, StorageArea, StorageKey, StorageWrite},
     rpc::{RpcCallError, RpcEndpoint, SessionEndpoint},
-    services::resources::ResourcePolicy,
+    services::{resources::ResourcePolicy, sessions::SessionBoundAction},
     thread_views::composer::{send::Changes, web_context, web_drafts, web_models},
     types::{Generation, SyncStatus, ThreadKey},
     view_logic::{
         context_references::remove_reference,
         session::questions::question_attachment_draft_prefix,
-        shell::diff_state::{DiffStore, STORAGE_KEY, Selection},
+        shell::diff_state::{DiffStore, STORAGE_KEY, Selection, refresh_tool_call_target},
     },
     workspace::{
         git_panel::{Checkout, GitPanelState},
@@ -38,7 +39,7 @@ use futures::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     rc::Rc,
 };
 use t3_contracts::{
@@ -75,6 +76,33 @@ pub struct DiffPanelState {
     selection_storage: Mutex<()>,
     comment_sequence: Cell<u64>,
     changes: Changes,
+    tool_reads: RefCell<BTreeMap<ThreadKey, ToolRead>>,
+}
+
+pub type FileChangeDetail =
+    LocalBoxFuture<'static, Result<Option<TurnItemFileChange>, ClientError>>;
+type ToolDetail = Rc<dyn Fn(ThreadKey, OrchestrationV2GetTurnItemInput) -> FileChangeDetail>;
+type ToolAnswer = Result<Option<Rc<ToolCallPreview>>, Rc<ClientError>>;
+
+struct ToolRead {
+    selection: Selection,
+    binding: Result<SessionBoundAction<ThreadKey>, Rc<ClientError>>,
+    attempt: Option<ToolAttempt>,
+}
+
+struct ToolAttempt {
+    revision: String,
+    answer: Rc<RefCell<Option<ToolAnswer>>>,
+}
+
+impl ToolRead {
+    fn can_retry(&self) -> bool {
+        self.binding.is_err()
+            || self.attempt.as_ref().is_some_and(|attempt| {
+                matches!(&*attempt.answer.borrow(), Some(Err(error))
+                    if !matches!(error.as_ref(), ClientError::DeliveryUnknown))
+            })
+    }
 }
 
 /// What the panel shows for one thread, recomputed when any input changes.
@@ -273,6 +301,12 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
     }
 
     fn changed(&self) {
+        let store = self.store().borrow();
+        self.state()
+            .tool_reads
+            .borrow_mut()
+            .retain(|key, read| store.by_thread.get(key) == Some(&read.selection));
+        drop(store);
         self.state().changes.notify();
         self.shared.diff_changed();
     }
@@ -359,6 +393,132 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
             .select_turn(key.clone(), run, file_path);
         self.changed();
         self.save_selection()
+    }
+
+    pub fn select_tool_call(
+        &self,
+        key: &ThreadKey,
+        target: OrchestrationV2GetTurnItemInput,
+    ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
+        let source = ThreadKey {
+            environment: key.environment.clone(),
+            thread: target.thread_id.clone(),
+        };
+        let selection = Selection::ToolCall {
+            thread_id: target.thread_id,
+            item_id: target.item_id.clone(),
+            revision: target.revision.flatten().unwrap_or_default(),
+        };
+        self.store()
+            .borrow_mut()
+            .by_thread
+            .insert(key.clone(), selection.clone());
+        let mut reads = self.state().tool_reads.borrow_mut();
+        let retain = reads.get_mut(key).filter(|read| {
+            matches!(&read.selection, Selection::ToolCall { thread_id, item_id, .. }
+                if thread_id == &source.thread && item_id == &target.item_id)
+                && !read.can_retry()
+        });
+        if let Some(read) = retain {
+            read.selection = selection;
+        } else {
+            reads.insert(
+                key.clone(),
+                ToolRead {
+                    selection,
+                    binding: self
+                        .runtime
+                        .bind_action(&key.environment, source)
+                        .map_err(Rc::new),
+                    attempt: None,
+                },
+            );
+        }
+        drop(reads);
+        self.changed();
+        self.save_selection()
+    }
+
+    fn tool_answer(
+        &self,
+        key: &ThreadKey,
+        selected: &Selection,
+        current: &Selection,
+        detail: &ToolDetail,
+    ) -> Option<ToolAnswer> {
+        let Selection::ToolCall {
+            thread_id,
+            item_id,
+            revision,
+        } = current
+        else {
+            return None;
+        };
+        let source = ThreadKey {
+            environment: key.environment.clone(),
+            thread: thread_id.clone(),
+        };
+        let mut reads = self.state().tool_reads.borrow_mut();
+        let read = match reads.entry(key.clone()) {
+            std::collections::btree_map::Entry::Occupied(read) => read.into_mut(),
+            std::collections::btree_map::Entry::Vacant(read) => {
+                // A selection restored from storage waits for the first live session.
+                let binding = self
+                    .runtime
+                    .bind_action(&key.environment, source.clone())
+                    .ok()?;
+                read.insert(ToolRead {
+                    selection: selected.clone(),
+                    binding: Ok(binding),
+                    attempt: None,
+                })
+            }
+        };
+        if let Some(attempt) = &read.attempt
+            && &attempt.revision == revision
+        {
+            return attempt.answer.borrow().clone();
+        }
+        let binding = read
+            .binding
+            .as_ref()
+            .map_err(Rc::clone)
+            .and_then(|binding| binding.check(&self.runtime, Some(&source)).map_err(Rc::new));
+        let answer = Rc::new(RefCell::new(binding.err().map(Err)));
+        read.attempt = Some(ToolAttempt {
+            revision: revision.clone(),
+            answer: answer.clone(),
+        });
+        drop(reads);
+        if answer.borrow().is_some() {
+            return answer.borrow().clone();
+        }
+
+        let future = detail(
+            source,
+            OrchestrationV2GetTurnItemInput {
+                thread_id: thread_id.clone(),
+                item_id: item_id.clone(),
+                revision: Some(Some(revision.clone())),
+            },
+        );
+        let service = self.clone();
+        drop(
+            self.runtime.owned(
+                async move {
+                    *answer.borrow_mut() = Some(
+                        future
+                            .await
+                            .map(|item| item.as_ref().map(|item| Rc::new(tool_call_preview(item))))
+                            .map_err(Rc::new),
+                    );
+                    service.changed();
+                }
+                .boxed_local(),
+                || (),
+            ),
+        );
+        None
     }
 
     /// `selectBranchBaseRef`: `None` is Automatic.
@@ -544,12 +704,12 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
         }
     }
 
-    /// Read the recorded item once, on the session that owned the expansion.
+    /// Read the recorded item once, on the session that owns the tool-call selection.
     pub fn file_change_detail(
         &self,
         key: ThreadKey,
         input: OrchestrationV2GetTurnItemInput,
-    ) -> LocalBoxFuture<'static, Result<Option<TurnItemFileChange>, ClientError>> {
+    ) -> FileChangeDetail {
         let runtime = self.runtime.clone();
         let binding = runtime.bind_action(&key.environment, key.clone());
         async move {
@@ -581,14 +741,13 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
         .boxed_local()
     }
 
-    /// The draft's range label and the view line it shows under, as AnnotatableCodeView.tsx's
-    /// `beginComment` builds an empty comment for them. `None` when the lines span two files.
-    pub fn draft_comment(
+    /// The draft's range label, as built by AnnotatableCodeView's `beginComment`.
+    pub fn draft_comment_label(
         &self,
         snapshot: &DiffPanelSnapshot,
         side: super::comments::Side,
         lines: (usize, usize),
-    ) -> Option<super::comments::CommentAnnotation> {
+    ) -> Option<String> {
         let shown = snapshot.shown.as_ref()?;
         let comment = super::comments::review_comment(
             "draft",
@@ -601,13 +760,7 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
             lines,
             "",
         )?;
-        Some(super::comments::CommentAnnotation {
-            id: "draft".into(),
-            side,
-            line: lines.0.max(lines.1),
-            range_label: comment.range_label,
-            text: String::new(),
-        })
+        Some(comment.range_label)
     }
 
     /// `submitEntry`: the comment joins the composer draft's review comments, its reference
@@ -668,43 +821,6 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
                 &key.thread.0,
                 Default::default(),
             );
-            Ok(())
-        })?;
-        Ok(())
-    }
-
-    /// Replace a saved comment's text in place, keeping its anchor and prompt references.
-    pub fn edit_review_comment(
-        &self,
-        key: &ThreadKey,
-        id: &str,
-        text: &str,
-    ) -> Result<(), ClientError> {
-        use crate::view_logic::JsTrim as _;
-
-        let text = text.js_trim();
-        if text.is_empty() {
-            return Ok(());
-        }
-        let drafts = self.runtime.composer_drafts();
-        let draft_key = drafts.thread_draft_key(key);
-        drafts.update(|document| {
-            if let Some(comment) = document["draftsByThreadKey"]
-                .get_mut(&draft_key)
-                .and_then(|draft| draft.get_mut("reviewComments"))
-                .and_then(serde_json::Value::as_array_mut)
-                .and_then(|comments| {
-                    comments.iter_mut().find(|comment| {
-                        comment["id"].as_str() == Some(id)
-                            && comment
-                                .get("pullRequest")
-                                .is_none_or(serde_json::Value::is_null)
-                            && comment["fenceLanguage"].as_str().unwrap_or("diff") == "diff"
-                    })
-                })
-            {
-                comment["text"] = serde_json::Value::String(text.to_owned());
-            }
             Ok(())
         })?;
         Ok(())
@@ -982,6 +1098,17 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
     /// the selected query changes. The selected query runs while the stream is held.
     pub fn watch(&self, key: ThreadKey) -> LocalBoxStream<'static, Rc<DiffPanelSnapshot>> {
         let service = self.clone();
+        self.watch_with_tool_detail(key, move |key, input| {
+            service.file_change_detail(key, input)
+        })
+    }
+
+    pub fn watch_with_tool_detail(
+        &self,
+        key: ThreadKey,
+        detail: impl Fn(ThreadKey, OrchestrationV2GetTurnItemInput) -> FileChangeDetail + 'static,
+    ) -> LocalBoxStream<'static, Rc<DiffPanelSnapshot>> {
+        let service = self.clone();
         let mut triggers: SelectAll<LocalBoxStream<'static, ()>> = SelectAll::new();
         triggers.push(
             self.runtime
@@ -997,6 +1124,7 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
         let watch = Watch {
             service,
             key,
+            tool_detail: Rc::new(detail),
             triggers,
             checkout: None,
             active: None,
@@ -1141,6 +1269,7 @@ type CachedAnnotations = (
 struct Watch<P: Platform + Clone + 'static> {
     service: DiffPanelService<P>,
     key: ThreadKey,
+    tool_detail: ToolDetail,
     triggers: SelectAll<LocalBoxStream<'static, ()>>,
     checkout: Option<WatchedCheckout>,
     active: Option<Active>,
@@ -1270,6 +1399,24 @@ impl<P: Platform + Clone + 'static> Watch<P> {
         let mut preview_cwd = None;
         let mut deferred = None;
         let access = service.file_access(&key, git_input.as_ref());
+        let mut tool_preview = None;
+        if resolved.is_tool_call() && thread_present {
+            let current =
+                if let Some(projection) = live.and_then(|thread| thread.projection.as_ref()) {
+                    refresh_tool_call_target(selection.clone(), &projection.visible_turn_items)
+                } else {
+                    selection.clone()
+                };
+            match service.tool_answer(&key, &selection, &current, &self.tool_detail) {
+                None => patch.pending = true,
+                Some(Err(error)) => patch.error = Some(error.to_string()),
+                Some(Ok(preview)) => {
+                    patch.answered = true;
+                    patch.truncated = preview.as_ref().is_some_and(|preview| preview.truncated);
+                    tool_preview = preview;
+                }
+            }
+        }
         match (&resolved.query, &git_input) {
             _ if !is_git_repo => self.active = None,
             (DiffQuery::Checkpoint { from, to }, _) if thread_present && let Some(live) = live => {
@@ -1471,7 +1618,11 @@ impl<P: Platform + Clone + 'static> Watch<P> {
         {
             patch.error = Some(error);
         }
-        let renderable = if let Some(files) = &mut self.files {
+        let renderable = if resolved.is_tool_call() {
+            tool_preview
+                .as_ref()
+                .and_then(|preview| preview.patch.clone())
+        } else if let Some(files) = &mut self.files {
             files.renderable()
         } else {
             patch
@@ -1479,7 +1630,7 @@ impl<P: Platform + Clone + 'static> Watch<P> {
                 .as_ref()
                 .and_then(|p| self.renderable(p, resolved.turn_selected()))
         };
-        let view = resolve_body(
+        let mut view = resolve_body(
             thread_present,
             is_git_repo,
             &resolved,
@@ -1488,6 +1639,12 @@ impl<P: Platform + Clone + 'static> Watch<P> {
             &patch,
             renderable.as_ref(),
         );
+        if matches!(view.body, super::logic::DiffBody::Empty { .. })
+            && let Some(preview) =
+                tool_preview.filter(|preview| preview.before.is_some() || preview.after.is_some())
+        {
+            view.body = super::logic::DiffBody::RecordedContent(preview);
+        }
         let hide = service.state().hide_test_files.get();
         let mut shown_index = None;
         let (shown_patch, shown_files, file_keys, test_file_count, tree) = match &view.body {

@@ -21,14 +21,15 @@ use t3_client::{
     types::ThreadKey,
     workspace::diff_panel::{
         BaseRefChoice, BaseRefTarget, BranchCommitsView, DiffPanelSnapshot, FilePatchStatus,
-        comments::{CommentAnnotation, Side},
-        files::{DiffLineStat, RenderablePatch},
+        comments::Side,
+        files::DiffLineStat,
         logic::{Banner, DiffBody, DiffLabel, LoadingLabel},
         tool_call::ToolCallPreview,
     },
 };
 use t3_contracts::{
     base_schemas::RunId,
+    orchestration_v2::OrchestrationV2GetTurnItemInput,
     settings::{DiffLayout, TimestampFormat},
 };
 
@@ -68,6 +69,11 @@ pub trait DiffPanelBackend {
         key: &ThreadKey,
         value: &str,
     ) -> LocalBoxFuture<'static, Result<(), ClientError>>;
+    fn select_tool_call(
+        &self,
+        key: &ThreadKey,
+        input: OrchestrationV2GetTurnItemInput,
+    ) -> LocalBoxFuture<'static, Result<(), ClientError>>;
     fn select_turn(
         &self,
         key: &ThreadKey,
@@ -82,12 +88,12 @@ pub trait DiffPanelBackend {
     fn unfold_file(&self, snapshot: &DiffPanelSnapshot, file_key: &str);
     fn toggle_all_files(&self, snapshot: &DiffPanelSnapshot);
     fn refresh(&self, key: &ThreadKey);
-    fn draft_comment(
+    fn draft_comment_label(
         &self,
         snapshot: &DiffPanelSnapshot,
         side: Side,
         lines: (usize, usize),
-    ) -> Option<CommentAnnotation>;
+    ) -> Option<String>;
     fn add_review_comment(
         &self,
         key: &ThreadKey,
@@ -96,8 +102,6 @@ pub trait DiffPanelBackend {
         lines: (usize, usize),
         text: &str,
     ) -> Result<(), ClientError>;
-    fn edit_review_comment(&self, key: &ThreadKey, id: &str, text: &str)
-    -> Result<(), ClientError>;
     fn remove_review_comment(&self, key: &ThreadKey, id: &str) -> Result<(), ClientError>;
 }
 
@@ -177,6 +181,16 @@ pub(crate) fn restore_fresh_link(key: &ThreadKey) {
             }
         }
     });
+}
+
+pub(crate) fn tool_diff_opener(key: ThreadKey) -> Option<impl Fn(OrchestrationV2GetTurnItemInput)> {
+    let runtime = use_context::<DiffPanelRuntime>()?;
+    let host = super::workspace_panel_host();
+    let owner = TaskOwner::here();
+    Some(move |input| {
+        run(owner, runtime.0.select_tool_call(&key, input));
+        host.apply(&key, Action::Open("diff".into()));
+    })
 }
 
 pub(crate) fn active_for_route(key: &ThreadKey, host: PanelHost) -> bool {
@@ -1105,6 +1119,7 @@ enum MainKind {
     Loading(LoadingLabel),
     Empty(bool),
     Raw,
+    RecordedContent,
     Files,
 }
 
@@ -1118,6 +1133,7 @@ fn diff_panel_main(
         snapshot.with(|s| match s.as_ref().map(|s| &s.view.body) {
             Some(DiffBody::Loading(label)) => MainKind::Loading(*label),
             Some(DiffBody::Raw(_)) => MainKind::Raw,
+            Some(DiffBody::RecordedContent(_)) => MainKind::RecordedContent,
             Some(DiffBody::Files(_)) => MainKind::Files,
             Some(DiffBody::Empty { no_net_changes }) => MainKind::Empty(*no_net_changes),
             _ => MainKind::Empty(false),
@@ -1167,6 +1183,7 @@ fn diff_panel_main(
                 )
                 .into_element(),
             MainKind::Raw => untracked(|| raw_patch(snapshot).into_element()),
+            MainKind::RecordedContent => untracked(|| recorded_content(snapshot, word_wrap).into_element()),
             MainKind::Files => untracked(|| {
                 diff_files(runtime.clone(), key.clone(), snapshot, word_wrap).into_element()
             }),
@@ -1212,75 +1229,66 @@ fn styled_diff() -> nsh_base::DiffViewElement {
         .classes(classes)
 }
 
-pub(crate) fn inline_tool_diff(preview: ToolCallPreview) -> impl IntoElement {
-    let content = match preview.patch {
-        Some(RenderablePatch::Files(files)) => {
-            let rows: u64 = files
-                .files
-                .iter()
-                .map(|file| {
-                    1 + u64::from(file.hunks)
-                        + file
-                            .hunk_lines
-                            .iter()
-                            .map(|hunk| hunk.old_lines.saturating_add(hunk.new_lines))
-                            .sum::<u64>()
-                })
-                .sum();
-            let height = 18.0 * rows.clamp(3, 17) as f32;
-            view()
-                .test_id("work-inline-diff")
-                .app_class(tw(
-                    "w-full overflow-hidden rounded-md border border-border/60",
-                ))
-                .h(px(height))
-                .child(
-                    styled_diff()
-                        .patch(SharedString::from(files.source.to_string()))
-                        .layout(nsh_base::DiffLayout::Unified)
-                        .font_size(px(11.0))
-                        .line_height(px(18.0))
-                        .size_full(),
-                )
-                .into_element()
-        }
-        Some(RenderablePatch::Raw(raw)) => inline_recorded_text(None, &raw).into_element(),
-        None => view()
-            .app_class(tw("gap-2"))
+fn recorded_content(
+    snapshot: Signal<Option<Shared<DiffPanelSnapshot>>>,
+    word_wrap: Memo<bool>,
+) -> impl IntoElement {
+    let preview = computed(move || {
+        snapshot.with(|s| match s.as_ref().map(|s| &s.view.body) {
+            Some(DiffBody::RecordedContent(preview)) => Some(preview.clone()),
+            _ => None,
+        })
+    });
+    scroll().app_class(tw("min-h-0 flex-1 p-3 text-xs")).child(
+        view()
+            .app_class(tw("gap-3"))
             .child(
-                preview
-                    .before
-                    .as_deref()
-                    .map(|text| inline_recorded_text(Some(t("Recorded content before")), text)),
+                text(t("The provider recorded file content without a diff."))
+                    .app_class(tw("text-muted-foreground")),
             )
-            .child(
-                preview
-                    .after
-                    .as_deref()
-                    .map(|text| inline_recorded_text(Some(t("Recorded content after")), text)),
-            )
-            .into_element(),
-    };
-    view()
-        .app_class(tw("gap-1.5"))
-        .child(preview.truncated.then(|| {
-            text(banner_text(Banner::Truncated {
-                totals_complete: false,
-            }))
-            .app_class(tw("text-2xs text-muted-foreground"))
-        }))
-        .child(content)
+            .child(dynamic(move || {
+                let preview = preview.get()?;
+                Some(untracked(|| {
+                    view()
+                        .app_class(tw("gap-3"))
+                        .child(recorded_sides(&preview, word_wrap))
+                }))
+            })),
+    )
 }
 
-fn inline_recorded_text(label: Option<String>, value: &str) -> impl IntoElement {
-    view()
-        .app_class(tw("min-w-0 gap-1"))
-        .child(label.map(|label| text(label).app_class(tw("text-muted-foreground"))))
-        .child(scroll().app_class(tw("max-h-80")).child(
-            text(value.to_owned()).select_text().app_class(tw(
-                "font-mono text-2xs leading-relaxed text-muted-foreground",
-            )),
-        ))
+fn recorded_sides(preview: &ToolCallPreview, word_wrap: Memo<bool>) -> Vec<AnyElement> {
+    let sections = [
+        ("Recorded content before", preview.before.as_deref()),
+        ("Recorded content after", preview.after.as_deref()),
+    ];
+    sections
+        .into_iter()
+        .filter_map(|(label, content)| {
+            let content = content?;
+            let content = SharedString::from(if content.is_empty() {
+                t("Empty content.")
+            } else {
+                content.to_owned()
+            });
+            Some(
+                view()
+                    .app_class(tw("min-w-0 gap-1"))
+                    .child(text(t(label)).app_class(tw("text-muted-foreground")))
+                    .child(dynamic(move || {
+                        let code = text(content.clone())
+                            .select_text()
+                            .app_class(tw("font-mono text-2xs"));
+                        if word_wrap.get() {
+                            code.into_element()
+                        } else {
+                            scroll().horizontal().child(code).into_element()
+                        }
+                    }))
+                    .into_element(),
+            )
+        })
+        .collect::<Vec<_>>()
 }
 
 /// The files branch: `AnnotatableCodeView` over the shown patch, and DIFF-2's file tree.
@@ -1360,6 +1368,7 @@ fn diff_files(
     let tree_runtime = runtime.clone();
     let header_runtime = runtime.clone();
     let comments = super::review_comments::ReviewComments::new();
+    let gesture = signal(super::review_comments::LineGesture::default());
     let annotations = computed(move || {
         let draft = comments.draft.get();
         snapshot.with(|s| {
@@ -1386,49 +1395,60 @@ fn diff_files(
         .test_id("diff-code-view")
         .app_class(tw("flex flex-row min-h-0 flex-1 overflow-hidden"))
         .child(
-            view().app_class(tw("min-h-0 min-w-0 flex-1")).child(
-                styled_diff()
-                    .patch(move || patch_text.get().unwrap_or_default())
-                    .layout(move || layout.get())
-                    .soft_wrap(move || word_wrap.get())
-                    .annotations(move || annotations.get())
-                    .render_annotation(move |annotation: &nsh_base::DiffAnnotation| {
-                        super::review_comments::comment_annotation(
-                            annotation_runtime.clone(),
-                            annotation_key.clone(),
-                            snapshot,
-                            comments,
-                            diff,
-                            annotation.clone(),
-                        )
-                    })
-                    .render_add_annotation(move |range: &nsh_base::DiffLineRange| {
-                        super::review_comments::add_comment_control(
-                            add_runtime.clone(),
-                            snapshot,
-                            comments,
-                            *range,
-                        )
-                    })
-                    .on_line_selection_change(move |_: &Option<nsh_base::DiffLineRange>| {
-                        if let Some(draft) = comments.draft.get_untracked()
-                            && let Some(api) = diff.api::<DiffViewApi>()
-                        {
-                            let range = snapshot.with_untracked(|snapshot| {
-                                draft.selection(snapshot.as_ref().map(|s| &*s.0))
-                            });
-                            api.set_selected_lines(range);
-                        }
-                    })
-                    .render_file_header(move |file: &DiffFile| {
-                        lazy_file_header(header_runtime.clone(), snapshot, diff, file.clone())
-                    })
-                    .on_stats_change(move |_: &nsh_base::DiffStats| {
-                        stats_changed.update(|n| *n += 1)
-                    })
-                    .component_ref(&diff)
-                    .size_full(),
-            ),
+            view()
+                .app_class(tw("min-h-0 min-w-0 flex-1"))
+                .on_touch(move |event: &nsh_core::TouchEvent| {
+                    gesture.update(|state| state.touch(event))
+                })
+                .child(
+                    styled_diff()
+                        .patch(move || patch_text.get().unwrap_or_default())
+                        .layout(move || layout.get())
+                        .soft_wrap(move || word_wrap.get())
+                        .annotations(move || annotations.get())
+                        .render_annotation(move |annotation: &nsh_base::DiffAnnotation| {
+                            super::review_comments::comment_annotation(
+                                annotation_runtime.clone(),
+                                annotation_key.clone(),
+                                snapshot,
+                                comments,
+                                diff,
+                                annotation.clone(),
+                            )
+                        })
+                        .render_add_annotation(move |range: &nsh_base::DiffLineRange| {
+                            super::review_comments::add_comment_control(
+                                add_runtime.clone(),
+                                snapshot,
+                                comments,
+                                gesture,
+                                *range,
+                            )
+                        })
+                        .on_line_number_press(move |line: &nsh_base::DiffLine| {
+                            gesture.update(|state| state.line_pressed(*line));
+                        })
+                        .on_line_selection_change(move |range: &Option<nsh_base::DiffLineRange>| {
+                            if let Some(draft) = comments.draft.get_untracked()
+                                && let Some(api) = diff.api::<DiffViewApi>()
+                            {
+                                let range = snapshot.with_untracked(|snapshot| {
+                                    draft.selection(snapshot.as_ref().map(|s| &*s.0))
+                                });
+                                api.set_selected_lines(range);
+                            } else {
+                                gesture.update(|state| state.selection_changed(*range));
+                            }
+                        })
+                        .render_file_header(move |file: &DiffFile| {
+                            lazy_file_header(header_runtime.clone(), snapshot, diff, file.clone())
+                        })
+                        .on_stats_change(move |_: &nsh_base::DiffStats| {
+                            stats_changed.update(|n| *n += 1)
+                        })
+                        .component_ref(&diff)
+                        .size_full(),
+                ),
         )
         .child(dynamic(move || {
             let open = snapshot.with(|s| s.as_ref().is_some_and(|s| s.file_tree_open));

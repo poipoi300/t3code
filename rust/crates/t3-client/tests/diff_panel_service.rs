@@ -433,7 +433,7 @@ fn a_comment_across_two_files_is_refused() {
     });
     assert!(
         service
-            .draft_comment(&snapshot, Side::New, (2, 3))
+            .draft_comment_label(&snapshot, Side::New, (2, 3))
             .is_none()
     );
     assert!(
@@ -1496,7 +1496,7 @@ fn comment_stays_in_the_thread_draft(question: serde_json::Value, capability: se
 }
 
 #[test]
-fn editing_a_range_comment_preserves_its_composer_reference_and_anchor() {
+fn deleting_a_range_comment_leaves_neighboring_prompt_content_and_references() {
     let mut h = Harness::new("env");
     let c = paired(&mut h);
     script(
@@ -1509,28 +1509,48 @@ fn editing_a_range_comment_preserves_its_composer_reference_and_anchor() {
         .unwrap();
     let (snapshot, watch) = until(&mut h, service.watch(key()), |s| s.shown.is_some());
     service
-        .add_review_comment(&key(), &snapshot, Side::New, (2, 0), "Original range note")
+        .add_review_comment(&key(), &snapshot, Side::New, (2, 0), "Upward selection")
         .unwrap();
-    let (saved, watch) = until(&mut h, watch, |s| !s.annotations.is_empty());
-    let old_annotation = &saved.annotations[0];
-    assert_eq!(old_annotation.range_label, "10 to 12");
+    service
+        .add_review_comment(&key(), &snapshot, Side::New, (1, 1), "Retained")
+        .unwrap();
+    let (saved, watch) = until(&mut h, watch, |s| s.annotations.len() == 2);
+    let upward = saved
+        .annotations
+        .iter()
+        .find(|entry| entry.text == "Upward selection")
+        .unwrap();
+    let retained = saved
+        .annotations
+        .iter()
+        .find(|entry| entry.text == "Retained")
+        .unwrap();
+    assert_eq!((upward.range_label.as_str(), upward.line), ("10 to 12", 0));
     let drafts = c.composer_drafts();
     let draft = drafts.thread_draft_key(&key());
-    let prompt = drafts.view_key(&draft).prompt.clone();
-    assert!(prompt.contains("t3-context://v1/review-comment/"));
-
-    let id = old_annotation.id.clone();
-    service
-        .edit_review_comment(&key(), &id, "  Updated range note\n")
-        .unwrap();
-    let (edited, _watch) = until(&mut h, watch, |s| {
-        s.annotations
-            .first()
-            .is_some_and(|a| a.text == "Updated range note")
-    });
-    assert_eq!(edited.annotations[0].id, id);
-    assert_eq!(edited.annotations[0].line, old_annotation.line);
-    assert_eq!(drafts.view_key(&draft).prompt, prompt);
+    let previous = drafts.view_key(&draft).prompt.clone();
+    let references = t3_client::view_logic::context_references::collect_references(&previous);
+    assert_eq!(references.len(), 2);
+    let token = |id: &str| {
+        let reference = references
+            .iter()
+            .find(|reference| reference.context_id.ends_with(id))
+            .unwrap();
+        &previous[reference.start..reference.end]
+    };
+    let prompt = format!(
+        "Before {} between {} after",
+        token(&upward.id),
+        token(&retained.id)
+    );
+    drafts.set_prompt_key(&draft, prompt, usize::MAX).unwrap();
+    service.remove_review_comment(&key(), &upward.id).unwrap();
+    let (remaining, _) = until(&mut h, watch, |s| s.annotations.len() == 1);
+    assert_eq!(remaining.annotations[0].id, retained.id);
+    assert_eq!(
+        drafts.view_key(&draft).prompt.as_ref(),
+        format!("Before between {} after", token(&retained.id))
+    );
 }
 
 #[test]
@@ -1551,6 +1571,7 @@ fn selected_file_coordinates_remap_when_earlier_files_are_hidden() {
     assert!(snapshot.capture_comment_range(Side::New, (0, 1)).is_none());
     let range = snapshot.capture_comment_range(Side::New, (3, 1)).unwrap();
     assert_eq!(range.lines, (10, 12));
+    assert_eq!(snapshot.comment_view_range(&range), Some((1, 3)));
     h.run(service.set_hide_test_files(true)).unwrap();
     let (hidden, _) = until(&mut h, watch, |s| s.hide_test_files);
     assert_eq!(hidden.comment_view_range(&range), Some((0, 2)));
@@ -1693,4 +1714,221 @@ fn saved_range_comments_survive_refresh_and_base_ref_changes() {
         .unwrap();
     let (restored, _watch) = until(&mut h, watch, |s| s.shown_files.len() == 2);
     assert_eq!(restored.annotations.as_slice(), [anchor]);
+}
+
+const ITEM_DETAIL: &str = "orchestration.getTurnItem";
+
+fn tool_detail_request(
+    thread_id: t3_contracts::base_schemas::ThreadId,
+) -> t3_contracts::orchestration_v2::OrchestrationV2GetTurnItemInput {
+    t3_contracts::orchestration_v2::OrchestrationV2GetTurnItemInput {
+        thread_id,
+        item_id: t3_contracts::base_schemas::TurnItemId("edit".into()),
+        revision: Some(Some(NOW.into())),
+    }
+}
+
+fn recorded_item(id: &str, thread_id: &str) -> serde_json::Value {
+    json!({
+        "id":id,"threadId":thread_id,"runId":null,"nodeId":null,"providerThreadId":null,
+        "providerTurnId":null,"nativeItemRef":null,"parentItemId":null,"ordinal":1,
+        "title":null,"startedAt":null,"completedAt":null,"updatedAt":NOW,
+        "type":"file_change","status":"completed","fileName":"src/a.ts","diffStr":PATCH
+    })
+}
+
+fn detail_environment(h: &mut Harness) -> ClientRuntime<TestPlatform> {
+    h.server()
+        .state
+        .borrow_mut()
+        .extra_methods
+        .push((ITEM_DETAIL, t3_rpc::CallKind::Unary));
+    paired(h)
+}
+
+#[test]
+fn a_file_change_input_cannot_address_another_thread() {
+    let mut h = Harness::new("env");
+    let c = detail_environment(&mut h);
+    script(&h, ITEM_DETAIL, Ok(json!({"item":null})));
+    let read = c
+        .diff_panel()
+        .file_change_detail(key(), tool_detail_request(thread("other")));
+    assert!(matches!(
+        h.run(read),
+        Err(t3_client::ClientError::SessionChanged)
+    ));
+    assert!(wire_calls(&h, ITEM_DETAIL).is_empty());
+}
+
+#[test]
+fn a_finished_tool_reply_is_refused_if_the_session_changes_before_resume() {
+    let mut h = Harness::new("env");
+    let c = detail_environment(&mut h);
+    script(
+        &h,
+        ITEM_DETAIL,
+        Ok(json!({"item":recorded_item("edit", "t1")})),
+    );
+    let mut read = c
+        .diff_panel()
+        .file_change_detail(key(), tool_detail_request(key().thread));
+    let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+    assert!(read.as_mut().poll(&mut cx).is_pending());
+    h.settle();
+    assert_eq!(wire_calls(&h, ITEM_DETAIL).len(), 1);
+    h.server().hang_up();
+    h.settle();
+    assert!(matches!(
+        h.run(read),
+        Err(t3_client::ClientError::SessionChanged)
+    ));
+    assert_eq!(wire_calls(&h, ITEM_DETAIL).len(), 1);
+}
+
+#[test]
+fn recorded_file_change_replies_must_match_both_ids() {
+    let mut h = Harness::new("env");
+    let c = detail_environment(&mut h);
+    for (id, thread, expected) in [
+        ("edit", "t1", true),
+        ("other", "t1", false),
+        ("edit", "elsewhere", false),
+    ] {
+        script(
+            &h,
+            ITEM_DETAIL,
+            Ok(json!({"item":recorded_item(id, thread)})),
+        );
+        let read = c
+            .diff_panel()
+            .file_change_detail(key(), tool_detail_request(key().thread));
+        assert_eq!(h.run(read).unwrap().is_some(), expected, "{id} {thread}");
+    }
+}
+
+#[test]
+fn a_tool_read_refused_at_send_time_is_session_changed() {
+    let mut h = Harness::new("env");
+    let c = detail_environment(&mut h);
+    use t3_client::rpc::{RpcCallError, RpcEndpoint};
+    use t3_contracts::rpc::WsOrchestrationV2GetTurnItemRpc;
+
+    let input = tool_detail_request(key().thread);
+    let read = c.diff_panel().file_change_detail(key(), input.clone());
+    let endpoint = c.client(&key().environment).unwrap().session().unwrap();
+    let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+    // Fill the real endpoint's pending-call slots without driving the socket.
+    // The binding is still valid when the new read hits the synchronous refusal.
+    let mut occupying = Vec::new();
+    for _ in 0..512 {
+        let mut call = Box::pin(endpoint.command::<WsOrchestrationV2GetTurnItemRpc>(input.clone()));
+        match call.as_mut().poll(&mut cx) {
+            std::task::Poll::Pending => occupying.push(call),
+            std::task::Poll::Ready(Err(RpcCallError::NotSent(_))) => break,
+            other => panic!("expected a pending read or a send limit: {other:?}"),
+        }
+    }
+    assert!(!occupying.is_empty() && occupying.len() < 512);
+    let result = read.now_or_never();
+    assert!(
+        matches!(result, Some(Err(t3_client::ClientError::SessionChanged))),
+        "{result:?}"
+    );
+    assert!(wire_calls(&h, ITEM_DETAIL).is_empty());
+}
+
+#[test]
+fn a_selected_tool_call_reads_a_new_recorded_revision_without_reopening() {
+    let mut h = Harness::new("env");
+    let c = detail_environment(&mut h);
+    let service = c.diff_panel();
+    let initial = tool_detail_request(key().thread);
+    script(&h, ITEM_DETAIL, Ok(json!({"item":null})));
+    h.run(service.select_tool_call(&key(), initial.clone()))
+        .unwrap();
+    let (empty, watch) = until(&mut h, service.watch(key()), |s| {
+        s.resolved.is_tool_call() && matches!(s.view.body, DiffBody::Empty { .. })
+    });
+    assert_eq!(empty.resolved.section_id, "tool-call:t1:edit");
+    assert_eq!(wire_calls(&h, ITEM_DETAIL).len(), 1);
+
+    let mut updated = recorded_item("edit", "t1");
+    updated["updatedAt"] = json!("2026-12-02T12:00:01Z");
+    let item = serde_json::from_value(updated.clone()).unwrap();
+    let revision = t3_client::work_log::turn_item_detail_revision(&item);
+    assert_ne!(initial.revision, Some(Some(revision.clone())));
+    script(&h, ITEM_DETAIL, Ok(json!({"item":updated})));
+    let key = key();
+    let generation = c.store().snapshot().environments[&key.environment].session;
+    c.store().update_thread(&key, generation, |thread| {
+        let projection = Rc::make_mut(thread.projection.as_mut().unwrap());
+        projection.visible_turn_items.push(serde_json::from_value(json!({
+            "position":0,"visibility":"local","sourceThreadId":"t1","sourceItemId":"edit","item":item
+        })).unwrap());
+        true
+    });
+    let (loaded, watch) = until(&mut h, watch, |s| matches!(s.view.body, DiffBody::Files(_)));
+    assert_eq!(loaded.resolved.section_id, empty.resolved.section_id);
+    drop(watch);
+    let (reopened, _watch) = until(&mut h, service.watch(key), |s| {
+        matches!(s.view.body, DiffBody::Files(_))
+    });
+    assert_eq!(reopened.shown_patch, loaded.shown_patch);
+    let calls = wire_calls(&h, ITEM_DETAIL);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1]["revision"], revision);
+}
+
+#[test]
+fn reopening_a_refused_tool_detail_starts_one_fresh_read() {
+    let mut h = Harness::new("env");
+    let c = detail_environment(&mut h);
+    let service = c.diff_panel();
+    let target = tool_detail_request(key().thread);
+
+    let reads = Rc::new(std::cell::Cell::new(0));
+    let calls = reads.clone();
+    let watch = service.watch_with_tool_detail(key(), move |_, _| {
+        let attempt = calls.get();
+        calls.set(attempt + 1);
+        async move {
+            if attempt == 0 {
+                Err(t3_client::ClientError::SessionChanged)
+            } else {
+                Ok(None)
+            }
+        }
+        .boxed_local()
+    });
+    h.run(service.select_tool_call(&key(), target.clone()))
+        .unwrap();
+    let (_, watch) = until(&mut h, watch, |s| s.view.error.is_some());
+    assert_eq!(reads.get(), 1);
+    h.run(service.select_tool_call(&key(), target)).unwrap();
+    let (_, _) = until(&mut h, watch, |s| {
+        s.view.error.is_none() && matches!(s.view.body, DiffBody::Empty { .. })
+    });
+    assert_eq!(reads.get(), 2);
+}
+
+#[test]
+fn reopening_a_tool_detail_with_unknown_delivery_does_not_replay_it() {
+    let mut h = Harness::new("env");
+    let c = detail_environment(&mut h);
+    let service = c.diff_panel();
+    let target = tool_detail_request(key().thread);
+    let reads = Rc::new(std::cell::Cell::new(0));
+    let calls = reads.clone();
+    let watch = service.watch_with_tool_detail(key(), move |_, _| {
+        calls.set(calls.get() + 1);
+        async { Err(t3_client::ClientError::DeliveryUnknown) }.boxed_local()
+    });
+    h.run(service.select_tool_call(&key(), target.clone()))
+        .unwrap();
+    let (_, mut watch) = until(&mut h, watch, |s| s.view.error.is_some());
+    h.run(service.select_tool_call(&key(), target)).unwrap();
+    h.settle();
+    assert!(watch.next().now_or_never().is_none());
+    assert_eq!(reads.get(), 1);
 }

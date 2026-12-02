@@ -330,10 +330,10 @@ pub fn review_comment(
     source: &str,
     map: &ExcerptMap,
     side: Side,
-    (start, end): (usize, usize),
+    lines: (usize, usize),
     text: &str,
 ) -> Option<ReviewCommentContext> {
-    let (file, range) = map.selection(side, start.min(end), start.max(end))?;
+    let (file, range) = map.selection(side, lines.0, lines.1)?;
     let file = shown.get(file)?;
     let metadata = file_diff_metadata(&source[file.range.clone()]);
     build_diff_review_comment(

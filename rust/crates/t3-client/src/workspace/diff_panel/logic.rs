@@ -378,6 +378,7 @@ pub enum DiffBody {
     /// "Unsupported diff format. Showing raw patch." over the text.
     Raw(Rc<str>),
     Files(Rc<PatchFiles>),
+    RecordedContent(Rc<super::tool_call::ToolCallPreview>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -441,7 +442,7 @@ pub fn resolve_body(
             Banner::CheckingUntracked
         });
     }
-    let truncated = (git && state.truncated)
+    let truncated = ((git || resolved.is_tool_call()) && state.truncated)
         || (resolved.selected_turn.is_some()
             && state
                 .patch

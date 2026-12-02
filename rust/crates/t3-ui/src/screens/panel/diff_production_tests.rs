@@ -149,6 +149,93 @@ fn patch(added: &str) -> Value {
     )})
 }
 
+const TOOL_DETAILS: &str = "orchestration.getTurnItem";
+const TOOL_PATH: &str = "/env/thread?tool-fixture";
+const FAILED_TOOL_PATH: &str = "/env/thread?failed-tool-fixture";
+static TOOL_UI: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const TOOL_TRUNCATED: &str = "This preview exceeds the size limit. Changes shown are incomplete.";
+
+fn file_edit(id: &str, name: &str) -> Value {
+    json!({
+        "type":"file_change","id":id,"threadId":"thread","runId":null,"nodeId":"node",
+        "providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,"parentItemId":null,
+        "ordinal":0,"status":"completed","title":null,"startedAt":null,"completedAt":null,
+        "updatedAt":AT,"fileName":name,"additions":1,"deletions":1,
+        "changes":[{"operation":"update","path":name}]
+    })
+}
+
+struct ToolFixtureBackend {
+    client: ClientRuntime<environment::EnvironmentPlatform>,
+    reads: Rc<std::cell::Cell<u32>>,
+    rejected: Stored<Option<futures::channel::oneshot::Receiver<()>>>,
+}
+
+impl crate::runtime::backend::Backend for ToolFixtureBackend {
+    fn pair(
+        &self,
+        input: t3_client::connection::PairingInput,
+    ) -> futures::future::LocalBoxFuture<
+        'static,
+        Result<EnvironmentId, t3_client::connection::ConnectionFailure>,
+    > {
+        self.client.pair(input)
+    }
+
+    fn environments(&self) -> Vec<crate::runtime::backend::EnvironmentEntry> {
+        self.client.environments()
+    }
+
+    fn changes(&self) -> LocalBoxStream<'static, ()> {
+        crate::runtime::backend::Backend::changes(&self.client)
+    }
+
+    fn open_thread(&self, key: &ThreadKey) {
+        crate::runtime::backend::Backend::open_thread(&self.client, key);
+    }
+
+    fn close_thread(&self, key: &ThreadKey) {
+        crate::runtime::backend::Backend::close_thread(&self.client, key);
+    }
+
+    fn send_message(
+        &self,
+        key: &ThreadKey,
+        text: String,
+    ) -> futures::future::LocalBoxFuture<'static, Result<(), crate::runtime::backend::SendError>>
+    {
+        crate::runtime::backend::Backend::send_message(&self.client, key, text)
+    }
+
+    fn file_change_detail(
+        &self,
+        key: ThreadKey,
+        input: t3_contracts::orchestration_v2::OrchestrationV2GetTurnItemInput,
+    ) -> Option<
+        futures::future::LocalBoxFuture<
+            'static,
+            Result<
+                Option<t3_contracts::orchestration_v2::TurnItemFileChange>,
+                t3_client::ClientError,
+            >,
+        >,
+    > {
+        self.reads.set(self.reads.get() + 1);
+        if let Some(rejected) = self.rejected.replace(None) {
+            return Some(
+                async move {
+                    rejected.await.expect("deferred failure");
+                    Err(t3_client::ClientError::InvalidPayload(
+                        "Recorded tool unavailable".into(),
+                    ))
+                }
+                .boxed_local(),
+            );
+        }
+        crate::runtime::backend::Backend::file_change_detail(&self.client, key, input)
+    }
+}
+
 #[derive(Clone, PartialEq, Props)]
 struct FixtureProps {
     paths: Vec<String>,
@@ -173,6 +260,19 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     projection["checkpoints"] = json!([{"id":"checkpoint","scopeId":"scope","threadId":"thread",
         "nodeId":"node","runId":"run","parentCheckpointId":null,"ordinalWithinScope":1,
         "appRunOrdinal":1,"ref":"ref","status":"ready","capturedAt":AT,"files":[]}]);
+    let fail_tool = props.paths.iter().any(|path| path == FAILED_TOOL_PATH);
+    let tool_mode = fail_tool || props.paths.iter().any(|path| path == TOOL_PATH);
+    let tool_reply = stored(None);
+    if tool_mode {
+        let item = file_edit("tool-edit", "src/tool-edit.rs");
+        projection["turnItems"] = json!([item]);
+        projection["visibleTurnItems"] = json!([{
+            "position":0,"visibility":"local","sourceThreadId":"thread",
+            "sourceItemId":"tool-edit","item":item
+        }]);
+        server.register(TOOL_DETAILS, CallKind::Unary);
+        tool_reply.replace(Some(server.defer_reply(TOOL_DETAILS)));
+    }
     server.set_thread("thread", projection);
     server.set_thread(
         "other",
@@ -244,7 +344,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             setup
                 .settings()
                 .update_client(
-                    json!({"diffIgnoreWhitespace": false, "wordWrap": false, "diffFilesCollapsed": false})
+                    json!({"diffIgnoreWhitespace": false, "wordWrap": false, "diffFilesCollapsed": false, "toolCallVisibility":"showAll"})
                         .as_object()
                         .expect("settings object")
                         .clone(),
@@ -261,6 +361,9 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     let ready_file = server.clone();
     let lazy_test = server.clone();
     let finish_file = stored(None);
+    let draft_file = server.clone();
+    let lazy_draft_file = server.clone();
+    let finish_draft_file = stored(None);
     let deep_link = history.clone();
     let host_forward = history.clone();
     let host_replace = history.clone();
@@ -276,9 +379,50 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     let services = client.clone();
     let routing = client.clone();
     let pending_comments = client.clone();
-    let runtime = Rt::new(store.clone(), Rc::new(client), Choice::Client);
+    let reads = Rc::new(std::cell::Cell::new(0));
+    let failed = stored(None);
+    let rejected = stored(None);
+    if fail_tool {
+        let (send, receive) = futures::channel::oneshot::channel();
+        failed.replace(Some(send));
+        rejected.replace(Some(receive));
+    }
+    let backend: Rc<dyn crate::runtime::backend::Backend> = if tool_mode {
+        Rc::new(ToolFixtureBackend {
+            client,
+            reads: reads.clone(),
+            rejected,
+        })
+    } else {
+        Rc::new(client)
+    };
+    let runtime = Rt::new(store.clone(), backend, Choice::Client);
+    let tool_server = server.clone();
+    let before_tool_server = server.clone();
+    let before_tool_reads = reads.clone();
     view().w_full().h_full()
         .child(view().flex_row()
+            .child(tool_mode.then(|| control("t04-check-expansion", move || {
+                assert_eq!(before_tool_reads.get(), 0);
+                assert!(before_tool_server.calls(TOOL_DETAILS).is_empty());
+            })))
+            .child(fail_tool.then(|| control("t04-reject-tool", move || {
+                failed.replace(None).expect("deferred failure").send(()).expect("live tool read");
+            })))
+            .child(tool_mode.then(|| control("t04-answer-tool", move || {
+                assert_eq!(reads.get(), 1, "the panel dispatched exactly one detail read");
+                let calls = tool_server.calls(TOOL_DETAILS);
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0]["threadId"], "thread");
+                assert_eq!(calls[0]["itemId"], "tool-edit");
+                assert!(!calls[0]["revision"].as_str().unwrap_or_default().is_empty());
+                let mut item = file_edit("tool-edit", "src/tool-edit.rs");
+                item["diffStr"] = json!(
+                    "diff --git a/src/tool-edit.rs b/src/tool-edit.rs\n@@ -1 +1 @@\n-tool_before\n+tool_after\n\n… output truncated for transport"
+                );
+                tool_reply.replace(None).expect("deferred tool read")
+                    .send(Ok(json!({"item":item}))).expect("live tool read");
+            })))
             .child(control("p03-remove-repo", move || removed.as_ref().expect("status stream").unbounded_send(status(false)).expect("live checkout")))
             .child(control("p03-restore-repo", move || updates.as_ref().expect("status stream").unbounded_send(status(true)).expect("live checkout")))
             .child(control("p03-answer", move || {
@@ -350,6 +494,22 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                     "diff --git a/src/lazy.rs b/src/lazy.rs\n@@ -1 +1 @@\n-before_lazy\n+after_lazy_retry\n",
                     false, Value::Null,
                 )));
+            }))
+            .child(control("p03-script-initial-draft-file", move || {
+                draft_file.reply(PREVIEW, Ok(git_preview_answer(DRAFT_PATCH, false, Value::Null)));
+            }))
+            .child(control("p03-script-lazy-draft-file", {
+                move || {
+                    lazy_draft_file.reply(PREVIEW, Ok(git_preview_answer("", true, json!([
+                        {"path":"src/draft.rs","previousPath":null,"additions":1,"deletions":1}
+                    ]))));
+                    finish_draft_file.replace(Some(lazy_draft_file.defer_reply(PREVIEW)));
+                }
+            }))
+            .child(control("p03-answer-lazy-draft-file", move || {
+                finish_draft_file.replace(None).expect("deferred draft file")
+                    .send(Ok(git_preview_answer(DRAFT_PATCH, false, Value::Null)))
+                    .expect("live file read");
             }))
             .child(control("p03-fail-file", move || {
                 let calls = ready_file.calls(PREVIEW);
@@ -1099,4 +1259,85 @@ fn p03_inline_review_comments_route_to_the_composer_with_a_choice_question_pendi
     }
     app.press("id:p03-check-review-routing")
         .expect("check thread and question drafts");
+}
+
+#[test]
+fn t04_open_diff_from_an_expanded_work_row_loads_the_tool_call_scope() {
+    let _guard = TOOL_UI.lock().expect("tool fixture");
+    let mut app = start(TOOL_PATH, false);
+    app.wait_for("id:work-entry-tool-edit")
+        .expect("file edit row");
+    app.press("id:work-entry-tool-edit")
+        .expect("expand the edit");
+    app.wait_for("text:update src/tool-edit.rs")
+        .expect("recorded operations");
+    assert!(!app.screen().shows("Loading tool call diff..."));
+    assert!(!app.screen().matches("id:diff-code-view").unwrap());
+    app.press("id:t04-check-expansion")
+        .expect("verify expansion made no detail request");
+    app.press("role:button[Open diff]")
+        .expect("open the tool-call scope");
+    app.wait_for("role:button[Diff scope: Tool call]")
+        .expect("tool-call scope");
+    app.wait_for("Loading tool call diff...")
+        .expect("deferred detail read");
+    app.press("id:t04-answer-tool")
+        .expect("return the recorded diff");
+    app.wait_for("text:tool_after")
+        .expect("styled diff of the requested call");
+    app.wait_for(TOOL_TRUNCATED)
+        .expect("truncation is visible in the panel");
+    assert!(app.screen().matches("id:diff-code-view").unwrap());
+}
+
+const DRAFT_PATCH: &str =
+    "diff --git a/src/draft.rs b/src/draft.rs\n@@ -8 +8 @@\n-before_draft\n+after_draft\n";
+const EDITOR: &str = "id:review-comment-editor";
+
+#[test]
+fn p03_an_open_draft_survives_a_lazy_reload_of_its_file() {
+    let mut app = open_git_fixture();
+    app.press("id:p03-script-initial-draft-file")
+        .expect("initial Git diff");
+    select_changes(&mut app);
+    app.wait_for("text:after_draft").expect("file patch");
+    app.press("text:8 >> nth=1").expect("select the addition");
+    app.press("role:button[Add comment]").expect("open draft");
+    app.type_text(EDITOR, "Keep this draft")
+        .expect("write a comment");
+
+    app.press("id:p03-script-lazy-draft-file")
+        .expect("defer the file on refresh");
+    app.press("role:button[Refresh diff]")
+        .expect("refresh Git patch");
+    app.wait_for("label:Loading diff…")
+        .expect("lazy read is pending");
+    app.wait_for_gone(EDITOR, WAIT).expect("the row is pending");
+    app.press("id:p03-answer-lazy-draft-file")
+        .expect("restore the selected lines");
+    app.wait_for(EDITOR).expect("the same editor returns");
+    assert_eq!(
+        app.screen().input_text(EDITOR).unwrap(),
+        Some("Keep this draft")
+    );
+}
+
+#[test]
+fn t04_tool_call_detail_errors_are_shown_in_the_open_panel() {
+    let _guard = TOOL_UI.lock().expect("tool fixture");
+    let mut app = start(FAILED_TOOL_PATH, false);
+    app.wait_for("id:work-entry-tool-edit")
+        .expect("file edit row");
+    app.press("id:work-entry-tool-edit")
+        .expect("expand the edit");
+    app.press("role:button[Open diff]")
+        .expect("open the tool-call scope");
+    app.wait_for("Loading tool call diff...")
+        .expect("pending detail read");
+    app.press("id:t04-reject-tool")
+        .expect("resolve detail with an error");
+    app.wait_for("invalid payload: Recorded tool unavailable")
+        .expect("detail error in the panel");
+    app.wait_for_gone("Loading tool call diff...", WAIT)
+        .expect("loading cleared");
 }
