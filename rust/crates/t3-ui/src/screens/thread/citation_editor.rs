@@ -10,6 +10,7 @@ use t3_client::{
         composer::{
             citation_comments::{
                 CitationEdit, CitationInsertedSpaces, ComposerCitationCommentContext,
+                OpenCitationComment,
             },
             citations,
             draft_service::{ComposerDraftService, ComposerDraftView},
@@ -277,7 +278,7 @@ pub(super) fn composer_citation_editor<P: Platform + Clone + 'static>(
             };
             if comments
                 .snapshot()
-                .is_some_and(|open| open.start == run.md_start && open.source == source)
+                .is_some_and(|open| is_open_citation(&open, run.md_start, source))
             {
                 finish(CommentAction::Outside);
                 return;
@@ -315,11 +316,12 @@ pub(super) fn composer_citation_editor<P: Platform + Clone + 'static>(
         let comments = comments.clone();
         let editor = editor.clone();
         move |pos, source: &str, anchor: ElementRef| {
-            let Some(open) = comments.snapshot().filter(|open| open.source == source) else {
+            let Some(open) = comments.snapshot() else {
                 return;
             };
             let map = editor.read_map();
-            if citation_run(&map, pos, source).is_some_and(|run| run.md_start == open.start)
+            if citation_run(&map, pos, source)
+                .is_some_and(|run| is_open_citation(&open, run.md_start, source))
                 && trigger.get_untracked().and_then(|trigger| trigger.node()) != anchor.node()
             {
                 trigger.set(Some(anchor));
@@ -451,6 +453,10 @@ pub(super) fn composer_citation_editor<P: Platform + Clone + 'static>(
     })).into_element()
 }
 
+fn is_open_citation(open: &OpenCitationComment, start: usize, source: &str) -> bool {
+    (open.start, open.source.as_str()) == (start, source)
+}
+
 fn citation_run<'a>(
     map: &'a t3_client::thread_views::composer::editor::RichDocMap,
     pos: usize,
@@ -511,4 +517,32 @@ enum CommentAction {
     Send,
     Cancel,
     Outside,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn citation_pencil_matches_atom_source_and_position() {
+        let citation = serde_json::from_value(serde_json::json!({
+            "version": 1, "environmentId": "env", "threadId": "thread",
+            "messageId": "message", "text": "word", "start": 0, "end": 4, "prefix": "", "suffix": ""
+        }))
+        .unwrap();
+        let open = OpenCitationComment {
+            key: "key".into(),
+            source_anchor: None,
+            start: 12,
+            source: citations::serialize(&citation),
+            citation,
+            remove_on_cancel: None,
+            draft: None,
+        };
+        assert!(is_open_citation(&open, 12, &open.source));
+        // A controlled rewrite can put a different atom at the same position.
+        assert!(!is_open_citation(&open, 12, "replacement atom"));
+        // The same citation can occur twice in one draft.
+        assert!(!is_open_citation(&open, 40, &open.source));
+    }
 }

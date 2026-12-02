@@ -1668,7 +1668,9 @@ impl MountedCitationTexts {
         for node in screen.layout_nodes() {
             if !node.hidden && descendants.contains(&node.parent) {
                 descendants.insert(node.id);
-                if let Some(text) = node.text {
+                if let Some(text) = node.text
+                    && text.text.selectable != Some(false)
+                {
                     texts.push(text);
                 }
             }
@@ -1901,6 +1903,62 @@ fn citation_capture_preserves_occurrences_in_plain_prose_and_file_chips() {
 }
 
 const STOPGAP_MARKDOWN: &[(&str, &str)] = &[
+    (
+        "thread-auto",
+        "See <t3-thread://v1/abc>: `a/ab.rs` or `b/ab.rs`.",
+    ),
+    (
+        "thread-url-label",
+        "See [t3-thread://v1/abc](t3-thread://v1/abc): `a/ab.rs` or `b/ab.rs`.",
+    ),
+    (
+        "thread-web-auto",
+        "See <https://app.t3.codes/threads/env/abc>: `a/ab.rs` or `b/ab.rs`.",
+    ),
+    ("footnote-one", "> Note[^1] aaa\n>\n> [^1]: body"),
+    (
+        "footnote-two",
+        "> Note[^1][^2] foo foo\n>\n> [^1]: first\n> [^2]: second",
+    ),
+    (
+        "image-empty-alt",
+        "> Header\n>\n> ![](http://127.0.0.1:9/a.png)\n>\n> aa",
+    ),
+    (
+        "image-four",
+        "> A\n>\n> ![](http://127.0.0.1:9/a.png)\n>\n> B\n>\n> ![](http://127.0.0.1:9/a.png)\n>\n> C\n>\n> ![](http://127.0.0.1:9/a.png)\n>\n> D\n>\n> ![](http://127.0.0.1:9/a.png)\n>\n> foo foo",
+    ),
+    (
+        "image-alt",
+        "Header\n\n![alt](http://127.0.0.1:9/a.png)\n\naa",
+    ),
+    (
+        "image-html",
+        "Header\n\n<img src=\"http://127.0.0.1:9/a.png\">\n\naa",
+    ),
+    (
+        "image-fallback",
+        "Check ![](local.png): `a/seventeen_char.rs` or `b/seventeen_char.rs`.",
+    ),
+    ("quote-empty", "> Header\n>\n> >\n>\n> aa"),
+    (
+        "quote-four",
+        "> A\n>\n> >\n>\n> B\n>\n> >\n>\n> C\n>\n> >\n>\n> D\n>\n> >\n>\n> foo foo",
+    ),
+    ("alert-empty", "Header\n\n> [!NOTE]\n\naa"),
+    ("item-empty", "-\n- aa"),
+    (
+        "table-chip",
+        "> | Col |\n> | --- |\n> | `a/b.rs` |\n>\n> aa",
+    ),
+    (
+        "table-four",
+        "> | Col |\n> | --- |\n> | `a/b.rs` |\n> | `c/d.rs` |\n> | `e/f.rs` |\n> | `g/h.rs` |\n>\n> foo foo",
+    ),
+    ("heading-unsafe", "# aa [phone](tel:5550123)"),
+    ("list-unsafe", "- aa [phone](tel:5550123)"),
+    ("link-child-unsafe", "aa [![](local.png)](#anchor)"),
+    ("html-rule", "Header\n\n<hr>\n\naa"),
     ("rule", "Header\n\n---\n\naa"),
     (
         "rules",
@@ -1933,19 +1991,22 @@ fn stopgap_link_context() -> crate::screens::thread::markdown::links::MarkdownLi
     }
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct StopgapFixtureProps {
+    source: String,
+}
+
 #[component]
-fn CitationStopgapFixture() -> impl IntoElement {
+fn CitationStopgapFixture(props: StopgapFixtureProps) -> impl IntoElement {
     use crate::screens::thread::markdown::base::{ChatMarkdownSettings, chat_markdown};
     crate::theme::install(&Default::default());
     provide_context(stopgap_link_context());
     provide_context(ChatMarkdownSettings {
         math_enabled: computed(|| true),
     });
-    view().children(STOPGAP_MARKDOWN.iter().map(|&(id, source)| {
-        view()
-            .test_id(id)
-            .child(chat_markdown(move || source.to_owned(), || false))
-    }))
+    view()
+        .test_id("citation-stopgap-probe")
+        .child(chat_markdown(move || props.source.clone(), || false))
 }
 
 fn assert_mounted_citation_declined(scope: &str, run_text: &str, quote: &str, offsets: &[u32]) {
@@ -1960,19 +2021,23 @@ fn assert_mounted_citation_declined(scope: &str, run_text: &str, quote: &str, of
     };
     use t3_contracts::{assistant_citations::AssistantCitation, base_schemas::MessageId};
 
-    let mut app = Headless::start(EngineConfig {
-        ui_sets: crate::registries(),
-        viewport: size(px(1000.0), px(900.0)),
-        ..EngineConfig::new(Root::of::<CitationStopgapFixture>())
-    })
-    .unwrap();
-    app.first_render().unwrap();
-    let texts = MountedCitationTexts::read(app.screen(), &format!("id:{scope}"));
     let source = STOPGAP_MARKDOWN
         .iter()
         .find(|(id, _)| *id == scope)
         .unwrap()
         .1;
+    let mut app = Headless::start(EngineConfig {
+        ui_sets: crate::registries(),
+        viewport: size(px(1000.0), px(900.0)),
+        ..EngineConfig::new(Root::new::<CitationStopgapFixture>(move || {
+            StopgapFixtureProps {
+                source: source.into(),
+            }
+        }))
+    })
+    .unwrap();
+    app.first_render().unwrap();
+    let texts = MountedCitationTexts::read(app.screen(), "id:citation-stopgap-probe");
     let mut parsed = parse_chat_markdown(source, false, true, &Default::default());
     MarkdownLinkPlugin {
         context: stopgap_link_context(),
@@ -2097,6 +2162,71 @@ fn citation_declines_prose_in_a_cell_with_a_descriptive_file_link() {
 #[test]
 fn citation_declines_prose_when_a_nested_table_contains_an_external_link() {
     assert_mounted_citation_declined("nested-table", "See", "See", &[0]);
+}
+
+#[test]
+fn citation_declines_thread_autolinks_and_url_labels() {
+    for case in ["thread-auto", "thread-url-label", "thread-web-auto"] {
+        assert_mounted_citation_declined(case, "ab.rs", "ab.rs", &[19, 25]);
+    }
+}
+
+#[test]
+fn citation_declines_footnote_references() {
+    assert_mounted_citation_declined("footnote-one", "aaa", "a", &[6, 7, 8]);
+    assert_mounted_citation_declined("footnote-two", "foo foo", "foo", &[7, 11]);
+}
+
+#[test]
+fn citation_declines_markdown_and_html_images() {
+    for case in ["image-empty-alt", "image-alt", "image-html"] {
+        assert_mounted_citation_declined(case, "aa", "a", &[7, 8]);
+    }
+    assert_mounted_citation_declined("image-four", "foo foo", "foo", &[8, 12]);
+}
+
+#[test]
+fn citation_declines_inline_image_unavailable_text() {
+    assert_mounted_citation_declined(
+        "image-fallback",
+        "seventeen_char.rs",
+        "seventeen_char.rs",
+        &[32, 50],
+    );
+}
+
+#[test]
+fn citation_declines_empty_quotes_and_alerts() {
+    assert_mounted_citation_declined("quote-empty", "aa", "a", &[7, 8]);
+    assert_mounted_citation_declined("quote-four", "foo foo", "foo", &[8, 12]);
+    assert_mounted_citation_declined("alert-empty", "aa", "a", &[9, 10]);
+}
+
+#[test]
+fn citation_declines_empty_list_items() {
+    assert_mounted_citation_declined("item-empty", "aa", "a", &[2, 3]);
+}
+
+#[test]
+fn citation_declines_nested_tables_with_file_chips() {
+    assert_mounted_citation_declined("table-chip", "aa", "a", &[10, 11]);
+    assert_mounted_citation_declined("table-four", "foo foo", "foo", &[28, 32]);
+}
+
+#[test]
+fn citation_declines_unsupported_link_destinations_inside_headings_and_lists() {
+    assert_mounted_citation_declined("heading-unsafe", "aa", "aa", &[0]);
+    assert_mounted_citation_declined("list-unsafe", "aa", "aa", &[0]);
+}
+
+#[test]
+fn citation_declines_unsupported_content_in_an_allowed_link() {
+    assert_mounted_citation_declined("link-child-unsafe", "aa", "aa", &[0]);
+}
+
+#[test]
+fn citation_declines_html_thematic_breaks() {
+    assert_mounted_citation_declined("html-rule", "aa", "a", &[7, 8]);
 }
 
 fn citation_mouse_contact(app: &Headless, selector: &str, phase: nsh_core::TouchPhase) {
@@ -2712,3 +2842,6 @@ fn citation_oversized_comment_blocks_switching_to_another_pencil() {
     app.press("id:switch-oversized-comment").unwrap();
     app.wait_for("Open quote: selected words").unwrap();
 }
+
+#[path = "citation_allowlist_tests.rs"]
+mod citation_allowlist;

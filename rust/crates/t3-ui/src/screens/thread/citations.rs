@@ -28,6 +28,8 @@ use crate::{
     },
 };
 
+const ATTACHMENT_CHAR: char = '\u{fffc}';
+
 pub(super) type InsertCitation = Rc<dyn Fn(&AssistantCitation) -> bool>;
 
 #[derive(Clone)]
@@ -148,10 +150,11 @@ impl CitationDocument {
     }
 
     pub fn add_markdown(&mut self, block: BlockId, document: &Document) {
+        let rendered = document.plain_text();
         self.add_text(
             block,
-            &document.plain_text(),
-            supports_citation(document).then(|| SelectionLayout::new(document)),
+            &rendered,
+            supports_citation(document, &rendered).then(|| SelectionLayout::new(document)),
         );
     }
 
@@ -176,7 +179,8 @@ impl CitationDocument {
     ) -> Option<AssistantCitation> {
         let (_, range, layout) = self.blocks.iter().find(|(id, ..)| id == block)?;
         let rendered = &self.text[range.clone()];
-        let slice = layout.as_ref()?.locate(rendered, selection)?;
+        let layout = layout.as_ref()?;
+        let slice = layout.highlightable(layout.locate(rendered, selection)?)?;
         let offset = utf16_len(&self.text[..range.start]);
         let from = offset + utf16_len(&rendered[..slice.start]);
         let to = from + utf16_len(&rendered[slice]);
@@ -201,54 +205,47 @@ impl CitationDocument {
             .blocks
             .iter()
             .find(|(_, cell, _)| cell.start <= range.start && range.end <= cell.end)?;
-        layout.as_ref()?;
+        let local_range = range.start - cell.start..range.end - cell.start;
         Some(CitationMark {
             block: block.clone(),
             rendered: self.text[cell.clone()].into(),
-            range: range.start - cell.start..range.end - cell.start,
+            range: layout.as_ref()?.highlightable(local_range)?,
         })
     }
 }
 
-// These views can change the native copy offsets without changing the quote's
-// text. Keep the cell in the document for source lookup and surrounding context.
-fn supports_citation(document: &Document) -> bool {
-    supported_blocks(&document.blocks)
-        && document
-            .footnotes
-            .iter()
-            .all(|note| supported_blocks(&note.children))
+// Cite only constructs whose native copy offsets we can map back to the source.
+fn supports_citation(document: &Document, rendered: &str) -> bool {
+    // NSH omits object replacement characters from copy, even in literal text.
+    !rendered.contains(ATTACHMENT_CHAR)
+        && document.footnotes.is_empty()
+        && supported_blocks(&document.blocks)
 }
 
 fn supported_blocks(blocks: &[Block]) -> bool {
-    blocks.iter().all(|block| match block {
-        Block::Rule | Block::Math { .. } | Block::Details { .. } => false,
-        Block::Paragraph { content } | Block::Heading { content, .. } => supported_inlines(content),
-        Block::Blockquote { children, .. } => supported_blocks(children),
-        Block::List { items, .. } => items.iter().all(|item| supported_blocks(&item.children)),
-        Block::Table(table) => std::iter::once(&table.head)
-            .chain(&table.rows)
-            .flatten()
-            .all(|cell| supported_inlines(&cell.content)),
-        Block::Custom(node) => supported_inlines(&node.content) && supported_blocks(&node.children),
-        _ => true,
-    })
+    !blocks.is_empty()
+        && blocks.iter().all(|block| match block {
+            Block::Paragraph { content } => supported_inlines(content),
+            Block::Heading { content, .. } => !content.is_empty() && supported_inlines(content),
+            // The canonical text trims trailing newlines. The code view copies them.
+            Block::CodeBlock(code) => !code.code.ends_with('\n'),
+            Block::Blockquote { children, .. } => supported_blocks(children),
+            Block::List { items, .. } => {
+                !items.is_empty() && items.iter().all(|item| supported_blocks(&item.children))
+            }
+            _ => false,
+        })
 }
 
 fn supported_inlines(inlines: &[Inline]) -> bool {
     inlines.iter().all(|inline| match inline {
-        Inline::Math { .. } => false,
+        Inline::Text { .. } | Inline::Code { .. } | Inline::Keyboard { .. } | Inline::Break => true,
         Inline::Link { url, content, .. } => {
-            t3_client::view_logic::session::markdown_link_presentation::external_link_host(url)
-                .is_none()
-                && supported_inlines(content)
+            (url.starts_with('#') || url.starts_with("mailto:")) && supported_inlines(content)
         }
-        Inline::Custom(node) => match node.name.as_str() {
-            "markdown-external-link" => false,
-            "markdown-file-link" => node.content.is_empty(),
-            _ => supported_inlines(&node.content) && supported_blocks(&node.children),
-        },
-        _ => inline_content(inline).is_none_or(supported_inlines),
+        Inline::Custom(node) => node.name == "markdown-file-link" && node.content.is_empty(),
+        // The shared accessor names only the known wrappers. Unknown inlines have no entry.
+        _ => inline_content(inline).is_some_and(supported_inlines),
     })
 }
 
@@ -256,6 +253,7 @@ fn supported_inlines(inlines: &[Inline]) -> bool {
 struct SelectionLayout {
     copy: SelectionCopy,
     markers: Vec<String>,
+    code_ranges: Vec<Range<usize>>,
     adjusted: bool,
 }
 
@@ -264,6 +262,16 @@ impl SelectionLayout {
         let mut layout = Self::default();
         layout.blocks(&document.blocks, 0, 2, 0);
         layout
+    }
+
+    // Code blocks can share a prose cell. Their own renderer does not paint
+    // citation spans, so only selections outside their bodies can be cited.
+    fn highlightable(&self, range: Range<usize>) -> Option<Range<usize>> {
+        (!self
+            .code_ranges
+            .iter()
+            .any(|code| code.start < range.end && range.start < code.end))
+        .then_some(range)
     }
 
     fn blocks(&mut self, blocks: &[Block], mut at: usize, separator: usize, depth: usize) {
@@ -333,6 +341,12 @@ impl SelectionLayout {
                         self.copy.separator('\t');
                         self.copy.push(at, &text);
                     }
+                }
+                Block::CodeBlock(_) => {
+                    if !rendered.is_empty() {
+                        self.code_ranges.push(at..at + rendered.len());
+                    }
+                    self.copy.push(at, &rendered);
                 }
                 _ => self.copy.push(at, &rendered),
             }
@@ -429,7 +443,7 @@ impl SelectionCopy {
                 self.inlines(content, at, children);
             } else if matches!(inline, Inline::Custom(_)) {
                 children.push((at, text.clone()));
-            } else if !is_attachment(inline) {
+            } else {
                 self.push(at, &text);
             }
             at += text.len();
@@ -474,7 +488,7 @@ fn normalized_selection(text: &str) -> (String, Vec<usize>) {
     let mut result = String::new();
     let mut offsets = Vec::new();
     for (offset, ch) in text.char_indices() {
-        if ch == '\u{fffc}' || (ch.is_whitespace() && result.ends_with(' ')) {
+        if ch == ATTACHMENT_CHAR || (ch.is_whitespace() && result.ends_with(' ')) {
             continue;
         }
         let ch = if ch.is_whitespace() { ' ' } else { ch };
@@ -482,10 +496,6 @@ fn normalized_selection(text: &str) -> (String, Vec<usize>) {
         offsets.extend(std::iter::repeat_n(offset, ch.len_utf8()));
     }
     (result, offsets)
-}
-
-fn is_attachment(inline: &Inline) -> bool {
-    matches!(inline, Inline::Custom(_) | Inline::Image(_))
 }
 
 fn inline_content(inline: &Inline) -> Option<&[Inline]> {
@@ -505,13 +515,18 @@ fn inline_content(inline: &Inline) -> Option<&[Inline]> {
 
 fn has_custom_inline(content: &[Inline]) -> bool {
     content.iter().any(|inline| {
-        is_attachment(inline) || inline_content(inline).is_some_and(has_custom_inline)
+        matches!(inline, Inline::Custom(_)) || inline_content(inline).is_some_and(has_custom_inline)
     })
 }
 
 /// Use the same text as NSH selection and keep formatting around the marked inline fragments.
 pub(super) fn mark_document(document: &mut Document, mark: &CitationMark) -> bool {
-    if !supports_citation(document) || document.plain_text() != mark.rendered {
+    if document.plain_text() != mark.rendered
+        || !supports_citation(document, &mark.rendered)
+        || SelectionLayout::new(document)
+            .highlightable(mark.range.clone())
+            .is_none()
+    {
         return false;
     }
     highlight_blocks(&mut document.blocks, &mark.range, 0, 2)
@@ -609,7 +624,9 @@ fn highlight_inlines(inlines: &mut Vec<Inline>, range: &Range<usize>, mut offset
                         marked = true;
                         let highlight = Inline::Highlight {
                             color: None,
-                            content: vec![fragment(quote)],
+                            // Code and keyboard styles paint their own background. The
+                            // selected fragment uses the citation background instead.
+                            content: vec![Inline::text(quote)],
                         };
                         return (!before.is_empty())
                             .then(|| fragment(before))
@@ -734,14 +751,94 @@ mod tests {
     use t3_client::types::{EnvironmentId, ThreadId};
 
     #[test]
+    fn citation_declines_a_footnote_body_without_inline_references() {
+        let mut document = crate::screens::thread::markdown::base::parse_chat_markdown(
+            "Quote[^n]\n\n[^n]: detail",
+            false,
+            true,
+            &Default::default(),
+        );
+        assert_eq!(document.footnotes.len(), 1);
+        document.blocks = vec![Block::paragraph(vec![Inline::text("Quote")])];
+        assert!(supported_blocks(&document.blocks));
+        assert!(!supports_citation(&document, &document.plain_text()));
+    }
+
+    #[test]
+    fn citation_declines_footnote_reference_even_without_a_footnote_body() {
+        let document = Document::new(vec![Block::paragraph(vec![Inline::FootnoteReference {
+            label: "note".into(),
+            index: 1,
+        }])]);
+        assert!(!supports_citation(&document, &document.plain_text()));
+    }
+
+    #[test]
+    fn citation_unknown_extensions_decline_even_with_plain_children() {
+        use nsh_base::text_view::CustomNode;
+
+        let inline = Inline::Custom(CustomNode::new("new-inline").with_text("quote"));
+        assert!(!supported_inlines(&[inline]));
+        let block = Block::Custom(CustomNode::new("new-block").with_text("quote"));
+        assert!(!supported_blocks(&[block]));
+    }
+
+    #[test]
+    fn citation_does_not_partially_paint_a_range_crossing_nested_code() {
+        let mut source = crate::screens::thread::markdown::base::parse_chat_markdown(
+            "> ```txt\n> code body\n> ```\n> \n> prose",
+            false,
+            false,
+            &Default::default(),
+        );
+        let original = source.clone();
+        let rendered = source.plain_text();
+        let range = 0..rendered.len();
+        let selector = create_assistant_text_selector(&rendered, 0, utf16_len(&rendered)).unwrap();
+        let citation = AssistantCitation {
+            version: 1,
+            environment_id: EnvironmentId("env".into()),
+            thread_id: ThreadId("thread".into()),
+            message_id: MessageId("message".into()),
+            text: selector.text,
+            comment: None,
+            start: selector.start as u64,
+            end: selector.end as u64,
+            prefix: selector.prefix,
+            suffix: selector.suffix,
+        };
+        let block = BlockId {
+            message_id: "row".into(),
+            index: 0,
+        };
+        let mut document = CitationDocument::default();
+        document.add_markdown(block.clone(), &source);
+        assert_eq!(
+            resolve_assistant_text(&rendered, &citation),
+            Some(range.clone())
+        );
+        assert!(document.resolve(&citation).is_none());
+
+        assert!(!mark_document(
+            &mut source,
+            &CitationMark {
+                block,
+                rendered,
+                range
+            }
+        ));
+        assert_eq!(source, original);
+    }
+
+    #[test]
     fn citation_web_separator_skip_requires_a_new_copy_span() {
         let rendered = "before\nword\nword";
         let mut copy = SelectionCopy::default();
         copy.push(0, rendered);
         let layout = SelectionLayout {
             copy,
-            markers: Vec::new(),
             adjusted: true,
+            ..SelectionLayout::default()
         };
         let mut selection = TextSelectionEvent::default();
         selection.start = Some(6);
