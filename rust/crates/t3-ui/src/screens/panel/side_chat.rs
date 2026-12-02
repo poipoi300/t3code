@@ -151,7 +151,6 @@ impl Actions {
             toast_manager().close(old);
         }
         let origin = self.origin.get();
-        let key = origin.key.clone();
         self.busy.set(true);
         self.tasks.spawn(async move {
             let client = c.get();
@@ -162,11 +161,8 @@ impl Actions {
             };
             self.busy.try_set(false);
             if let Err(error) = result
-                && (self.selected().is_some()
-                    || matches!(
-                        error,
-                        ClientError::DeliveryUnknown | ClientError::SessionChanged
-                    ) && selected(&key, self.nav))
+                && !crate::ui::toast::report_interrupted_write(&error)
+                && self.selected().is_some()
             {
                 self.last.try_set(Some(notice(
                     title,
@@ -215,6 +211,7 @@ pub fn registration<P: Platform + Clone + 'static>(
                 .delete_side_chat(&client, selected(&key, nav).then_some(&key), &child, true)
                 .await;
             if let Err(error) = result
+                && !crate::ui::toast::report_interrupted_write(&error)
                 && selected(&key, nav)
             {
                 notice(
@@ -227,29 +224,29 @@ pub fn registration<P: Platform + Clone + 'static>(
     }));
     provide_context(release);
     let pending = Rc::new(RefCell::new(Vec::new()));
-    let starter = SideChatStarter(Rc::new(move |key, prompt| {
-        let client = c.get();
-        let bound = BoundThread::capture(&client, key.clone());
-        let pending = pending.clone();
-        Box::pin(async move {
-            let parent = bound.ok_or(ClientError::SessionChanged)?;
-            if pending.borrow().contains(&parent) {
-                return Err(ClientError::Unsupported("A side chat is already starting."));
-            }
-            pending.borrow_mut().push(parent.clone());
-            let _starting = StartingSideChat {
-                pending,
-                target: parent.clone(),
-            };
-            let current = || selected(&key, nav).then(|| key.clone());
-            let child = parent.start_side_chat(&client, current, &prompt).await?;
-            if !parent.current(&client, current().as_ref()) {
-                return Err(ClientError::SessionChanged);
-            }
-            open(host, &key, child);
-            Ok(())
-        })
-    }));
+    let starter = SideChatStarter(
+        Rc::new(move |key, prompt| {
+            let client = c.get();
+            let bound = BoundThread::capture(&client, key.clone());
+            let pending = pending.clone();
+            Box::pin(async move {
+                let parent = bound.ok_or(ClientError::SessionChanged)?;
+                if pending.borrow().contains(&parent) {
+                    return Err(ClientError::Unsupported("A side chat is already starting."));
+                }
+                pending.borrow_mut().push(parent.clone());
+                let _starting = StartingSideChat {
+                    pending,
+                    target: parent.clone(),
+                };
+                let current = || selected(&key, nav).then(|| key.clone());
+                let child = parent.start_side_chat(&client, current, &prompt).await?;
+                open(host, &key, child);
+                Ok(())
+            })
+        }),
+        owner,
+    );
     provide_context(starter.clone());
     let runtime = rt();
     let unavailable = computed(move || {
@@ -296,6 +293,7 @@ pub fn registration<P: Platform + Clone + 'static>(
             let future = (starter.0)(key.clone(), String::new());
             owner.spawn(async move {
                 if let Err(error) = future.await
+                    && !crate::ui::toast::report_interrupted_write(&error)
                     && selected(&key, nav)
                 {
                     notice(
@@ -324,35 +322,48 @@ impl Drop for StartingSideChat {
 
 type StartSideChat = dyn Fn(ThreadKey, String) -> LocalBoxFuture<'static, Result<(), ClientError>>;
 #[derive(Clone)]
-pub(crate) struct SideChatStarter(Rc<StartSideChat>);
+pub(crate) struct SideChatStarter(Rc<StartSideChat>, TaskOwner);
 
 impl SideChatStarter {
     /// A submitted slash command is consumed when delivery is uncertain. Restoring the
     /// parent draft would offer the same message for a second fork.
-    pub(crate) fn submit_prompt(
+    pub(crate) fn submit_prompt<P: Platform + Clone + 'static>(
         &self,
-        key: ThreadKey,
+        client: &ClientRuntime<P>,
+        key: &ThreadKey,
+        text: &str,
         prompt: String,
     ) -> LocalBoxFuture<'static, Result<(), t3_client::composition::SendError>> {
-        let nav = use_context::<Navigator>();
+        use t3_client::composition::SendError;
+        let drafts = client.composer_drafts();
+        let draft = drafts.editor_draft_key(key);
+        let prior = drafts.view_key(&draft);
+        let submitted = prior.prompt.as_ref() == text;
+        if submitted && let Err(error) = drafts.set_prompt_key(&draft, String::new(), 0) {
+            return Box::pin(async move { Err(SendError::Rejected(error.to_string())) });
+        }
+        let revision = drafts.view_key(&draft).revision;
         let start = (self.0)(key.clone(), prompt);
-        Box::pin(async move {
-            match start.await {
+        let (done, result) = futures::channel::oneshot::channel();
+        self.1.spawn(async move {
+            let outcome = match start.await {
+                Ok(()) => Ok(()),
                 Err(error @ ClientError::DeliveryUnknown) => {
-                    if selected(&key, nav) {
-                        notice(
-                            "Could not start a side chat.",
-                            Variant::Error,
-                            Some(error_message(&error)),
-                        );
-                    }
+                    crate::ui::toast::report_interrupted_write(&error);
                     Ok(())
                 }
-                result => result.map_err(|error| {
-                    t3_client::composition::SendError::Rejected(error_message(&error))
-                }),
-            }
-        })
+                Err(error) => {
+                    crate::ui::toast::report_interrupted_write(&error);
+                    if submitted && drafts.view_key(&draft).revision == revision {
+                        let _ =
+                            drafts.set_prompt_key(&draft, prior.prompt.to_string(), prior.cursor);
+                    }
+                    Err(SendError::Rejected(error_message(&error)))
+                }
+            };
+            let _ = done.send(outcome);
+        });
+        Box::pin(async move { result.await.unwrap_or(Err(SendError::Disconnected)) })
     }
 }
 

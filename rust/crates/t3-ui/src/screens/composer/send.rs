@@ -721,7 +721,7 @@ pub fn send_message<P: Platform + Clone + 'static>(
                 )))
             });
         };
-        return starter.submit_prompt(key.clone(), prompt.to_owned());
+        return starter.submit_prompt(client, key, &text, prompt.to_owned());
     }
     // The default text-only path is the composition root's own method.
     if mode == ComposerDispatchMode::Auto && options_is_text_only(&options) {

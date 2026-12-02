@@ -26,18 +26,8 @@ pub(super) fn pane<P: Platform + Clone + 'static>(
         } else {
             let bound = parent.get()?;
             let tab = surface.get()?;
-            let nav = use_context::<Navigator>();
-            let close = move || {
-                if bound.current(&c.get(), selected(&bound.key, nav).then_some(&bound.key))
-                    && surface
-                        .get_untracked()
-                        .is_some_and(|current| current.id == tab.id)
-                {
-                    context
-                        .host
-                        .apply(&bound.key, Action::CloseSurface(tab.id.clone()));
-                }
-            };
+            let actions = Actions::new(bound, active);
+            let close = move || close_pane(&c.get(), actions, context.host, &tab.id, || {});
             Some(
                 view()
                     .child(text(t("Side chat")))
@@ -48,6 +38,24 @@ pub(super) fn pane<P: Platform + Clone + 'static>(
         }
     })
     .into_element()
+}
+
+pub(super) fn close_pane<P: Platform + Clone + 'static>(
+    client: &ClientRuntime<P>,
+    actions: Actions,
+    host: PanelHost,
+    tab: &str,
+    release: impl FnOnce(),
+) {
+    if !actions.current(client) {
+        return;
+    }
+    let key = actions.origin.get().key;
+    let panel = host.panel(key.clone());
+    if panel.with_untracked(|p| p.active().is_some_and(|current| current.id == tab)) {
+        release();
+        host.apply(&key, Action::CloseSurface(tab.to_owned()));
+    }
 }
 
 fn side_conversation<P: Platform + Clone + 'static>(
@@ -126,7 +134,31 @@ fn side_conversation<P: Platform + Clone + 'static>(
     };
     let release = use_context::<ReleaseUnused>().map(stored);
     let confirm = signal(false);
-    let draft = signal(String::new());
+    let drafts = c.get().composer_drafts();
+    let draft_key = drafts.thread_draft_key(&child.get().key);
+    let draft = signal(drafts.view_key(&draft_key).prompt.to_string());
+    let writable = signal(drafts.writable());
+    let mut changes = drafts.changes();
+    let key = draft_key.clone();
+    let service = drafts.clone();
+    crate::runtime::tasks::watch(async move {
+        use futures::StreamExt;
+        while changes.next().await.is_some() {
+            let value = service.view_key(&key);
+            writable.set(value.writable);
+            if draft.with_untracked(|s| s.as_str() != value.prompt.as_ref()) {
+                draft.set(value.prompt.to_string());
+            }
+        }
+    });
+    let draft_key = stored(draft_key);
+    let set_text = move |value: String| {
+        let service = c.get().composer_drafts();
+        let cursor = value.encode_utf16().count();
+        service.set_prompt_key(&draft_key.get(), value.clone(), cursor)?;
+        draft.set(value);
+        Ok::<_, ClientError>(())
+    };
     let send = move || {
         let message = draft.get_untracked().trim().to_owned();
         if message.is_empty() {
@@ -138,7 +170,7 @@ fn side_conversation<P: Platform + Clone + 'static>(
             move |client, origin| async move {
                 // Consume the submitted text before delivery. Restore it only on a definite refusal.
                 let saved = draft.get_untracked();
-                draft.set(String::new());
+                set_text(String::new())?;
                 let result = origin
                     .send_side_message(
                         &client,
@@ -151,7 +183,7 @@ fn side_conversation<P: Platform + Clone + 'static>(
                     && actions.current(&client)
                     && draft.with_untracked(String::is_empty)
                 {
-                    draft.set(saved);
+                    set_text(saved)?;
                 }
                 result
             },
@@ -231,12 +263,12 @@ fn side_conversation<P: Platform + Clone + 'static>(
         Icon::X,
         || false,
         move || {
-            if c.with(|client| actions.current(client)) {
+            let id = format!("side-chat:{}", child.get().key.thread.0);
+            close_pane(&c.get(), actions, host, &id, || {
                 if let Some(release) = release {
                     (release.get().0)(&actions.origin.get().key, &child.get().key.thread);
                 }
-                close();
-            }
+            });
         },
     );
     let heading = view()
@@ -309,6 +341,15 @@ fn side_conversation<P: Platform + Clone + 'static>(
                 InputSize::Default,
                 send,
             )
+            .on_change(move |value: &str| {
+                if let Err(error) = set_text(value.to_owned()) {
+                    notice(
+                        "Could not save the side chat draft",
+                        Variant::Error,
+                        Some(error.to_string()),
+                    );
+                }
+            })
             .multiline(true)
             .submit_behavior(move || {
                 if modifier() {
@@ -319,7 +360,37 @@ fn side_conversation<P: Platform + Clone + 'static>(
             })
             .on_focus(move || focused.set(true))
             .on_blur(move || focused.set(false))
-            .disabled(move || !can_operate.get());
+            .disabled(move || !can_operate.get() || !writable.get());
+            let running = computed(move || {
+                projection.get();
+                child.with(|chat| chat.interruptible_run(&c.get()))
+            });
+            let stop = dynamic(move || {
+                running.get().map(|run| {
+                    control(
+                        t("Stop generation"),
+                        Icon::Square,
+                        move || actions.busy.get() || !can_operate.get(),
+                        move || {
+                            let run = run.clone();
+                            actions.run(
+                                c,
+                                "Could not stop the side chat",
+                                move |client, origin| async move {
+                                    origin
+                                        .stop_side_chat(
+                                            &client,
+                                            actions.selected().as_ref(),
+                                            &child.get().key.thread,
+                                            &run,
+                                        )
+                                        .await
+                                },
+                            );
+                        },
+                    )
+                })
+            });
             let submit = control(
                 t("Send message"),
                 Icon::Send,
@@ -335,6 +406,7 @@ fn side_conversation<P: Platform + Clone + 'static>(
                 ))
                 .child(shortcut)
                 .child(editor)
+                .child(stop)
                 .child(submit)
         },
     );

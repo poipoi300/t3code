@@ -54,6 +54,12 @@ fn agent(remote: bool) -> Json {
 enum Scenario {
     #[default]
     Ready,
+    Delegated,
+    DelayedMerge,
+    ReconnectDraft,
+    RetainedClose,
+    RunningChild,
+    ManyChats,
     DeletedParent,
     UnreadableParent,
     DelayedParent,
@@ -71,6 +77,11 @@ enum Scenario {
     UncertainMessage,
     DelayedRejection,
     TabMetadata,
+    FinishedChild,
+    SlashOk,
+    SlashFlip,
+    DroppedSlash,
+    RefusedSlash,
 }
 use Scenario::*;
 
@@ -103,7 +114,20 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
     let origin = key("local", "fork");
     let nav = Navigator::new(Route::Thread(origin.clone()));
     provide_context(nav);
-    let linked = json!({"environmentId":"remote","threadId":"parent","title":REMOTE});
+    let linked = if matches!(
+        props.case,
+        Delegated
+            | DeletedParent
+            | UnreadableParent
+            | DelayedParent
+            | OfflineMachine
+            | LoadedRemoteParent
+            | RemovedRemoteParent
+    ) {
+        json!({"environmentId":"remote","threadId":"parent","title":REMOTE})
+    } else {
+        Json::Null
+    };
     let mut rows = shell(&[
         ("fork", "Fork"),
         ("source", SOURCE),
@@ -140,6 +164,14 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
     archived["lineage"] =
         json!({"rootThreadId":"fork","parentThreadId":"fork","relationshipToParent":"fork"});
     rows["archivedThreads"] = json!([archived]);
+    if props.case == ManyChats {
+        for n in 2..=20 {
+            let mut row = rows["threads"][2].clone();
+            row["id"] = json!(format!("side-{n:02}"));
+            row["title"] = json!(format!("Side chat {n:02}"));
+            rows["threads"].as_array_mut().expect("threads").push(row);
+        }
+    }
     local.set_shell(rows);
     let mut detail = projection("fork", "Fork", json!([]), json!([]));
     detail["thread"]["lineage"] = fork;
@@ -176,6 +208,18 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
     local.set_thread("fork", detail);
     let mut child = projection("side", SIDE, json!([]), json!([]));
     child["thread"]["lineage"] = side;
+    if matches!(props.case, FinishedChild | RunningChild) {
+        let mut r = run.clone();
+        r["id"] = json!("side-run");
+        r["threadId"] = json!("side");
+        r["ordinal"] = json!(1);
+        r["status"] = json!(if props.case == RunningChild {
+            "running"
+        } else {
+            "completed"
+        });
+        child["runs"] = json!([r]);
+    }
     local.set_thread("side", child.clone());
     let stream = Rc::new(std::cell::RefCell::new(None));
     let output = stream.clone();
@@ -241,6 +285,29 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
             let _=reply.borrow_mut().take().expect("pending message").send(Err(json!({"_tag":"OrchestrationV2DispatchCommandError","message":"refused","commandId":"cmd","commandType":"message.dispatch"})));
         });
     }
+    if matches!(props.case, DelayedMerge | RefusedSlash) {
+        let held = std::cell::RefCell::new(Some(local.defer_reply(WRITE)));
+        on_key("shift+f9", move |_| {
+            let _ = held
+                .borrow_mut()
+                .take()
+                .expect("merge in flight")
+                .send(if props.case == RefusedSlash {Err(json!({"_tag":"OrchestrationV2DispatchCommandError","message":"refused","commandId":"cmd","commandType":"thread.fork"}))} else {Ok(json!({"sequence":9}))});
+        });
+    }
+    if matches!(props.case, SlashOk | SlashFlip | DroppedSlash) {
+        local.reply(WRITE, Ok(json!({"sequence":2})));
+        if props.case == SlashOk {
+            local.reply(WRITE, Ok(json!({"sequence":3})));
+        } else {
+            let held = std::cell::RefCell::new(Some(local.defer_reply(WRITE)));
+            on_key("shift+f9", move |_| {
+                if let Some(send) = held.borrow_mut().take() {
+                    let _ = send.send(Ok(json!({"sequence":3})));
+                }
+            });
+        }
+    }
     if props.case == UncertainSlash {
         local.reply(WRITE, Ok(json!({"sequence":2})));
         local.reply(WRITE, Ok(json!({"sequence":"lost acknowledgement"})));
@@ -273,6 +340,52 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
         .registration(SurfaceKind::SideChat)
         .expect("side chat registration");
     let renderer = use_context::<DetailsRelationships>().expect("details registration");
+    if props.case == RetainedClose {
+        let client = stored(client.clone());
+        let retained = stored(None::<Actions>);
+        on_key("shift+f4", move |_| {
+            let origin =
+                BoundThread::capture(&client.get(), key("local", "fork")).expect("bound parent");
+            retained.replace(Some(Actions::new(origin, true.into())));
+        });
+        on_key("shift+f6", move |_| {
+            pane::close_pane(
+                &client.get(),
+                retained.get().expect("captured close"),
+                host,
+                "side-chat:side",
+                || {},
+            );
+        });
+    }
+    if props.case == RunningChild {
+        let store = client.store().clone();
+        on_key("shift+f10", move |_| {
+            let key = key("local", "side");
+            let session = store.snapshot().environments[&key.environment].session;
+            store.update_thread(&key, session, |state| {
+                let run =
+                    &mut Rc::make_mut(state.projection.as_mut().expect("child projection")).runs[0];
+                run.id = t3_contracts::orchestration_v2_id_table::IdOrIndex::Id(
+                    t3_contracts::base_schemas::RunId("replacement-run".into()),
+                );
+                state.sequence += 1;
+                true
+            });
+        });
+    }
+    if props.case == ReconnectDraft {
+        let client = client.clone();
+        on_key("shift+f8", move |_| {
+            let client = client.clone();
+            owner.spawn(async move {
+                client
+                    .reconnect(&key("local", "fork").environment)
+                    .await
+                    .expect("new session");
+            });
+        });
+    }
     let setup = client.clone();
     let pairing = local.pairing();
     let peer = remote.pairing();
@@ -324,9 +437,14 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
                     true
                 });
                 store.update_thread(&parent, session, |s| {
-                    Rc::make_mut(s.projection.as_mut().expect("projection"))
-                        .thread
-                        .delegated_from = None;
+                    let projection = Rc::make_mut(s.projection.as_mut().expect("projection"));
+                    projection.thread.delegated_from = None;
+                    let remote = projection.subagents[1]
+                        .remote_child
+                        .as_mut()
+                        .and_then(Option::as_mut)
+                        .expect("remote agent");
+                    remote.thread_id = ThreadId("parent".into());
                     true
                 });
             } else if count.replace(true) {
@@ -342,6 +460,28 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
             }
         });
     }
+    let raw_wire = local.clone();
+    let title_wire = local.clone();
+    let drafts = client.composer_drafts();
+    let read_drafts = drafts.clone();
+    let raw_history = signal(String::new());
+    on_key("shift+f2", move |_| {
+        raw_history.set(format!("lookups {}", json!(title_wire.calls(TITLES))));
+    });
+    on_key("shift+f3", move |_| {
+        raw_history.set(format!(
+            "parent draft [{}]",
+            read_drafts.view(&key("local", "fork")).prompt
+        ));
+    });
+    on_key("shift+f7", move |_| {
+        drafts
+            .set_prompt(&key("local", "fork"), "new draft".into(), 9)
+            .expect("new edit");
+    });
+    on_key("f12", move |_| {
+        raw_history.set(format!("raw {}", json!(raw_wire.calls(WRITE))));
+    });
     let new_chat = registration.open.clone();
     let unavailable = registration.unavailable;
     let history = signal(String::new());
@@ -390,12 +530,20 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
         super::super::right_panel_tabs(host, origin.clone(), registry, view())
     });
     let submitted = signal(String::new());
-    let slash = (props.case == UncertainSlash).then(|| {
+    let slash = matches!(
+        props.case,
+        UncertainSlash | SlashOk | SlashFlip | DroppedSlash | RefusedSlash
+    )
+    .then(|| {
         control(
             t("Send message"),
             Icon::Send,
             || false,
             move || {
+                client
+                    .composer_drafts()
+                    .set_prompt(&key("local", "fork"), "/btw one question".into(), 17)
+                    .expect("parent editor draft");
                 let result = crate::screens::composer::send::send_message(
                     &client,
                     &key("local", "fork"),
@@ -403,6 +551,10 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
                     t3_client::operations::ComposerDispatchMode::Auto,
                     Default::default(),
                 );
+                if matches!(props.case, DroppedSlash | RefusedSlash) {
+                    drop(result);
+                    return;
+                }
                 owner.spawn(async move {
                     submitted.set(format!(
                         "Composer consumed command {}",
@@ -460,6 +612,7 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
                     .unwrap_or_default()
             }))
             .child(text(move || history.get()))
+            .child(text(move || raw_history.get()))
             .child(text(move || submitted.get()))
             .child(slash)
             .child(peer_view)
@@ -514,7 +667,7 @@ fn start(case: Scenario) -> Headless {
 fn remote_parent_uses_its_own_environment_and_handles_deleted_unreadable_and_late_replies() {
     let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
     for (case, expected) in [
-        (Ready, "remote/parent"),
+        (Delegated, "remote/parent"),
         (DeletedParent, "The parent thread was deleted"),
         (UnreadableParent, "Could not open the parent thread"),
         (DelayedParent, "home"),
@@ -613,7 +766,7 @@ fn rejected_merge_and_disconnect_can_be_retried_and_success_clears_the_error() {
     let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
     for (action, error, expected) in [
         (
-            "Merge back to source conversation",
+            format!("Merge back to {SOURCE}").as_str(),
             "Could not merge back",
             "local/source",
         ),
@@ -756,6 +909,13 @@ fn read_only_connections_can_read_a_side_chat_and_cannot_start_or_change_it() {
     )
     .expect("delete unavailable");
     app.press("role:button[Close side chat]").expect("close");
+    app.wait_for_gone(
+        "text:Connection or selection changed. Review and try again.",
+        WAIT,
+    )
+    .expect("read-only close did not attempt a write");
+    app.wait_for_gone("text:Could not delete the side chat", WAIT)
+        .expect("no forbidden release attempted");
     app.press_key("f6").expect("inspect commands");
     assert!(app.screen().shows("writes [] · reads []"));
 }
@@ -794,6 +954,8 @@ fn an_uncertain_slash_command_is_consumed_once_and_its_warning_remains_visible()
     app.press_key("f4").expect("publish fork");
     app.wait_for("Connection lost. The change may not have applied.")
         .expect("uncertain acknowledgement");
+    app.wait_for_gone("text:Could not start a side chat.", WAIT)
+        .expect("warning replaces failure toast");
     app.wait_for("Composer consumed command true")
         .expect("command cleared");
     app.wait_for_gone(CHILD_INPUT, WAIT)
@@ -807,7 +969,7 @@ fn an_uncertain_slash_command_is_consumed_once_and_its_warning_remains_visible()
         .expect("server calls");
     assert_eq!(log.matches("message.dispatch").count(), 1);
     assert!(log.contains("one question"));
-    assert!(!log.contains("thread.delete"));
+    assert_eq!(log.matches("thread.delete").count(), 1);
 }
 
 #[test]
@@ -932,4 +1094,414 @@ fn side_chat_tabs_use_the_bound_child_title_and_drafts_explain_when_forking_open
     app.press_key("f5").expect("new draft");
     app.wait_for("Side chats start after the first message.")
         .expect("draft reason");
+}
+
+#[test]
+fn draft_survives_leaving_and_returning() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(Ready);
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("open child");
+    app.wait_for(CHILD_INPUT).expect("composer");
+    app.type_text(CHILD_INPUT, "unsent draft").expect("type");
+    app.press_key("f7").expect("home");
+    app.press_key("f1").expect("back");
+    app.wait_for(CHILD_INPUT).expect("composer again");
+    app.type_text(CHILD_INPUT, "!").expect("focus and mark");
+    app.press_key("enter").expect("send");
+    app.press_key("f6").expect("inspect");
+    let log = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("writes "))
+        .expect("log")
+        .to_string();
+    assert!(
+        log.contains("unsent draft"),
+        "draft lost across navigation: {log}"
+    );
+}
+
+#[test]
+fn delete_flow() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(Ready);
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("open child");
+    app.wait_for(CHILD_INPUT).expect("composer");
+    app.press("role:button[Delete side chat]").expect("delete");
+    let confirm = app
+        .wait_for("This permanently clears its conversation history.")
+        .is_ok();
+    if confirm {
+        app.press("role:button[Delete]").expect("confirm");
+    }
+    app.press_key("f12").expect("raw");
+    let log = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("raw "))
+        .expect("log")
+        .to_string();
+    let gone = app.wait_for_gone(CHILD_INPUT, WAIT).is_ok();
+    assert!(confirm, "confirmation skipped");
+    assert!(gone, "pane left open after delete");
+    assert!(log.contains("thread.delete") && log.contains(r#""onlyIfUnused":false"#));
+}
+
+#[test]
+fn tab_strip_close_releases_unused() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(TabMetadata);
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("open child");
+    app.wait_for(&format!("label:Close {SIDE}"))
+        .expect("named tab");
+    app.press(&format!("label:Close {SIDE}"))
+        .expect("tab close");
+    app.press_key("f12").expect("raw");
+    let log = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("raw "))
+        .expect("log")
+        .to_string();
+    assert!(
+        log.contains("thread.delete") && log.contains(r#""onlyIfUnused":true"#),
+        "{log}"
+    );
+}
+
+#[test]
+fn pane_close_release_flag() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(Ready);
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("open child");
+    app.wait_for(CHILD_INPUT).expect("composer");
+    app.press("role:button[Close side chat]").expect("close");
+    app.press_key("f12").expect("raw");
+    let log = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("raw "))
+        .expect("log")
+        .to_string();
+    assert!(
+        log.contains("thread.delete") && log.contains(r#""onlyIfUnused":true"#),
+        "{log}"
+    );
+}
+
+#[test]
+fn bring_back_from_pane() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(FinishedChild);
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("open child");
+    app.wait_for(CHILD_INPUT).expect("composer");
+    app.press("role:button[Bring back]").expect("bring back");
+    let ok = app.wait_for("Brought back").is_ok();
+    app.press_key("f12").expect("raw");
+    let log = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("raw "))
+        .expect("log")
+        .to_string();
+    assert!(
+        ok && log.contains("thread.merge_back") && log.contains("side-run"),
+        "{log}"
+    );
+}
+
+#[test]
+fn slash_command_happy_path_opens_tab_and_sends_prompt() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(SlashOk);
+    app.press("role:button[Send message]").expect("submit");
+    app.press_key("f4").expect("publish fork");
+    let tab = app.wait_for(CHILD_INPUT).is_ok();
+    app.press_key("f12").expect("raw");
+    let log = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("raw "))
+        .expect("log")
+        .to_string();
+    assert!(tab);
+    assert!(log.contains("message.dispatch") && log.contains("one question"));
+}
+
+#[test]
+fn slash_flip_selection_while_prompt_in_flight() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(SlashFlip);
+    app.press("role:button[Send message]").expect("submit");
+    app.press_key("f4").expect("publish fork");
+    app.press_key("f7").expect("leave parent");
+    app.press_key("shift+f9").expect("ack prompt");
+    app.press_key("f12").expect("raw");
+    let log = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("raw "))
+        .expect("log")
+        .to_string();
+    app.wait_for("Composer consumed command true")
+        .expect("command consumed");
+    app.wait_for("Connection lost. The change may not have applied.")
+        .expect("delivery warning");
+    assert_eq!(log.matches("message.dispatch").count(), 1);
+    assert_eq!(log.matches("thread.fork").count(), 1);
+}
+
+#[test]
+fn draft_survives_unrelated_shell_and_stream_updates() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(Ready);
+    app.press_key("f10").expect("arm stream");
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("open child");
+    app.press_key("f3").expect("child stream frame");
+    app.wait_for("Child streamed response 1").expect("frame");
+    app.wait_for(CHILD_INPUT).expect("composer");
+    app.type_text(CHILD_INPUT, "keep me").expect("type");
+    app.press_key("f3").expect("second frame");
+    app.wait_for("Child streamed response 2").expect("frame 2");
+    app.type_text(CHILD_INPUT, "!").expect("append");
+    app.press_key("enter").expect("send");
+    app.press_key("f6").expect("inspect");
+    let log = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("writes "))
+        .expect("log")
+        .to_string();
+    assert!(log.contains("keep me!"), "{log}");
+}
+
+#[test]
+fn stop_targets_the_running_side_turn_and_paging_reveals_six_then_twelve() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(RunningChild);
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("open child");
+    app.wait_for("role:button[Stop generation]")
+        .expect("first run");
+    app.press_key("shift+f10").expect("replacement turn");
+    app.press("role:button[Stop generation]")
+        .expect("stop turn");
+    app.press_key("f12").expect("inspect commands");
+    let log = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("raw "))
+        .expect("history");
+    assert!(log.contains("run.interrupt") && log.contains("replacement-run"));
+    drop(app);
+    let mut app = start(ManyChats);
+    app.wait_for("role:button[Show 12 more]")
+        .expect("first six");
+    app.press("role:button[Show 12 more]").expect("show twelve");
+    app.press("role:button[Show 2 more]")
+        .expect("remaining two");
+    app.wait_for_gone("role:button[Show 2 more]", WAIT)
+        .expect("complete list");
+}
+
+#[test]
+fn retained_close_cannot_close_a_tab_after_changing_route_or_active_tab() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    for switch_tab in [false, true] {
+        let mut app = start(RetainedClose);
+        app.press(&format!("role:button[{SIDE}]"))
+            .expect("open child");
+        app.wait_for(CHILD_INPUT).expect("live child");
+        app.press_key("shift+f4").expect("capture close");
+        if switch_tab {
+            app.press_key("f2").expect("activate different tab");
+        } else {
+            app.press_key("f7").expect("leave route");
+        }
+        app.press_key("shift+f6").expect("deliver delayed close");
+        if switch_tab {
+            app.press("role:button[Close side chat]")
+                .expect("close other tab");
+        } else {
+            app.press_key("f1").expect("return to parent");
+        }
+        app.wait_for(CHILD_INPUT).expect("original tab still open");
+    }
+}
+
+#[test]
+fn late_merge_ack_keeps_the_current_route() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(DelayedMerge);
+    app.press(&format!("role:button[Merge back to {SOURCE}]"))
+        .expect("merge");
+    app.press_key("f12").expect("inspect");
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|s| s.contains("thread.merge_back"))
+    );
+    app.press_key("f7").expect("leave");
+    app.press_key("shift+f9").expect("reply");
+    app.wait_for("text:home").expect("keep navigation");
+}
+
+#[test]
+fn a_reconnected_side_chat_retains_its_unsent_text_and_an_unfinished_reply_disables_bring_back() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(ReconnectDraft);
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("open child");
+    app.wait_for(CHILD_INPUT).expect("editor");
+    assert!(
+        app.screen()
+            .accessibility_state("role:button[Bring back]")
+            .expect("bring back")
+            .disabled
+    );
+    app.type_text(CHILD_INPUT, "across reconnect")
+        .expect("draft");
+    app.press_key("f9").expect("disconnect");
+    app.wait_for_gone(CHILD_INPUT, WAIT).expect("old pane gone");
+    app.press_key("shift+f8").expect("reconnect");
+    app.wait_for(CHILD_INPUT).expect("new pane");
+    app.type_text(CHILD_INPUT, "!").expect("focus");
+    app.press_key("enter").expect("send");
+    app.press_key("f6").expect("inspect");
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|s| s.contains("across reconnect!"))
+    );
+}
+
+#[test]
+fn a_late_message_rejection_cannot_restore_a_draft_on_the_new_selection() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(DelayedRejection);
+    app.press(&format!("role:button[{SIDE}]")).expect("child");
+    app.wait_for(CHILD_INPUT).expect("editor");
+    app.type_text(CHILD_INPUT, "old message").expect("compose");
+    app.press_key("enter").expect("send");
+    app.press_key("f7").expect("leave");
+    app.press_key("f5").expect("release rejected write");
+    app.press_key("f1").expect("return");
+    app.wait_for(CHILD_INPUT).expect("editor again");
+    app.type_text(CHILD_INPUT, "fresh").expect("new input");
+    app.press_key("enter").expect("send");
+    app.press_key("f6").expect("inspect");
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|s| s.contains(r#"["message.dispatch","side","fresh"]"#))
+    );
+}
+
+#[test]
+fn agent_titles_avoid_unnecessary_remote_title_queries() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(OfflineMachine);
+    app.wait_for("Archived fork").expect("lookups resolved");
+    app.press_key("shift+f2").expect("inspect title requests");
+    let log = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|s| s.starts_with("lookups"))
+        .expect("calls");
+    assert!(
+        log.contains("archived") && !log.contains("omitted-child"),
+        "{log}"
+    );
+}
+
+#[test]
+fn dropping_the_composer_waiter_preserves_delivery_and_restores_only_an_untouched_refused_draft() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    for (case, edit) in [
+        (DroppedSlash, false),
+        (RefusedSlash, false),
+        (RefusedSlash, true),
+    ] {
+        let mut app = start(case);
+        app.press("role:button[Send message]")
+            .expect("submit and dispose caller");
+        if case == DroppedSlash {
+            app.press_key("f4").expect("fork visible");
+        }
+        app.press_key("f7").expect("leave composer");
+        app.press_key("shift+f3").expect("inspect original draft");
+        app.wait_for("parent draft []")
+            .expect("consumed while outstanding");
+        if edit {
+            app.press_key("shift+f7").expect("new draft");
+        }
+        app.press_key("shift+f9").expect("finish write");
+        app.press_key("shift+f3").expect("inspect draft");
+        let expected = if edit {
+            "new draft"
+        } else if case == RefusedSlash {
+            "/btw one question"
+        } else {
+            ""
+        };
+        app.wait_for(&format!("parent draft [{expected}]"))
+            .expect("correct original draft");
+        if case == DroppedSlash {
+            app.wait_for("Connection lost. The change may not have applied.")
+                .expect("root warning after caller disposal");
+            app.press_key("f12").expect("inspect writes");
+            let log = app
+                .screen()
+                .texts()
+                .into_iter()
+                .find(|s| s.starts_with("raw "))
+                .expect("writes");
+            assert_eq!(log.matches("thread.fork").count(), 1);
+            assert_eq!(log.matches("message.dispatch").count(), 1);
+        }
+    }
+}
+
+#[test]
+fn losing_the_connection_after_leaving_the_side_chat_still_warns_once() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(LostSideMessage);
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("open child");
+    app.wait_for(CHILD_INPUT).expect("editor");
+    app.type_text(CHILD_INPUT, "possibly delivered")
+        .expect("compose");
+    app.press_key("enter").expect("submit");
+    app.press_key("f12").expect("inspect write");
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|s| s.contains("message.dispatch"))
+    );
+    app.press_key("f7").expect("leave");
+    app.press_key("f9").expect("disconnect");
+    app.wait_for("label:Connection lost. The change may not have applied.")
+        .expect("standalone warning");
+    app.wait_for_gone("text:Could not send the side chat message.", WAIT)
+        .expect("no failure headline");
 }

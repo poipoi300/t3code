@@ -928,12 +928,17 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
                     }
                 }
                 busy.set(true);
+                // A side-chat start owns the submitted draft across navigation and reconnect.
+                let side_chat =
+                    t3_client::thread_views::composer::policy::side_chat_command(&snapshot.value)
+                        .is_some();
                 let delivery = sender.submit(&key, snapshot.value, dispatch, options);
                 let editor = editor.clone();
                 tasks.spawn(async move {
                     let result = delivery.await;
                     busy.set(false);
                     match result {
+                        Ok(()) if side_chat => suggestions.observe(),
                         Ok(()) => {
                             if let Err(error) = editor.reset_after_send() {
                                 validation.set(Some(Text::content(error.to_string())));

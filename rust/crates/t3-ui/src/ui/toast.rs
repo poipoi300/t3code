@@ -1475,6 +1475,22 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_write_uses_the_shared_warning_as_its_title() {
+        let error = t3_client::ClientError::DeliveryUnknown;
+        assert!(report_interrupted_write(&error));
+        let manager = toast_manager();
+        let entries = manager.subscribe().0;
+        let entry = entries.last().expect("delivery notice");
+        assert_eq!(entry.options.variant, Variant::Warning);
+        assert_eq!(
+            entry.options.title,
+            Text::client_key("Connection lost. The change may not have applied.")
+        );
+        assert!(entry.options.description.is_none());
+        manager.close(entry.id);
+    }
+
+    #[test]
     fn scoped_refs_take_precedence_over_legacy_ids_and_never_cross_environments() {
         let mut data = ThreadToastData::default();
         assert!(should_render_thread_scoped_toast(&data, None));

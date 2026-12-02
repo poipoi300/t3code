@@ -1,5 +1,37 @@
 use super::*;
 
+#[derive(Clone, Default, PartialEq)]
+struct TitleLookups {
+    generation: u64,
+    titles: Option<OrchestrationV2ThreadTitles>,
+}
+
+impl TitleLookups {
+    fn begin(&mut self) {
+        self.generation += 1;
+        self.titles = None;
+    }
+
+    fn finish(&mut self, generation: u64, titles: Option<OrchestrationV2ThreadTitles>) {
+        if self.generation == generation {
+            self.titles = titles;
+        }
+    }
+
+    fn update_row(&self, row: &mut RelatedThread) -> bool {
+        if row.lookup
+            && let Some(titles) = &self.titles
+        {
+            if let Some(title) = titles.get(&row.target.thread) {
+                row.title.clone_from(title);
+            } else {
+                return matches!(row.kind, Relation::Agent | Relation::ParentAgent);
+            }
+        }
+        true
+    }
+}
+
 pub(super) fn relationship_list<P: Platform + Clone + 'static>(
     c: Stored<ClientRuntime<P>>,
     origin: BoundThread,
@@ -31,17 +63,18 @@ pub(super) fn relationship_list<P: Platform + Clone + 'static>(
                 .collect::<Vec<_>>()
         })
     });
-    let titles = signal(None::<OrchestrationV2ThreadTitles>);
+    let titles = signal(TitleLookups::default());
     effect(move || {
         let ids = ids.get();
-        titles.set(None);
+        titles.update(TitleLookups::begin);
+        let token = titles.with_untracked(|lookup| lookup.generation);
         if !ids.is_empty() {
             let client = c.get();
             let bound = actions.origin.get();
             crate::runtime::tasks::watch(async move {
                 let result = bound.titles(&client, ids).await;
                 if actions.current(&client) {
-                    titles.set(result.ok());
+                    titles.update(|lookup| lookup.finish(token, result.ok()));
                 }
             });
         }
@@ -57,16 +90,7 @@ pub(super) fn relationship_list<P: Platform + Clone + 'static>(
                 } else if !lineage.get() {
                     return false;
                 }
-                if row.lookup
-                    && let Some(titles) = titles
-                {
-                    if let Some(name) = titles.get(&row.target.thread) {
-                        row.title = name.clone();
-                    } else if row.kind != Relation::Agent {
-                        return false;
-                    }
-                }
-                true
+                titles.update_row(row)
             })
         });
         data
@@ -76,6 +100,10 @@ pub(super) fn relationship_list<P: Platform + Clone + 'static>(
         let _ = present.try_set(false);
     });
     let expanded = signal(false);
+    let related_limit = signal(6usize);
+    let active_limit = signal(6usize);
+    let previous_limit = signal(6usize);
+    let side_limit = signal(6usize);
 
     dynamic(move || {
         let data = visible.get();
@@ -124,23 +152,58 @@ pub(super) fn relationship_list<P: Platform + Clone + 'static>(
                     }),
                 ));
             }
+            let (agents, related): (Vec<_>, Vec<_>) = data
+                .rows
+                .iter()
+                .filter(|r| {
+                    !r.previous && !matches!(r.kind, Relation::SideChat | Relation::DelegatedFrom)
+                })
+                .partition(|r| matches!(r.kind, Relation::Agent | Relation::RemoteAgent));
             for row in data
                 .rows
                 .iter()
-                .filter(|r| !r.previous && r.kind != Relation::SideChat)
+                .filter(|r| r.kind == Relation::DelegatedFrom)
             {
                 panel = panel.child(relation_row(c, scope, host, row.clone()));
-                if let Some((parent, run)) = &data.merge
+            }
+            for row in related.iter().copied().take(related_limit.get()) {
+                panel = panel.child(relation_row(c, scope, host, row.clone()));
+                if data.merge_target.as_ref() == Some(&row.target.thread)
                     && row.kind == Relation::Parent
-                    && row.target.thread == *parent
                 {
-                    let (parent, run) = (parent.clone(), run.clone());
-                    panel = panel.child(control(
-                        t("Merge back to source conversation"),
+                    let parent = row.target.thread.clone();
+                    let run = data.merge.as_ref().map(|(_, run)| run.clone());
+                    let enabled = run.is_some();
+                    let title = (row.title != parent.0).then(|| row.title.clone());
+                    let label = title.as_ref().map_or_else(
+                        || t("Merge back to source conversation"),
+                        |name| {
+                            tr(
+                                "Merge back to {title}",
+                                &[("title", Value::Text(name.clone()))],
+                            )
+                        },
+                    );
+                    let hint = if !enabled {
+                        t("Complete a run in this fork before merging it back")
+                    } else {
+                        title.map_or_else(
+                            || t("Merge this conversation back into its source"),
+                            |name| {
+                                tr(
+                                    "Merge this conversation back into {title}",
+                                    &[("title", Value::Text(name))],
+                                )
+                            },
+                        )
+                    };
+                    let button = control(
+                        label,
                         Icon::CornerLeftUp,
-                        move || scope.busy.get(),
+                        move || scope.busy.get() || !enabled,
                         move || {
-                            let (target, run) = (parent.clone(), run.clone());
+                            let Some(run) = run.clone() else { return };
+                            let target = parent.clone();
                             scope.run(
                                 c,
                                 "Could not merge back",
@@ -166,9 +229,23 @@ pub(super) fn relationship_list<P: Platform + Clone + 'static>(
                                 },
                             );
                         },
-                    ));
+                    );
+                    panel = panel.child(
+                        view()
+                            .tooltip(tooltip(
+                                tooltip_create_handle(),
+                                TooltipOptions::default(),
+                                text(hint),
+                            ))
+                            .child(button),
+                    );
                 }
             }
+            panel = panel.child(show_more(related.len(), related_limit));
+            for row in agents.iter().copied().take(active_limit.get()) {
+                panel = panel.child(relation_row(c, scope, host, row.clone()));
+            }
+            panel = panel.child(show_more(agents.len(), active_limit));
             if data.rows.iter().any(|r| r.previous) {
                 panel = panel.child(control(
                     t("Previous agents"),
@@ -177,9 +254,11 @@ pub(super) fn relationship_list<P: Platform + Clone + 'static>(
                     move || expanded.update(|v| *v = !*v),
                 ));
                 if expanded.get() {
-                    for row in data.rows.iter().filter(|r| r.previous) {
+                    let previous: Vec<_> = data.rows.iter().filter(|r| r.previous).collect();
+                    for row in previous.iter().copied().take(previous_limit.get()) {
                         panel = panel.child(relation_row(c, scope, host, row.clone()));
                     }
+                    panel = panel.child(show_more(previous.len(), previous_limit));
                 }
             }
         }
@@ -194,17 +273,35 @@ pub(super) fn relationship_list<P: Platform + Clone + 'static>(
                 "Side chats · {count} running",
                 running,
             )));
-            for row in data
+            let chats: Vec<_> = data
                 .rows
                 .into_iter()
                 .filter(|r| r.kind == Relation::SideChat)
-            {
+                .collect();
+            let count = chats.len();
+            for row in chats.into_iter().take(side_limit.get()) {
                 panel = panel.child(relation_row(c, scope, host, row));
             }
+            panel = panel.child(show_more(count, side_limit));
         }
         panel
     })
     .into_element()
+}
+
+fn show_more(count: usize, limit: Signal<usize>) -> Option<impl IntoElement> {
+    let hidden = count.saturating_sub(limit.get());
+    (hidden > 0).then(|| {
+        control(
+            tr(
+                "Show {count} more",
+                &[("count", Value::from(hidden.min(12) as u32))],
+            ),
+            Icon::Plus,
+            || false,
+            move || limit.update(|n| *n += 12),
+        )
+    })
 }
 
 fn heading(label: &str, running_label: &str, running: usize) -> String {
@@ -383,4 +480,54 @@ fn relation_row<P: Platform + Clone + 'static>(
         ))
         .child(button)
         .into_element()
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+
+    #[test]
+    fn a_late_title_reply_cannot_hide_new_rows_and_missing_parent_agents_remain() {
+        let mut lookup = TitleLookups::default();
+        let mut row = RelatedThread {
+            target: ThreadKey {
+                environment: t3_client::types::EnvironmentId("env".into()),
+                thread: ThreadId("second".into()),
+            },
+            title: "Fallback".into(),
+            kind: Relation::Fork,
+            status: None,
+            previous: false,
+            machine: None,
+            lookup: true,
+            driver: None,
+        };
+        lookup.begin();
+        lookup.finish(lookup.generation, Some(Default::default()));
+        assert!(!lookup.update_row(&mut row));
+        lookup.begin();
+        let old = lookup.generation;
+        assert!(
+            lookup.update_row(&mut row),
+            "pending lookup must clear prior missing IDs"
+        );
+        lookup.begin();
+        lookup.finish(
+            lookup.generation,
+            Some(
+                [(row.target.thread.clone(), "New title".into())]
+                    .into_iter()
+                    .collect(),
+            ),
+        );
+        lookup.finish(old, Some(Default::default()));
+        assert!(lookup.update_row(&mut row));
+        assert_eq!(row.title, "New title");
+        row.kind = Relation::ParentAgent;
+        lookup.finish(lookup.generation, Some(Default::default()));
+        assert!(
+            lookup.update_row(&mut row),
+            "missing parent-agent title keeps the row"
+        );
+    }
 }
