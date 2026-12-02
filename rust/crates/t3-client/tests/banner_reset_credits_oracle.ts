@@ -157,11 +157,16 @@ for (let i = 0; i < N; i++) {
   lines.push(offer);
 }
 
-const outPath = new URL(
-  "../src/thread_views/composer/banner_reset_credits_oracle.txt",
-  import.meta.url,
-);
-writeFileSync(outPath, `${lines.join("\n")}\n`, "utf8");
-console.log(
-  `Wrote ${lines.length} TS oracle cases (hub=${hubCount}, instance=${instCount}, none=${noneCount})`,
-);
+const oracle = `${lines.join("\n")}\n`;
+if (process.argv.includes("--stdout")) {
+  process.stdout.write(oracle);
+} else {
+  const outPath = new URL(
+    "../src/thread_views/composer/banner_reset_credits_oracle.txt",
+    import.meta.url,
+  );
+  writeFileSync(outPath, oracle, "utf8");
+  console.log(
+    `Wrote ${lines.length} TS oracle cases (hub=${hubCount}, instance=${instCount}, none=${noneCount})`,
+  );
+}
