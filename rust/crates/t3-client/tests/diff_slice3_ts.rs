@@ -256,6 +256,20 @@ fn tool_call_whitespace_hunks_match_the_typescript_filter() {
     assert_eq!(json!(actual), expected);
 }
 
+/// A recorded hunk at the preview cap whose sides share nothing: the exact search must stay within
+/// its budget (without it this shape needs gigabytes) and the file must still come back.
+#[test]
+fn tool_call_whitespace_filter_is_bounded_on_a_hostile_hunk() {
+    let lines = 40_000;
+    let mut patch = format!("diff --git a/a.ts b/a.ts\n@@ -1,{lines} +1,{lines} @@\n");
+    patch.push_str(&"-a\n".repeat(lines));
+    patch.push_str(&"+b\n".repeat(lines));
+    let Some(RenderablePatch::Files(files)) = renderable_patch(&Rc::from(patch.as_str())) else {
+        panic!("a recorded file patch");
+    };
+    assert_eq!(files.without_tool_whitespace().files.len(), 1);
+}
+
 #[test]
 fn tool_call_whitespace_keeps_the_webs_repeated_line_alignment() {
     use t3_client::view_logic::session::review::HunkContent;

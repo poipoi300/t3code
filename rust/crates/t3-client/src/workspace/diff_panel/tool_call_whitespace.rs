@@ -115,3 +115,34 @@ fn rewrite_hunk(block: &str, patch: &mut String, work_left: &mut usize) -> Optio
     patch.extend(lines);
     Some(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unrelated_hunk(lines: usize) -> String {
+        let mut hunk = format!("@@ -1,{lines} +1,{lines} @@\n");
+        hunk.push_str(&"-a\n".repeat(lines));
+        hunk.push_str(&"+b\n".repeat(lines));
+        hunk
+    }
+
+    /// Two unrelated sides cost the exact search about (2n)^2 / 2 steps, far past the budget at
+    /// this size; the hunk must fall back to linear-space Myers rather than keep searching.
+    #[test]
+    fn a_hunk_too_costly_to_align_exactly_spends_the_budget_and_still_rewrites() {
+        let lines = 2_000;
+        let mut patch = String::new();
+        let mut work_left = EXACT_ALIGNMENT_WORK;
+        assert_eq!(
+            rewrite_hunk(&unrelated_hunk(lines), &mut patch, &mut work_left),
+            Some(())
+        );
+        assert_eq!(
+            work_left, 0,
+            "the exact search stopped before the budget ran out"
+        );
+        assert_eq!(patch.matches("-a\n").count(), lines);
+        assert_eq!(patch.matches("+b\n").count(), lines);
+    }
+}
