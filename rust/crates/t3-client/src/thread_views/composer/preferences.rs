@@ -34,6 +34,21 @@ pub struct ComposerPreferences<P: Platform> {
     changes: Changes,
     storage: LocalLimiter,
 }
+struct RestoreSnapshot<'a> {
+    settings: &'a RefCell<Rc<ClientSettingsSchema>>,
+    changes: &'a Changes,
+    prior: Option<Rc<ClientSettingsSchema>>,
+}
+
+impl Drop for RestoreSnapshot<'_> {
+    fn drop(&mut self) {
+        if let Some(prior) = self.prior.take() {
+            self.settings.replace(prior);
+            self.changes.notify();
+        }
+    }
+}
+
 fn key() -> StorageKey {
     StorageKey::new("client-settings", None, "t3code:client-settings:v1")
 }
@@ -120,7 +135,6 @@ impl<P: Platform + 'static> ComposerPreferences<P> {
         use crate::platform::{StorageCondition, StorageTransaction, StorageWrite};
         let _lease = self.storage.acquire().await;
         let prior_bytes = self.platform.get(StorageArea::Ordinary, key()).await?;
-        let prior = self.snapshot();
         // Merge the exact record used as the CAS condition, including edits from another window.
         let mut next = match prior_bytes.as_deref() {
             None => ClientSettingsSchema::default(),
@@ -139,8 +153,12 @@ impl<P: Platform + 'static> ComposerPreferences<P> {
             1,
             next.as_ref(),
         ))?;
+        let mut rollback = RestoreSnapshot {
+            settings: &self.settings,
+            changes: &self.changes,
+            prior: optimistic.then(|| self.settings.replace(next.clone())),
+        };
         if optimistic {
-            *self.settings.borrow_mut() = next.clone();
             self.changes.notify();
         }
         let written = self
@@ -160,6 +178,7 @@ impl<P: Platform + 'static> ComposerPreferences<P> {
             .await;
         match written {
             Ok(true) => {
+                rollback.prior = None;
                 let had_error = self.error.borrow_mut().take().is_some();
                 let hydrated =
                     self.hydration.replace(SettingsHydration::Ready) != SettingsHydration::Ready;
@@ -171,18 +190,10 @@ impl<P: Platform + 'static> ComposerPreferences<P> {
                 }
                 Ok(())
             }
-            result => {
-                if optimistic && Rc::ptr_eq(&self.snapshot(), &next) {
-                    *self.settings.borrow_mut() = prior;
-                    self.changes.notify();
-                }
-                match result {
-                    Err(error) => Err(error.into()),
-                    _ => Err(ClientError::InvalidPayload(
-                        "Client settings changed concurrently; try again.".into(),
-                    )),
-                }
-            }
+            Err(error) => Err(error.into()),
+            Ok(false) => Err(ClientError::InvalidPayload(
+                "Client settings changed concurrently; try again.".into(),
+            )),
         }
     }
     pub async fn load(&self) -> Result<(), ClientError> {
@@ -376,6 +387,38 @@ mod tests {
     }
 
     #[test]
+    fn dropping_an_optimistic_save_restores_the_snapshot_and_notifies_observers() {
+        block_on(async {
+            let platform = Rc::new(FakePlatform::default());
+            let prefs = ComposerPreferences::new(platform.clone());
+            prefs.load().await.unwrap();
+            let prior = prefs.snapshot();
+            let mut changes = prefs.changes();
+            assert_eq!(changes.next().now_or_never(), Some(Some(())));
+            let release = platform.defer_transaction();
+            let mut save = Box::pin(prefs.update(|settings| {
+                settings.browser_default_profile_id = "optimistic".into();
+            }));
+
+            assert!(futures::poll!(&mut save).is_pending());
+            assert_eq!(prefs.snapshot().browser_default_profile_id, "optimistic");
+            assert_eq!(changes.next().now_or_never(), Some(Some(())));
+            drop(save);
+
+            assert_eq!(prefs.snapshot(), prior);
+            assert_eq!(changes.next().now_or_never(), Some(Some(())));
+            assert!(release.send(()).is_err());
+            assert!(
+                platform
+                    .get(StorageArea::Ordinary, key())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        });
+    }
+
+    #[test]
     fn a_write_before_the_first_read_keeps_the_stored_settings() {
         let platform = FakePlatform::default();
         let saved = ClientSettingsSchema {
@@ -399,6 +442,7 @@ mod tests {
             settings.onboarding_completed_at = Some("2026-11-14T00:00:00.000Z".into());
         }))
         .unwrap();
+        assert_eq!(preferences.hydration(), SettingsHydration::Ready);
         let reread = ComposerPreferences::new(Rc::new(platform));
         block_on(reread.load()).unwrap();
         assert_eq!(
