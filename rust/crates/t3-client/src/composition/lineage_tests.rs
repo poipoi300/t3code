@@ -392,36 +392,6 @@ fn bring_back_revalidates_the_source_target_run_side_relation_and_parent_activit
 }
 
 #[test]
-fn leaving_during_a_fork_does_not_send_the_prompt_or_delete_the_child() {
-    let mut f = Fixture::new();
-    let selected = Rc::new(RefCell::new(Some(f.parent.key.clone())));
-    let active = selected.clone();
-    let parent = f.parent.clone();
-    let client = f.client.clone();
-    let (done, result) = oneshot::channel();
-    let reply = f.server.defer_reply(WRITE);
-    f.pool
-        .spawner()
-        .spawn_local(async move {
-            let outcome = parent
-                .start_side_chat(&client, || active.borrow().clone(), "unsubmitted")
-                .await;
-            done.send(outcome).expect("receiver");
-        })
-        .expect("spawn");
-    f.pool.run_until_stalled();
-    assert_eq!(f.server.calls(WRITE).len(), 1);
-    *selected.borrow_mut() = Some(key("other"));
-    reply.send(Ok(json!({"sequence":1}))).expect("pending fork");
-    f.pool.run_until_stalled();
-    assert!(matches!(
-        result.now_or_never(),
-        Some(Ok(Err(ClientError::SessionChanged)))
-    ));
-    assert_eq!(f.server.calls(WRITE).len(), 1);
-}
-
-#[test]
 fn a_title_read_that_outlives_its_endpoint_reports_the_session_change() {
     let mut f = Fixture::new();
     let reply = f.server.defer_reply("orchestration.getThreadTitles");
@@ -470,6 +440,7 @@ fn a_definite_initial_message_refusal_releases_only_the_unused_fork() {
             )
         };
         f.server.reply(WRITE, answer);
+        let cleanup = f.server.defer_reply(WRITE);
         let parent = f.parent.clone();
         let client = f.client.clone();
         let (done, result) = oneshot::channel();
@@ -493,17 +464,18 @@ fn a_definite_initial_message_refusal_releases_only_the_unused_fork() {
             s.threads.push(row);
         });
         let outcome = f.pool.run_until(result).expect("result");
+        f.pool.run_until_stalled();
         let calls = f.server.calls(WRITE);
-        if uncertain {
-            assert!(matches!(outcome, Err(ClientError::DeliveryUnknown)));
-            assert_eq!(calls.len(), 2);
-        } else {
-            assert!(matches!(outcome, Err(ClientError::Rejected { .. })));
-            assert_eq!(calls.len(), 3);
-            assert_eq!(calls[2]["threadId"], target.0);
-            assert_eq!(calls[2]["type"], "thread.delete");
-            assert_eq!(calls[2]["onlyIfUnused"], true);
-        }
+        assert!(matches!(outcome, Err(ClientError::DeliveryUnknown)));
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2]["threadId"], target.0);
+        assert_eq!(calls[2]["type"], "thread.delete");
+        assert_eq!(calls[2]["onlyIfUnused"], true);
+        cleanup
+            .send(Ok(json!({"sequence":"lost cleanup acknowledgement"})))
+            .expect("release cleanup");
+        f.pool.run_until_stalled();
+        assert_eq!(f.server.calls(WRITE).len(), 3);
     }
 }
 
@@ -562,9 +534,10 @@ fn a_mode_acknowledgement_cannot_open_or_seed_a_reparented_child() {
         mode.send(Ok(json!({"sequence":3}))).expect("mode applied");
         assert!(matches!(
             f.pool.run_until(result),
-            Ok(Err(ClientError::SessionChanged))
+            Ok(Err(ClientError::DeliveryUnknown))
         ));
-        assert_eq!(f.server.calls(WRITE).len(), 2);
+        f.pool.run_until_stalled();
+        assert_eq!(f.server.calls(WRITE)[2]["onlyIfUnused"], true);
     }
 }
 
@@ -594,9 +567,7 @@ fn a_fork_missing_from_the_shell_times_out_without_sending_the_prompt() {
     f.pool.run_until_stalled();
     assert!(matches!(
         result.now_or_never(),
-        Some(Ok(Err(ClientError::Unsupported(
-            "The side chat was created, but it did not reach this client."
-        ))))
+        Some(Ok(Err(ClientError::DeliveryUnknown)))
     ));
     let calls = f.server.calls(WRITE);
     assert_eq!(calls.len(), 2);
@@ -681,5 +652,407 @@ fn a_requested_worktree_blocks_forking_until_setup_finishes_or_the_tree_exists()
             f.parent.fork_unavailable(&f.client),
             blocked.then_some("Available once the thread's worktree is set up.")
         );
+    }
+}
+
+#[test]
+fn delegated_threads_cannot_start_side_chats() {
+    let f = Fixture::new();
+    f.edit_shell(|s| {
+        s.threads[0].delegated_from = Some(
+            serde_json::from_value(
+                json!({"environmentId":"remote","threadId":"p","title":"Delegator"}),
+            )
+            .expect("delegated"),
+        );
+    });
+    let reason = f.parent.fork_unavailable(&f.client);
+    assert_eq!(reason, Some("Subagent threads cannot start side chats."));
+    let delegated = f.parent.shell(&f.client).expect("shell").threads[0]
+        .delegated_from
+        .clone();
+    f.edit_shell(|s| s.threads[0].delegated_from = None);
+    f.client
+        .store()
+        .update_thread(&f.parent.key, f.parent.binding.generation(), |s| {
+            Rc::make_mut(s.projection.as_mut().expect("projection"))
+                .thread
+                .delegated_from = delegated;
+            true
+        });
+    assert_eq!(
+        f.parent.fork_unavailable(&f.client),
+        Some("Subagent threads cannot start side chats.")
+    );
+}
+
+#[test]
+fn leaving_or_disconnecting_during_each_start_write_never_offers_a_second_fork() {
+    for phase in 0..3 {
+        for disconnect in [false, true] {
+            let mut f = Fixture::new();
+            let drafts = f.client.composer_drafts();
+            let draft = drafts.thread_draft_key(&f.parent.key);
+            drafts
+                .update(|doc| {
+                    doc["draftsByThreadKey"][&draft]["runtimeMode"] = json!("approval-required");
+                    Ok(())
+                })
+                .expect("composer mode");
+            let selected = Rc::new(RefCell::new(Some(f.parent.key.clone())));
+            let active = selected.clone();
+            for n in 0..phase {
+                f.server.reply(WRITE, Ok(json!({"sequence": n+1})));
+            }
+            let ack = f.server.defer_reply(WRITE);
+            let client = f.client.clone();
+            let parent = f.parent.clone();
+            let (done, result) = oneshot::channel();
+            f.pool
+                .spawner()
+                .spawn_local(async move {
+                    done.send(
+                        parent
+                            .start_side_chat(&client, || active.borrow().clone(), "one prompt")
+                            .await,
+                    )
+                    .expect("receiver");
+                })
+                .expect("spawn");
+            f.pool.run_until_stalled();
+            let target = ThreadId(
+                f.server.calls(WRITE)[0]["targetThreadId"]
+                    .as_str()
+                    .expect("fork")
+                    .into(),
+            );
+            f.edit_shell(|s| {
+                let mut row = s.threads[1].clone();
+                row.id = target.clone();
+                s.threads.push(row);
+            });
+            f.pool.run_until_stalled();
+            let writes = f.server.calls(WRITE);
+            assert_eq!(writes.len(), phase + 1);
+            assert_eq!(
+                writes[phase]["type"],
+                ["thread.fork", "thread.runtime-mode.set", "message.dispatch"][phase]
+            );
+            if phase > 0 {
+                assert_eq!(writes[1]["runtimeMode"], "approval-required");
+            }
+            if disconnect {
+                f.server.disconnect_sockets();
+                drop(ack);
+            } else {
+                *selected.borrow_mut() = Some(key("other"));
+                ack.send(Ok(json!({"sequence":9}))).expect("reply");
+            }
+            assert!(matches!(
+                f.pool.run_until(result),
+                Ok(Err(ClientError::DeliveryUnknown))
+            ));
+            f.pool.run_until_stalled();
+            if disconnect {
+                f.pool
+                    .run_until(f.client.reconnect(&f.parent.key.environment))
+                    .expect("replacement session");
+                f.pool.run_until_stalled();
+                assert_eq!(
+                    f.server.calls(WRITE).len(),
+                    phase + 1,
+                    "no replay or cleanup on replacement"
+                );
+            } else {
+                let calls = f.server.calls(WRITE);
+                assert_eq!(calls.len(), phase + 2);
+                let delete = calls.last().expect("compensating delete");
+                assert_eq!(delete["type"], "thread.delete");
+                assert_eq!(delete["threadId"], target.0);
+                assert_eq!(delete["onlyIfUnused"], true);
+            }
+        }
+    }
+}
+
+#[test]
+fn empty_prompt_seeds_child_model() {
+    let mut f = Fixture::new();
+    f.server.reply(WRITE, Ok(json!({"sequence":2})));
+    let parent = f.parent.clone();
+    let client = f.client.clone();
+    let (done, result) = oneshot::channel();
+    f.pool
+        .spawner()
+        .spawn_local(async move {
+            done.send(
+                parent
+                    .start_side_chat(&client, || Some(parent.key.clone()), "")
+                    .await,
+            )
+            .expect("receiver");
+        })
+        .expect("spawn");
+    f.pool.run_until_stalled();
+    let target = ThreadId(
+        f.server.calls(WRITE)[0]["targetThreadId"]
+            .as_str()
+            .expect("fork")
+            .into(),
+    );
+    f.edit_shell(|s| {
+        let mut row = s.threads[1].clone();
+        row.id = target.clone();
+        row.model_selection.model = "child default".into();
+        s.threads.push(row);
+    });
+    let outcome = f.pool.run_until(result).expect("result");
+    let child = ThreadKey {
+        environment: f.parent.key.environment.clone(),
+        thread: target,
+    };
+    assert!(outcome.is_ok());
+    let drafts = f.client.composer_drafts();
+    let draft_key = drafts.thread_draft_key(&child);
+    let mut stored = Value::Null;
+    drafts
+        .update(|doc| {
+            stored = doc["draftsByThreadKey"][draft_key.as_str()].clone();
+            Ok(())
+        })
+        .expect("read drafts");
+    assert!(
+        stored.to_string().contains("gpt-5.4"),
+        "seed not stored: {stored}"
+    );
+}
+
+#[test]
+fn detach_every_session() {
+    let mut f = Fixture::new();
+    let sample: Value = serde_json::from_str(
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/samples/OrchestrationV2ProviderSession.jsonl"
+        ))
+        .lines()
+        .next()
+        .expect("sample"),
+    )
+    .expect("session");
+    let sessions = ["one", "two"].map(|id| {
+        let mut v = sample.clone();
+        v["id"] = json!(id);
+        v["status"] = json!("ready");
+        serde_json::from_value(v).expect("session row")
+    });
+    f.client
+        .store()
+        .update_thread(&f.parent.key, f.parent.binding.generation(), |s| {
+            Rc::make_mut(s.projection.as_mut().expect("projection")).provider_sessions =
+                sessions.to_vec();
+            true
+        });
+    f.server.reply(WRITE, Ok(json!({"sequence":2})));
+    f.server.reply(WRITE, Ok(json!({"sequence":3})));
+    let result = f
+        .pool
+        .run_until(f.parent.detach(&f.client, || Some(f.parent.key.clone())));
+    let calls = f.server.calls(WRITE);
+    assert!(result.is_ok());
+    assert_ne!(calls[0]["commandId"], calls[1]["commandId"]);
+    assert_eq!(calls[0]["providerSessionId"], "one");
+    assert_eq!(calls[1]["providerSessionId"], "two");
+    assert_eq!(calls.len(), 2);
+}
+
+#[test]
+fn child_message_uses_the_child_model() {
+    let mut f = Fixture::new();
+    let snapshot = f.client.store().snapshot();
+    let env = &snapshot.environments[&f.parent.key.environment];
+    let mut cfg = env.config.as_deref().expect("config").clone();
+    cfg.providers.0 =
+        vec![serde_json::from_value(json!({
+        "instanceId":"codex","driver":"codex","enabled":true,"installed":true,"version":null,
+        "status":"ready","auth":{"status":"authenticated"},"checkedAt":"","models":[
+            {"slug":"gpt-5.4","name":"Parent","isCustom":false,"capabilities":null},
+            {"slug":"child default","name":"Child","isCustom":false,"capabilities":null}
+        ],"slashCommands":[],"skills":[]
+    })).expect("provider")];
+    f.client
+        .store()
+        .set_config(&f.parent.key.environment, env.session, cfg);
+    f.client
+        .store()
+        .update_thread(&key("child"), f.parent.binding.generation(), |s| {
+            Rc::make_mut(s.projection.as_mut().expect("projection"))
+                .thread
+                .model_selection
+                .model = "child default".into();
+            true
+        });
+    f.server.reply(WRITE, Ok(json!({"sequence":2})));
+    let result = f.pool.run_until(f.parent.send_side_message(
+        &f.client,
+        Some(&f.parent.key),
+        &key("child").thread,
+        "hello",
+    ));
+    let calls = f.server.calls(WRITE);
+    assert_ne!(
+        f.client
+            .composer_models(&f.parent.key)
+            .snapshot()
+            .selection
+            .model,
+        "child default"
+    );
+    assert!(result.is_ok());
+    assert_eq!(calls[0]["modelSelection"]["model"], "child default");
+}
+
+#[test]
+fn a_side_chat_of_another_parent_referenced_by_a_transfer_stays_a_transfer() {
+    let f = Fixture::new();
+    let mut value: Value = serde_json::from_str(
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/samples/OrchestrationV2ContextTransfer.jsonl"
+        ))
+        .lines()
+        .next()
+        .expect("sample"),
+    )
+    .expect("transfer");
+    value["sourceThreadId"] = json!("host");
+    value["targetThreadId"] = json!("foreign");
+    f.client
+        .store()
+        .update_thread(&f.parent.key, f.parent.binding.generation(), |state| {
+            Rc::make_mut(state.projection.as_mut().expect("projection")).context_transfers =
+                vec![serde_json::from_value(value).expect("transfer")];
+            true
+        });
+    let graph = f.parent.lineage(&f.client);
+    assert_eq!(
+        graph
+            .rows
+            .iter()
+            .find(|r| r.target == key("foreign"))
+            .expect("related thread")
+            .kind,
+        Relation::Transfer
+    );
+}
+
+#[test]
+fn a_changed_or_unrelated_side_turn_cannot_be_stopped() {
+    let mut f = Fixture::new();
+    let mut run: Value = serde_json::from_str(
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/samples/OrchestrationV2Run.jsonl"
+        ))
+        .lines()
+        .next()
+        .expect("sample"),
+    )
+    .expect("run");
+    run["id"] = json!("running");
+    run["threadId"] = json!("child");
+    run["status"] = json!("running");
+    f.client
+        .store()
+        .update_thread(&key("child"), f.parent.binding.generation(), |state| {
+            Rc::make_mut(state.projection.as_mut().expect("projection")).runs =
+                vec![serde_json::from_value(run).expect("run")];
+            true
+        });
+    for (id, selected, requested) in [
+        ("child", "host", "previous"),
+        ("child", "other", "running"),
+        ("foreign", "host", "running"),
+    ] {
+        let r = f.pool.run_until(f.parent.stop_side_chat(
+            &f.client,
+            Some(&key(selected)),
+            &key(id).thread,
+            &RunId(requested.into()),
+        ));
+        assert!(matches!(r, Err(ClientError::SessionChanged)));
+    }
+    f.edit_shell(|s| s.threads[1].lineage.parent_thread_id = Some(key("other").thread));
+    let stale = f.pool.run_until(f.parent.stop_side_chat(
+        &f.client,
+        Some(&f.parent.key),
+        &key("child").thread,
+        &RunId("running".into()),
+    ));
+    assert!(matches!(stale, Err(ClientError::SessionChanged)));
+    assert!(f.server.calls(WRITE).is_empty());
+}
+
+#[test]
+fn a_refused_fork_and_an_uncertain_fork_or_mode_have_different_cleanup() {
+    for phase in ["refused", "fork", "mode"] {
+        let mut f = Fixture::new();
+        if phase == "mode" {
+            f.edit_shell(|s| {
+                s.threads[0].runtime_mode =
+                    t3_contracts::provider_policy::RuntimeMode::ApprovalRequired
+            });
+            f.server.reply(WRITE, Ok(json!({"sequence":1})));
+        }
+        let reply = if phase == "refused" {
+            Err(
+                json!({"_tag":"OrchestrationV2DispatchCommandError","message":"refused","commandId":"cmd","commandType":"thread.fork"}),
+            )
+        } else {
+            Ok(json!({"sequence":"unreadable"}))
+        };
+        f.server.reply(WRITE, reply);
+        let client = f.client.clone();
+        let parent = f.parent.clone();
+        let (done, result) = oneshot::channel();
+        f.pool
+            .spawner()
+            .spawn_local(async move {
+                done.send(
+                    parent
+                        .start_side_chat(&client, || Some(parent.key.clone()), "hello")
+                        .await,
+                )
+                .expect("receiver");
+            })
+            .expect("spawn");
+        f.pool.run_until_stalled();
+        let target = f.server.calls(WRITE)[0]["targetThreadId"]
+            .as_str()
+            .expect("fork id")
+            .to_owned();
+        if phase == "mode" {
+            f.edit_shell(|s| {
+                let mut row = s.threads[1].clone();
+                row.id = ThreadId(target.clone());
+                s.threads.push(row);
+            });
+        }
+        let result = f.pool.run_until(result).expect("result");
+        f.pool.run_until_stalled();
+        let calls = f.server.calls(WRITE);
+        if phase == "refused" {
+            assert!(matches!(result, Err(ClientError::Rejected { .. })));
+            assert_eq!(calls.len(), 1);
+        } else {
+            assert!(matches!(result, Err(ClientError::DeliveryUnknown)));
+            if phase == "mode" {
+                assert_eq!(calls[1]["type"], "thread.runtime-mode.set");
+            }
+            let cleanup = calls.last().expect("discard");
+            assert_eq!(cleanup["threadId"], target);
+            assert_eq!(cleanup["onlyIfUnused"], true);
+            assert!(calls.iter().all(|c| c["type"] != "message.dispatch"));
+        }
     }
 }

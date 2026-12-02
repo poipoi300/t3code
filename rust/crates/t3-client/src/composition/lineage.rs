@@ -56,6 +56,7 @@ pub struct RelatedThread {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Lineage {
     pub rows: Vec<RelatedThread>,
+    pub merge_target: Option<ThreadId>,
     pub merge: Option<(ThreadId, RunId)>,
     pub can_detach: bool,
 }
@@ -217,8 +218,20 @@ impl BoundThread {
         if parent.lineage.side_chat == Some(Some(true)) {
             return Some("Side chats cannot start side chats.");
         }
-        if parent.lineage.relationship_to_parent
-            == Some(AppThreadLineageRelationshipToParent::Subagent)
+        if parent
+            .delegated_from
+            .as_ref()
+            .and_then(Option::as_ref)
+            .is_some()
+            || self.projection(client).is_some_and(|p| {
+                p.thread
+                    .delegated_from
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .is_some()
+            })
+            || parent.lineage.relationship_to_parent
+                == Some(AppThreadLineageRelationshipToParent::Subagent)
         {
             return Some("Subagent threads cannot start side chats.");
         }
@@ -296,7 +309,12 @@ impl BoundThread {
             .iter()
             .find(|t| t.id == self.key.thread)
             .ok_or(ClientError::SessionChanged)?;
-        let mode = parent.runtime_mode;
+        let drafts = client.composer_drafts();
+        let draft_key = drafts.editor_draft_key(&self.key);
+        let mode = serde_json::from_value(
+            drafts.document().borrow()["draftsByThreadKey"][draft_key]["runtimeMode"].clone(),
+        )
+        .unwrap_or(parent.runtime_mode);
         let model = self.message_model(client, &parent.model_selection);
         let target = ThreadId(allocate_command_id(&client.inner.platform, None)?.0);
         let mut changes = client.store().subscribe_environment(&self.key.environment);
@@ -310,8 +328,14 @@ impl BoundThread {
             "sideChat": true,
             "title": "Side chat",
         });
-        self.dispatch(client, selected().as_ref(), fork).await?;
+        let fork_result = self.dispatch(client, selected().as_ref(), fork).await;
+        let fork_result = match fork_result {
+            Err(error @ ClientError::DeliveryUnknown) => Err(error),
+            Err(error) => return Err(error),
+            Ok(()) => Ok(()),
+        };
         let finish = async {
+            fork_result?;
             let wait = async {
                 loop {
                     self.binding.check(client, selected().as_ref())?;
@@ -354,23 +378,28 @@ impl BoundThread {
                     .composer_models(&child.key)
                     .seed_side_chat_model(&model)?;
             }
-            Ok(())
+            self.binding.check(client, selected().as_ref())
         }
         .await;
-        if let Err(error) = finish {
-            if !matches!(
-                error,
-                ClientError::DeliveryUnknown | ClientError::SessionChanged
-            ) {
-                let _ = self
-                    .dispatch(
-                        client,
-                        selected().as_ref(),
-                        json!({"type":"thread.delete","threadId":target,"onlyIfUnused":true}),
-                    )
-                    .await;
-            }
-            return Err(error);
+        if finish.is_err() {
+            // This UUID belongs to this fork attempt. Cleanup follows the original session,
+            // even after navigation. The server atomically preserves a child that was used.
+            // Like the web client, discard is best effort and is never replayed on reconnect.
+            let origin = self.clone();
+            let runtime = client.clone();
+            (client.inner.spawn)(
+                async move {
+                    let _ = origin
+                        .dispatch(
+                            &runtime,
+                            Some(&origin.key),
+                            json!({"type":"thread.delete","threadId":target,"onlyIfUnused":true}),
+                        )
+                        .await;
+                }
+                .boxed_local(),
+            );
+            return Err(ClientError::DeliveryUnknown);
         }
         Ok(target)
     }
@@ -413,6 +442,42 @@ impl BoundThread {
             "dispatchMode": {"type": "start_immediately"},
         });
         self.dispatch(client, selected, send).await
+    }
+
+    pub fn interruptible_run<P: Platform + Clone + 'static>(
+        &self,
+        client: &ClientRuntime<P>,
+    ) -> Option<RunId> {
+        let projection = self.projection(client)?;
+        let runtime = crate::thread_views::threads::execution::derive_thread_structure_runtime(
+            &projection,
+            &|time| crate::time::epoch_ms(&time.0).unwrap_or_default(),
+        )?;
+        match runtime.active_run_id? {
+            IdOrIndex::Id(id) => Some(id),
+            IdOrIndex::Index(_) => None,
+        }
+    }
+
+    pub async fn stop_side_chat<P: Platform + Clone + 'static>(
+        &self,
+        client: &ClientRuntime<P>,
+        selected: Option<&ThreadKey>,
+        child: &ThreadId,
+        run: &RunId,
+    ) -> Result<(), ClientError> {
+        let chat = self
+            .side_chat(client, child)
+            .ok_or(ClientError::SessionChanged)?;
+        if chat.interruptible_run(client).as_ref() != Some(run) {
+            return Err(ClientError::SessionChanged);
+        }
+        self.dispatch(
+            client,
+            selected,
+            json!({"type":"run.interrupt","threadId":child,"runId":run}),
+        )
+        .await
     }
 
     pub async fn delete_side_chat<P: Platform + Clone + 'static>(
@@ -613,6 +678,7 @@ fn lineage(
         });
     Lineage {
         rows: related,
+        merge_target: target.cloned(),
         merge,
         can_detach: projection.is_some_and(workflows::can_detach_thread_provider_session),
     }
