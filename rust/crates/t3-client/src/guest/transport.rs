@@ -137,6 +137,17 @@ pub trait GuestTransport {
     fn resource_url(&self, _path: &str) -> Option<String> {
         None
     }
+    /// The address a page frame loads an agent's HTML page from. A frame sends none of the page's
+    /// cookies, so the address carries a grant for this share and item, which the server gives to
+    /// a live session (`GET /api/guest/render-grant`). A transport that cannot ask has no frame
+    /// to show.
+    fn render_src(&self, _share: &str, _item: &str) -> GuestFuture<'_, String> {
+        Box::pin(async {
+            Err(GuestError::Network(
+                "this transport cannot frame a page".into(),
+            ))
+        })
+    }
     /// Reconnect backoff, supplied by the host so tests control time.
     fn sleep(&self, millis: u64) -> LocalBoxFuture<'_, ()>;
     /// Unit-interval sample `[0.0, 1.0)` for reconnect jitter; fakes keep the default.

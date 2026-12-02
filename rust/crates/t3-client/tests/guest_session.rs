@@ -1534,3 +1534,55 @@ fn live_event_during_load_earlier_merges_without_duplicates_or_reordering() {
         ]
     );
 }
+
+/// The frame of an agent's page is shown only once the server has granted it, and only the
+/// transport knows the address.
+#[test]
+fn the_page_frame_address_comes_from_the_transport_or_not_at_all() {
+    struct Granting(Fake);
+    impl GuestTransport for Granting {
+        fn redeem(&self, c: &str, n: &str) -> GuestFuture<'_, ()> {
+            self.0.redeem(c, n)
+        }
+        fn session(&self, s: &str) -> GuestFuture<'_, ()> {
+            self.0.session(s)
+        }
+        fn open_stream(&self, s: &str) -> GuestFuture<'_, Box<dyn GuestStreamHandle>> {
+            self.0.open_stream(s)
+        }
+        fn history(
+            &self,
+            s: &str,
+            c: &str,
+        ) -> GuestFuture<'_, t3_contracts::orchestration_v2::OrchestrationV2ThreadHistoryPage>
+        {
+            self.0.history(s, c)
+        }
+        fn command_output(&self, s: &str, i: &str) -> GuestFuture<'_, Box<dyn GuestStreamHandle>> {
+            self.0.command_output(s, i)
+        }
+        fn submit(&self, s: &str, t: &str) -> GuestFuture<'_, ()> {
+            self.0.submit(s, t)
+        }
+        fn render_src(&self, share: &str, item: &str) -> GuestFuture<'_, String> {
+            let src = format!("https://guest.example/frame/{share}/{item}");
+            Box::pin(async move { Ok(src) })
+        }
+        fn sleep(&self, m: u64) -> LocalBoxFuture<'_, ()> {
+            self.0.sleep(m)
+        }
+    }
+    let granting = GuestClient::new(
+        Rc::new(Granting(Fake(Rc::new(Wire::default())))),
+        "share_1",
+        None,
+        |_| {},
+    );
+    assert_eq!(
+        block_on(granting.render_src("page")),
+        Ok("https://guest.example/frame/share_1/page".to_owned())
+    );
+    // A transport with no way to ask has no frame to show.
+    let plain = page(false);
+    assert!(block_on(plain.client.render_src("page")).is_err());
+}

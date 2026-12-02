@@ -65,6 +65,13 @@ impl GuestForm {
     }
 }
 
+/// The name a browser's `FormData` is given for a file. The browser writes the quote and the line
+/// breaks as `%22`, `%0D` and `%0A` itself, but a backslash it writes as it is, which the owner's
+/// parser reads as the start of a pair; the server turns each into `_` anyway.
+pub fn browser_file_name(name: &str) -> String {
+    name.replace('\\', "_")
+}
+
 /// A name or type as header text: the line breaks and quote the HTML form-data rules escape, and
 /// no other control byte, which the owner's server would refuse the whole message for.
 fn header_text(text: &str) -> String {
@@ -73,6 +80,9 @@ fn header_text(text: &str) -> String {
             '\r' => "%0D".to_owned(),
             '\n' => "%0A".to_owned(),
             '"' => "%22".to_owned(),
+            // A quoted string takes `\` as the start of a pair, so a name that ends in one never
+            // closes. The server turns each into `_` when it names the file, so the page does.
+            '\\' => "_".to_owned(),
             c if c.is_control() => "_".to_owned(),
             c => c.to_string(),
         })
@@ -268,6 +278,21 @@ pub mod requests {
     /// An agent's HTML page of the shared thread, which the page frames by its address.
     pub fn render(share: &str, item: &str) -> GuestRequest {
         get(GUEST_RENDER_ROUTE, share, &[("item", item)])
+    }
+
+    /// The grant that lets a frame with no cookie load that page: asked for with the guest's own
+    /// cookie, answered `{"grant": ...}`.
+    pub fn render_grant(share: &str, item: &str) -> GuestRequest {
+        get("/api/guest/render-grant", share, &[("item", item)])
+    }
+
+    /// The page's address with its grant, which is all the frame sends.
+    pub fn render_with_grant(share: &str, item: &str, grant: &str) -> GuestRequest {
+        get(
+            GUEST_RENDER_ROUTE,
+            share,
+            &[("item", item), ("grant", grant)],
+        )
     }
 
     /// A file of the shared thread, which the platform loads by its address.
@@ -661,5 +686,32 @@ impl<H: GuestHttp> GuestTransport for HttpGuestTransport<H> {
 
     fn resource_url(&self, path: &str) -> Option<String> {
         Some(format!("{}{path}", self.host.origin()?))
+    }
+
+    fn render_src(&self, share: &str, item: &str) -> GuestFuture<'_, String> {
+        let request = requests::render_grant(share, item);
+        let (share, item) = (share.to_owned(), item.to_owned());
+        Box::pin(async move {
+            let response = self.host.send(request).await?;
+            if !(200..300).contains(&response.status) {
+                return Err(rejection_with_retry_after(
+                    response.status,
+                    &response.body,
+                    None,
+                ));
+            }
+            let grant = serde_json::from_slice::<Value>(&response.body)
+                .ok()
+                .and_then(|body| body.get("grant")?.as_str().map(str::to_owned))
+                .filter(|grant| !grant.is_empty())
+                .ok_or_else(|| GuestError::Rejected {
+                    status: response.status,
+                    reason: GuestFailure::Unknown,
+                    message: "Something went wrong. Try again.".into(),
+                })?;
+            let path = requests::render_with_grant(&share, &item, &grant).path;
+            self.resource_url(&path)
+                .ok_or_else(|| GuestError::Network("no address for this page".into()))
+        })
     }
 }

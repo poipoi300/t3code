@@ -48,6 +48,14 @@ fn requests_use_the_guest_routes_and_keep_the_invite_out_of_every_url() {
         "/api/guest/render?share=s1&item=item%2F1"
     );
     assert_eq!(
+        requests::render_grant("s1", "item/1").path,
+        "/api/guest/render-grant?share=s1&item=item%2F1"
+    );
+    assert_eq!(
+        requests::render_with_grant("s1", "item/1", "a.b-c_d").path,
+        "/api/guest/render?share=s1&item=item%2F1&grant=a.b-c_d"
+    );
+    assert_eq!(
         requests::history("s1", "c&1").path,
         "/api/guest/history?share=s1&cursor=c%261"
     );
@@ -592,12 +600,40 @@ fn file_names_and_types_cannot_break_out_of_their_header_line() {
     );
     assert!(!text.contains("\r\nX-Evil"), "{text}");
     assert!(!body.contains(&0) && !body.contains(&7));
+    // A backslash is no part of a name the owner's parser can read once it ends one: a name that
+    // ends in one never closes its quote there. The server turns every one into `_` anyway, so the
+    // page sends that.
+    for (name, written) in [
+        ("trail\\", "trail_"),
+        ("C:\\logs\\\\", "C:_logs__"),
+        ("a\\\"b", "a_%22b"),
+    ] {
+        let form = requests::submit_form("s1", "t", vec![file(name, "text/plain", b"x")])
+            .form
+            .unwrap();
+        let (_, body) = form.encode("XX");
+        let text = String::from_utf8_lossy(&body).into_owned();
+        assert!(
+            text.contains(&format!("filename=\"{written}\"")),
+            "{name}: {text}"
+        );
+        assert!(!text.contains('\\'), "{name}: {text}");
+    }
     // Every line break of the text is CRLF, a lone CR or LF included, and the CRLF stays one.
     let form = requests::submit_form("s1", "a\rb\nc\r\nd", vec![])
         .form
         .unwrap();
     let (_, body) = form.encode("XX");
     assert!(String::from_utf8_lossy(&body).contains("\r\n\r\na\r\nb\r\nc\r\nd\r\n"));
+}
+
+#[test]
+fn the_browsers_form_gets_the_same_names_without_a_backslash() {
+    use t3_client::guest::http::browser_file_name;
+    assert_eq!(browser_file_name("trail\\"), "trail_");
+    assert_eq!(browser_file_name("C:\\logs\\\\x"), "C:_logs__x");
+    // The browser escapes the rest itself.
+    assert_eq!(browser_file_name("a\"b\n.txt"), "a\"b\n.txt");
 }
 
 #[test]
@@ -674,4 +710,58 @@ fn the_transport_posts_files_as_a_form_and_text_alone_as_json() {
         seen.iter()
             .all(|request| request.path == "/api/guest/messages?share=s1")
     );
+}
+
+/// A frame that sends no cookie is let in by a grant in its address, which only this call gets.
+#[test]
+fn the_page_frame_address_carries_a_grant_the_session_asked_for() {
+    let (transport, backend) = transport(vec![
+        Reply::Plain(200, r#"{"grant":"payload.sig+/="}"#),
+        Reply::Plain(
+            403,
+            r#"{"reason":"unavailable","message":"This item is not available."}"#,
+        ),
+        Reply::Plain(200, r#"{"nothing":true}"#),
+        Reply::Plain(200, "<html>"),
+        Reply::Plain(503, "busy"),
+    ]);
+    block_on(async {
+        // The address is absolute, on the page's origin, and the grant is escaped like any value.
+        assert_eq!(
+            transport.render_src("s1", "item/1").await,
+            Ok(
+                "https://guest.example/api/guest/render?share=s1&item=item%2F1&grant=payload.sig%2B%2F%3D"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            transport.render_src("s1", "item/2").await,
+            Err(GuestError::Rejected {
+                status: 403,
+                reason: GuestFailure::Unavailable,
+                message: "This item is not available.".into()
+            })
+        );
+        for body in ["no grant", "not json"] {
+            assert!(
+                matches!(
+                    transport.render_src("s1", "item/3").await,
+                    Err(GuestError::Rejected { .. })
+                ),
+                "{body}"
+            );
+        }
+        assert!(matches!(
+            transport.render_src("s1", "item/4").await,
+            Err(GuestError::Network(_))
+        ));
+    });
+    let seen = backend.seen.borrow();
+    // One request each, to the grant route, with the page's own cookie and nothing in the body.
+    assert_eq!(
+        seen[0].path,
+        "/api/guest/render-grant?share=s1&item=item%2F1"
+    );
+    assert_eq!(seen[0].method, GuestMethod::Get);
+    assert!(seen[0].json.is_none() && seen[0].form.is_none());
 }

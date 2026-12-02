@@ -440,10 +440,11 @@ impl GuestClient {
             .resource_url(&requests::attachment(&self.share, id).path)
     }
 
-    /// Where the page frames an agent's HTML page of the shared thread (`GuestHtmlRender`).
-    pub fn render_url(&self, item: &str) -> Option<String> {
-        self.transport
-            .resource_url(&requests::render(&self.share, item).path)
+    /// The address the page frames an agent's HTML page from (`GuestHtmlRender`): the render
+    /// route with a grant for this share and item, because the frame sends no cookie. Asked for
+    /// when the row is shown, so the grant is fresh, and held by nobody else.
+    pub async fn render_src(&self, item: &str) -> Result<String, GuestError> {
+        self.transport.render_src(&self.share, item).await
     }
 
     /// Where an image a reply shows loads: a web image from where it is, a file on the owner's

@@ -131,8 +131,12 @@ fn form_data(form: &GuestForm) -> Result<JsValue, GuestError> {
         options.set_type(&file.content_type);
         let blob = Blob::new_with_u8_array_sequence_and_options(&parts, &options)
             .map_err(network("form"))?;
-        data.append_with_blob_and_filename("file", &blob, &file.name)
-            .map_err(network("form"))?;
+        data.append_with_blob_and_filename(
+            "file",
+            &blob,
+            &t3_client::guest::http::browser_file_name(&file.name),
+        )
+        .map_err(network("form"))?;
     }
     Ok(data.into())
 }
