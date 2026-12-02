@@ -69,6 +69,16 @@ impl Fixture {
             parent,
         }
     }
+    fn finish<T>(&mut self, result: oneshot::Receiver<T>) -> T {
+        // The fixture has already delivered the reply or shell change. Virtual time is
+        // stopped, so blocking on a pending result would hang instead of failing the test.
+        self.pool.run_until_stalled();
+        result
+            .now_or_never()
+            .expect("action did not settle")
+            .expect("result")
+    }
+
     fn edit_shell(&self, edit: impl FnOnce(&mut OrchestrationV2ShellSnapshot)) {
         self.client.store().update_shell(
             &self.parent.key.environment,
@@ -181,10 +191,7 @@ fn an_unacknowledged_child_message_is_never_replayed_on_the_replacement_session(
     f.pool.run_until_stalled();
     assert_eq!(f.server.calls(WRITE).len(), 1);
     f.server.disconnect_sockets();
-    assert!(matches!(
-        f.pool.run_until(recv).expect("result"),
-        Err(ClientError::DeliveryUnknown)
-    ));
+    assert!(matches!(f.finish(recv), Err(ClientError::DeliveryUnknown)));
     drop(reply);
     f.pool
         .run_until(f.client.reconnect(&f.parent.key.environment))
@@ -411,10 +418,7 @@ fn a_title_read_that_outlives_its_endpoint_reports_the_session_change() {
         .run_until(f.client.reconnect(&f.parent.key.environment))
         .expect("replace session");
     let _ = reply.send(Ok(json!({"child":"Old title"})));
-    assert!(matches!(
-        f.pool.run_until(result),
-        Ok(Err(ClientError::SessionChanged))
-    ));
+    assert!(matches!(f.finish(result), Err(ClientError::SessionChanged)));
 }
 
 #[test]
@@ -463,7 +467,7 @@ fn a_definite_initial_message_refusal_releases_only_the_unused_fork() {
             row.id = target.clone();
             s.threads.push(row);
         });
-        let outcome = f.pool.run_until(result).expect("result");
+        let outcome = f.finish(result);
         f.pool.run_until_stalled();
         let calls = f.server.calls(WRITE);
         if uncertain {
@@ -538,10 +542,7 @@ fn a_mode_acknowledgement_cannot_open_or_seed_a_reparented_child() {
             *selected.borrow_mut() = Some(key("other"));
         }
         mode.send(Ok(json!({"sequence":3}))).expect("mode applied");
-        assert!(matches!(
-            f.pool.run_until(result),
-            Ok(Err(ClientError::SessionChanged))
-        ));
+        assert!(matches!(f.finish(result), Err(ClientError::SessionChanged)));
         f.pool.run_until_stalled();
         assert_eq!(f.server.calls(WRITE)[2]["onlyIfUnused"], true);
     }
@@ -772,7 +773,7 @@ fn check_start_write(step: usize, outcome: StartOutcome) {
             NotSent => unreachable!(),
         }
     }
-    let result = f.pool.run_until(recv).expect("result");
+    let result = f.finish(recv);
     let expected = match outcome {
         NotSent => matches!(result, Err(ClientError::SessionChanged)),
         Rejected => {
@@ -865,7 +866,7 @@ fn empty_prompt_seeds_child_model() {
         row.model_selection.model = "child default".into();
         s.threads.push(row);
     });
-    let outcome = f.pool.run_until(result).expect("result");
+    let outcome = f.finish(result);
     let child = ThreadKey {
         environment: f.parent.key.environment.clone(),
         thread: target,
@@ -1107,10 +1108,7 @@ fn pending_question_answer_does_not_override_the_parent_runtime_mode() {
         child.id = ThreadId(target.clone());
         s.threads.push(child);
     });
-    assert_eq!(
-        f.pool.run_until(recv).expect("result").expect("started").0,
-        target
-    );
+    assert_eq!(f.finish(recv).expect("started").0, target);
     let calls = f.server.calls(WRITE);
     assert_eq!(calls[1]["type"], "thread.runtime-mode.set");
     assert_eq!(calls[1]["runtimeMode"], "approval-required");

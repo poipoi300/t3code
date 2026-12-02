@@ -66,6 +66,7 @@ enum Scenario {
     DelayedParent,
     OfflineMachine,
     RejectFirstCommand,
+    LostButtonFork,
     LostSideMessage,
     LoadedRemoteParent,
     ReadOnly,
@@ -326,6 +327,9 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
         local.reply(WRITE, Ok(json!({"sequence":2})));
         local.reply(WRITE, Ok(json!({"sequence":"lost acknowledgement"})));
     }
+    if props.case == LostButtonFork {
+        local.reply(WRITE, Ok(json!({"sequence":"lost acknowledgement"})));
+    }
     if props.case == RejectFirstCommand {
         local.reply(WRITE,Err(json!({"_tag":"OrchestrationV2DispatchCommandError","message":"rejected","commandId":"test","commandType":"test"})));
     }
@@ -427,7 +431,13 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
     let read = client.store().clone();
     on_key("f4", move |_| {
         let writes = wire.calls(WRITE);
-        let target = writes[0]["targetThreadId"].as_str().expect("fork target");
+        let target = writes
+            .iter()
+            .rev()
+            .find(|write| write["type"] == "thread.fork")
+            .expect("fork request")["targetThreadId"]
+            .as_str()
+            .expect("fork target");
         let env = key("local", "fork").environment;
         let session = read.snapshot().environments[&env].session;
         read.update_shell(&env, session, |state| {
@@ -1625,6 +1635,35 @@ fn unsent_child_drafts_stay_with_their_environment_and_follow_external_edits() {
     app.press_key("enter").expect("send remote");
     app.press_key("f6").expect("inspect writes");
     app.wait_for(r#"local writes [["message.dispatch","side","local draft!"]] · remote writes [["side","remote revision!"]]"#).expect("each socket received its scoped draft");
+}
+
+#[test]
+fn a_button_start_with_a_lost_fork_reply_shows_the_warning() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(LostButtonFork);
+    app.press("role:button[Side chat]")
+        .expect("start an empty side chat");
+    app.wait_for("label:Connection lost. The change may not have applied.")
+        .expect("warn about the lost fork reply");
+    assert_eq!(app.screen().matches(CHILD_INPUT), Ok(false));
+    app.press_key("f6").expect("inspect commands");
+    app.wait_for(r#"writes [["thread.fork",null,null]] · reads []"#)
+        .expect("sent only one fork");
+}
+
+#[test]
+fn retrying_a_refused_button_start_clears_the_old_reason() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(RejectFirstCommand);
+    app.press("role:button[Side chat]").expect("start");
+    app.wait_for("text:rejected")
+        .expect("server reason in details");
+    app.press("role:button[Side chat]")
+        .expect("retry in the same session");
+    app.wait_for_gone("text:rejected", WAIT)
+        .expect("clear the old reason while retrying");
+    app.press_key("f4").expect("publish the second fork");
+    app.wait_for(CHILD_INPUT).expect("retry opens the child");
 }
 
 #[test]
