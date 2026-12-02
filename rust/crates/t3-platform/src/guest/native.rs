@@ -58,6 +58,13 @@ impl NativeGuestHttp {
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(json);
         }
+        if let Some(form) = request.form {
+            // The boundary is random, so no file or word of the guest's can end the body early.
+            let (content_type, body) = form.encode(&boundary());
+            builder = builder
+                .header(reqwest::header::CONTENT_TYPE, content_type)
+                .body(body);
+        }
         let cookie = self
             .cookies
             .borrow()
@@ -83,6 +90,15 @@ impl NativeGuestHttp {
         }
         Ok(response)
     }
+}
+
+/// A boundary of 128 random bits, hex, from the system's generator.
+fn boundary() -> String {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0u8; 16];
+    let _ = SystemRandom::new().fill(&mut bytes);
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("----t3guest{hex}")
 }
 
 /// Literal loopback addresses and exactly `localhost`. Names under `.localhost` are not trusted:
@@ -227,6 +243,14 @@ mod tests {
         text.parse().unwrap_or_else(|_| unreachable!("test URL"))
     }
 
+    /// A guest's file cannot know the boundary, so it cannot end the body early.
+    #[test]
+    fn each_form_has_a_boundary_of_its_own_that_nothing_can_guess() {
+        let seen: std::collections::BTreeSet<_> = (0..32).map(|_| boundary()).collect();
+        assert_eq!(seen.len(), 32);
+        assert!(seen.iter().all(|boundary| boundary.len() >= 32 + 11));
+    }
+
     #[test]
     fn a_secure_cookie_origin_must_be_https_or_loopback() {
         for allowed in [
@@ -322,6 +346,7 @@ mod tests {
             method: GuestMethod::Post,
             path: "/api/guest/redeem".into(),
             json: Some(r#"{"credential":"share_1.secret","name":"Alex"}"#.into()),
+            form: None,
         }
     }
 
@@ -356,6 +381,7 @@ mod tests {
                 method: GuestMethod::Get,
                 path: "/api/guest/session?share=s1".into(),
                 json: None,
+                form: None,
             })
             .await;
         let seen = seen.lock().map(|seen| seen.clone()).unwrap_or_default();

@@ -8,7 +8,9 @@ use futures::future::LocalBoxFuture;
 use serde_json::Value;
 use t3_contracts::orchestration_v2::OrchestrationV2ThreadHistoryPage;
 
-use super::transport::{GuestError, GuestFailure, GuestFuture, GuestStreamHandle, GuestTransport};
+use super::transport::{
+    GuestError, GuestFailure, GuestFile, GuestFuture, GuestStreamHandle, GuestTransport,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuestMethod {
@@ -16,8 +18,88 @@ pub enum GuestMethod {
     Post,
 }
 
-/// A request relative to the page's origin. The body of `redeem` holds the invite, so `Debug`
-/// never prints a body.
+/// The message a guest sends as form data: text fields, then `file` parts. A browser host builds
+/// its own `FormData` from this; a native host writes the body with [`GuestForm::encode`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct GuestForm {
+    pub fields: Vec<(String, String)>,
+    pub files: Vec<GuestFile>,
+}
+
+impl GuestForm {
+    /// The `multipart/form-data` body for `boundary`, and the `content-type` that names it. The
+    /// boundary must not occur in any value; hosts pass a random one.
+    pub fn encode(&self, boundary: &str) -> (String, Vec<u8>) {
+        let mut body = Vec::new();
+        for (name, value) in &self.fields {
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n",
+                    header_text(name)
+                )
+                .as_bytes(),
+            );
+            // Form data sends every line break as CRLF.
+            body.extend_from_slice(normalize_newlines(value).as_bytes());
+            body.extend_from_slice(b"\r\n");
+        }
+        for file in &self.files {
+            let kind = if file.content_type.is_empty() {
+                "application/octet-stream"
+            } else {
+                &file.content_type
+            };
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",
+                    header_text(&file.name),
+                    header_text(kind),
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(&file.bytes);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        (format!("multipart/form-data; boundary={boundary}"), body)
+    }
+}
+
+/// A name or type as header text: the line breaks and quote the HTML form-data rules escape, and
+/// no other control byte, which the owner's server would refuse the whole message for.
+fn header_text(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\r' => "%0D".to_owned(),
+            '\n' => "%0A".to_owned(),
+            '"' => "%22".to_owned(),
+            c if c.is_control() => "_".to_owned(),
+            c => c.to_string(),
+        })
+        .collect()
+}
+
+/// Every line break as CRLF, a lone CR or LF included.
+fn normalize_newlines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str("\r\n");
+            }
+            '\n' => out.push_str("\r\n"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A request relative to the page's origin. The body of `redeem` holds the invite and a message
+/// body holds the guest's words and files, so `Debug` never prints a body.
 #[derive(Clone, PartialEq, Eq)]
 pub struct GuestRequest {
     pub method: GuestMethod,
@@ -25,6 +107,8 @@ pub struct GuestRequest {
     pub path: String,
     /// A JSON body; hosts send it with `content-type: application/json`.
     pub json: Option<String>,
+    /// A form body; hosts send it as `multipart/form-data`. Never set with `json`.
+    pub form: Option<GuestForm>,
 }
 
 impl std::fmt::Debug for GuestRequest {
@@ -33,6 +117,7 @@ impl std::fmt::Debug for GuestRequest {
             .field("method", &self.method)
             .field("path", &self.path)
             .field("json", &self.json.as_ref().map(|_| "<redacted>"))
+            .field("form", &self.form.as_ref().map(|_| "<redacted>"))
             .finish()
     }
 }
@@ -102,10 +187,10 @@ pub mod requests {
     use serde_json::json;
     use t3_contracts::guest_share::{
         GUEST_ATTACHMENT_ROUTE, GUEST_COMMAND_OUTPUT_ROUTE, GUEST_HISTORY_ROUTE, GUEST_ITEM_ROUTE,
-        GUEST_MEDIA_ROUTE, GUEST_ROUTE_PREFIX, GUEST_SHARE_PARAM,
+        GUEST_MEDIA_ROUTE, GUEST_RENDER_ROUTE, GUEST_ROUTE_PREFIX, GUEST_SHARE_PARAM,
     };
 
-    use super::{GuestMethod, GuestRequest};
+    use super::{GuestFile, GuestForm, GuestMethod, GuestRequest};
 
     fn encode(value: &str) -> String {
         url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
@@ -120,6 +205,7 @@ pub mod requests {
             method: GuestMethod::Get,
             path,
             json: None,
+            form: None,
         }
     }
 
@@ -129,6 +215,7 @@ pub mod requests {
             method: GuestMethod::Post,
             path: format!("{GUEST_ROUTE_PREFIX}/redeem"),
             json: Some(json!({"credential": credential, "name": name}).to_string()),
+            form: None,
         }
     }
 
@@ -145,6 +232,24 @@ pub mod requests {
             method: GuestMethod::Post,
             path: get(&format!("{GUEST_ROUTE_PREFIX}/messages"), share, &[]).path,
             json: Some(json!({"shareId": share, "text": text}).to_string()),
+            form: None,
+        }
+    }
+
+    /// A message with files: form data, as the guest page posts it (`shareId`, `text`, then one
+    /// `file` part per file).
+    pub fn submit_form(share: &str, text: &str, files: Vec<GuestFile>) -> GuestRequest {
+        GuestRequest {
+            method: GuestMethod::Post,
+            path: get(&format!("{GUEST_ROUTE_PREFIX}/messages"), share, &[]).path,
+            json: None,
+            form: Some(GuestForm {
+                fields: vec![
+                    ("shareId".to_owned(), share.to_owned()),
+                    ("text".to_owned(), text.to_owned()),
+                ],
+                files,
+            }),
         }
     }
 
@@ -158,6 +263,11 @@ pub mod requests {
 
     pub fn command_output(share: &str, item: &str) -> GuestRequest {
         get(GUEST_COMMAND_OUTPUT_ROUTE, share, &[("item", item)])
+    }
+
+    /// An agent's HTML page of the shared thread, which the page frames by its address.
+    pub fn render(share: &str, item: &str) -> GuestRequest {
+        get(GUEST_RENDER_ROUTE, share, &[("item", item)])
     }
 
     /// A file of the shared thread, which the platform loads by its address.
@@ -524,6 +634,20 @@ impl<H: GuestHttp> GuestTransport for HttpGuestTransport<H> {
 
     fn submit(&self, share: &str, text: &str) -> GuestFuture<'_, ()> {
         let request = requests::submit(share, text);
+        Box::pin(async move { self.expect_ok(request).await })
+    }
+
+    fn submit_with_files(
+        &self,
+        share: &str,
+        text: &str,
+        files: Vec<GuestFile>,
+    ) -> GuestFuture<'_, ()> {
+        let request = if files.is_empty() {
+            requests::submit(share, text)
+        } else {
+            requests::submit_form(share, text, files)
+        };
         Box::pin(async move { self.expect_ok(request).await })
     }
 

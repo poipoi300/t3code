@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 use t3_client::guest::{
     session::{GuestClient, GuestCredential, GuestEnd, GuestPhase, SubmitRefusal},
-    transport::{GuestError, GuestFailure, GuestFuture, GuestStreamHandle, GuestTransport},
+    transport::{
+        GuestError, GuestFailure, GuestFile, GuestFuture, GuestStreamHandle, GuestTransport,
+    },
 };
 
 const NOW: &str = "2026-06-20T00:00:00.000Z";
@@ -145,6 +147,23 @@ impl GuestTransport for Fake {
             .calls
             .borrow_mut()
             .push(format!("submit {share} {text}"));
+        let answer = self.0.submit.borrow_mut().pop_front().unwrap_or(Ok(()));
+        Box::pin(async move { answer })
+    }
+    fn submit_with_files(
+        &self,
+        share: &str,
+        text: &str,
+        files: Vec<GuestFile>,
+    ) -> GuestFuture<'_, ()> {
+        let sent: Vec<_> = files
+            .iter()
+            .map(|file| format!("{}:{}:{}", file.name, file.content_type, file.bytes.len()))
+            .collect();
+        self.0
+            .calls
+            .borrow_mut()
+            .push(format!("submit-files {share} {text} [{}]", sent.join(",")));
         let answer = self.0.submit.borrow_mut().pop_front().unwrap_or(Ok(()));
         Box::pin(async move { answer })
     }
@@ -542,6 +561,177 @@ fn the_composer_enforces_the_share_limits_and_surfaces_server_refusals() {
     assert_eq!(calls[calls.len() - 1], "submit share_1 hi");
 }
 
+fn file(name: &str, content_type: &str, size: usize) -> GuestFile {
+    GuestFile {
+        name: name.into(),
+        content_type: content_type.into(),
+        bytes: vec![1; size],
+    }
+}
+
+/// A guest sends words and files, or files alone; what the page can tell is refused before any
+/// upload, and what only the server can tell comes back in the server's words.
+#[test]
+fn files_go_with_a_message_and_the_page_refuses_what_it_can_before_uploading() {
+    let page = page(false);
+    page.wire.streams.borrow_mut().push_back(Ok(open_stream(0)));
+    page.wire.submit.borrow_mut().extend([
+        Ok(()),
+        Ok(()),
+        Err(rejected(409, GuestFailure::FilesBusy)),
+        Err(rejected(403, GuestFailure::Inactive)),
+    ]);
+    block_on(async {
+        assert_eq!(
+            page.client
+                .submit_with_files("hi", vec![file("a.png", "image/png", 3)])
+                .await,
+            Err(SubmitRefusal::NotLive)
+        );
+        page.client.start().await;
+        assert!(page.client.run().now_or_never().is_none());
+        // Nothing to send; too many words; the files themselves.
+        assert_eq!(
+            page.client.submit_with_files(" \n ", vec![]).await,
+            Err(SubmitRefusal::Empty)
+        );
+        assert_eq!(
+            page.client
+                .submit_with_files(&"x".repeat(4_001), vec![file("a.txt", "text/plain", 1)])
+                .await,
+            Err(SubmitRefusal::TooLong)
+        );
+        let five: Vec<_> = (0..5)
+            .map(|n| file(&format!("{n}.txt"), "text/plain", 1))
+            .collect();
+        assert_eq!(
+            page.client.submit_with_files("t", five).await,
+            Err(SubmitRefusal::Files(
+                "Attach up to 4 files to a message.".into()
+            ))
+        );
+        assert_eq!(
+            page.client
+                .submit_with_files("t", vec![file("big.bin", "", 10 * 1024 * 1024 + 1)])
+                .await,
+            Err(SubmitRefusal::Files(
+                "Attached files can total up to 10 MB per message.".into()
+            ))
+        );
+        for bad in [
+            file("a.svg", "image/svg+xml", 1),
+            file("empty.txt", "text/plain", 0),
+        ] {
+            assert_eq!(
+                page.client.submit_with_files("t", vec![bad]).await,
+                Err(SubmitRefusal::Files(
+                    "This file cannot be attached. Images must be PNG, JPEG, GIF, or WebP.".into()
+                ))
+            );
+        }
+        assert!(
+            page.wire
+                .calls
+                .borrow()
+                .iter()
+                .all(|call| !call.starts_with("submit-files")),
+            "a refused message was uploaded: {:?}",
+            page.wire.calls.borrow()
+        );
+        // Files alone, then text and files; the words are trimmed, the files go as they are.
+        assert_eq!(
+            page.client
+                .submit_with_files("", vec![file("a.png", "image/png", 3)])
+                .await,
+            Ok(())
+        );
+        assert_eq!(
+            page.client
+                .submit_with_files(
+                    "  see these ",
+                    vec![file("b.txt", "text/plain", 2), file("c", "", 1)]
+                )
+                .await,
+            Ok(())
+        );
+        // The owner's server refuses: its words reach the guest, and the page stays open.
+        assert!(matches!(
+            page.client
+                .submit_with_files("t", vec![file("a.txt", "text/plain", 1)])
+                .await,
+            Err(SubmitRefusal::Server(GuestFailure::FilesBusy, _))
+        ));
+        assert_eq!(phase(&page), GuestPhase::Live);
+        // A closed share ends the page, as it does for a message with no files.
+        assert!(matches!(
+            page.client
+                .submit_with_files("t", vec![file("a.txt", "text/plain", 1)])
+                .await,
+            Err(SubmitRefusal::Server(GuestFailure::Inactive, _))
+        ));
+        assert_eq!(phase(&page), GuestPhase::Ended(GuestEnd::Inactive));
+    });
+    let calls = page.wire.calls.borrow();
+    let sent: Vec<_> = calls
+        .iter()
+        .filter(|call| call.starts_with("submit-files"))
+        .collect();
+    assert_eq!(sent[0], "submit-files share_1  [a.png:image/png:3]");
+    assert_eq!(
+        sent[1],
+        "submit-files share_1 see these [b.txt:text/plain:2,c::1]"
+    );
+}
+
+/// A transport with no way to send files answers as a network error, never silently drops them.
+#[test]
+fn a_transport_that_cannot_send_files_fails_instead_of_dropping_them() {
+    struct Plain(Fake);
+    impl GuestTransport for Plain {
+        fn redeem(&self, c: &str, n: &str) -> GuestFuture<'_, ()> {
+            self.0.redeem(c, n)
+        }
+        fn session(&self, s: &str) -> GuestFuture<'_, ()> {
+            self.0.session(s)
+        }
+        fn open_stream(&self, s: &str) -> GuestFuture<'_, Box<dyn GuestStreamHandle>> {
+            self.0.open_stream(s)
+        }
+        fn history(
+            &self,
+            s: &str,
+            c: &str,
+        ) -> GuestFuture<'_, t3_contracts::orchestration_v2::OrchestrationV2ThreadHistoryPage>
+        {
+            self.0.history(s, c)
+        }
+        fn command_output(&self, s: &str, i: &str) -> GuestFuture<'_, Box<dyn GuestStreamHandle>> {
+            self.0.command_output(s, i)
+        }
+        fn submit(&self, s: &str, t: &str) -> GuestFuture<'_, ()> {
+            self.0.submit(s, t)
+        }
+        fn sleep(&self, m: u64) -> LocalBoxFuture<'_, ()> {
+            self.0.sleep(m)
+        }
+    }
+    let wire = Rc::new(Wire::default());
+    wire.streams.borrow_mut().push_back(Ok(open_stream(0)));
+    let client = GuestClient::new(Rc::new(Plain(Fake(wire.clone()))), "share_1", None, |_| {});
+    block_on(async {
+        client.start().await;
+        assert!(client.run().now_or_never().is_none());
+        assert_eq!(
+            client
+                .submit_with_files("t", vec![file("a.txt", "text/plain", 1)])
+                .await,
+            Err(SubmitRefusal::Network)
+        );
+        // No files: the plain message path.
+        assert_eq!(client.submit_with_files("t", vec![]).await, Ok(()));
+    });
+}
+
 fn message_event(sequence: u64, id: &str, kind: &str, ordinal: u64, text: &str) -> Value {
     json!({"type":"thread","item":{"kind":"event","sequence":sequence,"event":{
         "type":"turn-item.updated","id":format!("event-{sequence}"),"threadId":"thread:shared",
@@ -550,6 +740,53 @@ fn message_event(sequence: u64, id: &str, kind: &str, ordinal: u64, text: &str) 
             "providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,"parentItemId":null,
             "ordinal":ordinal,"status":"completed","title":null,"startedAt":null,"completedAt":null,
             "updatedAt":NOW,"messageId":format!("msg-{id}"),"createdBy":"user","creationSource":"web","inputIntent":"turn_start","phase":"final_answer","streaming":false,"text":text,"attachments":[]}}}})
+}
+
+fn tool_event(sequence: u64, id: &str, tool: &str, ordinal: u64, output: Value) -> Value {
+    json!({"type":"thread","item":{"kind":"event","sequence":sequence,"event":{
+        "type":"turn-item.updated","id":format!("event-{sequence}"),"threadId":"thread:shared",
+        "occurredAt":NOW,"payload":{
+            "id":id,"type":"dynamic_tool","threadId":"thread:shared","runId":null,"nodeId":null,
+            "providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,"parentItemId":null,
+            "ordinal":ordinal,"status":"completed","title":null,"startedAt":null,"completedAt":null,
+            "updatedAt":NOW,"toolName":tool,"input":{},"output":output}}}})
+}
+
+/// An agent's HTML page is a row of its own, framed from the share's render route; any other tool
+/// call, a failed one, or an HTML tool that published nothing is not.
+#[test]
+fn a_published_html_page_is_a_row_the_guest_frames_from_the_render_route() {
+    let page = page(false);
+    let published = json!({"htmlRender":{"attachmentId":"thread-shared-1-html","title":" Chart ","height":300.0}});
+    let mut stream = live_stream(0);
+    stream.extend([
+        Step::Frame(tool_event(2, "page", "html_render", 2, published.clone())),
+        Step::Frame(tool_event(3, "search", "web_search", 3, published.clone())),
+        Step::Frame(tool_event(
+            4,
+            "failed",
+            "html_render",
+            4,
+            json!({"isError": true, "htmlRender": published["htmlRender"]}),
+        )),
+        Step::Frame(tool_event(5, "empty", "html_render", 5, json!({}))),
+        Step::Hang,
+    ]);
+    page.wire.streams.borrow_mut().push_back(Ok(stream));
+    block_on(async {
+        page.client.start().await;
+        assert!(page.client.run().now_or_never().is_none());
+    });
+    let rows = page.client.snapshot(|s| s.transcript());
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].id, "page");
+    assert_eq!(
+        rows[0].role,
+        t3_client::guest::session::TranscriptRole::Page
+    );
+    let reference = rows[0].page.as_ref().unwrap();
+    assert_eq!(reference.title, "Chart");
+    assert_eq!(reference.attachment_id, "thread-shared-1-html");
 }
 
 #[test]

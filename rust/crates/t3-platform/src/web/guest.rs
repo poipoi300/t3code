@@ -4,16 +4,16 @@ use js_sys::Uint8Array;
 use std::rc::Rc;
 use t3_client::guest::{
     http::{
-        GuestChunks, GuestHttp, GuestMethod, GuestRequest, GuestResponse, GuestStreamResponse,
-        HttpGuestTransport,
+        GuestChunks, GuestForm, GuestHttp, GuestMethod, GuestRequest, GuestResponse,
+        GuestStreamResponse, HttpGuestTransport,
     },
     transport::{GuestError, GuestFuture, GuestTransport},
 };
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    AbortController, Headers, ReadableStreamDefaultReader, RequestCredentials, RequestInit,
-    RequestRedirect, Response, Window,
+    AbortController, Blob, BlobPropertyBag, FormData, Headers, ReadableStreamDefaultReader,
+    RequestCredentials, RequestInit, RequestRedirect, Response, Window,
 };
 
 /// Aborts the request when dropped, which releases a stream the page no longer reads.
@@ -100,6 +100,10 @@ impl BrowserGuestHttp {
             init.set_headers(&headers);
             init.set_body(&JsValue::from_str(json));
         }
+        if let Some(form) = &request.form {
+            // No content-type header: the browser writes it, with the boundary it chose.
+            init.set_body(&form_data(form)?);
+        }
         init.set_credentials(RequestCredentials::SameOrigin);
         init.set_redirect(RequestRedirect::Error);
         init.set_signal(Some(&controller.signal()));
@@ -111,6 +115,26 @@ impl BrowserGuestHttp {
                 .unchecked_into();
         Ok((response, abort))
     }
+}
+
+/// The page's own `FormData`, as its guest composer posts it: each field, then a `file` part per
+/// file named as the guest's file is.
+fn form_data(form: &GuestForm) -> Result<JsValue, GuestError> {
+    let data = FormData::new().map_err(network("form"))?;
+    for (name, value) in &form.fields {
+        data.append_with_str(name, value).map_err(network("form"))?;
+    }
+    for file in &form.files {
+        let bytes = Uint8Array::from(file.bytes.as_slice());
+        let parts = js_sys::Array::of1(&bytes);
+        let options = BlobPropertyBag::new();
+        options.set_type(&file.content_type);
+        let blob = Blob::new_with_u8_array_sequence_and_options(&parts, &options)
+            .map_err(network("form"))?;
+        data.append_with_blob_and_filename("file", &blob, &file.name)
+            .map_err(network("form"))?;
+    }
+    Ok(data.into())
 }
 
 fn reader(response: &Response) -> Result<ReadableStreamDefaultReader, GuestError> {

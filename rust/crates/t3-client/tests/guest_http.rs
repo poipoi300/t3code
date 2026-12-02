@@ -10,7 +10,7 @@ use t3_client::guest::{
         GuestChunks, GuestHttp, GuestMethod, GuestRequest, GuestResponse, GuestStreamResponse,
         HttpGuestTransport, SseDecoder, rejection, requests,
     },
-    transport::{GuestError, GuestFailure, GuestFuture, GuestTransport},
+    transport::{GuestError, GuestFailure, GuestFile, GuestFuture, GuestTransport},
 };
 
 #[test]
@@ -43,6 +43,10 @@ fn requests_use_the_guest_routes_and_keep_the_invite_out_of_every_url() {
     ] {
         assert!(!request.path.contains("secret"), "{}", request.path);
     }
+    assert_eq!(
+        requests::render("s1", "item/1").path,
+        "/api/guest/render?share=s1&item=item%2F1"
+    );
     assert_eq!(
         requests::history("s1", "c&1").path,
         "/api/guest/history?share=s1&cursor=c%261"
@@ -515,4 +519,159 @@ fn files_and_reply_images_resolve_to_the_shares_own_routes() {
         assert_eq!(client.image_url(nothing), None, "{nothing}");
     }
     assert!(backend.seen.borrow().is_empty(), "the platform loads them");
+}
+
+fn file(name: &str, content_type: &str, bytes: &[u8]) -> GuestFile {
+    GuestFile {
+        name: name.into(),
+        content_type: content_type.into(),
+        bytes: bytes.to_vec(),
+    }
+}
+
+#[test]
+fn a_message_with_files_is_form_data_with_the_share_the_text_and_one_file_part_each() {
+    let request = requests::submit_form(
+        "s 1",
+        "two\nlines",
+        vec![
+            file("a.png", "image/png", b"\x89PNG"),
+            file("b.txt", "", b"hi"),
+        ],
+    );
+    assert_eq!(request.method, GuestMethod::Post);
+    assert_eq!(request.path, "/api/guest/messages?share=s+1");
+    assert_eq!(request.json, None);
+    let form = request.form.as_ref().unwrap();
+    assert_eq!(
+        form.fields,
+        vec![
+            ("shareId".to_owned(), "s 1".to_owned()),
+            ("text".to_owned(), "two\nlines".to_owned())
+        ]
+    );
+    let (content_type, body) = form.encode("XX");
+    assert_eq!(content_type, "multipart/form-data; boundary=XX");
+    let mut expected = Vec::new();
+    expected.extend_from_slice(
+        b"--XX\r\nContent-Disposition: form-data; name=\"shareId\"\r\n\r\ns 1\r\n\
+          --XX\r\nContent-Disposition: form-data; name=\"text\"\r\n\r\ntwo\r\nlines\r\n\
+          --XX\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\n\
+          Content-Type: image/png\r\n\r\n\x89PNG\r\n\
+          --XX\r\nContent-Disposition: form-data; name=\"file\"; filename=\"b.txt\"\r\n\
+          Content-Type: application/octet-stream\r\n\r\nhi\r\n--XX--\r\n",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        String::from_utf8_lossy(&expected)
+    );
+    assert_eq!(body, expected);
+}
+
+#[test]
+fn file_names_and_types_cannot_break_out_of_their_header_line() {
+    let hostile = file(
+        "a\"b\r\nX-Evil: 1\0\x07.txt",
+        "text/plain\r\nX-Evil: 2",
+        b"x",
+    );
+    let form = requests::submit_form("s1", "t", vec![hostile])
+        .form
+        .unwrap();
+    let (_, body) = form.encode("XX");
+    let text = String::from_utf8_lossy(&body).into_owned();
+    // No header line the guest wrote: the quote and the line breaks are escaped as a browser
+    // escapes them, and any other control byte, which the owner's parser refuses, is a mark.
+    assert!(
+        text.contains("filename=\"a%22b%0D%0AX-Evil: 1__.txt\""),
+        "{text}"
+    );
+    assert!(
+        text.contains("Content-Type: text/plain%0D%0AX-Evil: 2\r\n"),
+        "{text}"
+    );
+    assert!(!text.contains("\r\nX-Evil"), "{text}");
+    assert!(!body.contains(&0) && !body.contains(&7));
+    // Every line break of the text is CRLF, a lone CR or LF included, and the CRLF stays one.
+    let form = requests::submit_form("s1", "a\rb\nc\r\nd", vec![])
+        .form
+        .unwrap();
+    let (_, body) = form.encode("XX");
+    assert!(String::from_utf8_lossy(&body).contains("\r\n\r\na\r\nb\r\nc\r\nd\r\n"));
+}
+
+#[test]
+fn a_form_never_prints_its_words_names_or_bytes() {
+    let request = requests::submit_form(
+        "s1",
+        "secret words",
+        vec![file("secret-name.txt", "text/plain", b"secret bytes")],
+    );
+    let shown = format!("{request:?} {:?}", request.form.as_ref().unwrap().files);
+    for secret in ["secret words", "secret-name", "secret bytes"] {
+        assert!(!shown.contains(secret), "{shown}");
+    }
+}
+
+#[test]
+fn the_transport_posts_files_as_a_form_and_text_alone_as_json() {
+    let (transport, backend) = transport(vec![
+        Reply::Plain(204, ""),
+        Reply::Plain(204, ""),
+        Reply::Plain(
+            409,
+            r#"{"reason":"files_busy","message":"Wait for the owner to answer your earlier messages before you attach more files."}"#,
+        ),
+        Reply::Plain(
+            400,
+            r#"{"reason":"unsupported_file","message":"This file cannot be attached. Images must be PNG, JPEG, GIF, or WebP."}"#,
+        ),
+        Reply::Plain(413, "<html>too big</html>"),
+    ]);
+    block_on(async {
+        assert_eq!(
+            transport
+                .submit_with_files("s1", "with", vec![file("a.txt", "text/plain", b"x")])
+                .await,
+            Ok(())
+        );
+        assert_eq!(
+            transport.submit_with_files("s1", "plain", vec![]).await,
+            Ok(())
+        );
+        assert!(matches!(
+            transport
+                .submit_with_files("s1", "t", vec![file("a.txt", "text/plain", b"x")])
+                .await,
+            Err(GuestError::Rejected {
+                status: 409,
+                reason: GuestFailure::FilesBusy,
+                message,
+                ..
+            }) if message == "Wait for the owner to answer your earlier messages before you attach more files."
+        ));
+        assert!(matches!(
+            transport
+                .submit_with_files("s1", "t", vec![file("a.svg", "image/svg+xml", b"x")])
+                .await,
+            Err(GuestError::Rejected {
+                reason: GuestFailure::UnsupportedFile,
+                ..
+            })
+        ));
+        // A proxy's own refusal has no `{message}`: the page's fallback wording.
+        assert!(matches!(
+            transport
+                .submit_with_files("s1", "t", vec![file("a.txt", "text/plain", b"x")])
+                .await,
+            Err(GuestError::Rejected { message, .. }) if message == "Something went wrong. Try again."
+        ));
+    });
+    let seen = backend.seen.borrow();
+    assert!(seen[0].json.is_none() && seen[0].form.is_some());
+    assert!(seen[1].json.is_some() && seen[1].form.is_none());
+    assert!(
+        seen.iter()
+            .all(|request| request.path == "/api/guest/messages?share=s1")
+    );
 }

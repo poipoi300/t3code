@@ -20,14 +20,16 @@ use t3_contracts::{
 use t3_shared::markdown_destination::{image_destination_host_path, is_windows_absolute};
 
 use super::{
+    files::files_problem,
     http::requests,
-    transport::{GuestError, GuestFailure, GuestStreamHandle, GuestTransport},
+    transport::{GuestError, GuestFailure, GuestFile, GuestStreamHandle, GuestTransport},
 };
 use crate::{
     ClientError,
     composition::Spawner,
     services::command_output::CommandOutputLease,
     state::{decoding, items, thread::ThreadState},
+    thread_views::embedded_content::HtmlRenderReference,
     types::Generation,
 };
 
@@ -37,6 +39,8 @@ pub enum TranscriptRole {
     Person,
     Assistant,
     Command,
+    /// A page of HTML an agent published (`html_render`), framed by the guest page.
+    Page,
 }
 
 /// A message's file as the guest page draws it: a picture, or a row that downloads.
@@ -69,7 +73,7 @@ pub fn guest_attachments(attachments: &[ChatAttachment]) -> Vec<GuestAttachment>
 }
 
 /// One readable row of the shared conversation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TranscriptRow {
     pub id: String,
     pub role: TranscriptRole,
@@ -77,6 +81,8 @@ pub struct TranscriptRow {
     pub attachments: Vec<GuestAttachment>,
     pub exit_code: Option<i64>,
     pub running: bool,
+    /// What a [`TranscriptRole::Page`] row frames: the page's title and the heights it asked for.
+    pub page: Option<HtmlRenderReference>,
 }
 
 /// Paging state for "Load earlier turns" on the guest page.
@@ -139,6 +145,8 @@ pub enum SubmitRefusal {
     TooLong,
     TooManyPending,
     NotLive,
+    /// The files cannot go with one message; the text is what the guest is told.
+    Files(String),
     Server(GuestFailure, String),
     Network,
 }
@@ -204,6 +212,7 @@ impl GuestSession {
                     attachments: guest_attachments(&v.attachments),
                     exit_code: None,
                     running: false,
+                    page: None,
                 }),
                 OrchestrationV2TurnItem::AssistantMessage(v) => Some(TranscriptRow {
                     id,
@@ -212,6 +221,7 @@ impl GuestSession {
                     attachments: Vec::new(),
                     exit_code: None,
                     running: v.streaming,
+                    page: None,
                 }),
                 OrchestrationV2TurnItem::CommandExecution(v) => Some(TranscriptRow {
                     id,
@@ -220,7 +230,20 @@ impl GuestSession {
                     attachments: Vec::new(),
                     exit_code: v.exit_code.flatten(),
                     running: items::active(item),
+                    page: None,
                 }),
+                OrchestrationV2TurnItem::DynamicTool(_) => {
+                    let page = html_render_page(item)?;
+                    Some(TranscriptRow {
+                        id,
+                        role: TranscriptRole::Page,
+                        text: page.title.clone(),
+                        attachments: Vec::new(),
+                        exit_code: None,
+                        running: false,
+                        page: Some(page),
+                    })
+                }
                 _ => None,
             }
         };
@@ -324,6 +347,14 @@ impl GuestSession {
     }
 }
 
+/// The page a tool call published with `html_render`, if it is one: the same reference the
+/// owner's timeline frames (`htmlRenderFromToolItem`).
+fn html_render_page(item: &OrchestrationV2TurnItem) -> Option<HtmlRenderReference> {
+    let value = t3_contracts::stored::to_value(item).ok()?;
+    let reference = t3_shared::tool_output::html_render_from_tool_item(&value).ok()??;
+    HtmlRenderReference::from_projection(&reference)
+}
+
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.encode_utf16().count() <= GUEST_NAME_MAX_LENGTH
@@ -407,6 +438,12 @@ impl GuestClient {
     pub fn attachment_url(&self, id: &str) -> Option<String> {
         self.transport
             .resource_url(&requests::attachment(&self.share, id).path)
+    }
+
+    /// Where the page frames an agent's HTML page of the shared thread (`GuestHtmlRender`).
+    pub fn render_url(&self, item: &str) -> Option<String> {
+        self.transport
+            .resource_url(&requests::render(&self.share, item).path)
     }
 
     /// Where an image a reply shows loads: a web image from where it is, a file on the owner's
@@ -717,13 +754,23 @@ impl GuestClient {
 
     /// Send one message to the owner's approval queue.
     pub async fn submit(&self, text: &str) -> Result<(), SubmitRefusal> {
+        self.submit_with_files(text, Vec::new()).await
+    }
+
+    /// Send one message with up to four files to the owner's approval queue. The text can be empty
+    /// when files go with it. A limit the server also checks is refused here before any upload.
+    pub async fn submit_with_files(
+        &self,
+        text: &str,
+        files: Vec<GuestFile>,
+    ) -> Result<(), SubmitRefusal> {
         let text = t3_contracts::wire::trim_js(text).to_owned();
         {
             let state = self.state.borrow();
             if !matches!(state.phase, GuestPhase::Live) {
                 return Err(SubmitRefusal::NotLive);
             }
-            if text.is_empty() {
+            if text.is_empty() && files.is_empty() {
                 return Err(SubmitRefusal::Empty);
             }
             if text.encode_utf16().count() > GUEST_MESSAGE_MAX_LENGTH {
@@ -733,7 +780,21 @@ impl GuestClient {
                 return Err(SubmitRefusal::TooManyPending);
             }
         }
-        match self.transport.submit(&self.share, &text).await {
+        if let Some(problem) = files_problem(
+            files
+                .iter()
+                .map(|file| (file.content_type.as_str(), file.bytes.len() as u64)),
+        ) {
+            return Err(SubmitRefusal::Files(problem));
+        }
+        let sent = if files.is_empty() {
+            self.transport.submit(&self.share, &text).await
+        } else {
+            self.transport
+                .submit_with_files(&self.share, &text, files)
+                .await
+        };
+        match sent {
             Ok(()) => Ok(()),
             Err(GuestError::Rejected {
                 reason, message, ..
