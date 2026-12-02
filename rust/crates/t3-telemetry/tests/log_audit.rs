@@ -358,10 +358,16 @@ const RAW_SITES: &[(&str, &str, &str)] = &[
 /// Files in other crates that name `tracing` in a `#[cfg(test)]` module, which reads the lines
 /// the code logs through the crate's `tracing` dev-dependency. Non-test code cannot name it: the
 /// crate has no such dependency outside tests.
-const TEST_TRACING_FILES: &[(&str, &str)] = &[(
-    "t3-server/src/http/error.rs",
-    "`#[cfg(test)] mod tests`: a subscriber that captures the 500 line",
-)];
+const TEST_TRACING_FILES: &[(&str, &str)] = &[
+    (
+        "t3-server/src/adapters/guest/tests/uploads.rs",
+        "`#[cfg(test)] mod tests` in `guest.rs`: a subscriber that proves no guest upload reaches a log line",
+    ),
+    (
+        "t3-server/src/http/error.rs",
+        "`#[cfg(test)] mod tests`: a subscriber that captures the 500 line",
+    ),
+];
 
 /// Files in a [`RAW_CRATES`] crate that may name `tracing` at all. A file that names it and is
 /// not listed is refused, so a new `tracing` use is a new line here.
