@@ -41,7 +41,7 @@ pub mod resolvers;
 pub(crate) mod resume;
 pub mod send;
 pub(crate) mod send_commands;
-mod send_policy;
+pub(crate) mod send_policy;
 mod send_transport;
 mod send_uploads;
 pub mod stash_presentation;

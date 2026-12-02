@@ -52,7 +52,7 @@ fn status(shell: &OrchestrationV2ThreadShell) -> &'static str {
         OrchestrationV2ShellThreadStatus::RolledBack => "rolled_back",
     }
 }
-pub(crate) fn item_status(status: &OrchestrationV2TurnItemStatus) -> &'static str {
+pub fn item_status(status: &OrchestrationV2TurnItemStatus) -> &'static str {
     match status {
         OrchestrationV2TurnItemStatus::Idle => "idle",
         OrchestrationV2TurnItemStatus::Pending => "pending",

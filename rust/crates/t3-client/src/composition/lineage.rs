@@ -10,7 +10,10 @@ use crate::thread_views::{
 };
 use crate::{
     ClientError,
-    operations::{allocate_command_id, derive_thread_title_seed},
+    operations::{
+        InterruptInput, InterruptPlan, allocate_command_id, derive_thread_title_seed,
+        interrupt_plan,
+    },
     platform::Platform,
     rpc::{RpcCallError, RpcEndpoint, SessionEndpoint},
     services::sessions::SessionBoundAction,
@@ -18,7 +21,10 @@ use crate::{
         composer::{
             attachment_intake::{AttachmentSession, SideChatSendLease},
             context_records::outgoing_message_context,
+            delivery_policy::ThreadSettings,
             send_commands::remap_draft_attachments,
+            send_policy::composer_block_reason,
+            submission::validate_provider_prompt,
             target::ComposerTarget,
             web_models,
         },
@@ -46,8 +52,8 @@ use t3_contracts::{
     orchestration_v2_id_table::IdOrIndex,
     provider_policy::RuntimeMode,
     rpc::{
-        WsOrchestrationV2DispatchCommandRpc, WsOrchestrationV2GetThreadTitlesRpc,
-        WsOrchestrationV2StopWorkflowRpc,
+        WsOrchestrationV2DispatchCommandRpc, WsOrchestrationV2GetThreadProjectionRpc,
+        WsOrchestrationV2GetThreadTitlesRpc, WsOrchestrationV2StopWorkflowRpc,
     },
 };
 
@@ -89,6 +95,8 @@ pub struct LineageStop {
     child: ThreadId,
     run: Option<RunId>,
     child_run: Option<RunId>,
+    child_latest_run: Option<RunId>,
+    app_owned: bool,
     workflow: bool,
 }
 
@@ -576,21 +584,6 @@ impl BoundThread {
         let projection = chat.projection(client).ok_or(ClientError::SessionChanged)?;
         let session = client.composer_attachments(&ComposerTarget::Thread(chat.key.clone()))?;
         let attachments = session.draft_attachments()?;
-        if attachments.len() > t3_contracts::chat_attachment::PROVIDER_SEND_TURN_MAX_ATTACHMENTS {
-            return Err(ClientError::InvalidPayload(
-                "Too many attachments. Remove some before sending.".into(),
-            ));
-        }
-        if let Some(image) = attachments.iter().find(|attachment| {
-            !attachment.is_file()
-                && attachment.size_bytes()
-                    > t3_contracts::chat_attachment::PROVIDER_SEND_TURN_MAX_IMAGE_BYTES as f64
-        }) {
-            return Err(ClientError::InvalidPayload(format!(
-                "'{}' exceeds the 10 MB image limit.",
-                image.name()
-            )));
-        }
         if text.is_empty() && attachments.is_empty() {
             return Err(ClientError::Cancelled);
         }
@@ -598,14 +591,29 @@ impl BoundThread {
             .side_chat_modes(client)
             .ok_or(ClientError::SessionChanged)?;
         let mode = modes.selected;
-        if let Some(reason) = modes
-            .options
-            .into_iter()
-            .find_map(|(option, reason)| (option == mode).then_some(reason).flatten())
-        {
-            return Err(ClientError::InvalidPayload(reason));
-        }
+        validate_provider_prompt(&text)?;
         let model = chat.message_model(client, &projection.thread.model_selection);
+        let snapshot = client.store().snapshot();
+        let config = snapshot
+            .environments
+            .get(&chat.key.environment)
+            .and_then(|environment| environment.config.as_deref())
+            .ok_or(ClientError::SessionChanged)?;
+        let project = match &projection.thread.project_id {
+            IdOrIndex::Id(id) => Some(id),
+            IdOrIndex::Index(_) => None,
+        };
+        let settings = ThreadSettings {
+            model_selection: model.clone(),
+            runtime_mode: mode,
+            interaction_mode: projection.thread.interaction_mode,
+        };
+        if let Some(message) = composer_block_reason(config, project, &attachments, &settings) {
+            return Err(ClientError::Rejected {
+                message,
+                detail: None,
+            });
+        }
         let context = outgoing_message_context(&session.draft(), &text, false, &attachments)?;
         let lease = session.reserve_side_chat_send()?;
         Ok(SideChatSubmission {
@@ -748,7 +756,7 @@ impl BoundThread {
         self.dispatch(
             client,
             selected,
-            json!({"type":"run.interrupt","threadId":child,"runId":run}),
+            json!({"type":"run.interrupt","threadId":child,"runId":run,"holdQueue":true}),
         )
         .await
     }
@@ -779,31 +787,103 @@ impl BoundThread {
                 .await
                 .map_err(delivery);
         }
-        if let Some(run) = &stop.run {
-            let result = self.dispatch(
-                client,
-                selected().as_ref(),
-                json!({"type":"subagent.stop","threadId":self.key.thread,"runId":run,"subagentId":stop.agent}),
-            ).await;
-            match result {
-                // An older server can refuse app-owned stops. Its child can still be stopped.
-                Err(ClientError::Rejected { .. }) if stop.child_run.is_some() => {}
-                other if stop.child_run.is_none() => return other,
-                other => other?,
-            }
-        }
-        if let Some(run) = &stop.child_run {
-            self.binding.check(client, selected().as_ref())?;
-            let shell = self.shell(client).ok_or(ClientError::SessionChanged)?;
-            if child_active_run(&shell, &stop.child) != Some(run) {
-                return Err(ClientError::SessionChanged);
-            }
+        let parent_result = if let Some(run) = &stop.run {
             self.dispatch(
                 client,
                 selected().as_ref(),
-                json!({"type":"run.interrupt","threadId":stop.child,"runId":run}),
-            )
-            .await?;
+                json!({"type":"subagent.stop","threadId":self.key.thread,"runId":run,"subagentId":stop.agent}),
+            ).await
+        } else {
+            Ok(())
+        };
+        if !stop.app_owned {
+            return parent_result;
+        }
+        // Older servers can definitively refuse the parent command. Its child can still stop.
+        // Any uncertain parent write ends the attempt without sending a second command.
+        if !matches!(parent_result, Ok(()) | Err(ClientError::Rejected { .. })) {
+            return parent_result;
+        }
+        let child_still_current = || {
+            self.binding.check(client, selected().as_ref())?;
+            let shell = self.shell(client).ok_or(ClientError::SessionChanged)?;
+            let current = child_active_run(&shell, &stop.child);
+            if stop.child_run.is_some() && current.is_none() {
+                return Ok(false);
+            }
+            if current != stop.child_run.as_ref() {
+                return Err(ClientError::SessionChanged);
+            }
+            let latest_run = shell
+                .threads
+                .iter()
+                .find(|row| row.id == stop.child)
+                .and_then(|row| row.latest_run_id.as_ref());
+            if latest_run != stop.child_latest_run.as_ref() {
+                return Err(ClientError::SessionChanged);
+            }
+            Ok(true)
+        };
+        if !child_still_current()? {
+            return parent_result;
+        }
+        let snapshot = client.store().snapshot();
+        let supports_thread_stop = snapshot
+            .environments
+            .get(&self.key.environment)
+            .and_then(|environment| environment.config.as_deref())
+            .is_some_and(|config| config.environment.capabilities.thread_stop == Some(true));
+        let input = InterruptInput {
+            command_id: allocate_command_id(&client.inner.platform, None)?,
+            thread_id: stop.child.clone(),
+            // TS routes to thread.stop when the capability is advertised. On legacy servers
+            // a shell run lets us use the exact captured run without reading a projection.
+            run_id: (!supports_thread_stop)
+                .then(|| stop.child_run.clone())
+                .flatten(),
+            subagent_id: None,
+            legacy_turn_id: None,
+        };
+        let mut projections = BTreeMap::new();
+        let commands = match interrupt_plan(&input, supports_thread_stop, &projections)? {
+            InterruptPlan::Ready(commands) => commands,
+            InterruptPlan::NeedProjection(thread) => {
+                let endpoint = self.binding.endpoint(client, selected().as_ref())?;
+                let projection = endpoint
+                    .call::<WsOrchestrationV2GetThreadProjectionRpc>(
+                        OrchestrationV2GetThreadProjectionInput {
+                            thread_id: thread.clone(),
+                        },
+                    )
+                    .await;
+                if !child_still_current()? {
+                    return parent_result;
+                }
+                let projection = projection?;
+                if projection.thread.id != IdOrIndex::Id(thread.clone()) {
+                    return Err(ClientError::SessionChanged);
+                }
+                projections.insert(thread, Rc::new(projection));
+                let InterruptPlan::Ready(commands) =
+                    interrupt_plan(&input, supports_thread_stop, &projections)?
+                else {
+                    return Err(ClientError::SessionChanged);
+                };
+                commands
+            }
+        };
+        if commands.is_empty() {
+            return parent_result;
+        }
+        for planned in commands {
+            if !child_still_current()? {
+                return parent_result;
+            }
+            self.binding
+                .endpoint(client, selected().as_ref())?
+                .command::<WsOrchestrationV2DispatchCommandRpc>(planned.command)
+                .await
+                .map_err(delivery)?;
         }
         Ok(())
     }
@@ -1113,11 +1193,21 @@ fn lineage_stop(
             }
         }
     };
-    (workflow || run.is_some() || child_run.is_some()).then(|| LineageStop {
+    Some(LineageStop {
         agent: id.clone(),
         child: child.clone(),
         run,
         child_run,
+        child_latest_run: if agent.origin == SubagentOrigin::AppOwned {
+            shell
+                .threads
+                .iter()
+                .find(|row| &row.id == child)
+                .and_then(|row| row.latest_run_id.clone())
+        } else {
+            None
+        },
+        app_owned: agent.origin == SubagentOrigin::AppOwned,
         workflow,
     })
 }

@@ -27,7 +27,7 @@ pub(super) fn block_reason(
     composer_block_reason(config, project, &message.attachments, settings)
 }
 
-pub(super) fn composer_block_reason(
+pub(crate) fn composer_block_reason(
     config: &ServerConfig,
     project: Option<&ProjectId>,
     attachments: &[crate::thread_views::outbox::DraftAttachment],

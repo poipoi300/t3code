@@ -33,6 +33,10 @@ impl Fixture {
             crate::testing::CallKind::Unary,
         );
         server.register("assets.createUrl", crate::testing::CallKind::Unary);
+        server.register(
+            "orchestration.stopWorkflow",
+            crate::testing::CallKind::Unary,
+        );
         server.edit_config(|cfg| cfg["environment"]["capabilities"]["sideChats"] = json!(true));
         let mut rows = shell(&[
             ("host", "Parent"),
@@ -1237,6 +1241,7 @@ fn a_restarted_app_agent_shows_live_activity_and_stops_only_the_new_child_run() 
     assert_eq!(calls[0]["type"], "run.interrupt");
     assert_eq!(calls[0]["threadId"], "agent");
     assert_eq!(calls[0]["runId"], "child-restart");
+    assert_eq!(calls[0]["holdQueue"], true);
 }
 
 #[test]
@@ -1699,6 +1704,15 @@ fn mode_acknowledgement_cannot_send_to_a_replaced_side_chat() {
 #[test]
 fn a_child_with_multiple_agent_records_stops_the_record_shown_by_lineage() {
     let mut fixture = Fixture::new();
+    fixture.server.reply(
+        "orchestration.getThreadProjection",
+        Ok(crate::testing::environment::projection(
+            "agent",
+            "Agent",
+            json!([]),
+            json!([]),
+        )),
+    );
     put_agent(&fixture, |_| {});
     fixture.client.store().update_thread(
         &fixture.parent.key,
@@ -1794,4 +1808,499 @@ fn side_chat_permission_options_match_the_typescript_provider_and_policy_rules()
             .expect("compatible choices");
         assert_eq!(json!([modes.selected, modes.options]), expected[index]);
     }
+}
+
+fn spawn_stop(
+    fixture: &mut Fixture,
+    stop: LineageStop,
+) -> oneshot::Receiver<Result<(), ClientError>> {
+    let runtime = fixture.client.clone();
+    let parent = fixture.parent.clone();
+    let (sender, result) = oneshot::channel();
+    fixture
+        .pool
+        .spawner()
+        .spawn_local(async move {
+            let _ = sender.send(
+                parent
+                    .stop_lineage(&runtime, || Some(key("host")), &stop)
+                    .await,
+            );
+        })
+        .expect("spawn stop");
+    fixture.pool.run_until_stalled();
+    result
+}
+
+#[test]
+fn accepted_parent_stop_succeeds_if_child_run_already_ended() {
+    let mut fixture = Fixture::new();
+    fixture.edit_shell(|s| s.threads[5].active_run_id = Some(RunId("child-run".into())));
+    put_agent(&fixture, |_| {});
+    let stop = lineage_stop_for(&fixture).expect("stop");
+    let ack = fixture.server.defer_reply(WRITE);
+    let result = spawn_stop(&mut fixture, stop);
+    // The server ended the child run before the parent-stop acknowledgement arrived.
+    fixture.edit_shell(|s| s.threads[5].active_run_id = None);
+    ack.send(Ok(json!({"sequence":5}))).expect("ack");
+    let result = fixture.finish(result);
+    result.expect("accepted stop");
+    assert_eq!(fixture.server.calls(WRITE).len(), 1);
+}
+
+#[test]
+fn side_chat_refuses_an_overlong_prompt_with_the_composer_wording() {
+    let mut fixture = Fixture::new();
+    fixture
+        .pool
+        .run_until(fixture.client.composer_drafts().load())
+        .expect("drafts");
+    let child = fixture
+        .parent
+        .side_chat(&fixture.client, &key("child").thread)
+        .expect("child");
+    let r = fixture.parent.prepare_side_message(
+        &fixture.client,
+        Some(&key("host")),
+        child,
+        "x".repeat(120_001),
+    );
+    assert!(
+        matches!(r, Err(ClientError::Rejected { ref message, .. }) if message ==
+        "Prompt is 1 character over the 120,000-character limit. Shorten or split it before sending.")
+    );
+    assert!(fixture.server.calls(WRITE).is_empty());
+}
+
+#[test]
+fn app_agent_without_a_run_can_stop_the_child_thread_on_new_servers() {
+    let mut fixture = Fixture::new();
+    let snapshot = fixture.client.store().snapshot();
+    let mut config = snapshot.environments[&fixture.parent.key.environment]
+        .config
+        .as_deref()
+        .expect("config")
+        .clone();
+    config.environment.capabilities.thread_stop = Some(true);
+    fixture.client.store().set_config(
+        &fixture.parent.key.environment,
+        fixture.parent.binding.generation(),
+        config,
+    );
+    put_agent(&fixture, |agent| agent["runId"] = Value::Null);
+    let stop = lineage_stop_for(&fixture).expect("Stop shown without either run");
+    fixture
+        .pool
+        .run_until(
+            fixture
+                .parent
+                .stop_lineage(&fixture.client, || Some(key("host")), &stop),
+        )
+        .expect("stop");
+    let calls = fixture.server.calls(WRITE);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["type"], "thread.stop");
+    assert_eq!(calls[0]["threadId"], "agent");
+}
+
+#[test]
+fn a_mode_pick_changes_only_the_child_draft() {
+    let mut fixture = Fixture::new();
+    let drafts = fixture.client.composer_drafts();
+    fixture.pool.run_until(drafts.load()).expect("drafts");
+    let child = fixture
+        .parent
+        .side_chat(&fixture.client, &key("child").thread)
+        .expect("child");
+    fixture
+        .parent
+        .set_side_chat_mode(
+            &fixture.client,
+            Some(&key("host")),
+            &child,
+            RuntimeMode::ApprovalRequired,
+        )
+        .expect("mode");
+    let doc = drafts.document().borrow().clone();
+    let parent_key = drafts.thread_draft_key(&key("host"));
+    let child_key = drafts.thread_draft_key(&key("child"));
+    assert!(doc["draftsByThreadKey"][&parent_key]["runtimeMode"].is_null());
+    assert_eq!(
+        doc["draftsByThreadKey"][&child_key]["runtimeMode"],
+        "approval-required"
+    );
+    assert!(
+        doc["draftsByThreadKey"][&drafts.thread_draft_key(&key("fork"))]["runtimeMode"].is_null()
+    );
+}
+
+#[test]
+fn selection_change_during_stop_blocks_second_write() {
+    let mut fixture = Fixture::new();
+    fixture.edit_shell(|s| s.threads[5].active_run_id = Some(RunId("child-run".into())));
+    put_agent(&fixture, |_| {});
+    let stop = lineage_stop_for(&fixture).expect("stop");
+    let ack = fixture.server.defer_reply(WRITE);
+    let selected = Rc::new(RefCell::new(Some(key("host"))));
+    let sel = selected.clone();
+    let runtime = fixture.client.clone();
+    let parent = fixture.parent.clone();
+    let (sender, result) = oneshot::channel();
+    fixture
+        .pool
+        .spawner()
+        .spawn_local(async move {
+            let _ = sender.send(
+                parent
+                    .stop_lineage(&runtime, move || sel.borrow().clone(), &stop)
+                    .await,
+            );
+        })
+        .expect("spawn");
+    fixture.pool.run_until_stalled();
+    *selected.borrow_mut() = Some(key("other"));
+    ack.send(Ok(json!({"sequence":5}))).expect("ack");
+    let r = fixture.finish(result);
+    assert!(matches!(r, Err(ClientError::SessionChanged)));
+    assert_eq!(fixture.server.calls(WRITE).len(), 1);
+}
+
+#[test]
+fn a_refused_parent_stop_without_child_work_is_an_error() {
+    let mut fixture = Fixture::new();
+    fixture.server.reply(
+        "orchestration.getThreadProjection",
+        Ok(crate::testing::environment::projection(
+            "agent",
+            "Agent",
+            json!([]),
+            json!([]),
+        )),
+    );
+    put_agent(&fixture, |_| {});
+    let stop = lineage_stop_for(&fixture).expect("stop");
+    fixture.server.reply(WRITE, Err(json!({"_tag":"OrchestrationV2DispatchCommandError","message":"unsupported","commandId":"c","commandType":"subagent.stop"})));
+    let r = fixture.pool.run_until(fixture.parent.stop_lineage(
+        &fixture.client,
+        || Some(key("host")),
+        &stop,
+    ));
+    assert!(
+        matches!(r, Err(ClientError::Rejected { ref message, .. }) if message == "unsupported")
+    );
+    assert_eq!(fixture.server.calls(WRITE).len(), 1);
+}
+
+#[test]
+fn a_workflow_stop_with_an_invalid_ack_is_delivery_unknown() {
+    let mut fixture = Fixture::new();
+    put_agent(&fixture, |a| {
+        a["origin"] = json!("provider_native");
+        a["driver"] = json!("claudeAgent");
+        a["workflow"] = json!({"name":"W","phases":[],"agents":[]});
+    });
+    let stop = lineage_stop_for(&fixture).expect("workflow stop");
+    assert!(stop.is_workflow());
+    fixture
+        .server
+        .reply("orchestration.stopWorkflow", Ok(json!({"sequence":"lost"})));
+    let r = fixture.pool.run_until(fixture.parent.stop_lineage(
+        &fixture.client,
+        || Some(key("host")),
+        &stop,
+    ));
+    assert!(matches!(r, Err(ClientError::DeliveryUnknown)));
+    assert_eq!(fixture.server.calls("orchestration.stopWorkflow").len(), 1);
+}
+
+#[test]
+fn a_read_only_parent_cannot_stage_side_chat_permissions() {
+    let mut fixture = Fixture::new();
+    fixture
+        .pool
+        .run_until(fixture.client.composer_drafts().load())
+        .expect("drafts");
+    fixture.server.set_permissions(&["orchestration:read"]);
+    fixture
+        .pool
+        .run_until(fixture.client.reconnect(&fixture.parent.key.environment))
+        .expect("reconnect");
+    fixture.pool.run_until_stalled();
+    let parent = BoundThread::capture(&fixture.client, key("host")).expect("parent");
+    let child = parent
+        .side_chat(&fixture.client, &key("child").thread)
+        .expect("child");
+    assert!(matches!(
+        parent.set_side_chat_mode(
+            &fixture.client,
+            Some(&key("host")),
+            &child,
+            RuntimeMode::ApprovalRequired
+        ),
+        Err(ClientError::SessionChanged)
+    ));
+    let drafts = fixture.client.composer_drafts();
+    let key = drafts.thread_draft_key(&child.key);
+    assert!(drafts.document().borrow()["draftsByThreadKey"][&key]["runtimeMode"].is_null());
+}
+
+#[test]
+fn a_live_projection_cannot_prepare_a_message_for_a_stale_chat() {
+    let mut fixture = Fixture::new();
+    fixture
+        .pool
+        .run_until(fixture.client.composer_drafts().load())
+        .expect("drafts");
+    let child = fixture
+        .parent
+        .side_chat(&fixture.client, &key("child").thread)
+        .expect("child");
+    fixture.edit_shell(|shell| {
+        shell.threads[1].lineage.parent_thread_id = Some(ThreadId("other".into()))
+    });
+    assert!(child.projection(&fixture.client).is_some());
+    assert!(matches!(
+        fixture.parent.set_side_chat_mode(
+            &fixture.client,
+            Some(&key("host")),
+            &child,
+            RuntimeMode::ApprovalRequired
+        ),
+        Err(ClientError::SessionChanged)
+    ));
+    assert!(matches!(
+        fixture.parent.prepare_side_message(
+            &fixture.client,
+            Some(&key("host")),
+            child,
+            "draft".into()
+        ),
+        Err(ClientError::SessionChanged)
+    ));
+}
+
+#[test]
+fn side_chat_enforces_project_and_provider_send_policy_before_dispatch() {
+    let successful_project = "project";
+    for (instance, project_disabled, policy, expected) in [
+        (
+            "codex",
+            true,
+            Value::Null,
+            "Model turned off for this project. Turn it back on from web or desktop, or choose another model.",
+        ),
+        (
+            "codex",
+            false,
+            json!({"organization":"Acme","lockedSettings":[],"limits":{"providers":{"allowedDrivers":["claudeAgent"]}}}),
+            "Acme's policy does not allow this provider. Choose another model.",
+        ),
+        (
+            "antigravity",
+            false,
+            Value::Null,
+            "Antigravity model unavailable. Set up Antigravity on web or desktop, or choose another model.",
+        ),
+    ] {
+        let mut fixture = Fixture::new();
+        fixture
+            .pool
+            .run_until(fixture.client.composer_drafts().load())
+            .expect("drafts");
+        let child = fixture
+            .parent
+            .side_chat(&fixture.client, &key("child").thread)
+            .expect("child");
+        fixture
+            .client
+            .store()
+            .update_thread(&child.key, child.binding.generation(), |state| {
+                let projection = Rc::make_mut(state.projection.as_mut().expect("projection"));
+                projection.thread.project_id = IdOrIndex::Id(
+                    t3_contracts::base_schemas::ProjectId(successful_project.into()),
+                );
+                projection.thread.model_selection =
+                    serde_json::from_value(json!({"instanceId":instance,"model":"gpt-5.4"}))
+                        .expect("selection");
+                true
+            });
+        let snapshot = fixture.client.store().snapshot();
+        let mut config = serde_json::to_value(
+            snapshot.environments[&child.key.environment]
+                .config
+                .as_deref()
+                .expect("config"),
+        )
+        .expect("settings");
+        config["settings"]["providerInstances"][instance] =
+            json!({"driver":instance,"enabled":true});
+        if project_disabled {
+            config["settings"]["projectSettingsOverrides"][successful_project] =
+                json!({"providerInstances":{"codex":{"enabled":false}}});
+        }
+        if !policy.is_null() {
+            config["managedPolicy"] = policy;
+        }
+        config["providers"] = json!([{
+            "instanceId":instance,"driver":instance,"enabled":true,"installed":instance != "antigravity",
+            "version":null,"status":"ready","auth":{"status":"authenticated"},"checkedAt":"",
+            "models":[{"slug":"gpt-5.4","name":"GPT 5.4","isCustom":false,"capabilities":null}],
+            "slashCommands":[],"skills":[]
+        }]);
+        fixture.client.store().set_config(
+            &child.key.environment,
+            child.binding.generation(),
+            serde_json::from_value(config).expect("config"),
+        );
+        let prepared = fixture.parent.prepare_side_message(
+            &fixture.client,
+            Some(&key("host")),
+            child,
+            "draft".into(),
+        );
+        assert!(
+            matches!(prepared, Err(error) if error.to_string() == expected),
+            "{instance} {project_disabled}"
+        );
+        assert!(fixture.server.calls(WRITE).is_empty());
+    }
+}
+
+#[test]
+fn a_legacy_child_with_no_shell_run_uses_the_projection_after_the_parent_stop() {
+    let mut fixture = Fixture::new();
+    put_agent(&fixture, |_| {});
+    let stop = lineage_stop_for(&fixture).expect("app-owned stop");
+    let first = fixture.server.defer_reply(WRITE);
+    let result = spawn_stop(&mut fixture, stop);
+    assert_eq!(fixture.server.calls(WRITE).len(), 1);
+    assert!(
+        fixture
+            .server
+            .calls("orchestration.getThreadProjection")
+            .is_empty()
+    );
+    let mut child = crate::testing::environment::projection("agent", "Agent", json!([]), json!([]));
+    let sample = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/samples/OrchestrationV2Run.jsonl"
+    ));
+    let mut run: Value = serde_json::from_str(sample.lines().next().expect("sample")).expect("run");
+    run["id"] = json!("projection-run");
+    run["threadId"] = json!("agent");
+    run["status"] = json!("running");
+    child["runs"] = json!([run]);
+    fixture
+        .server
+        .reply("orchestration.getThreadProjection", Ok(child));
+    first
+        .send(Ok(json!({"sequence": 10})))
+        .expect("acknowledge parent stop");
+    fixture.finish(result).expect("stopped child");
+    let reads = fixture.server.calls("orchestration.getThreadProjection");
+    assert_eq!(reads, vec![json!({"threadId":"agent"})]);
+    let calls = fixture.server.calls(WRITE);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1]["type"], "run.interrupt");
+    assert_eq!(calls[1]["runId"], "projection-run");
+    assert_eq!(calls[1]["holdQueue"], true);
+}
+
+#[test]
+fn a_legacy_stop_rejects_a_projection_for_another_thread() {
+    let mut fixture = Fixture::new();
+    put_agent(&fixture, |agent| agent["runId"] = Value::Null);
+    let stop = lineage_stop_for(&fixture).expect("app-owned stop");
+    fixture.server.reply(
+        "orchestration.getThreadProjection",
+        Ok(crate::testing::environment::projection(
+            "other",
+            "Other",
+            json!([]),
+            json!([]),
+        )),
+    );
+    let result = fixture.pool.run_until(fixture.parent.stop_lineage(
+        &fixture.client,
+        || Some(key("host")),
+        &stop,
+    ));
+    assert!(matches!(result, Err(ClientError::SessionChanged)));
+    assert!(fixture.server.calls(WRITE).is_empty());
+}
+
+#[test]
+fn a_newer_queued_child_run_is_not_stopped_after_the_parent_acknowledgement() {
+    let mut fixture = Fixture::new();
+    let snapshot = fixture.client.store().snapshot();
+    let mut config = snapshot.environments[&fixture.parent.key.environment]
+        .config
+        .as_deref()
+        .expect("config")
+        .clone();
+    config.environment.capabilities.thread_stop = Some(true);
+    fixture.client.store().set_config(
+        &fixture.parent.key.environment,
+        fixture.parent.binding.generation(),
+        config,
+    );
+    fixture.edit_shell(|shell| shell.threads[5].latest_run_id = Some(RunId("older-run".into())));
+    put_agent(&fixture, |_| {});
+    let stop = lineage_stop_for(&fixture).expect("app-owned stop");
+    let first = fixture.server.defer_reply(WRITE);
+    let result = spawn_stop(&mut fixture, stop);
+    assert_eq!(fixture.server.calls(WRITE).len(), 1);
+    fixture.edit_shell(|shell| {
+        shell.threads[5].latest_run_id = Some(RunId("later-queued-run".into()));
+        shell.threads[5].status = OrchestrationV2ShellThreadStatus::Queued;
+    });
+    first
+        .send(Ok(json!({"sequence": 10})))
+        .expect("accept parent stop");
+    assert!(matches!(
+        fixture.finish(result),
+        Err(ClientError::SessionChanged)
+    ));
+    assert_eq!(fixture.server.calls(WRITE).len(), 1);
+}
+
+#[test]
+fn prompt_revisions_distinguish_edits_from_attachment_changes() {
+    let mut fixture = Fixture::new();
+    let service = fixture.client.composer_drafts();
+    fixture.pool.run_until(service.load()).expect("drafts");
+    let id = service.thread_draft_key(&key("child"));
+    let before = service.view_key(&id);
+    let prompt_before = service.prompt_revision(&id);
+    service
+        .update(|document| {
+            crate::thread_views::composer::web_content::add_images(
+                document,
+                &id,
+                &[json!({"id":"image","type":"image","name":"image.png","mimeType":"image/png","sizeBytes":68,"previewUrl":""})],
+                false,
+            );
+            Ok(())
+        })
+        .expect("attachment edit");
+    let with_attachment = service.view_key(&id);
+    assert_ne!(with_attachment.revision, before.revision);
+    assert_eq!(service.prompt_revision(&id), prompt_before);
+    service
+        .set_prompt_key(&id, "temporary".into(), 9)
+        .expect("edit");
+    service
+        .set_prompt_key(&id, String::new(), 0)
+        .expect("clear");
+    let after_typing = service.prompt_revision(&id);
+    assert_eq!(after_typing, prompt_before + 2);
+    for prompt in ["external edit", ""] {
+        service
+            .update(|document| {
+                web_models::set_prompt(document, &id, prompt);
+                Ok(())
+            })
+            .expect("document edit");
+    }
+    assert_eq!(service.prompt_revision(&id), after_typing + 2);
 }

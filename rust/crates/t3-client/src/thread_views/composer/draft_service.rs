@@ -47,12 +47,17 @@ pub fn draft_key(key: &ThreadKey) -> String {
     format!("{}:{}", key.environment.0, key.thread.0)
 }
 
+struct ObservedDraft {
+    view: Rc<ComposerDraftView>,
+    prompt_revision: u64,
+}
+
 pub struct ComposerDraftService<P: Platform> {
     platform: Rc<P>,
     document: Rc<RefCell<Value>>,
     baseline: RefCell<SavedDraftDocument>,
     baseline_live: RefCell<Value>,
-    views: RefCell<BTreeMap<String, Rc<ComposerDraftView>>>,
+    views: RefCell<BTreeMap<String, ObservedDraft>>,
     revisions: RefCell<BTreeMap<String, u64>>,
     editor_targets: RefCell<BTreeMap<ThreadKey, String>>,
     loaded: Cell<bool>,
@@ -168,6 +173,7 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
     }
     pub(crate) fn attachment_changed(&self, key: &str) {
         *self.revisions.borrow_mut().entry(key.into()).or_default() += 1;
+        self.refresh_observed_draft(key);
         self.dirty.set(true);
         self.deadline
             .set(Some(self.platform.monotonic_ms().saturating_add(300)));
@@ -215,24 +221,56 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
         .unwrap_or_else(|| draft_key(key))
     }
     pub fn view_key(&self, id: &str) -> Rc<ComposerDraftView> {
+        self.observe_draft(id).0
+    }
+
+    /// Text and cursor edits have their own revision for recovering a provably unsent prompt.
+    pub fn prompt_revision(&self, id: &str) -> u64 {
+        self.observe_draft(id).1
+    }
+
+    fn observe_draft(&self, id: &str) -> (Rc<ComposerDraftView>, u64) {
         let document = self.document.borrow();
         let draft = &document["draftsByThreadKey"][id];
+        let prompt = draft["prompt"].as_str().unwrap_or_default();
+        let cursor = draft["cursor"].as_u64().unwrap_or(0) as usize;
+        let mut views = self.views.borrow_mut();
+        let prior = views.get(id);
+        let prompt_revision = prior.map_or(0, |prior| {
+            prior.prompt_revision
+                + u64::from(prior.view.prompt.as_ref() != prompt || prior.view.cursor != cursor)
+        });
         let next = ComposerDraftView {
             draft_key: id.into(),
             revision: *self.revisions.borrow().get(id).unwrap_or(&0),
-            prompt: draft["prompt"].as_str().unwrap_or_default().into(),
-            cursor: draft["cursor"].as_u64().unwrap_or(0) as usize,
+            prompt: prior
+                .filter(|prior| prior.view.prompt.as_ref() == prompt)
+                .map_or_else(|| prompt.into(), |prior| prior.view.prompt.clone()),
+            cursor,
             loaded: self.loaded.get(),
             writable: self.loaded.get() && self.error.borrow().is_none(),
             error: self.error.borrow().clone(),
         };
-        let mut views = self.views.borrow_mut();
-        if let Some(prior) = views.get(id).filter(|prior| ***prior == next) {
-            return prior.clone();
+        if let Some(prior) = prior.filter(|prior| *prior.view == next) {
+            return (prior.view.clone(), prompt_revision);
         }
-        let next = Rc::new(next);
-        views.insert(id.into(), next.clone());
-        next
+        let view = Rc::new(next);
+        views.insert(
+            id.into(),
+            ObservedDraft {
+                view: view.clone(),
+                prompt_revision,
+            },
+        );
+        (view, prompt_revision)
+    }
+
+    // A draft's general revision also includes upload and mode changes. Observe each text
+    // change even when its editor is unmounted, including an edit that returns to empty.
+    fn refresh_observed_draft(&self, id: &str) {
+        if self.views.borrow().contains_key(id) {
+            self.view_key(id);
+        }
     }
 
     pub fn update(
@@ -273,16 +311,21 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
                 );
             }
         }
+        let mut changed = Vec::new();
         for key in keys {
             if ["draftsByThreadKey", "draftThreadsByThreadKey"]
                 .iter()
                 .any(|field| before[*field].get(&key) != next[*field].get(&key))
             {
-                *self.revisions.borrow_mut().entry(key).or_default() += 1;
+                *self.revisions.borrow_mut().entry(key.clone()).or_default() += 1;
+                changed.push(key);
             }
         }
         drop(before);
         *self.document.borrow_mut() = next;
+        for key in changed {
+            self.refresh_observed_draft(&key);
+        }
     }
 
     pub fn set_prompt(

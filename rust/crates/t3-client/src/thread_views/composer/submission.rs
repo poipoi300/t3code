@@ -94,6 +94,24 @@ pub fn get_composer_prompt_length_validation_message(
     )
 }
 
+pub(crate) fn validate_provider_prompt(prompt: &str) -> Result<(), ClientError> {
+    if let Some(validation) = get_composer_prompt_length_validation_message(prompt)? {
+        return Err(ClientError::Rejected {
+            message: format!(
+                "Prompt is {} {} over the 120,000-character limit. Shorten or split it before sending.",
+                validation.excess,
+                if validation.excess == 1 {
+                    "character"
+                } else {
+                    "characters"
+                },
+            ),
+            detail: None,
+        });
+    }
+    Ok(())
+}
+
 pub fn get_composer_submission_validation_message(
     input: SubmissionInput<'_>,
 ) -> Result<Option<PromptLengthValidation>, ClientError> {
