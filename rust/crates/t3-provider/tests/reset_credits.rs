@@ -2084,6 +2084,10 @@ async fn r4_cancel_then_repress_race_never_spuriously_aborts_or_double_sends() {
         let res = tokio::time::timeout(Duration::from_secs(5), b2)
             .await
             .unwrap();
+        // A flight orphaned by B1's abort would POST after B2 returns. Give it time to, then
+        // join every redemption task, before counting. Shutdown alone would cancel it unsent.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        c.shutdown(Duration::from_secs(5)).await;
         match (&res, b.posts.load(Ordering::SeqCst)) {
             (Ok(_), 1) => ok += 1,
             (Err(E::Aborted), 0) => aborted += 1,

@@ -26,10 +26,19 @@ fn banner_reset_credits_oracle_matches_current_typescript() {
         );
         assert!(
             output.stdout.as_slice() == expected,
-            "reset-credit oracle differs from TypeScript. Regenerate with `{runtime} {} rust/crates/t3-client/tests/banner_reset_credits_oracle.ts`",
-            flags.join(" "),
+            "reset-credit oracle differs from TypeScript. Regenerate with `{}`",
+            [runtime]
+                .into_iter()
+                .chain(flags.iter().copied())
+                .chain(["rust/crates/t3-client/tests/banner_reset_credits_oracle.ts"])
+                .collect::<Vec<_>>()
+                .join(" "),
         );
         return;
     }
-    eprintln!("Skipping reset-credit oracle freshness check: neither node nor bun is installed");
+    // libtest hides eprintln! output, so a skip would pass silently: fail unless asked to skip.
+    assert!(
+        std::env::var_os("T3_SKIP_TS_ORACLE").is_some(),
+        "the reset-credit oracle freshness check needs node or bun (set T3_SKIP_TS_ORACLE=1 to skip it)"
+    );
 }
