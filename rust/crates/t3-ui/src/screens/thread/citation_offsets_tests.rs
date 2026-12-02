@@ -1765,6 +1765,28 @@ fn citation_select_all_projects_a_descriptive_file_link_and_its_chip() {
 }
 
 #[test]
+fn citation_select_all_ending_in_a_no_break_space_paints_its_own_cell() {
+    // Round 8, R33: the first paragraph ends in a no-break space that JavaScript collapses with the
+    // blank line after it; the saved quote used to resolve across the seam, paint nothing and warn.
+    let (mut app, driver) = start("Lead words here&nbsp;\n\nWitness".into());
+    wait_for_witness(&mut app, "Witness");
+    let cells = read_cells(app.screen());
+    let (id, texts) = &cells[0];
+    let baseline = baseline_of(&cells);
+    let mut model = SelectionModel::default();
+    model.select_range(texts, TextPosition::new(0, 0), TextPosition::new(0, 16));
+    send_selection_to(&mut app, *id, &mounted_event(&model, texts));
+    app.press(CITE).unwrap();
+    let saved = driver.lock().unwrap().captured.take().unwrap();
+    assert_eq!(saved.text, "Lead words here\u{a0}");
+    assert_eq!(
+        frames_until_painted(&mut app, &baseline),
+        Some(vec![(0, 0, (0..16).collect())])
+    );
+    assert_eq!(changed_quote_count(&app), 0);
+}
+
+#[test]
 fn citation_uses_the_same_nested_table_budget_as_the_mounted_cell() {
     use crate::screens::thread::markdown::rich::MAX_UI_TABLE_COLUMNS;
 

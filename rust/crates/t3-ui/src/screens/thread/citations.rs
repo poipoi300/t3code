@@ -249,7 +249,11 @@ impl CitationDocument {
     }
 
     pub fn resolve(&self, citation: &Rc<AssistantCitation>) -> Option<CitationTarget> {
-        let range = resolve_assistant_text(&self.text, citation)?;
+        let range = selected_whitespace(
+            &self.text,
+            resolve_assistant_text(&self.text, citation)?,
+            &citation.text,
+        );
         let cell = self
             .blocks
             .iter()
@@ -265,6 +269,50 @@ impl CitationDocument {
             mark,
         })
     }
+}
+
+/// `range`, the quote's place in `text` as `resolve_assistant_text` finds it, with the whitespace at
+/// its two ends cut down to what the quote itself holds.
+///
+/// The quote is matched with every run of whitespace collapsed to one space, so a quote that begins
+/// or ends in whitespace matches the whole run in `text`: a selection that ends with a no-break
+/// space at the end of a cell takes in the line feed after it and the next cell's start, which no
+/// single cell holds, and one that begins at the last of three spaces paints all three. A selection
+/// that ends in whitespace holds the first of the run's characters (what follows is the next
+/// character the quote has), and one that begins with whitespace holds the last of them.
+fn selected_whitespace(text: &str, range: Range<usize>, quote: &str) -> Range<usize> {
+    // What `\s` and `trim` mean in JavaScript, as `resolve_assistant_text` collapses.
+    let is_js_whitespace =
+        |ch: char| t3_contracts::wire::trim_js(ch.encode_utf8(&mut [0; 4])).is_empty();
+    let count = |chars: &mut dyn Iterator<Item = char>| {
+        chars.take_while(|ch| is_js_whitespace(*ch)).count()
+    };
+    let leading = count(&mut quote.chars());
+    let trailing = count(&mut quote.chars().rev());
+    let found = &text[range.clone()];
+    let mut start = range.start;
+    let run = found.len() - found.trim_start_matches(is_js_whitespace).len();
+    if leading > 0 && run > 0 {
+        // The last `leading` characters of the run.
+        let kept = found[..run]
+            .char_indices()
+            .rev()
+            .nth(leading - 1)
+            .map_or(0, |(at, _)| at);
+        start += kept;
+    }
+    let mut end = range.end;
+    let run = found.len() - found.trim_end_matches(is_js_whitespace).len();
+    if trailing > 0 && run > 0 {
+        // The first `trailing` characters of the run.
+        let run_start = found.len() - run;
+        let kept = found[run_start..]
+            .char_indices()
+            .nth(trailing)
+            .map_or(run, |(at, _)| at);
+        end = range.start + run_start + kept;
+    }
+    if start < end { start..end } else { range }
 }
 
 pub(super) fn selection_toolbar(
@@ -435,6 +483,103 @@ mod tests {
                     })
                 })
             }))
+    }
+
+    fn cells(texts: &[&str]) -> CitationDocument {
+        let mut document = CitationDocument::default();
+        for (index, text) in texts.iter().enumerate() {
+            document.add(
+                BlockId {
+                    message_id: "message".into(),
+                    index,
+                },
+                text,
+                true,
+            );
+        }
+        document
+    }
+
+    /// The citation of `document.text[bytes]`, as `capture` saves it.
+    fn citation(document: &CitationDocument, bytes: Range<usize>) -> Rc<AssistantCitation> {
+        let from = utf16_len(&document.text[..bytes.start]);
+        let to = from + utf16_len(&document.text[bytes]);
+        let selector = create_assistant_text_selector(&document.text, from, to).unwrap();
+        Rc::new(AssistantCitation {
+            version: 1,
+            environment_id: EnvironmentId("env".into()),
+            thread_id: ThreadId("thread".into()),
+            message_id: MessageId("message".into()),
+            text: selector.text,
+            comment: None,
+            start: selector.start as u64,
+            end: selector.end as u64,
+            prefix: selector.prefix,
+            suffix: selector.suffix,
+        })
+    }
+
+    /// The cell and the part of it that `bytes` of the message's text is painted as.
+    fn painted(document: &CitationDocument, bytes: Range<usize>) -> Option<(usize, Range<usize>)> {
+        let target = document.resolve(&citation(document, bytes))?;
+        let mark = target.mark?;
+        Some((mark.block.index, mark.range))
+    }
+
+    #[test]
+    fn a_quote_ending_in_whitespace_before_another_cell_is_painted_in_its_own() {
+        // Lane 13 round 8, R33: the selection ends in a no-break space at the end of a cell, which
+        // JavaScript collapses with the line feed after it, so the quote matched across the cells'
+        // seam and no cell held it: the jump warned that the quote had changed and painted nothing.
+        let document = cells(&["Lead words here\u{a0}", "Witness"]);
+        let first = 0.."Lead words here\u{a0}".len();
+        assert_eq!(painted(&document, first.clone()), Some((0, first)));
+        // The next cell's own start is not taken either, with the quote that ends in a space inside
+        // it (a run of two collapses to one, and the quote holds the first).
+        let document = cells(&["Lead", "Witness  ", "Tail"]);
+        let start = "Lead\n".len();
+        assert_eq!(
+            painted(&document, start..start + "Witness ".len()),
+            Some((1, 0.."Witness ".len()))
+        );
+    }
+
+    #[test]
+    fn a_quote_starting_in_whitespace_after_another_cell_is_painted_in_its_own() {
+        // The same at the other end: the line feed that joins the cells and the no-break space that
+        // starts the cell are one run.
+        let document = cells(&["Lead", "\u{a0}Witness"]);
+        let second = "Lead\n".len()..document.text.len();
+        assert_eq!(
+            painted(&document, second),
+            Some((1, 0.."\u{a0}Witness".len()))
+        );
+    }
+
+    #[test]
+    fn a_quote_starting_in_whitespace_paints_only_what_it_holds_of_the_run() {
+        // R34: a selection that begins at the last of three spaces painted all three, and one that
+        // ends at the first of two painted both.
+        let document = cells(&["n001   a/n002   tail"]);
+        let at = "n001  ".len();
+        assert_eq!(
+            painted(&document, at..at + " a/n002".len()),
+            Some((0, at..at + " a/n002".len()))
+        );
+        let at = "n001   a/n002".len();
+        assert_eq!(
+            painted(&document, "n001   ".len()..at + 1),
+            Some((0, "n001   ".len()..at + 1))
+        );
+        // Whole runs, and quotes with none at their ends, are painted as they were.
+        for (text, bytes) in [("a  b  c", 0..7), ("a  b  c", 3..4), ("a b c", 0..5)] {
+            let document = cells(&[text]);
+            assert_eq!(
+                painted(&document, bytes.clone()),
+                Some((0, bytes)),
+                "{text:?}"
+            );
+        }
     }
 
     #[test]
