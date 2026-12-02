@@ -15,7 +15,10 @@ use t3_contracts::{
     guest_stream::GuestStreamEvent,
     orchestration_v2::*,
 };
-use t3_host::guest::{GuestContent, GuestShareContent, guest_share_view, guest_thread_model};
+use t3_host::guest::{
+    GuestContent, GuestShareContent, GuestUpload, GuestUploadStore, RenderAttachment,
+    guest_share_view, guest_thread_model,
+};
 use t3_orchestration::{
     api::{ProjectionReader, SnapshotWindow},
     composition::OrchestrationRuntime,
@@ -34,6 +37,10 @@ pub(crate) struct GuestAdapter {
     pub content: GuestShareContent,
     runtime: Arc<OrchestrationRuntime>,
     attachments: Option<PathBuf>,
+    /// Where a guest's files are kept for the one request that brings them.
+    staging: Option<PathBuf>,
+    /// Where a message's files are stored once it passes the checks.
+    uploads: Arc<dyn GuestUploadStore>,
 }
 
 struct Threads {
@@ -86,12 +93,36 @@ impl GuestAdapter {
                 attachments: attachments.clone(),
             }),
         );
+        let staging = attachments
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .map(|state| state.join(crate::http::GUEST_STAGING_DIRECTORY));
         Self {
             sharing,
             content,
             runtime,
+            uploads: upload_store(attachments.as_deref(), staging.as_deref()),
             attachments,
+            staging,
         }
+    }
+
+    /// Where the files of one request are staged; none where the server keeps no attachments.
+    pub fn staging_root(&self) -> Option<PathBuf> {
+        self.staging.clone()
+    }
+
+    /// A guest's message with its staged files: checked again against the share, then stored and
+    /// queued for the owner.
+    pub async fn submit(
+        &self,
+        session: &t3_cloud::Secret,
+        request: GuestSubmitRequest,
+        uploads: &[GuestUpload],
+    ) -> Result<()> {
+        self.content
+            .submit(session, request, uploads, self.uploads.as_ref())
+            .await
     }
 
     /// The attachment's file, opened once under the attachments directory: a linked or
@@ -160,6 +191,66 @@ struct Content {
 
 #[async_trait]
 impl GuestContent for Content {
+    async fn submit(&self, command: InternalCommandThreadGuestMessageSubmit) -> Result<()> {
+        self.runtime
+            .dispatch_command(OrchestrationV2ServerCommand::Internal(Box::new(
+                OrchestrationV2InternalCommand::ThreadGuestMessageSubmit(Box::new(command)),
+            )))
+            .await
+            .map(|_| ())
+            .map_err(rejected)
+    }
+
+    async fn item(
+        &self,
+        thread: &ThreadId,
+        item: &t3_contracts::base_schemas::TurnItemId,
+    ) -> Result<Option<OrchestrationV2TurnItem>> {
+        self.runtime
+            .projections
+            .turn_item(thread.clone(), item.clone())
+            .await
+            .map_err(unavailable)
+    }
+
+    #[cfg(feature = "workspace")]
+    fn render_attachment(
+        &self,
+        thread: &ThreadId,
+        item: &OrchestrationV2TurnItem,
+    ) -> Result<Option<(RenderAttachment, PathBuf)>> {
+        use t3_workspace::attachments::{parse_id, resolve_by_id, safe_thread_segment};
+        let Some(base) = self.attachments.as_deref() else {
+            return Ok(None);
+        };
+        let value = t3_contracts::stored::to_value(item).map_err(|_| unavailable_error())?;
+        let Some(reference) = t3_shared::tool_output::html_render_from_tool_item(&value)
+            .map_err(|_| unavailable_error())?
+        else {
+            return Ok(None);
+        };
+        let (Some(id), Some(title)) = (
+            reference["attachmentId"].as_str(),
+            reference["title"].as_str(),
+        ) else {
+            return Ok(None);
+        };
+        // Only this thread's own pages: a fork's earlier pages stay in the thread they came from.
+        let own = safe_thread_segment(&thread.0)
+            .zip(parse_id(id))
+            .is_some_and(|(segment, parsed)| parsed.thread_segment == segment);
+        let Some(path) = own.then(|| resolve_by_id(base, id)).flatten() else {
+            return Ok(None);
+        };
+        Ok(Some((
+            RenderAttachment {
+                attachment_id: id.to_owned(),
+                title: title.to_owned(),
+            },
+            path,
+        )))
+    }
+
     async fn thread(&self, thread: &ThreadId) -> Result<OrchestrationV2AppThread> {
         self.runtime
             .projections
@@ -251,6 +342,10 @@ impl GuestContent for Content {
 }
 
 fn unavailable(_: t3_orchestration::error::Error) -> Error {
+    unavailable_error()
+}
+
+fn unavailable_error() -> Error {
     Error::Guest(GuestFailure::Unavailable)
 }
 
@@ -467,6 +562,140 @@ impl GuestThreads for Threads {
             }
         }))
     }
+}
+
+/// Stores a checked upload as the thread's attachment, through the attachments directory's own
+/// no-follow, create-exclusive writer.
+#[cfg(feature = "workspace")]
+mod stored {
+    use super::*;
+    use std::io::{Read, Write};
+    use t3_cloud::guest::AttachmentDraft;
+    use t3_workspace::{
+        attachment_delivery::AttachmentDelivery,
+        attachments::{create_id, file_extension},
+        contained_files::ContainedFiles,
+    };
+
+    pub(super) struct UploadStore {
+        attachments: PathBuf,
+        staging: PathBuf,
+        delivery: Arc<AttachmentDelivery>,
+    }
+
+    impl UploadStore {
+        pub fn new(attachments: PathBuf, staging: PathBuf) -> Self {
+            Self {
+                delivery: Arc::new(AttachmentDelivery::new(attachments.clone())),
+                attachments,
+                staging,
+            }
+        }
+
+        fn path(&self, attachment: &ChatAttachment) -> Option<PathBuf> {
+            attachment_path(&self.attachments, attachment)
+        }
+    }
+
+    fn refused() -> Error {
+        Error::Guest(GuestFailure::Rejected)
+    }
+
+    #[async_trait]
+    impl GuestUploadStore for UploadStore {
+        async fn store(
+            &self,
+            thread: &ThreadId,
+            draft: &AttachmentDraft,
+            source: &std::path::Path,
+        ) -> Result<ChatAttachment> {
+            let (attachments, staging, delivery) = (
+                self.attachments.clone(),
+                self.staging.clone(),
+                self.delivery.clone(),
+            );
+            let (thread, draft, source) = (thread.clone(), draft.clone(), source.to_owned());
+            tokio::task::spawn_blocking(move || {
+                // The staged file again, as the file itself: a regular file of its own under the
+                // staging directory, of the size that was checked.
+                let files = ContainedFiles::new(staging);
+                let opened = files
+                    .realpath(&source)
+                    .and_then(|path| files.open(&path))
+                    .map_err(|_| refused())?;
+                let stat = super::super::attachments::checked_stat(&files, &source, &opened)
+                    .map_err(|_| refused())?;
+                if stat.size != draft.size {
+                    return Err(refused());
+                }
+                let extension = (!draft.image).then(|| file_extension(&draft.name));
+                let id = create_id(&thread.0, extension.as_deref()).ok_or_else(refused)?;
+                let attachment: ChatAttachment = serde_json::from_value(serde_json::json!({
+                    "type": if draft.image { "image" } else { "file" },
+                    "id": id,
+                    "name": draft.name,
+                    "mimeType": draft.mime_type,
+                    "sizeBytes": draft.size,
+                }))
+                .map_err(|_| refused())?;
+                let destination = attachment_path(&attachments, &attachment).ok_or_else(refused)?;
+                std::fs::create_dir_all(&attachments).map_err(|_| refused())?;
+                let mut source = opened.into_file().take(draft.size);
+                delivery
+                    .write_claim(&destination, |file| {
+                        let copied = std::io::copy(&mut source, file)?;
+                        file.flush()?;
+                        if copied == draft.size {
+                            Ok(())
+                        } else {
+                            Err(std::io::Error::other("the staged file changed"))
+                        }
+                    })
+                    .map_err(|_| refused())?;
+                Ok(attachment)
+            })
+            .await
+            .map_err(|_| refused())?
+        }
+
+        fn remove(&self, attachment: &ChatAttachment) {
+            if let Some(path) = self.path(attachment) {
+                self.delivery.remove_claim(&path);
+            }
+        }
+    }
+}
+
+/// The store of a server that keeps attachments; elsewhere a message cannot carry files.
+fn upload_store(
+    attachments: Option<&std::path::Path>,
+    staging: Option<&std::path::Path>,
+) -> Arc<dyn GuestUploadStore> {
+    #[cfg(feature = "workspace")]
+    if let (Some(attachments), Some(staging)) = (attachments, staging) {
+        return Arc::new(stored::UploadStore::new(
+            attachments.to_owned(),
+            staging.to_owned(),
+        ));
+    }
+    let _ = (attachments, staging);
+    Arc::new(NoUploads)
+}
+
+struct NoUploads;
+
+#[async_trait]
+impl GuestUploadStore for NoUploads {
+    async fn store(
+        &self,
+        _: &ThreadId,
+        _: &t3_cloud::guest::AttachmentDraft,
+        _: &std::path::Path,
+    ) -> Result<ChatAttachment> {
+        Err(Error::Guest(GuestFailure::Rejected))
+    }
+
+    fn remove(&self, _: &ChatAttachment) {}
 }
 
 #[cfg(test)]

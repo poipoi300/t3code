@@ -14,6 +14,9 @@ mod cors;
 mod error;
 #[cfg(all(feature = "cloud", feature = "orchestration"))]
 mod guest;
+/// Where a guest's files wait while one request is checked, beside the attachments directory.
+#[cfg(all(feature = "cloud", feature = "orchestration"))]
+pub(crate) use guest::STAGING_DIRECTORY as GUEST_STAGING_DIRECTORY;
 #[cfg(feature = "mcp")]
 mod mcp;
 #[cfg(feature = "local-services")]

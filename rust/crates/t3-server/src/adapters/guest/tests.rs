@@ -2,6 +2,8 @@
 #![allow(clippy::unwrap_used)]
 
 mod media;
+mod render;
+mod uploads;
 
 use super::*;
 use crate::adapters::config::{ConfigInputs, LocalServices, ServerFlags};

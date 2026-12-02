@@ -24,16 +24,20 @@ use t3_contracts::{
 #[cfg(feature = "workspace")]
 use t3_contracts::{
     chat_attachment::{ChatAttachment, PROVIDER_SEND_TURN_SUPPORTED_IMAGE_MIME_TYPES},
-    guest_share::{GUEST_ATTACHMENT_ROUTE, GUEST_MEDIA_ROUTE},
+    guest_share::{GUEST_ATTACHMENT_ROUTE, GUEST_MEDIA_ROUTE, GUEST_RENDER_ROUTE},
 };
 
 use crate::{adapters::guest::GuestAdapter, services::ServiceRegistry};
+
+mod upload;
+pub(crate) use upload::STAGING_DIRECTORY;
 
 pub fn routes(router: Router<Arc<ServiceRegistry>>) -> Router<Arc<ServiceRegistry>> {
     #[cfg(feature = "workspace")]
     let router = router
         .route(GUEST_ATTACHMENT_ROUTE, get(attachment))
-        .route(GUEST_MEDIA_ROUTE, get(media));
+        .route(GUEST_MEDIA_ROUTE, get(media))
+        .route(GUEST_RENDER_ROUTE, get(render));
     router
         .route("/api/guest/redeem", post(redeem))
         .route("/api/guest/session", get(session))
@@ -273,10 +277,15 @@ async fn submit(State(services): State<Arc<ServiceRegistry>>, request: Request) 
     let Some(share) = credential.as_ref().ok().map(|(share, _)| share.clone()) else {
         return error_response(denied(GuestFailure::Invalid));
     };
+    // The session is checked before the body is read, so only a guest can make the server parse
+    // and store up to 10 MB.
     let (adapter, token, _) = match authorize(&services, credential).await {
         Ok(value) => value,
         Err(error) => return error_response(error),
     };
+    if upload::is_multipart(request.headers()) {
+        return submit_form(&services, adapter, token, share, request).await;
+    }
     let Ok(bytes) = body::to_bytes(request.into_body(), 64 * 1024).await else {
         return bad_request();
     };
@@ -298,6 +307,62 @@ async fn submit(State(services): State<Arc<ServiceRegistry>>, request: Request) 
     match adapter.sharing.submit(&token, submission).await {
         Ok(()) => uncached(StatusCode::NO_CONTENT.into_response()),
         Err(error) => error_response(error),
+    }
+}
+
+/// A message as multipart form data: text and up to four `file` parts. The work runs to its end
+/// in a task of its own, so a guest who hangs up leaves the staged files removed or the message
+/// whole, never half stored.
+async fn submit_form(
+    services: &ServiceRegistry,
+    adapter: Arc<GuestAdapter>,
+    token: Secret,
+    share: GuestShareId,
+    request: Request,
+) -> Response {
+    let headers = request.headers();
+    let Some(boundary) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(upload::boundary)
+    else {
+        return error_response(denied(GuestFailure::Rejected));
+    };
+    // A declared length over the cap is refused before reading; a chunked body hits the reader's.
+    if upload::declared_length(headers).is_some_and(|length| length > upload::MAX_BODY_BYTES) {
+        return error_response(denied(GuestFailure::TooLarge));
+    }
+    if services.lifecycle.admit_command().is_err() {
+        return error_response(denied(GuestFailure::Rejected));
+    }
+    let Some(staging) = adapter.staging_root() else {
+        return error_response(denied(GuestFailure::Rejected));
+    };
+    let body = request.into_body();
+    let work = tokio::spawn(async move {
+        let message = upload::read(body, boundary, &staging)
+            .await
+            .map_err(upload::Refused::into_error)?;
+        let text = t3_contracts::wire::trim_js(&message.text);
+        if message.share != share.0
+            || text.encode_utf16().count() > t3_contracts::guest_share::GUEST_MESSAGE_MAX_LENGTH
+        {
+            return Err(None);
+        }
+        let request = GuestSubmitRequest {
+            share_id: share,
+            text: t3_contracts::base_schemas::TrimmedString(text.to_owned()),
+        };
+        adapter
+            .submit(&token, request, &message.uploads)
+            .await
+            .map_err(Some)
+    });
+    match work.await {
+        Ok(Ok(())) => uncached(StatusCode::NO_CONTENT.into_response()),
+        Ok(Err(None)) => bad_request(),
+        Ok(Err(Some(error))) => error_response(error),
+        Err(_) => error_response(denied(GuestFailure::Rejected)),
     }
 }
 
@@ -366,7 +431,7 @@ async fn attachment(State(services): State<Arc<ServiceRegistry>>, request: Reque
         ChatAttachment::Unknown(_) => return error_response(denied(GuestFailure::Unavailable)),
     };
     match image {
-        Some(mime) => file_response(file, size, mime, None),
+        Some(mime) => file_response(file, size, mime, None, FILE_POLICY),
         None => file_response(
             file,
             size,
@@ -374,6 +439,7 @@ async fn attachment(State(services): State<Arc<ServiceRegistry>>, request: Reque
             Some(crate::handlers::workspace_terminal::download_disposition(
                 Some(name),
             )),
+            FILE_POLICY,
         ),
     }
 }
@@ -393,20 +459,53 @@ async fn media(State(services): State<Arc<ServiceRegistry>>, request: Request) -
         .media(&token, std::path::Path::new(&path))
         .await
     {
-        Ok(media) => file_response(media.file, media.size, media.mime_type, None),
+        Ok(media) => file_response(media.file, media.size, media.mime_type, None, FILE_POLICY),
         Err(error) => error_response(error),
     }
 }
 
+/// What a shared file may do on this origin: nothing. It never runs as a page, whatever its bytes
+/// (`FILE_HEADERS` in `guest/http.ts`).
+#[cfg(feature = "workspace")]
+const FILE_POLICY: &str = "default-src 'none'; sandbox";
+
+/// What an agent's HTML page may do: run its scripts in an opaque origin with no cookies, storage
+/// or access to these routes. Forms, popups, downloads and nested frames stay off, as on the
+/// signed asset route (`sandbox allow-scripts; form-action 'none'; frame-src 'none'`); the
+/// TypeScript server also allows forms, popups and downloads. A deliberate, stricter difference.
+#[cfg(feature = "workspace")]
+const RENDER_POLICY: &str = "sandbox allow-scripts; form-action 'none'; frame-src 'none'";
+
+/// The HTML an agent published into the shared thread, for the guest page's sandboxed frame. The
+/// share is checked again on every load, so a closed, replaced or expired link stops it at once.
+#[cfg(feature = "workspace")]
+async fn render(State(services): State<Arc<ServiceRegistry>>, request: Request) -> Response {
+    let Some(item) = param(&request, "item").filter(|item| !item.is_empty()) else {
+        return bad_request();
+    };
+    let (adapter, token, _) = match authorize(&services, credential(&request)).await {
+        Ok(value) => value,
+        Err(error) => return error_response(error),
+    };
+    let page = match adapter.content.render(&token, &item).await {
+        Ok(page) => page,
+        Err(error) => return error_response(error),
+    };
+    let Some((file, size)) = adapter.open_attachment(&page.path) else {
+        return error_response(denied(GuestFailure::Unavailable));
+    };
+    file_response(file, size, "text/html; charset=utf-8", None, RENDER_POLICY)
+}
+
 /// The checked file, streamed from its open handle and no longer than it was when checked, with
-/// TypeScript's `FILE_HEADERS`: never cached, never sniffed, and sandboxed with no sources, so
-/// a file never runs as a page on this origin whatever its bytes.
+/// TypeScript's `FILE_HEADERS`: never cached, never sniffed, and sandboxed by `policy`.
 #[cfg(feature = "workspace")]
 fn file_response(
     file: std::fs::File,
     size: u64,
     content_type: &'static str,
     disposition: Option<String>,
+    policy: &'static str,
 ) -> Response {
     use tokio::io::AsyncReadExt;
     let failed = || uncached(StatusCode::INTERNAL_SERVER_ERROR.into_response());
@@ -428,7 +527,7 @@ fn file_response(
     );
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("default-src 'none'; sandbox"),
+        HeaderValue::from_static(policy),
     );
     for (name, value) in [
         (header::ETAG, Some(format!("W/\"{size:x}-{millis:x}\""))),

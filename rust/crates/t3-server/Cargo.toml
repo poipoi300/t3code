@@ -22,7 +22,7 @@ local-services = [
     "dep:t3-telemetry",
 ]
 orchestration = ["dep:t3-orchestration", "dep:t3-persistence", "t3-orchestration/git-backend", "t3-orchestration/acp-adapter", "dep:t3-git", "dep:async-trait"]
-workspace = ["dep:t3-git"]
+workspace = ["dep:t3-git", "dep:t3-shared"]
 git = ["dep:t3-git", "dep:t3-shared", "dep:async-trait"]
 forge = ["dep:t3-forge", "local-services", "git", "workspace", "dep:t3-process", "dep:async-trait"]
 terminal = ["dep:t3-terminal"]
@@ -81,6 +81,9 @@ axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "fs", "io-util", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt", "io"] }
 futures = "0.3"
+tempfile = "3"
+# Reads the guest's multipart message; axum uses the same parser for its `Multipart` extractor.
+multer = "3"
 clap = { version = "4.5", optional = true }
 qrcodegen = { version = "1.8", optional = true }
 if-addrs = { version = "0.14", optional = true }

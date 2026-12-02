@@ -5,12 +5,12 @@ use super::*;
 use std::path::PathBuf;
 use t3_orchestration::api::{CommitGuard, CommitRequest, Decision, EventCommitter};
 
-const PNG: &[u8] = b"\x89PNG\r\n\x1a\npixels";
-const NOW: &str = "2026-11-21T00:00:00.000Z";
-const SHARED: &str = "thread:shared";
-const PRIVATE: &str = "thread:private";
+pub(super) const PNG: &[u8] = b"\x89PNG\r\n\x1a\npixels";
+pub(super) const NOW: &str = "2026-11-21T00:00:00.000Z";
+pub(super) const SHARED: &str = "thread:shared";
+pub(super) const PRIVATE: &str = "thread:private";
 
-async fn commit(h: &Harness, events: Vec<Value>) {
+pub(super) async fn commit(h: &Harness, events: Vec<Value>) {
     h.runtime
         .events
         .commit(CommitRequest {
@@ -44,7 +44,7 @@ fn message(thread: &str, id: &str, attachments: Vec<Value>) -> Value {
             "creationSource":"web","createdAt":NOW,"updatedAt":NOW}})
 }
 
-fn turn_item(thread: &str, id: &str, ordinal: u64, fields: Value) -> Value {
+pub(super) fn turn_item(thread: &str, id: &str, ordinal: u64, fields: Value) -> Value {
     let mut payload = json!({"id":id,"threadId":thread,"runId":null,"nodeId":null,
         "providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,"parentItemId":null,
         "ordinal":ordinal,"status":"completed","title":null,"startedAt":null,"completedAt":null,
@@ -57,7 +57,7 @@ fn turn_item(thread: &str, id: &str, ordinal: u64, fields: Value) -> Value {
         "type":"turn-item.updated","payload":payload})
 }
 
-fn reply(thread: &str, id: &str, ordinal: u64, text: &str) -> Value {
+pub(super) fn reply(thread: &str, id: &str, ordinal: u64, text: &str) -> Value {
     turn_item(
         thread,
         id,
@@ -66,7 +66,7 @@ fn reply(thread: &str, id: &str, ordinal: u64, text: &str) -> Value {
     )
 }
 
-fn store(h: &Harness, file: &str, bytes: &[u8]) -> PathBuf {
+pub(super) fn store(h: &Harness, file: &str, bytes: &[u8]) -> PathBuf {
     std::fs::create_dir_all(&h.attachments).unwrap();
     let path = h.attachments.join(file);
     std::fs::write(&path, bytes).unwrap();
@@ -74,7 +74,7 @@ fn store(h: &Harness, file: &str, bytes: &[u8]) -> PathBuf {
 }
 
 /// A second share of the same server, on the private thread, with its joined guest.
-async fn other_share(h: &Harness) -> (String, String) {
+pub(super) async fn other_share(h: &Harness) -> (String, String) {
     let created = h
         .guest
         .sharing
