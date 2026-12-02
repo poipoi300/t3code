@@ -32,13 +32,18 @@ pub(super) fn image_paths(text: &str, streaming: bool) -> Vec<String> {
     }
     // A thread of its own: for the stack, and because `markdown-rs` panics on a few shapes. Such a
     // reply names no image, and the share's other replies still do.
+    in_reader_thread(|| shown_paths(text, streaming)).unwrap_or_default()
+}
+
+/// Runs `work` on a reader thread with [`PARSE_STACK_BYTES`] of stack; `None` if the thread cannot
+/// start or `work` panicked.
+fn in_reader_thread<R: Send>(work: impl FnOnce() -> R + Send) -> Option<R> {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(PARSE_STACK_BYTES)
-            .spawn_scoped(scope, || shown_paths(text, streaming))
+            .spawn_scoped(scope, work)
             .ok()
             .and_then(|reader| reader.join().ok())
-            .unwrap_or_default()
     })
 }
 
@@ -837,10 +842,15 @@ mod tests {
         }
     }
 
+    /// The CPU time of reading `reply`, on the reader thread that does it: `image_paths` only waits
+    /// on that thread, so its own caller's CPU time would be about nothing.
     fn parse_cost(reply: &str) -> std::time::Duration {
-        let t0 = thread_cpu_time();
-        let _ = image_paths(reply, false);
-        thread_cpu_time() - t0
+        in_reader_thread(|| {
+            let t0 = thread_cpu_time();
+            let _ = shown_paths(reply, false);
+            thread_cpu_time() - t0
+        })
+        .expect("the reader runs")
     }
 
     #[test]
@@ -865,6 +875,19 @@ mod tests {
                 "host image_paths was too slow on {name}: {cost:?}"
             );
         }
+    }
+
+    #[test]
+    fn parse_cost_counts_the_reader_thread() {
+        // `image_paths` reads on a thread of its own: the calling thread only waits, so its CPU time
+        // (70 µs for this reply) says nothing about the reading (about two seconds in a debug build
+        // before the reader was fixed, a few hundred milliseconds now).
+        let reply = format!("![ok](/work/ok.png)\n\n{}x <b>y</b>", "- ".repeat(10_000));
+        let cost = parse_cost(&reply);
+        assert!(
+            cost > std::time::Duration::from_millis(10),
+            "the cost of reading a 10,000-level list was only {cost:?}: the wrong thread was timed"
+        );
     }
 
     #[test]
