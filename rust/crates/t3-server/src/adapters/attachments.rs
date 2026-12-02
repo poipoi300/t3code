@@ -73,6 +73,134 @@ pub struct AttachmentOptions {
 pub use claims::*;
 
 #[cfg(all(feature = "workspace", feature = "orchestration"))]
+pub use cleanup::AttachmentCleanup;
+#[cfg(all(feature = "workspace", feature = "orchestration"))]
+mod cleanup {
+    use async_trait::async_trait;
+    use std::{path::PathBuf, sync::Arc};
+    use t3_contracts::base_schemas::ThreadId;
+    use t3_orchestration::{
+        api::{ResourceCleanup, ResourceKind},
+        error::{Error, Result},
+    };
+    use t3_workspace::attachment_delivery::AttachmentDelivery;
+
+    /// The runtime's `attachment.cleanup` effect: the files of waiting guest messages the owner
+    /// dismissed, or that went with a closed or replaced share or a deleted thread. Each id is
+    /// resolved inside the attachments directory and removed through the same scoped delivery
+    /// that stored it, with the text beside it. Without it a dismissed guest's files stay on
+    /// disk and the cap on waiting files resets with every dismissal. Every other resource
+    /// cleanup stays with its own owner and keeps the typed refusal.
+    pub struct AttachmentCleanup {
+        base: PathBuf,
+        delivery: Arc<AttachmentDelivery>,
+    }
+
+    impl AttachmentCleanup {
+        pub fn new(base: PathBuf, delivery: Arc<AttachmentDelivery>) -> Self {
+            Self { base, delivery }
+        }
+
+        fn remove(&self, ids: &[String]) {
+            for id in ids {
+                let Some(path) = t3_workspace::attachments::resolve_by_id(&self.base, id) else {
+                    continue;
+                };
+                let mut sidecar = path.clone().into_os_string();
+                sidecar.push(".txt");
+                self.delivery.remove_claim(&path);
+                self.delivery.remove_claim(&PathBuf::from(sidecar));
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ResourceCleanup for AttachmentCleanup {
+        async fn cleanup(&self, _thread_id: ThreadId, kind: ResourceKind) -> Result<()> {
+            match kind {
+                ResourceKind::Attachments(ids) => {
+                    self.remove(&ids);
+                    Ok(())
+                }
+                _ => Err(Error::Unsupported("ResourceCleanup.cleanup")),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used)]
+    mod tests {
+        use super::*;
+
+        const ID: &str = "thread-shared-6d59fb6d-cd1a-4456-8df0-1c258d382ab4-txt";
+
+        fn cleanup(base: &std::path::Path) -> AttachmentCleanup {
+            AttachmentCleanup::new(base.into(), Arc::new(AttachmentDelivery::new(base.into())))
+        }
+        async fn release(cleanup: &AttachmentCleanup, ids: &[&str]) {
+            let ids = ids.iter().map(|id| (*id).to_owned()).collect();
+            cleanup
+                .cleanup(ThreadId("t".into()), ResourceKind::Attachments(ids))
+                .await
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_released_id_removes_its_file_and_the_text_beside_it_and_nothing_else() {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().join("attachments");
+            std::fs::create_dir(&base).unwrap();
+            let file = base.join(format!("{ID}.txt"));
+            let other = base.join("thread-shared-11111111-1111-4111-8111-111111111111-txt.txt");
+            let outside = dir.path().join("outside.txt");
+            for path in [&file, &other, &outside] {
+                std::fs::write(path, b"x").unwrap();
+            }
+            std::fs::write(base.join(format!("{ID}.txt.txt")), b"text").unwrap();
+            // Ids that are not ids, ones for files that are not there, and one that points out.
+            std::os::unix::fs::symlink(
+                &outside,
+                base.join("thread-shared-22222222-2222-4222-8222-222222222222-txt.txt"),
+            )
+            .unwrap();
+            release(
+                &cleanup(&base),
+                &[
+                    ID,
+                    "../outside",
+                    "../../etc/passwd",
+                    "",
+                    "thread-shared-33333333-3333-4333-8333-333333333333-txt",
+                    "thread-shared-22222222-2222-4222-8222-222222222222-txt",
+                ],
+            )
+            .await;
+            assert!(!file.exists(), "the released file");
+            assert!(!base.join(format!("{ID}.txt.txt")).exists(), "its text");
+            assert!(other.exists(), "a file that was not released");
+            assert!(outside.exists(), "a file outside the attachments");
+        }
+
+        #[tokio::test]
+        async fn every_other_kind_of_cleanup_keeps_its_typed_refusal() {
+            let dir = tempfile::tempdir().unwrap();
+            for kind in [
+                ResourceKind::ScheduledTasks,
+                ResourceKind::Terminals,
+                ResourceKind::Devices,
+                ResourceKind::Previews,
+            ] {
+                assert!(matches!(
+                    cleanup(dir.path())
+                        .cleanup(ThreadId("t".into()), kind)
+                        .await,
+                    Err(Error::Unsupported(_))
+                ));
+            }
+        }
+    }
+}
+#[cfg(all(feature = "workspace", feature = "orchestration"))]
 mod claims {
     use super::{AttachmentOptions, Now, Principal};
     use async_trait::async_trait;

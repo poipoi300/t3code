@@ -7,6 +7,7 @@
 
 use std::{io, path::Path};
 
+use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
 use t3_cloud::guest::GuestFailure;
 use t3_contracts::guest_share::{
     GUEST_MESSAGE_MAX_ATTACHMENT_BYTES, GUEST_MESSAGE_MAX_ATTACHMENTS,
@@ -23,6 +24,12 @@ const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(60 * 60)
 const MAX_PARTS: usize = GUEST_MESSAGE_MAX_ATTACHMENTS + 4;
 const MAX_FILE_BYTES: u64 = GUEST_MESSAGE_MAX_ATTACHMENT_BYTES;
 /// The most a message can take on the wire, parts and boundaries included.
+///
+/// A declared `Content-Length` over this is refused before a byte is read. A body with no length
+/// is refused as it streams, when the reader passes this many bytes before the closing
+/// `--boundary--` has been read: the closing line's own final CRLF is an epilogue, which the
+/// reader never waits for, so a chunked body can end up to two bytes longer than a declared one and
+/// still be taken. The difference is the epilogue and never a byte of a part.
 pub(crate) const MAX_BODY_BYTES: u64 = GUEST_MESSAGE_MAX_ATTACHMENT_BYTES + 64 * 1024;
 /// The header block of one part (`constMaxSize` in the parser's `headers.ts`).
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -89,7 +96,24 @@ fn failed(_: io::Error) -> Refused {
     Refused::Guest(GuestFailure::Rejected)
 }
 
+/// One header of a part as text: what its bytes say, read as UTF-8 (a browser writes a file name
+/// as it is).
+///
+/// `multer` keeps one value per header name, the last, so a part that repeats `Content-Disposition`
+/// or `Content-Type` is read by its last one. The TypeScript parser gets a list and refuses a
+/// disposition that is one. The difference lets a guest choose which of two headers counts, which
+/// is what the guest could do with one; nothing is checked against the one that lost.
+fn header_text(headers: &axum::http::HeaderMap, name: &axum::http::HeaderName) -> Option<String> {
+    headers
+        .get(name)
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+}
+
 /// A part's headers cannot be longer than the parser of the owner's own server takes.
+///
+/// The sum is of the headers the map holds: a name repeated in one part keeps its last value, so a
+/// part can arrive with more raw header bytes than this counts (at most `multer`'s 32 headers of
+/// 16 KiB each, inside the body cap, and none of it is kept or logged).
 fn headers_fit(headers: &axum::http::HeaderMap) -> bool {
     headers
         .iter()
@@ -107,9 +131,14 @@ pub(super) async fn read(
     let directory = root.to_owned();
     let staging = tokio::task::spawn_blocking(move || {
         prepare_root(&directory)?;
-        tempfile::Builder::new()
-            .prefix(PREFIX)
-            .tempdir_in(&directory)
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(PREFIX);
+        // `tempfile` already makes its directories 0700; say so, so no umask or default can widen it.
+        #[cfg(unix)]
+        builder.permissions(
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        );
+        builder.tempdir_in(&directory)
     })
     .await
     .map_err(|error| failed(io::Error::other(error)))?
@@ -128,20 +157,40 @@ pub(super) async fn read(
         if seen > MAX_PARTS {
             return Err(Refused::Guest(GuestFailure::TooManyFiles));
         }
-        // A part with no name is a form no browser sends.
-        let Some(name) = part.name().map(str::to_owned) else {
-            return Err(Refused::Guest(GuestFailure::Rejected));
+        // Name, file name and type are read as the TypeScript server's parser reads them, not as
+        // `multer` does: it takes `filename*`, which `multer` does not, and refuses a quoted
+        // string that never closes. A part with no usable disposition or no name is a form no
+        // browser sends.
+        let disposition = match header_text(part.headers(), &CONTENT_DISPOSITION) {
+            None => t3_cloud::guest::Disposition {
+                kind: String::new(),
+                name: None,
+                filename: None,
+            },
+            Some(text) => match t3_cloud::guest::parse_disposition(&text) {
+                Some(disposition) => disposition,
+                None => return Err(Refused::Guest(GuestFailure::Rejected)),
+            },
+        };
+        let name = match disposition.name {
+            Some(name) => name,
+            None if disposition.kind == "form-data" => {
+                return Err(Refused::Guest(GuestFailure::Rejected));
+            }
+            None => String::new(),
         };
         if !headers_fit(part.headers()) {
             return Err(Refused::Guest(GuestFailure::Rejected));
         }
-        let filename = part.file_name().map(str::to_owned);
-        let content_type = part
-            .content_type()
-            .map(|mime| mime.essence_str().to_owned());
-        // A file is a part with a file name, or one that says it is raw bytes.
+        let filename = disposition.filename;
+        let content_type = t3_cloud::guest::part_content_type(
+            header_text(part.headers(), &CONTENT_TYPE).as_deref(),
+            filename.is_some(),
+        );
+        // A file is a part with a file name, or one that says it is raw bytes, or the part this
+        // page names `file`, which is never dropped for want of the other two.
         let is_file =
-            filename.is_some() || content_type.as_deref() == Some("application/octet-stream");
+            filename.is_some() || content_type == "application/octet-stream" || name == "file";
         if is_file {
             // A file under any other name is read as far as the limits and never stored.
             let keep = name == "file";
@@ -163,9 +212,7 @@ pub(super) async fn read(
                 file.flush().await.map_err(failed)?;
                 uploads.push(GuestUpload {
                     name: filename.unwrap_or_default(),
-                    content_type: content_type
-                        .filter(|essence| !essence.is_empty())
-                        .unwrap_or_else(|| "application/octet-stream".to_owned()),
+                    content_type,
                     path,
                 });
             }
@@ -218,6 +265,31 @@ pub(super) fn declared_length(headers: &axum::http::HeaderMap) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each request's directory and file are the server's alone: no group or other bits, so a
+    /// process of another user cannot read a guest's bytes while they wait to be stored.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_request_stages_into_a_directory_and_file_only_this_user_can_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let staging = root.path().join("staging");
+        let body = "--B\r\nContent-Disposition: form-data; name=\"shareId\"\r\n\r\ns\r\n--B\r\n\
+            Content-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\
+            Content-Type: text/plain\r\n\r\nhello\r\n--B--\r\n";
+        let submission = read(axum::body::Body::from(body), "B".into(), &staging)
+            .await
+            .unwrap_or_else(|_| panic!("a readable body"));
+        let file = &submission.uploads[0].path;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&staging), 0o700, "the staging root");
+        assert_eq!(
+            mode(file.parent().unwrap()),
+            0o700,
+            "this request's directory"
+        );
+        assert_eq!(mode(file), 0o600, "the staged file");
+    }
 
     #[test]
     fn a_stale_staging_directory_is_removed_and_a_fresh_one_kept() {

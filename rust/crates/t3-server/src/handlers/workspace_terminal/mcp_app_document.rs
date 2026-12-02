@@ -15,7 +15,7 @@ const MCP_APP_READ_LIMIT: usize = 5 * 1024 * 1024 + 128 * 1024;
 const HTML_RENDER_READ_LIMIT: usize = 25 * 1024 * 1024;
 
 /// The largest file the route serves; a larger one is refused with 413 before any byte is read.
-pub(super) const fn read_limit(mcp: bool) -> u64 {
+pub(crate) const fn read_limit(mcp: bool) -> u64 {
     (if mcp {
         MCP_APP_READ_LIMIT
     } else {
@@ -30,7 +30,7 @@ const MCP_CSP_BYTES: usize = 128 * 1024;
 
 /// How much of the start of a document is ever held in memory. The bootstrap is spliced into this
 /// window and the rest of the file streams from disk untouched.
-pub(super) const fn prefix_window(mcp: bool) -> usize {
+pub(crate) const fn prefix_window(mcp: bool) -> usize {
     if mcp {
         HTML_PREFIX_BYTES + MCP_CSP_BYTES
     } else {
@@ -69,12 +69,12 @@ const THEME_BOOTSTRAP: &str = r#"<script>
 </script>"#;
 
 /// A document ready to send: the rewritten start, then the unread rest of the file.
-pub(super) struct Document<R> {
+pub(crate) struct Document<R> {
     first: Vec<u8>,
     rest: Take<R>,
 }
 
-pub(super) enum Prepared<R> {
+pub(crate) enum Prepared<R> {
     Ready(Document<R>),
     /// The captured CSP does not fit the window, so it cannot be kept first.
     CspTooLarge,
@@ -82,11 +82,11 @@ pub(super) enum Prepared<R> {
 
 impl<R: AsyncRead + Unpin + Send + 'static> Document<R> {
     /// The exact size of the body, known without reading the rest of the file.
-    pub(super) fn content_length(&self) -> u64 {
+    pub(crate) fn content_length(&self) -> u64 {
         self.first.len() as u64 + self.rest.limit()
     }
 
-    pub(super) fn into_body(self) -> Body {
+    pub(crate) fn into_body(self) -> Body {
         let first = futures::stream::once(std::future::ready(Ok::<_, std::io::Error>(
             Bytes::from(self.first),
         )));
@@ -96,7 +96,7 @@ impl<R: AsyncRead + Unpin + Send + 'static> Document<R> {
 
 /// Read at most `prefix_window` bytes of `reader`, which holds `size` bytes, and splice the bootstraps in.
 /// Fails if the file ends inside the window, short of `size`: the declared length would be wrong.
-pub(super) async fn prepare<R: AsyncRead + Unpin>(
+pub(crate) async fn prepare<R: AsyncRead + Unpin>(
     mut reader: R,
     size: u64,
     mcp: bool,

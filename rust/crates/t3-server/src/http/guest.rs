@@ -32,12 +32,20 @@ use crate::{adapters::guest::GuestAdapter, services::ServiceRegistry};
 mod upload;
 pub(crate) use upload::STAGING_DIRECTORY;
 
+/// Where a guest page asks for the grant its page frame loads under (`render` explains).
+#[cfg(feature = "workspace")]
+const GUEST_RENDER_GRANT_ROUTE: &str = "/api/guest/render-grant";
+/// The address parameter that carries that grant.
+#[cfg(feature = "workspace")]
+const GUEST_RENDER_GRANT_PARAM: &str = "grant";
+
 pub fn routes(router: Router<Arc<ServiceRegistry>>) -> Router<Arc<ServiceRegistry>> {
     #[cfg(feature = "workspace")]
     let router = router
         .route(GUEST_ATTACHMENT_ROUTE, get(attachment))
         .route(GUEST_MEDIA_ROUTE, get(media))
-        .route(GUEST_RENDER_ROUTE, get(render));
+        .route(GUEST_RENDER_ROUTE, get(render))
+        .route(GUEST_RENDER_GRANT_ROUTE, get(render_grant));
     router
         .route("/api/guest/redeem", post(redeem))
         .route("/api/guest/session", get(session))
@@ -476,25 +484,120 @@ const FILE_POLICY: &str = "default-src 'none'; sandbox";
 #[cfg(feature = "workspace")]
 const RENDER_POLICY: &str = "sandbox allow-scripts; form-action 'none'; frame-src 'none'";
 
+/// A grant to load one page in a frame that sends no cookie. NSH shows a guest in a
+/// `credentialless` frame, which has none of the page's cookies, so the guest page (which has the
+/// cookie) asks here, with it, and puts the grant in the frame's address. Only a live session gets
+/// one, for a page of the shared thread that exists now; it names one share and one item and ends
+/// in minutes or with the share. Nothing about it is logged.
+#[cfg(feature = "workspace")]
+async fn render_grant(State(services): State<Arc<ServiceRegistry>>, request: Request) -> Response {
+    let Some(item) = param(&request, "item").filter(|item| !item.is_empty()) else {
+        return bad_request();
+    };
+    let credential = credential(&request);
+    let share = credential.as_ref().ok().map(|(share, _)| share.clone());
+    let (adapter, token, _) = match authorize(&services, credential).await {
+        Ok(value) => value,
+        Err(error) => return error_response(error),
+    };
+    let Some(share) = share else {
+        return error_response(denied(GuestFailure::Invalid));
+    };
+    match adapter.content.render_grant(&token, &share, &item).await {
+        Ok(grant) => uncached(Json(serde_json::json!({"grant": grant.expose()})).into_response()),
+        Err(error) => error_response(error),
+    }
+}
+
 /// The HTML an agent published into the shared thread, for the guest page's sandboxed frame. The
 /// share is checked again on every load, so a closed, replaced or expired link stops it at once.
+///
+/// The frame is let in by the guest's cookie, or by a grant in the address (`render_grant`).
+/// Either way the page goes out as the owner's own `/api/assets` route sends a render: the bootstraps
+/// NSH's relay needs spliced in front of the file, which is read only as far as the splice.
 #[cfg(feature = "workspace")]
 async fn render(State(services): State<Arc<ServiceRegistry>>, request: Request) -> Response {
     let Some(item) = param(&request, "item").filter(|item| !item.is_empty()) else {
         return bad_request();
     };
-    let (adapter, token, _) = match authorize(&services, credential(&request)).await {
-        Ok(value) => value,
-        Err(error) => return error_response(error),
-    };
-    let page = match adapter.content.render(&token, &item).await {
-        Ok(page) => page,
-        Err(error) => return error_response(error),
+    let (adapter, page) = if let Some(grant) = param(&request, GUEST_RENDER_GRANT_PARAM) {
+        let Some(share) = param(&request, GUEST_SHARE_PARAM).map(GuestShareId) else {
+            return error_response(denied(GuestFailure::Invalid));
+        };
+        let Some(adapter) = GuestAdapter::from_domains(&services.domains) else {
+            return error_response(denied(GuestFailure::Inactive));
+        };
+        match adapter
+            .content
+            .render_with_grant(&Secret::new(grant), &share, &item)
+            .await
+        {
+            Ok(page) => (adapter, page),
+            Err(error) => return error_response(error),
+        }
+    } else {
+        let (adapter, token, _) = match authorize(&services, credential(&request)).await {
+            Ok(value) => value,
+            Err(error) => return error_response(error),
+        };
+        match adapter.content.render(&token, &item).await {
+            Ok(page) => (adapter, page),
+            Err(error) => return error_response(error),
+        }
     };
     let Some((file, size)) = adapter.open_attachment(&page.path) else {
         return error_response(denied(GuestFailure::Unavailable));
     };
-    file_response(file, size, "text/html; charset=utf-8", None, RENDER_POLICY)
+    page_response(file, size).await
+}
+
+/// An agent's page as the owner's asset route sends one: at most the publish ceiling, with the
+/// channel and HTML bootstraps spliced into its first bytes and the rest streamed from the open
+/// file. Never cached, never sniffed, sandboxed, and the grant in its address goes nowhere.
+#[cfg(feature = "workspace")]
+async fn page_response(file: std::fs::File, size: u64) -> Response {
+    use crate::handlers::workspace_terminal::mcp_app_document::{Prepared, prepare, read_limit};
+    // The size comes from the open handle, so a refusal costs no read.
+    if size > read_limit(false) {
+        return uncached(
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "HTML render is too large to preview.",
+            )
+                .into_response(),
+        );
+    }
+    let failed = || uncached(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    let Ok(prepared) = prepare(tokio::fs::File::from_std(file), size, false).await else {
+        return failed();
+    };
+    let Prepared::Ready(document) = prepared else {
+        return failed();
+    };
+    let mut response = Response::new(body::Body::empty());
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    headers.insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from(document.content_length()),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(RENDER_POLICY),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    *response.body_mut() = document.into_body();
+    uncached(response)
 }
 
 /// The checked file, streamed from its open handle and no longer than it was when checked, with

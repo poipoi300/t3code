@@ -283,7 +283,7 @@ pub fn register_terminal(
 }
 
 #[cfg(feature = "workspace")]
-mod mcp_app_document;
+pub(crate) mod mcp_app_document;
 
 #[cfg(feature = "workspace")]
 mod http_transport {

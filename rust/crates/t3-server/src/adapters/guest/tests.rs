@@ -149,6 +149,22 @@ async fn harness(clock: t3_cloud::SharedClock) -> Harness {
     ports.settings = Arc::new(StaticSettings::new(
         local.settings.snapshot().await.unwrap(),
     ));
+    // The server binds the same cleanup for the files of dismissed guest messages.
+    #[cfg(feature = "workspace")]
+    {
+        let base = local.config.paths.attachments();
+        crate::adapters::orchestration::bind_cleanup(
+            &mut ports,
+            Some(Arc::new(
+                crate::adapters::attachments::AttachmentCleanup::new(
+                    base.clone(),
+                    Arc::new(t3_workspace::attachment_delivery::AttachmentDelivery::new(
+                        base,
+                    )),
+                ),
+            )),
+        );
+    }
     let runtime = Arc::new(OrchestrationRuntime::start(ports).await.unwrap());
     runtime
         .project_command(

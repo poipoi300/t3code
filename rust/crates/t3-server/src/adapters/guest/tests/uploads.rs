@@ -616,7 +616,6 @@ async fn files_must_be_what_their_type_says() {
             "a truncated PNG signature",
             file("a.png", "image/png", &PNG[..7]),
         ),
-        ("a bare image type", file("a", "image/", b"x")),
     ] {
         refusal(
             post(&h, &cookie, &form(&h, "t", vec![part])).await,
@@ -649,6 +648,8 @@ async fn files_must_be_what_their_type_says() {
         ("a.webp", "image/webp", webp),
         ("a.pdf", "application/pdf", b"%PDF-1.7"),
         ("a.mp4", "video/mp4", b"\0\0\0\x18ftypmp42"),
+        // Not a media type at all, so the parser makes the part raw bytes: a file, not an image.
+        ("a", "image/", b"x"),
     ] {
         dismiss_all(&h).await;
         let response = post(&h, &cookie, &form(&h, "", vec![file(name, kind, bytes)])).await;
@@ -1099,7 +1100,8 @@ async fn a_closed_share_a_new_link_and_an_expired_guest_cannot_upload() {
     let parts = form(&h, "t", vec![file("a.txt", "text/plain", b"x")]);
     assert_eq!(post(&h, &cookie, &parts).await.status(), 204);
     dismiss_all(&h).await;
-    let after_first = everything(&h);
+    // The dismissed message's file is deleted once the command has committed.
+    let after_first = everything_settles_to(&h, &before, "a dismissed message's file").await;
     let inactive = "This guest link is no longer active.";
 
     // Closed by the owner: refused at once, nothing written.
@@ -1293,6 +1295,321 @@ async fn the_owner_queue_of_three_refuses_a_fourth_message_and_keeps_no_file() {
     h.finish().await;
 }
 
+/// A part with the headers a test chooses, for what a browser would never write.
+fn part(disposition: &str, content_type: Option<&str>, body: &[u8]) -> Part {
+    let mut headers = vec![format!("Content-Disposition: {disposition}").into_bytes()];
+    headers.extend(content_type.map(|kind| format!("Content-Type: {kind}").into_bytes()));
+    Part {
+        headers,
+        body: body.to_vec(),
+    }
+}
+
+/// What is stored for the one message a post made: each attachment's name and type.
+async fn stored_names(h: &Harness) -> Vec<(String, String)> {
+    let waiting = pending(h).await;
+    let message = waiting.last().expect("a message");
+    attachments_of(message)
+        .iter()
+        .map(|attachment| match attachment {
+            ChatAttachment::Image(image) => (image.name.clone(), image.mime_type.clone()),
+            ChatAttachment::File(file) => (file.name.clone(), file.mime_type.clone()),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+/// The TypeScript server's parser takes a quoted pair as written, so a name that ends in a
+/// backslash never closes its quote and the whole part is refused. It is not dropped quietly.
+#[tokio::test]
+async fn a_file_name_ending_in_a_backslash_is_refused_not_dropped() {
+    let h = harness(Arc::new(t3_cloud::SystemClock)).await;
+    let cookie = redeem(&h).await;
+    let before = everything(&h);
+    for name in [&b"trail\\"[..], b"C:\\logs\\\\\\", b"\\"] {
+        let parts = form(
+            &h,
+            "see attached",
+            vec![upload(name, "text/plain", b"important data")],
+        );
+        refusal(
+            post(&h, &cookie, &parts).await,
+            409,
+            "rejected",
+            "The owner's server rejected this request.",
+        )
+        .await;
+        nothing_changed(&h, &before, "a name ending in a backslash").await;
+    }
+    // An even run of them closes the quote: the name is only a name, and not one that is kept.
+    let parts = form(&h, "t", vec![upload(b"C:\\logs\\\\", "text/plain", b"x")]);
+    assert_eq!(post(&h, &cookie, &parts).await.status(), 204);
+    assert_eq!(
+        stored_names(&h).await,
+        [("C:_logs__".to_owned(), "text/plain".to_owned())]
+    );
+    dismiss_all(&h).await;
+    // A backslash inside the name is fine too.
+    let parts = form(
+        &h,
+        "t",
+        vec![upload(b"a\\\\b\\\"c.txt", "text/plain", b"x")],
+    );
+    assert_eq!(post(&h, &cookie, &parts).await.status(), 204);
+    assert_eq!(
+        stored_names(&h).await,
+        [("a__b_\"c.txt".to_owned(), "text/plain".to_owned())]
+    );
+    h.finish().await;
+}
+
+/// `filename*` (RFC 8187) is how a client sends a name it cannot write plainly; it wins over
+/// `filename`, and one that does not decode is refused.
+#[tokio::test]
+async fn an_extended_file_name_is_decoded_as_the_typescript_server_decodes_it() {
+    let h = harness(Arc::new(t3_cloud::SystemClock)).await;
+    let cookie = redeem(&h).await;
+    let cases = [
+        (
+            r#"form-data; name="file"; filename*=UTF-8''r%C3%A9sum%C3%A9.txt"#,
+            "résumé.txt",
+        ),
+        (
+            r#"form-data; name="file"; filename="plain.txt"; filename*=utf-8'en'star%20name.txt"#,
+            "star name.txt",
+        ),
+        (
+            r#"form-data; name="file"; filename*=ISO-8859-1''caf%E9.txt"#,
+            "café.txt",
+        ),
+        (
+            r#"form-data; name="file"; filename*=UTF-8''..%2F..%2Fetc%2Fpasswd"#,
+            ".._.._etc_passwd",
+        ),
+    ];
+    for (disposition, expected) in cases {
+        let parts = form(&h, "t", vec![part(disposition, Some("text/plain"), b"x")]);
+        assert_eq!(
+            post(&h, &cookie, &parts).await.status(),
+            204,
+            "{disposition}"
+        );
+        assert_eq!(
+            stored_names(&h).await,
+            [(expected.to_owned(), "text/plain".to_owned())],
+            "{disposition}"
+        );
+        dismiss_all(&h).await;
+    }
+    for disposition in [
+        r#"form-data; name="file"; filename*=UTF-8''%FF.txt"#,
+        r#"form-data; name="file"; filename*=KOI8-R''x.txt"#,
+        r#"form-data; name="file"; filename="a.txt"; filename="b.txt""#,
+    ] {
+        let parts = form(&h, "t", vec![part(disposition, Some("text/plain"), b"x")]);
+        refusal(
+            post(&h, &cookie, &parts).await,
+            409,
+            "rejected",
+            "The owner's server rejected this request.",
+        )
+        .await;
+    }
+    dismiss_all(&h).await;
+    h.finish().await;
+}
+
+/// A part the guest page names `file` is a file whatever its headers say, so a client whose file
+/// name cannot be read still has its file stored (under the fallback name) and not discarded
+/// beside a message that went through.
+#[tokio::test]
+async fn a_part_named_file_is_stored_even_without_a_file_name() {
+    let h = harness(Arc::new(t3_cloud::SystemClock)).await;
+    let cookie = redeem(&h).await;
+    for (headers, expected) in [
+        (
+            part(r#"form-data; name="file""#, Some("text/plain"), b"words"),
+            ("file", "text/plain"),
+        ),
+        (
+            part(r#"form-data; name="file""#, None, b"words"),
+            ("file", "text/plain"),
+        ),
+        (
+            part(
+                r#"form-data; name="file"; filename="""#,
+                Some("text/plain"),
+                b"words",
+            ),
+            ("file", "text/plain"),
+        ),
+    ] {
+        let parts = form(&h, "see attached", vec![headers]);
+        assert_eq!(post(&h, &cookie, &parts).await.status(), 204);
+        assert_eq!(
+            stored_names(&h).await,
+            [(expected.0.to_owned(), expected.1.to_owned())]
+        );
+        dismiss_all(&h).await;
+    }
+    // A part of another name is still not a file.
+    let parts = form(
+        &h,
+        "t",
+        vec![part(r#"form-data; name="other""#, Some("text/plain"), b"x")],
+    );
+    assert_eq!(post(&h, &cookie, &parts).await.status(), 204);
+    assert!(stored_names(&h).await.is_empty());
+    h.finish().await;
+}
+
+/// A part that repeats `Content-Disposition` is read by its last header (the parser keeps one value
+/// per name); the first is never consulted, so nothing a guest puts there is stored or checked.
+#[tokio::test]
+async fn a_part_with_two_dispositions_is_read_by_its_last_and_only_that_is_stored() {
+    let h = harness(Arc::new(t3_cloud::SystemClock)).await;
+    let cookie = redeem(&h).await;
+    let mut twice = part(
+        r#"form-data; name="file"; filename="first.txt""#,
+        Some("text/plain"),
+        b"words",
+    );
+    twice
+        .headers
+        .push(br#"Content-Disposition: form-data; name="file"; filename="second.txt""#.to_vec());
+    let parts = form(&h, "see attached", vec![twice]);
+    assert_eq!(post(&h, &cookie, &parts).await.status(), 204);
+    assert_eq!(
+        stored_names(&h).await,
+        [("second.txt".to_owned(), "text/plain".to_owned())]
+    );
+    h.finish().await;
+}
+
+/// The type of a part is the TypeScript parser's reading of its header: blanks before `;` are
+/// fine, a parameter it cannot read makes the whole type raw bytes. The classifier then sees what
+/// it sees there, so an image type with a bad signature is refused whatever the spacing.
+#[tokio::test]
+async fn a_parts_type_is_read_as_the_typescript_server_reads_it() {
+    let h = harness(Arc::new(t3_cloud::SystemClock)).await;
+    let cookie = redeem(&h).await;
+    let svg = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>";
+    for kind in [
+        "image/svg+xml ; charset=utf-8",
+        "image/svg+xml;charset=utf-8",
+        "IMAGE/PNG ; x=y",
+    ] {
+        let parts = form(&h, "t", vec![file("bypass", kind, svg)]);
+        refusal(
+            post(&h, &cookie, &parts).await,
+            400,
+            "unsupported_file",
+            "This file cannot be attached. Images must be PNG, JPEG, GIF, or WebP.",
+        )
+        .await;
+    }
+    for (kind, expected) in [
+        ("image/png ; charset=utf-8", ("valid.png", "image/png")),
+        ("image/png; charset=\"utf-8\"", ("valid.png", "image/png")),
+        // A parameter it cannot read: the part is raw bytes, a file, not an image.
+        (
+            "image/png; badparam",
+            ("valid.png", "application/octet-stream"),
+        ),
+        ("text/plain ; charset=utf-8", ("valid.png", "text/plain")),
+    ] {
+        let parts = form(&h, "t", vec![file("valid.png", kind, PNG)]);
+        assert_eq!(post(&h, &cookie, &parts).await.status(), 204, "{kind}");
+        assert_eq!(
+            stored_names(&h).await,
+            [(expected.0.to_owned(), expected.1.to_owned())],
+            "{kind}"
+        );
+        dismiss_all(&h).await;
+    }
+    h.finish().await;
+}
+
+/// Everything the server keeps settles to `expected`: the cleanup runs after the command commits.
+async fn everything_settles_to(
+    h: &Harness,
+    expected: &BTreeSet<String>,
+    what: &str,
+) -> BTreeSet<String> {
+    for _ in 0..100 {
+        if &everything(h) == expected {
+            return expected.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(&everything(h), expected, "{what}");
+    unreachable!()
+}
+
+/// What is on disk settles to `expected`: the cleanup runs after the command commits.
+async fn settles_to(h: &Harness, expected: &BTreeSet<String>, what: &str) {
+    for _ in 0..100 {
+        if &files_under(&h.attachments) == expected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(&files_under(&h.attachments), expected, "{what}");
+}
+
+/// A file only waits for the owner's answer: dismissing the message, closing the share or opening
+/// a new one deletes it, so the cap on waiting files cannot be got round by being dismissed.
+#[tokio::test]
+async fn files_of_a_dismissed_or_closed_message_are_deleted_and_no_others() {
+    let h = harness(Arc::new(t3_cloud::SystemClock)).await;
+    let cookie = redeem(&h).await;
+    let none = files_under(&h.attachments);
+    let send = |name: &'static str| {
+        let (h, cookie) = (&h, &cookie);
+        async move {
+            let parts = form(
+                h,
+                name,
+                vec![file(&format!("{name}.txt"), "text/plain", name.as_bytes())],
+            );
+            assert_eq!(post(h, cookie, &parts).await.status(), 204);
+        }
+    };
+    send("first").await;
+    send("second").await;
+    let both = files_under(&h.attachments);
+    assert_eq!(both.len(), 2);
+    // One message is dismissed: its file goes and the other stays.
+    let waiting = pending(&h).await;
+    let first = waiting.iter().find(|m| m.text == "first").unwrap();
+    command(
+        &h.runtime,
+        json!({"type":"thread.guest-message.dismiss","commandId":"d:first",
+            "threadId":"thread:shared","guestMessageId":first.id.0}),
+    )
+    .await;
+    let kept: BTreeSet<_> = {
+        let second = attachments_of(waiting.iter().find(|m| m.text == "second").unwrap());
+        let [ChatAttachment::File(second)] = second.as_slice() else {
+            panic!()
+        };
+        both.iter()
+            .filter(|path| path.contains(&second.id))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(kept.len(), 1);
+    settles_to(&h, &kept, "a dismissed message's file").await;
+    // The share is closed: the file of the message still waiting goes with it.
+    command(
+        &h.runtime,
+        json!({"type":"thread.guest-share.close","commandId":"c:share","threadId":"thread:shared"}),
+    )
+    .await;
+    settles_to(&h, &none, "a closed share's waiting files").await;
+    h.finish().await;
+}
+
 /// Nothing a guest sends reaches a log line: not the files, the names, the text or the cookie.
 #[tokio::test]
 async fn no_log_line_carries_what_a_guest_sent() {
@@ -1361,10 +1678,44 @@ async fn no_log_line_carries_what_a_guest_sent() {
         .status(),
         403
     );
+    // A page frame's grant rides in an address: it is minted, used, refused when wrong, and never
+    // written down.
+    let published = super::render::page(
+        &h,
+        super::render::SEGMENT,
+        super::render::UUID,
+        super::render::PAGE,
+    );
+    super::media::commit(
+        &h,
+        vec![super::render::html_item(
+            super::media::SHARED,
+            "item-page",
+            &published,
+        )],
+    )
+    .await;
+    let grant = super::render::minted(&h, &cookie, "item-page").await;
+    assert_eq!(
+        super::render::frame(&h, &h.id, "item-page", &grant)
+            .await
+            .status(),
+        200
+    );
+    let wrong = format!("{grant}x");
+    assert_eq!(
+        super::render::frame(&h, &h.id, "item-page", &wrong)
+            .await
+            .status(),
+        403
+    );
     let lines = logged.0.lock().unwrap().clone();
     for line in &lines {
         assert!(!line.contains(marker), "{line}");
         assert!(!line.contains(&token), "{line}");
+        assert!(!line.contains(&grant), "{line}");
+        assert!(!line.contains(&wrong), "{line}");
+        assert!(!line.contains("grant="), "{line}");
     }
     h.finish().await;
 }
@@ -1431,6 +1782,9 @@ async fn the_guest_client_uploads_files_over_the_real_routes() {
                     vec![
                         attachment("shot.png", "image/png", PNG.to_vec()),
                         attachment("a\"b/../c.txt", "text/plain", b"hello".to_vec()),
+                        // Ends in a backslash: the page sends `_`, and the file is stored, not
+                        // dropped beside the message.
+                        attachment("C:\\logs\\", "text/plain", b"log".to_vec()),
                     ],
                 )
                 .await
@@ -1439,13 +1793,18 @@ async fn the_guest_client_uploads_files_over_the_real_routes() {
             let waiting = pending(&h).await;
             assert_eq!(waiting[0].text, "two\nlines");
             let stored = attachments_of(&waiting[0]);
-            let [ChatAttachment::Image(image), ChatAttachment::File(note)] = stored.as_slice()
+            let [
+                ChatAttachment::Image(image),
+                ChatAttachment::File(note),
+                ChatAttachment::File(log),
+            ] = stored.as_slice()
             else {
                 panic!("{stored:?}");
             };
             assert_eq!(image.name, "shot.png");
             assert_eq!(note.name, "a%22b_.._c.txt");
-            assert_eq!(files_under(&h.attachments).len(), 2);
+            assert_eq!(log.name, "C:_logs_");
+            assert_eq!(files_under(&h.attachments).len(), 3);
 
             // The server's own limits come back in its words, and the guest page stays open.
             let big = |size| attachment("big.bin", "application/octet-stream", vec![9; size]);
@@ -1469,7 +1828,7 @@ async fn the_guest_client_uploads_files_over_the_real_routes() {
                     "This file cannot be attached. Images must be PNG, JPEG, GIF, or WebP.".into()
                 ))
             );
-            assert_eq!(files_under(&h.attachments).len(), 3, "a refused file was stored");
+            assert_eq!(files_under(&h.attachments).len(), 4, "a refused file was stored");
 
             // The owner closes the share: the next upload ends the page and stores nothing.
             command(
@@ -1478,7 +1837,8 @@ async fn the_guest_client_uploads_files_over_the_real_routes() {
             )
             .await;
             let _ = tokio::time::timeout(Duration::from_secs(10), running).await;
-            assert_eq!(files_under(&h.attachments).len(), 3);
+            // Closing the share deletes the files of the messages still waiting on it.
+            settles_to(&h, &BTreeSet::new(), "a closed share's files").await;
         })
         .await;
     assert!(files_under(&staging(&h)).is_empty());

@@ -690,6 +690,17 @@ async fn start_domains(
         });
     #[cfg(all(feature = "orchestration", not(feature = "workspace")))]
     let acp_attachments = None;
+    #[cfg(all(feature = "workspace", feature = "orchestration"))]
+    let attachment_cleanup = domains
+        .get::<crate::adapters::workspace::WorkspaceAdapter>()
+        .map(|workspace| {
+            Arc::new(crate::adapters::attachments::AttachmentCleanup::new(
+                workspace.attachments.base.clone(),
+                workspace.attachments.delivery.clone(),
+            )) as Arc<dyn t3_orchestration::api::ResourceCleanup>
+        });
+    #[cfg(all(feature = "orchestration", not(feature = "workspace")))]
+    let attachment_cleanup = None;
     #[cfg(all(feature = "orchestration", feature = "git"))]
     let git_workers = domains
         .get::<crate::adapters::git::GitAdapter>()
@@ -713,6 +724,7 @@ async fn start_domains(
             },
             git_workers,
             attachment_port,
+            attachment_cleanup,
             acp_attachments.clone(),
         )
         .await?,

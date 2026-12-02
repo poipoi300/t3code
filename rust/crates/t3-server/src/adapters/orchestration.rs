@@ -84,6 +84,17 @@ pub fn iso_from_unix_millis(millis: i64) -> IsoDateTime {
     ))
 }
 
+/// The files of dismissed and closed guest messages are deleted by `attachment.cleanup`; without a
+/// workspace the effect keeps its typed refusal.
+pub(crate) fn bind_cleanup(
+    ports: &mut t3_orchestration::composition::RuntimePorts,
+    cleanup: Option<Arc<dyn t3_orchestration::api::ResourceCleanup>>,
+) {
+    if let Some(cleanup) = cleanup {
+        ports.cleanup = cleanup;
+    }
+}
+
 pub struct OrchestrationAdapter {
     transport: Arc<TransportService>,
     events: Arc<EventSink>,
@@ -293,6 +304,7 @@ impl OrchestrationAdapter {
         restore: RestorePorts,
         git_workers: Option<t3_git::Git>,
         attachments: Option<Arc<dyn t3_orchestration::api::AttachmentBackend>>,
+        attachment_cleanup: Option<Arc<dyn t3_orchestration::api::ResourceCleanup>>,
         acp_attachments: Option<t3_orchestration::adapters::acp::AcpAttachmentSource>,
     ) -> crate::Result<Arc<Self>> {
         use t3_orchestration::{
@@ -423,6 +435,8 @@ impl OrchestrationAdapter {
         if let Some(attachments) = attachments {
             ports.attachments = attachments;
         }
+        // The files of dismissed and closed guest messages are deleted by `attachment.cleanup`.
+        bind_cleanup(&mut ports, attachment_cleanup);
         let runtime = OrchestrationRuntime::start(ports)
             .await
             .map_err(|e| service(&e))?;
