@@ -583,7 +583,7 @@ impl Gen {
             17 => format!("`a/{t}.rs:3-9`"),
             18 => format!("[a/{t}.rs](/repo/a/{t}.rs)"),
             19 => format!("<u>{t}</u>"),
-            20 => format!("[{t}](https://example.test/x)"),
+            20 => format!("[go {t}](https://example.test/x)"),
             21 => format!("**`{t}`**"),
             22 => format!("{t}&amp;"),
             23 => format!("&lt;{t}&gt;"),
@@ -1034,7 +1034,7 @@ fn fuzz_source_check(
                 };
                 let want_prefix = format!("n{:03}{}", tok.id, tok.unit.repeat(j));
                 let want_suffix = tok.unit.repeat(3 - j);
-                if saved.text != tok.unit
+                if saved.text != event.text
                     || !saved.prefix.ends_with(&want_prefix)
                     || !saved.suffix.starts_with(&want_suffix)
                 {
@@ -1166,7 +1166,7 @@ fn citation_generated_adversarial_offsets() {
             stats.jump_painted,
             stats.jump_declined
         ),
-        (2329, 170, 0, 156, 2003, 2159, 1993, 166)
+        (2329, 130, 0, 156, 2043, 2199, 2033, 166)
     );
 }
 
@@ -1592,6 +1592,256 @@ fn citation_saved_ranges_decline_when_only_part_of_the_source_can_paint() {
     assert_eq!(frames_until_painted(&mut app, &baseline), Some(Vec::new()));
 }
 
+const CHANGED_QUOTE: &str = "The quoted text has changed";
+
+fn jump_to_quote(app: &mut Headless, driver: &Mutex<Driver>, canonical: &str, quote: &str) {
+    driver.lock().unwrap().saved_jump = Some(saved_quote(canonical, quote));
+    app.press_key("f10").unwrap();
+}
+
+fn saved_quote(canonical: &str, quote: &str) -> AssistantCitation {
+    let byte = canonical.find(quote).expect("quote in source");
+    let start = utf16_len(&canonical[..byte]);
+    let selector = create_assistant_text_selector(canonical, start, start + utf16_len(quote))
+        .expect("saved selector");
+    AssistantCitation {
+        version: 1,
+        environment_id: EnvironmentId("env".into()),
+        thread_id: ThreadId("thread".into()),
+        message_id: MessageId("assistant-message".into()),
+        text: selector.text,
+        comment: None,
+        start: selector.start as u64,
+        end: selector.end as u64,
+        prefix: selector.prefix,
+        suffix: selector.suffix,
+    }
+}
+
+fn changed_quote_count(app: &Headless) -> usize {
+    app.screen()
+        .layout_nodes()
+        .iter()
+        .filter(|node| {
+            !node.hidden
+                && node
+                    .text
+                    .as_ref()
+                    .is_some_and(|run| run.text.text == CHANGED_QUOTE)
+        })
+        .count()
+}
+
+#[test]
+fn citation_saved_jumps_report_unhighlightable_quotes() {
+    let cases = [
+        (
+            "top-level code",
+            "Before witness\n\n```txt\ncode content\n```",
+            "code content",
+        ),
+        (
+            "top-level table",
+            "Before witness\n\n| Key | Value |\n| --- | --- |\n| needle | cell |",
+            "needle",
+        ),
+        (
+            "nested code",
+            "> Before witness\n>\n> ```txt\n> code content\n> ```",
+            "code content",
+        ),
+        (
+            "closed details",
+            "<details><summary>Before witness</summary>\n\nHidden quote\n\n</details>",
+            "Hidden quote",
+        ),
+        (
+            "renamed thread",
+            "Before witness [short](t3-thread://v1/other-thread) then text.",
+            "short",
+        ),
+        (
+            "image fallback",
+            "Before witness ![image alt](unavailable.png) then text.",
+            "image alt",
+        ),
+        (
+            "literal object replacement",
+            "Before witness literal \u{fffc} quote.",
+            "literal \u{fffc} quote",
+        ),
+        (
+            "corpus sample",
+            "> Before witness\n>\n> <pre>n001aaaa</pre>",
+            "aaaa",
+        ),
+    ];
+    let mut silent = Vec::new();
+    for (label, source, quote) in cases {
+        let (mut app, driver) = start(source.into());
+        wait_for_witness(&mut app, "Before witness");
+        assert_eq!(changed_quote_count(&app), 0);
+        let baseline = baseline_of(&read_cells(app.screen()));
+        let canonical = parse_chat_markdown(source, false, true, &Default::default()).plain_text();
+        jump_to_quote(&mut app, &driver, &canonical, quote);
+        assert_eq!(
+            frames_until_painted(&mut app, &baseline),
+            Some(Vec::new()),
+            "{label}"
+        );
+        let warnings = changed_quote_count(&app);
+        if warnings != 1 {
+            silent.push((label, warnings));
+        }
+    }
+    assert!(silent.is_empty(), "{silent:?}");
+}
+
+#[test]
+fn citation_outer_drag_declines_when_it_skips_an_inline_attachment() {
+    let (mut app, driver) = start_app();
+    let cases = [
+        (
+            "See <t3-thread://v1/other-thread> now WitnessDone",
+            "See  now WitnessDone",
+        ),
+        (
+            "See [ ](t3-thread://v1/other-thread) now WitnessDone",
+            "See  now WitnessDone",
+        ),
+        (
+            "Check ![](unavailable.png) now WitnessDone",
+            "Check  now WitnessDone",
+        ),
+    ];
+    let mut invalid = Vec::new();
+    for (markdown, selected) in cases {
+        replace(&mut app, &driver, markdown.into());
+        wait_for_witness(&mut app, "WitnessDone");
+        let cells = read_cells(app.screen());
+        let (id, texts) = &cells[0];
+        let outer = (0..texts.len())
+            .find(|&i| texts.content(i).contains("WitnessDone"))
+            .unwrap();
+        assert!(texts.content(outer).contains('\u{fffc}'));
+        let mut model = SelectionModel::default();
+        assert!(model.select_range(
+            texts,
+            TextPosition::new(outer, 0),
+            TextPosition::new(outer, utf16_len(texts.content(outer)) as u32)
+        ));
+        let event = mounted_event(&model, texts);
+        assert_eq!(event.text, selected);
+        send_selection_to(&mut app, *id, &event);
+        if app.screen().matches(CITE).unwrap() {
+            app.press(CITE).unwrap();
+            let saved = driver.lock().unwrap().captured.take().unwrap();
+            invalid.push((markdown, event.text, saved.text));
+        }
+        model.select_all(texts);
+        send_selection_to(&mut app, *id, &mounted_event(&model, texts));
+        assert!(!app.screen().matches(CITE).unwrap(), "{markdown}");
+    }
+    assert!(invalid.is_empty(), "{invalid:?}");
+}
+
+#[test]
+fn citation_select_all_projects_a_descriptive_file_link_and_its_chip() {
+    let (mut app, driver) = start("See [the guide](/repo/docs/guide.md) here.".into());
+    wait_for_witness(&mut app, "guide.md");
+    let cells = read_cells(app.screen());
+    let (id, texts) = &cells[0];
+    let baseline = baseline_of(&cells);
+    let mut model = SelectionModel::default();
+    model.select_all(texts);
+    send_selection_to(&mut app, *id, &mounted_event(&model, texts));
+    app.press(CITE).unwrap();
+    let saved = driver.lock().unwrap().captured.take().unwrap();
+    assert_eq!(saved.text, "See the guide guide.md here.");
+    let delta = frames_until_painted(&mut app, &baseline).unwrap();
+    assert_eq!(changed_quote_count(&app), 0);
+    assert!(!delta.is_empty());
+    assert!(describe(&cells, &delta).contains("guide.md"));
+}
+
+#[test]
+fn citation_uses_the_same_nested_table_budget_as_the_mounted_cell() {
+    use crate::screens::thread::markdown::rich::MAX_UI_TABLE_COLUMNS;
+
+    let cols = MAX_UI_TABLE_COLUMNS + 1;
+    let header = "| Head ".repeat(cols) + "|";
+    let separators = "| --- ".repeat(cols) + "|";
+    let body = "| body ".repeat(cols) + "|";
+    let markdown = format!("> {header}\n> {separators}\n> {body}\n>\n> Visible witness");
+    let (mut app, driver) = start(markdown);
+    wait_for_witness(&mut app, "Visible witness");
+    let cells = read_cells(app.screen());
+    let (id, texts) = &cells[0];
+    let baseline = baseline_of(&cells);
+    let (run, range, event) = selection(texts, "Visible witness", 0, 0..15);
+    send_selection_to(&mut app, *id, &event);
+    app.press(CITE).unwrap();
+    let saved = driver.lock().unwrap().captured.take().unwrap();
+    assert_eq!(saved.text, event.text);
+    assert_eq!(
+        frames_until_painted(&mut app, &baseline),
+        Some(vec![(0, run, range.collect())])
+    );
+    assert_eq!(changed_quote_count(&app), 0);
+}
+
+#[test]
+fn citation_thread_link_ignores_a_whitespace_only_label() {
+    let mut document = parse_chat_markdown(
+        "See [ ](t3-thread://v1/other-thread) now.",
+        false,
+        true,
+        &Default::default(),
+    );
+    MarkdownLinkPlugin {
+        context: Default::default(),
+    }
+    .decorate_document(&mut document);
+    assert_eq!(document.plain_text(), "See  now.");
+}
+
+#[component]
+fn CitationFeedbackFixture() -> impl IntoElement {
+    let key = ThreadKey {
+        environment: EnvironmentId("env".into()),
+        thread: ThreadId("thread".into()),
+    };
+    let citations = ThreadCitations::new(key);
+    let feedback = citations.feedback();
+    crate::ui::toast::toast_provider(
+        nsh_base::button()
+            .test_id("report-changed-quote")
+            .child(text(t("Report changed quote")))
+            .on_press(move || {
+                let request = Rc::new(saved_quote("Before quote", "quote"));
+                let stale = Rc::new((*request).clone());
+                citations.request.set(Some(request.clone()));
+                feedback.changed(&stale);
+                feedback.changed(&request);
+                feedback.changed(&request);
+            }),
+        crate::ui::toast::Position::BottomRight,
+    )
+}
+
+#[test]
+fn citation_feedback_warns_once_for_each_current_request() {
+    let _mount = MOUNT.lock().unwrap();
+    let mut app =
+        Headless::start(EngineConfig::new(Root::of::<CitationFeedbackFixture>())).unwrap();
+    app.first_render().unwrap();
+    for count in 1..=2 {
+        app.press("id:report-changed-quote").unwrap();
+        assert!(app.settle());
+        assert_eq!(changed_quote_count(&app), count);
+    }
+}
+
 #[component]
 fn CitationCellTextGuard() -> impl IntoElement {
     use nsh_base::text_view::{Document, Parser, TextViewSource};
@@ -1608,7 +1858,7 @@ fn CitationCellTextGuard() -> impl IntoElement {
     let doc: Document = Parser::new().markdown("Before word");
     let source = TextViewSource::new(doc.plain_text());
     let mut citation = crate::screens::thread::citations::CitationDocument::default();
-    citation.add(block.clone(), "Before idle");
+    citation.add(block.clone(), "Before idle", true);
     let selected = signal(false);
     view()
         .test_id(SOURCE.trim_start_matches("id:"))
@@ -1657,27 +1907,38 @@ fn CitationRetainedTextGuard() -> impl IntoElement {
     };
 
     let mark = signal(None);
+    let state = ThreadCitations::new(ThreadKey {
+        environment: EnvironmentId("env".into()),
+        thread: ThreadId("thread".into()),
+    });
     provide_context(MarkdownCitation {
+        feedback: state.feedback(),
         source: signal(None),
         mark: computed(move || mark.get()),
     });
-    view()
-        .child(
-            nsh_base::button()
-                .test_id("mark-stale-citation")
-                .on_press(move || {
-                    mark.set(Some(Rc::new(CitationMark {
-                        block: BlockId {
-                            message_id: "row".into(),
-                            index: 0,
-                        },
-                        rendered: "Before word".into(),
-                        range: 7..11,
-                    })))
-                })
-                .child(text(SharedString::from("Mark stale source"))),
-        )
-        .child(chat_markdown(|| String::from("Before idle"), || false))
+    crate::ui::toast::toast_provider(
+        view()
+            .child(
+                nsh_base::button()
+                    .test_id("mark-stale-citation")
+                    .child(text(t("Attempt saved jump")))
+                    .on_press(move || {
+                        let request = Rc::new(saved_quote("Before word", "word"));
+                        state.request.set(Some(request.clone()));
+                        mark.set(Some(Rc::new(CitationMark {
+                            block: BlockId {
+                                message_id: "row".into(),
+                                index: 0,
+                            },
+                            request,
+                            rendered: "Before word".into(),
+                            range: 7..11,
+                        })));
+                    }),
+            )
+            .child(chat_markdown(|| String::from("Before idle"), || false)),
+        crate::ui::toast::Position::BottomRight,
+    )
 }
 
 #[test]
@@ -1688,6 +1949,8 @@ fn citation_drops_a_retained_mark_when_the_cell_text_changes() {
     app.first_render().unwrap();
     app.press("id:mark-stale-citation").unwrap();
     assert!(app.settle());
+    app.wait_for(CHANGED_QUOTE).unwrap();
+    assert_eq!(changed_quote_count(&app), 1);
     assert!(
         app.screen()
             .span_style("text:idle")

@@ -90,12 +90,12 @@ pub fn chat_markdown_with_root_classes(
             let Some(mark) = citation.mark.get() else {
                 return;
             };
-            if source.plain_text() != mark.rendered {
-                return;
-            }
+            let same_text = source.plain_text() == mark.rendered;
             let task = watch(async move {
-                if source.is_mounted(area, mark.range.clone()).await {
+                if same_text && source.is_mounted(area, mark.range.clone()).await {
                     highlight.set(Some(mark.range.clone()));
+                } else {
+                    citation.feedback.changed(&mark.request);
                 }
             });
             cleanup(move || task.cancel());
@@ -150,6 +150,7 @@ pub fn chat_markdown_with_root_classes(
 #[derive(Clone, Copy)]
 pub(in crate::screens::thread) struct MarkdownCitation {
     pub source: Signal<Option<TextViewSource>>,
+    pub feedback: super::super::citations::CitationFeedback,
     pub mark: Memo<Option<std::rc::Rc<super::super::citations::CitationMark>>>,
 }
 

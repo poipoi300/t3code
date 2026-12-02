@@ -36,6 +36,7 @@ pub(super) struct ThreadCitations {
     pub request: Signal<Option<Rc<AssistantCitation>>>,
     pub insert: Stored<Option<InsertCitation>>,
     pub mark: Signal<Option<Rc<CitationMark>>>,
+    warned: Stored<Option<Rc<AssistantCitation>>>,
 }
 
 // Cross-thread activation is consumed by the foreground destination workspace.
@@ -73,6 +74,14 @@ impl ThreadCitations {
             request,
             insert: stored(None),
             mark: signal(None),
+            warned: stored(None),
+        }
+    }
+
+    pub fn feedback(&self) -> CitationFeedback {
+        CitationFeedback {
+            request: self.request,
+            warned: self.warned,
         }
     }
 
@@ -128,22 +137,70 @@ pub(super) fn unavailable() {
     );
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+pub(super) struct CitationFeedback {
+    request: Signal<Option<Rc<AssistantCitation>>>,
+    warned: Stored<Option<Rc<AssistantCitation>>>,
+}
+
+impl CitationFeedback {
+    pub fn changed(self, request: &Rc<AssistantCitation>) {
+        if !self.request.with_untracked(|active| {
+            active
+                .as_ref()
+                .is_some_and(|active| Rc::ptr_eq(active, request))
+        }) || self.warned.with(|warned| {
+            warned
+                .as_ref()
+                .is_some_and(|warned| Rc::ptr_eq(warned, request))
+        }) {
+            return;
+        }
+        self.warned.replace(Some(request.clone()));
+        notice(
+            "The quoted text has changed",
+            "Showing the source response. The saved quote is unchanged.",
+        );
+    }
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct CitationMark {
     pub block: BlockId,
+    pub request: Rc<AssistantCitation>,
     // Validate again against the cell's current text before rendering a retained mark.
     pub rendered: String,
     pub range: Range<usize>,
 }
 
+impl PartialEq for CitationMark {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.request, &other.request)
+            && self.block == other.block
+            && self.rendered == other.rendered
+            && self.range == other.range
+    }
+}
+
+pub(super) struct CitationTarget {
+    pub block: BlockId,
+    pub mark: Option<CitationMark>,
+}
+
+struct CitationBlock {
+    id: BlockId,
+    range: Range<usize>,
+    mounts_citation: bool,
+}
+
 #[derive(Default)]
 pub(super) struct CitationDocument {
     text: String,
-    blocks: Vec<(BlockId, Range<usize>)>,
+    blocks: Vec<CitationBlock>,
 }
 
 impl CitationDocument {
-    pub fn add(&mut self, block: BlockId, rendered: &str) {
+    pub fn add(&mut self, block: BlockId, rendered: &str, mounts_citation: bool) {
         if rendered.is_empty() {
             return;
         }
@@ -152,7 +209,11 @@ impl CitationDocument {
         }
         let start = self.text.len();
         self.text.push_str(rendered);
-        self.blocks.push((block, start..self.text.len()));
+        self.blocks.push(CitationBlock {
+            id: block,
+            range: start..self.text.len(),
+            mounts_citation,
+        });
     }
 
     pub fn capture(
@@ -163,7 +224,7 @@ impl CitationDocument {
         source: &TextViewSource,
         selection: &TextSelectionEvent,
     ) -> Option<AssistantCitation> {
-        let (_, range) = self.blocks.iter().find(|(id, _)| id == block)?;
+        let range = &self.blocks.iter().find(|cell| &cell.id == block)?.range;
         let rendered = &self.text[range.clone()];
         if source.plain_text() != rendered {
             return None;
@@ -187,17 +248,21 @@ impl CitationDocument {
         })
     }
 
-    pub fn resolve(&self, citation: &AssistantCitation) -> Option<CitationMark> {
+    pub fn resolve(&self, citation: &Rc<AssistantCitation>) -> Option<CitationTarget> {
         let range = resolve_assistant_text(&self.text, citation)?;
-        let (block, cell) = self
+        let cell = self
             .blocks
             .iter()
-            .find(|(_, cell)| cell.start <= range.start && range.end <= cell.end)?;
-        let local_range = range.start - cell.start..range.end - cell.start;
-        Some(CitationMark {
-            block: block.clone(),
-            rendered: self.text[cell.clone()].into(),
-            range: local_range,
+            .find(|cell| cell.range.start <= range.start && range.end <= cell.range.end)?;
+        let mark = cell.mounts_citation.then(|| CitationMark {
+            block: cell.id.clone(),
+            request: citation.clone(),
+            rendered: self.text[cell.range.clone()].into(),
+            range: range.start - cell.range.start..range.end - cell.range.start,
+        });
+        Some(CitationTarget {
+            block: cell.id.clone(),
+            mark,
         })
     }
 }

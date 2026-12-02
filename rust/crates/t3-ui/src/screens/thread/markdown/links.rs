@@ -221,7 +221,7 @@ impl MarkdownLinkPlugin {
         if !inline_code && parse_thread_link_href(href).is_some() {
             let label = content.iter().map(Inline::plain_text).collect::<String>();
             let mut custom = CustomNode::new("markdown-thread-link").with_attribute("href", href);
-            if parse_thread_link_href(&label).is_none() {
+            if !label.trim().is_empty() && parse_thread_link_href(&label).is_none() {
                 custom = custom.with_text(label);
             }
             return Some(Inline::Custom(custom));

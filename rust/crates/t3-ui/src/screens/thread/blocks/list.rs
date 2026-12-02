@@ -22,6 +22,7 @@ use crate::screens::thread::markdown::code_block::{
     markdown_code_block_header, markdown_code_chunk_frame,
 };
 use crate::screens::thread::markdown::links::{MarkdownLinkPlugin, markdown_link_context};
+use crate::screens::thread::markdown::rich::enforce_ui_table_budget;
 use crate::screens::thread::rows::approval::{
     ApprovalContext, approval_timeline_row, unmatched_pending_approval_rows,
 };
@@ -525,10 +526,12 @@ impl BlockListModel {
             let block = &leaf.block;
             match &block.kind {
                 BlockKind::Header | BlockKind::Definition { .. } => {}
-                BlockKind::Code(code) => document.add(block.id.clone(), &code.text),
-                BlockKind::Output { .. } => {
-                    document.add(block.id.clone(), block.text.as_deref().unwrap_or_default())
-                }
+                BlockKind::Code(code) => document.add(block.id.clone(), &code.text, false),
+                BlockKind::Output { .. } => document.add(
+                    block.id.clone(),
+                    block.text.as_deref().unwrap_or_default(),
+                    false,
+                ),
                 _ => {
                     let mut parsed = parse_chat_markdown(
                         block.text.as_deref().unwrap_or_default(),
@@ -538,8 +541,11 @@ impl BlockListModel {
                             .clone()
                             .with(PreserveLineBreaks(leaf.preserve_line_breaks)),
                     );
+                    enforce_ui_table_budget(&mut parsed, block.table_cell_budget);
                     links.decorate_document(&mut parsed);
-                    document.add(block.id.clone(), &parsed.plain_text());
+                    let mounts_citation =
+                        matches!(block.kind, BlockKind::Prose | BlockKind::Document);
+                    document.add(block.id.clone(), &parsed.plain_text(), mounts_citation);
                 }
             }
         }
@@ -902,15 +908,18 @@ pub fn messages_timeline(rows: TimelineRows, options: BlockListOptions) -> impl 
                 context: links.get(),
             };
             let (mark, index) = state.model.with(|model| {
-                let mark = model
+                let target = model
                     .citation_document(&row.id, math, &plugins, &links)
                     .and_then(|document| document.resolve(&request));
-                let index = mark
+                let index = target
                     .as_ref()
-                    .and_then(|mark| model.index_of_block(&mark.block))
+                    .and_then(|target| model.index_of_block(&target.block))
                     .or_else(|| model.entries.get(&row.id).map(|entry| entry.start));
-                (mark, index)
+                (target.and_then(|target| target.mark), index)
             });
+            if index.is_some() && mark.is_none() {
+                citations.feedback().changed(&request);
+            }
             citations.mark.set(mark.map(Rc::new));
             if visited.with(|prior| {
                 prior
@@ -934,12 +943,6 @@ pub fn messages_timeline(rows: TimelineRows, options: BlockListOptions) -> impl 
                     }
                 }
             });
-            if citations.mark.get_untracked().is_none() {
-                crate::screens::thread::citations::notice(
-                    "The quoted text has changed",
-                    "Showing the source response. The saved quote is unchanged.",
-                );
-            }
             if let Some(previous) = timeout.replace(None) {
                 previous.cancel();
             }
@@ -1398,6 +1401,7 @@ fn prose_cell(
         let mark = citations.mark;
         MarkdownCitation {
             source: signal(None),
+            feedback: citations.feedback(),
             mark: computed(move || {
                 let mark = mark.get()?;
                 cell.with(|cell| (cell.id == CellId::Block(mark.block.clone())).then_some(mark))
