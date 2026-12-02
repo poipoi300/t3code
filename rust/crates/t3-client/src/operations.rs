@@ -446,9 +446,7 @@ impl<I: Clone + Serialize + DeserializeOwned> OperationQueue<I> {
                 record.status = CommandStatus::Pending;
                 CommandOutcome::NotSent
             }
-            Err(RpcCallError::NotSent(ClientError::Disconnected | ClientError::SessionChanged))
-                if self.thread_actions =>
-            {
+            Err(RpcCallError::NotSent(error)) if self.thread_actions => {
                 {
                     let mut inner = self.inner.borrow_mut();
                     inner.records.remove(command);
@@ -483,8 +481,16 @@ impl<I: Clone + Serialize + DeserializeOwned> OperationQueue<I> {
                         );
                     }
                 }
+                let outcome = match error {
+                    ClientError::Disconnected | ClientError::SessionChanged => {
+                        CommandOutcome::NotSent
+                    }
+                    _ => CommandOutcome::Rejected {
+                        reason: "RPC request was not sent".into(),
+                    },
+                };
                 return Ok(DeliveryReport {
-                    outcome: CommandOutcome::NotSent,
+                    outcome,
                     persistence_error,
                 });
             }
@@ -2322,7 +2328,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct AtomicStorage {
         host: FakePlatform,
-        fail: Rc<Cell<bool>>,
+        fail: Rc<Cell<u8>>,
     }
     impl Storage for AtomicStorage {
         fn get(&self, area: StorageArea, key: StorageKey) -> HostFuture<'_, Option<Vec<u8>>> {
@@ -2336,7 +2342,8 @@ mod tests {
         }
         fn transaction(&self, transaction: StorageTransaction) -> HostFuture<'_, bool> {
             async move {
-                if self.fail.replace(false) {
+                if let Some(remaining) = self.fail.get().checked_sub(1) {
+                    self.fail.set(remaining);
                     return Err(PlatformError::Storage("injected failure".into()));
                 }
                 for condition in transaction.conditions {
@@ -2359,6 +2366,7 @@ mod tests {
     enum Reply {
         Accepted(u64),
         NotSentSessionChanged,
+        NotSentPermissionDenied,
         Rejected,
         Unknown,
         Pending,
@@ -2418,6 +2426,9 @@ mod tests {
                         serde_json::from_value(json!({"sequence":sequence}))
                             .map_err(|_| RpcCallError::InvalidResponse)
                     }
+                    Reply::NotSentPermissionDenied => Err(RpcCallError::NotSent(ClientError::PermissionDenied {
+                        method: "orchestration.dispatchCommand".into(),
+                    })),
                     Reply::NotSentSessionChanged => {
                         Err(RpcCallError::NotSent(ClientError::SessionChanged))
                     }
@@ -2457,26 +2468,69 @@ mod tests {
             .unwrap();
     }
     #[test]
-    fn thread_action_unsent_after_session_change_is_discarded() {
+    fn unsent_thread_actions_are_discarded() {
         block_on(async {
-            let storage = AtomicStorage::default();
-            let queue = OperationQueue::for_thread_actions(env());
-            enqueue(&queue, &storage).await;
-            let id = CommandId("c".into());
-            let endpoint = Endpoint::new(Reply::NotSentSessionChanged);
-            let report = queue.dispatch(&storage, &endpoint, &id).await.unwrap();
+            for reply in [Reply::NotSentSessionChanged, Reply::NotSentPermissionDenied] {
+                let storage = AtomicStorage::default();
+                let queue = OperationQueue::for_thread_actions(env());
+                enqueue(&queue, &storage).await;
+                let id = CommandId("c".into());
+                let endpoint = Endpoint::new(reply);
+                let report = queue.dispatch(&storage, &endpoint, &id).await.unwrap();
 
-            assert!(matches!(report.outcome, CommandOutcome::NotSent));
-            assert!(report.persistence_error.is_none());
-            assert!(queue.status(&id).is_none());
-            assert_eq!(
-                storage
-                    .get(StorageArea::Ordinary, queue.key(&id))
-                    .await
-                    .unwrap(),
-                None
-            );
+                match reply {
+                    Reply::NotSentPermissionDenied => {
+                        assert!(matches!(report.outcome, CommandOutcome::Rejected { .. }))
+                    }
+                    _ => assert!(matches!(report.outcome, CommandOutcome::NotSent)),
+                }
+                assert!(report.persistence_error.is_none());
+                assert!(queue.status(&id).is_none());
+                assert_eq!(
+                    storage
+                        .get(StorageArea::Ordinary, queue.key(&id))
+                        .await
+                        .unwrap(),
+                    None
+                );
+            }
         });
+    }
+
+    #[test]
+    fn unsent_thread_action_warns_when_both_cleanup_writes_fail() {
+        let ((), warnings) = outbox_warnings::capture(|| {
+            block_on(async {
+                let storage = AtomicStorage::default();
+                let queue = OperationQueue::for_thread_actions(env());
+                enqueue(&queue, &storage).await;
+                let fail = storage.fail.clone();
+                let endpoint = Endpoint {
+                    on_call: Some(Box::new(move || fail.set(2))),
+                    ..Endpoint::new(Reply::NotSentSessionChanged)
+                };
+                let id = CommandId("c".into());
+                let report = queue.dispatch(&storage, &endpoint, &id).await.unwrap();
+                assert!(report.persistence_error.is_some());
+                let key = queue.key(&id);
+                let saved = storage
+                    .get(StorageArea::Ordinary, key.clone())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    decode_stored_operation::<i32>(&key, &saved).unwrap().status,
+                    CommandStatus::UnknownDelivery
+                );
+            })
+        });
+        assert_eq!(
+            warnings,
+            [
+                "Could not remove an unsent thread action from the outbox",
+                "Could not save the unsent thread action for outbox cleanup",
+            ]
+        );
     }
 
     #[test]
@@ -2515,7 +2569,7 @@ mod tests {
                 enqueue(&queue, &storage).await;
                 let fail_receipt = storage.fail.clone();
                 let endpoint = Endpoint {
-                    on_call: Some(Box::new(move || fail_receipt.set(true))),
+                    on_call: Some(Box::new(move || fail_receipt.set(1))),
                     ..Endpoint::new(Reply::Accepted(5))
                 };
                 let id = CommandId("c".into());
@@ -2824,7 +2878,7 @@ mod tests {
         block_on(async {
             let storage = AtomicStorage::default();
             let queue = OperationQueue::<i32>::new(env());
-            storage.fail.set(true);
+            storage.fail.set(1);
             assert!(
                 queue
                     .enqueue::<WsOrchestrationV2DispatchCommandRpc>(
@@ -2842,7 +2896,7 @@ mod tests {
             );
             assert!(queue.records().is_empty());
             enqueue(&queue, &storage).await;
-            storage.fail.set(true);
+            storage.fail.set(1);
             let endpoint = Endpoint::new(Reply::Accepted(1));
             assert!(
                 queue
@@ -3140,7 +3194,7 @@ mod tests {
             enqueue(&queue, &storage).await;
             let failed_storage = storage.fail.clone();
             let endpoint = Endpoint {
-                on_call: Some(Box::new(move || failed_storage.set(true))),
+                on_call: Some(Box::new(move || failed_storage.set(1))),
                 ..Endpoint::new(Reply::Accepted(5))
             };
             let id = CommandId("c".into());

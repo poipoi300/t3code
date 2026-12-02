@@ -1966,6 +1966,15 @@ mod delivery_tests {
             };
             migrated.push((legacy, target, bytes));
         }
+        // Overlay(None) serializes as null for both halves, exactly like legacy unit controls.
+        let empty_overlay = fixture.seed_legacy_control(json!({
+            "type":"message.dispatch", "commandId":"composer-empty", "threadId":"t1",
+            "messageId":"m-empty", "text":"hello", "attachments":[],
+            "createdBy":"user", "creationSource":"web", "dispatchMode":{"type":"start_immediately"}
+        }));
+        let overlay_bytes = fixture
+            .stored(&empty_overlay)
+            .expect("stored composer overlay");
         let pending = fixture.seed_pending_message();
         fixture.platform.fake.fail_next_removal(OUTBOX_NAMESPACE);
         fixture.restart();
@@ -1988,6 +1997,10 @@ mod delivery_tests {
         );
         for _ in 0..2 {
             fixture.restart();
+            assert_eq!(
+                fixture.stored(&empty_overlay).as_ref(),
+                Some(&overlay_bytes)
+            );
             for (legacy, target, bytes) in &migrated {
                 assert!(
                     fixture.stored(legacy).is_none(),
