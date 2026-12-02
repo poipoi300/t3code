@@ -933,6 +933,14 @@ pub async fn run(invocation: Invocation) -> Result<(), CliError> {
                 )
                 .await
                 .map_err(CliError::Usage)?;
+            for key in [
+                t3_host::service_launcher::SERVICE_LAUNCHER_SOCKET_ENV,
+                t3_host::service_launcher::SERVICE_LAUNCHER_CONTEXT_ENV,
+                t3_host::service_launcher::NODE_CHANNEL_FD_ENV,
+                t3_host::service_launcher::NODE_CHANNEL_SERIALIZATION_MODE_ENV,
+            ] {
+                inputs.env.remove(key);
+            }
             if launcher.managed() {
                 inputs.service_managed = true;
             }

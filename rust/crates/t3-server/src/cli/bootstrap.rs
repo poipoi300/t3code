@@ -248,11 +248,6 @@ pub fn open_inherited_node_ipc_stream(
     if raw < 3 {
         return Err("IPC message is malformed.");
     }
-    match fcntl(raw, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)) {
-        Ok(_) => {}
-        Err(nix::errno::Errno::EBADF) => return Ok(None),
-        Err(_) => return Err("IPC transport failed."),
-    }
     let duped = match FileDescriptor::dup(&Inherited(raw)) {
         Ok(fd) => fd,
         Err(filedescriptor::Error::Dup { source, .. })
@@ -265,6 +260,20 @@ pub fn open_inherited_node_ipc_stream(
     let stat = nix::sys::stat::fstat(duped.as_raw_fd()).map_err(|_| "IPC message is malformed.")?;
     if (stat.st_mode & nix::libc::S_IFMT) != nix::libc::S_IFSOCK {
         return Err("IPC message is malformed.");
+    }
+    let sock_type =
+        nix::sys::socket::getsockopt(&duped.as_fd(), nix::sys::socket::sockopt::SockType)
+            .map_err(|_| "IPC message is malformed.")?;
+    if sock_type != nix::sys::socket::SockType::Stream {
+        return Err("IPC message is malformed.");
+    }
+    if nix::sys::socket::getsockname::<nix::sys::socket::UnixAddr>(duped.as_raw_fd()).is_err() {
+        return Err("IPC message is malformed.");
+    }
+    match fcntl(raw, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)) {
+        Ok(_) => {}
+        Err(nix::errno::Errno::EBADF) => return Ok(None),
+        Err(_) => return Err("IPC transport failed."),
     }
     let owned = duped
         .as_fd()
@@ -418,11 +427,60 @@ mod tests {
         assert!(open_inherited_node_ipc_stream("999999").unwrap().is_none());
 
         let temp_file = tempfile::NamedTempFile::new().unwrap();
-        let file_fd = temp_file.as_file().as_raw_fd().to_string();
+        let raw_file_fd = temp_file.as_file().as_raw_fd();
+        nix::fcntl::fcntl(
+            raw_file_fd,
+            nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty()),
+        )
+        .unwrap();
         assert_eq!(
-            open_inherited_node_ipc_stream(&file_fd).unwrap_err(),
+            open_inherited_node_ipc_stream(&raw_file_fd.to_string()).unwrap_err(),
             "IPC message is malformed.",
             "regular file fd must be rejected by S_IFSOCK"
+        );
+        let file_flags = nix::fcntl::fcntl(raw_file_fd, nix::fcntl::FcntlArg::F_GETFD).unwrap();
+        assert_eq!(
+            file_flags & nix::fcntl::FdFlag::FD_CLOEXEC.bits(),
+            0,
+            "rejected non-socket fd must not have its FD_CLOEXEC mutated"
+        );
+
+        let (dgram_a, _dgram_b) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let raw_dgram_fd = dgram_a.as_raw_fd();
+        nix::fcntl::fcntl(
+            raw_dgram_fd,
+            nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty()),
+        )
+        .unwrap();
+        assert_eq!(
+            open_inherited_node_ipc_stream(&raw_dgram_fd.to_string()).unwrap_err(),
+            "IPC message is malformed.",
+            "SOCK_DGRAM unix socket must be rejected"
+        );
+        let dgram_flags = nix::fcntl::fcntl(raw_dgram_fd, nix::fcntl::FcntlArg::F_GETFD).unwrap();
+        assert_eq!(
+            dgram_flags & nix::fcntl::FdFlag::FD_CLOEXEC.bits(),
+            0,
+            "rejected datagram socket fd must not have its FD_CLOEXEC mutated"
+        );
+
+        let tcp_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let raw_tcp_fd = tcp_listener.as_raw_fd();
+        nix::fcntl::fcntl(
+            raw_tcp_fd,
+            nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty()),
+        )
+        .unwrap();
+        assert_eq!(
+            open_inherited_node_ipc_stream(&raw_tcp_fd.to_string()).unwrap_err(),
+            "IPC message is malformed.",
+            "AF_INET socket must be rejected"
+        );
+        let tcp_flags = nix::fcntl::fcntl(raw_tcp_fd, nix::fcntl::FcntlArg::F_GETFD).unwrap();
+        assert_eq!(
+            tcp_flags & nix::fcntl::FdFlag::FD_CLOEXEC.bits(),
+            0,
+            "rejected TCP socket fd must not have its FD_CLOEXEC mutated"
         );
 
         let (pipe_r, _pipe_w) = nix::unistd::pipe().unwrap();

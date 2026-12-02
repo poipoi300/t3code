@@ -1317,9 +1317,7 @@ async fn service_launcher_cli_supervises_serve_over_ipc_and_commits_trial_on_rea
     std::fs::set_permissions(&version_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     let installed_bin = version_dir.join("t3");
-    if std::fs::hard_link(env!("CARGO_BIN_EXE_t3"), &installed_bin).is_err() {
-        std::fs::copy(env!("CARGO_BIN_EXE_t3"), &installed_bin).unwrap();
-    }
+    std::fs::copy(env!("CARGO_BIN_EXE_t3"), &installed_bin).unwrap();
     std::fs::set_permissions(&installed_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(
         version_dir.join(".install-complete"),
@@ -1428,4 +1426,128 @@ async fn service_launcher_cli_supervises_serve_over_ipc_and_commits_trial_on_rea
         .unwrap();
     assert!(exit.success(), "{exit:?}");
     assert!(home.join("runtime/.service-stopping").is_file());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn typescript_service_launcher_supervises_rust_serve_over_node_channel_fd() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .unwrap();
+    let ts_launcher = repo_root.join("apps/server/src/serviceLauncher.ts");
+    if !ts_launcher.is_file()
+        || std::process::Command::new("node")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_err_and(|_| true)
+    {
+        return;
+    }
+
+    let root = TempDir::new().unwrap();
+    std::fs::create_dir_all(root.path().join("account")).unwrap();
+    let home = root.path().join("ts-service-home");
+    let version = env!("CARGO_PKG_VERSION");
+    let version_dir = home.join("runtime/versions").join(version);
+    std::fs::create_dir_all(&version_dir).unwrap();
+    for dir in [
+        home.join("runtime"),
+        home.join("runtime/versions"),
+        version_dir.clone(),
+    ] {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let installed_bin = version_dir.join("t3");
+    std::fs::copy(env!("CARGO_BIN_EXE_t3"), &installed_bin).unwrap();
+    std::fs::set_permissions(&installed_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        version_dir.join(".install-complete"),
+        format!("{version}\n"),
+    )
+    .unwrap();
+
+    std::fs::create_dir_all(home.join("userdata/logs")).unwrap();
+    let db_path = home.join("userdata/statev2.sqlite");
+    std::fs::write(&db_path, b"").unwrap();
+    std::fs::write(
+        home.join("service.env"),
+        "T3CODE_LAN=false\nT3CODE_PORT=0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("runtime/service-state.json"),
+        serde_json::to_string_pretty(&json!({
+            "protocol": 4,
+            "activeVersion": "0.0.1",
+            "update": {
+                "id": "ts-parent-rust-child-1",
+                "status": "pending",
+                "fromVersion": "0.0.1",
+                "targetVersion": version,
+                "dbPath": db_path,
+            }
+        }))
+        .unwrap()
+            + "\n",
+    )
+    .unwrap();
+
+    let log_path = home.join("userdata/logs/ts-launcher.log");
+    let ts_launcher_url = format!("file://{}", ts_launcher.display());
+    let runner = format!(
+        "import {{ main }} from {:?};\nawait main({{ baseDir: {:?}, logFile: {:?} }});\n",
+        ts_launcher_url,
+        home.to_string_lossy(),
+        log_path.to_string_lossy(),
+    );
+    let mut ts_proc = program(root.path(), "node")
+        .args(["--input-type=module", "-e", &runner])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let runtime_file = home.join("userdata/server-runtime.json");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !runtime_file.is_file() {
+            if let Some(status) = ts_proc.try_wait().unwrap() {
+                let mut err_buf = String::new();
+                if let Some(mut se) = ts_proc.stderr.take() {
+                    use tokio::io::AsyncReadExt;
+                    let _ = se.read_to_string(&mut err_buf).await;
+                }
+                panic!("TS launcher exited early with {status:?}: {err_buf}");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("Rust t3 serve did not become ready under TS serviceLauncher");
+
+    let runtime_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&runtime_file).unwrap()).unwrap();
+    assert_eq!(runtime_json["serviceManaged"], true);
+    assert_eq!(runtime_json["serverVersion"], version);
+
+    let committed_state: Value = serde_json::from_str(
+        &std::fs::read_to_string(home.join("runtime/service-state.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(committed_state["activeVersion"], version);
+    assert_eq!(committed_state["update"]["status"], "committed");
+    assert_eq!(committed_state["update"]["id"], "ts-parent-rust-child-1");
+
+    if let Some(raw_pid) = ts_proc.id().and_then(|id| i32::try_from(id).ok())
+        && let Some(pid) = rustix::process::Pid::from_raw(raw_pid)
+    {
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(15), ts_proc.wait()).await;
 }

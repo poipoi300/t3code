@@ -82,6 +82,14 @@ mod enabled {
             mut options: ManagerOptions,
             launch: Arc<dyn TerminalLaunchPreparation>,
         ) -> crate::Result<Self> {
+            for key in [
+                t3_host::service_launcher::SERVICE_LAUNCHER_SOCKET_ENV,
+                t3_host::service_launcher::SERVICE_LAUNCHER_CONTEXT_ENV,
+                t3_host::service_launcher::NODE_CHANNEL_FD_ENV,
+                t3_host::service_launcher::NODE_CHANNEL_SERIALIZATION_MODE_ENV,
+            ] {
+                options.env.remove(key);
+            }
             options.max_queued_output = options.max_queued_output.min(64 * 1024);
             let manager =
                 TerminalManager::new(options).map_err(|e| crate::Error::Service(e.to_string()))?;
