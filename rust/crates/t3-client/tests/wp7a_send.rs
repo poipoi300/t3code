@@ -125,6 +125,35 @@ fn request(frame: Frame) -> Request {
 type Service = SendService<FakePlatform, SessionEndpoint>;
 
 #[test]
+fn main_composer_groups_the_excess_in_the_provider_prompt_limit() {
+    block_on(async {
+        let platform = Rc::new(FakePlatform::default());
+        let (store, generation) = store();
+        let (wire, mut requests) = mpsc::unbounded::<Frame>();
+        let (_peer, incoming) = mpsc::unbounded::<Result<Frame, mpsc::SendError>>();
+        let (endpoint, _driver) = rpc::session(wire, incoming, key().environment, grants(), 0);
+        let service = Service::new(
+            key().environment,
+            platform,
+            store,
+            OrchestrationV2CreationSource::Web,
+        );
+        service
+            .connect(generation, Rc::new(endpoint), config())
+            .expect("connect");
+        match service.send_message(&key(), "x".repeat(121_000)).await {
+            Err(t3_client::ClientError::Rejected { message, .. }) => assert_eq!(
+                message,
+                "Prompt is 1,000 characters over the 120,000-character limit. Shorten or split it before sending."
+            ),
+            Err(other) => panic!("unexpected error: {other}"),
+            Ok(_) => panic!("over-limit main composer prompt was accepted"),
+        }
+        assert!(requests.next().now_or_never().flatten().is_none());
+    });
+}
+
+#[test]
 fn unreadable_recovery_receipts_keep_the_outbox_and_retry_without_another_dispatch() {
     block_on(async {
         use t3_client::{

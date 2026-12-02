@@ -875,10 +875,9 @@ impl BoundThread {
         if commands.is_empty() {
             return parent_result;
         }
+        // Only the unwatch plan can have multiple writes. They target the captured links,
+        // independently of later runs. Each write still requires the original selection and session.
         for planned in commands {
-            if !child_still_current()? {
-                return parent_result;
-            }
             self.binding
                 .endpoint(client, selected().as_ref())?
                 .command::<WsOrchestrationV2DispatchCommandRpc>(planned.command)

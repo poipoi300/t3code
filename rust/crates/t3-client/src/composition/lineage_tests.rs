@@ -1369,6 +1369,33 @@ fn native_agent_stop_requires_claude_active_status_and_a_strong_native_id() {
 }
 
 #[test]
+fn a_native_agent_stop_never_interrupts_the_child_run() {
+    let mut fixture = Fixture::new();
+    fixture.edit_shell(|shell| shell.threads[5].active_run_id = Some(RunId("child-run".into())));
+    put_agent(&fixture, |agent| {
+        agent["origin"] = json!("provider_native");
+        agent["driver"] = json!("claudeAgent");
+        agent["nativeTaskRef"] =
+            json!({"driver":"claudeAgent","strength":"strong","nativeId":"task-id"});
+    });
+    let stop = lineage_stop_for(&fixture).expect("native stop visible");
+    fixture
+        .pool
+        .run_until(
+            fixture
+                .parent
+                .stop_lineage(&fixture.client, || Some(key("host")), &stop),
+        )
+        .expect("native stop");
+    let calls = fixture.server.calls(WRITE);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["type"], "subagent.stop");
+    assert_eq!(calls[0]["threadId"], "host");
+    assert_eq!(calls[0]["runId"], "owning-run");
+    assert_eq!(calls[0]["subagentId"], "task");
+}
+
+#[test]
 fn permission_write_outcomes_keep_the_draft_and_fence_message_delivery() {
     for (mode_ack, message_ack, expected_writes, uncertain_message) in
         [("unknown", "ok", 1, false), ("ok", "unknown", 2, true)]
@@ -1859,16 +1886,24 @@ fn side_chat_refuses_an_overlong_prompt_with_the_composer_wording() {
         .parent
         .side_chat(&fixture.client, &key("child").thread)
         .expect("child");
-    let r = fixture.parent.prepare_side_message(
-        &fixture.client,
-        Some(&key("host")),
-        child,
-        "x".repeat(120_001),
-    );
-    assert!(
-        matches!(r, Err(ClientError::Rejected { ref message, .. }) if message ==
-        "Prompt is 1 character over the 120,000-character limit. Shorten or split it before sending.")
-    );
+    for (length, excess) in [(120_001, "1 character"), (121_000, "1,000 characters")] {
+        let result = fixture.parent.prepare_side_message(
+            &fixture.client,
+            Some(&key("host")),
+            child.clone(),
+            "x".repeat(length),
+        );
+        match result {
+            Err(ClientError::Rejected { message, .. }) => assert_eq!(
+                message,
+                format!(
+                    "Prompt is {excess} over the 120,000-character limit. Shorten or split it before sending."
+                )
+            ),
+            Err(other) => panic!("unexpected error: {other}"),
+            Ok(_) => panic!("over-limit prompt was prepared"),
+        }
+    }
     assert!(fixture.server.calls(WRITE).is_empty());
 }
 
@@ -2303,4 +2338,92 @@ fn prompt_revisions_distinguish_edits_from_attachment_changes() {
             .expect("document edit");
     }
     assert_eq!(service.prompt_revision(&id), after_typing + 2);
+}
+
+#[test]
+fn child_unwatch_batch_ignores_new_runs_but_checks_the_selection_before_each_write() {
+    for navigate in [false, true] {
+        let mut fixture = Fixture::new();
+        put_agent(&fixture, |agent| agent["runId"] = Value::Null);
+        let stop = lineage_stop_for(&fixture).expect("app-owned stop");
+        let mut child =
+            crate::testing::environment::projection("agent", "Agent", json!([]), json!([]));
+        child["thread"]["pullRequests"] = json!([7, 8].map(|number| {
+            json!({
+                "host":"github.com", "repository":"t3/test", "number":number,
+                "url":format!("https://github.com/t3/test/pull/{number}"), "source":"manual",
+                "linkedAt":"2026-01-01T00:00:00Z", "snapshot":null, "stack":null,
+                "watch":{"startedAt":"2026-01-01T00:00:00Z","headSha":null,
+                    "failedChecks":[],"passed":false,"remarksThrough":"2026-01-01T00:00:00Z",
+                    "remarkIds":[],"conflicting":false,"wakes":0}
+            })
+        }));
+        let projection: OrchestrationV2ThreadProjection =
+            serde_json::from_value(child.clone()).expect("two watched PRs on the child projection");
+        assert_eq!(
+            projection
+                .thread
+                .pull_requests
+                .flatten()
+                .expect("watched links")
+                .len(),
+            2
+        );
+        fixture
+            .server
+            .reply("orchestration.getThreadProjection", Ok(child));
+        let ack = fixture.server.defer_reply(WRITE);
+        let selected = Rc::new(RefCell::new(key("host")));
+        let current = selected.clone();
+        let parent = fixture.parent.clone();
+        let runtime = fixture.client.clone();
+        let (sender, mut result) = oneshot::channel();
+        fixture
+            .pool
+            .spawner()
+            .spawn_local(async move {
+                let _ = sender.send(
+                    parent
+                        .stop_lineage(&runtime, || Some(current.borrow().clone()), &stop)
+                        .await,
+                );
+            })
+            .expect("spawn stop");
+        fixture.pool.run_until_stalled();
+        let writes = fixture.server.calls(WRITE);
+        assert_eq!(
+            writes.len(),
+            1,
+            "unwatch did not start: {:?}",
+            result.try_recv()
+        );
+        assert_eq!(writes[0]["type"], "thread.pull-request.watch");
+        assert_eq!(writes[0]["threadId"], "agent");
+        assert_eq!(writes[0]["number"], 7);
+        assert_eq!(writes[0]["watching"], false);
+        if navigate {
+            *selected.borrow_mut() = key("other");
+        } else {
+            fixture.edit_shell(|shell| {
+                let child = &mut shell.threads[5];
+                child.active_run_id = Some(RunId("new-run".into()));
+                child.latest_run_id = child.active_run_id.clone();
+            });
+        }
+        ack.send(Ok(json!({"sequence":7})))
+            .expect("acknowledge the first unwatch");
+        let result = fixture.finish(result);
+        let writes = fixture.server.calls(WRITE);
+        if navigate {
+            assert!(matches!(result, Err(ClientError::SessionChanged)));
+            assert_eq!(writes.len(), 1);
+        } else {
+            result.expect("a new run cannot invalidate the remaining unwatch");
+            assert_eq!(writes.len(), 2);
+            assert_eq!(writes[1]["type"], "thread.pull-request.watch");
+            assert_eq!(writes[1]["threadId"], "agent");
+            assert_eq!(writes[1]["number"], 8);
+            assert_eq!(writes[1]["watching"], false);
+        }
+    }
 }
