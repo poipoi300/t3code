@@ -32,6 +32,15 @@ fn clone_url_and_destination_match_typescript() {
               "git clone https://localhost/owner/repo.git", "localhost:owner/repo.git",
               "https://localhost/owner/aux.git", "https://localhost/owner/repo.git?x=1#y",
             ];
+            for (const prefix of ["", "git@", "ssh://", "https://", "http://", "ftp://", "ssh://user@", "git://", "HTTPS://"]) {
+              for (const host of ["LOCALHOST", "localhost", "[::1]", "", "a@b", "bad host", "aux", "a@", "a@b@", "%zz", "a\\b"]) {
+                for (const separator of [":", "/", "::", ":/", ":2222/", ":ab/", ":0/", "//"]) {
+                  for (const path of ["org/repo.git", ".git", "org/.git", "org/x.git/?q", "org/../repo", "a b/r", "/org/r", ""]) {
+                    cases.push(prefix + host + separator + path);
+                  }
+                }
+              }
+            }
             const paths = [
               ["~/", "~/\u0000/tmp/x"], ["~/", "~//tmp/x"], ["/workspace/", "/workspace/relative"],
               ["C:\\", "C:\\D:\\repo"], ["/workspace/", "/workspace/~/other"], ["", "/tmp"],
@@ -61,28 +70,29 @@ fn clone_url_and_destination_match_typescript() {
             "{case}"
         );
     }
+    let mut mismatches = Vec::new();
     for case in cases["urls"].as_array().expect("URL cases") {
         let url = case[0].as_str().expect("fixture URL");
-        assert_eq!(
+        let actual = [
             json!(clone_url_protocol(url).map(CloneProtocol::as_str)),
-            case[1],
-            "{url}"
-        );
-        assert_eq!(
             json!(clone_url_for_protocol(url, CloneProtocol::Ssh)),
-            case[2],
-            "{url}"
-        );
-        assert_eq!(
             json!(clone_url_for_protocol(url, CloneProtocol::Https)),
-            case[3],
-            "{url}"
-        );
-        assert_eq!(
             json!(get_clone_directory_path(url, true, None)),
-            case[4],
-            "{url}"
-        );
-        assert_eq!(json!(normalize_pasted_clone_url(url)), case[5], "{url}");
+            json!(normalize_pasted_clone_url(url)),
+        ];
+        if actual.as_slice() != &case.as_array().expect("oracle row")[1..] {
+            mismatches.push(format!("{url:?} actual={actual:?} TS={case}"));
+        }
     }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches\n{}",
+        mismatches.len(),
+        mismatches
+            .iter()
+            .take(30)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
 }

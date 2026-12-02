@@ -5,7 +5,7 @@ use crate::{
     connection::Phase,
     navigation::new_thread::Destination,
     operations,
-    platform::{Platform, PlatformError},
+    platform::Platform,
     rpc::{RpcCallError, RpcEndpoint, SessionEndpoint},
     services::{
         resources::{Resource, ResourcePolicy},
@@ -27,15 +27,92 @@ use std::{
 };
 use t3_contracts::{rpc::*, server::ServerConfig, source_control::SourceControlDiscoveryResult};
 
-const PROVIDERS: &[(&str, &str)] = &[
-    ("github", "GitHub"),
-    ("cursor-origin", "Cursor Origin"),
-    ("gitlab", "GitLab"),
-    ("gitcafe", "GitCafe"),
-    ("forgejo", "Forgejo"),
-    ("bitbucket", "Bitbucket"),
-    ("azure-devops", "Azure DevOps"),
+const PROVIDERS: &[(&str, &str, &str)] = &[
+    ("github", "GitHub", "owner/repo"),
+    ("cursor-origin", "Cursor Origin", "owner/repo"),
+    ("gitlab", "GitLab", "group/project"),
+    ("gitcafe", "GitCafe", "owner/repo"),
+    ("forgejo", "Forgejo", "owner/repo"),
+    ("bitbucket", "Bitbucket", "workspace/repository"),
+    ("azure-devops", "Azure DevOps", "project/repository"),
 ];
+
+fn repository_placeholder(source: &str) -> Label {
+    if source == "url" {
+        return Label::key("Enter Git clone URL");
+    }
+    let (_, label, path) = PROVIDERS
+        .iter()
+        .copied()
+        .find(|(kind, _, _)| *kind == source)
+        .unwrap_or((source, source, "owner/repo"));
+    Label::Key(format!("Enter {label} repository ({path})"))
+}
+
+fn source_control_rejection(result: RpcCallError) -> ClientError {
+    if let RpcCallError::Rejected(errors) = &result
+        && let Some((provider, operation, detail)) = errors.iter().find_map(|error| {
+            (error["_tag"] == "SourceControlRepositoryError").then_some((
+                error["provider"].as_str()?,
+                error["operation"].as_str()?,
+                error["detail"].as_str()?,
+            ))
+        })
+    {
+        return ClientError::Rejected {
+            message: format!(
+                "Source control repository operation {operation} failed for {provider}: {detail}"
+            ),
+            detail: None,
+        };
+    }
+    project_write_error(result)
+}
+
+#[derive(Debug)]
+pub struct SubmitFailure {
+    pub title: Option<&'static str>,
+    pub error: ClientError,
+}
+
+impl SubmitFailure {
+    fn for_step(step: Step, error: ClientError, environment_label: Option<&str>) -> Self {
+        let (title, error) = match (step, error) {
+            (
+                _,
+                error @ (ClientError::Cancelled
+                | ClientError::SessionChanged
+                | ClientError::DeliveryUnknown),
+            ) => (None, error),
+            (_, ClientError::Disconnected) => (
+                Some("Environment unavailable"),
+                ClientError::InvalidPayload(format!(
+                    "{} is not connected.",
+                    environment_label.unwrap_or("The selected environment")
+                )),
+            ),
+            (Step::Repository, error @ ClientError::InvalidPayload(_)) => {
+                (Some("Repository name incomplete"), error)
+            }
+            (Step::Repository, error) => (Some("Repository lookup failed"), error),
+            (Step::LocalFolder, ClientError::PermissionDenied { .. }) => (
+                Some("Cannot add project"),
+                ClientError::InvalidPayload("This connection cannot add projects.".into()),
+            ),
+            (Step::CloneDestination, ClientError::PermissionDenied { .. }) => (
+                Some("Clone unavailable"),
+                ClientError::InvalidPayload(
+                    "This connection needs permission to write source control and add projects."
+                        .into(),
+                ),
+            ),
+            (Step::LocalFolder, error) => (Some("Failed to add project"), error),
+            (Step::CloneDestination, error) => (Some("Clone failed"), error),
+            (_, error) => (None, error),
+        };
+        Self { title, error }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Label {
@@ -783,7 +860,7 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                     .then_with(|| a.0.cmp(b.0))
             });
             let settings = serde_json::to_value(&config.settings).unwrap_or_default();
-            for (kind, label) in providers {
+            for (kind, label, _) in providers {
                 let offered = settings["offeredSourceControlProviders"]
                     .get(kind)
                     .and_then(Value::as_bool)
@@ -845,20 +922,7 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                 } else {
                     "Lookup"
                 };
-                view.placeholder = if draft.source == "url" {
-                    Label::key("Enter Git clone URL")
-                } else {
-                    let label = PROVIDERS
-                        .iter()
-                        .find(|(kind, _)| kind == &draft.source)
-                        .map_or(draft.source.as_str(), |(_, label)| *label);
-                    let path = match draft.source.as_str() {
-                        "gitlab" => "namespace/project",
-                        "azure-devops" => "organization/project/repository",
-                        _ => "owner/repository",
-                    };
-                    Label::Key(format!("Enter {label} repository ({path})"))
-                };
+                view.placeholder = repository_placeholder(&draft.source);
                 view.submit_label = Label::key(if busy { "Working" } else { label });
                 view.submit_accessibility = Label::Key(format!("{label} (Enter)"));
             }
@@ -878,6 +942,10 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                     if windows { "win32" } else { "linux" },
                     true,
                 );
+                if browse.browsing && self.is_local_picker_environment(environment) {
+                    view.folder_picker_label = Some(Label::key("Open in Files"));
+                    view.can_pick_folder = !busy;
+                }
                 let endpoint = self.selected_endpoint(environment);
                 let allowed = endpoint.as_ref().is_ok_and(|endpoint| {
                     use t3_contracts::auth::AuthEnvironmentScope;
@@ -1192,10 +1260,49 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
         Ok(Busy(self.state.clone()))
     }
     pub async fn submit(&self, revision: u64) -> Result<Option<Destination>, ClientError> {
+        self.run_submit(revision, None, true).await
+    }
+
+    pub async fn submit_for_palette(
+        &self,
+        revision: u64,
+    ) -> Result<Option<Destination>, SubmitFailure> {
+        self.submit_palette_path(revision, None).await
+    }
+
+    async fn submit_palette_path(
+        &self,
+        revision: u64,
+        path: Option<String>,
+    ) -> Result<Option<Destination>, SubmitFailure> {
+        let draft = self.state.draft.borrow().clone();
+        self.run_submit(revision, path, false)
+            .await
+            .map_err(|error| {
+                let entry = self
+                    .runtime
+                    .environments()
+                    .into_iter()
+                    .find(|entry| Some(&entry.id) == draft.environment.as_ref());
+                SubmitFailure::for_step(
+                    draft.step,
+                    error,
+                    entry.as_ref().map(|entry| entry.label.as_str()),
+                )
+            })
+    }
+
+    async fn run_submit(
+        &self,
+        revision: u64,
+        path: Option<String>,
+        inline: bool,
+    ) -> Result<Option<Destination>, ClientError> {
         let _busy = self.begin(revision)?;
         let flow = self.state.flow.get();
-        let result = self.submit_inner(flow).await;
-        if let Err(error) = &result
+        let result = self.submit_inner(flow, path).await;
+        if inline
+            && let Err(error) = &result
             && self.state.flow.get() == flow
         {
             *self.state.errors.borrow_mut() = Some(error.to_string());
@@ -1203,9 +1310,19 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
         self.state.changed.invalidate();
         result
     }
-    async fn submit_inner(&self, flow: u64) -> Result<Option<Destination>, ClientError> {
-        let draft = self.state.draft.borrow().clone();
+    async fn submit_inner(
+        &self,
+        flow: u64,
+        path: Option<String>,
+    ) -> Result<Option<Destination>, ClientError> {
+        let mut draft = self.state.draft.borrow().clone();
+        if let Some(path) = path {
+            draft.query = path;
+        }
         let environment = draft.environment.clone().ok_or(ClientError::Cancelled)?;
+        if self.state.selected_session.borrow().is_none() && self.endpoint(&environment).is_err() {
+            return Err(ClientError::Disconnected);
+        }
         let endpoint = self.selected_endpoint(&environment)?;
         match draft.step {
             Step::Repository => {
@@ -1229,7 +1346,15 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                         .source_control
                         .repository(&environment, &endpoint, input)
                         .await
-                        .map_err(RpcCallError::into_client_error)?;
+                        .map_err(|error| match error {
+                            RpcCallError::NotSent(_) => ClientError::SessionChanged,
+                            RpcCallError::Rejected(_) => source_control_rejection(error),
+                            RpcCallError::Interrupted => ClientError::Cancelled,
+                            _ => ClientError::Rejected {
+                                message: "An error occurred.".into(),
+                                detail: None,
+                            },
+                        })?;
                     let https = matches!(
                         repository.provider.0.as_str(),
                         "github" | "cursor-origin" | "forgejo"
@@ -1370,9 +1495,19 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                 }
             }
             Step::CloneDestination => {
+                use t3_contracts::auth::AuthEnvironmentScope;
+                if endpoint.grants_scope(AuthEnvironmentScope::SourceControlWrite) != Some(true)
+                    || endpoint.grants_scope(AuthEnvironmentScope::OrchestrationOperate)
+                        != Some(true)
+                {
+                    return Err(ClientError::PermissionDenied {
+                        method: "projectClone.start".into(),
+                    });
+                }
                 let path = self.path(&environment, &draft.query)?;
                 let remote = draft.remote.ok_or(ClientError::Cancelled)?;
                 let lookup = self.lookup_path(&environment, &path).await;
+                let endpoint = self.selected_endpoint(&environment)?;
                 if let Some(existing) = operations::find_existing_add_project(
                     &self.all_projects(),
                     &environment,
@@ -1400,7 +1535,7 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                     .source_control
                     .start_project_clone(environment.clone(), &endpoint, input)
                     .await
-                    .map_err(project_write_error)?;
+                    .map_err(source_control_rejection)?;
                 self.state.completed.set(Some(flow));
                 let this = self.clone();
                 (self.spawn)(
@@ -1568,11 +1703,51 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
             }
         }
     }
-    pub async fn pick_folder(&self, revision: u64) -> Result<Option<Destination>, ClientError> {
-        if revision != self.state.revision.get() {
-            return Err(ClientError::Cancelled);
-        }
-        Err(PlatformError::Unsupported("directory picker".into()).into())
+    fn is_local_picker_environment(&self, environment: &EnvironmentId) -> bool {
+        self.runtime.settings().primary_environment().as_ref() == Some(environment)
+    }
+
+    pub async fn submit_picked_folder(
+        &self,
+        revision: u64,
+        path: String,
+    ) -> Result<Option<Destination>, SubmitFailure> {
+        let draft = self.state.draft.borrow().clone();
+        let picked = (|| {
+            if revision != self.state.revision.get()
+                || !matches!(draft.step, Step::LocalFolder | Step::CloneDestination)
+            {
+                return Err(ClientError::Cancelled);
+            }
+            let environment = draft
+                .environment
+                .as_ref()
+                .ok_or(ClientError::SessionChanged)?;
+            self.selected_endpoint(environment)?;
+            if !self.is_local_picker_environment(environment) {
+                return Err(ClientError::SessionChanged);
+            }
+            if draft.step == Step::LocalFolder {
+                return Ok(path);
+            }
+            let config = self.config(environment)?;
+            let remote = draft.remote.as_deref().ok_or(ClientError::Cancelled)?;
+            let directory = operations::get_clone_directory_path(
+                remote,
+                config.settings.ghq_clone_layout,
+                draft.repository.as_deref(),
+            );
+            let leaf = directory.rsplit('/').next().unwrap_or_default();
+            let case_sensitive = config.environment.platform.os
+                != t3_contracts::environment::ExecutionEnvironmentPlatformOs::Windows;
+            Ok(operations::get_clone_destination_for_picked_folder(
+                &path,
+                leaf,
+                case_sensitive,
+            ))
+        })();
+        let picked = picked.map_err(|error| SubmitFailure::for_step(draft.step, error, None))?;
+        self.submit_palette_path(revision, Some(picked)).await
     }
 }
 
@@ -1710,5 +1885,204 @@ pub fn repository_key(raw: &str) -> String {
         }
     } else {
         format!("{host}/{path}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn submission_fixture(
+        scopes: &[&str],
+        step: Step,
+    ) -> (
+        futures::executor::LocalPool,
+        crate::testing::environment::FakeEnvironment,
+        AddProjectSession<crate::testing::environment::EnvironmentPlatform>,
+    ) {
+        use crate::testing::{CallKind, environment::FakeEnvironment};
+        use futures::task::LocalSpawnExt;
+        let mut pool = futures::executor::LocalPool::new();
+        let spawner = pool.spawner();
+        let spawn: crate::composition::Spawner =
+            Rc::new(move |future| spawner.spawn_local(future).expect("fixture task"));
+        let server = FakeEnvironment::new("palette-fixture", spawn.clone());
+        server.set_label("Palette fixture");
+        server.set_permissions(scopes);
+        server.register("projectClone.start", CallKind::Unary);
+        server.register("projects.mutate", CallKind::Unary);
+        let client = ClientRuntime::new(
+            server.platform(),
+            crate::ClientStore::default(),
+            t3_contracts::orchestration_v2::OrchestrationV2CreationSource::Web,
+            spawn,
+        );
+        let environment = pool
+            .run_until(client.pair(server.pairing()))
+            .expect("pair localhost");
+        pool.run_until_stalled();
+        let session = client.add_project();
+        session
+            .bind_environment(&environment)
+            .expect("bind palette action");
+        *session.state.draft.borrow_mut() = Draft {
+            step,
+            environment: Some(environment),
+            query: "/tmp/s04".into(),
+            remote: Some("https://localhost/team/project.git".into()),
+            ..Draft::default()
+        };
+        (pool, server, session)
+    }
+
+    #[test]
+    fn clone_submission_requires_both_scopes_before_starting_a_write() {
+        for scope in ["orchestration:operate", "source-control:write"] {
+            let (mut pool, server, session) =
+                submission_fixture(&["orchestration:read", scope], Step::CloneDestination);
+            let failure = pool.run_until(session.submit_for_palette(0)).unwrap_err();
+            assert_eq!(failure.title, Some("Clone unavailable"), "{scope}");
+            assert!(server.calls("projectClone.start").is_empty());
+        }
+    }
+
+    #[test]
+    fn picker_cannot_submit_a_native_folder_to_a_remote_environment() {
+        let (mut pool, server, session) = submission_fixture(
+            &["orchestration:read", "orchestration:operate"],
+            Step::LocalFolder,
+        );
+        let failure = pool
+            .run_until(session.submit_picked_folder(0, "/tmp/s04".into()))
+            .unwrap_err();
+        assert!(matches!(failure.error, ClientError::SessionChanged));
+        assert!(server.calls("projects.mutate").is_empty());
+    }
+
+    #[test]
+    fn an_unbound_unavailable_environment_uses_the_palette_title_and_label() {
+        let (mut pool, server, session) = submission_fixture(
+            &["orchestration:read", "orchestration:operate"],
+            Step::LocalFolder,
+        );
+        session.state.selected_session.borrow_mut().take();
+        server.disconnect_sockets();
+        pool.run_until_stalled();
+        let failure = pool.run_until(session.submit_for_palette(0)).unwrap_err();
+        assert_eq!(failure.title, Some("Environment unavailable"));
+        assert!(
+            matches!(failure.error, ClientError::InvalidPayload(message) if message == "Palette fixture is not connected.")
+        );
+        assert!(server.calls("projects.mutate").is_empty());
+    }
+
+    #[test]
+    fn repository_placeholders_use_the_typescript_provider_hints() {
+        let repository_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .unwrap();
+        for (kind, label, _) in PROVIDERS {
+            let definition = std::fs::read_to_string(repository_root.join(format!(
+                "packages/source-control-{kind}/src/shared/definition.ts"
+            )))
+            .unwrap();
+            let hint = definition
+                .lines()
+                .find_map(|line| {
+                    line.trim_start()
+                        .strip_prefix("repositoryPathHint: \"")?
+                        .strip_suffix("\",")
+                })
+                .expect("TypeScript repository hint");
+            assert_eq!(
+                repository_placeholder(kind),
+                Label::key(&format!("Enter {label} repository ({hint})"))
+            );
+        }
+    }
+
+    #[test]
+    fn palette_submission_titles_and_bodies_follow_the_failing_stage() {
+        use Step::*;
+        let rejected = || ClientError::Rejected {
+            message: "Request rejected.".into(),
+            detail: None,
+        };
+        let denied = || ClientError::PermissionDenied {
+            method: "test".into(),
+        };
+        let cases = [
+            (
+                Repository,
+                rejected(),
+                "Repository lookup failed",
+                "Request rejected.",
+            ),
+            (
+                Repository,
+                ClientError::InvalidPayload("Complete the name.".into()),
+                "Repository name incomplete",
+                "Complete the name.",
+            ),
+            (
+                LocalFolder,
+                ClientError::Disconnected,
+                "Environment unavailable",
+                "Fixture host is not connected.",
+            ),
+            (
+                LocalFolder,
+                denied(),
+                "Cannot add project",
+                "This connection cannot add projects.",
+            ),
+            (
+                LocalFolder,
+                rejected(),
+                "Failed to add project",
+                "Request rejected.",
+            ),
+            (
+                CloneDestination,
+                denied(),
+                "Clone unavailable",
+                "This connection needs permission to write source control and add projects.",
+            ),
+            (
+                CloneDestination,
+                rejected(),
+                "Clone failed",
+                "Request rejected.",
+            ),
+        ];
+        for (step, error, title, message) in cases {
+            let failure = SubmitFailure::for_step(step, error, Some("Fixture host"));
+            assert_eq!(failure.title, Some(title));
+            match failure.error {
+                ClientError::InvalidPayload(body) => assert_eq!(body, message),
+                error => assert_eq!(error.to_string(), message),
+            }
+        }
+        for error in [ClientError::SessionChanged, ClientError::DeliveryUnknown] {
+            let wording = error.to_string();
+            let failure = SubmitFailure::for_step(CloneDestination, error, None);
+            assert!(failure.title.is_none());
+            assert_eq!(failure.error.to_string(), wording);
+        }
+    }
+
+    #[test]
+    fn provider_rejection_uses_the_typescript_error_message() {
+        let error = RpcCallError::Rejected(vec![json!({
+            "_tag": "SourceControlRepositoryError",
+            "provider": "github",
+            "operation": "lookup",
+            "detail": "Repository unavailable."
+        })]);
+        assert_eq!(
+            source_control_rejection(error).to_string(),
+            "Source control repository operation lookup failed for github: Repository unavailable."
+        );
     }
 }

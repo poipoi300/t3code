@@ -130,6 +130,24 @@ mod tests {
     use crate::types::EnvironmentId;
     use t3_contracts::project_clone::{ProjectClonePhase, ProjectCloneStage};
 
+    #[test]
+    fn changed_percentage_updates_existing_notice() {
+        let mut notices = CloneNotices::default();
+        let environment = EnvironmentId("localhost".into());
+        let mut snapshot = clone();
+        assert_eq!(
+            notices
+                .update(&environment, &[snapshot.clone()], None)
+                .len(),
+            1
+        );
+        snapshot.percent = Some(51);
+        assert!(matches!(
+            notices.update(&environment, &[snapshot], None).as_slice(),
+            [Change::Upsert(_, clone)] if clone.percent == Some(51)
+        ));
+    }
+
     fn clone() -> ProjectCloneSnapshot {
         ProjectCloneSnapshot {
             project_id: "project".into(),

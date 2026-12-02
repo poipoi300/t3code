@@ -25,6 +25,7 @@ pub struct Choice {
     pub disabled: bool,
     pub size: String,
     pub too_large: bool,
+    pub invalid_path: bool,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct View {
@@ -185,7 +186,7 @@ impl<P: Platform + Clone + 'static> IgnoredFilesSession<P> {
             truncated: result.is_some_and(|r| r.truncated),
             all_shown_selected: files
                 .iter()
-                .filter(|file| file.byte_length <= COPYABLE_FILE_MAX_BYTES)
+                .filter(|file| crate::workspace::ignored_files::is_copyable(file))
                 .all(|file| selected.contains(&file.path.0)),
             selected_count: selected.files().len(),
             total_count: all.map_or(0, |r| r.files.len()),
@@ -197,10 +198,13 @@ impl<P: Platform + Clone + 'static> IgnoredFilesSession<P> {
                 .map(|file| Choice {
                     file: file.clone(),
                     selected: selected.contains(&file.path.0),
-                    disabled: file.byte_length > COPYABLE_FILE_MAX_BYTES
+                    disabled: !crate::workspace::ignored_files::is_copyable(file)
                         || limited && !selected.contains(&file.path.0),
                     size: format_bytes(file.byte_length),
                     too_large: file.byte_length > COPYABLE_FILE_MAX_BYTES,
+                    invalid_path: !crate::workspace::ignored_files::is_project_relative_copy_path(
+                        &file.path.0,
+                    ),
                 })
                 .collect(),
         })

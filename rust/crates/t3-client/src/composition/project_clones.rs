@@ -226,6 +226,23 @@ mod tests {
     }
 
     #[test]
+    fn project_write_error_distinguishes_not_sent_from_a_typed_rejection() {
+        assert!(matches!(
+            project_write_error(RpcCallError::<serde_json::Value>::NotSent(
+                ClientError::Disconnected
+            )),
+            ClientError::SessionChanged
+        ));
+        assert_eq!(
+            project_write_error(RpcCallError::Rejected(vec![
+                serde_json::json!({"message":"Destination is not empty."})
+            ]))
+            .to_string(),
+            "Destination is not empty."
+        );
+    }
+
+    #[test]
     fn clone_action_refuses_stale_session_and_keeps_sent_result_unknown() {
         for sent in [false, true] {
             let (mut pool, server, client, environment) = fixture();

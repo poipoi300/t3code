@@ -1466,18 +1466,20 @@ fn truncate_title(text: &str) -> String {
 }
 
 pub fn get_clone_directory_name(input: &str) -> String {
-    let input = input.split(['?', '#']).next().unwrap_or_default().trim();
+    let input = t3_contracts::wire::trim_js(input.split(['?', '#']).next().unwrap_or_default());
     let scheme = input.find("://");
-    let scp = input
-        .split_once(':')
-        .is_some_and(|(host, _)| host.contains('@') && !host.contains(['/', '\\']));
+    let scp = input.split_once(':').is_some_and(|(host, _)| {
+        host.char_indices()
+            .any(|(index, ch)| ch == '@' && index > 0 && index + 1 < host.len())
+            && !host.contains(['/', '\\'])
+    });
     let has_host = scheme.is_some() || scp;
     let path = scheme.map_or(input, |index| &input[index + 3..]);
     let segments: Vec<_> = path
         .split(['/', '\\', ':'])
-        .filter(|p| !p.trim().is_empty())
+        .filter(|p| !t3_contracts::wire::trim_js(p).is_empty())
         .collect();
-    let last = segments.last().copied().unwrap_or_default().trim();
+    let last = t3_contracts::wire::trim_js(segments.last().copied().unwrap_or_default());
     if has_host
         && (segments.len() < 2 || (segments.len() == 2 && last.bytes().all(|c| c.is_ascii_digit())))
     {
@@ -1492,29 +1494,17 @@ pub fn get_clone_directory_path(remote: &str, ghq: bool, repository: Option<&str
     get_clone_directory_name(repository.unwrap_or(remote))
 }
 fn clone_repository_path(remote: &str) -> Option<String> {
-    let remote = remote.trim();
-    if crate::workspace::projects::is_windows_drive_path(remote) {
+    if crate::workspace::projects::is_windows_drive_path(t3_contracts::wire::trim_js(remote)) {
         return None;
     }
-    let (host, path) = if let Some((scheme, rest)) = remote.split_once("://") {
-        if !matches!(scheme, "http" | "https" | "ssh") {
-            return None;
-        }
-        let (authority, path) = rest.split_once('/')?;
-        let url = url::Url::parse(&format!("{scheme}://{authority}/")).ok()?;
-        (url.host_str()?.to_owned(), path)
-    } else {
-        let (host, path) = remote.split_once(':')?;
-        if path.starts_with('/') {
-            return None;
-        }
-        (host.rsplit('@').next()?.to_owned(), path)
-    };
-    let path = path.split(['?', '#']).next()?.trim_end_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path);
-    let segments: Vec<_> = std::iter::once(host.as_str())
+    let parsed = crate::navigation::add_project_to_machine::parse_clone_url(remote)?;
+    let path = parsed.path.split(['?', '#']).next()?;
+    let mut segments: Vec<_> = std::iter::once(parsed.host)
         .chain(path.split('/').filter(|s| !s.is_empty()))
         .collect();
+    if let Some(last) = segments.last_mut() {
+        *last = last.strip_suffix(".git").unwrap_or(last);
+    }
     if segments.len() < 2 || segments.iter().any(|segment| unsafe_clone_segment(segment)) {
         return None;
     }
@@ -1534,7 +1524,7 @@ fn unsafe_clone_segment(segment: &str) -> bool {
         .split('.')
         .next()
         .unwrap_or_default()
-        .trim_end()
+        .trim_end_matches(' ')
         .to_lowercase();
     matches!(
         name.as_str(),

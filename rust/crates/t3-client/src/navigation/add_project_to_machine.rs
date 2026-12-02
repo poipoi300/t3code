@@ -1,6 +1,7 @@
 //! Cross-machine project clone and the client-mediated relay of selected ignored files.
 use std::rc::Rc;
 
+use crate::workspace::ignored_files::{INVALID_COPY_PATH, is_project_relative_copy_path};
 use futures::{FutureExt, StreamExt, future::join_all, stream::LocalBoxStream};
 use t3_contracts::{
     auth::AuthEnvironmentScope,
@@ -46,21 +47,47 @@ pub(crate) struct CloneUrl<'a> {
     scp: bool,
 }
 
-fn host_and_suffix(value: &str) -> Option<(&str, &str)> {
-    let end = if value.starts_with('[') {
-        value.find(']')? + 1
-    } else {
-        value.find(':').unwrap_or(value.len())
-    };
-    let (host, suffix) = value.split_at(end);
-    if host.is_empty()
-        || host == "[]"
-        || host.contains(['@', '/'])
-        || host.chars().any(char::is_whitespace)
-    {
+const JS_LINE_TERMINATORS: [char; 4] = ['\r', '\n', '\u{2028}', '\u{2029}'];
+
+fn js_space(c: char) -> bool {
+    t3_contracts::wire::trim_js(c.encode_utf8(&mut [0; 4])).is_empty()
+}
+
+fn bracketed_host(value: &str) -> Option<(&str, &str)> {
+    let inner = value.strip_prefix('[')?.split_once(']')?.0;
+    if inner.is_empty() || inner.contains(['@', '/']) || inner.contains(js_space) {
         return None;
     }
-    Some((host, suffix))
+    Some(value.split_at(inner.len() + 2))
+}
+
+fn uri_host(value: &str) -> Option<(&str, bool)> {
+    let port = |suffix: &str| {
+        if suffix.is_empty() {
+            Some(false)
+        } else {
+            let digits = suffix.strip_prefix(':')?;
+            (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(true)
+        }
+    };
+    if let Some((host, custom_port)) =
+        bracketed_host(value).and_then(|(host, suffix)| Some((host, port(suffix)?)))
+    {
+        return Some((host, custom_port));
+    }
+    let (host, suffix) = value.split_at(value.find(':').unwrap_or(value.len()));
+    (!host.is_empty()).then_some((host, port(suffix)?))
+}
+
+fn scp_host_and_path(value: &str) -> Option<(&str, &str)> {
+    let split = bracketed_host(value).or_else(|| {
+        let (host, rest) = value.split_at(value.find(':')?);
+        (!host.is_empty() && !host.contains(['/', '[', ']']) && !host.contains(js_space))
+            .then_some((host, rest))
+    })?;
+    let path = split.1.strip_prefix(':')?;
+    (!path.is_empty() && !path.starts_with('/') && !path.contains(JS_LINE_TERMINATORS))
+        .then_some((split.0, path))
 }
 
 pub(crate) fn parse_clone_url(url: &str) -> Option<CloneUrl<'_>> {
@@ -74,19 +101,10 @@ pub(crate) fn parse_clone_url(url: &str) -> Option<CloneUrl<'_>> {
             continue;
         };
         let (authority, path) = rest.split_once('/')?;
-        if path.is_empty()
-            || authority.chars().any(char::is_whitespace)
-            || path.contains(['\r', '\n', '\u{2028}', '\u{2029}'])
-        {
+        if path.is_empty() || authority.contains(js_space) || path.contains(JS_LINE_TERMINATORS) {
             return None;
         }
-        let (host, port) = host_and_suffix(authority.rsplit('@').next()?)?;
-        let custom_port = port.starts_with(':')
-            && !port[1..].is_empty()
-            && port[1..].bytes().all(|b| b.is_ascii_digit());
-        if !port.is_empty() && !custom_port {
-            return None;
-        }
+        let (host, custom_port) = uri_host(authority.rsplit('@').next()?)?;
         return Some(CloneUrl {
             protocol,
             host,
@@ -95,23 +113,12 @@ pub(crate) fn parse_clone_url(url: &str) -> Option<CloneUrl<'_>> {
             scp: false,
         });
     }
-    // An @ inside the path is literal; userinfo, if any, precedes the ':'.
-    let authority_end = url.find(':')?;
-    let authority_start = url[..authority_end].find('@').map_or(0, |index| index + 1);
-    if authority_start == 1
-        || url[..authority_start].contains('/')
-        || url[..authority_start].chars().any(char::is_whitespace)
-    {
-        return None;
-    }
-    let (host, suffix) = host_and_suffix(&url[authority_start..])?;
-    let path = suffix.strip_prefix(':')?;
-    if path.is_empty()
-        || path.starts_with('/')
-        || path.contains(['\r', '\n', '\u{2028}', '\u{2029}'])
-    {
-        return None;
-    }
+    // The optional userinfo is tried first, then the host may itself contain '@'.
+    let (host, path) = url
+        .split_once('@')
+        .filter(|(user, _)| !user.is_empty() && !user.contains('/') && !user.contains(js_space))
+        .and_then(|(_, rest)| scp_host_and_path(rest))
+        .or_else(|| scp_host_and_path(url))?;
     Some(CloneUrl {
         protocol: CloneProtocol::Ssh,
         host,
@@ -288,6 +295,16 @@ impl<P: Platform + Clone + 'static> MachineClone<P> {
         remote: String,
         path: String,
     ) -> Result<StartedClone, ClientError> {
+        self.start_with_silencer(target, remote, path, |_| {}).await
+    }
+
+    pub async fn start_with_silencer(
+        &self,
+        target: MachineTarget,
+        remote: String,
+        path: String,
+        silence: impl Fn(&ProjectKey),
+    ) -> Result<StartedClone, ClientError> {
         let path = t3_contracts::wire::trim_js(&path);
         if path.is_empty() {
             return Err(ClientError::InvalidPayload(
@@ -304,20 +321,7 @@ impl<P: Platform + Clone + 'static> MachineClone<P> {
             let cwd = TrimmedNonEmptyString(self.source.path.clone());
             async move {
                 let name = file.path.0;
-                let result = endpoint
-                    .call::<WsProjectsReadFileRpc>(ProjectReadFileInput {
-                        cwd,
-                        relative_path: name.clone(),
-                        allow_missing: None,
-                    })
-                    .await
-                    .and_then(|file| {
-                        if file.truncated {
-                            Err(ClientError::InvalidPayload("Too large to copy.".into()))
-                        } else {
-                            Ok(file.contents)
-                        }
-                    });
+                let result = read_copy_file(&endpoint, cwd, &name).await;
                 (name, result)
             }
         }))
@@ -330,6 +334,7 @@ impl<P: Platform + Clone + 'static> MachineClone<P> {
             project: project_id.clone(),
         };
         let clones = self.client.watch_project_clones(&target.environment);
+        silence(&requested);
         let result = endpoint
             .command::<WsProjectCloneStartRpc>(ProjectCloneStartInput {
                 project_id,
@@ -347,8 +352,11 @@ impl<P: Platform + Clone + 'static> MachineClone<P> {
             .map_err(project_write_error)?;
         let project = ProjectKey {
             project: result.project_id,
-            ..requested
+            environment: requested.environment.clone(),
         };
+        if project != requested {
+            silence(&project);
+        }
         let copy = (!files.is_empty()).then(|| {
             let client = self.client.clone();
             let key = project.clone();
@@ -439,7 +447,46 @@ impl<P: Platform + Clone + 'static> MachineClone<P> {
     }
 }
 
-type ReadFile = (String, Result<String, ClientError>);
+type ReadFile = (String, Result<String, String>);
+
+async fn read_copy_file(
+    endpoint: &impl RpcEndpoint,
+    cwd: TrimmedNonEmptyString,
+    path: &str,
+) -> Result<String, String> {
+    if !is_project_relative_copy_path(path) {
+        return Err(INVALID_COPY_PATH.into());
+    }
+    let file = endpoint
+        .call::<WsProjectsReadFileRpc>(ProjectReadFileInput {
+            cwd,
+            relative_path: path.into(),
+            allow_missing: None,
+        })
+        .await
+        .map_err(copy_failure_message)?;
+    if file.truncated {
+        return Err("Too large to copy.".into());
+    }
+    Ok(file.contents)
+}
+
+fn copy_failure_message(error: ClientError) -> String {
+    match error {
+        ClientError::Rejected { message, .. } | ClientError::ServerPermissionDenied(message) => {
+            message
+        }
+        ClientError::SessionChanged | ClientError::DeliveryUnknown => error.to_string(),
+        _ => "An error occurred.".into(),
+    }
+}
+
+fn pending_copy_failures(files: Vec<ReadFile>) -> Vec<String> {
+    files
+        .into_iter()
+        .map(|(path, _)| format!("{path}: {}", ClientError::SessionChanged))
+        .collect()
+}
 
 async fn finish_copy<P: Platform + Clone + 'static>(
     client: ClientRuntime<P>,
@@ -456,11 +503,11 @@ async fn finish_copy<P: Platform + Clone + 'static>(
         futures::select_biased! {
             change = connections.next().fuse() => {
                 if change.is_none() || !target.session.is_current(&client, &target.environment) {
-                    return files.into_iter().map(|(path, _)| format!("{path}: {}", ClientError::SessionChanged)).collect();
+                    return pending_copy_failures(files);
                 }
             }
             frame = clones.next().fuse() => {
-                let Some(frame) = frame else { return Vec::new() };
+                let Some(frame) = frame else { return pending_copy_failures(files) };
                 match frame.iter().find(|clone| clone.project_id == project.project) {
                     Some(clone) if clone.phase == ProjectClonePhase::Done => break,
                     Some(_) => seen = true,
@@ -476,12 +523,16 @@ async fn finish_copy<P: Platform + Clone + 'static>(
             let contents = file?;
             let endpoint = target
                 .session
-                .endpoint(&client, Some(&target.environment))?;
+                .endpoint(&client, Some(&target.environment))
+                .map_err(copy_failure_message)?;
             let relative_path = if subdirectory.is_empty() {
                 path.clone()
             } else {
                 format!("{subdirectory}/{path}")
             };
+            if !is_project_relative_copy_path(&relative_path) {
+                return Err(INVALID_COPY_PATH.into());
+            }
             endpoint
                 .command::<WsProjectsWriteFileRpc>(ProjectWriteFileInput {
                     cwd: cwd.clone(),
@@ -489,8 +540,9 @@ async fn finish_copy<P: Platform + Clone + 'static>(
                     contents,
                 })
                 .await
-                .map_err(project_write_error)?;
-            Ok::<_, ClientError>(())
+                .map_err(project_write_error)
+                .map_err(copy_failure_message)?;
+            Ok::<_, String>(())
         }
         .await;
         if let Err(error) = result {
@@ -629,6 +681,7 @@ mod tests {
     };
     use futures::{executor::LocalPool, task::LocalSpawnExt};
     use serde_json::json;
+    use std::cell::RefCell;
     use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
 
     struct Fixture {
@@ -639,13 +692,23 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
+        fixture_with_listing(true)
+    }
+
+    fn fixture_with_listing(load_listing: bool) -> Fixture {
         let mut pool = LocalPool::new();
         let executor = pool.spawner();
         let spawn: Spawner =
             Rc::new(move |future| executor.spawn_local(future).expect("fixture task"));
         let source = FakeEnvironment::at_origin("source", "https://127.0.0.1", spawn.clone());
         let target = FakeEnvironment::at_origin("target", "https://localhost", spawn.clone());
-        source.set_permissions(&["orchestration:read", "filesystem:read"]);
+        source.set_permissions(&[
+            "orchestration:read",
+            "filesystem:read",
+            "source-control:write",
+        ]);
+        let read_only = FakeEnvironment::at_origin("read-only", "https://127.0.0.2", spawn.clone());
+        read_only.set_permissions(&["orchestration:read"]);
         target.set_permissions(&[
             "orchestration:read",
             "orchestration:operate",
@@ -680,7 +743,10 @@ mod tests {
             })),
         );
         let client = ClientRuntime::new(
-            source.platform().with_environment(&target),
+            source
+                .platform()
+                .with_environment(&target)
+                .with_environment(&read_only),
             ClientStore::default(),
             OrchestrationV2CreationSource::Web,
             spawn,
@@ -690,6 +756,8 @@ mod tests {
             .expect("pair source");
         pool.run_until(client.pair(target.pairing()))
             .expect("pair target");
+        pool.run_until(client.pair(read_only.pairing()))
+            .expect("pair read-only machine");
         pool.run_until_stalled();
         let transfer = client
             .machine_clone(ProjectKey {
@@ -697,22 +765,341 @@ mod tests {
                 project: "project".into(),
             })
             .expect("transfer");
-        let mut ignored = transfer.ignored.watch();
-        pool.run_until(async {
-            loop {
-                let view = ignored.next().await.expect("ignored files");
-                if !view.loading {
-                    assert_eq!(view.selected_count, 1);
-                    break;
+        if load_listing {
+            let mut ignored = transfer.ignored.watch();
+            pool.run_until(async {
+                loop {
+                    let view = ignored.next().await.expect("ignored files");
+                    if !view.loading {
+                        assert_eq!(view.selected_count, 1);
+                        break;
+                    }
                 }
-            }
-        });
+            });
+        }
         Fixture {
             pool,
             source,
             target,
             transfer,
         }
+    }
+
+    fn clone_frame(phase: &str, percent: u8) -> serde_json::Value {
+        json!([{
+            "projectId":"reused","remoteUrl":"https://localhost/team/repo.git",
+            "destinationPath":"/projects/repo","repository":null,"phase":phase,
+            "stage":"checkout","percent":percent,"detail":null,"error":null,
+            "startedAt":"2026-01-01T00:00:00.000Z","endedAt":null,"sequence":u64::from(percent)
+        }])
+    }
+
+    fn prepare_clone(source: &FakeEnvironment, target: &FakeEnvironment, truncated: bool) {
+        source.reply(
+            "projects.readFile",
+            Ok(json!({"relativePath":".env","contents":"KEY=x","byteLength":5,"truncated":truncated})),
+        );
+        target.reply("projectClone.start", Ok(json!({
+            "projectId":"reused","cwd":"/projects/repo","remoteUrl":"https://localhost/team/repo.git","repository":null
+        })));
+    }
+
+    const REMOTE: &str = "https://localhost/team/repo.git";
+    const DESTINATION: &str = "/projects/repo";
+
+    #[test]
+    fn cannot_start_while_the_base_ignored_listing_is_loading() {
+        let Fixture {
+            mut pool,
+            source,
+            target,
+            transfer,
+        } = fixture_with_listing(false);
+        assert!(transfer.ignored.base_loading());
+        let machine = transfer.targets().remove(0);
+        assert!(matches!(
+            pool.run_until(transfer.start(machine, REMOTE.into(), DESTINATION.into())),
+            Err(ClientError::Cancelled)
+        ));
+        assert!(source.calls("projects.readFile").is_empty());
+        assert!(target.calls("projectClone.start").is_empty());
+    }
+
+    #[test]
+    fn unconfined_read_paths_stay_off_the_wire() {
+        let Fixture {
+            mut pool,
+            source,
+            transfer,
+            ..
+        } = fixture();
+        let endpoint = transfer.source_endpoint().unwrap();
+        for path in ["/x", "a/../x", "C:folder", "a\\b", "x\0y", "a//b", "a/./b"] {
+            assert_eq!(
+                pool.run_until(read_copy_file(&endpoint, "/workspace/repo".into(), path)),
+                Err(INVALID_COPY_PATH.into()),
+                "{path:?}"
+            );
+        }
+        assert!(source.calls("projects.readFile").is_empty());
+    }
+
+    #[test]
+    fn copy_reports_the_server_message_for_each_rejected_read_or_write() {
+        let Fixture {
+            mut pool,
+            source,
+            target,
+            transfer,
+        } = fixture();
+        let endpoint = transfer.source_endpoint().unwrap();
+        source.reply(
+            "projects.readFile",
+            Err(json!({
+                "_tag":"ProjectReadFileError","message":"Read refused."
+            })),
+        );
+        let read = pool.run_until(read_copy_file(&endpoint, "/workspace/repo".into(), ".env"));
+        assert_eq!(read, Err("Read refused.".into()));
+
+        target.reply(
+            "projects.writeFile",
+            Err(json!({
+                "_tag":"ProjectWriteFileError","message":"Write refused."
+            })),
+        );
+        let machine = transfer.targets().remove(0);
+        let project = ProjectKey {
+            environment: machine.environment.clone(),
+            project: "reused".into(),
+        };
+        let done = serde_json::from_value(clone_frame("done", 100)).unwrap();
+        let failures = pool.run_until(finish_copy(
+            transfer.client.clone(),
+            project,
+            machine,
+            DESTINATION.into(),
+            String::new(),
+            vec![
+                (".env".into(), read),
+                ("private.txt".into(), Ok("fixture".into())),
+            ],
+            futures::stream::iter([Rc::new(done)]).boxed_local(),
+        ));
+        assert_eq!(
+            failures,
+            [".env: Read refused.", "private.txt: Write refused."]
+        );
+        assert_eq!(target.calls("projects.writeFile").len(), 1);
+    }
+
+    #[test]
+    fn unconfined_destination_subdirectory_cannot_be_written() {
+        let Fixture {
+            mut pool,
+            target,
+            transfer,
+            ..
+        } = fixture();
+        let machine = transfer.targets().remove(0);
+        let project = ProjectKey {
+            environment: machine.environment.clone(),
+            project: "reused".into(),
+        };
+        let done = serde_json::from_value(clone_frame("done", 100)).unwrap();
+        let failures = pool.run_until(finish_copy(
+            transfer.client.clone(),
+            project,
+            machine,
+            DESTINATION.into(),
+            "../outside".into(),
+            vec![(".env".into(), Ok("fixture".into()))],
+            futures::stream::iter([Rc::new(done)]).boxed_local(),
+        ));
+        assert_eq!(failures, [format!(".env: {INVALID_COPY_PATH}")]);
+        assert!(target.calls("projects.writeFile").is_empty());
+    }
+
+    #[test]
+    fn silence_covers_the_requested_project_before_send_and_the_reused_project_on_reply() {
+        let Fixture {
+            mut pool,
+            source,
+            target,
+            transfer,
+        } = fixture();
+        prepare_clone(&source, &target, false);
+        let machine = transfer.targets().remove(0);
+        let silenced = RefCell::new(Vec::new());
+        let started = pool
+            .run_until(transfer.start_with_silencer(
+                machine,
+                REMOTE.into(),
+                DESTINATION.into(),
+                |key| {
+                    silenced
+                        .borrow_mut()
+                        .push((target.calls("projectClone.start").len(), key.clone()));
+                },
+            ))
+            .unwrap();
+        let requested = target.calls("projectClone.start")[0]["projectId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            silenced.into_inner(),
+            [
+                (
+                    0,
+                    ProjectKey {
+                        environment: started.project.environment.clone(),
+                        project: requested.into()
+                    }
+                ),
+                (1, started.project),
+            ]
+        );
+    }
+
+    #[test]
+    fn sibling_workspace_is_not_a_repository_subdirectory() {
+        assert_eq!(
+            project_subdirectory(Some("/code/repo"), "/code/repo-old/app"),
+            ""
+        );
+        assert_eq!(
+            project_subdirectory(Some("/code/repo/"), "/code/repo/app"),
+            "app"
+        );
+    }
+
+    #[test]
+    fn machine_targets_exclude_source_and_machines_without_write_scope_or_connection() {
+        let Fixture {
+            mut pool,
+            target,
+            transfer,
+            ..
+        } = fixture();
+        let environments: Vec<_> = transfer
+            .targets()
+            .into_iter()
+            .map(|target| target.environment.0)
+            .collect();
+        assert_eq!(environments, ["target"]);
+        let mut ungrouped = transfer.source().clone();
+        ungrouped.key.project = "project-with-no-sidebar-group".into();
+        assert_eq!(
+            targets(&transfer.client, &ungrouped)
+                .into_iter()
+                .map(|target| target.environment.0)
+                .collect::<Vec<_>>(),
+            ["target"]
+        );
+        target.disconnect_sockets();
+        pool.run_until_stalled();
+        assert!(transfer.targets().is_empty());
+    }
+
+    #[test]
+    fn copying_waits_for_done_and_reports_truncated_reads() {
+        let Fixture {
+            mut pool,
+            source,
+            target,
+            transfer,
+        } = fixture();
+        prepare_clone(&source, &target, true);
+        let frames = target.stream_updates("subscribeProjectClones");
+        let machine = transfer.targets().remove(0);
+        let started = pool
+            .run_until(transfer.start(machine, REMOTE.into(), DESTINATION.into()))
+            .unwrap();
+        let mut copy = started.copy.unwrap().run;
+        frames.unbounded_send(clone_frame("running", 50)).unwrap();
+        pool.run_until_stalled();
+        assert!(
+            copy.as_mut().now_or_never().is_none(),
+            "copy waits even on a matching running frame"
+        );
+        frames.unbounded_send(clone_frame("done", 100)).unwrap();
+        assert_eq!(pool.run_until(copy), [".env: Too large to copy."]);
+        assert!(target.calls("projects.writeFile").is_empty());
+    }
+
+    #[test]
+    fn disconnect_after_clone_start_reports_pending_files() {
+        let Fixture {
+            mut pool,
+            source,
+            target,
+            transfer,
+        } = fixture();
+        prepare_clone(&source, &target, false);
+        let machine = transfer.targets().remove(0);
+        let started = pool
+            .run_until(transfer.start(machine, REMOTE.into(), DESTINATION.into()))
+            .unwrap();
+        let mut copy = started.copy.unwrap().run;
+        assert!(copy.as_mut().now_or_never().is_none());
+        target.disconnect_sockets();
+        pool.run_until_stalled();
+        assert_eq!(
+            copy.as_mut().now_or_never(),
+            Some(vec![format!(".env: {}", ClientError::SessionChanged)])
+        );
+        assert!(target.calls("projects.writeFile").is_empty());
+    }
+
+    #[test]
+    fn ended_clone_feed_reports_pending_files() {
+        let Fixture {
+            mut pool,
+            target,
+            transfer,
+            ..
+        } = fixture();
+        let machine = transfer.targets().remove(0);
+        let project = ProjectKey {
+            environment: machine.environment.clone(),
+            project: "reused".into(),
+        };
+        let failures = pool.run_until(finish_copy(
+            transfer.client.clone(),
+            project,
+            machine,
+            DESTINATION.into(),
+            String::new(),
+            vec![(".env".into(), Ok("KEY=x".into()))],
+            futures::stream::empty().boxed_local(),
+        ));
+        assert_eq!(failures, [format!(".env: {}", ClientError::SessionChanged)]);
+        assert!(target.calls("projects.writeFile").is_empty());
+    }
+
+    #[test]
+    fn source_change_during_reads_prevents_clone_start() {
+        let Fixture {
+            mut pool,
+            source,
+            target,
+            transfer,
+        } = fixture();
+        let reply = source.defer_reply("projects.readFile");
+        let machine = transfer.targets().remove(0);
+        let mut start = Box::pin(transfer.start(machine, REMOTE.into(), DESTINATION.into()));
+        assert!(start.as_mut().now_or_never().is_none());
+        pool.run_until_stalled();
+        assert_eq!(source.calls("projects.readFile").len(), 1);
+        source.disconnect_sockets();
+        pool.run_until_stalled();
+        drop(reply);
+        assert!(matches!(
+            start.as_mut().now_or_never(),
+            Some(Err(ClientError::SessionChanged))
+        ));
+        assert!(target.calls("projectClone.start").is_empty());
     }
 
     #[test]
