@@ -188,23 +188,26 @@ impl GuestShareContent {
         if claims.kind != "session" {
             return Err(unavailable());
         }
-        let thread = self.content.thread(&claims.thread_id).await?;
-        if thread.id
-            != t3_contracts::orchestration_v2_id_table::IdOrIndex::Id(claims.thread_id.clone())
+        self.context(claims.thread_id, claims.share_id).await
+    }
+    /// The thread a verified claim names, if it is still that thread's open, redeemed share.
+    async fn context(&self, thread_id: ThreadId, share_id: GuestShareId) -> GuestResult<Session> {
+        let thread = self.content.thread(&thread_id).await?;
+        if thread.id != t3_contracts::orchestration_v2_id_table::IdOrIndex::Id(thread_id.clone())
             || thread.archived_at.is_some()
             || thread.deleted_at.is_some()
             || thread
                 .guest_share
                 .as_ref()
                 .and_then(Option::as_ref)
-                .is_none_or(|share| share.id != claims.share_id || share.guest_name.is_none())
+                .is_none_or(|share| share.id != share_id || share.guest_name.is_none())
         {
             return Err(denied(GuestFailure::Inactive));
         }
         Ok(Session {
-            id: claims.thread_id,
+            id: thread_id,
             thread,
-            share: claims.share_id,
+            share: share_id,
         })
     }
     pub async fn session(&self, session: &GuestToken) -> GuestResult<()> {
@@ -278,6 +281,13 @@ impl GuestShareContent {
         item_id: &str,
     ) -> GuestResult<(Session, OrchestrationV2TurnItem)> {
         let context = self.authorize(session).await?;
+        self.item_of(context, item_id).await
+    }
+    async fn item_of(
+        &self,
+        context: Session,
+        item_id: &str,
+    ) -> GuestResult<(Session, OrchestrationV2TurnItem)> {
         let item = self
             .content
             .item(&context.id, &TurnItemId(item_id.into()))
@@ -303,6 +313,36 @@ impl GuestShareContent {
     }
     pub async fn render(&self, session: &GuestToken, item_id: &str) -> GuestResult<GuestRender> {
         let (context, item) = self.thread_item(session, item_id).await?;
+        self.page_of(context, item)
+    }
+    /// A grant to load `item_id` in a frame that sends no cookie, for a live session and an item
+    /// that is a page of the shared thread now.
+    pub async fn render_grant(
+        &self,
+        session: &GuestToken,
+        share: &GuestShareId,
+        item_id: &str,
+    ) -> GuestResult<GuestToken> {
+        self.render(session, item_id).await?;
+        self.sharing.render_grant(session, share, item_id).await
+    }
+    /// The page `item_id` under a grant, which names its share and item and is checked against the
+    /// share as it is now.
+    pub async fn render_with_grant(
+        &self,
+        grant: &GuestToken,
+        share: &GuestShareId,
+        item_id: &str,
+    ) -> GuestResult<GuestRender> {
+        let thread = self
+            .sharing
+            .thread_for_render_grant(grant, share, item_id)
+            .await?;
+        let context = self.context(thread, share.clone()).await?;
+        let (context, item) = self.item_of(context, item_id).await?;
+        self.page_of(context, item)
+    }
+    fn page_of(&self, context: Session, item: OrchestrationV2TurnItem) -> GuestResult<GuestRender> {
         if !matches!(item, OrchestrationV2TurnItem::DynamicTool(_)) {
             return Err(unavailable());
         }
