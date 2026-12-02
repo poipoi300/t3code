@@ -207,6 +207,9 @@ impl NodeView for ComposerChipNodeView {
                         let resume_pos = citation_position.clone();
                         let resume_source = source.clone();
                         let resume = edit.resume.clone();
+                        let attach = edit.attach_trigger.clone();
+                        let attach_pos = citation_position.clone();
+                        let attach_source = source.clone();
                         #[cfg(test)]
                         if let Some(probe) = edit.pencil {
                             probe.replace(Some(anchor));
@@ -233,6 +236,11 @@ impl NodeView for ComposerChipNodeView {
                             .child(chip)
                             .child(
                                 view()
+                                    .on_layout(move |_: &Bounds<Points>| {
+                                        if let Some(pos) = attach_pos() {
+                                            attach(pos, &attach_source, anchor);
+                                        }
+                                    })
                                     .capture_keys(nsh_core::KeyCapture::keys([Keystroke {
                                         key: Key::Tab,
                                         modifiers: Modifiers::default(),

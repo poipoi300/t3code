@@ -1601,15 +1601,10 @@ fn citation_native_prose_offsets_align_across_markers_breaks_and_decorated_links
             "first\nsecond",
             Some("first\n\nsecond"),
         ),
-        (
-            "See [the source](/repo/src/a.rs#L10) now",
-            4,
-            "\u{fffc}the source a.rs · L10",
-            Some("the source a.rs · L10"),
-        ),
         ("- [x] Task done", 0, "✓\tTask done", Some("Task done")),
         ("> [!NOTE]\n> Use i only", 0, "i", None),
         ("> [!NOTE]\n> Use i only", 1, "i", None),
+        ("> [!NOTE]\n> Use i only", 1, "\u{fffc}i", None),
         ("Open `src/a.rs` later", 0, "Open  later", None),
         ("- word\n- word", 2, "word", None),
     ] {
@@ -1689,6 +1684,10 @@ impl nsh_core::selection::SelectionTexts for MountedCitationTexts {
 
     fn content(&self, i: usize) -> &str {
         &self.0[i].text.text
+    }
+
+    fn copied(&self, i: usize, range: std::ops::Range<u32>) -> String {
+        self.0[i].text.copied_text(range)
     }
 
     fn frame(&self, i: usize) -> Bounds<Points> {
@@ -1850,7 +1849,7 @@ fn citation_capture_keeps_web_start_of_item_offsets_for_repeated_text() {
 }
 
 #[test]
-fn citation_capture_preserves_occurrences_in_link_bearing_prose_and_after_math() {
+fn citation_capture_preserves_occurrences_in_plain_prose_and_file_chips() {
     use crate::screens::thread::markdown::links::{MarkdownLinkContext, MarkdownLinkPlugin};
     use nsh_base::text_view::{MarkdownOptions, Parser};
     let links = MarkdownLinkPlugin {
@@ -1878,12 +1877,6 @@ fn citation_capture_preserves_occurrences_in_link_bearing_prose_and_after_math()
             "at",
             "Look ",
         ),
-        (
-            "Before $x + 1$ after",
-            "Before  after",
-            "after",
-            "Before x + 1 ",
-        ),
     ] {
         let mut parsed = Parser::new()
             .options(MarkdownOptions {
@@ -1907,14 +1900,207 @@ fn citation_capture_preserves_occurrences_in_link_bearing_prose_and_after_math()
     }
 }
 
+const STOPGAP_MARKDOWN: &[(&str, &str)] = &[
+    ("rule", "Header\n\n---\n\naa"),
+    (
+        "rules",
+        "A\n\n---\n\nB\n\n---\n\nC\n\n---\n\nD\n\n---\n\nfoo foo",
+    ),
+    (
+        "inline-math",
+        "Check $x + 1$: `a/barbaz.rs` or `b/barbaz.rs`.",
+    ),
+    ("display-math", "$$\na\n$$\n\nhello hello"),
+    (
+        "details",
+        "<details open><summary>Header</summary>\n\nHidden body\n</details>",
+    ),
+    ("external", "Visit **[OpenAI](https://openai.com)** today."),
+    (
+        "descriptive-file",
+        "See [the guide](/repo/docs/guide.md) and check the guide again.",
+    ),
+    (
+        "nested-table",
+        "See the table.\n\n| Topic |\n| --- |\n| [OpenAI](https://openai.com) |",
+    ),
+];
+
+fn stopgap_link_context() -> crate::screens::thread::markdown::links::MarkdownLinkContext {
+    crate::screens::thread::markdown::links::MarkdownLinkContext {
+        cwd: Some(Rc::from("/repo")),
+        ..Default::default()
+    }
+}
+
+#[component]
+fn CitationStopgapFixture() -> impl IntoElement {
+    use crate::screens::thread::markdown::base::{ChatMarkdownSettings, chat_markdown};
+    crate::theme::install(&Default::default());
+    provide_context(stopgap_link_context());
+    provide_context(ChatMarkdownSettings {
+        math_enabled: computed(|| true),
+    });
+    view().children(STOPGAP_MARKDOWN.iter().map(|&(id, source)| {
+        view()
+            .test_id(id)
+            .child(chat_markdown(move || source.to_owned(), || false))
+    }))
+}
+
+fn assert_mounted_citation_declined(scope: &str, run_text: &str, quote: &str, offsets: &[u32]) {
+    use crate::screens::thread::{
+        blocks::flatten::BlockId,
+        citations::{CitationDocument, CitationMark, mark_document},
+        markdown::{base::parse_chat_markdown, links::MarkdownLinkPlugin},
+    };
+    use nsh_core::selection::{SelectionModel, SelectionTexts, TextPosition};
+    use t3_client::thread_views::composer::reply::{
+        create_assistant_text_selector, resolve_assistant_text,
+    };
+    use t3_contracts::{assistant_citations::AssistantCitation, base_schemas::MessageId};
+
+    let mut app = Headless::start(EngineConfig {
+        ui_sets: crate::registries(),
+        viewport: size(px(1000.0), px(900.0)),
+        ..EngineConfig::new(Root::of::<CitationStopgapFixture>())
+    })
+    .unwrap();
+    app.first_render().unwrap();
+    let texts = MountedCitationTexts::read(app.screen(), &format!("id:{scope}"));
+    let source = STOPGAP_MARKDOWN
+        .iter()
+        .find(|(id, _)| *id == scope)
+        .unwrap()
+        .1;
+    let mut parsed = parse_chat_markdown(source, false, true, &Default::default());
+    MarkdownLinkPlugin {
+        context: stopgap_link_context(),
+    }
+    .decorate_document(&mut parsed);
+    let block = BlockId {
+        message_id: "row".into(),
+        index: 0,
+    };
+    let key = ThreadKey {
+        environment: EnvironmentId("env".into()),
+        thread: ThreadId("thread".into()),
+    };
+    let id = MessageId("message".into());
+    let mut document = CitationDocument::default();
+    document.add_markdown(block.clone(), &parsed);
+    let mut observed = Vec::new();
+    let mut model = SelectionModel::default();
+    for index in 0..texts.len() {
+        let run = texts.content(index);
+        if !run.contains(run_text) {
+            continue;
+        }
+        for (byte, _) in run.match_indices(quote) {
+            let from = run[..byte].encode_utf16().count() as u32;
+            let to = from + quote.encode_utf16().count() as u32;
+            assert!(model.select_range(
+                &texts,
+                TextPosition::new(index, from),
+                TextPosition::new(index, to)
+            ));
+            let mut event = TextSelectionEvent::default();
+            event.start = Some(model.start_offset(&texts));
+            event.text = model.text(&texts);
+            assert_eq!(event.text, quote, "{scope}");
+            observed.push(event.start.unwrap());
+            assert!(
+                document.capture(&key, id.clone(), &block, &event).is_none(),
+                "{scope} at {:?}",
+                event.start
+            );
+        }
+    }
+    assert_eq!(observed, offsets, "{scope}");
+
+    let rendered = parsed.plain_text();
+    assert!(rendered.contains(quote));
+    for (from, _) in rendered.match_indices(quote) {
+        let to = from + quote.len();
+        let selector = create_assistant_text_selector(
+            &rendered,
+            rendered[..from].encode_utf16().count(),
+            rendered[..to].encode_utf16().count(),
+        )
+        .unwrap();
+        let saved = AssistantCitation {
+            version: 1,
+            environment_id: key.environment.clone(),
+            thread_id: key.thread.clone(),
+            message_id: id.clone(),
+            text: selector.text,
+            comment: None,
+            start: selector.start as u64,
+            end: selector.end as u64,
+            prefix: selector.prefix,
+            suffix: selector.suffix,
+        };
+        assert_eq!(resolve_assistant_text(&rendered, &saved), Some(from..to));
+        assert!(
+            document.resolve(&saved).is_none(),
+            "saved citation in {scope} resolved to a mark"
+        );
+        let mut live = parsed.clone();
+        let retained = CitationMark {
+            block: block.clone(),
+            rendered: rendered.clone(),
+            range: from..to,
+        };
+        assert!(
+            !mark_document(&mut live, &retained),
+            "retained mark painted in {scope}"
+        );
+        assert_eq!(live, parsed);
+    }
+}
+
 #[test]
-fn citation_click_into_composer_commits_before_typing() {
-    let mut app = start_citation_fixture();
-    open_selected_comment(&mut app);
-    app.type_text(COMMENT_INPUT, "Keep this comment").unwrap();
-    // The headless press helper requires a Press handler, but the native
-    // editor handles pointer input itself. Send the surface's touch path.
-    let target = app.screen().id(COMPOSER_INPUT).unwrap();
+fn citation_declines_repeated_letters_after_a_rule() {
+    assert_mounted_citation_declined("rule", "aa", "a", &[7, 8]);
+}
+
+#[test]
+fn citation_declines_repeated_words_after_four_rules() {
+    assert_mounted_citation_declined("rules", "foo foo", "foo", &[8, 12]);
+}
+
+#[test]
+fn citation_declines_identical_file_chips_after_inline_math() {
+    assert_mounted_citation_declined("inline-math", "barbaz.rs", "barbaz.rs", &[24, 34]);
+}
+
+#[test]
+fn citation_declines_repeated_prose_after_display_math() {
+    assert_mounted_citation_declined("display-math", "hello hello", "hello", &[8, 14]);
+}
+
+#[test]
+fn citation_declines_a_disclosure_body() {
+    assert_mounted_citation_declined("details", "Hidden body", "Hidden body", &[10]);
+}
+
+#[test]
+fn citation_declines_prose_in_a_cell_with_an_external_link() {
+    assert_mounted_citation_declined("external", "Visit", "Visit", &[0]);
+}
+
+#[test]
+fn citation_declines_prose_in_a_cell_with_a_descriptive_file_link() {
+    assert_mounted_citation_declined("descriptive-file", "See", "See", &[0]);
+}
+
+#[test]
+fn citation_declines_prose_when_a_nested_table_contains_an_external_link() {
+    assert_mounted_citation_declined("nested-table", "See", "See", &[0]);
+}
+
+fn citation_mouse_contact(app: &Headless, selector: &str, phase: nsh_core::TouchPhase) {
+    let target = app.screen().id(selector).unwrap();
     let nodes = app.screen().layout_nodes();
     let page = nodes
         .iter()
@@ -1931,25 +2117,35 @@ fn citation_click_into_composer_commits_before_typing() {
         }
         id = node.parent;
     }
+    app.engine().control().dispatch_event(
+        nsh_core::ROOT_ID,
+        EventKind::Touch,
+        EventPayload::Touch(Box::new(nsh_core::TouchEvent {
+            phase,
+            timestamp: 0.0,
+            activated: None,
+            points: vec![nsh_core::TouchPoint {
+                id: 0,
+                target,
+                path: path.clone(),
+                page,
+                location: Point::default(),
+                changed: true,
+                pointer_type: nsh_core::PointerType::Mouse,
+            }],
+        })),
+    );
+}
+
+#[test]
+fn citation_click_into_composer_commits_before_typing() {
+    let mut app = start_citation_fixture();
+    open_selected_comment(&mut app);
+    app.type_text(COMMENT_INPUT, "Keep this comment").unwrap();
+    // The headless press helper requires a Press handler, but the native
+    // editor handles pointer input itself. Send the surface's touch path.
     for phase in [nsh_core::TouchPhase::Start, nsh_core::TouchPhase::End] {
-        app.engine().control().dispatch_event(
-            nsh_core::ROOT_ID,
-            EventKind::Touch,
-            EventPayload::Touch(Box::new(nsh_core::TouchEvent {
-                phase,
-                timestamp: 0.0,
-                activated: None,
-                points: vec![nsh_core::TouchPoint {
-                    id: 0,
-                    target,
-                    path: path.clone(),
-                    page,
-                    location: Point::default(),
-                    changed: true,
-                    pointer_type: nsh_core::PointerType::Mouse,
-                }],
-            })),
-        );
+        citation_mouse_contact(&app, COMPOSER_INPUT, phase);
     }
     app.wait_for_gone(COMMENT_INPUT, nsh_testing::WAIT).unwrap();
     app.type_text(COMPOSER_INPUT, "Please fix").unwrap();
@@ -1996,6 +2192,25 @@ fn citation_comment_survives_composer_remount() {
         app.screen().input_text(COMMENT_INPUT).unwrap(),
         Some("Keep across layouts")
     );
+}
+
+#[test]
+fn citation_first_pencil_mouse_click_closes_the_inserted_comment() {
+    let mut app = start_citation_fixture();
+    open_selected_comment(&mut app);
+    let pencil = "id:citation-comment-trigger";
+    app.wait_for(pencil).unwrap();
+    citation_mouse_contact(&app, pencil, nsh_core::TouchPhase::Start);
+    app.next_frame(nsh_testing::WAIT).unwrap();
+    assert!(
+        app.screen().matches(COMMENT_INPUT).unwrap(),
+        "pencil pointer-down must stay inside the overlay"
+    );
+    citation_mouse_contact(&app, pencil, nsh_core::TouchPhase::End);
+    app.press(pencil).unwrap();
+    app.wait_for_gone(COMMENT_INPUT, nsh_testing::WAIT).unwrap();
+    app.press(pencil).unwrap();
+    app.wait_for(COMMENT_INPUT).unwrap();
 }
 
 #[test]
@@ -2466,6 +2681,17 @@ fn insert_without_comment(app: &mut Headless, button: &str) {
     app.press(button).unwrap();
     app.wait_for(COMMENT_INPUT).unwrap();
     app.press_key("enter").unwrap();
+    app.wait_for_gone(COMMENT_INPUT, nsh_testing::WAIT).unwrap();
+}
+
+#[test]
+fn citation_fallback_anchor_treats_the_composer_as_outside() {
+    let mut app = start_citation_send_fixture();
+    app.press("id:insert-citation").unwrap();
+    app.wait_for(COMMENT_INPUT).unwrap();
+    for phase in [nsh_core::TouchPhase::Start, nsh_core::TouchPhase::End] {
+        citation_mouse_contact(&app, COMPOSER_INPUT, phase);
+    }
     app.wait_for_gone(COMMENT_INPUT, nsh_testing::WAIT).unwrap();
 }
 

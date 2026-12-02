@@ -32,12 +32,13 @@ use crate::{
     ui::button::{ButtonContent, ButtonSize, ButtonVariant, button},
 };
 
-type ToggleCitation = dyn Fn(usize, &str, ElementRef);
+type CitationTrigger = dyn Fn(usize, &str, ElementRef);
 type ResumeComposer = dyn Fn(usize, &str);
 
 #[derive(Clone)]
 pub(in crate::screens) struct EditCitation {
-    pub toggle: Rc<ToggleCitation>,
+    pub toggle: Rc<CitationTrigger>,
+    pub attach_trigger: Rc<CitationTrigger>,
     pub resume: Rc<ResumeComposer>,
     #[cfg(test)]
     pub comment: Rc<ProbeComment>,
@@ -300,15 +301,34 @@ pub(super) fn composer_citation_editor<P: Platform + Clone + 'static>(
             }
         }
     };
-    let resume = move |pos, source: &str| {
-        let map = editor.read_map();
-        if let Some(run) = citation_run(&map, pos, source) {
-            let _ = editor.select_markdown_offset(run.md_start + run.md_len);
-            editor.focus();
+    let resume = {
+        let editor = editor.clone();
+        move |pos, source: &str| {
+            let map = editor.read_map();
+            if let Some(run) = citation_run(&map, pos, source) {
+                let _ = editor.select_markdown_offset(run.md_start + run.md_len);
+                editor.focus();
+            }
+        }
+    };
+    let attach_trigger = {
+        let comments = comments.clone();
+        let editor = editor.clone();
+        move |pos, source: &str, anchor: ElementRef| {
+            let Some(open) = comments.snapshot().filter(|open| open.source == source) else {
+                return;
+            };
+            let map = editor.read_map();
+            if citation_run(&map, pos, source).is_some_and(|run| run.md_start == open.start)
+                && trigger.get_untracked().and_then(|trigger| trigger.node()) != anchor.node()
+            {
+                trigger.set(Some(anchor));
+            }
         }
     };
     provide_context(EditCitation {
         toggle: Rc::new(toggle),
+        attach_trigger: Rc::new(attach_trigger),
         resume: Rc::new(resume),
         #[cfg(test)]
         comment: {

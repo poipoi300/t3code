@@ -139,23 +139,23 @@ pub(super) struct CitationMark {
 #[derive(Default)]
 pub(super) struct CitationDocument {
     text: String,
-    blocks: Vec<(BlockId, Range<usize>, SelectionLayout)>,
+    blocks: Vec<(BlockId, Range<usize>, Option<SelectionLayout>)>,
 }
 
 impl CitationDocument {
     pub fn add(&mut self, block: BlockId, rendered: &str) {
-        self.add_text(block, rendered, SelectionLayout::default());
+        self.add_text(block, rendered, Some(SelectionLayout::default()));
     }
 
     pub fn add_markdown(&mut self, block: BlockId, document: &Document) {
         self.add_text(
             block,
             &document.plain_text(),
-            SelectionLayout::new(document),
+            supports_citation(document).then(|| SelectionLayout::new(document)),
         );
     }
 
-    fn add_text(&mut self, block: BlockId, rendered: &str, layout: SelectionLayout) {
+    fn add_text(&mut self, block: BlockId, rendered: &str, layout: Option<SelectionLayout>) {
         if rendered.is_empty() {
             return;
         }
@@ -176,7 +176,7 @@ impl CitationDocument {
     ) -> Option<AssistantCitation> {
         let (_, range, layout) = self.blocks.iter().find(|(id, ..)| id == block)?;
         let rendered = &self.text[range.clone()];
-        let slice = layout.locate(rendered, selection)?;
+        let slice = layout.as_ref()?.locate(rendered, selection)?;
         let offset = utf16_len(&self.text[..range.start]);
         let from = offset + utf16_len(&rendered[..slice.start]);
         let to = from + utf16_len(&rendered[slice]);
@@ -197,16 +197,59 @@ impl CitationDocument {
 
     pub fn resolve(&self, citation: &AssistantCitation) -> Option<CitationMark> {
         let range = resolve_assistant_text(&self.text, citation)?;
-        let (block, cell, _) = self
+        let (block, cell, layout) = self
             .blocks
             .iter()
             .find(|(_, cell, _)| cell.start <= range.start && range.end <= cell.end)?;
+        layout.as_ref()?;
         Some(CitationMark {
             block: block.clone(),
             rendered: self.text[cell.clone()].into(),
             range: range.start - cell.start..range.end - cell.start,
         })
     }
+}
+
+// These views can change the native copy offsets without changing the quote's
+// text. Keep the cell in the document for source lookup and surrounding context.
+fn supports_citation(document: &Document) -> bool {
+    supported_blocks(&document.blocks)
+        && document
+            .footnotes
+            .iter()
+            .all(|note| supported_blocks(&note.children))
+}
+
+fn supported_blocks(blocks: &[Block]) -> bool {
+    blocks.iter().all(|block| match block {
+        Block::Rule | Block::Math { .. } | Block::Details { .. } => false,
+        Block::Paragraph { content } | Block::Heading { content, .. } => supported_inlines(content),
+        Block::Blockquote { children, .. } => supported_blocks(children),
+        Block::List { items, .. } => items.iter().all(|item| supported_blocks(&item.children)),
+        Block::Table(table) => std::iter::once(&table.head)
+            .chain(&table.rows)
+            .flatten()
+            .all(|cell| supported_inlines(&cell.content)),
+        Block::Custom(node) => supported_inlines(&node.content) && supported_blocks(&node.children),
+        _ => true,
+    })
+}
+
+fn supported_inlines(inlines: &[Inline]) -> bool {
+    inlines.iter().all(|inline| match inline {
+        Inline::Math { .. } => false,
+        Inline::Link { url, content, .. } => {
+            t3_client::view_logic::session::markdown_link_presentation::external_link_host(url)
+                .is_none()
+                && supported_inlines(content)
+        }
+        Inline::Custom(node) => match node.name.as_str() {
+            "markdown-external-link" => false,
+            "markdown-file-link" => node.content.is_empty(),
+            _ => supported_inlines(&node.content) && supported_blocks(&node.children),
+        },
+        _ => inline_content(inline).is_none_or(supported_inlines),
+    })
 }
 
 #[derive(Default)]
@@ -334,18 +377,12 @@ impl SelectionLayout {
 
         // Platform separators can differ after wrapping, and web can report
         // an attachment placeholder. Keep word boundaries when aligning.
-        let mut parts = selection.text.split(['\t', '\n']).enumerate().peekable();
-        let mut selected = String::new();
-        while let Some((index, part)) = parts.next() {
-            let separated = index > 0 || parts.peek().is_some();
-            let marker = separated && self.markers.iter().any(|marker| marker == part.trim());
-            if !marker {
-                selected.push_str(part);
-                if parts.peek().is_some() {
-                    selected.push(' ');
-                }
-            }
-        }
+        let selected = selection
+            .text
+            .split(['\t', '\n'])
+            .filter(|part| !self.markers.iter().any(|marker| marker == part.trim()))
+            .collect::<Vec<_>>()
+            .join(" ");
         let (needle, _) = normalized_selection(&selected);
         let needle = needle.trim();
         if needle.is_empty() || self.markers.iter().any(|marker| marker == needle) {
@@ -448,10 +485,7 @@ fn normalized_selection(text: &str) -> (String, Vec<usize>) {
 }
 
 fn is_attachment(inline: &Inline) -> bool {
-    matches!(
-        inline,
-        Inline::Custom(_) | Inline::Math { .. } | Inline::Image(_)
-    )
+    matches!(inline, Inline::Custom(_) | Inline::Image(_))
 }
 
 fn inline_content(inline: &Inline) -> Option<&[Inline]> {
@@ -477,7 +511,7 @@ fn has_custom_inline(content: &[Inline]) -> bool {
 
 /// Use the same text as NSH selection and keep formatting around the marked inline fragments.
 pub(super) fn mark_document(document: &mut Document, mark: &CitationMark) -> bool {
-    if document.plain_text() != mark.rendered {
+    if !supports_citation(document) || document.plain_text() != mark.rendered {
         return false;
     }
     highlight_blocks(&mut document.blocks, &mark.range, 0, 2)
@@ -698,6 +732,29 @@ mod tests {
     use nsh_engine::{EngineConfig, Root};
     use nsh_testing::Headless;
     use t3_client::types::{EnvironmentId, ThreadId};
+
+    #[test]
+    fn citation_web_separator_skip_requires_a_new_copy_span() {
+        let rendered = "before\nword\nword";
+        let mut copy = SelectionCopy::default();
+        copy.push(0, rendered);
+        let layout = SelectionLayout {
+            copy,
+            markers: Vec::new(),
+            adjusted: true,
+        };
+        let mut selection = TextSelectionEvent::default();
+        selection.start = Some(6);
+        selection.text = "word".into();
+        assert_eq!(layout.locate(rendered, &selection), None);
+    }
+
+    #[test]
+    fn citation_projection_requires_the_same_source_text() {
+        let mut copy = SelectionCopy::default();
+        copy.push(0, "quote");
+        assert_eq!(copy.project(0..5, "other source"), None);
+    }
 
     #[component]
     fn CitationPendingFixture() -> impl IntoElement {
