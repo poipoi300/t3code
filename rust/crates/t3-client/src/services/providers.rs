@@ -1012,6 +1012,11 @@ impl<P: Platform + Clone + 'static> ProviderSettings<P> {
     }
 }
 
+/// Wire frames for the Providers UI's scripted transport fixture.
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub use t3_rpc::{CallKind as TestCallKind, Frame as TestFrame};
+
 #[cfg(test)]
 mod provider_settings_tests {
     use super::*;
@@ -1250,8 +1255,3 @@ mod provider_settings_tests {
         );
     }
 }
-
-/// Wire frames for the Providers UI's scripted transport fixture.
-#[cfg(feature = "testing")]
-#[doc(hidden)]
-pub use t3_rpc::{CallKind as TestCallKind, Frame as TestFrame};
