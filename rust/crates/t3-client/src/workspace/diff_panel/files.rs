@@ -8,6 +8,9 @@
 use std::{ops::Range, rc::Rc};
 use t3_contracts::checkpoint_diff::CHECKPOINT_DIFF_TRUNCATED_MARKER;
 
+#[path = "tool_call_whitespace.rs"]
+mod tool_call_whitespace;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileChangeType {
     Change,
@@ -86,6 +89,11 @@ pub struct DiffLineStat {
 }
 
 impl PatchFiles {
+    /// Match recorded hunk lines without ECMAScript whitespace.
+    pub fn without_tool_whitespace(self: &Rc<Self>) -> Rc<Self> {
+        tool_call_whitespace::filter(self)
+    }
+
     /// `getDiffLineStat` over the given files.
     pub fn line_stat<'a>(files: impl IntoIterator<Item = &'a PatchFile>) -> DiffLineStat {
         files

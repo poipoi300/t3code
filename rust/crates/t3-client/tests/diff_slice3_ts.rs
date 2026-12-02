@@ -206,3 +206,121 @@ fn recorded_tool_content_is_capped_at_a_utf8_boundary() {
     assert!(preview.truncated);
     assert_eq!(preview.after.as_deref(), Some(&source[..256 * 1024 - 1]));
 }
+
+#[test]
+fn tool_call_whitespace_hunks_match_the_typescript_filter() {
+    let patches = [
+        "diff --git a/a.ts b/a.ts\n@@ -4,3 +8,4 @@\n-old\n-const gap=1;\n+new\n+const\u{feff}gap =1;\n+extra\n tail\n",
+        "diff --git a/a.ts b/a.ts\n@@ -10 +12 @@\n-left = 1\n+left=1\n@@ -50 +61 @@\n-right\n+different\n",
+        "diff --git a/a.ts b/a.ts\n@@ -5,0 +5,2 @@\n+one\n+two\n",
+        "diff --git a/a.ts b/a.ts\n@@ -1 +1 @@\n-a \t= 4\n+a=4",
+    ];
+    let expected = oracle(
+        r#"
+        import { getRenderablePatch } from "./src/lib/diffRendering";
+        const patches = JSON.parse(process.env.T3_DIFF_ORACLE);
+        console.log(JSON.stringify(patches.map((patch) => {
+            const file = getRenderablePatch(patch, "whitespace", { ignoreWhitespace: true }).files[0];
+            return {
+                additions: file.hunks.reduce((sum, hunk) => sum + hunk.additionLines, 0),
+                deletions: file.hunks.reduce((sum, hunk) => sum + hunk.deletionLines, 0),
+                lines: file.hunks.map((hunk) => [
+                    hunk.deletionStart, hunk.deletionCount, hunk.additionStart, hunk.additionCount
+                ]),
+            };
+        })));
+        "#,
+        json!(patches),
+    );
+    let actual = patches.map(|patch| {
+        let Some(RenderablePatch::Files(files)) = renderable_patch(&Rc::from(patch)) else {
+            panic!("a recorded file patch");
+        };
+        let filtered = files.without_tool_whitespace();
+        assert_eq!(filtered.source.ends_with('\n'), patch.ends_with('\n'));
+        let file = &filtered.files[0];
+        let lines = file
+            .hunk_lines
+            .iter()
+            .map(|hunk| {
+                [
+                    hunk.old_start,
+                    hunk.old_lines,
+                    hunk.new_start,
+                    hunk.new_lines,
+                ]
+            })
+            .collect::<Vec<_>>();
+        json!({"additions":file.additions, "deletions":file.deletions, "lines":lines})
+    });
+    assert_eq!(json!(actual), expected);
+}
+
+#[test]
+fn tool_call_whitespace_keeps_the_webs_repeated_line_alignment() {
+    use t3_client::view_logic::session::review::HunkContent;
+
+    let patches = [
+        "diff --git a/a.ts b/a.ts\n@@ -1 +1,3 @@\n-a \n+b\n+a\n+a\n",
+        "diff --git a/a.ts b/a.ts\n@@ -1,3 +1 @@\n-b\n-a\n-a\n+a \n",
+        "diff --git a/a.ts b/a.ts\n@@ -1,3 +1,3 @@\n-a\n-b \n-a\n+b\n+a \n+b\n",
+    ];
+    let sequences = (1..=3)
+        .flat_map(|len| (0..1 << len).map(move |bits| (len, bits)))
+        .collect::<Vec<_>>();
+    let mut patches = patches.map(str::to_owned).to_vec();
+    for &(old_len, old_bits) in &sequences {
+        for &(new_len, new_bits) in &sequences {
+            let mut patch = format!("diff --git a/a.ts b/a.ts\n@@ -1,{old_len} +1,{new_len} @@\n");
+            for n in 0..old_len {
+                patch.push_str(if old_bits & (1 << n) == 0 {
+                    "-a \n"
+                } else {
+                    "-b \n"
+                });
+            }
+            for n in 0..new_len {
+                patch.push_str(if new_bits & (1 << n) == 0 {
+                    "+a\n"
+                } else {
+                    "+b\n"
+                });
+            }
+            patches.push(patch);
+        }
+    }
+    let expected = oracle(
+        r#"
+        import { getRenderablePatch } from "./src/lib/diffRendering";
+        const patches = JSON.parse(process.env.T3_DIFF_ORACLE);
+        console.log(JSON.stringify(patches.map((patch) => {
+            const file = getRenderablePatch(patch, "repeated", { ignoreWhitespace: true }).files[0];
+            return file.hunks[0].hunkContent.map((run) =>
+                run.type === "context" ? [run.lines] : [run.deletions, run.additions]
+            );
+        })));
+        "#,
+        json!(patches),
+    );
+    let expected = expected.as_array().unwrap();
+    assert_eq!(patches.len(), expected.len());
+    for (patch, expected) in patches.iter().zip(expected) {
+        let Some(RenderablePatch::Files(files)) = renderable_patch(&Rc::from(patch.as_str()))
+        else {
+            panic!("a recorded file patch");
+        };
+        let filtered = files.without_tool_whitespace();
+        let runs = &file_diff_metadata(&filtered.source).hunks[0].hunk_content;
+        let actual = runs
+            .iter()
+            .map(|run| match run {
+                HunkContent::Context { lines } => json!([lines]),
+                HunkContent::Change {
+                    deletions,
+                    additions,
+                } => json!([deletions, additions]),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(&json!(actual), expected, "{patch}");
+    }
+}

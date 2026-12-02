@@ -1049,6 +1049,13 @@ fn banner_text(banner: Banner) -> String {
         Banner::UntrackedFailed => {
             t("Showing tracked changes. Untracked changes could not be loaded. Refresh to retry.")
         }
+        Banner::OmittedToolFiles { recorded, omitted } => tr(
+            "This tool call changed {recorded} files. The recorded patch omits {omitted} of them.",
+            &[
+                ("recorded", Value::Int(recorded as i64)),
+                ("omitted", Value::Int(omitted as i64)),
+            ],
+        ),
         Banner::Truncated { totals_complete } => {
             let mut message =
                 t("This preview exceeds the size limit. Changes shown are incomplete.");

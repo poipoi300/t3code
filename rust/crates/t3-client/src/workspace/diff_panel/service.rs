@@ -1130,6 +1130,7 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
             active: None,
             files: None,
             parsed: None,
+            tool_whitespace: None,
             shown: None,
             tree: None,
             comments: None,
@@ -1276,6 +1277,8 @@ struct Watch<P: Platform + Clone + 'static> {
     files: Option<FilePatches>,
     /// The parsed files of the last patch text, by its allocation.
     parsed: Option<(Rc<str>, Option<RenderablePatch>)>,
+    /// The recorded tool patch and its whitespace-filtered equivalent.
+    tool_whitespace: Option<(Rc<PatchFiles>, Rc<PatchFiles>)>,
     /// The shown patch for (files, hidden, requested path).
     shown: Option<ShownPatch>,
     /// The tree of the shown patch, by its allocation.
@@ -1357,6 +1360,29 @@ impl<P: Platform + Clone + 'static> Watch<P> {
             };
         self.parsed = Some((patch.clone(), parsed.clone()));
         parsed
+    }
+
+    fn tool_patch(
+        &mut self,
+        preview: Option<&ToolCallPreview>,
+        ignore_whitespace: bool,
+    ) -> Option<RenderablePatch> {
+        let Some(RenderablePatch::Files(files)) = preview.and_then(|p| p.patch.as_ref()) else {
+            self.tool_whitespace = None;
+            return preview.and_then(|p| p.patch.clone());
+        };
+        if !ignore_whitespace {
+            return Some(RenderablePatch::Files(files.clone()));
+        }
+        let filtered = match &self.tool_whitespace {
+            Some((source, filtered)) if Rc::ptr_eq(source, files) => filtered.clone(),
+            _ => {
+                let filtered = files.without_tool_whitespace();
+                self.tool_whitespace = Some((files.clone(), filtered.clone()));
+                filtered
+            }
+        };
+        Some(RenderablePatch::Files(filtered))
     }
 
     fn compute(&mut self) -> DiffPanelSnapshot {
@@ -1618,10 +1644,11 @@ impl<P: Platform + Clone + 'static> Watch<P> {
         {
             patch.error = Some(error);
         }
+        if !resolved.is_tool_call() {
+            self.tool_whitespace = None;
+        }
         let renderable = if resolved.is_tool_call() {
-            tool_preview
-                .as_ref()
-                .and_then(|preview| preview.patch.clone())
+            self.tool_patch(tool_preview.as_deref(), ignore_whitespace)
         } else if let Some(files) = &mut self.files {
             files.renderable()
         } else {
@@ -1639,6 +1666,15 @@ impl<P: Platform + Clone + 'static> Watch<P> {
             &patch,
             renderable.as_ref(),
         );
+        if let (Some(preview), super::logic::DiffBody::Files(files)) = (&tool_preview, &view.body)
+            && let Some(omitted) = preview.recorded_file_count.checked_sub(files.files.len())
+            && omitted > 0
+        {
+            view.banners.push(super::logic::Banner::OmittedToolFiles {
+                recorded: preview.recorded_file_count,
+                omitted,
+            });
+        }
         if matches!(view.body, super::logic::DiffBody::Empty { .. })
             && let Some(preview) =
                 tool_preview.filter(|preview| preview.before.is_some() || preview.after.is_some())

@@ -417,8 +417,12 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                 assert_eq!(calls[0]["itemId"], "tool-edit");
                 assert!(!calls[0]["revision"].as_str().unwrap_or_default().is_empty());
                 let mut item = file_edit("tool-edit", "src/tool-edit.rs");
+                item["changes"] = json!([
+                    {"operation":"update","path":"src/tool-edit.rs"},
+                    {"operation":"update","path":"src/not-recorded.rs"}
+                ]);
                 item["diffStr"] = json!(
-                    "diff --git a/src/tool-edit.rs b/src/tool-edit.rs\n@@ -1 +1 @@\n-tool_before\n+tool_after\n\n… output truncated for transport"
+                    "diff --git a/src/tool-edit.rs b/src/tool-edit.rs\n@@ -1,2 +1,2 @@\n-tool_before\n-tool_gap = 1\n+tool_after\n+tool_gap=1\n\n… output truncated for transport"
                 );
                 tool_reply.replace(None).expect("deferred tool read")
                     .send(Ok(json!({"item":item}))).expect("live tool read");
@@ -1287,6 +1291,18 @@ fn t04_open_diff_from_an_expanded_work_row_loads_the_tool_call_scope() {
         .expect("styled diff of the requested call");
     app.wait_for(TOOL_TRUNCATED)
         .expect("truncation is visible in the panel");
+    app.wait_for("This tool call changed 2 files. The recorded patch omits 1 of them.")
+        .expect("the notice counts changes outside the recorded patch");
+    app.wait_for("text:tool_gap = 1")
+        .expect("recorded old-side spelling");
+    app.press("role:button[Hide whitespace changes]")
+        .expect("toggle the selected tool patch");
+    app.wait_for_gone("text:tool_gap = 1", WAIT)
+        .expect("whitespace-only rows become context");
+    app.wait_for("text:tool_gap=1")
+        .expect("context keeps the original new-side spelling");
+    app.wait_for("text:tool_after")
+        .expect("semantic change remains");
     assert!(app.screen().matches("id:diff-code-view").unwrap());
 }
 

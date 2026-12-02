@@ -389,7 +389,13 @@ pub enum Banner {
     UntrackedFailed,
     /// "This preview exceeds the size limit. Changes shown are incomplete." and, with
     /// `totals_complete`, " Totals include all changes."
-    Truncated { totals_complete: bool },
+    Truncated {
+        totals_complete: bool,
+    },
+    OmittedToolFiles {
+        recorded: usize,
+        omitted: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

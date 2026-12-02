@@ -16,6 +16,7 @@ pub struct ToolCallPreview {
     pub before: Option<String>,
     pub after: Option<String>,
     pub truncated: bool,
+    pub recorded_file_count: usize,
 }
 
 fn recorded(value: Option<&str>) -> (Option<&str>, bool) {
@@ -145,5 +146,6 @@ pub fn tool_call_preview(item: &TurnItemFileChange) -> ToolCallPreview {
         before: before.filter(|_| !has_diff).map(str::to_owned),
         after: after.filter(|_| !has_diff).map(str::to_owned),
         truncated: cut_diff || cut_before || cut_after,
+        recorded_file_count: changes.map_or(0, Vec::len),
     }
 }

@@ -1932,3 +1932,120 @@ fn reopening_a_tool_detail_with_unknown_delivery_does_not_replay_it() {
     assert!(watch.next().now_or_never().is_none());
     assert_eq!(reads.get(), 1);
 }
+
+#[test]
+fn a_selected_tool_call_refuses_a_replacement_session_before_mounting() {
+    let mut h = Harness::new("env");
+    let c = detail_environment(&mut h);
+    let service = c.diff_panel();
+    h.run(service.select_tool_call(&key(), tool_detail_request(key().thread)))
+        .unwrap();
+    let original = c.store().snapshot().environments[&key().environment].session;
+    h.run(c.reconnect(&key().environment)).unwrap();
+    assert_ne!(
+        original,
+        c.store().snapshot().environments[&key().environment].session
+    );
+    script(&h, ITEM_DETAIL, Ok(json!({"item": null})));
+    let (settled, _) = until(&mut h, service.watch(key()), |s| {
+        s.resolved.is_tool_call() && !matches!(s.view.body, DiffBody::Loading(_))
+    });
+    assert_eq!(
+        settled.view.error.as_deref(),
+        Some(t3_client::ClientError::SessionChanged.to_string().as_str())
+    );
+    assert!(wire_calls(&h, ITEM_DETAIL).is_empty());
+}
+
+#[test]
+fn an_open_tool_call_requests_each_revision_once() {
+    let mut h = Harness::new("env");
+    let c = detail_environment(&mut h);
+    let service = c.diff_panel();
+    let mut target = tool_detail_request(key().thread);
+    let reads = Rc::new(RefCell::new(Vec::new()));
+    let make_watch = || {
+        let reads = reads.clone();
+        service.watch_with_tool_detail(key(), move |_, input| {
+            let revision = input.revision.flatten().unwrap();
+            let mut seen = reads.borrow_mut();
+            // Fail on the first duplicate, inside dispatch, before the watcher can requeue.
+            assert!(
+                !seen.contains(&revision),
+                "duplicate detail read for {revision}"
+            );
+            seen.push(revision);
+            futures::future::ready(Ok(None)).boxed_local()
+        })
+    };
+    for revision in ["live", NOW] {
+        target.revision = Some(Some(revision.into()));
+        h.run(service.select_tool_call(&key(), target.clone()))
+            .unwrap();
+        drop(until(&mut h, make_watch(), |s| {
+            matches!(s.view.body, DiffBody::Empty { .. })
+        }));
+        drop(until(&mut h, make_watch(), |s| {
+            matches!(s.view.body, DiffBody::Empty { .. })
+        }));
+    }
+    assert_eq!(reads.borrow().as_slice(), ["live", NOW]);
+}
+
+#[test]
+fn leaving_tool_call_scope_releases_its_cached_read() {
+    let mut h = Harness::new("env");
+    let c = detail_environment(&mut h);
+    let service = c.diff_panel();
+    let target = tool_detail_request(key().thread);
+    let first = recorded_item("edit", "t1");
+    let mut second = first.clone();
+    second["diffStr"] = json!(PATCH.replace("+new\n", "+reread\n"));
+    script(&h, ITEM_DETAIL, Ok(json!({"item": first})));
+    script(&h, ITEM_DETAIL, Ok(json!({"item": second})));
+
+    h.run(service.select_tool_call(&key(), target.clone()))
+        .unwrap();
+    let (before, _) = until(&mut h, service.watch(key()), |s| s.shown_patch.is_some());
+    assert!(before.shown_patch.as_ref().unwrap().contains("+new\n"));
+    h.run(service.select_turn(&key(), RunId("r2".into()), None))
+        .unwrap();
+    h.run(service.select_tool_call(&key(), target)).unwrap();
+    let (after, _) = until(&mut h, service.watch(key()), |s| s.shown_patch.is_some());
+    assert!(after.shown_patch.as_ref().unwrap().contains("+reread\n"));
+    assert_eq!(wire_calls(&h, ITEM_DETAIL).len(), 2);
+}
+
+#[test]
+fn recorded_tool_calls_filter_whitespace_without_refetching_the_item() {
+    let mut h = Harness::new("env");
+    let c = detail_environment(&mut h);
+    let service = c.diff_panel();
+    let mut item = recorded_item("edit", "t1");
+    item["diffStr"] = json!(
+        "diff --git a/src/a.ts b/src/a.ts\n@@ -10,2 +10,2 @@\n-const gap = 1;\n-old\n+const\u{feff}gap=1;\n+new\n"
+    );
+    script(&h, ITEM_DETAIL, Ok(json!({"item": item})));
+    service.set_ignore_whitespace(false);
+    h.run(service.select_tool_call(&key(), tool_detail_request(key().thread)))
+        .unwrap();
+    let (original, watch) = until(&mut h, service.watch(key()), |s| s.shown_patch.is_some());
+    assert_eq!(original.view.stat.unwrap().additions, 2);
+    assert_eq!(original.view.stat.unwrap().deletions, 2);
+
+    service.set_ignore_whitespace(true);
+    let (filtered, watch) = until(&mut h, watch, |s| s.ignore_whitespace);
+    assert_eq!(filtered.view.stat.unwrap().additions, 1);
+    assert_eq!(filtered.view.stat.unwrap().deletions, 1);
+    let patch = filtered.shown_patch.as_ref().unwrap();
+    assert!(
+        patch.contains(" const\u{feff}gap=1;\n-old\n+new\n"),
+        "{patch}"
+    );
+    let range = filtered.capture_comment_range(Side::New, (0, 1)).unwrap();
+    assert_eq!(range.lines, (10, 11));
+    service.set_ignore_whitespace(false);
+    let (restored, _) = until(&mut h, watch, |s| !s.ignore_whitespace);
+    assert_eq!(original.shown_patch, restored.shown_patch);
+    assert_eq!(wire_calls(&h, ITEM_DETAIL).len(), 1);
+}

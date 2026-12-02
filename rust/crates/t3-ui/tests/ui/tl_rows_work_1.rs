@@ -382,7 +382,13 @@ fn a_successful_file_edit_has_metadata_without_inline_code() {
     app.wait_for("text:src/example.rs").expect("file path");
     app.wait_for("text:update src/example.rs")
         .expect("recorded operations even with a patch");
-    assert!(!app.screen().shows("new_sample"));
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .all(|text| !text.contains("new_sample")),
+        "the completed edit must not show the raw diffStr"
+    );
     assert!(!app.screen().matches("id:work-inline-diff").unwrap());
 }
 
