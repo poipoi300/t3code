@@ -13,7 +13,7 @@ use t3_contracts::{
     wire::trim_js,
 };
 
-use super::EditorActions;
+use super::{EditorActions, fold_query};
 use crate::screens::settings::shell::region;
 use std::{rc::Rc, time::Duration};
 
@@ -125,14 +125,16 @@ pub(super) fn search(
         let Some((search, data)) = response.get() else {
             return Vec::new();
         };
-        let previous_query = search.input.query.0.to_lowercase();
-        let current_query = request.input.query.0.to_lowercase();
+        let previous_query = fold_query(&search.input.query.0);
+        let current_query = fold_query(&request.input.query.0);
         if search.environment != request.environment
             || search.session != request.session
             || search.shell_generation != request.shell_generation
             || search.cut != request.cut
             || search.input.project_ids != request.input.project_ids
             || search.input.older_settled_before != request.input.older_settled_before
+            || previous_query.is_empty()
+            || current_query.is_empty()
             || !(current_query.starts_with(&previous_query)
                 || previous_query.starts_with(&current_query))
         {

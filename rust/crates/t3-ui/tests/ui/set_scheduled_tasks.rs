@@ -1342,18 +1342,36 @@ fn once_schedule_rejects_seconds_and_partial_time() {
 }
 
 #[test]
+fn fixed_time_rejects_signed_and_partial_numbers() {
+    let _fixture = super::sh_keys::NSH_FIXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for time in ["+9:+5", "1:3"] {
+        let mut app = edit_task(Case::FixedTime);
+        replace_text(&mut app, "label:Time of day", time);
+        app.press("role:button[Save task]")
+            .expect("validate fixed time");
+        app.wait_for("Enter a time of day in HH:MM format.")
+            .expect("invalid time rejected");
+        assert!(read_calls(&mut app)[0].is_empty());
+    }
+}
+
+#[test]
 fn unset_once_time_uses_the_twelve_hour_locale() {
-    let mut app = edit_task(Case::OnceUnscheduledTwelveHour);
-    choose(&mut app, "Schedule", "Once");
-    app.wait_for("text:h:mm AM/PM")
-        .expect("show twelve-hour placeholder");
-    app.type_text("label:Run on", "2026-12-01")
-        .expect("enter date");
-    app.type_text("label:Run time", "9:30 PM")
-        .expect("enter local time");
-    app.press("role:button[Save task]").expect("save time");
-    let [saves, _, _, _, _] = read_calls(&mut app);
-    assert_eq!(saves[0]["schedule"]["runAt"], "2026-12-02T02:30:00.000Z");
+    for time in ["9:30 PM", "9:30PM", "\u{feff}9:30\u{202f}pM\u{feff}"] {
+        let mut app = edit_task(Case::OnceUnscheduledTwelveHour);
+        choose(&mut app, "Schedule", "Once");
+        app.wait_for("text:h:mm AM/PM")
+            .expect("show twelve-hour placeholder");
+        app.type_text("label:Run on", "2026-12-01")
+            .expect("enter date");
+        app.type_text("label:Run time", time)
+            .expect("enter local time");
+        app.press("role:button[Save task]").expect("save time");
+        let [saves, _, _, _, _] = read_calls(&mut app);
+        assert_eq!(saves[0]["schedule"]["runAt"], "2026-12-02T02:30:00.000Z");
+    }
 }
 
 #[test]
@@ -1699,7 +1717,7 @@ fn reopening_an_older_bound_task_loads_its_thread_title() {
 #[test]
 fn older_destination_search_limits_results_to_the_task_project() {
     let mut app = edit_task(Case::OlderDestinations);
-    app.type_text("label:Search threads", "O")
+    app.type_text("label:Search threads", "Ó")
         .expect("enter one character");
     app.fast_forward(Duration::from_millis(120))
         .expect("advance debounce clock");
@@ -1716,7 +1734,7 @@ fn older_destination_search_limits_results_to_the_task_project() {
         app.screen().texts().iter().any(|text| {
             text.strip_prefix("Search calls ")
                 .and_then(|calls| serde_json::from_str::<Vec<Value>>(calls).ok())
-                .is_some_and(|calls| calls.len() == 1 && calls[0]["query"] == "Older")
+                .is_some_and(|calls| calls.len() == 1 && calls[0]["query"] == "Ólder")
         }),
         "only the full query should reach the server"
     );
@@ -1737,7 +1755,7 @@ fn older_destination_search_limits_results_to_the_task_project() {
             .expect("project option selector")
     );
     app.press_key("Escape").expect("close destination choices");
-    replace_text(&mut app, "label:Search threads", "Older d");
+    replace_text(&mut app, "label:Search threads", "Òlder d");
     app.press("role:combobox[Destination]")
         .expect("open choices before debounce");
     assert_eq!(

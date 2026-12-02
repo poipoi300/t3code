@@ -15,6 +15,7 @@ use t3_client::{
         scope::settings_scope_environment_label, scoped::resolve_project_settings,
     },
     types::{EnvironmentId, ProjectId, ThreadId, ThreadKey},
+    view_logic::shell::search::fold_query,
 };
 use t3_contracts::{
     base_schemas::TrimmedNonEmptyString,
@@ -375,18 +376,13 @@ impl Draft {
                 ScheduledTaskUpsertSchedule::Webhook(Box::new(self.webhook.schedule(task)?))
             }
             _ => {
-                let time = self.clock.get_untracked();
-                let (hour, minute) = time
-                    .trim()
-                    .split_once(':')
-                    .and_then(|(hour, minute)| {
-                        Some((hour.parse::<u8>().ok()?, minute.parse::<u8>().ok()?))
-                    })
-                    .filter(|&(hour, minute)| hour < 24 && minute < 60)
+                let time = self
+                    .clock
+                    .with_untracked(|clock| parse_run_time(clock))
                     .ok_or("Enter a time of day in HH:MM format.")?;
                 let days = self.weekdays.get_untracked();
                 ScheduledTaskUpsertSchedule::FixedTime(Box::new(ScheduledTaskScheduleFixedTime {
-                    time_of_day: TrimmedNonEmptyString(format!("{hour:02}:{minute:02}")),
+                    time_of_day: TrimmedNonEmptyString(time.0.format("%H:%M").to_string()),
                     weekdays: (!days.is_empty() && days.len() < 7)
                         .then(|| Some(days.into_iter().collect())),
                 }))
@@ -1165,7 +1161,7 @@ fn schedule_fields(
 }
 
 fn parse_run_time(time: &str) -> Option<nsh_base::TimeOfDay> {
-    let time = time.trim();
+    let time = t3_contracts::wire::trim_js(time);
     if time.len() != 5 {
         return None;
     }
@@ -1186,8 +1182,9 @@ fn clock_number(value: &str) -> Option<u8> {
 }
 
 fn parse_twelve_hour_time(time: &str) -> Option<nsh_base::TimeOfDay> {
-    let (clock, period) = time.trim().rsplit_once(' ')?;
-    let (hour, minute) = clock.split_once(':')?;
+    let time = t3_contracts::wire::trim_js(time);
+    let (clock, period) = time.split_at_checked(time.len().checked_sub(2)?)?;
+    let (hour, minute) = t3_contracts::wire::trim_js(clock).split_once(':')?;
     let hour = clock_number(hour).filter(|hour| (1..=12).contains(hour))?;
     if minute.len() != 2 {
         return None;
@@ -1748,14 +1745,14 @@ fn destination_fields(
                     let project = project.get();
                     let current = draft.thread.get();
                     let search = search.get();
-                    let search = t3_contracts::wire::trim_js(&search).to_lowercase();
+                    let search = fold_query(&search);
                     let mut candidates = catalog
                         .threads
                         .into_iter()
                         .chain(older.get())
                         .filter(|thread| project.as_ref() == Some(&thread.project_id))
                         .filter(|thread| {
-                            thread.id.0 == current || thread.title.to_lowercase().contains(&search)
+                            thread.id.0 == current || fold_query(&thread.title).contains(&search)
                         })
                         .collect::<Vec<_>>();
                     candidates.sort_by(|left, right| {
