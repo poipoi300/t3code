@@ -49,6 +49,18 @@ fn in_reader_thread<R: Send>(work: impl FnOnce() -> R + Send) -> Option<R> {
 
 /// Limits mirroring `nsh-base`'s table bounds so `markdown::to_html_with_options`'s phantom
 /// `<td></td>` padding and `html5ever` cannot exhaust server memory on wide/tall GFM tables.
+///
+/// A reply with a table past a cap, or whose tables together pass the document cap, names **no
+/// image at all**, not even one outside the tables: the host cannot copy what TypeScript would
+/// show of it without building the table, so it fails closed ([`typescript_paths`] is `None`).
+/// That is the safe direction (the media route authorises less, never more), and it is wider than
+/// the page, which only degrades the table: these caps are far above what the page draws (64
+/// columns, 2,000 cells for a table, 4,000 for the reply), so a reply the page shows in full can
+/// still get no media. An image and 20 tables of 20 columns by 100 rows (40,000 cells in all) or
+/// one table of 100 by 170 (17,000 cells) are drawn by the page and authorise nothing, while 16
+/// of the 20-by-100 tables (32,000 cells) authorise the image. An image *inside* a table past the
+/// page's own cap is not authorised in either case (`oversized_tables_do_not_exhaust_memory_and_
+/// keep_outside_images` covers the page's side of it).
 const MAX_GFM_TABLE_COLUMNS: usize = 256;
 const MAX_GFM_TABLE_CELLS: usize = 16_384;
 const MAX_DOCUMENT_GFM_TABLE_CELLS: usize = 32_768;
@@ -827,6 +839,33 @@ mod tests {
         assert_eq!(image_paths(&medium_table, false), ["/work/outside.png"]);
     }
 
+    #[test]
+    fn tables_past_the_reply_cap_authorise_no_image_outside_them() {
+        // The documented examples (see `MAX_GFM_TABLE_COLUMNS`): the guest page draws all of these
+        // replies, and the host authorises the image only while the tables' cells stay within
+        // `MAX_DOCUMENT_GFM_TABLE_CELLS`, and each table within `MAX_GFM_TABLE_CELLS`.
+        let table = |columns: usize, rows: usize| {
+            format!(
+                "{}|\n{}|\n{}",
+                "|a".repeat(columns),
+                "|-".repeat(columns),
+                format!("{}|\n", "|b".repeat(columns)).repeat(rows - 1),
+            )
+        };
+        let reply = |tables: usize, columns: usize, rows: usize| {
+            let table = table(columns, rows);
+            format!(
+                "![ok](/work/ok.png)\n\n{}",
+                format!("{table}\n").repeat(tables)
+            )
+        };
+        // 16 tables of 20 columns by 100 rows (32,000 cells in all): authorised.
+        assert_eq!(image_paths(&reply(16, 20, 100), false), ["/work/ok.png"]);
+        // 20 of them (40,000 cells), or one table of 100 by 170 (17,000 cells): not.
+        assert!(image_paths(&reply(20, 20, 100), false).is_empty());
+        assert!(image_paths(&reply(1, 100, 170), false).is_empty());
+    }
+
     /// The time the test thread has spent on a CPU. Wall-clock bounds failed under the gate's
     /// load (2026-12-02); the thread's CPU time only grows while it runs.
     fn thread_cpu_time() -> std::time::Duration {
@@ -901,6 +940,46 @@ mod tests {
         let _ = parse_cost(&shallow);
         let ratio = parse_cost(&deep).as_secs_f64() / parse_cost(&shallow).as_secs_f64();
         assert!(ratio < 8.0, "4x the nesting cost {ratio:.1}x the time");
+    }
+
+    /// The least CPU time of three readings of `reply`, which other work on the machine can only
+    /// add to.
+    fn least_parse_cost(reply: &str) -> f64 {
+        (0..3)
+            .map(|_| parse_cost(reply).as_secs_f64())
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// Quadrupling the reply `unit` repeated must not much more than quadruple the cost of reading
+    /// it; a quadratic reader multiplies it by sixteen.
+    fn assert_reads_in_linear_time(unit: &str) {
+        let reply =
+            |bytes: usize| format!("![ok](/work/ok.png)\n\n{}", unit.repeat(bytes / unit.len()));
+        let ratio =
+            least_parse_cost(&reply(32 * 1024)) / least_parse_cost(&reply(8 * 1024)).max(1e-4);
+        assert!(
+            ratio < 9.0,
+            "4x the reply {unit:?} cost {ratio:.1}x the CPU time"
+        );
+    }
+
+    #[test]
+    fn emphasis_shapes_cost_grows_linearly_with_the_reply() {
+        // Every closing marker looked back over every sequence before it, and every match moved
+        // the sequences after it: 128 KB of `~~a~~` cost 95 s in a debug build, and 8 to 12 s
+        // for the others, of which about 1 s is the cost of reading 128 KB at all.
+        for unit in ["~~a~~", "~a~", "*a*", "a_ "] {
+            assert_reads_in_linear_time(unit);
+        }
+    }
+
+    #[test]
+    fn list_item_shapes_cost_grows_linearly_with_the_reply() {
+        // An item that never ends before the next begins nests every list in the previous one,
+        // and each item looked at every list still open: 15 s for 128 KB of ```- ``` ``` lines.
+        for unit in ["- ```\n", "- a\n- ```\n"] {
+            assert_reads_in_linear_time(unit);
+        }
     }
 
     #[test]
