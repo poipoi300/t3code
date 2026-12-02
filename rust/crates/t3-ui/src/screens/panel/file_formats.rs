@@ -357,6 +357,7 @@ fn notebook_view(notebook: Notebook, size_bytes: u64) -> impl IntoElement {
     );
     let language = notebook_cell_language(&notebook.language);
     let budget = Cell::new(notebook::MAX_NOTEBOOK_PIXELS);
+    let table_cells = Cell::new(notebook::MAX_NOTEBOOK_TABLE_CELLS);
     view()
         .app_class(tw("flex min-h-0 flex-1 flex-col"))
         .child(text(status).app_class(tw(
@@ -380,6 +381,7 @@ fn notebook_view(notebook: Notebook, size_bytes: u64) -> impl IntoElement {
                                 &notebook.language,
                                 &language,
                                 &budget,
+                                &table_cells,
                             )
                         },
                     )))
@@ -423,6 +425,7 @@ fn notebook_cell(
     notebook_language: &str,
     highlight_language: &str,
     budget: &Cell<u64>,
+    table_cells: &Cell<usize>,
 ) -> AnyElement {
     let kind_label = match cell.kind {
         CellKind::Code => notebook_language.to_owned(),
@@ -430,7 +433,7 @@ fn notebook_cell(
         CellKind::Raw => "raw".to_owned(),
     };
     let body = match cell.kind {
-        CellKind::Markdown => Some(notebook::notebook_markdown(&cell.source)),
+        CellKind::Markdown => Some(notebook::notebook_markdown(&cell.source, table_cells)),
         _ if cell.source.trim().is_empty() => None,
         kind => {
             let language = if kind == CellKind::Code {

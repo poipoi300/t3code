@@ -3,7 +3,7 @@
 use std::cell::Cell;
 
 use nsh_base::text_view::{
-    Block, Inline, MarkdownOptions, MarkdownPlugin, ParseContext, Parser, mdast::Node,
+    Block, Document, Inline, MarkdownOptions, MarkdownPlugin, ParseContext, Parser, mdast::Node,
 };
 use nsh_core::prelude::*;
 use t3_client::workspace::project_files::formats::NotebookOutput;
@@ -12,7 +12,10 @@ use super::image::{bounded_size, raster_info};
 
 use crate::{
     i18n::{Value, t, tr},
-    screens::thread::markdown::base::chat_markdown_classes,
+    screens::thread::markdown::{
+        base::chat_markdown_classes,
+        rich::{MAX_UI_MESSAGE_TABLE_CELLS, enforce_ui_table_budget},
+    },
     theme::{cn, tw},
 };
 
@@ -118,7 +121,23 @@ fn notebook_image(
     .otherwise(move || output_text(fallback.clone()))
 }
 
-pub(super) fn notebook_markdown(source: &str) -> AnyElement {
+/// The table cells all the markdown cells of a notebook may draw (a message's share in the timeline).
+pub(super) const MAX_NOTEBOOK_TABLE_CELLS: usize = MAX_UI_MESSAGE_TABLE_CELLS;
+
+pub(super) fn notebook_markdown(source: &str, table_cells: &Cell<usize>) -> AnyElement {
+    let mut classes = chat_markdown_classes();
+    classes.root = Some(tw(&cn([classes.root.as_deref(), Some("px-4 py-3")])));
+    nsh_base::text_view()
+        .document(Some(notebook_document(source, table_cells)))
+        .classes(classes)
+        .selectable(true)
+        .into_element()
+}
+
+/// A markdown cell's document: its links unlinked, and its tables within what is left of the
+/// notebook's cells in `table_cells` (a table past it, or past a table's own caps, reads as lines
+/// of cells), as the timeline holds one message to a budget. A cell is repo content.
+fn notebook_document(source: &str, table_cells: &Cell<usize>) -> Document {
     let document = Parser::new()
         .options(MarkdownOptions {
             html: false,
@@ -136,13 +155,9 @@ pub(super) fn notebook_markdown(source: &str) -> AnyElement {
             unlink_block(block);
         }
     }
-    let mut classes = chat_markdown_classes();
-    classes.root = Some(tw(&cn([classes.root.as_deref(), Some("px-4 py-3")])));
-    nsh_base::text_view()
-        .document(Some(document))
-        .classes(classes)
-        .selectable(true)
-        .into_element()
+    let used = enforce_ui_table_budget(&mut document, table_cells.get());
+    table_cells.set(table_cells.get().saturating_sub(used));
+    document
 }
 
 struct NotebookMarkdown;
@@ -225,6 +240,48 @@ fn unlink(inlines: &mut Vec<Inline>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tables(count: usize, columns: usize, rows: usize) -> String {
+        let table = format!(
+            "{}|\n{}|\n{}",
+            "|h".repeat(columns),
+            "|-".repeat(columns),
+            format!("{}|\n", "|b".repeat(columns)).repeat(rows - 1)
+        );
+        vec![table; count].join("\n")
+    }
+
+    fn grids(document: &Document) -> usize {
+        document
+            .blocks
+            .iter()
+            .filter(|block| matches!(block, Block::Table(_)))
+            .count()
+    }
+
+    #[test]
+    fn notebook_markdown_draws_no_table_past_the_ui_caps() {
+        // Five tables of 256 columns by 63 rows (16,128 cells each) in one cell took 794 MB through
+        // a bare `TextView`; each is past the table caps and reads as lines of cells.
+        let left = Cell::new(MAX_NOTEBOOK_TABLE_CELLS);
+        let document = notebook_document(&tables(5, 256, 63), &left);
+        assert_eq!(grids(&document), 0);
+        assert!(document.plain_text().contains("h | h | h"));
+        assert_eq!(left.get(), MAX_NOTEBOOK_TABLE_CELLS);
+    }
+
+    #[test]
+    fn the_cells_of_a_notebook_draw_tables_from_one_budget() {
+        // Tables within the caps, 1,500 cells each: two fit the notebook's 4,000, in whichever
+        // markdown cells they are, and the rest read as lines.
+        let left = Cell::new(MAX_NOTEBOOK_TABLE_CELLS);
+        let one = tables(1, 15, 100);
+        let counts: Vec<_> = (0..4)
+            .map(|_| grids(&notebook_document(&one, &left)))
+            .collect();
+        assert_eq!(counts, [1, 1, 0, 0]);
+        assert_eq!(left.get(), MAX_NOTEBOOK_TABLE_CELLS - 3_000);
+    }
 
     #[test]
     fn notebook_images_draw_from_one_reservation_budget() {

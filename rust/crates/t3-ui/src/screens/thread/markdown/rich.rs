@@ -410,11 +410,11 @@ pub fn markdown_table_with_state(
 /// views and `TextView` documents.
 pub(in crate::screens::thread) const MAX_UI_TABLE_COLUMNS: usize = 64;
 pub(in crate::screens::thread) const MAX_UI_TABLE_CELLS: usize = 2_000;
-pub(in crate::screens::thread) const MAX_UI_MESSAGE_TABLE_CELLS: usize = 4_000;
+pub(in crate::screens) const MAX_UI_MESSAGE_TABLE_CELLS: usize = 4_000;
 
 /// Enforce the per-table and remaining message-wide UI table cell caps on `document`, degrading
 /// any table that exceeds them to readable plain text. Returns the cells consumed.
-pub(in crate::screens::thread) fn enforce_ui_table_budget(
+pub(in crate::screens) fn enforce_ui_table_budget(
     document: &mut Document,
     max_cells: usize,
 ) -> usize {
@@ -520,6 +520,15 @@ pub fn markdown_table_block_with_state(
     markdown_table_block_with_budget(source, computed(|| MAX_UI_TABLE_CELLS), state)
 }
 
+/// A table block's document with at most `limit` table cells: a table past it, or a block whose
+/// share of the message's budget is nothing (`limit` 0), reads the same way, as the rows of
+/// `cell | cell` lines of [`degrade_table_to_paragraph`].
+fn table_block_document(source: &str, limit: usize) -> Document {
+    let mut doc = nsh_base::text_view::Parser::new().markdown(source);
+    enforce_ui_table_budget(&mut doc, limit);
+    doc
+}
+
 pub(in crate::screens::thread) fn markdown_table_block_with_budget(
     source: Memo<Rc<str>>,
     max_cells: Memo<usize>,
@@ -527,19 +536,7 @@ pub(in crate::screens::thread) fn markdown_table_block_with_budget(
 ) -> impl IntoElement {
     let doc = computed(move || {
         let limit = max_cells.get().min(MAX_UI_TABLE_CELLS);
-        source.with(|source| {
-            if limit == 0 {
-                let trimmed = source.trim();
-                return if trimmed.is_empty() {
-                    Document::new(Vec::new())
-                } else {
-                    Document::new(vec![Block::paragraph(vec![Inline::text(trimmed)])])
-                };
-            }
-            let mut doc = nsh_base::text_view::Parser::new().markdown(source);
-            enforce_ui_table_budget(&mut doc, limit);
-            doc
-        })
+        source.with(|source| table_block_document(source, limit))
     });
     let table = computed(move || {
         doc.with(|doc| {
@@ -1178,6 +1175,47 @@ pub fn markdown_details(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wide_table(columns: usize) -> String {
+        format!(
+            "{}|\n{}|\n{}|\n",
+            "|h".repeat(columns),
+            "|-".repeat(columns),
+            "|b".repeat(columns)
+        )
+    }
+
+    #[test]
+    fn a_table_past_the_budget_reads_the_same_whatever_the_budget_left() {
+        // 70 columns are past the UI's 64: one look, as `chat_markdown` gives it, whether the
+        // block was left a budget (the table itself is past a cap) or none (the message's share
+        // was spent). It used to show the source, delimiter row included, for none.
+        let source = wide_table(70);
+        let expected = format!("{}\n{}", ["h"; 70].join(" | "), ["b"; 70].join(" | "));
+        for limit in [0, 1, MAX_UI_TABLE_CELLS] {
+            let doc = table_block_document(&source, limit);
+            assert_eq!(doc.plain_text().trim(), expected, "limit {limit}");
+            assert!(
+                doc.blocks
+                    .iter()
+                    .all(|block| !matches!(block, Block::Table(_))),
+                "limit {limit}"
+            );
+        }
+        // A table within the budget stays a table; none of it is left when the budget is spent.
+        let small = wide_table(3);
+        assert!(matches!(
+            table_block_document(&small, MAX_UI_TABLE_CELLS)
+                .blocks
+                .as_slice(),
+            [Block::Table(_)]
+        ));
+        assert_eq!(
+            table_block_document(&small, 0).plain_text().trim(),
+            "h | h | h\nb | b | b"
+        );
+        assert!(table_block_document("  \n", 0).blocks.is_empty());
+    }
 
     #[test]
     fn math_percent_repair_ports_every_upstream_logic_case() {

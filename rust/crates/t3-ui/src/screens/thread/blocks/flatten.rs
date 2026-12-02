@@ -1412,8 +1412,28 @@ fn convert_node(node: &mdast::Node, index: &SourceIndex) -> MarkdownNode {
     }
 }
 
+/// Whether some line of `source` can be a GFM table's delimiter row (`| --- | :-: |`, `-|`), after
+/// the markers of the containers it may be in (`>`, list markers, indent): a line of nothing but
+/// those, hyphens, and a pipe or colon, which the row needs. Without one there is no table, and
+/// the parse that counts its cells is skipped: a streaming list with a pipe in it and a hyphen
+/// anywhere used to be parsed again whole for every chunk that arrived.
+fn may_have_gfm_delimiter_row(source: &str) -> bool {
+    source.split(['\n', '\r']).any(|line| {
+        let (mut hyphen, mut divider) = (false, false);
+        for byte in line.bytes() {
+            match byte {
+                b'-' => hyphen = true,
+                b'|' | b':' => divider = true,
+                b' ' | b'\t' | b'>' | b'*' | b'+' | b'.' | b')' | b'0'..=b'9' => {}
+                _ => return false,
+            }
+        }
+        hyphen && divider
+    })
+}
+
 fn prose_table_cells(source: &str) -> usize {
-    let maybe_gfm = source.contains(['\n', '\r']) && source.contains('|') && source.contains('-');
+    let maybe_gfm = may_have_gfm_delimiter_row(source);
     let maybe_html = source
         .as_bytes()
         .windows(6)
@@ -1691,6 +1711,77 @@ fn js_whitespace(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The CPU time the test thread has used: wall-clock bounds fail under load.
+    fn thread_cpu_time() -> std::time::Duration {
+        #[cfg(target_os = "linux")]
+        {
+            let now = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+            std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            START.get_or_init(std::time::Instant::now).elapsed()
+        }
+    }
+
+    #[test]
+    fn a_table_is_still_found_whatever_holds_it() {
+        // The scan before the parse must pass every place a delimiter row can be.
+        for table in [
+            "| a | b |\n| - | - |\n| 1 | 2 |",
+            "a | b\n-|-\n1 | 2",
+            "a\n-|\n1",
+            "| a | b |\n|:-:|--:|\n| 1 | 2 |",
+            "| a | b |\r\n| - | - |\r\n| 1 | 2 |",
+            "| a | b |\r| - | - |\r| 1 | 2 |",
+            "> | a | b |\n> | - | - |\n> | 1 | 2 |",
+            "- | a | b |\n  | - | - |\n  | 1 | 2 |",
+            "1. item\n   | a | b |\n   | - | - |\n   | 1 | 2 |",
+            "> - | a | b |\n>   | - | - |\n>   | 1 | 2 |",
+            "<table><tr><td>a</td></tr></table>",
+        ] {
+            assert!(prose_table_cells(table) > 0, "{table:?}");
+        }
+        // These are no table, and are not parsed to see.
+        for text in [
+            "- a | b\n- c-d\n- e",
+            "- list | with pipes\n- and-hyphens\n- and: colons",
+            "one-line | only",
+            "a\n---\nb",
+            "- - -\n- - -",
+            "a: b\n-- c\n| d",
+        ] {
+            assert_eq!(prose_table_cells(text), 0, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_with_pipes_and_hyphens_costs_no_more_to_scan_than_one_without() {
+        // Every list with a pipe and a hyphen anywhere was parsed whole for the table cells it
+        // might hold, again for every chunk of a streaming reply: 40 to 50 percent on one open leaf.
+        let list = |separator: &str| {
+            (0..400)
+                .map(|n| format!("- item {n} a-b {separator} c\n"))
+                .collect::<String>()
+        };
+        let (piped, plain) = (list("|"), list("/"));
+        let cost = |source: &str| {
+            (0..3)
+                .map(|_| {
+                    let before = thread_cpu_time();
+                    let _ = prose_table_cells(std::hint::black_box(source));
+                    (thread_cpu_time() - before).as_secs_f64()
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let ratio = cost(&piped) / cost(&plain).max(1e-6);
+        assert!(
+            ratio < 3.0,
+            "scanning a list with pipes cost {ratio:.1}x one without"
+        );
+    }
 
     const PREFIX: &str = "# Before\n\n```ts\nconst values = [1, 2];\n```\n\n";
     const STREAM_CASES: &[&str] = &[
