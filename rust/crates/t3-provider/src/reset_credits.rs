@@ -276,6 +276,9 @@ impl ResetCreditCoordinator {
             .or_default()
             .clone();
         let credit_key_owned = credit_key.to_owned();
+        // A caller-supplied Clone can panic. Run it before the flight guard can
+        // unwind and try to take the in-flight lock again.
+        let task_aborted = aborted_error.clone();
         let (is_leader, mut rx, _waiter) = {
             let mut active = slot
                 .in_flight
@@ -323,7 +326,6 @@ impl ResetCreditCoordinator {
                 };
                 let task_slot = slot.clone();
                 let task_credit_key = credit_key_owned.clone();
-                let task_aborted = aborted_error.clone();
                 let task_shutdown = self.shutdown.clone();
                 let task_shutdown_notify = self.shutdown_notify.clone();
                 let handle = tokio::spawn(async move {
@@ -740,5 +742,181 @@ impl ClaudeResetClient {
             Some("unavailable") => Err(ClaudeResetError::Unconfirmed),
             _ => Err(ClaudeResetError::RequestFailed),
         }
+    }
+}
+
+#[cfg(test)]
+mod r4_flight_state_machine_tests {
+    //! Direct tests of the guards that no black-box test can reach: the instructions between
+    //! "task holds the serial lock" and "POST starts" are a few instructions wide.
+    use super::*;
+
+    fn flight(id: u64, waiters: usize, started: bool) -> (ActiveFlight, Arc<Notify>) {
+        let (_tx, rx) = watch::channel(None);
+        let no_waiters = Arc::new(Notify::new());
+        (
+            ActiveFlight {
+                id,
+                rx,
+                waiters,
+                started,
+                no_waiters: no_waiters.clone(),
+            },
+            no_waiters,
+        )
+    }
+    fn slot_with(key: &str, id: u64, waiters: usize, started: bool) -> Arc<AccountSlot> {
+        let slot = Arc::new(AccountSlot::default());
+        slot.in_flight
+            .lock()
+            .unwrap()
+            .insert(key.into(), flight(id, waiters, started).0);
+        slot
+    }
+    fn entry(slot: &AccountSlot, key: &str) -> Option<(u64, usize, bool)> {
+        slot.in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .map(|f| (f.id, f.waiters, f.started))
+    }
+
+    #[test]
+    fn commit_refuses_a_stale_flight_id_without_touching_the_newer_flight() {
+        let slot = slot_with("b", 2, 1, false);
+        assert!(!slot.commit_flight_start("b", 1, &AtomicBool::new(false)));
+        assert_eq!(entry(&slot, "b"), Some((2, 1, false)));
+    }
+    #[test]
+    fn commit_refuses_a_flight_without_callers() {
+        let slot = slot_with("b", 1, 0, false);
+        assert!(!slot.commit_flight_start("b", 1, &AtomicBool::new(false)));
+        assert_eq!(entry(&slot, "b"), Some((1, 0, false)));
+    }
+    #[test]
+    fn commit_refuses_after_shutdown_and_when_the_entry_is_gone() {
+        let slot = slot_with("b", 1, 1, false);
+        assert!(!slot.commit_flight_start("b", 1, &AtomicBool::new(true)));
+        assert_eq!(entry(&slot, "b"), Some((1, 1, false)));
+        assert!(!slot.commit_flight_start("other", 1, &AtomicBool::new(false)));
+    }
+    #[test]
+    fn commit_marks_started_and_a_started_flight_survives_its_last_caller() {
+        let slot = slot_with("b", 1, 1, false);
+        assert!(slot.commit_flight_start("b", 1, &AtomicBool::new(false)));
+        assert_eq!(entry(&slot, "b"), Some((1, 1, true)));
+        drop(WaiterGuard {
+            slot: slot.clone(),
+            credit_key: "b".into(),
+            flight_id: 1,
+        });
+        assert_eq!(
+            entry(&slot, "b"),
+            Some((1, 0, true)),
+            "started flight must stay joinable"
+        );
+    }
+    #[tokio::test(start_paused = true)]
+    async fn last_caller_of_an_unstarted_flight_evicts_it_and_wakes_the_task() {
+        let slot = Arc::new(AccountSlot::default());
+        let (f, no_waiters) = flight(1, 1, false);
+        slot.in_flight.lock().unwrap().insert("b".into(), f);
+        let notified = no_waiters.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        drop(WaiterGuard {
+            slot: slot.clone(),
+            credit_key: "b".into(),
+            flight_id: 1,
+        });
+        assert_eq!(entry(&slot, "b"), None);
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .expect("eviction must notify the queued task");
+    }
+    #[test]
+    fn a_stale_waiter_guard_never_touches_a_newer_flight() {
+        let slot = slot_with("b", 2, 1, false);
+        drop(WaiterGuard {
+            slot: slot.clone(),
+            credit_key: "b".into(),
+            flight_id: 1,
+        });
+        assert_eq!(entry(&slot, "b"), Some((2, 1, false)));
+    }
+    #[test]
+    fn is_flight_live_requires_the_same_id_and_a_caller() {
+        let slot = slot_with("b", 2, 1, false);
+        assert!(slot.is_flight_live("b", 2));
+        assert!(!slot.is_flight_live("b", 1));
+        assert!(!slot.is_flight_live("other", 2));
+        slot.in_flight.lock().unwrap().get_mut("b").unwrap().waiters = 0;
+        assert!(!slot.is_flight_live("b", 2));
+    }
+    #[test]
+    fn remove_if_owned_only_removes_its_own_flight() {
+        let slot = slot_with("b", 2, 1, true);
+        let (tx, _rx) = watch::channel(None);
+        let guard = FlightGuard {
+            slot: slot.clone(),
+            credit_key: "b".into(),
+            flight_id: 1,
+            tx: Some(tx),
+        };
+        guard.remove_if_owned();
+        assert_eq!(entry(&slot, "b"), Some((2, 1, true)));
+        drop(guard); // Drop path also uses remove_if_owned
+        assert_eq!(entry(&slot, "b"), Some((2, 1, true)));
+    }
+    #[tokio::test]
+    async fn repress_after_eviction_gets_a_new_flight_id() {
+        let coordinator = ResetCreditCoordinator::default();
+        let press = || {
+            coordinator.redeem(
+                "account",
+                "credit",
+                |_| std::future::pending::<Result<Outcome, ()>>(),
+                |_| true,
+                (),
+            )
+        };
+        let mut first = Box::pin(press());
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        let slot = coordinator.accounts.lock().await["account"].clone();
+        let first_id = entry(&slot, "credit").unwrap().0;
+        drop(first);
+
+        let mut second = Box::pin(press());
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        assert_ne!(entry(&slot, "credit").unwrap().0, first_id);
+    }
+
+    #[test]
+    fn poisoned_in_flight_lock_does_not_wedge_commit_or_drop() {
+        let slot = slot_with("b", 1, 1, false);
+        let poisoner = slot.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = poisoner.in_flight.lock().unwrap();
+            panic!("poison the in_flight mutex");
+        })
+        .join();
+        assert!(slot.in_flight.is_poisoned());
+        assert!(slot.is_flight_live("b", 1));
+        assert!(slot.commit_flight_start("b", 1, &AtomicBool::new(false)));
+        drop(WaiterGuard {
+            slot: slot.clone(),
+            credit_key: "b".into(),
+            flight_id: 1,
+        });
+        assert_eq!(entry(&slot, "b"), Some((1, 0, true)));
+        let (tx, _rx) = watch::channel(None);
+        FlightGuard {
+            slot: slot.clone(),
+            credit_key: "b".into(),
+            flight_id: 1,
+            tx: Some(tx),
+        }
+        .remove_if_owned();
+        assert_eq!(entry(&slot, "b"), None);
     }
 }

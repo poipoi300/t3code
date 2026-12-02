@@ -28,6 +28,65 @@ fn usable_claude_grants_keep_native_grouping_order_expiries_and_next_grant_eligi
     assert!(credits.get("options").is_none());
     assert!(claude_credits(&json!({"eligible":false}), 0).is_none());
 }
+#[test]
+fn panicking_abort_error_clone_leaves_coordinator_usable() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    #[derive(Debug)]
+    struct AbortError {
+        panic_on_clone: bool,
+    }
+
+    impl Clone for AbortError {
+        fn clone(&self) -> Self {
+            assert!(!self.panic_on_clone, "abort error clone panicked");
+            Self {
+                panic_on_clone: false,
+            }
+        }
+    }
+
+    async fn press(
+        coordinator: &ResetCreditCoordinator,
+        panic_on_clone: bool,
+    ) -> Result<Outcome, AbortError> {
+        coordinator
+            .redeem(
+                "account",
+                "credit",
+                |_| async { Ok(Outcome::Reset) },
+                |_| true,
+                AbortError { panic_on_clone },
+            )
+            .await
+    }
+
+    // A self-deadlocked poll pins the runtime thread, so use an independent watchdog.
+    let (done, completed) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let coordinator = Arc::new(ResetCreditCoordinator::default());
+            let first = tokio::spawn({
+                let coordinator = coordinator.clone();
+                async move { press(&coordinator, true).await }
+            })
+            .await;
+            assert!(first.unwrap_err().is_panic());
+            assert_eq!(press(&coordinator, false).await.unwrap(), Outcome::Reset);
+            coordinator.shutdown(Duration::ZERO).await;
+        });
+        done.send(()).unwrap();
+    });
+    completed
+        .recv_timeout(Duration::from_secs(5))
+        .expect("coordinator must finish after the abort error clone panics");
+    worker.join().unwrap();
+}
+
 #[tokio::test]
 async fn unsettled_redemptions_and_timeouts_reuse_the_same_account_idempotency_key() {
     let coordinator = Arc::new(ResetCreditCoordinator::default());
@@ -1550,7 +1609,13 @@ async fn coordinator_shutdown_cancels_queued_and_aborts_stuck_in_flight_after_gr
         started_at.elapsed() < Duration::from_secs(2),
         "shutdown must complete within bounded grace"
     );
-    assert_eq!(task_a.await.unwrap(), Err("aborted"));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), task_a)
+            .await
+            .expect("shutdown must abort the in-flight consume")
+            .unwrap(),
+        Err("aborted")
+    );
     assert_eq!(task_b.await.unwrap(), Err("aborted"));
 
     // Releasing gate after shutdown must never allow grant-b to run.
@@ -1910,7 +1975,7 @@ async fn r4_cancel_then_repress_race_never_spuriously_aborts_or_double_sends() {
         sync::atomic::{AtomicUsize, Ordering},
         time::Duration,
     };
-    use tokio::sync::Notify;
+    use tokio::sync::{Notify, Semaphore};
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum E {
@@ -1934,7 +1999,7 @@ async fn r4_cancel_then_repress_race_never_spuriously_aborts_or_double_sends() {
         account: &'static str,
         credit: &'static str,
         counters: Arc<Counters>,
-        gate: Option<Arc<Notify>>,
+        gate: Option<Arc<Semaphore>>,
         started: Option<Arc<Notify>>,
     ) -> Result<Outcome, E> {
         let counters_after = counters.clone();
@@ -1948,7 +2013,7 @@ async fn r4_cancel_then_repress_race_never_spuriously_aborts_or_double_sends() {
                     started.notify_one();
                 }
                 if let Some(gate) = gate {
-                    gate.notified().await;
+                    gate.acquire().await.unwrap().forget();
                 }
                 Ok(Outcome::Reset)
             },
@@ -1969,7 +2034,8 @@ async fn r4_cancel_then_repress_race_never_spuriously_aborts_or_double_sends() {
         let c = Arc::new(ResetCreditCoordinator::default());
         let a = Arc::new(Counters::default());
         let b = Arc::new(Counters::default());
-        let gate = Arc::new(Notify::new());
+        let gate = Arc::new(Semaphore::new(0));
+        let b_gate = Arc::new(Semaphore::new(0));
         let started = Arc::new(Notify::new());
         let a_task = tokio::spawn(run_redeem(
             c.clone(),
@@ -1982,7 +2048,14 @@ async fn r4_cancel_then_repress_race_never_spuriously_aborts_or_double_sends() {
         tokio::time::timeout(Duration::from_secs(5), started.notified())
             .await
             .unwrap();
-        let b1 = tokio::spawn(run_redeem(c.clone(), "acct", "b", b.clone(), None, None));
+        let b1 = tokio::spawn(run_redeem(
+            c.clone(),
+            "acct",
+            "b",
+            b.clone(),
+            Some(b_gate.clone()),
+            None,
+        ));
         for _ in 0..(i % 5) {
             tokio::task::yield_now().await;
         }
@@ -1990,17 +2063,27 @@ async fn r4_cancel_then_repress_race_never_spuriously_aborts_or_double_sends() {
         for _ in 0..(i % 3) {
             tokio::task::yield_now().await;
         }
-        let b2 = tokio::spawn(run_redeem(c.clone(), "acct", "b", b.clone(), None, None));
-        for _ in 0..(i % 4) {
-            tokio::task::yield_now().await;
-        }
-        gate.notify_one();
+        gate.add_permits(1);
+
+        // The abort may still be pending when B starts. Keep B's consume open until
+        // the repress registers so it cannot legitimately start a second flight.
+        let mut b2 = Box::pin(run_redeem(
+            c.clone(),
+            "acct",
+            "b",
+            b.clone(),
+            Some(b_gate.clone()),
+            None,
+        ));
+        assert!(futures::poll!(b2.as_mut()).is_pending());
+        assert!(b1.await.unwrap_err().is_cancelled());
+        // The first poll may have parked on the account lock while B1 held it.
+        assert!(futures::poll!(tokio::task::unconstrained(b2.as_mut())).is_pending());
+        b_gate.add_permits(2);
         a_task.await.unwrap().unwrap();
         let res = tokio::time::timeout(Duration::from_secs(5), b2)
             .await
-            .unwrap()
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(2)).await;
         match (&res, b.posts.load(Ordering::SeqCst)) {
             (Ok(_), 1) => ok += 1,
             (Err(E::Aborted), 0) => aborted += 1,
@@ -2021,7 +2104,7 @@ async fn r4_cancel_then_repress_race_never_spuriously_aborts_or_double_sends() {
         let c = Arc::new(ResetCreditCoordinator::default());
         let a = Arc::new(Counters::default());
         let b = Arc::new(Counters::default());
-        let gate = Arc::new(Notify::new());
+        let gate = Arc::new(Semaphore::new(0));
         let started = Arc::new(Notify::new());
         let a_task = tokio::spawn(run_redeem(
             c.clone(),
@@ -2034,12 +2117,17 @@ async fn r4_cancel_then_repress_race_never_spuriously_aborts_or_double_sends() {
         tokio::time::timeout(Duration::from_secs(5), started.notified())
             .await
             .unwrap();
+        let mut cancelled = Vec::with_capacity(500);
         for _ in 0..500 {
             let t = tokio::spawn(run_redeem(c.clone(), "acct", "b", b.clone(), None, None));
             tokio::task::yield_now().await;
             t.abort();
+            cancelled.push(t);
         }
-        gate.notify_one();
+        for task in cancelled {
+            assert!(task.await.unwrap_err().is_cancelled());
+        }
+        gate.add_permits(1);
         a_task.await.unwrap().unwrap();
         let res = tokio::time::timeout(
             Duration::from_secs(5),
@@ -2056,7 +2144,7 @@ async fn r4_cancel_then_repress_race_never_spuriously_aborts_or_double_sends() {
     {
         let c = Arc::new(ResetCreditCoordinator::default());
         let a = Arc::new(Counters::default());
-        let gate = Arc::new(Notify::new());
+        let gate = Arc::new(Semaphore::new(0));
         let started = Arc::new(Notify::new());
         let leader = tokio::spawn(run_redeem(
             c.clone(),
@@ -2075,7 +2163,7 @@ async fn r4_cancel_then_repress_race_never_spuriously_aborts_or_double_sends() {
         joiner.abort();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(a.consume_dropped.load(Ordering::SeqCst), 0);
-        gate.notify_one();
+        gate.add_permits(1);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(a.posts.load(Ordering::SeqCst), 1);
         assert_eq!(a.after_runs.load(Ordering::SeqCst), 1);
@@ -2125,6 +2213,55 @@ async fn r4_cancel_then_repress_race_never_spuriously_aborts_or_double_sends() {
         }
         assert_eq!(late_total, 0, "no consume may start after shutdown returns");
     }
+}
+
+#[tokio::test]
+async fn coordinator_repress_joins_started_flight_after_all_callers_leave() {
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+    use tokio::sync::{Notify, Semaphore};
+
+    let coordinator = ResetCreditCoordinator::default();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Semaphore::new(0));
+    let consumes = Arc::new(AtomicUsize::new(0));
+    let press = || {
+        let (started, release, consumes) = (started.clone(), release.clone(), consumes.clone());
+        coordinator.redeem(
+            "account",
+            "credit",
+            move |_| async move {
+                consumes.fetch_add(1, Ordering::SeqCst);
+                started.notify_one();
+                release.acquire().await.unwrap().forget();
+                Ok(Outcome::Reset)
+            },
+            |_| true,
+            ClaudeResetError::Unconfirmed,
+        )
+    };
+
+    let mut first = Box::pin(press());
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let mut joiner = Box::pin(press());
+    assert!(futures::poll!(joiner.as_mut()).is_pending());
+    drop(first);
+    drop(joiner);
+
+    let mut repress = Box::pin(press());
+    assert!(futures::poll!(repress.as_mut()).is_pending());
+    release.add_permits(2);
+    let result = tokio::time::timeout(Duration::from_secs(5), repress)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result, Outcome::AlreadyRedeemed);
+    assert_eq!(consumes.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
