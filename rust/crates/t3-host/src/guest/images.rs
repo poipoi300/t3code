@@ -822,6 +822,27 @@ mod tests {
         assert_eq!(image_paths(&medium_table, false), ["/work/outside.png"]);
     }
 
+    /// The time the test thread has spent on a CPU. Wall-clock bounds failed under the gate's
+    /// load (2026-12-02); the thread's CPU time only grows while it runs.
+    fn thread_cpu_time() -> std::time::Duration {
+        #[cfg(target_os = "linux")]
+        {
+            let now = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+            std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            START.get_or_init(std::time::Instant::now).elapsed()
+        }
+    }
+
+    fn parse_cost(reply: &str) -> std::time::Duration {
+        let t0 = thread_cpu_time();
+        let _ = image_paths(reply, false);
+        thread_cpu_time() - t0
+    }
+
     #[test]
     fn quadratic_markdown_shapes_finish_fast_in_host() {
         let prefix = "![ok](/work/ok.png)\n\n";
@@ -836,20 +857,27 @@ mod tests {
                 "deep > 120k",
                 format!("{prefix}{}<b>x</b>", ">".repeat(120_000)),
             ),
-            (
-                "deep - 20k",
-                format!("{prefix}{}x <b>y</b>", "- ".repeat(20_000)),
-            ),
         ];
         for (name, reply) in cases {
-            let t0 = std::time::Instant::now();
-            let _ = image_paths(&reply, false);
+            let cost = parse_cost(&reply);
             assert!(
-                t0.elapsed() < std::time::Duration::from_secs(5),
-                "host image_paths was too slow on {name}: {:?}",
-                t0.elapsed()
+                cost < std::time::Duration::from_secs(5),
+                "host image_paths was too slow on {name}: {cost:?}"
             );
         }
+    }
+
+    #[test]
+    fn nested_list_cost_grows_linearly_with_depth() {
+        // Nested lists cost about 160 µs per level in a debug build: linear, but too slow at
+        // 20k levels for a fixed bound. Quadrupling the depth must not much more than
+        // quadruple the cost; a quadratic parse would multiply it by 16.
+        let list =
+            |depth: usize| format!("![ok](/work/ok.png)\n\n{}x <b>y</b>", "- ".repeat(depth));
+        let (shallow, deep) = (list(2_500), list(10_000));
+        let _ = parse_cost(&shallow);
+        let ratio = parse_cost(&deep).as_secs_f64() / parse_cost(&shallow).as_secs_f64();
+        assert!(ratio < 8.0, "4x the nesting cost {ratio:.1}x the time");
     }
 
     #[test]

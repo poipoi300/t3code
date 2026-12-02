@@ -63,3 +63,7 @@ rustix = { version = "1", features = ["fs", "process"] }
 [target.'cfg(windows)'.dev-dependencies]
 junction = "2"
 
+# The parse-cost tests time the test thread's CPU, which other processes cannot inflate.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1", features = ["time"] }
+
