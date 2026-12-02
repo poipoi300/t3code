@@ -11,6 +11,12 @@ use std::{
 
 pub const DEFAULT_BACKUP_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
 const RESTORE_MARKER: &str = ".restore-pending";
+/// A backup is built in `<id>.partial` and published by renaming it to `<id>`.
+const PARTIAL_SUFFIX: &str = ".partial";
+/// A backup is discarded by renaming `<id>` to `<id>.discarding`, then deleting that.
+const DISCARDING_SUFFIX: &str = ".discarding";
+/// What the TypeScript launcher (and earlier Rust builds) called a backup being built.
+const LEGACY_STAGING_SUFFIX: &str = ".staging";
 const DB_SUFFIXES: [&str; 3] = ["", "-wal", "-shm"];
 
 fn append_path_suffix(base: &Path, suffix: &str) -> PathBuf {
@@ -194,7 +200,9 @@ pub fn database_backup_dir(base_dir: &Path, update_id: &str) -> Result<PathBuf> 
     Ok(base_dir.join("runtime/db-backup").join(update_id))
 }
 
-pub(crate) fn direct_backup_child(_root: &Path, target: &Path) -> Result<bool> {
+/// Whether `target` is a backup directory directly under the backup root. Absent is `Ok(false)`;
+/// a symbolic link or a non-directory is refused.
+pub(crate) fn direct_backup_child(target: &Path) -> Result<bool> {
     let Ok(meta) = fs::symlink_metadata(target) else {
         return Ok(false);
     };
@@ -202,6 +210,46 @@ pub(crate) fn direct_backup_child(_root: &Path, target: &Path) -> Result<bool> {
         return Err(Error::Refused("backup directory is a symbolic link"));
     }
     Ok(true)
+}
+
+pub(crate) fn backup_root(base_dir: &Path) -> PathBuf {
+    base_dir.join("runtime/db-backup")
+}
+
+pub(crate) fn partial_backup_dir(root: &Path, update_id: &str) -> PathBuf {
+    root.join(format!("{update_id}{PARTIAL_SUFFIX}"))
+}
+
+fn discarding_backup_dir(root: &Path, update_id: &str) -> PathBuf {
+    root.join(format!("{update_id}{DISCARDING_SUFFIX}"))
+}
+
+/// Flushes a directory's entries (creates, renames, removals) to disk.
+pub(crate) fn sync_directory(path: &Path) -> Result<()> {
+    fs::File::open(path)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|_| Error::Io)
+}
+
+/// Deletes whatever sits at `path` without following a symbolic link. Absent is fine.
+pub(crate) fn remove_leftover(path: &Path) -> Result<()> {
+    let removed = match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(Error::Io),
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+    };
+    removed.map_err(|_| Error::Io)
+}
+
+/// Publishes a fully built `<id>.partial` as `<id>`. Every file in it was already fsynced.
+/// The directory entries are flushed first, then one `rename` makes the backup appear, then
+/// the parent is flushed so the rename is durable. Before the rename there is no `<id>`; after
+/// it there is a complete one.
+pub(crate) fn publish_partial_backup(root: &Path, partial: &Path, complete: &Path) -> Result<()> {
+    sync_directory(partial)?;
+    fs::rename(partial, complete).map_err(|_| Error::Io)?;
+    sync_directory(root)
 }
 
 fn format_mib(bytes: u64) -> String {
@@ -220,18 +268,6 @@ pub fn database_backup_blocker(
     ensure_private_directory(&runtime_dir, expected_uid).map_err(|_| Error::Io)?;
     let root = runtime_dir.join("db-backup");
     ensure_private_directory(&root, expected_uid).map_err(|_| Error::Io)?;
-
-    if let Ok(entries) = fs::read_dir(&root) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if name.to_string_lossy().ends_with(".staging") {
-                let path = entry.path();
-                if direct_backup_child(&root, &path)? {
-                    let _ = fs::remove_dir_all(&path);
-                }
-            }
-        }
-    }
 
     let resolved_db = resolve_database_target_path(db_path)?;
     let mut needed = 0u64;
@@ -279,6 +315,31 @@ fn available_disk_bytes(target: &Path) -> Option<u64> {
         .map(|(_, avail)| avail)
 }
 
+/// Startup sweep: deletes the `<id>.partial` and `<id>.discarding` directories (and the
+/// `<id>.staging` ones of the TypeScript launcher) that a crash left in the backup root. Neither is ever read, so removing them loses nothing. Does nothing
+/// unless the backup root is a directory owned by `expected_uid` that nobody else can write to.
+pub fn sweep_backup_leftovers(base_dir: &Path, expected_uid: u32) {
+    let root = backup_root(base_dir);
+    if verify_owned_directory(&root, expected_uid).is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let stem = [PARTIAL_SUFFIX, DISCARDING_SUFFIX, LEGACY_STAGING_SUFFIX]
+            .into_iter()
+            .find_map(|suffix| name.strip_suffix(suffix));
+        if stem.is_some_and(is_valid_backup_id) {
+            let _ = remove_leftover(&entry.path());
+        }
+    }
+}
+
 pub fn has_restore_marker(base_dir: &Path, update_id: &str) -> Result<bool> {
     let dir = database_backup_dir(base_dir, update_id)?;
     dir.join(RESTORE_MARKER).try_exists().map_err(|_| Error::Io)
@@ -288,26 +349,29 @@ pub fn discard_database_backup(base_dir: &Path, update_id: &str) -> Result<()> {
     discard_database_backup_with_uid(base_dir, update_id, current_euid())
 }
 
+/// Discards a backup atomically: `<id>` is renamed to `<id>.discarding` (and the parent
+/// flushed) before anything is deleted, so a crash while deleting leaves no `<id>`, never a
+/// directory that is only partly there. With no `<id>` there is nothing to discard and the
+/// backup root is not even looked at.
 pub fn discard_database_backup_with_uid(
     base_dir: &Path,
     update_id: &str,
     expected_uid: u32,
 ) -> Result<()> {
-    let dir = database_backup_dir(base_dir, update_id)?;
-    let root = base_dir.join("runtime/db-backup");
-    match fs::symlink_metadata(&root) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(Error::Io),
-        Ok(_) => {}
+    let root = backup_root(base_dir);
+    let backup = database_backup_dir(base_dir, update_id)?;
+    if !direct_backup_child(&backup)? {
+        return Ok(());
     }
     verify_owned_directory(&root, expected_uid)
         .map_err(|_| Error::Refused("unsafe backup root directory"))?;
-    let staging = root.join(format!("{update_id}.staging"));
-    for path in [&staging, &dir] {
-        if path.try_exists().map_err(|_| Error::Io)? && direct_backup_child(&root, path)? {
-            fs::remove_dir_all(path).map_err(|_| Error::Io)?;
-        }
-    }
+    let discarding = discarding_backup_dir(&root, update_id);
+    remove_leftover(&discarding)?;
+    fs::rename(&backup, &discarding).map_err(|_| Error::Io)?;
+    sync_directory(&root)?;
+    // The backup is gone as of the rename. Failing to delete the renamed directory only leaks
+    // disk until the next startup sweep.
+    let _ = remove_leftover(&discarding);
     Ok(())
 }
 
@@ -331,33 +395,20 @@ pub fn restore_database_backup_with_uids(
         return Err(Error::Invalid);
     }
     validate_managed_database_path(base_dir, db_path)?;
-    let root = base_dir.join("runtime/db-backup");
-    match fs::symlink_metadata(&root) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(Error::Io),
-        Ok(_) => {}
+    let root = backup_root(base_dir);
+    let backup = database_backup_dir(base_dir, update_id)?;
+    // Only a complete `<id>` is ever read. With none there is nothing to restore, so an unsafe
+    // backup root must not turn "nothing to restore" into a launcher that cannot start.
+    if !direct_backup_child(&backup)? {
+        return Ok(());
     }
     verify_owned_directory(&root, expected_runtime_uid)
         .map_err(|_| Error::Refused("unsafe backup root directory"))?;
-    let backup = database_backup_dir(base_dir, update_id)?;
-    match fs::symlink_metadata(&backup) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(Error::Io),
-        Ok(_) => {}
-    }
-    if !direct_backup_child(&root, &backup)? {
-        return Err(Error::Refused("database backup is missing"));
-    }
     verify_owned_directory(&backup, expected_runtime_uid)
         .map_err(|_| Error::Refused("unsafe backup directory"))?;
     let marker = backup.join(RESTORE_MARKER);
-    let marker_exists = marker.try_exists().map_err(|_| Error::Io)?;
-    let backup_main = backup.join("database");
-    match fs::symlink_metadata(&backup_main) {
+    match fs::symlink_metadata(backup.join("database")) {
         Ok(meta) if meta.file_type().is_file() => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !marker_exists => {
-            return Ok(());
-        }
         _ => return Err(Error::Refused("database backup is incomplete")),
     }
 
@@ -373,6 +424,9 @@ pub fn restore_database_backup_with_uids(
         f.write_all(b"pending\n").map_err(|_| Error::Io)?;
         f.sync_all().map_err(|_| Error::Io)?;
     }
+    // The marker must be durable before the database is touched: after a crash, its presence
+    // is what routes the next start to the rollback instead of re-running the trial.
+    sync_directory(&backup)?;
 
     let resolved_db = resolve_database_target_path(db_path)?;
     let target_parent = resolved_db.parent().ok_or(Error::Invalid)?;

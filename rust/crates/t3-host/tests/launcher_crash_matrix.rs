@@ -13,65 +13,7 @@ use t3_host::{
     service_launcher::*,
 };
 
-const KILLSHIM_C: &str = r#"
-#define _GNU_SOURCE
-#include <dlfcn.h>
-#include <fcntl.h>
-#include <signal.h>
-#include <stdarg.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/types.h>
-#include <unistd.h>
-
-static long counter = 0, kill_at = -1;
-static pid_t main_pid = 0;
-static FILE *logf = NULL;
-static const char *marker = "probe-home";
-
-__attribute__((constructor)) static void init(void) {
-  const char *k = getenv("KILL_AT");
-  kill_at = k ? atol(k) : -1;
-  main_pid = getpid();
-  const char *l = getenv("KILL_LOG");
-  if (l) logf = fopen(l, "a");
-  unsetenv("LD_PRELOAD");
-}
-
-static void hit(const char *op, const char *a, const char *b) {
-  if (getpid() != main_pid) return;
-  if (a && a[0] == '/' && !strstr(a, marker)) return;
-  counter++;
-  if (logf) {
-    fprintf(logf, "%ld %s %s %s\n", counter, op, a ? a : "-", b ? b : "");
-    fflush(logf);
-  }
-  if (kill_at >= 0 && counter == kill_at) {
-    raise(SIGKILL);
-  }
-}
-
-#define REAL(name, ret, args) \
-  static ret (*real_##name) args; \
-  if (!real_##name) real_##name = dlsym(RTLD_NEXT, #name)
-
-int rename(const char *a, const char *b) { hit("rename", a, b); REAL(rename,int,(const char*,const char*)); return real_rename(a,b); }
-int renameat(int fa, const char *a, int fb, const char *b) { hit("renameat", a, b); REAL(renameat,int,(int,const char*,int,const char*)); return real_renameat(fa,a,fb,b); }
-int renameat2(int fa, const char *a, int fb, const char *b, unsigned f) { hit("renameat2", a, b); REAL(renameat2,int,(int,const char*,int,const char*,unsigned)); return real_renameat2(fa,a,fb,b,f); }
-int unlink(const char *a) { hit("unlink", a, ""); REAL(unlink,int,(const char*)); return real_unlink(a); }
-int unlinkat(int d, const char *a, int f) { hit("unlinkat", a, d==AT_FDCWD?"cwd":"dirfd"); REAL(unlinkat,int,(int,const char*,int)); return real_unlinkat(d,a,f); }
-int rmdir(const char *a) { hit("rmdir", a, ""); REAL(rmdir,int,(const char*)); return real_rmdir(a); }
-int mkdir(const char *a, mode_t m) { hit("mkdir", a, ""); REAL(mkdir,int,(const char*,mode_t)); return real_mkdir(a,m); }
-int fsync(int fd) { hit("fsync", "-", ""); REAL(fsync,int,(int)); return real_fsync(fd); }
-int fdatasync(int fd) { hit("fdatasync", "-", ""); REAL(fdatasync,int,(int)); return real_fdatasync(fd); }
-static int is_mut(int flags) { return flags & (O_CREAT | O_TRUNC | O_WRONLY | O_RDWR); }
-int open64(const char *a, int flags, ...) { mode_t m = 0; if (flags & O_CREAT) { va_list ap; va_start(ap, flags); m = va_arg(ap, mode_t); va_end(ap);} if (is_mut(flags)) hit("open", a, ""); REAL(open64,int,(const char*,int,...)); return real_open64(a, flags, m); }
-int open(const char *a, int flags, ...) { mode_t m = 0; if (flags & O_CREAT) { va_list ap; va_start(ap, flags); m = va_arg(ap, mode_t); va_end(ap);} if (is_mut(flags)) hit("open", a, ""); REAL(open,int,(const char*,int,...)); return real_open(a, flags, m); }
-int openat64(int d, const char *a, int flags, ...) { mode_t m = 0; if (flags & O_CREAT) { va_list ap; va_start(ap, flags); m = va_arg(ap, mode_t); va_end(ap);} if (is_mut(flags)) hit("openat", a, d==AT_FDCWD?"cwd":"dirfd"); REAL(openat64,int,(int,const char*,int,...)); return real_openat64(d, a, flags, m); }
-int openat(int d, const char *a, int flags, ...) { mode_t m = 0; if (flags & O_CREAT) { va_list ap; va_start(ap, flags); m = va_arg(ap, mode_t); va_end(ap);} if (is_mut(flags)) hit("openat", a, d==AT_FDCWD?"cwd":"dirfd"); REAL(openat,int,(int,const char*,int,...)); return real_openat(d, a, flags, m); }
-ssize_t copy_file_range(int a, long *b, int c, long *d, size_t n, unsigned f) { hit("copy_file_range", "-", ""); REAL(copy_file_range,ssize_t,(int,long*,int,long*,size_t,unsigned)); return real_copy_file_range(a,b,c,d,n,f); }
-"#;
+const KILLSHIM_C: &str = include_str!("launcher_crash_matrix_killshim.c");
 
 struct NoopTrialHost;
 #[async_trait::async_trait]
@@ -196,6 +138,7 @@ async fn crash_matrix_child_driver() {
     opts.backup_headroom_bytes = 0;
     opts.free_bytes_override = Some(1 << 30);
     opts.prepared_timeout = Duration::from_secs(10);
+    opts.state_dir_poll_interval = Duration::from_millis(15);
     if let Ok(unit) = std::env::var("R3_CRASH_DRIVER_UNIT") {
         opts.service_unit = Some(PathBuf::from(unit));
     }
@@ -239,16 +182,16 @@ async fn crash_matrix_child_driver() {
 }
 
 #[tokio::test]
-async fn item1_incomplete_backup_directory_recovers_without_crash_loop() {
-    // Case A: Pending state with runtime/db-backup/u1 containing ONLY database-wal (no `database` file, no marker).
-    // Launcher must treat the backup directory as incomplete, rebuild it from the live DB before running the trial,
-    // and roll back cleanly when the trial fails.
+async fn item1_leftover_partial_backup_directory_recovers_without_crash_loop() {
+    // Case A: Pending state with runtime/db-backup/u1.partial (a crash mid-copy) containing ONLY database-wal.
+    // A partial directory is never a backup: the launcher sweeps it, builds the backup from the live DB
+    // before running the trial, and rolls back cleanly when the trial fails.
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().join("probe-home");
     let ev = temp.path().join("ev");
     setup_matrix_fixture(&base, &ev, false, 0o700);
 
-    let incomplete_backup = base.join("runtime/db-backup/u1");
+    let incomplete_backup = base.join("runtime/db-backup/u1.partial");
     fs::create_dir_all(&incomplete_backup).unwrap();
     fs::set_permissions(
         base.join("runtime/db-backup"),
@@ -299,13 +242,13 @@ async fn item1_incomplete_backup_directory_recovers_without_crash_loop() {
     );
     assert!(!incomplete_backup.exists());
 
-    // Case B: target-runtime-missing when runtime/db-backup/u1 holds only database-wal (no `database`, no marker).
+    // Case B: target-runtime-missing when only runtime/db-backup/u1.partial exists: there is no backup to restore.
     let temp2 = tempfile::tempdir().unwrap();
     let base2 = temp2.path().join("probe-home");
     let ev2 = temp2.path().join("ev");
     setup_matrix_fixture(&base2, &ev2, false, 0o700);
     fs::remove_dir_all(base2.join("runtime/versions/1.1.0")).unwrap();
-    let incomplete2 = base2.join("runtime/db-backup/u1");
+    let incomplete2 = base2.join("runtime/db-backup/u1.partial");
     fs::create_dir_all(&incomplete2).unwrap();
     fs::set_permissions(
         base2.join("runtime/db-backup"),
@@ -346,194 +289,427 @@ async fn item1_incomplete_backup_directory_recovers_without_crash_loop() {
     assert!(!incomplete2.exists());
 }
 
+// ---------------------------------------------------------------------------------------------
+// Kill-point matrix. The launcher is SIGKILLed just before every mutating filesystem call of an
+// uninterrupted run (`LD_PRELOAD` shim), restarted, and the database is checked. Each scenario
+// runs on a disk filesystem and on tmpfs, with the native directory order and with the order
+// forced to ascending and descending names, so that no filesystem's readdir order can hide a
+// failure. Every point is run with a single kill and with extra kills during the recovery.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum Scenario {
+    /// The trial migrates the database and exits 1.
+    Rollback,
+    /// A backup and a migrated database exist and the target runtime vanished.
+    TargetRuntimeMissing,
+    /// A backup and a migrated database exist and the trial binary cannot be executed.
+    TrialSpawnFailure,
+    /// The first trial exits 78 (another owner holds the state directory).
+    StateDirOwned,
+    /// `Rollback`, with every in-place `rename` onto a database file failing with `EBUSY`.
+    RollbackEbusy,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Disk {
+    /// `CARGO_TARGET_TMPDIR`: the build's own filesystem.
+    Build,
+    /// A private directory under `/dev/shm`, asserted to be tmpfs.
+    Tmpfs,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirOrder {
+    Native,
+    Ascending,
+    Descending,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kills {
+    Single,
+    /// After the first kill, more kills at the 1st, 3rd and 6th mutating call of the recovery.
+    Double,
+}
+
+const OLD_MAIN: &str = "MAIN-OLD";
+const OLD_WAL: &str = "WAL-OLD";
+const OLD_SHM: &str = "SHM-OLD";
+
+fn killshim_so() -> &'static Path {
+    static SHIM: std::sync::OnceLock<(tempfile::TempDir, PathBuf)> = std::sync::OnceLock::new();
+    &SHIM
+        .get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let shim_c = dir.path().join("killshim.c");
+            let shim_so = dir.path().join("killshim.so");
+            fs::write(&shim_c, KILLSHIM_C).unwrap();
+            let cc = Command::new("cc")
+                .args([
+                    "-shared",
+                    "-fPIC",
+                    "-O2",
+                    shim_c.to_str().unwrap(),
+                    "-o",
+                    shim_so.to_str().unwrap(),
+                    "-ldl",
+                    "-lpthread",
+                ])
+                .status()
+                .expect("cc must be installed to compile killshim.so");
+            assert!(cc.success(), "failed to compile killshim.so");
+            (dir, shim_so)
+        })
+        .1
+}
+
+fn matrix_case_dir(disk: Disk) -> tempfile::TempDir {
+    match disk {
+        Disk::Build => tempfile::Builder::new()
+            .prefix("launcher-matrix-")
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+            .unwrap(),
+        Disk::Tmpfs => {
+            let dir = tempfile::Builder::new()
+                .prefix("t3-launcher-matrix-")
+                .tempdir_in("/dev/shm")
+                .expect("/dev/shm must exist for the tmpfs matrix");
+            let stat = rustix::fs::statfs(dir.path()).unwrap();
+            // TMPFS_MAGIC
+            assert_eq!(
+                i128::from(stat.f_type),
+                0x0102_1994,
+                "/dev/shm must be a tmpfs"
+            );
+            dir
+        }
+    }
+}
+
+/// Runs the launcher driver once, optionally under the shim. `env` is extra shim configuration.
+fn run_matrix_driver(
+    base: &Path,
+    kill_at: Option<usize>,
+    kill_log: Option<&Path>,
+    order: DirOrder,
+    env: &[(&str, &Path)],
+    ebusy_dst: Option<&str>,
+) -> std::process::Output {
+    let exe = std::env::current_exe().unwrap();
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "--exact",
+        "crash_matrix_child_driver",
+        "--nocapture",
+        "--test-threads=1",
+    ])
+    .env("R3_CRASH_DRIVER_MODE", "run")
+    .env("R3_CRASH_DRIVER_BASE", base);
+    let shimmed =
+        kill_at.is_some() || kill_log.is_some() || order != DirOrder::Native || ebusy_dst.is_some();
+    if shimmed {
+        cmd.env("LD_PRELOAD", killshim_so()).env(
+            "KILL_AT",
+            kill_at.map_or("-1".to_owned(), |n| n.to_string()),
+        );
+        if let Some(log) = kill_log {
+            cmd.env("KILL_LOG", log);
+        }
+        match order {
+            DirOrder::Native => {}
+            DirOrder::Ascending => {
+                cmd.env("READDIR_ORDER", "asc");
+            }
+            DirOrder::Descending => {
+                cmd.env("READDIR_ORDER", "desc");
+            }
+        }
+        if let Some(dst) = ebusy_dst {
+            cmd.env("EBUSY_DST", dst);
+        }
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+    }
+    cmd.output().unwrap()
+}
+
+/// Creates the backup the way a first trial attempt does, then migrates the live database the
+/// way the trial would have.
+fn take_backup_and_migrate_database(base: &Path) {
+    let st = read_service_state(&base.join("runtime/service-state.json")).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(prepare_and_start_trial(
+        base,
+        &st,
+        &NativeBackupCopy,
+        &NoopTrialHost,
+        t3_process::CancellationToken::new(),
+    ))
+    .unwrap();
+    let data = base.join("userdata");
+    fs::write(data.join("db.sqlite"), b"MAIN-MIGRATED").unwrap();
+    fs::write(data.join("db.sqlite-wal"), b"WAL-MIGRATED").unwrap();
+    fs::remove_file(data.join("db.sqlite-shm")).unwrap();
+}
+
+fn setup_scenario(base: &Path, ev: &Path, scenario: Scenario) {
+    match scenario {
+        Scenario::Rollback | Scenario::RollbackEbusy => {
+            setup_matrix_fixture(base, ev, false, 0o700);
+        }
+        Scenario::TargetRuntimeMissing => setup_matrix_fixture(base, ev, true, 0o700),
+        Scenario::TrialSpawnFailure => {
+            setup_matrix_fixture(base, ev, false, 0o700);
+            take_backup_and_migrate_database(base);
+            let bin = base.join("runtime/versions/1.1.0/t3");
+            fs::write(&bin, b"#!/nonexistent/t3-missing-interp\n").unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        Scenario::StateDirOwned => {
+            setup_matrix_fixture(base, ev, false, 0o700);
+            let data = base.join("userdata");
+            let db = data.join("db.sqlite");
+            let flag = ev.join("exited-78-once");
+            install_sh_runtime(
+                base,
+                "1.1.0",
+                0o700,
+                &format!(
+                    "{boot}\nif [ ! -f \"{flag}\" ]; then\n  touch \"{flag}\"\n  exit 78\nfi\nprintf 'MAIN-MIGRATED' > {db:?}\nprintf 'WAL-MIGRATED' > \"{db_s}-wal\"\nrm -f \"{db_s}-shm\"\nexit 1",
+                    boot = sh_boot_record(ev, &db, "trial"),
+                    flag = flag.display(),
+                    db = db,
+                    db_s = db.display(),
+                ),
+            );
+        }
+    }
+}
+
+fn expects_trial_boots(scenario: Scenario) -> bool {
+    matches!(
+        scenario,
+        Scenario::Rollback | Scenario::RollbackEbusy | Scenario::StateDirOwned
+    )
+}
+
+fn read_backup_root_names(base: &Path) -> Vec<String> {
+    match fs::read_dir(base.join("runtime/db-backup")) {
+        Ok(entries) => entries
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Runs one scenario through every kill point. Returns the number of kill points exercised.
+fn run_kill_matrix(scenario: Scenario, disk: Disk, order: DirOrder, kills: Kills) -> usize {
+    use std::os::unix::process::ExitStatusExt;
+    let label = format!("{scenario:?}/{disk:?}/{order:?}/{kills:?}");
+    let ebusy_dst = matches!(scenario, Scenario::RollbackEbusy).then_some("userdata/db.sqlite");
+    // Debugging aid: LAUNCHER_MATRIX_FROM=14 starts at kill point 14.
+    let mut n = std::env::var("LAUNCHER_MATRIX_FROM")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1usize);
+    let mut seen_restore_marker_open = false;
+    loop {
+        let case_dir = matrix_case_dir(disk);
+        let base = case_dir.path().join("probe-home");
+        let ev = case_dir.path().join("ev");
+        setup_scenario(&base, &ev, scenario);
+
+        let kill_log = case_dir.path().join("kill.log");
+        let ebusy_log = case_dir.path().join("ebusy.log");
+        let env: [(&str, &Path); 1] = [("EBUSY_LOG", &ebusy_log)];
+        let first = run_matrix_driver(&base, Some(n), Some(&kill_log), order, &env, ebusy_dst);
+        let was_killed = first.status.signal() == Some(libc::SIGKILL);
+        let last_op = fs::read_to_string(&kill_log)
+            .unwrap_or_default()
+            .lines()
+            .last()
+            .unwrap_or("")
+            .to_owned();
+
+        if was_killed && kills == Kills::Double {
+            for k2 in [1usize, 3, 6] {
+                let _ = run_matrix_driver(&base, Some(k2), None, order, &env, ebusy_dst);
+            }
+        }
+
+        let final_out = if !was_killed && first.status.success() {
+            first
+        } else {
+            let mut last = None;
+            for _ in 0..3 {
+                let out = run_matrix_driver(&base, None, None, order, &env, ebusy_dst);
+                let ok = out.status.success();
+                last = Some(out);
+                if ok {
+                    break;
+                }
+            }
+            last.unwrap()
+        };
+        let at = format!("{label} kill point #{n} ({last_op})");
+        assert!(
+            final_out.status.success(),
+            "{at} never recovered: status={:?} stdout={} stderr={}",
+            final_out.status,
+            String::from_utf8_lossy(&final_out.stdout),
+            String::from_utf8_lossy(&final_out.stderr)
+        );
+
+        let st = read_service_state(&base.join("runtime/service-state.json")).unwrap();
+        assert!(
+            matches!(
+                st.update,
+                Some(ServiceUpdate::RolledBack { .. } | ServiceUpdate::Failed { .. })
+            ),
+            "{at} ended non-terminal: {st:?}"
+        );
+
+        let boots = fs::read_to_string(ev.join("boots.log")).unwrap_or_default();
+        let active_lines: Vec<&str> = boots.lines().filter(|l| l.starts_with("active|")).collect();
+        let trial_lines: Vec<&str> = boots.lines().filter(|l| l.starts_with("trial|")).collect();
+        assert!(!active_lines.is_empty(), "{at} booted 0 active servers");
+        for line in &active_lines {
+            assert_eq!(
+                *line, "active|MAIN-OLD|WAL-OLD|SHM-OLD",
+                "{at} booted the active server on the wrong database: {boots}"
+            );
+        }
+        if expects_trial_boots(scenario) {
+            assert!(!trial_lines.is_empty(), "{at} booted 0 trial servers");
+            assert_eq!(
+                trial_lines[0], "trial|MAIN-OLD|WAL-OLD|SHM-OLD",
+                "{at} first trial saw the wrong database: {trial_lines:?}"
+            );
+            for line in &trial_lines {
+                assert!(
+                    *line == "trial|MAIN-OLD|WAL-OLD|SHM-OLD"
+                        || *line == "trial|MAIN-MIGRATED|WAL-MIGRATED|ABSENT",
+                    "{at} booted a trial on a half-restored database: {trial_lines:?}"
+                );
+            }
+            if last_op.contains("/.restore-pending") {
+                seen_restore_marker_open = true;
+            } else if seen_restore_marker_open {
+                assert!(
+                    !trial_lines.iter().any(|l| l.contains("MIGRATED")),
+                    "{at} re-ran the trial on the migrated database after .restore-pending existed: {trial_lines:?}"
+                );
+            }
+        } else {
+            assert!(
+                trial_lines.is_empty(),
+                "{at} booted a trial: {trial_lines:?}"
+            );
+        }
+
+        let data = base.join("userdata");
+        for (name, want) in [
+            ("db.sqlite", OLD_MAIN),
+            ("db.sqlite-wal", OLD_WAL),
+            ("db.sqlite-shm", OLD_SHM),
+        ] {
+            assert_eq!(
+                fs::read_to_string(data.join(name)).unwrap_or_else(|e| format!("ABSENT ({e})")),
+                want,
+                "{at} ended with the wrong {name}"
+            );
+        }
+        let backup_root = read_backup_root_names(&base);
+        assert!(
+            backup_root.is_empty(),
+            "{at} leaked backup directories: {backup_root:?}"
+        );
+        let leftover_staged: Vec<String> = fs::read_dir(&data)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".restore-"))
+            .collect();
+        assert!(
+            leftover_staged.is_empty(),
+            "{at} left restore staging files in userdata: {leftover_staged:?}"
+        );
+
+        if !was_killed {
+            if ebusy_dst.is_some() {
+                let injected = fs::read_to_string(&ebusy_log).unwrap_or_default();
+                assert!(
+                    injected.lines().any(|l| l.ends_with("userdata/db.sqlite"))
+                        && injected
+                            .lines()
+                            .any(|l| l.ends_with("userdata/db.sqlite-wal")),
+                    "{label}: EBUSY was never injected, so the in-place fallback was not exercised: {injected:?}"
+                );
+            }
+            break;
+        }
+        n += 1;
+        assert!(n <= 200, "{label} exceeded 200 kill points");
+    }
+    // `n` is the first call number that ran to completion without being killed.
+    let points = n - 1;
+    eprintln!("MATRIX {label}: {points} kill points, all ended with MAIN-OLD/WAL-OLD/SHM-OLD");
+    points
+}
+
+fn run_scenario_everywhere(scenario: Scenario, min_points: usize) {
+    for disk in [Disk::Build, Disk::Tmpfs] {
+        for order in [DirOrder::Native, DirOrder::Ascending, DirOrder::Descending] {
+            for kills in [Kills::Single, Kills::Double] {
+                // Debugging aid: LAUNCHER_MATRIX_FILTER=Tmpfs/Native runs only the matching rows.
+                let label = format!("{scenario:?}/{disk:?}/{order:?}/{kills:?}");
+                if std::env::var("LAUNCHER_MATRIX_FILTER").is_ok_and(|f| !label.contains(&f)) {
+                    continue;
+                }
+                let points = run_kill_matrix(scenario, disk, order, kills);
+                assert!(
+                    points >= min_points,
+                    "{scenario:?}/{disk:?}/{order:?}/{kills:?} only exercised {points} kill points (expected >= {min_points})"
+                );
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
-fn item1_kill_at_every_mutating_syscall_recovers_cleanly_including_double_kill() {
-    use std::os::unix::process::ExitStatusExt;
+fn r5_matrix_rollback_after_failed_trial() {
+    run_scenario_everywhere(Scenario::Rollback, 40);
+}
 
-    let shim_dir = tempfile::tempdir().unwrap();
-    let shim_c = shim_dir.path().join("killshim.c");
-    let shim_so = shim_dir.path().join("killshim.so");
-    fs::write(&shim_c, KILLSHIM_C).unwrap();
-    let cc = Command::new("cc")
-        .args([
-            "-shared",
-            "-fPIC",
-            "-O2",
-            shim_c.to_str().unwrap(),
-            "-o",
-            shim_so.to_str().unwrap(),
-            "-ldl",
-        ])
-        .status()
-        .expect("cc must be installed to compile killshim.so");
-    assert!(cc.success(), "failed to compile killshim.so");
+#[cfg(target_os = "linux")]
+#[test]
+fn r5_matrix_target_runtime_missing() {
+    run_scenario_everywhere(Scenario::TargetRuntimeMissing, 30);
+}
 
-    let exe = std::env::current_exe().unwrap();
-    let run_driver = |base: &Path, kill_at: Option<usize>, kill_log: Option<&Path>| {
-        let mut cmd = Command::new(&exe);
-        cmd.args([
-            "--exact",
-            "crash_matrix_child_driver",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env("R3_CRASH_DRIVER_MODE", "run")
-        .env("R3_CRASH_DRIVER_BASE", base);
-        if let Some(n) = kill_at {
-            cmd.env("LD_PRELOAD", &shim_so)
-                .env("KILL_AT", n.to_string());
-            if let Some(log) = kill_log {
-                cmd.env("KILL_LOG", log);
-            }
-        }
-        cmd.output().unwrap()
-    };
+#[cfg(target_os = "linux")]
+#[test]
+fn r5_matrix_trial_spawn_failure() {
+    run_scenario_everywhere(Scenario::TrialSpawnFailure, 30);
+}
 
-    for (scenario_name, target_missing, min_points) in [
-        ("rollback", false, 44usize),
-        ("target-runtime-missing", true, 34usize),
-    ] {
-        let mut n = 1usize;
-        let mut seen_restore_marker_open = false;
-        loop {
-            let case_dir = tempfile::tempdir().unwrap();
-            let base = case_dir.path().join("probe-home");
-            let ev = case_dir.path().join("ev");
-            setup_matrix_fixture(&base, &ev, target_missing, 0o700);
+#[cfg(target_os = "linux")]
+#[test]
+fn r5_matrix_state_dir_owned_exit_78() {
+    run_scenario_everywhere(Scenario::StateDirOwned, 50);
+}
 
-            let kill_log = case_dir.path().join("kill.log");
-            let first = run_driver(&base, Some(n), Some(&kill_log));
-            let was_killed = first.status.signal() == Some(libc::SIGKILL);
-            let last_op = fs::read_to_string(&kill_log)
-                .unwrap_or_default()
-                .lines()
-                .last()
-                .unwrap_or("")
-                .to_owned();
-
-            // Double-kill during recovery at every single kill point across the entire matrix.
-            if was_killed {
-                for k2 in [1usize, 3, 6] {
-                    let _ = run_driver(&base, Some(k2), None);
-                }
-            }
-
-            let mut final_out = None;
-            if !was_killed && first.status.success() {
-                final_out = Some(first);
-            } else {
-                for _ in 0..3 {
-                    let out = run_driver(&base, None, None);
-                    let ok = out.status.success();
-                    final_out = Some(out);
-                    if ok {
-                        break;
-                    }
-                }
-            }
-            let final_out = final_out.unwrap();
-            assert!(
-                final_out.status.success(),
-                "{scenario_name} kill point #{n} ({last_op}) never recovered: status={:?} stderr={}",
-                final_out.status,
-                String::from_utf8_lossy(&final_out.stderr)
-            );
-
-            let st = read_service_state(&base.join("runtime/service-state.json")).unwrap();
-            assert!(
-                matches!(
-                    st.update,
-                    Some(ServiceUpdate::RolledBack { .. } | ServiceUpdate::Failed { .. })
-                ),
-                "{scenario_name} kill point #{n} ({last_op}) ended non-terminal: {st:?}"
-            );
-
-            let boots = fs::read_to_string(ev.join("boots.log")).unwrap_or_default();
-            let active_lines: Vec<&str> =
-                boots.lines().filter(|l| l.starts_with("active|")).collect();
-            let trial_lines: Vec<&str> =
-                boots.lines().filter(|l| l.starts_with("trial|")).collect();
-            assert!(
-                !active_lines.is_empty(),
-                "{scenario_name} kill point #{n} ({last_op}) booted 0 active servers"
-            );
-            for line in active_lines {
-                assert_eq!(
-                    line, "active|MAIN-OLD|WAL-OLD|SHM-OLD",
-                    "{scenario_name} kill point #{n} ({last_op}) booted active server on wrong DB state: {line}"
-                );
-            }
-            if target_missing {
-                assert!(
-                    trial_lines.is_empty(),
-                    "{scenario_name} kill point #{n} ({last_op}) unexpectedly booted trial: {trial_lines:?}"
-                );
-            } else {
-                assert!(
-                    !trial_lines.is_empty(),
-                    "{scenario_name} kill point #{n} ({last_op}) booted 0 trial servers"
-                );
-                assert_eq!(
-                    trial_lines[0], "trial|MAIN-OLD|WAL-OLD|SHM-OLD",
-                    "{scenario_name} kill point #{n} ({last_op}) first trial saw wrong DB state: {trial_lines:?}"
-                );
-                for tline in &trial_lines {
-                    assert!(
-                        *tline == "trial|MAIN-OLD|WAL-OLD|SHM-OLD"
-                            || *tline == "trial|MAIN-MIGRATED|WAL-MIGRATED|ABSENT",
-                        "{scenario_name} kill point #{n} ({last_op}) booted trial on half-restored DB: {trial_lines:?}"
-                    );
-                }
-                if last_op.contains("/.restore-pending") {
-                    seen_restore_marker_open = true;
-                } else if seen_restore_marker_open {
-                    assert_eq!(
-                        trial_lines,
-                        vec!["trial|MAIN-OLD|WAL-OLD|SHM-OLD"],
-                        "{scenario_name} post-marker kill point #{n} ({last_op}) re-ran trial after .restore-pending existed: {trial_lines:?}"
-                    );
-                }
-            }
-
-            assert_eq!(
-                fs::read_to_string(base.join("userdata/db.sqlite")).unwrap(),
-                "MAIN-OLD"
-            );
-            assert_eq!(
-                fs::read_to_string(base.join("userdata/db.sqlite-wal")).unwrap(),
-                "WAL-OLD"
-            );
-            assert_eq!(
-                fs::read_to_string(base.join("userdata/db.sqlite-shm")).unwrap(),
-                "SHM-OLD"
-            );
-            assert!(
-                !base.join("runtime/db-backup/u1").exists(),
-                "{scenario_name} kill point #{n} ({last_op}) leaked runtime/db-backup/u1"
-            );
-            let leftover_staged: Vec<String> = fs::read_dir(base.join("userdata"))
-                .unwrap()
-                .flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|name| name.contains(".restore-"))
-                .collect();
-            assert!(
-                leftover_staged.is_empty(),
-                "{scenario_name} kill point #{n} ({last_op}) left restore staging files in userdata: {leftover_staged:?}"
-            );
-
-            if !was_killed {
-                break;
-            }
-            n += 1;
-            assert!(n <= 200, "{scenario_name} exceeded 200 kill points");
-        }
-        assert!(
-            n >= min_points,
-            "{scenario_name} only exercised {n} kill points (expected >= {min_points})"
-        );
-    }
+#[cfg(target_os = "linux")]
+#[test]
+fn r5_matrix_rollback_with_ebusy_in_place_fallback() {
+    run_scenario_everywhere(Scenario::RollbackEbusy, 40);
 }
 
 #[test]
@@ -1101,6 +1277,11 @@ async fn r4_item3_restore_staging_sweep_preserves_user_files() {
         format!(".db.sqlite.bak.restore-{u}"),
         format!("db.sqlite.restore-{u}"),
         format!("..restore-{u}"),
+        // R4_03c: exactly one leading '.' is required; any other first byte is a user's file.
+        format!("Xdb.sqlite.restore-{u}"),
+        // R4_03d: the suffix must parse as a UUID, not merely be 36 bytes long.
+        ".db.sqlite.restore-zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz".to_owned(),
+        ".db.sqlite-wal.restore-not-a-uuid-but-36-bytes-long!".to_owned(),
     ];
     let must_delete = [
         format!(".db.sqlite.restore-{u}"),
@@ -1208,8 +1389,9 @@ async fn r4_item2_round3_guard_mutants_n02_n03_n04_n05_n09_n13_all_covered() {
     let uid = current_euid();
     let temp = tempfile::tempdir().unwrap();
 
-    // 1) N02 & N03: marker (.restore-pending) present with missing `database` file MUST return Err
-    // in BOTH `restore_database_backup` (N02) and `prepare_and_start_trial` (N03), preserving the marker!
+    // 1) N02: marker (.restore-pending) present with missing `database` file MUST return Err in
+    // `restore_database_backup`, preserving the marker. (N03, the same refusal in prepare, is gone with
+    // the content heuristics: a directory named `<id>` is complete by construction.)
     let base_m = temp.path().join("marker-home");
     let data_m = base_m.join("userdata");
     let bk_m = base_m.join("runtime/db-backup/u-mark");
@@ -1251,10 +1433,13 @@ async fn r4_item2_round3_guard_mutants_n02_n03_n04_n05_n09_n13_all_covered() {
             t3_process::CancellationToken::new(),
         )
         .await
-        .is_err(),
-        "N03: prepare_and_start_trial must refuse marked incomplete backup rather than deleting it"
+        .unwrap(),
+        "a directory named exactly `<id>` is a complete backup: prepare trusts it and starts the trial"
     );
-    assert!(bk_m.join(".restore-pending").exists());
+    assert!(
+        bk_m.join(".restore-pending").exists() && bk_m.join("database-wal").exists(),
+        "prepare must not inspect, rebuild or delete a complete backup"
+    );
 
     // 2) N04, N05, N09: DB parent world-writable (0777) and DB parent uid mismatch (`expected_db_uid = uid + 1`)
     // must be refused by `restore_database_backup` / `restore_database_backup_with_uids` / `ensure_db_parent_directory`,
@@ -1631,4 +1816,527 @@ exit 1"#,
         "OTHER-OWNER-MIGRATED",
         "N17: stale PRE-OWNER backup must be discarded on exit 78 so resumed trial rollback preserves OTHER-OWNER-MIGRATED"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Atomic backup lifecycle (round 5): a backup is `<id>` (complete) or absent. `<id>.partial` and
+// `<id>.discarding` are leftovers of a crash and are never read.
+// ---------------------------------------------------------------------------------------------
+
+/// Starts the launcher on `base`, waits for the active server to boot, stops it and returns the
+/// launcher's result. `Err(launcher result)` when the launcher exits first.
+async fn run_launcher_to_active(
+    base: &Path,
+    ev: &Path,
+) -> Result<std::result::Result<(), String>, std::result::Result<(), String>> {
+    let mut opts = LauncherOptions::new(base.to_path_buf());
+    opts.restart_delay = Duration::from_millis(50);
+    opts.shutdown_grace = Duration::from_millis(400);
+    opts.backup_headroom_bytes = 0;
+    opts.free_bytes_override = Some(1 << 30);
+    let stop = t3_process::CancellationToken::new();
+    let stop_clone = stop.clone();
+    let task = tokio::spawn(async move { Launcher::run(opts, stop_clone).await });
+    let booted = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if task.is_finished() {
+                return false;
+            }
+            if fs::read_to_string(ev.join("boots.log"))
+                .unwrap_or_default()
+                .lines()
+                .any(|l| l.starts_with("active|"))
+            {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for the active server");
+    stop.cancel();
+    let result = task.await.unwrap();
+    if booted { Ok(result) } else { Err(result) }
+}
+
+fn read_db_triple(data: &Path) -> [String; 3] {
+    ["db.sqlite", "db.sqlite-wal", "db.sqlite-shm"]
+        .map(|name| fs::read_to_string(data.join(name)).unwrap_or_else(|_| "ABSENT".to_owned()))
+}
+
+fn private_dir(path: &Path) {
+    fs::create_dir_all(path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[tokio::test]
+async fn r5_item2_unsafe_backup_root_with_no_backup_is_nothing_to_restore() {
+    let uid = current_euid();
+    // Unit level: with no backup child there is nothing to read or delete, so an unsafe root
+    // is not an error.
+    let temp = tempfile::tempdir().unwrap();
+    let unit_base = temp.path().join("unit-home");
+    let data = unit_base.join("userdata");
+    private_dir(&data);
+    private_dir(&unit_base.join("runtime"));
+    let root = unit_base.join("runtime/db-backup");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
+    let db = data.join("db.sqlite");
+    fs::write(&db, b"LIVE").unwrap();
+    fs::write(data.join("db.sqlite-wal"), b"LIVE-WAL").unwrap();
+    restore_database_backup(&unit_base, "u1", &db, uid)
+        .expect("no backup child: restore has nothing to do, whatever the root's mode");
+    discard_database_backup(&unit_base, "u1")
+        .expect("no backup child: discard has nothing to do, whatever the root's mode");
+    assert_eq!(fs::read_to_string(&db).unwrap(), "LIVE");
+    assert_eq!(
+        fs::read_to_string(data.join("db.sqlite-wal")).unwrap(),
+        "LIVE-WAL"
+    );
+
+    // Launcher level: first attempt, no backup yet, `runtime/db-backup` is 0777. The trial cannot
+    // start, nothing needs restoring, so the old server must boot (not crash-loop on Pending).
+    let base = temp.path().join("probe-home");
+    let ev = temp.path().join("ev");
+    setup_matrix_fixture(&base, &ev, false, 0o700);
+    fs::create_dir(base.join("runtime/db-backup")).unwrap();
+    fs::set_permissions(
+        base.join("runtime/db-backup"),
+        fs::Permissions::from_mode(0o777),
+    )
+    .unwrap();
+    let result = run_launcher_to_active(&base, &ev).await;
+    let launcher = result.expect("launcher exited instead of booting the old server");
+    launcher.unwrap();
+    let st = read_service_state(&base.join("runtime/service-state.json")).unwrap();
+    assert!(
+        matches!(
+            &st.update,
+            Some(ServiceUpdate::Failed { reason: Some(r), .. }) if r == "db-backup-failed"
+        ),
+        "expected Failed(db-backup-failed), got {st:?}"
+    );
+    assert_eq!(
+        read_db_triple(&base.join("userdata")),
+        [OLD_MAIN, OLD_WAL, OLD_SHM]
+    );
+    assert!(
+        fs::read_to_string(ev.join("boots.log"))
+            .unwrap()
+            .lines()
+            .all(|l| !l.starts_with("trial|")),
+        "no trial may start without a backup"
+    );
+}
+
+struct ObservingCopy {
+    root: PathBuf,
+    seen: std::sync::Mutex<Vec<(bool, bool)>>,
+    fail_on_call: Option<usize>,
+}
+#[async_trait::async_trait]
+impl BackupCopy for ObservingCopy {
+    async fn try_clone(
+        &self,
+        source: &Path,
+        destination: &Path,
+        cancel: t3_process::CancellationToken,
+    ) -> t3_host::Result<bool> {
+        let call = {
+            let mut seen = self.seen.lock().unwrap();
+            seen.push((
+                self.root.join("u1").exists(),
+                self.root.join("u1.partial").exists(),
+            ));
+            seen.len()
+        };
+        if self.fail_on_call == Some(call) {
+            return Err(t3_host::Error::Io);
+        }
+        NativeBackupCopy
+            .try_clone(source, destination, cancel)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn r5_backup_directory_is_absent_until_every_file_is_copied() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("probe-home");
+    let ev = temp.path().join("ev");
+    setup_matrix_fixture(&base, &ev, false, 0o700);
+    let st = read_service_state(&base.join("runtime/service-state.json")).unwrap();
+    let root = base.join("runtime/db-backup");
+
+    // Success: `u1` appears only after the last file was copied, in one step.
+    let copy = ObservingCopy {
+        root: root.clone(),
+        seen: Default::default(),
+        fail_on_call: None,
+    };
+    assert!(
+        prepare_and_start_trial(
+            &base,
+            &st,
+            &copy,
+            &NoopTrialHost,
+            t3_process::CancellationToken::new()
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(
+        *copy.seen.lock().unwrap(),
+        vec![(false, true); 3],
+        "while files are being copied, only `u1.partial` may exist"
+    );
+    assert!(!root.join("u1.partial").exists());
+    for (name, want) in [
+        ("database", OLD_MAIN),
+        ("database-wal", OLD_WAL),
+        ("database-shm", OLD_SHM),
+    ] {
+        assert_eq!(
+            fs::read_to_string(root.join("u1").join(name)).unwrap(),
+            want
+        );
+    }
+
+    // Failure after the first file: `u1` never exists and the partial copy is removed.
+    discard_database_backup(&base, "u1").unwrap();
+    assert_eq!(read_backup_root_names(&base), Vec::<String>::new());
+    let failing = ObservingCopy {
+        root: root.clone(),
+        seen: Default::default(),
+        fail_on_call: Some(2),
+    };
+    assert!(
+        prepare_and_start_trial(
+            &base,
+            &st,
+            &failing,
+            &NoopTrialHost,
+            t3_process::CancellationToken::new()
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(read_backup_root_names(&base), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn r5_partial_and_discarding_directories_are_never_trusted() {
+    let uid = current_euid();
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("probe-home");
+    let ev = temp.path().join("ev");
+    setup_matrix_fixture(&base, &ev, false, 0o700);
+    let data = base.join("userdata");
+    let db = data.join("db.sqlite");
+    let root = base.join("runtime/db-backup");
+    private_dir(&root);
+    // What a crash mid-copy and a crash mid-delete leave behind. Both look complete enough to
+    // fool a content check: `database` is present.
+    for (name, files) in [
+        (
+            "u1.partial",
+            [
+                ("database", "PARTIAL-MAIN"),
+                ("database-wal", "PARTIAL-WAL"),
+            ],
+        ),
+        (
+            "u1.discarding",
+            [
+                ("database", "DISCARDING-MAIN"),
+                ("database-shm", "DISCARDING-SHM"),
+            ],
+        ),
+    ] {
+        private_dir(&root.join(name));
+        for (file, text) in files {
+            fs::write(root.join(name).join(file), text).unwrap();
+        }
+    }
+    let live_before = read_db_triple(&data);
+
+    // Restore reads only a complete `<id>`: with none, it does nothing.
+    restore_database_backup(&base, "u1", &db, uid).unwrap();
+    assert_eq!(read_db_triple(&data), live_before);
+    assert!(!root.join("u1/.restore-pending").exists());
+
+    // A new trial attempt builds a fresh backup from the live database.
+    let st = read_service_state(&base.join("runtime/service-state.json")).unwrap();
+    assert!(
+        prepare_and_start_trial(
+            &base,
+            &st,
+            &NativeBackupCopy,
+            &NoopTrialHost,
+            t3_process::CancellationToken::new()
+        )
+        .await
+        .unwrap()
+    );
+    assert!(!root.join("u1.partial").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("u1/database")).unwrap(),
+        OLD_MAIN
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("u1/database-wal")).unwrap(),
+        OLD_WAL
+    );
+}
+
+#[test]
+fn r5_startup_sweep_removes_only_partial_and_discarding_leftovers_under_a_safe_root() {
+    let uid = current_euid();
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("probe-home");
+    let root = base.join("runtime/db-backup");
+    private_dir(&base.join("runtime"));
+    private_dir(&root);
+    let outside = temp.path().join("outside");
+    private_dir(&outside);
+    fs::write(outside.join("precious"), b"keep").unwrap();
+
+    let make_dirs = |names: &[&str]| {
+        for name in names {
+            private_dir(&root.join(name));
+            fs::write(root.join(name).join("database"), b"x").unwrap();
+        }
+    };
+    let leftovers = [
+        "u1.partial",
+        "u2.discarding",
+        "id_with-dash9.partial",
+        "u4.staging",
+    ];
+    let kept = [
+        "u3",
+        "weird name.partial",
+        "a.b.discarding",
+        ".partial",
+        "u4.partial.keep",
+    ];
+    make_dirs(&leftovers);
+    make_dirs(&kept);
+    // A leftover that is a symlink or a regular file is removed itself, never followed.
+    symlink(&outside, root.join("u5.partial")).unwrap();
+    fs::write(root.join("u6.discarding"), b"file").unwrap();
+
+    // Unsafe or foreign root: nothing is touched.
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
+    sweep_backup_leftovers(&base, uid);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    sweep_backup_leftovers(&base, uid + 1);
+    for name in leftovers.iter().chain(&kept) {
+        assert!(
+            root.join(name).exists(),
+            "{name} must survive an unsafe root"
+        );
+    }
+
+    sweep_backup_leftovers(&base, uid);
+    for name in leftovers {
+        assert!(!root.join(name).exists(), "{name} is a crash leftover");
+    }
+    assert!(fs::symlink_metadata(root.join("u5.partial")).is_err());
+    assert!(!root.join("u6.discarding").exists());
+    assert_eq!(fs::read(outside.join("precious")).unwrap(), b"keep");
+    for name in kept {
+        assert!(
+            root.join(name).exists(),
+            "{name} is not a launcher leftover"
+        );
+    }
+    // No root at all is fine.
+    sweep_backup_leftovers(&temp.path().join("nowhere"), uid);
+}
+
+#[test]
+fn r5_discard_renames_to_discarding_first_and_replaces_a_stale_discarding_directory() {
+    let uid = current_euid();
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("probe-home");
+    let root = base.join("runtime/db-backup");
+    private_dir(&base.join("runtime"));
+    private_dir(&root);
+    private_dir(&root.join("u1"));
+    fs::write(root.join("u1/database"), b"x").unwrap();
+    private_dir(&root.join("u1.discarding"));
+    fs::write(root.join("u1.discarding/database-wal"), b"stale").unwrap();
+    discard_database_backup_with_uid(&base, "u1", uid).unwrap();
+    assert_eq!(read_backup_root_names(&base), Vec::<String>::new());
+    // Discarding what is already gone is fine.
+    discard_database_backup_with_uid(&base, "u1", uid).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn r5_lifecycle_syscall_order_copy_fsync_file_fsync_dir_rename_fsync_parent() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("probe-home");
+    let ev = temp.path().join("ev");
+    setup_matrix_fixture(&base, &ev, false, 0o700);
+    let kill_log = temp.path().join("kill.log");
+    let out = run_matrix_driver(&base, None, Some(&kill_log), DirOrder::Native, &[], None);
+    assert!(out.status.success(), "{out:?}");
+    let log = fs::read_to_string(&kill_log).unwrap();
+    let ops: Vec<(String, String, String)> = log
+        .lines()
+        .map(|l| {
+            let mut it = l.splitn(4, ' ');
+            let _n = it.next();
+            (
+                it.next().unwrap_or("").to_owned(),
+                it.next().unwrap_or("").to_owned(),
+                it.next().unwrap_or("").to_owned(),
+            )
+        })
+        .collect();
+    let find = |pred: &dyn Fn(&(String, String, String)) -> bool, from: usize| {
+        ops.iter()
+            .enumerate()
+            .skip(from)
+            .find(|(_, op)| pred(op))
+            .map(|(i, _)| i)
+    };
+    let backup_root = "/runtime/db-backup";
+
+    // Create: files fsynced, then the directory, then the atomic publish, then the parent.
+    let publish = find(
+        &|(op, a, b)| {
+            op == "rename"
+                && a.ends_with(&format!("{backup_root}/u1.partial"))
+                && b.ends_with(&format!("{backup_root}/u1"))
+        },
+        0,
+    )
+    .expect("backup is published by renaming u1.partial to u1");
+    let dir_sync = find(
+        &|(op, a, _)| op == "fsync" && a.ends_with(&format!("{backup_root}/u1.partial")),
+        0,
+    )
+    .expect("the partial directory is fsynced");
+    assert!(
+        dir_sync < publish,
+        "directory fsync must precede the publish: {log}"
+    );
+    for name in ["database", "database-wal", "database-shm"] {
+        let file_sync = find(
+            &|(op, a, _)| op == "fsync" && a.ends_with(&format!("u1.partial/{name}")),
+            0,
+        )
+        .unwrap_or_else(|| panic!("{name} is fsynced before the publish: {log}"));
+        assert!(
+            file_sync < dir_sync,
+            "{name} fsync must precede the directory fsync: {log}"
+        );
+    }
+    let parent_sync = find(
+        &|(op, a, _)| op == "fsync" && a.ends_with(backup_root),
+        publish,
+    )
+    .expect("the backup root is fsynced after the publish");
+    let marker_open = find(&|(_, a, _)| a.ends_with("u1/.restore-pending"), publish)
+        .expect("the restore marker is created");
+    assert!(
+        parent_sync < marker_open,
+        "root fsync must follow the publish directly: {log}"
+    );
+
+    // The marker's directory entry is durable before the restore touches the database.
+    let marker_dir_sync = find(
+        &|(op, a, _)| op == "fsync" && a.ends_with(&format!("{backup_root}/u1")),
+        marker_open,
+    )
+    .expect("the backup directory is fsynced after the marker is created");
+    let first_staged = find(
+        &|(_, a, _)| a.contains("/userdata/.db.sqlite.restore-"),
+        marker_open,
+    )
+    .expect("restore stages files");
+    assert!(
+        marker_dir_sync < first_staged,
+        "marker must be durable before staging: {log}"
+    );
+
+    // Discard: rename away atomically, make that durable, only then delete.
+    let discard = find(
+        &|(op, a, b)| {
+            op == "rename"
+                && a.ends_with(&format!("{backup_root}/u1"))
+                && b.ends_with(&format!("{backup_root}/u1.discarding"))
+        },
+        0,
+    )
+    .expect("discard renames u1 to u1.discarding");
+    assert!(discard > first_staged, "restore, then state, then discard");
+    let discard_sync = find(
+        &|(op, a, _)| op == "fsync" && a.ends_with(backup_root),
+        discard,
+    )
+    .expect("the backup root is fsynced after the discard rename");
+    for (i, (op, a, _)) in ops.iter().enumerate() {
+        if matches!(op.as_str(), "unlinkat" | "unlink" | "rmdir")
+            && (a.starts_with("database") || a.contains("/db-backup/u1"))
+        {
+            assert!(
+                i > discard_sync,
+                "backup entries may only be deleted after the discard rename is durable ({op} {a}): {log}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn r5_restore_never_widens_database_modes_and_drops_special_bits() {
+    // R4_07b: the mode of a restored file is the live file's mode masked with 0o775. Setuid,
+    // setgid, sticky and world-write must never be copied onto a database file.
+    let uid = current_euid();
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("probe-home");
+    let data = base.join("userdata");
+    let backup = base.join("runtime/db-backup/u1");
+    private_dir(&data);
+    private_dir(&base.join("runtime"));
+    private_dir(&base.join("runtime/db-backup"));
+    private_dir(&backup);
+    for (name, text) in [
+        ("database", "OLD"),
+        ("database-wal", "OLD-WAL"),
+        ("database-shm", "OLD-SHM"),
+    ] {
+        fs::write(backup.join(name), text).unwrap();
+    }
+    let db = data.join("db.sqlite");
+    fs::write(&db, b"NEW").unwrap();
+    fs::write(data.join("db.sqlite-wal"), b"NEW-WAL").unwrap();
+    // No live -shm: it takes the main database's (masked) mode.
+    for (name, mode) in [("db.sqlite", 0o1666u32), ("db.sqlite-wal", 0o4755)] {
+        fs::set_permissions(data.join(name), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    restore_database_backup(&base, "u1", &db, uid).unwrap();
+    let mode = |name: &str| fs::metadata(data.join(name)).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode("db.sqlite"), 0o664, "sticky and world-write dropped");
+    assert_eq!(mode("db.sqlite-wal"), 0o755, "setuid dropped");
+    assert_eq!(
+        mode("db.sqlite-shm"),
+        0o664,
+        "a new sidecar takes the masked mode of the main file"
+    );
+    assert_eq!(fs::read_to_string(&db).unwrap(), "OLD");
+
+    // Narrow modes survive exactly; setgid and world bits go.
+    fs::write(&db, b"NEW").unwrap();
+    fs::write(data.join("db.sqlite-wal"), b"NEW-WAL").unwrap();
+    for (name, mode) in [("db.sqlite", 0o400u32), ("db.sqlite-wal", 0o2646)] {
+        fs::set_permissions(data.join(name), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    restore_database_backup(&base, "u1", &db, uid).unwrap();
+    assert_eq!(mode("db.sqlite"), 0o400);
+    assert_eq!(mode("db.sqlite-wal"), 0o644);
 }

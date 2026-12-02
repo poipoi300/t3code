@@ -389,7 +389,7 @@ async fn stopping_during_backup_aborts_copy_preserves_pending_and_starts_no_tria
     assert!(
         !temp
             .path()
-            .join("runtime/db-backup/update-1.staging")
+            .join("runtime/db-backup/update-1.partial")
             .exists()
     );
     assert_eq!(std::fs::read_to_string(db).unwrap(), "database");

@@ -441,6 +441,12 @@ impl Launcher {
         })?;
 
         clear_restart_pending_if_satisfied(&state_path, &state).await;
+        // A crash while a backup was being created or discarded leaves `<id>.partial` or
+        // `<id>.discarding`. Neither is ever read; remove them before anything looks at backups.
+        crate::service_launcher::backup::sweep_backup_leftovers(
+            &options.base_dir,
+            options.expected_uid,
+        );
 
         let mut step = match state.update.clone() {
             Some(ServiceUpdate::Pending {

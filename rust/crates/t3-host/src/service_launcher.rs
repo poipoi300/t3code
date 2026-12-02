@@ -637,44 +637,19 @@ pub async fn prepare_and_start_trial_with_uid(
     let db_path_ref = Path::new(db_path);
     validate_managed_database_path(base, db_path_ref)?;
     let resolved_db = resolve_database_target_path(db_path_ref)?;
-    let root = base.join("runtime/db-backup");
+    let root = crate::service_launcher::backup::backup_root(base);
     let backup = root.join(id);
-    let staging = root.join(format!("{id}.staging"));
+    let partial = crate::service_launcher::backup::partial_backup_dir(&root, id);
     crate::pinned_runtime::ensure_private_directory(&root, expected_uid).map_err(|_| Error::Io)?;
-    let backup_complete = if backup.try_exists().map_err(|_| Error::Io)? {
-        if !crate::service_launcher::backup::direct_backup_child(&root, &backup)? {
-            return Err(Error::Refused("database backup is missing"));
-        }
-        let has_main = fs::symlink_metadata(backup.join("database"))
-            .is_ok_and(|meta| meta.file_type().is_file());
-        if !has_main {
-            if backup
-                .join(".restore-pending")
-                .try_exists()
-                .map_err(|_| Error::Io)?
-            {
-                return Err(Error::Refused("database backup is incomplete"));
-            }
-            fs::remove_dir_all(&backup).map_err(|_| Error::Io)?;
-            false
-        } else {
-            true
-        }
-    } else {
-        false
-    };
-    if !backup_complete {
-        if staging.try_exists().map_err(|_| Error::Io)? {
-            if !crate::service_launcher::backup::direct_backup_child(&root, &staging)? {
-                return Err(Error::Refused("backup staging is a symbolic link"));
-            }
-            fs::remove_dir_all(&staging).map_err(|_| Error::Io)?;
-        }
-        fs::create_dir(&staging).map_err(|_| Error::Io)?;
+    // A directory named exactly `<id>` is a complete backup: it only ever appears by the atomic
+    // rename of a finished `<id>.partial`. Its contents are not inspected.
+    if !crate::service_launcher::backup::direct_backup_child(&backup)? {
+        crate::service_launcher::backup::remove_leftover(&partial)?;
+        fs::create_dir(&partial).map_err(|_| Error::Io)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&staging, fs::Permissions::from_mode(0o700))
+            fs::set_permissions(&partial, fs::Permissions::from_mode(0o700))
                 .map_err(|_| Error::Io)?;
         }
         let result = async {
@@ -688,7 +663,7 @@ pub async fn prepare_and_start_trial_with_uid(
                 if !suffix.is_empty() && !source.try_exists().map_err(|_| Error::Io)? {
                     continue;
                 }
-                let destination = staging.join(format!("database{suffix}"));
+                let destination = partial.join(format!("database{suffix}"));
                 let cloned = copy
                     .try_clone(&source, &destination, cancel.clone())
                     .await?;
@@ -713,17 +688,12 @@ pub async fn prepare_and_start_trial_with_uid(
             if cancel.is_cancelled() {
                 return Err(Error::Refused("service is stopping"));
             }
-            fs::rename(&staging, &backup).map_err(|_| Error::Io)?;
-            #[cfg(unix)]
-            fs::File::open(&root)
-                .map_err(|_| Error::Io)?
-                .sync_all()
-                .map_err(|_| Error::Io)?;
+            crate::service_launcher::backup::publish_partial_backup(&root, &partial, &backup)?;
             Ok(())
         }
         .await;
         if let Err(error) = result {
-            let _ = fs::remove_dir_all(&staging);
+            let _ = crate::service_launcher::backup::remove_leftover(&partial);
             if cancel.is_cancelled() {
                 return Ok(false);
             }
