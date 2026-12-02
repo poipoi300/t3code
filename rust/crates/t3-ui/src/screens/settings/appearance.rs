@@ -829,7 +829,7 @@ fn diff_font_preview_line(
     )
 }
 
-fn terminal_font_preview(
+pub fn terminal_font_preview(
     family: impl Fn() -> String + 'static,
     size: impl Fn() -> f32 + 'static,
 ) -> impl IntoElement {
@@ -841,6 +841,7 @@ fn terminal_font_preview(
     let size = stored(size);
     let line_height = move || size.with(|size| size() * 1.4);
     view()
+        .element_ref(&crate::ui::input::editable_input_boundary())
         .app_class(tw(
             "relative mt-1 mb-2 overflow-hidden rounded-lg border border-border",
         ))

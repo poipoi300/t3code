@@ -37,6 +37,10 @@ fn Fixture() -> impl IntoElement {
                 .h(px(200.0))
                 .child(terminal_surface(surface, "Terminal".into())),
         )
+        .child(t3_ui::screens::settings::appearance::terminal_font_preview(
+            String::new,
+            || 14.0,
+        ))
         .child(bindings_host(keys))
 }
 
@@ -60,5 +64,10 @@ fn editable_focus_terminal_surface() {
         .expect("focus emulator");
     app.press_keys(&["x", "z", "2"])
         .expect("type into emulator");
+    assert!(app.shows("Shortcut presses 1"));
+    app.press("label:Terminal font preview")
+        .expect("focus the Appearance preview");
+    app.press_keys(&["x", "z", "2"])
+        .expect("type into the font preview");
     assert!(app.shows("Shortcut presses 1"));
 }
