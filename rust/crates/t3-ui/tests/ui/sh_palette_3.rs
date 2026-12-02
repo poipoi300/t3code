@@ -332,6 +332,13 @@ fn ParityWorkspace() -> impl IntoElement {
         "filesystem:read",
         "source-control:write",
     ]);
+    server.register("filesystem.browse", t3_client::testing::CallKind::Unary);
+    for _ in 0..4 {
+        server.reply(
+            "filesystem.browse",
+            Ok(json!({"parentPath":"/tmp","entries":[]})),
+        );
+    }
     server.register("projectClone.start", t3_client::testing::CallKind::Unary);
     server.reply(
         "projectClone.start",
@@ -368,6 +375,20 @@ fn ParityWorkspace() -> impl IntoElement {
                          "lineContent": "let parity_needle = 1;", "matchRanges": []}],
             "truncated": false
         })),
+    );
+    server.set_label("Fake host");
+    let offline = server.clone();
+    let hold = stored(None);
+    on_key_with(
+        "shift+f8",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| {
+            hold.with(|hold| *hold = Some(offline.defer_socket()));
+            offline.disconnect_sockets();
+        },
     );
     let platform = server.platform();
     let clock = platform.fake.clone();
@@ -437,6 +458,11 @@ fn ParityWorkspace() -> impl IntoElement {
 }
 
 fn start_parity_workspace(window: (f32, f32)) -> Headless {
+    let os = (window == DESKTOP).then_some(nsh_core::platform::Os::Linux);
+    start_parity_workspace_on(window, os)
+}
+
+fn start_parity_workspace_on(window: (f32, f32), os: Option<nsh_core::platform::Os>) -> Headless {
     let mut fixture = Registry::new();
     fixture.register::<ParityWorkspace>();
     let mut sets = t3_ui::registries();
@@ -446,8 +472,8 @@ fn start_parity_workspace(window: (f32, f32)) -> Headless {
         viewport: size(px(window.0), px(window.1)),
         ..EngineConfig::new(Root::of::<ParityWorkspace>())
     };
-    if window == DESKTOP {
-        config.environment.os = nsh_core::platform::Os::Linux;
+    if let Some(os) = os {
+        config.environment.os = os;
         config.environment.idiom = nsh_core::platform::Idiom::Desktop;
     }
     let mut app = Headless::start(config).expect("workspace starts");
@@ -1081,4 +1107,110 @@ fn dismissed_clone_progress_stays_closed_when_the_percentage_changes() {
         !app.screen().shows("Cloning background"),
         "manual dismissal survives later progress"
     );
+}
+
+#[test]
+fn mounted_add_project_reports_a_disconnected_host_on_submit() {
+    let _fixture = ADD_PROJECT_PALETTE_FIXTURE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for step in ["Local folder", "Repository", "Clone destination"] {
+        let mut app = start_parity_workspace(DESKTOP);
+        app.press_key("mod+k").expect("open palette");
+        app.type_text("role:combobox[Command palette]", ">add project")
+            .expect("find add project");
+        app.press("role:option[Add project]")
+            .expect("select add project");
+        let input = "label:Command palette";
+        if step == "Local folder" {
+            app.press("role:button[Local folder]")
+                .expect("local folder step");
+            app.type_text(input, "/tmp/extra-project")
+                .expect("type a folder");
+        } else {
+            app.press("role:button[Git URL]").expect("repository step");
+            app.type_text(input, "https://localhost/team/repo.git")
+                .expect("type a URL");
+            if step == "Clone destination" {
+                app.press_key("enter").expect("go to the clone destination");
+                app.wait_for("Repository").expect("destination summary");
+            }
+        }
+        app.press_key("shift+f8").expect("drop the current socket");
+        app.wait_for("Connection or selection changed. Review and try again.")
+            .expect("the form observes the disconnect");
+        if step == "Repository" {
+            let submit = "role:button[Continue]";
+            assert_eq!(app.screen().enabled(submit), Ok(true));
+            app.press(submit)
+                .expect("submit the disconnected repository form");
+        } else {
+            app.press_key("mod+enter")
+                .expect("submit the disconnected path form");
+        }
+        app.wait_for("Environment unavailable")
+            .unwrap_or_else(|error| panic!("{step}: {error}"));
+        app.wait_for("Fake host is not connected.")
+            .expect("the toast names the selected host");
+    }
+}
+
+#[test]
+fn mounted_add_project_shows_typescript_empty_state_hints() {
+    let _fixture = ADD_PROJECT_PALETTE_FIXTURE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut app = start_parity_workspace(DESKTOP);
+    app.press_key("mod+k").expect("open palette");
+    app.type_text("role:combobox[Command palette]", ">add project")
+        .expect("find add project");
+    app.press("role:option[Add project]")
+        .expect("select add project");
+    app.press("role:button[Git URL]").expect("choose Git URL");
+    app.wait_for("Enter a Git clone URL and press Enter to continue.")
+        .expect("the empty URL step explains how to continue");
+    app.type_text("label:Command palette", "https://localhost/team/repo.git")
+        .expect("type a URL");
+    app.press_key("enter").expect("go to the clone destination");
+    app.wait_for("Repository").expect("clone destination step");
+    let input = "label:Command palette";
+    app.clear(input).expect("clear the default destination");
+    app.paste(input, &nsh_core::PasteEvent::new("/other-repo"))
+        .expect("paste a destination at the filesystem root");
+    assert_eq!(app.screen().input_text(input), Ok(Some("/other-repo")));
+    app.wait_for("Choose a destination path and press Enter to clone.")
+        .expect("the empty clone step explains how to clone");
+    app.press("role:button[Back]").expect("return to sources");
+    app.press("role:button[Local folder]")
+        .expect("choose local folder");
+    app.paste(input, &nsh_core::PasteEvent::new("/brand-new-project"))
+        .expect("paste a folder that does not exist");
+    assert_eq!(
+        app.screen().input_text(input),
+        Ok(Some("/brand-new-project"))
+    );
+    app.wait_for("Press Enter to create this folder and add it as a project.")
+        .expect("the empty directory results explain how to create a folder");
+}
+
+#[test]
+fn mounted_palette_search_offers_mac_settings_on_mac() {
+    let _fixture = ADD_PROJECT_PALETTE_FIXTURE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (os, has_font_smoothing) in [
+        (nsh_core::platform::Os::Linux, false),
+        (nsh_core::platform::Os::MacOs, true),
+    ] {
+        let mut app = start_parity_workspace_on(DESKTOP, Some(os));
+        app.press_key("mod+k").expect("open palette");
+        app.type_text("role:combobox[Command palette]", "font smoothing")
+            .expect("search for a macOS setting");
+        let selector = "role:option[Font smoothing]";
+        if has_font_smoothing {
+            app.wait_for(selector).expect("macOS setting is searchable");
+        } else {
+            assert_eq!(app.screen().matches(selector), Ok(false));
+        }
+    }
 }

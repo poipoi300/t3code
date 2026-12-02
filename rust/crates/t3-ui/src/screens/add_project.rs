@@ -195,6 +195,7 @@ pub struct AddProjectView {
     pub groups: Vec<ProjectGroup>,
     pub summary: Option<Summary>,
     pub can_submit: bool,
+    pub can_report_unavailable: bool,
     pub submit_label: Text,
     pub submit_accessibility: Text,
     pub can_go_back: bool,
@@ -203,6 +204,12 @@ pub struct AddProjectView {
     pub loading_folders: bool,
     pub error: Option<Text>,
     pub empty_message: Option<Text>,
+}
+
+impl AddProjectView {
+    fn can_submit_in(&self, palette: bool) -> bool {
+        self.can_submit || (palette && self.can_report_unavailable)
+    }
 }
 
 /// Adapter for client-owned creation, path resolution, permissions, projection waits and drafts.
@@ -515,7 +522,7 @@ pub(super) fn add_project_content(
             let Some(value) = current.get_untracked() else {
                 return;
             };
-            if busy.get_untracked() || !value.can_submit {
+            if busy.get_untracked() || !value.can_submit_in(is_palette) {
                 return;
             }
             busy.set(true);
@@ -698,7 +705,7 @@ pub(super) fn add_project_content(
                         let submit = button_submit.clone();
                         current.get().filter(|value| matches!(value.step, Step::LocalFolder | Step::NewProject | Step::Repository | Step::CloneDestination)).map(|value| {
                             command_palette_submit_button(value.submit_label.clone(), value.submit_accessibility.clone(),
-                                move || busy.get() || current.get().is_none_or(|value| !value.can_submit), move || submit())
+                                move || busy.get() || current.get().is_none_or(|value| !value.can_submit_in(is_palette)), move || submit())
                         })
                     })))
                 .child(dynamic(move || current.get().and_then(|value| value.summary.clone()).map(|summary| match summary {
@@ -719,7 +726,7 @@ pub(super) fn add_project_content(
                     .child(dynamic(move || {
                         let mut groups = view().app_class(tw("px-2 py-2"));
                         let Some(value) = current.get() else { return groups; };
-                        for group in &value.groups {
+                        for group in value.groups.iter().filter(|group| !group.items.is_empty()) {
                             groups = groups.child(text(group.label.resolve()).app_class(tw("px-2 py-1.5 font-medium text-muted-foreground text-xs")));
                             for item in &group.items {
                                 let id = item.id.clone();

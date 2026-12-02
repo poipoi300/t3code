@@ -85,6 +85,36 @@ pub fn is_windows() -> bool {
     os() == Os::Windows
 }
 
+pub(crate) fn palette_settings_platform()
+-> t3_client::services::settings::search::SettingsSearchPlatform {
+    let (mac, windows) = (is_mac(), is_windows());
+    #[cfg(target_arch = "wasm32")]
+    let (mac, windows) = web_sys::window()
+        .and_then(|window| window.navigator().platform().ok())
+        .map_or((mac, windows), |platform| {
+            let platform = platform.to_ascii_lowercase();
+            (
+                ["mac", "iphone", "ipad", "ipod"]
+                    .iter()
+                    .any(|name| platform.contains(name)),
+                platform.starts_with("win"),
+            )
+        });
+    let release_channel = option_env!("VITE_HOSTED_APP_CHANNEL").is_some_and(|channel| {
+        matches!(
+            channel.trim().to_ascii_lowercase().as_str(),
+            "latest" | "nightly"
+        )
+    });
+    t3_client::services::settings::search::SettingsSearchPlatform {
+        desktop: native_desktop(),
+        release_channel,
+        mac,
+        windows,
+        ..Default::default()
+    }
+}
+
 /// HistorySwipeNavigation's gate (`isElectron` and `isMacPlatform`): only the macOS desktop app
 /// turns two-finger trackpad swipes into wheel events a mouse's tilt wheel cannot be mistaken
 /// for. The web app, Windows, Linux and mobile answer false.

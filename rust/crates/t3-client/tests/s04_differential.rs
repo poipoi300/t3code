@@ -7,8 +7,8 @@ use t3_client::{
         CloneProtocol, clone_url_for_protocol, clone_url_protocol,
     },
     operations::{
-        get_clone_destination_for_picked_folder, get_clone_directory_path,
-        normalize_pasted_clone_url,
+        get_clone_destination_for_picked_folder, get_clone_destination_path,
+        get_clone_directory_path, normalize_pasted_clone_url,
     },
     services::settings::panels::resolve_pasted_path,
 };
@@ -23,7 +23,7 @@ fn clone_url_and_destination_match_typescript() {
         .current_dir(root)
         .args(["--input-type=module", "-e", r#"
             import { cloneUrlForProtocol, cloneUrlProtocol } from "./packages/shared/src/cloneUrl.ts";
-            import { getCloneDestinationForPickedFolder, getCloneDirectoryPath, normalizePastedCloneUrl } from "./packages/client-runtime/src/operations/projects.ts";
+            import { getCloneDestinationForPickedFolder, getCloneDestinationPath, getCloneDirectoryPath, normalizePastedCloneUrl } from "./packages/client-runtime/src/operations/projects.ts";
             import { resolvePastedPath } from "./packages/shared/src/path.ts";
             const cases = [
               "https://localhost/team/repo.git", " git@localhost:owner/a b.git ",
@@ -70,6 +70,9 @@ fn clone_url_and_destination_match_typescript() {
               "https://github.example.test//repo/tree/main",
               "https://localhost/org//repo/-/tree/main",
               "\uFEFFowner/repo",
+              "https://gitlab.com/o/r/-/merge_requests/1#",
+              "https://github.com/o/r/tree/main?q=1#discussion",
+              "https://github.com/o/r/tree/main#readme",
             );
             const picked = [];
             for (const pickedPath of ["", ".", "./", "../x/", "/", "//", "/a//repo///", "/a\\b/repo", "C:", "C:/", "C:/a\\repo/", "C:\\a/repo", "\\\\srv/share/repo//", "repo/", "a\\repo", "~/a/repo/"]) {
@@ -91,6 +94,9 @@ fn clone_url_and_destination_match_typescript() {
                 normalizePastedCloneUrl(url),
               ]),
               picked,
+              destinations: [["", "\uFEFFr"], ["/tmp/\u00A0", "\u00A0repo\uFEFF"],
+                ["C:\\work\uFEFF", "\uFEFFrepo"], ["/tmp", "\u0085repo"]]
+                .map(([path, name]) => [path, name, getCloneDestinationPath(path, name)]),
               paths: paths.map(([previous, next]) => [previous, next, resolvePastedPath(previous, next)]),
             }));
         "#])
@@ -122,6 +128,12 @@ fn clone_url_and_destination_match_typescript() {
         ];
         if actual.as_slice() != &case.as_array().expect("oracle row")[1..] {
             mismatches.push(format!("{url:?} actual={actual:?} TS={case}"));
+        }
+    }
+    for case in cases["destinations"].as_array().expect("destination cases") {
+        let actual = get_clone_destination_path(case[0].as_str().unwrap(), case[1].as_str());
+        if json!(actual) != case[2] {
+            mismatches.push(format!("destination actual={actual:?} TS={case}"));
         }
     }
     for case in cases["picked"].as_array().expect("picked-folder cases") {

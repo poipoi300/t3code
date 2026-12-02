@@ -54,7 +54,11 @@ use futures::{
     lock::Mutex,
     stream::LocalBoxStream,
 };
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    rc::Rc,
+};
 use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
 
 /// Runs a future on the UI's executor until it finishes or is dropped by its owner.
@@ -238,6 +242,7 @@ struct Inner<P: Platform + Clone + 'static> {
     new_threads: Rc<crate::navigation::new_thread::NewThreadState>,
     /// This build's hosted app origin (`VITE_HOSTED_APP_URL`); unset means the default.
     hosted_app_url: RefCell<Option<String>>,
+    palette_settings_platform: Cell<crate::services::settings::search::SettingsSearchPlatform>,
     /// Screen-independent reset-credit redemptions owned by the runtime so leaving a screen never
     /// cancels an in-flight RPC.
     reset_credits: Rc<usage::ResetCreditState>,
@@ -474,6 +479,7 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                 restored: std::cell::Cell::default(),
                 first_run_gate: Default::default(),
                 hosted_app_url: RefCell::default(),
+                palette_settings_platform: Cell::default(),
                 reset_credits: Rc::default(),
             }),
         };
@@ -534,12 +540,20 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         self.inner.hosted_app_url.borrow().clone()
     }
 
+    pub fn set_palette_settings_platform(
+        &self,
+        platform: crate::services::settings::search::SettingsSearchPlatform,
+    ) {
+        self.inner.palette_settings_platform.set(platform);
+    }
+
     pub fn palette(&self) -> crate::navigation::palette_service::PaletteService<P> {
         let palette = crate::navigation::palette_service::PaletteService::new(
             self.clone(),
             self.inner.platform.clone(),
         );
         palette.set_hosted_app_url(self.hosted_app_url());
+        palette.set_settings_platform(self.inner.palette_settings_platform.get());
         palette
     }
 

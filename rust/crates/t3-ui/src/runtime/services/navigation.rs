@@ -151,6 +151,7 @@ fn project_view(value: &client_project::View) -> ui_project::AddProjectView {
             },
         }),
         can_submit: value.can_submit,
+        can_report_unavailable: value.can_report_unavailable,
         submit_label: project_label(&value.submit_label),
         submit_accessibility: project_label(&value.submit_accessibility),
         can_go_back: value.can_go_back,

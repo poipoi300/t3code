@@ -173,6 +173,16 @@ pub enum Step {
     Repository,
     CloneDestination,
 }
+
+impl Step {
+    fn reports_unavailable_in_palette(self) -> bool {
+        matches!(
+            self,
+            Self::LocalFolder | Self::Repository | Self::CloneDestination
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Glyph {
     Environment,
@@ -218,6 +228,8 @@ pub struct View {
     pub groups: Vec<Group>,
     pub summary: Option<Summary>,
     pub can_submit: bool,
+    /// A bound palette action can still report why a disconnected host cannot accept it.
+    pub can_report_unavailable: bool,
     pub submit_label: Label,
     pub submit_accessibility: Label,
     pub can_go_back: bool,
@@ -759,6 +771,7 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
             groups: vec![],
             summary: None,
             can_submit: false,
+            can_report_unavailable: false,
             submit_label: Label::key("Add project"),
             submit_accessibility: Label::key("Add project"),
             can_go_back: !draft.stack.is_empty(),
@@ -803,6 +816,13 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
         let Some(environment) = draft.environment.as_ref() else {
             return view;
         };
+        let busy = self.state.busy.get();
+        let query = t3_contracts::wire::trim_js(&draft.query);
+        let has_query = !query.is_empty();
+        view.can_report_unavailable = has_query
+            && !busy
+            && draft.step.reports_unavailable_in_palette()
+            && !self.environment_is_connected(environment);
         if self.selected_endpoint(environment).is_err() {
             view.error = Some(ClientError::SessionChanged.to_string());
         }
@@ -928,9 +948,7 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
             filter_choices(&mut view.groups, &draft.query);
             return view;
         }
-        let busy = self.state.busy.get();
-        view.can_submit =
-            !draft.query.trim().is_empty() && !busy && self.selected_endpoint(environment).is_ok();
+        view.can_submit = has_query && !busy && self.selected_endpoint(environment).is_ok();
         match draft.step {
             Step::NewProject => {
                 view.placeholder = Label::key("Project name");
@@ -964,6 +982,11 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                     "Lookup"
                 };
                 view.placeholder = repository_placeholder(&draft.source);
+                view.empty_message = Some(Label::key(if draft.source == "url" {
+                    "Enter a Git clone URL and press Enter to continue."
+                } else {
+                    "Enter a repository path and press Enter to look it up."
+                }));
                 view.submit_label = Label::key(if busy { "Working" } else { label });
                 view.submit_accessibility = Label::Key(format!("{label} (Enter)"));
             }
@@ -978,6 +1001,19 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                 }
                 let windows = config.environment.platform.os
                     == t3_contracts::environment::ExecutionEnvironmentPlatformOs::Windows;
+                let cwd = self.current_cwd(environment);
+                let relative_without_project =
+                    crate::workspace::project_ops::paths::is_explicit_relative_project_path(query)
+                        && cwd.is_none();
+                view.empty_message = if clone {
+                    Some(Label::key(
+                        "Choose a destination path and press Enter to clone.",
+                    ))
+                } else if relative_without_project {
+                    Some(Label::key("Relative paths require an active project."))
+                } else {
+                    None
+                };
                 let browse = crate::services::filesystem::filesystem_browse_path(
                     &draft.query,
                     if windows { "win32" } else { "linux" },
@@ -995,9 +1031,10 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                             || endpoint.grants_scope(AuthEnvironmentScope::SourceControlWrite)
                                 == Some(true))
                 });
-                view.can_submit &= browse.browsing && allowed;
+                view.can_submit &= browse.browsing && allowed && !relative_without_project;
                 let mut create_folder = false;
                 if browse.browsing
+                    && !relative_without_project
                     && let Ok(endpoint) = self.endpoint(environment)
                 {
                     let access = self.runtime.project_files().read_access(environment);
@@ -1012,7 +1049,7 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                     }
                     let key = (environment.clone(), browse.directory_path.clone());
                     let input = serde_json::from_value(
-                        json!({"partialPath":browse.directory_path,"cwd":self.current_cwd(environment)}),
+                        json!({"partialPath":browse.directory_path,"cwd":cwd}),
                     );
                     if io
                         && !self.state.browses.borrow().contains_key(&key)
@@ -1055,6 +1092,11 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                             )
                         };
                         create_folder = !browse.filter_query.is_empty() && exact.is_none();
+                        if !clone && view.can_submit && create_folder {
+                            view.empty_message = Some(Label::key(
+                                "Press Enter to create this folder and add it as a project.",
+                            ));
+                        }
                         let mut items = Vec::new();
                         if browse.can_browse_up && browse.parent_path.is_some() {
                             items.push(Self::item(
@@ -1371,11 +1413,7 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
             draft.query = path;
         }
         let environment = draft.environment.clone().ok_or(ClientError::Cancelled)?;
-        let palette_checks_availability = !inline
-            && matches!(
-                draft.step,
-                Step::LocalFolder | Step::Repository | Step::CloneDestination
-            );
+        let palette_checks_availability = !inline && draft.step.reports_unavailable_in_palette();
         if (palette_checks_availability || self.state.selected_session.borrow().is_none())
             && !self.environment_is_connected(&environment)
         {
@@ -1991,6 +2029,7 @@ mod tests {
         server.register("projectClone.start", CallKind::Unary);
         server.register("projects.mutate", CallKind::Unary);
         server.register("projects.readFile", CallKind::Unary);
+        server.register("filesystem.browse", CallKind::Unary);
         server.edit_config(|config| {
             config["settings"]["defaultThreadEnvMode"] = Value::Null;
         });
@@ -2062,10 +2101,21 @@ mod tests {
 
     #[test]
     fn bound_disconnected_environment_uses_the_palette_toast_before_any_write() {
-        for step in [Step::LocalFolder, Step::CloneDestination] {
+        for step in [Step::LocalFolder, Step::Repository, Step::CloneDestination] {
             let (mut pool, server, session) = submission_fixture(SCOPES, step);
             server.disconnect_sockets();
             pool.run_until_stalled();
+            assert!(
+                pool.run_until(session.resolve_io(false))
+                    .can_report_unavailable
+            );
+            session.state.busy.set(true);
+            assert!(
+                !pool
+                    .run_until(session.resolve_io(false))
+                    .can_report_unavailable
+            );
+            session.state.busy.set(false);
             let failure = pool.run_until(session.submit_for_palette(0)).unwrap_err();
             assert_eq!(failure.title, Some("Environment unavailable"), "{step:?}");
             assert!(
@@ -2073,6 +2123,12 @@ mod tests {
             );
             assert!(server.calls("projects.mutate").is_empty());
             assert!(server.calls("projectClone.start").is_empty());
+            session.state.draft.borrow_mut().query.clear();
+            assert!(
+                !pool
+                    .run_until(session.resolve_io(false))
+                    .can_report_unavailable
+            );
         }
     }
 
@@ -2152,6 +2208,46 @@ mod tests {
             matches!(failure.error, ClientError::InvalidPayload(body) if body == "The project is no longer available.")
         );
         assert!(server.calls("projects.mutate").is_empty());
+    }
+
+    #[test]
+    fn palette_empty_hints_cover_repository_lookup_and_unbound_relative_paths() {
+        for (step, source, query, wording) in [
+            (
+                Step::Repository,
+                "github",
+                "",
+                "Enter a repository path and press Enter to look it up.",
+            ),
+            (
+                Step::LocalFolder,
+                "local",
+                "../tools",
+                "Relative paths require an active project.",
+            ),
+        ] {
+            let (mut pool, server, session) = submission_fixture(SCOPES, step);
+            server.reply(
+                "filesystem.browse",
+                Ok(json!({"parentPath": "/tmp", "entries": []})),
+            );
+            session.state.draft.borrow_mut().source = source.into();
+            session.set_query(query.into()).expect("set palette query");
+            let view = pool.run_until(session.resolve_io(true));
+            assert!(server.calls("filesystem.browse").is_empty());
+            assert!(TS_PALETTE.contains(wording));
+            assert_eq!(view.empty_message, Some(Label::key(wording)));
+            assert!(!view.can_submit);
+            assert!(!view.can_report_unavailable);
+            assert!(view.groups.iter().all(|group| group.items.is_empty()));
+            if step == Step::LocalFolder {
+                session
+                    .set_query("/tmp/tools".into())
+                    .expect("set absolute path");
+                pool.run_until(session.resolve_io(true));
+                assert_eq!(server.calls("filesystem.browse").len(), 1);
+            }
+        }
     }
 
     #[test]
