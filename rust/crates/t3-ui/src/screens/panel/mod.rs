@@ -14,6 +14,7 @@ pub mod review_comments;
 // End of declarations.
 
 mod automations;
+pub mod side_chat;
 
 use std::{collections::BTreeMap, rc::Rc};
 
@@ -440,14 +441,10 @@ impl PanelHost {
     }
 
     fn close_from_tabs(self, thread: &ThreadKey, action: Action, registry: PanelRegistry) {
-        let Some(close_browser) = registry
+        let close_browser = registry
             .registration(SurfaceKind::Browser)
-            .and_then(|row| row.browser_close.clone())
-        else {
-            self.apply(thread, action);
-            return;
-        };
-
+            .and_then(|r| r.browser_close.clone());
+        let close_side = use_context::<side_chat::ReleaseUnused>();
         let (scope, before) = self.state.with_untracked(|store| {
             let scope = store.host_ref(thread).clone();
             let before = store.by_thread.get(&scope).cloned().unwrap_or_default();
@@ -459,23 +456,26 @@ impl PanelHost {
             before
                 .surfaces
                 .iter()
-                .filter_map(|surface| {
-                    let SurfaceContent::Preview {
-                        resource_id: Some(tab),
-                    } = &surface.content
-                    else {
-                        return None;
-                    };
-                    let present = after
-                        .is_some_and(|panel| panel.surfaces.iter().any(|s| s.id == surface.id));
-                    (!present && !tab.is_empty())
-                        .then_some((tab, before.active_surface_id.as_ref() == Some(&surface.id)))
-                })
+                .filter(|s| !after.is_some_and(|panel| panel.surfaces.iter().any(|r| r.id == s.id)))
                 .collect::<Vec<_>>()
         });
-        removed.sort_by_key(|(_, active)| *active);
-        for (tab, _) in removed {
-            close_browser(scope.clone(), tab.clone());
+        removed.sort_by_key(|s| before.active_surface_id.as_ref() == Some(&s.id));
+        for removed in removed {
+            match &removed.content {
+                SurfaceContent::Preview {
+                    resource_id: Some(tab),
+                } if !tab.is_empty() => {
+                    if let Some(close) = &close_browser {
+                        close(scope.clone(), tab.clone());
+                    }
+                }
+                SurfaceContent::SideChat { thread_id } => {
+                    if let Some(close) = &close_side {
+                        (close.0)(&scope, thread_id);
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1307,7 +1307,16 @@ fn right_panel_tab(
     let thread = stored(thread);
     let id = stored(surface.get_untracked().id);
     let active = computed(move || state.with(|p| p.active_surface_id.as_ref() == Some(&id.get())));
-    let title = move || surface.with(|surface| surface_title(surface, registry));
+    let side_title = match surface.get_untracked().content {
+        SurfaceContent::SideChat { thread_id } => use_context::<side_chat::SideChatTabTitle>()
+            .map(|read| (read.0)(thread.get(), thread_id)),
+        _ => None,
+    };
+    let title = move || {
+        side_title
+            .and_then(|name| name.get())
+            .unwrap_or_else(|| surface.with(|surface| surface_title(surface, registry)))
+    };
     let current = computed(move || Some(surface.get()));
     let visible = computed(move || {
         state.with(|p| p.is_open && p.active_surface_id.as_ref() == Some(&id.get()))

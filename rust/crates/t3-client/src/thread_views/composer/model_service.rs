@@ -544,6 +544,22 @@ impl<P: Platform + Clone + 'static> ComposerModelsSession<P> {
         views.insert(self.key.clone(), Rc::downgrade(&view));
         view
     }
+    pub(crate) fn seed_side_chat_model(
+        &self,
+        selection: &ModelSelection,
+    ) -> Result<(), ClientError> {
+        let drafts = self.runtime.composer_drafts();
+        let key = drafts.thread_draft_key(&self.key);
+        drafts.update(|document| {
+            self.state
+                .picks
+                .borrow_mut()
+                .set(document, &key, Some(selection), true, true);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     pub fn set_model_selection(
         &self,
         selection: ModelSelection,

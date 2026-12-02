@@ -259,7 +259,7 @@ fn served_methods_are_registered_and_the_rest_stay_unimplemented_with_or_without
 }
 
 #[tokio::test]
-async fn descriptor_contains_linked_refresh_capability_before_domains_start() {
+async fn descriptor_contains_thread_capabilities_before_domains_start() {
     let fixture = Fixture::new().await;
     assert_eq!(
         fixture
@@ -269,6 +269,10 @@ async fn descriptor_contains_linked_refresh_capability_before_domains_start() {
             .capabilities
             .linked_thread_refreshes,
         cfg!(feature = "pull-requests").then_some(true)
+    );
+    assert_eq!(
+        fixture.services.local.environment.capabilities.side_chats,
+        Some(true)
     );
     fixture.finish().await;
 }

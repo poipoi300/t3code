@@ -93,6 +93,7 @@ impl LocalServices {
             cfg!(feature = "pull-requests").then_some(true);
         environment.capabilities.database_storage =
             cfg!(all(feature = "host", feature = "orchestration")).then_some(true);
+        environment.capabilities.side_chats = cfg!(feature = "orchestration").then_some(true);
         environment.capabilities.usage_limit_sources = cfg!(feature = "providers").then_some(true);
         environment.capabilities.npm_release_lookup = cfg!(feature = "host").then_some(true);
         let settings =

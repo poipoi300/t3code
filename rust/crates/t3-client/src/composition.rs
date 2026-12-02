@@ -10,6 +10,7 @@ mod composer;
 mod composer_attachments;
 mod composer_updates;
 pub mod first_run;
+pub mod lineage;
 pub mod server_updates;
 mod settings;
 pub mod star_prompt;

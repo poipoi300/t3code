@@ -1,0 +1,935 @@
+use super::*;
+use crate::{
+    runtime::{Rt, host::Choice},
+    ui::toast::{Position, toast_provider},
+};
+use nsh_engine::{EngineConfig, Root};
+use nsh_testing::{Headless, WAIT};
+use serde_json::{Value as Json, json};
+use std::{cell::Cell, sync::Mutex};
+use t3_client::{
+    ClientStore,
+    composition::Spawner,
+    testing::{
+        CallKind,
+        environment::{FakeEnvironment, NOW, projection, shell},
+    },
+    types::EnvironmentId,
+};
+use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
+
+static FIXTURE: Mutex<()> = Mutex::new(());
+const CHILD_INPUT: &str = "label:Side chat message";
+const TITLES: &str = "orchestration.getThreadTitles";
+const WRITE: &str = "orchestration.dispatchCommand";
+const SOURCE: &str = "Compare the lineage tooltip against a title that the row truncates";
+const SIDE: &str = "Side chat question with a title that the side chat row truncates";
+const REMOTE: &str = "Parent task delegated from another machine that has a long description";
+const REMOTE_AGENT: &str = "Investigate a remote subagent issue across linked environments";
+const MACHINE: &str = "Remote VM with a long machine name in the office";
+
+fn key(environment: &str, thread: &str) -> ThreadKey {
+    ThreadKey {
+        environment: EnvironmentId(environment.into()),
+        thread: ThreadId(thread.into()),
+    }
+}
+fn sample(lines: &str) -> Json {
+    serde_json::from_str(lines.lines().next().expect("sample line")).expect("fixture")
+}
+fn agent(remote: bool) -> Json {
+    let mut a = json!({"id":"agent","threadId":"fork","runId":null,"parentNodeId":"parent","origin":"app_owned","createdBy":"agent","driver":"codex",
+        "providerInstanceId":"codex","providerThreadId":null,"childThreadId":"omitted-child","nativeTaskRef":null,"prompt":"Inspect the change","title":"Idle child",
+        "model":null,"status":"completed","result":null,"startedAt":null,"completedAt":NOW,"updatedAt":NOW});
+    if remote {
+        a["id"] = json!("remote-agent");
+        a["childThreadId"] = Json::Null;
+        a["title"] = json!(REMOTE_AGENT);
+        a["remoteChild"] = json!({"environmentId":"remote","threadId":"agent","label":MACHINE});
+    }
+    a
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PropEnum)]
+enum Scenario {
+    #[default]
+    Ready,
+    DeletedParent,
+    UnreadableParent,
+    DelayedParent,
+    OfflineMachine,
+    RejectFirstCommand,
+    LostSideMessage,
+    LoadedRemoteParent,
+    ReadOnly,
+    CollidingIds,
+    UncertainSlash,
+    ModifierEnter,
+    StaleSubscriptions,
+    RemovedRemoteParent,
+    PendingForks,
+    UncertainMessage,
+    DelayedRejection,
+    TabMetadata,
+}
+use Scenario::*;
+
+#[derive(Clone, PartialEq, Props)]
+struct FixtureProps {
+    case: Scenario,
+}
+#[component]
+fn LineageFixture(props: FixtureProps) -> impl IntoElement {
+    crate::theme::install(&Default::default());
+    crate::state::clock::start();
+    let owner = TaskOwner::here();
+    let spawn: Spawner = Rc::new(move |future| owner.spawn(future));
+    let local = FakeEnvironment::new("local", spawn.clone());
+    local.edit_config(|cfg| cfg["environment"]["capabilities"]["sideChats"] = json!(true));
+    let remote = FakeEnvironment::at_origin("remote", "https://remote.test", spawn.clone());
+    if props.case == LoadedRemoteParent {
+        remote.set_shell(shell(&[("parent", "Live remote title")]));
+    }
+    if props.case == PendingForks {
+        remote.set_shell(shell(&[("fork", "Remote fork")]));
+        remote.edit_config(|c| c["environment"]["capabilities"]["sideChats"] = json!(true));
+    }
+    if props.case == ReadOnly {
+        local.set_permissions(&["orchestration:read"]);
+    }
+    for env in [&local, &remote] {
+        env.register(TITLES, CallKind::Unary);
+    }
+    let origin = key("local", "fork");
+    let nav = Navigator::new(Route::Thread(origin.clone()));
+    provide_context(nav);
+    let linked = json!({"environmentId":"remote","threadId":"parent","title":REMOTE});
+    let mut rows = shell(&[
+        ("fork", "Fork"),
+        ("source", SOURCE),
+        ("side", SIDE),
+        ("parent", "Wrong machine"),
+        ("other", "Other"),
+    ]);
+    let fork =
+        json!({"rootThreadId":"source","parentThreadId":"source","relationshipToParent":"fork"});
+    let side = json!({"rootThreadId":"source","parentThreadId":"fork","relationshipToParent":"fork","sideChat":true});
+    if props.case == CollidingIds {
+        let mut peer_rows = shell(&[
+            ("fork", "Remote fork"),
+            ("side", "Remote child with the same ID"),
+        ]);
+        peer_rows["threads"][1]["lineage"] = side.clone();
+        remote.set_shell(peer_rows);
+        let mut peer_child = projection(
+            "side",
+            "Remote child with the same ID",
+            json!([]),
+            json!([]),
+        );
+        peer_child["thread"]["lineage"] = side.clone();
+        remote.set_thread("side", peer_child);
+    }
+    rows["threads"][0]["delegatedFrom"] = linked.clone();
+    rows["threads"][0]["lineage"] = fork.clone();
+    rows["threads"][2]["lineage"] = side.clone();
+    let mut archived = rows["threads"][1].clone();
+    archived["id"] = json!("archived");
+    archived["title"] = json!("Old archived title");
+    archived["archivedAt"] = json!(NOW);
+    archived["lineage"] =
+        json!({"rootThreadId":"fork","parentThreadId":"fork","relationshipToParent":"fork"});
+    rows["archivedThreads"] = json!([archived]);
+    local.set_shell(rows);
+    let mut detail = projection("fork", "Fork", json!([]), json!([]));
+    detail["thread"]["lineage"] = fork;
+    detail["thread"]["delegatedFrom"] = linked;
+    detail["subagents"] = json!([agent(false), agent(true)]);
+    let mut run = sample(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/samples/OrchestrationV2Run.jsonl"
+    )));
+    run["id"] = json!("outcome");
+    run["threadId"] = json!("fork");
+    run["ordinal"] = json!(1);
+    run["status"] = json!("completed");
+    detail["runs"] = json!([run]);
+    let mut session = sample(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/samples/OrchestrationV2ProviderSession.jsonl"
+    )));
+    session["id"] = json!("session");
+    session["status"] = json!("ready");
+    detail["providerSessions"] = json!([session]);
+    detail["contextTransfers"] = ["deleted", "unloaded", "archived"]
+        .map(|id| {
+            let mut value = sample(include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../fixtures/samples/OrchestrationV2ContextTransfer.jsonl"
+            )));
+            value["id"] = json!(id);
+            value["sourceThreadId"] = json!("fork");
+            value["targetThreadId"] = json!(id);
+            value
+        })
+        .into();
+    local.set_thread("fork", detail);
+    let mut child = projection("side", SIDE, json!([]), json!([]));
+    child["thread"]["lineage"] = side;
+    local.set_thread("side", child.clone());
+    let stream = Rc::new(std::cell::RefCell::new(None));
+    let output = stream.clone();
+    let wire = local.clone();
+    on_key("f10", move |_| {
+        *output.borrow_mut() = Some(wire.stream_updates("orchestration.subscribeThread"));
+    });
+    let seq = Cell::new(0);
+    on_key("f3", move |_| {
+        let sequence = seq.get() + 1;
+        seq.set(sequence);
+        let message = format!("Child streamed response {sequence}");
+        let answer = json!({"id":"assistant-item","type":"assistant_message","threadId":"side","runId":"run","nodeId":null,
+            "providerThreadId":"pt","providerTurnId":null,"nativeItemRef":null,"parentItemId":null,"ordinal":2,
+            "status":"completed","title":null,"startedAt":NOW,"completedAt":NOW,"updatedAt":NOW,
+            "messageId":"answer","text":message,"streaming":false});
+        let mut frame = child.clone();
+        frame["turnItems"] = json!([answer]);
+        frame["visibleTurnItems"] = json!([{"position":0,"visibility":"local","sourceThreadId":"side","sourceItemId":"assistant-item","item":answer}]);
+        if let Some(out) = stream.borrow().as_ref() {
+            let _ = out.unbounded_send(
+                json!({"kind":"snapshot","snapshotSequence":sequence,"projection":frame}),
+            );
+            let _ = out.unbounded_send(json!({"kind":"synchronized"}));
+        }
+    });
+    let socket = local.clone();
+    let held =
+        matches!(props.case, LostSideMessage | PendingForks).then(|| local.defer_reply(WRITE));
+    on_key("f9", move |_| {
+        let _ = &held;
+        socket.disconnect_sockets();
+    });
+    for _ in 0..4 {
+        local.reply(
+            TITLES,
+            Ok(json!({"unloaded":"Unloaded fork","archived":"Archived fork"})),
+        );
+    }
+    let delayed = if matches!(props.case, DelayedParent | RemovedRemoteParent) {
+        Some(remote.defer_reply(TITLES))
+    } else {
+        None
+    };
+    let delayed = Rc::new(std::cell::RefCell::new(delayed));
+    on_key("f8", move |_| {
+        if let Some(send) = delayed.borrow_mut().take() {
+            let _ = send.send(Ok(json!({"parent":"Parent"})));
+        }
+    });
+    let failure = json!({"_tag":"OrchestrationV2GetShellSnapshotError","message":"Failed to load orchestration V2 thread"});
+    match props.case {
+        DeletedParent | DelayedParent => remote.reply(TITLES, Ok(json!({}))),
+        UnreadableParent => remote.reply(TITLES, Err(failure)),
+        _ => remote.reply(TITLES, Ok(json!({"parent":"Parent"}))),
+    }
+    if props.case == UncertainMessage {
+        local.reply(WRITE, Ok(json!({"sequence":"invalid acknowledgement"})));
+    }
+    if props.case == DelayedRejection {
+        let reply = std::cell::RefCell::new(Some(local.defer_reply(WRITE)));
+        on_key("f5", move |_| {
+            let _=reply.borrow_mut().take().expect("pending message").send(Err(json!({"_tag":"OrchestrationV2DispatchCommandError","message":"refused","commandId":"cmd","commandType":"message.dispatch"})));
+        });
+    }
+    if props.case == UncertainSlash {
+        local.reply(WRITE, Ok(json!({"sequence":2})));
+        local.reply(WRITE, Ok(json!({"sequence":"lost acknowledgement"})));
+    }
+    if props.case == RejectFirstCommand {
+        local.reply(WRITE,Err(json!({"_tag":"OrchestrationV2DispatchCommandError","message":"rejected","commandId":"test","commandType":"test"})));
+    }
+    let store = ClientStore::default();
+    let client = ClientRuntime::new(
+        local.platform().with_environment(&remote),
+        store.clone(),
+        OrchestrationV2CreationSource::Web,
+        spawn,
+    );
+    provide_context(crate::runtime::services::settings::settings(&client));
+    provide_context(Rt::new(store, Rc::new(client.clone()), Choice::Client));
+    let host = PanelHost::new(Default::default(), |_| {});
+    provide_context(host);
+    let panel = host.panel(origin.clone());
+    if props.case == PendingForks {
+        on_key("f5", move |_| {
+            nav.open(Route::Thread(key("remote", "fork")))
+        });
+    }
+    on_key("f2", move |_| {
+        open(host, &key("local", "fork"), ThreadId("other".into()))
+    });
+    let registry = super::super::PanelRegistry::new(vec![registration(&client, host)]);
+    let registration = registry
+        .registration(SurfaceKind::SideChat)
+        .expect("side chat registration");
+    let renderer = use_context::<DetailsRelationships>().expect("details registration");
+    let setup = client.clone();
+    let pairing = local.pairing();
+    let peer = remote.pairing();
+    owner.spawn(async move {
+        if props.case != OfflineMachine {
+            setup.pair(peer).await.expect("remote session");
+        }
+        setup.pair(pairing).await.expect("local session");
+        if props.case == ModifierEnter {
+            setup
+                .settings()
+                .update_client(
+                    serde_json::from_value(json!({"sendShortcut":"mod-enter"}))
+                        .expect("settings patch"),
+                )
+                .await
+                .expect("send shortcut");
+        }
+        setup.open_thread(&key("local", "fork"));
+    });
+    let active = computed(move || nav.top() == Route::Thread(key("local", "fork")));
+    on_key("f7", move |_| nav.open(Route::Home));
+    on_key("f1", move |_| nav.open(Route::Thread(key("local", "fork"))));
+    let wire = local.clone();
+    let read = client.store().clone();
+    on_key("f4", move |_| {
+        let writes = wire.calls(WRITE);
+        let target = writes[0]["targetThreadId"].as_str().expect("fork target");
+        let env = key("local", "fork").environment;
+        let session = read.snapshot().environments[&env].session;
+        read.update_shell(&env, session, |state| {
+            let shell = Rc::make_mut(state.snapshot.as_mut().expect("shell"));
+            let mut new = shell.threads[2].clone();
+            new.id = ThreadId(target.to_owned());
+            shell.threads.push(new);
+            true
+        });
+    });
+    if props.case == StaleSubscriptions || props.case == RemovedRemoteParent {
+        let store = client.store().clone();
+        let count = Cell::new(false);
+        on_key("f5", move |_| {
+            let parent = key("local", "fork");
+            let session = store.snapshot().environments[&parent.environment].session;
+            if props.case == RemovedRemoteParent {
+                store.update_shell(&parent.environment, session, |s| {
+                    Rc::make_mut(s.snapshot.as_mut().expect("shell")).threads[0].delegated_from =
+                        None;
+                    true
+                });
+                store.update_thread(&parent, session, |s| {
+                    Rc::make_mut(s.projection.as_mut().expect("projection"))
+                        .thread
+                        .delegated_from = None;
+                    true
+                });
+            } else if count.replace(true) {
+                store.update_shell(&parent.environment, session, |s| {
+                    s.status = t3_client::types::SyncStatus::Cached;
+                    true
+                });
+            } else {
+                store.update_thread(&key("local", "side"), session, |s| {
+                    s.status = t3_client::types::SyncStatus::Cached;
+                    true
+                });
+            }
+        });
+    }
+    let new_chat = registration.open.clone();
+    let unavailable = registration.unavailable;
+    let history = signal(String::new());
+    let remote_read = remote.clone();
+    on_key("f6", move |_| {
+        let writes = local
+            .calls(WRITE)
+            .iter()
+            .map(|v| json!([v["type"], v["threadId"], v["text"]]))
+            .collect::<Vec<_>>();
+        if props.case == PendingForks {
+            history.set(format!(
+                "fork counts {} / {}",
+                writes.len(),
+                remote_read.calls(WRITE).len()
+            ));
+        } else if props.case == CollidingIds {
+            let peer = remote_read
+                .calls(WRITE)
+                .iter()
+                .map(|c| json!([c["threadId"], c["text"]]))
+                .collect::<Vec<_>>();
+            history.set(format!(
+                "local writes {} · remote writes {}",
+                json!(writes),
+                json!(peer)
+            ));
+        } else {
+            history.set(format!(
+                "writes {} · reads {}",
+                json!(writes),
+                json!(remote_read.calls(TITLES))
+            ));
+        }
+    });
+    let showing = computed(move || panel.get().active().cloned());
+    let visible = computed(move || showing.with(Option::is_some));
+    let context = SurfaceContext {
+        host,
+        thread: origin.clone(),
+        surface: showing,
+        visible,
+    };
+    let tabs = (props.case == TabMetadata).then(|| {
+        on_key("f5", move |_| nav.open(Route::NewThread));
+        super::super::right_panel_tabs(host, origin.clone(), registry, view())
+    });
+    let submitted = signal(String::new());
+    let slash = (props.case == UncertainSlash).then(|| {
+        control(
+            t("Send message"),
+            Icon::Send,
+            || false,
+            move || {
+                let result = crate::screens::composer::send::send_message(
+                    &client,
+                    &key("local", "fork"),
+                    "/btw one question".into(),
+                    t3_client::operations::ComposerDispatchMode::Auto,
+                    Default::default(),
+                );
+                owner.spawn(async move {
+                    submitted.set(format!(
+                        "Composer consumed command {}",
+                        result.await.is_ok()
+                    ));
+                });
+            },
+        )
+    });
+    let peer_view = if props.case == CollidingIds {
+        let peer_key = key("remote", "fork");
+        let peer_panel = host.panel(peer_key.clone());
+        let peer_surface = computed(move || peer_panel.get().active().cloned());
+        let peer_visible = computed(move || {
+            nav.top() == Route::Thread(key("remote", "fork")) && peer_surface.with(Option::is_some)
+        });
+        let peer_context = SurfaceContext {
+            host,
+            thread: peer_key.clone(),
+            surface: peer_surface,
+            visible: peer_visible,
+        };
+        let render = registration.render.clone();
+        on_key("f5", move |_| {
+            nav.open(Route::Thread(peer_key.clone()));
+            open(host, &peer_key, ThreadId("side".into()));
+        });
+        Some(when(
+            move || peer_visible.get(),
+            move || {
+                view()
+                    .w_full()
+                    .h(px(420.0))
+                    .child(render(peer_context.clone()))
+            },
+        ))
+    } else {
+        None
+    };
+    toast_provider(
+        view()
+            .w_full()
+            .h_full()
+            .child(text(move || {
+                SharedString::from(nav.top().thread().map_or_else(
+                    || "home".to_owned(),
+                    |k| format!("{}/{}", k.environment.0, k.thread.0),
+                ))
+            }))
+            .child(tabs)
+            .child(text(move || {
+                unavailable
+                    .get()
+                    .map(|reason| reason.resolve().to_string())
+                    .unwrap_or_default()
+            }))
+            .child(text(move || history.get()))
+            .child(text(move || submitted.get()))
+            .child(slash)
+            .child(peer_view)
+            .child(control(
+                t("Side chat"),
+                Icon::MessagesSquare,
+                move || unavailable.get().is_some(),
+                move || {
+                    if let Some(key) = nav.top().thread() {
+                        new_chat(key.clone());
+                    }
+                },
+            ))
+            .child((renderer.0)(
+                origin,
+                Prop::bind(move || active.get()),
+                true.into(),
+                true.into(),
+                signal(false),
+            ))
+            .child(when(
+                move || visible.get(),
+                move || {
+                    view()
+                        .h(px(480.0))
+                        .w_full()
+                        .child((registration.render)(context.clone()))
+                },
+            )),
+        Position::TopRight,
+    )
+}
+
+fn start(case: Scenario) -> Headless {
+    let mut app = Headless::start(EngineConfig {
+        viewport: size(px(900.0), px(1100.0)),
+        environment: nsh_core::platform::Environment {
+            os: nsh_core::platform::Os::Linux,
+            idiom: nsh_core::platform::Idiom::Desktop,
+            ..Default::default()
+        },
+        ui_sets: crate::registries(),
+        ..EngineConfig::new(Root::new::<LineageFixture>(move || FixtureProps { case }))
+    })
+    .expect("headless");
+    app.wait_for("text:Previous agents")
+        .expect("live thread projection");
+    app
+}
+
+#[test]
+fn remote_parent_uses_its_own_environment_and_handles_deleted_unreadable_and_late_replies() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    for (case, expected) in [
+        (Ready, "remote/parent"),
+        (DeletedParent, "The parent thread was deleted"),
+        (UnreadableParent, "Could not open the parent thread"),
+        (DelayedParent, "home"),
+    ] {
+        let mut app = start(case);
+        app.press(&format!("role:button[{REMOTE}]"))
+            .expect("parent row");
+        if case == DelayedParent {
+            app.press_key("f7").expect("leave child");
+            app.press_key("f8").expect("release reply");
+        }
+        app.wait_for(expected).expect("lookup outcome");
+        app.press_key("f6").expect("inspect destination");
+        app.wait_for(r#"writes [] · reads [{"threadIds":["parent"]}]"#)
+            .expect("only remote read");
+        if case == DeletedParent || case == UnreadableParent {
+            assert!(app.screen().shows("local/fork"));
+        }
+        if case == DelayedParent {
+            assert!(!app.screen().shows("remote/parent"));
+            assert!(!app.screen().shows("The parent thread was deleted"));
+            app.press_key("f1").expect("return to child");
+            app.wait_for("text:Previous agents")
+                .expect("lineage remounted");
+            app.press(&format!("role:button[{REMOTE}]"))
+                .expect("new parent read");
+            app.wait_for("The parent thread was deleted")
+                .expect("fresh reply");
+            app.press_key("f6").expect("read count");
+            app.wait_for(
+                r#"writes [] · reads [{"threadIds":["parent"]},{"threadIds":["parent"]}]"#,
+            )
+            .expect("two distinct user actions");
+        }
+    }
+}
+
+#[test]
+fn missing_archived_and_deleted_forks_and_previous_agents_follow_the_web_rows() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(OfflineMachine);
+    app.wait_for("Archived fork")
+        .expect("current archived title");
+    assert!(app.screen().shows("Unloaded fork"));
+    assert!(!app.screen().shows("deleted"));
+    assert!(!app.screen().shows("Old archived title"));
+    assert!(!app.screen().shows("Idle child"));
+    assert!(!app.screen().shows(REMOTE_AGENT));
+    app.press("role:button[Previous agents]").expect("expand");
+    app.wait_for(REMOTE_AGENT).expect("remote agent");
+    app.hover(&format!("role:button[{REMOTE_AGENT}]"))
+        .expect("hover");
+    app.wait_for(&format!(
+        "{REMOTE_AGENT}\nRuns on {MACHINE}. Connect to it to open the thread there."
+    ))
+    .expect("unavailable child hint");
+    app.hover(&format!("role:button[{REMOTE}]"))
+        .expect("hover parent");
+    app.wait_for(&format!(
+        "{REMOTE}\nDelegated from a linked environment. Connect to it to open the parent thread."
+    ))
+    .expect("unavailable parent hint");
+    app.press("role:button[Idle child]")
+        .expect("open omitted child");
+    app.wait_for("local/omitted-child").expect("navigated");
+}
+
+#[test]
+fn lineage_and_side_chat_tooltips_keep_full_titles_and_open_the_child_in_its_parent() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(Ready);
+    for (title, hint) in [
+        (SOURCE, "Open parent thread in this chat"),
+        (SIDE, "Open side chat in this chat"),
+    ] {
+        app.hover(&format!("role:button[{title}]")).expect("hover");
+        app.wait_for(&format!("{title}\n{hint}"))
+            .expect("full title");
+    }
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("open side chat");
+    app.wait_for(CHILD_INPUT).expect("child projection mounted");
+    app.type_text(CHILD_INPUT, "just the child")
+        .expect("compose");
+    app.press_key("enter").expect("send");
+    app.press_key("f6").expect("inspect write");
+    app.wait_for(r#"writes [["message.dispatch","side","just the child"]] · reads []"#)
+        .expect("one send on child");
+    app.press("role:button[Close side chat]").expect("close");
+    app.wait_for_gone(CHILD_INPUT, WAIT).expect("child closed");
+    assert!(app.screen().shows("local/fork"));
+}
+
+#[test]
+fn rejected_merge_and_disconnect_can_be_retried_and_success_clears_the_error() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    for (action, error, expected) in [
+        (
+            "Merge back to source conversation",
+            "Could not merge back",
+            "local/source",
+        ),
+        (
+            "Disconnect agent session",
+            "Could not disconnect agent session",
+            "local/fork",
+        ),
+    ] {
+        let mut app = start(RejectFirstCommand);
+        let press = |app: &mut Headless| {
+            if action == "Disconnect agent session" {
+                app.press("role:button[More thread actions]").expect("menu");
+            }
+            app.press(&format!("text:{action}")).expect("command");
+        };
+        press(&mut app);
+        app.wait_for(error).expect("rejection");
+        assert!(app.screen().shows("local/fork"));
+        press(&mut app);
+        app.wait_for_gone(error, WAIT).expect("old failure gone");
+        app.wait_for(expected).expect("accepted route");
+    }
+}
+
+#[test]
+fn streamed_child_responses_leave_the_screen_with_the_parent() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(Ready);
+    app.press_key("f10").expect("script child stream");
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("open child");
+    app.press_key("f3").expect("first snapshot");
+    app.wait_for("Child streamed response 1")
+        .expect("child timeline");
+    app.press_key("f3").expect("next snapshot");
+    app.wait_for("Child streamed response 2")
+        .expect("live child timeline");
+    app.press_key("f7").expect("leave parent");
+    app.press_key("f3").expect("late snapshot");
+    app.wait_for("home").expect("new route");
+    for sequence in 1..=3 {
+        assert!(
+            !app.screen()
+                .shows(&format!("Child streamed response {sequence}"))
+        );
+    }
+}
+
+#[test]
+fn losing_the_side_chat_socket_after_a_send_reports_uncertain_delivery_once() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(LostSideMessage);
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("open child");
+    app.wait_for(CHILD_INPUT).expect("child loaded");
+    app.type_text(CHILD_INPUT, "unacknowledged")
+        .expect("compose");
+    app.press_key("enter").expect("send");
+    app.type_text(CHILD_INPUT, "second text entered while waiting")
+        .expect("new draft");
+    app.press_key("enter").expect("second enter");
+    app.press_key("f6").expect("inspect pending write");
+    let writes = r#"writes [["message.dispatch","side","unacknowledged"]] · reads []"#;
+    app.wait_for(writes).expect("one outstanding write");
+    app.press_key("f9").expect("lose connection");
+    app.wait_for("Connection lost. The change may not have applied.")
+        .expect("uncertain result");
+    app.press_key("f6").expect("inspect final writes");
+    assert!(app.screen().shows(writes));
+}
+
+#[test]
+fn open_a_new_side_chat_waits_for_the_fork_then_close_releases_it() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(Ready);
+    app.press("role:button[Side chat]").expect("open");
+    app.press_key("f6").expect("read request");
+    app.wait_for(r#"writes [["thread.fork",null,null]] · reads []"#)
+        .expect("one fork");
+    app.press_key("f4").expect("publish new child");
+    app.wait_for(CHILD_INPUT).expect("child arrived");
+    app.press("role:button[Close side chat]")
+        .expect("close unused child");
+    app.wait_for_gone(CHILD_INPUT, WAIT).expect("pane closed");
+    app.press_key("f6").expect("read cleanup");
+    let log = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("writes "))
+        .expect("command log");
+    assert!(log.contains("thread.delete"), "{log}");
+    assert!(app.screen().shows("local/fork"));
+}
+
+#[test]
+fn a_persisted_tab_pointing_to_an_unrelated_thread_can_only_be_closed() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(Ready);
+    app.press_key("f2").expect("restore obsolete tab");
+    app.wait_for("This side chat was deleted.")
+        .expect("no child data");
+    app.wait_for_gone(CHILD_INPUT, WAIT)
+        .expect("no composer for this thread");
+    app.press("role:button[Close side chat]")
+        .expect("close stale tab");
+    app.wait_for_gone("This side chat was deleted.", WAIT)
+        .expect("unmounted");
+    app.press_key("f6").expect("inspect commands");
+    assert!(app.screen().shows("writes [] · reads []"));
+}
+
+#[test]
+fn a_loaded_remote_parent_uses_its_live_title_and_still_checks_that_machine() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(LoadedRemoteParent);
+    app.wait_for("Live remote title")
+        .expect("remote shell title");
+    assert!(!app.screen().shows("Wrong machine"));
+    app.press("role:button[Live remote title]").expect("parent");
+    app.wait_for("remote/parent").expect("remote route");
+    app.press_key("f6").expect("inspect destination");
+    app.wait_for(r#"writes [] · reads [{"threadIds":["parent"]}]"#)
+        .expect("authoritative remote lookup");
+}
+
+#[test]
+fn read_only_connections_can_read_a_side_chat_and_cannot_start_or_change_it() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(ReadOnly);
+    let _ = app.press("role:button[Side chat]");
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("read child");
+    app.wait_for(CHILD_INPUT).expect("child timeline loaded");
+    let _ = app.press("role:button[Delete side chat]");
+    app.wait_for_gone(
+        "text:This permanently clears its conversation history.",
+        WAIT,
+    )
+    .expect("delete unavailable");
+    app.press("role:button[Close side chat]").expect("close");
+    app.press_key("f6").expect("inspect commands");
+    assert!(app.screen().shows("writes [] · reads []"));
+}
+
+#[test]
+fn identical_child_ids_on_two_environments_never_share_a_timeline_or_send() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(CollidingIds);
+    app.press_key("f10").expect("arm local stream");
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("local child");
+    app.press_key("f3").expect("local reply");
+    app.wait_for("Child streamed response 1")
+        .expect("local message");
+    app.press_key("f5")
+        .expect("select remote parent and its child");
+    app.wait_for("Remote child with the same ID")
+        .expect("remote subscription");
+    app.press_key("f3").expect("late local frame");
+    assert!(!app.screen().shows("Child streamed response 1"));
+    assert!(!app.screen().shows("Child streamed response 2"));
+    app.type_text(CHILD_INPUT, "remote only")
+        .expect("remote editor");
+    app.press_key("enter").expect("send");
+    app.press_key("f6").expect("inspect both destinations");
+    app.wait_for(r#"local writes [] · remote writes [["side","remote only"]]"#)
+        .expect("remote socket alone wrote");
+}
+
+#[test]
+fn an_uncertain_slash_command_is_consumed_once_and_its_warning_remains_visible() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(UncertainSlash);
+    app.press("role:button[Send message]")
+        .expect("submit slash command");
+    app.press_key("f4").expect("publish fork");
+    app.wait_for("Connection lost. The change may not have applied.")
+        .expect("uncertain acknowledgement");
+    app.wait_for("Composer consumed command true")
+        .expect("command cleared");
+    app.wait_for_gone(CHILD_INPUT, WAIT)
+        .expect("no tab for an unacknowledged initial turn");
+    app.press_key("f6").expect("inspect calls");
+    let log = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|s| s.starts_with("writes "))
+        .expect("server calls");
+    assert_eq!(log.matches("message.dispatch").count(), 1);
+    assert!(log.contains("one question"));
+    assert!(!log.contains("thread.delete"));
+}
+
+#[test]
+fn side_chat_honors_the_modifier_send_setting_and_keeps_newlines() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(ModifierEnter);
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("side chat");
+    app.wait_for(CHILD_INPUT).expect("composer");
+    app.type_text(CHILD_INPUT, "first line").expect("compose");
+    app.press_key("enter").expect("newline");
+    app.type_text(CHILD_INPUT, "next line").expect("continue");
+    app.press_key("f6").expect("inspect before submit");
+    assert!(app.screen().shows("writes [] · reads []"));
+    app.press_key("ctrl+enter").expect("configured submit");
+    app.press_key("f6").expect("inspect after submit");
+    app.wait_for(r#"writes [["message.dispatch","side","first line\nnext line"]] · reads []"#)
+        .expect("multiline message");
+}
+
+#[test]
+fn cached_streams_hide_the_child_timeline_and_parent_relationships() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(StaleSubscriptions);
+    app.press_key("f10").expect("arm stream");
+    app.press(&format!("role:button[{SIDE}]")).expect("child");
+    app.press_key("f3").expect("publish");
+    app.wait_for("Child streamed response 1")
+        .expect("live message");
+    app.press_key("f5").expect("child stream stale");
+    app.wait_for_gone("Child streamed response 1", WAIT)
+        .expect("cached message hidden");
+    app.wait_for_gone(CHILD_INPUT, WAIT)
+        .expect("cached child cannot submit");
+    app.press_key("f5").expect("parent shell stale");
+    app.wait_for_gone("text:Previous agents", WAIT)
+        .expect("cached relationship rows hidden");
+}
+
+#[test]
+fn a_parent_removed_while_its_lookup_is_in_flight_cannot_navigate() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(RemovedRemoteParent);
+    app.press(&format!("role:button[{REMOTE}]"))
+        .expect("start read");
+    app.press_key("f5").expect("remove relationship");
+    app.wait_for_gone(&format!("role:button[{REMOTE}]"), WAIT)
+        .expect("row gone");
+    app.press_key("f8").expect("release lookup");
+    app.wait_for("Connection or selection changed. Review and try again.")
+        .expect("stale relation refused");
+    assert!(app.screen().shows("local/fork"));
+}
+
+#[test]
+fn a_pending_fork_blocks_another_start_only_on_the_same_thread_and_session() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(PendingForks);
+    app.press("role:button[Side chat]").expect("first fork");
+    app.press("role:button[Side chat]").expect("second press");
+    app.wait_for("A side chat is already starting.")
+        .expect("duplicate refused");
+    app.press_key("f6").expect("check local writes");
+    app.wait_for("fork counts 1 / 0")
+        .expect("single local request");
+    app.press_key("f5").expect("select remote thread");
+    app.press("role:button[Side chat]").expect("start there");
+    app.press_key("f6").expect("check peer writes");
+    app.wait_for("fork counts 1 / 1")
+        .expect("independent peer request");
+}
+
+#[test]
+fn a_message_with_an_invalid_acknowledgement_is_not_restored_for_another_enter() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(UncertainMessage);
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("side chat");
+    app.wait_for(CHILD_INPUT).expect("composer");
+    app.type_text(CHILD_INPUT, "unconfirmed").expect("type");
+    app.press_key("enter").expect("send");
+    app.wait_for("Connection lost. The change may not have applied.")
+        .expect("unknown delivery");
+    app.press_key("enter").expect("no replay");
+    app.press_key("f6").expect("inspect");
+    app.wait_for(r#"writes [["message.dispatch","side","unconfirmed"]] · reads []"#)
+        .expect("single write");
+}
+
+#[test]
+fn a_definite_message_rejection_restores_the_submitted_text_only_if_the_editor_is_empty() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    for edited in [false, true] {
+        let mut app = start(DelayedRejection);
+        app.press(&format!("role:button[{SIDE}]"))
+            .expect("side chat");
+        app.wait_for(CHILD_INPUT).expect("composer");
+        app.type_text(CHILD_INPUT, "original").expect("compose");
+        app.press_key("enter").expect("send");
+        if edited {
+            app.type_text(CHILD_INPUT, "replacement")
+                .expect("edit while waiting");
+        }
+        app.press_key("f5").expect("definite refusal");
+        app.wait_for("Could not send the side chat message.")
+            .expect("feedback");
+        app.press_key("enter").expect("retry");
+        app.press_key("f6").expect("inspect");
+        let next = if edited { "replacement" } else { "original" };
+        app.wait_for(&format!(r#"writes [["message.dispatch","side","original"],["message.dispatch","side","{next}"]] · reads []"#)).expect("correct retry");
+    }
+}
+
+#[test]
+fn side_chat_tabs_use_the_bound_child_title_and_drafts_explain_when_forking_opens() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(TabMetadata);
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("open child");
+    app.wait_for(&format!("label:Close {SIDE}"))
+        .expect("named panel tab");
+    app.press_key("f5").expect("new draft");
+    app.wait_for("Side chats start after the first message.")
+        .expect("draft reason");
+}

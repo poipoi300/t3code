@@ -321,6 +321,7 @@ pub fn provide_client_services<P: Platform + Clone + 'static>(client: &ClientRun
         crate::screens::preview::device::registration(client, host),
         crate::screens::pull_requests::detail::registration(client),
         panel::file_viewer::files_panel_registration(host),
+        panel::side_chat::registration(client, host),
         panel::diff::diff_panel_registration(diff_runtime, host),
     ]));
     // TERM's drawer and header toggle: the workspace builds `terminal_registration` per thread.

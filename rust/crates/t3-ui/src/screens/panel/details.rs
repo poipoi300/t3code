@@ -205,6 +205,7 @@ struct Show {
     servers: bool,
     usage: bool,
     context: bool,
+    relationships: bool,
 }
 
 impl Show {
@@ -219,6 +220,7 @@ impl Show {
             || self.servers
             || self.usage
             || self.context
+            || self.relationships
     }
 }
 
@@ -375,6 +377,16 @@ pub(super) fn thread_details_panel_with_activity(
         });
         resolve_thread_details_density(f64::from(max_height.get().max(0.0)), full, compact)
     });
+    let relationships_visible = signal(false);
+    let relationships = use_context::<super::side_chat::DetailsRelationships>().map(|render| {
+        (render.0)(
+            key.clone(),
+            Prop::bind(move || active.get() && density.get() == DetailsDensity::Full),
+            Prop::bind(move || visible("lineage")),
+            Prop::bind(move || visible("sideChats")),
+            relationships_visible,
+        )
+    });
     let has_branch = version_control.branch.is_some();
     let has_git = version_control.git_actions.is_some();
     let located = computed(move || label.get().is_some() && context.get().is_some());
@@ -396,6 +408,7 @@ pub(super) fn thread_details_panel_with_activity(
                 && visible("servers")
                 && server_count.get() > 0,
             usage: visible("usage") && limits.with(Option::is_some),
+            relationships: relationships_visible.get(),
             context: visible("context") && context_window.with(Option::is_some),
         }
     });
@@ -562,6 +575,7 @@ pub(super) fn thread_details_panel_with_activity(
                 }),
             ))
         }))
+        .child(relationships)
         // Shown only when no section has content, so an emptied card can be refilled.
         .child(items_runtime.clone().map(|runtime| {
             when(

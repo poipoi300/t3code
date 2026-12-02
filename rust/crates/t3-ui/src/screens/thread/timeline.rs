@@ -186,7 +186,7 @@ impl TimelineServices {
 
 /// `useClientSettings`: the client's settings, followed while the timeline is mounted. The
 /// demo backend has none, so it shows the defaults.
-fn client_settings() -> Signal<Rc<ClientSettingsSchema>> {
+pub(crate) fn client_settings() -> Signal<Rc<ClientSettingsSchema>> {
     let service = use_context::<SettingsRuntime>().or_else(|| {
         rt().backend()
             .client()
@@ -291,6 +291,10 @@ fn rewind_inputs(key: ThreadKey, services: &TimelineServices) -> Memo<MessagesTi
 }
 
 pub fn timeline(key: ThreadKey) -> impl IntoElement {
+    thread_timeline(key, false)
+}
+
+pub(crate) fn thread_timeline(key: ThreadKey, embedded: bool) -> impl IntoElement {
     let runtime = rt();
     let mut services = TimelineServices::new(key.clone());
     let entries = runtime.store.timeline(key.clone());
@@ -392,7 +396,9 @@ pub fn timeline(key: ThreadKey) -> impl IntoElement {
     });
     if let Some(thread) = options.thread.as_mut() {
         let key = key.clone();
-        thread.header = Some(Rc::new(move || parent_thread_divider(key.clone())));
+        thread.header = Some(Rc::new(move || {
+            parent_thread_divider(key.clone(), embedded)
+        }));
     }
     let error = services.rewind.error;
     view()
@@ -567,8 +573,8 @@ fn projected_citation_role(
 
 /// MessagesTimeline.tsx `listHeaderLeadingContent` with a parent link: the TimelineSystemDivider
 /// "Context from" / "Subagent of" its parent, with "Open parent thread" where it can be opened.
-/// The link is the client's (`resolve_parent_thread_link`); the main timeline is not embedded.
-fn parent_thread_divider(key: ThreadKey) -> AnyElement {
+/// The link is the client's (`resolve_parent_thread_link`); the embedded timeline keeps the parent in place.
+fn parent_thread_divider(key: ThreadKey, embedded: bool) -> AnyElement {
     use crate::screens::thread::rows::events::timeline_system_divider;
     use crate::ui::icon::Icon;
     use t3_client::thread_views::parent_thread_link::resolve_parent_thread_link;
@@ -612,12 +618,13 @@ fn parent_thread_divider(key: ThreadKey) -> AnyElement {
             }
         };
         let environments = runtime.environments();
-        let link = resolve_parent_thread_link(&key.environment, &thread, false, title_of, |id| {
-            environments
-                .iter()
-                .find(|entry| &entry.id == id)
-                .map(|entry| entry.label.clone())
-        })?;
+        let link =
+            resolve_parent_thread_link(&key.environment, &thread, embedded, title_of, |id| {
+                environments
+                    .iter()
+                    .find(|entry| &entry.id == id)
+                    .map(|entry| entry.label.clone())
+            })?;
         let title = link.title.clone().unwrap_or_else(|| t("Parent thread"));
         let detail = match &link.environment_label {
             Some(environment) => tr(

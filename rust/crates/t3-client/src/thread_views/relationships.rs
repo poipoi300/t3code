@@ -52,7 +52,7 @@ fn status(shell: &OrchestrationV2ThreadShell) -> &'static str {
         OrchestrationV2ShellThreadStatus::RolledBack => "rolled_back",
     }
 }
-fn item_status(status: &OrchestrationV2TurnItemStatus) -> &'static str {
+pub(crate) fn item_status(status: &OrchestrationV2TurnItemStatus) -> &'static str {
     match status {
         OrchestrationV2TurnItemStatus::Idle => "idle",
         OrchestrationV2TurnItemStatus::Pending => "pending",
@@ -101,7 +101,7 @@ fn add_edge(graph: &mut Graph<'_>, mut edge: Edge) {
     }
 }
 pub fn derive_graph<'a>(
-    threads: &'a [OrchestrationV2ThreadShell],
+    threads: impl IntoIterator<Item = &'a OrchestrationV2ThreadShell>,
     projection: Option<&OrchestrationV2ThreadProjection>,
 ) -> Result<Graph<'a>, crate::ClientError> {
     let mut graph = Graph {

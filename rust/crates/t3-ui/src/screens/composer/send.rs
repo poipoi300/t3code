@@ -705,6 +705,24 @@ pub fn send_message<P: Platform + Clone + 'static>(
         Err(error) => return Box::pin(async move { Err(SendError::Rejected(error.to_string())) }),
         Ok(None) => {}
     }
+    if let Some(prompt) = t3_client::thread_views::composer::policy::side_chat_command(&text) {
+        if !options.attachments.is_empty() || options.context.is_some() {
+            return Box::pin(async {
+                Err(SendError::Rejected(t(
+                    "Side chats take text only. Remove the attachments and context, then send it again.",
+                )))
+            });
+        }
+        let Some(starter) = use_context::<crate::screens::panel::side_chat::SideChatStarter>()
+        else {
+            return Box::pin(async {
+                Err(SendError::Rejected(t(
+                    "Side chats are not ready yet. Try again in a moment.",
+                )))
+            });
+        };
+        return starter.submit_prompt(key.clone(), prompt.to_owned());
+    }
     // The default text-only path is the composition root's own method.
     if mode == ComposerDispatchMode::Auto && options_is_text_only(&options) {
         return client.send_message(key, text);
