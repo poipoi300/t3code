@@ -28,6 +28,43 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
         session["promotedTo"].is_null()
             && policy::session_key(session).is_some_and(|key| self.shell(&key).is_none())
     }
+    pub(crate) async fn move_unpromoted_project(
+        &self,
+        id: &str,
+        project: &ProjectKey,
+    ) -> Result<bool, ClientError> {
+        self.drafts.load().await?;
+        let target = self.project(project)?;
+        let logical = self.logical_project(&target);
+        let id = id.to_owned();
+        let document = self.drafts.document();
+        let unpromoted = document.borrow()["draftThreadsByThreadKey"][&id]
+            .as_object()
+            .is_some_and(|draft| draft.get("promotedTo").is_none_or(Value::is_null));
+        if !unpromoted {
+            return Ok(false);
+        }
+        let reference = ScopedProjectRef {
+            environment_id: project.environment.clone(),
+            project_id: project.project.clone(),
+        };
+        let now = crate::time::iso_from_epoch_ms(self.platform.now_epoch_ms());
+        self.drafts.update(Box::new(move |doc| {
+            web_sessions::set_logical_project(
+                doc,
+                &logical,
+                &reference,
+                &id,
+                &json!({"environmentSelection":"manual","loadBalancedEnvironmentId":null}),
+                &now,
+                &BTreeSet::new(),
+            );
+            Ok(())
+        }))?;
+        self.drafts.flush().await?;
+        self.state.changed.invalidate();
+        Ok(true)
+    }
     /// The caller owns route cancellation by dropping this future when its route leaves.
     pub async fn open_project(
         &self,

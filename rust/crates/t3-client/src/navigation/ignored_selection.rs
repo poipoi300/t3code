@@ -11,7 +11,7 @@ use crate::{
         ignored_files::{self, COPIED_FILES_MAX_COUNT, COPYABLE_FILE_MAX_BYTES, FileSelection},
     },
 };
-use futures::{StreamExt, stream::LocalBoxStream};
+use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::LocalBoxStream};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 use t3_contracts::{
     project::{ProjectIgnoredFile, ProjectListIgnoredFilesResult},
@@ -70,6 +70,7 @@ pub struct IgnoredFilesSession<P: Platform + Clone + 'static> {
     project: ProjectKey,
     state: Rc<RefCell<State>>,
     changed: Resource<()>,
+    query_changed: Resource<()>,
 }
 impl<P: Platform + Clone + 'static> IgnoredFilesSession<P> {
     pub fn new(runtime: ClientRuntime<P>, platform: P, project: ProjectKey) -> Self {
@@ -86,6 +87,7 @@ impl<P: Platform + Clone + 'static> IgnoredFilesSession<P> {
                 generation: None,
             })),
             changed: Resource::new(ResourcePolicy::default(), Generation::default()),
+            query_changed: Resource::new(ResourcePolicy::default(), Generation::default()),
         }
     }
     pub fn set_query(&self, query: String) -> Result<(), ClientError> {
@@ -98,7 +100,7 @@ impl<P: Platform + Clone + 'static> IgnoredFilesSession<P> {
             })
             .collect();
         self.state.borrow_mut().query = query;
-        self.changed.invalidate();
+        self.query_changed.invalidate();
         Ok(())
     }
     fn target(
@@ -202,6 +204,16 @@ impl<P: Platform + Clone + 'static> IgnoredFilesSession<P> {
                 })
                 .collect(),
         })
+    }
+    pub fn base_loading(&self) -> bool {
+        let state = self.state.borrow();
+        let access = self
+            .runtime
+            .project_files()
+            .read_access(&self.project.environment);
+        (access.allowed || access.pending)
+            && !state.results.contains_key("")
+            && !state.errors.contains_key("")
     }
     pub fn selected(&self) -> Vec<ProjectIgnoredFile> {
         self.state.borrow().selection().files().to_vec()
@@ -315,53 +327,62 @@ impl<P: Platform + Clone + 'static> IgnoredFilesSession<P> {
         }
         Ok(())
     }
-    pub fn watch(&self) -> LocalBoxStream<'static, Rc<View>> {
-        let changes = futures::stream::select(
-            self.runtime.store().subscribe().map(|_| ()),
-            self.changed
-                .observe(self.platform.monotonic_ms())
-                .map(|_| ()),
-        )
-        .boxed_local();
+    fn refresh_job(&self) -> LocalBoxFuture<'static, Result<(), ClientError>> {
         let this = self.clone();
+        async move { this.refresh().await }.boxed_local()
+    }
+
+    pub fn watch(&self) -> LocalBoxStream<'static, Rc<View>> {
+        use crate::store::Scope;
+
+        let mut store = self
+            .runtime
+            .store()
+            .subscribe_environment(&self.project.environment);
+        let mut queries = self.query_changed.observe(self.platform.monotonic_ms());
+        let mut selection = self.changed.observe(self.platform.monotonic_ms());
+        let _ = store.next().now_or_never();
+        let _ = queries.next().now_or_never();
+        let _ = selection.next().now_or_never();
+        let inputs = futures::stream::select(
+            store.filter_map(|change| async move {
+                change
+                    .scopes
+                    .iter()
+                    .any(|scope| !matches!(scope, Scope::Thread(_)))
+                    .then_some(true)
+            }),
+            queries.map(|_| true),
+        );
+        let choices = selection.map(|_| false);
+        let changes = futures::stream::select(inputs, choices).boxed_local();
+        let this = self.clone();
+        let first = Some(this.snapshot());
+        let pending = this.refresh_job();
         futures::stream::unfold(
-            (this, changes, 0u8),
-            |(this, mut changes, phase)| async move {
-                if phase == 0 {
-                    let view = this.snapshot();
-                    return Some((view, (this, changes, 1)));
+            (this, changes, pending, first),
+            |(this, mut changes, mut pending, first)| async move {
+                if let Some(first) = first {
+                    return Some((first, (this, changes, pending, None)));
                 }
-                if phase == 2 {
-                    changes.next().await?;
-                }
-                loop {
-                    let outcome = {
-                        let refresh = this.refresh();
-                        futures::pin_mut!(refresh);
-                        match futures::future::select(refresh, changes.next()).await {
-                            futures::future::Either::Left((result, _)) => Some(Some(result)),
-                            futures::future::Either::Right((Some(_), _)) => Some(None),
-                            futures::future::Either::Right((None, _)) => None,
+                match futures::future::select(changes.next(), &mut pending).await {
+                    futures::future::Either::Left((Some(true), _)) => pending = this.refresh_job(),
+                    futures::future::Either::Left((Some(false), _)) => {}
+                    futures::future::Either::Left((None, _)) => return None,
+                    futures::future::Either::Right((result, _)) => {
+                        if let Err(error) = result
+                            && !matches!(error, ClientError::Cancelled)
+                        {
+                            let key = this.query_key();
+                            this.state
+                                .borrow_mut()
+                                .errors
+                                .insert(key, error.to_string());
                         }
-                    };
-                    match outcome {
-                        Some(Some(result)) => {
-                            if let Err(error) = result
-                                && !matches!(error, ClientError::Cancelled)
-                            {
-                                let key = this.query_key();
-                                this.state
-                                    .borrow_mut()
-                                    .errors
-                                    .insert(key, error.to_string());
-                            }
-                            let view = this.snapshot();
-                            return Some((view, (this, changes, 2)));
-                        }
-                        Some(None) => {}
-                        None => return None,
+                        pending = futures::future::pending().boxed_local();
                     }
                 }
+                Some((this.snapshot(), (this, changes, pending, None)))
             },
         )
         .boxed_local()

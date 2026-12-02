@@ -139,11 +139,7 @@ impl<P: Platform + Clone + 'static> GitPanel<P> {
                     .boxed_local(),
             );
         }
-        let clones = self.runtime.query::<WsSubscribeProjectClonesRpc>(
-            &target.environment,
-            t3_contracts::project_clone::ProjectCloneSubscribeInput {},
-            ResourcePolicy::default(),
-        );
+        let clones = self.runtime.project_clones(&target.environment);
         changes.push(
             clones
                 .resource()

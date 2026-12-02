@@ -4,6 +4,7 @@ pub use crate::view_logic::shell::navigation::{
     Direction, HistoryAvailability, RouteTarget, encode_component, route_target,
 };
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+pub mod add_project_to_machine;
 pub mod ignored_selection;
 pub mod link_targets;
 #[cfg(test)]
@@ -11,6 +12,7 @@ mod link_targets_tests;
 pub mod new_thread;
 mod normalize;
 pub mod palette_service;
+pub mod project_clone_notices;
 pub mod project_flow;
 pub mod prompt_links;
 pub mod pull_request_links;

@@ -1,13 +1,16 @@
 //! CommandPalette add-project flow and useNewProject composition.
 use crate::{
     ClientError,
-    composition::ClientRuntime,
+    composition::{ClientRuntime, project_clones::project_write_error},
     connection::Phase,
     navigation::new_thread::Destination,
     operations,
     platform::{Platform, PlatformError},
     rpc::{RpcCallError, RpcEndpoint, SessionEndpoint},
-    services::resources::{Resource, ResourcePolicy},
+    services::{
+        resources::{Resource, ResourcePolicy},
+        sessions::SessionBoundAction,
+    },
     types::{EnvironmentId, Generation, ProjectId, ThreadKey},
     workspace::{
         ProjectKey,
@@ -58,6 +61,7 @@ pub enum Step {
 pub enum Glyph {
     Environment,
     Folder,
+    ParentFolder,
     NewRepository,
     Repository,
     Settings,
@@ -151,6 +155,7 @@ struct State {
     notices: RefCell<Vec<Notice>>,
     discoveries: RefCell<BTreeMap<EnvironmentId, Option<Rc<SourceControlDiscoveryResult>>>>,
     active_project: RefCell<Option<ProjectKey>>,
+    selected_session: RefCell<Option<SessionBoundAction<EnvironmentId>>>,
     watchers: Cell<usize>,
     preset: Cell<bool>,
     generations: RefCell<BTreeMap<EnvironmentId, Generation>>,
@@ -172,6 +177,7 @@ impl Default for State {
             notices: RefCell::default(),
             discoveries: RefCell::default(),
             active_project: RefCell::default(),
+            selected_session: RefCell::default(),
             watchers: Cell::new(0),
             preset: Cell::new(false),
             generations: RefCell::default(),
@@ -220,6 +226,47 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
     pub fn set_active_project(&self, project: Option<ProjectKey>) {
         *self.state.active_project.borrow_mut() = project;
     }
+    pub fn set_route(&self, route: &crate::navigation::Route) {
+        let project = match route {
+            crate::navigation::Route::Draft(id) => self.runtime.draft_project_key(id),
+            route => route.thread().and_then(|key| {
+                let shell = self.runtime.store().shared_shell(&key.environment)?;
+                let project = shell
+                    .threads
+                    .iter()
+                    .find(|thread| thread.id == key.thread)?
+                    .project_id
+                    .clone();
+                Some(ProjectKey {
+                    environment: key.environment.clone(),
+                    project,
+                })
+            }),
+        };
+        self.set_active_project(project);
+    }
+
+    fn bind_environment(&self, environment: &EnvironmentId) -> Result<(), ClientError> {
+        let binding = self
+            .runtime
+            .bind_action(environment, environment.clone())
+            .map_err(|_| ClientError::SessionChanged)?;
+        self.state.selected_session.replace(Some(binding));
+        Ok(())
+    }
+
+    fn selected_endpoint(
+        &self,
+        environment: &EnvironmentId,
+    ) -> Result<SessionEndpoint, ClientError> {
+        self.state
+            .selected_session
+            .borrow()
+            .as_ref()
+            .ok_or(ClientError::SessionChanged)?
+            .endpoint(&self.runtime, Some(environment))
+    }
+
     pub fn start_new_project(&self) -> Result<(), ClientError> {
         if self.state.busy.get() {
             return Err(ClientError::Cancelled);
@@ -236,6 +283,7 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                         .is_some_and(|c| c.new_projects_root.is_some())
             })
             .ok_or(ClientError::Disconnected)?;
+        self.bind_environment(&environment.id)?;
         *self.state.draft.borrow_mut() = Draft {
             step: Step::NewProject,
             environment: Some(environment.id),
@@ -475,7 +523,17 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
         if self.state.busy.get() {
             return Err(ClientError::Cancelled);
         }
-        self.state.draft.borrow_mut().query = query;
+        let mut draft = self.state.draft.borrow_mut();
+        if query.is_empty() && draft.step == Step::LocalFolder && !draft.stack.is_empty() {
+            drop(draft);
+            return self.back();
+        }
+        draft.query = if matches!(draft.step, Step::LocalFolder | Step::CloneDestination) {
+            crate::services::settings::panels::resolve_pasted_path(&draft.query, &query)
+        } else {
+            query
+        };
+        drop(draft);
         self.state.errors.borrow_mut().take();
         self.changed();
         Ok(())
@@ -516,6 +574,7 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
         }
         if self.state.watchers.get() == 0 && !self.state.preset.replace(false) {
             *self.state.draft.borrow_mut() = Draft::default();
+            self.state.selected_session.borrow_mut().take();
             self.state.errors.borrow_mut().take();
             self.state.completed.set(None);
             self.changed();
@@ -564,7 +623,10 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
             && self.state.draft.borrow().stack.is_empty()
         {
             let environments = self.runtime.environments();
-            if environments.len() == 1 && environments[0].state.phase == Phase::Connected {
+            if environments.len() == 1
+                && environments[0].state.phase == Phase::Connected
+                && self.bind_environment(&environments[0].id).is_ok()
+            {
                 let mut draft = self.state.draft.borrow_mut();
                 draft.step = Step::Sources;
                 draft.environment = Some(environments[0].id.clone());
@@ -603,6 +665,7 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                     )
                 })
                 .collect::<Vec<_>>();
+            view.placeholder = Label::key("Search...");
             view.groups.push(Group {
                 label: Label::key("Environments"),
                 items,
@@ -616,15 +679,21 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                     false,
                 ));
             }
+            filter_choices(&mut view.groups, &draft.query);
             return view;
         }
         let Some(environment) = draft.environment.as_ref() else {
             return view;
         };
+        if self.selected_endpoint(environment).is_err() {
+            view.error = Some(ClientError::SessionChanged.to_string());
+        }
         let config = match self.config(environment) {
             Ok(config) => config,
             Err(error) => {
-                view.error = Some(error.to_string());
+                if view.error.is_none() {
+                    view.error = Some(error.to_string());
+                }
                 return view;
             }
         };
@@ -669,8 +738,8 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
             self.state.changed.invalidate();
         }
         if draft.step == Step::Sources {
-            view.placeholder = Label::key("Choose a source...");
-            let connected = self.endpoint(environment).is_ok();
+            view.placeholder = Label::key("Search...");
+            let connected = self.selected_endpoint(environment).is_ok();
             let mut items = vec![];
             if config.new_projects_root.is_some() {
                 items.push(Self::item(
@@ -738,15 +807,16 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                 label: Label::key("Sources"),
                 items,
             });
+            filter_choices(&mut view.groups, &draft.query);
             return view;
         }
         let busy = self.state.busy.get();
         view.can_submit =
-            !draft.query.trim().is_empty() && !busy && self.endpoint(environment).is_ok();
+            !draft.query.trim().is_empty() && !busy && self.selected_endpoint(environment).is_ok();
         match draft.step {
             Step::NewProject => {
-                view.placeholder = Label::key("Project name...");
-                view.submit_label = Label::key("Create project");
+                view.placeholder = Label::key("Project name");
+                view.submit_label = Label::key(if busy { "Creating" } else { "Create" });
                 view.submit_accessibility = view.submit_label.clone();
                 let root = config
                     .new_projects_root
@@ -770,15 +840,32 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                 });
             }
             Step::Repository => {
-                view.placeholder = Label::key("Repository...");
-                view.submit_label = Label::key("Continue");
-                view.submit_accessibility = view.submit_label.clone();
+                let label = if draft.source == "url" {
+                    "Continue"
+                } else {
+                    "Lookup"
+                };
+                view.placeholder = if draft.source == "url" {
+                    Label::key("Enter Git clone URL")
+                } else {
+                    let label = PROVIDERS
+                        .iter()
+                        .find(|(kind, _)| kind == &draft.source)
+                        .map_or(draft.source.as_str(), |(_, label)| *label);
+                    let path = match draft.source.as_str() {
+                        "gitlab" => "namespace/project",
+                        "azure-devops" => "organization/project/repository",
+                        _ => "owner/repository",
+                    };
+                    Label::Key(format!("Enter {label} repository ({path})"))
+                };
+                view.submit_label = Label::key(if busy { "Working" } else { label });
+                view.submit_accessibility = Label::Key(format!("{label} (Enter)"));
             }
             Step::LocalFolder | Step::CloneDestination => {
-                view.placeholder = Label::key("Folder path...");
-                if draft.step == Step::CloneDestination {
-                    view.submit_label = Label::key("Clone repository");
-                    view.submit_accessibility = view.submit_label.clone();
+                view.placeholder = Label::key("Enter path (e.g. ~/projects/my-app)");
+                let clone = draft.step == Step::CloneDestination;
+                if clone {
                     view.summary = Some(Summary::Repository {
                         title: draft.repository.clone().unwrap_or_default(),
                         url: draft.remote.clone().unwrap_or_default(),
@@ -791,6 +878,16 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                     if windows { "win32" } else { "linux" },
                     true,
                 );
+                let endpoint = self.selected_endpoint(environment);
+                let allowed = endpoint.as_ref().is_ok_and(|endpoint| {
+                    use t3_contracts::auth::AuthEnvironmentScope;
+                    endpoint.grants_scope(AuthEnvironmentScope::OrchestrationOperate) == Some(true)
+                        && (!clone
+                            || endpoint.grants_scope(AuthEnvironmentScope::SourceControlWrite)
+                                == Some(true))
+                });
+                view.can_submit &= browse.browsing && allowed;
+                let mut create_folder = false;
                 if browse.browsing
                     && let Ok(endpoint) = self.endpoint(environment)
                 {
@@ -829,7 +926,7 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                         }
                     }
                     if let Some(result) = self.state.browses.borrow().get(&key).cloned() {
-                        let entries = if draft.step == Step::CloneDestination {
+                        let (entries, exact) = if clone {
                             crate::view_logic::shell::palette::filter_pinned_browse(
                                 &result.entries,
                                 &browse.filter_query,
@@ -842,28 +939,39 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                                 ),
                                 !windows,
                             )
-                            .0
                         } else {
                             crate::services::filesystem::filter_browse_entries(
                                 &result.entries,
                                 &browse.filter_query,
                             )
-                            .0
                         };
+                        create_folder = !browse.filter_query.is_empty() && exact.is_none();
+                        let mut items = Vec::new();
+                        if browse.can_browse_up && browse.parent_path.is_some() {
+                            items.push(Self::item(
+                                "browse:up".into(),
+                                Label::key(".."),
+                                None,
+                                Glyph::ParentFolder,
+                                false,
+                            ));
+                        }
+                        items.extend(entries.into_iter().map(|entry| {
+                            Self::item(
+                                format!("folder:{}", entry.full_path.0),
+                                Label::Content(entry.name.0.clone()),
+                                None,
+                                Glyph::Folder,
+                                false,
+                            )
+                        }));
                         view.groups.push(Group {
-                            label: Label::key("Folders"),
-                            items: entries
-                                .into_iter()
-                                .map(|entry| {
-                                    Self::item(
-                                        format!("folder:{}", entry.full_path.0),
-                                        Label::Content(entry.name.0.clone()),
-                                        Some(Label::Content(entry.full_path.0.clone())),
-                                        Glyph::Folder,
-                                        false,
-                                    )
-                                })
-                                .collect(),
+                            label: Label::key(if clone {
+                                "Select where to clone"
+                            } else {
+                                "Directories"
+                            }),
+                            items,
                         });
                     } else if let Some(error) = self.state.browse_errors.borrow().get(&key) {
                         view.error = Some(error.clone());
@@ -871,11 +979,137 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                         view.loading_folders = true;
                     }
                 }
+                let label = match (clone, create_folder) {
+                    (true, true) => "Create & Clone",
+                    (true, false) => "Clone",
+                    (false, true) => "Create & Add",
+                    (false, false) => "Add",
+                };
+                view.submit_label = Label::key(if clone && busy { "Cloning" } else { label });
+                view.submit_accessibility = Label::Key(format!("{label} (Enter)"));
             }
             _ => {}
         }
         view
     }
+    pub fn complete_path(&self, highlighted: Option<String>) -> Result<(), ClientError> {
+        if self.state.busy.get() {
+            return Ok(());
+        }
+        let draft = self.state.draft.borrow().clone();
+        let Some(environment) = draft.environment.as_ref() else {
+            return Ok(());
+        };
+        let config = self.config(environment)?;
+        let windows = config.environment.platform.os
+            == t3_contracts::environment::ExecutionEnvironmentPlatformOs::Windows;
+        let browse = crate::services::filesystem::filesystem_browse_path(
+            &draft.query,
+            if windows { "win32" } else { "linux" },
+            true,
+        );
+        if !browse.browsing {
+            return Ok(());
+        }
+        if highlighted.as_deref() == Some("browse:up") {
+            return self.browse_up(&draft, &browse);
+        }
+        let result = self
+            .state
+            .browses
+            .borrow()
+            .get(&(environment.clone(), browse.directory_path.clone()))
+            .cloned();
+        let Some(result) = result else {
+            return Ok(());
+        };
+        let repo = draft
+            .repository
+            .as_deref()
+            .or(draft.remote.as_deref())
+            .unwrap_or_default();
+        let pinned = (draft.step == Step::CloneDestination)
+            .then(|| operations::get_clone_directory_name(repo));
+        let entries = if let Some(pinned) = &pinned {
+            crate::view_logic::shell::palette::filter_pinned_browse(
+                &result.entries,
+                &browse.filter_query,
+                pinned,
+                !windows,
+            )
+            .0
+        } else {
+            crate::services::filesystem::filter_browse_entries(
+                &result.entries,
+                &browse.filter_query,
+            )
+            .0
+        };
+        let exact = highlighted
+            .as_deref()
+            .and_then(|id| id.strip_prefix("folder:"))
+            .and_then(|path| entries.iter().find(|entry| entry.full_path.0 == path));
+        let selection = exact.map(|entry| (entry.name.0.clone(), true)).or_else(|| {
+            let entries = entries
+                .iter()
+                .map(|entry| (**entry).clone())
+                .collect::<Vec<_>>();
+            crate::services::filesystem::browse_tab_completion(&entries, &browse.filter_query)
+        });
+        let Some((name, complete)) = selection else {
+            return Ok(());
+        };
+        if complete {
+            let path = entries
+                .iter()
+                .find(|entry| entry.name.0 == name)
+                .map(|entry| entry.full_path.0.clone())
+                .ok_or(ClientError::SessionChanged)?;
+            return self.select_folder_path(&draft, &path);
+        }
+        if pinned.is_none() {
+            self.set_query(format!("{}{name}", browse.directory_path))?;
+        }
+        Ok(())
+    }
+
+    fn browse_up(
+        &self,
+        draft: &Draft,
+        browse: &crate::services::filesystem::FilesystemBrowsePath,
+    ) -> Result<(), ClientError> {
+        let Some(parent) = &browse.parent_path else {
+            return Ok(());
+        };
+        self.select_folder_path(draft, parent)
+    }
+
+    fn select_folder_path(&self, draft: &Draft, path: &str) -> Result<(), ClientError> {
+        let path = if draft.step == Step::CloneDestination {
+            let config = self.config(
+                draft
+                    .environment
+                    .as_ref()
+                    .ok_or(ClientError::SessionChanged)?,
+            )?;
+            operations::get_clone_destination_for_picked_folder(
+                path,
+                &operations::get_clone_directory_name(
+                    draft
+                        .repository
+                        .as_deref()
+                        .or(draft.remote.as_deref())
+                        .unwrap_or_default(),
+                ),
+                config.environment.platform.os
+                    != t3_contracts::environment::ExecutionEnvironmentPlatformOs::Windows,
+            )
+        } else {
+            paths::ensure_browse_directory_path(path)
+        };
+        self.set_query(path)
+    }
+
     pub async fn select_item(&self, id: &str) -> Result<Option<Destination>, ClientError> {
         let view = self.resolve_io(false).await;
         if self.state.busy.get()
@@ -899,7 +1133,9 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
             return Ok(None);
         }
         if let Some(environment) = id.strip_prefix("environment:") {
-            self.state.draft.borrow_mut().environment = Some(EnvironmentId(environment.into()));
+            let environment = EnvironmentId(environment.into());
+            self.bind_environment(&environment)?;
+            self.state.draft.borrow_mut().environment = Some(environment);
             self.push(Step::Sources, String::new());
         } else if id == "new" {
             self.push(Step::NewProject, String::new());
@@ -924,27 +1160,27 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
         } else if let Some(source) = id.strip_prefix("source:") {
             self.state.draft.borrow_mut().source = source.into();
             self.push(Step::Repository, String::new());
+        } else if id == "browse:up" {
+            let draft = self.state.draft.borrow().clone();
+            let config = self.config(
+                draft
+                    .environment
+                    .as_ref()
+                    .ok_or(ClientError::SessionChanged)?,
+            )?;
+            let platform = if config.environment.platform.os
+                == t3_contracts::environment::ExecutionEnvironmentPlatformOs::Windows
+            {
+                "win32"
+            } else {
+                "linux"
+            };
+            let browse =
+                crate::services::filesystem::filesystem_browse_path(&draft.query, platform, true);
+            self.browse_up(&draft, &browse)?;
         } else if let Some(path) = id.strip_prefix("folder:") {
             let draft = self.state.draft.borrow().clone();
-            let path = if draft.step == Step::CloneDestination {
-                let config =
-                    self.config(draft.environment.as_ref().ok_or(ClientError::Cancelled)?)?;
-                operations::get_clone_destination_for_picked_folder(
-                    path,
-                    &operations::get_clone_directory_name(
-                        draft
-                            .repository
-                            .as_deref()
-                            .or(draft.remote.as_deref())
-                            .unwrap_or_default(),
-                    ),
-                    config.environment.platform.os
-                        != t3_contracts::environment::ExecutionEnvironmentPlatformOs::Windows,
-                )
-            } else {
-                paths::ensure_browse_directory_path(path)
-            };
-            self.set_query(path)?;
+            self.select_folder_path(&draft, path)?;
         }
         Ok(None)
     }
@@ -970,7 +1206,7 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
     async fn submit_inner(&self, flow: u64) -> Result<Option<Destination>, ClientError> {
         let draft = self.state.draft.borrow().clone();
         let environment = draft.environment.clone().ok_or(ClientError::Cancelled)?;
-        let endpoint = self.endpoint(&environment)?;
+        let endpoint = self.selected_endpoint(&environment)?;
         match draft.step {
             Step::Repository => {
                 if let Some(message) = operations::github_incomplete_owner_repository_message(
@@ -1003,6 +1239,7 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                         Some(repository.name_with_owner.0),
                     )
                 };
+                self.selected_endpoint(&environment)?;
                 let ghq = config.settings.ghq_clone_layout;
                 let base = paths::ensure_browse_directory_path(
                     config.settings.add_project_base_directory.0.trim(),
@@ -1020,13 +1257,16 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                     let mut state = self.state.draft.borrow_mut();
                     state.remote = Some(remote);
                     state.repository = name.or(Some(draft.query));
+                    state.step = Step::CloneDestination;
+                    state.query = destination;
                 }
-                self.push(Step::CloneDestination, destination);
+                self.changed();
                 Ok(None)
             }
             Step::LocalFolder => {
                 let path = self.path(&environment, &draft.query)?;
                 let lookup_path = self.lookup_path(&environment, &path).await;
+                let endpoint = self.selected_endpoint(&environment)?;
                 if let Some(existing) = operations::find_existing_add_project(
                     &self.all_projects(),
                     &environment,
@@ -1044,10 +1284,15 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                     id.clone(),
                     path,
                 );
+                if !endpoint.available::<WsProjectsMutateRpc>(&command) {
+                    return Err(ClientError::PermissionDenied {
+                        method: "projects.mutate".into(),
+                    });
+                }
                 self.projects
                     .mutate(environment.clone(), &endpoint, command)
                     .await
-                    .map_err(RpcCallError::into_client_error)?;
+                    .map_err(project_write_error)?;
                 let key = ProjectKey {
                     environment,
                     project: id,
@@ -1070,7 +1315,7 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                         serde_json::from_value(json!({"name":draft.query.trim()}))?,
                     )
                     .await
-                    .map_err(RpcCallError::into_client_error)?;
+                    .map_err(project_write_error)?;
                 let value = serde_json::to_value(&result)?;
                 let warning = value["commitError"].as_str();
                 self.state.notices.borrow_mut().push(Notice {
@@ -1155,7 +1400,7 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                     .source_control
                     .start_project_clone(environment.clone(), &endpoint, input)
                     .await
-                    .map_err(RpcCallError::into_client_error)?;
+                    .map_err(project_write_error)?;
                 self.state.completed.set(Some(flow));
                 let this = self.clone();
                 (self.spawn)(
@@ -1328,6 +1573,25 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
             return Err(ClientError::Cancelled);
         }
         Err(PlatformError::Unsupported("directory picker".into()).into())
+    }
+}
+
+fn filter_choices(groups: &mut [Group], query: &str) {
+    fn text(label: &Label) -> &str {
+        match label {
+            Label::Key(value) | Label::Content(value) => value,
+        }
+    }
+    let query = query.to_lowercase();
+    for group in groups {
+        group.items.retain(|item| {
+            let label = text(&item.title);
+            let description = item.description.as_ref().map_or("", text);
+            let searchable = format!("{label} {description}").to_lowercase();
+            query
+                .split_whitespace()
+                .all(|word| searchable.contains(word))
+        });
     }
 }
 

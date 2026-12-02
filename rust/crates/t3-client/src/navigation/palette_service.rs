@@ -494,7 +494,7 @@ impl<P: Platform + Clone + 'static> PaletteService<P> {
                 })
             })
             .collect::<Vec<_>>();
-        let projects = palette::project_items(
+        let mut projects = palette::project_items(
             &representatives,
             "project",
             |p| {
@@ -509,6 +509,13 @@ impl<P: Platform + Clone + 'static> PaletteService<P> {
             },
             |p| vec![p.environment.0.clone()],
         );
+        for item in &mut projects {
+            item.pinned = item
+                .project
+                .as_ref()
+                .and_then(|key| self.pin_target_for_project(key))
+                .map(|target| target.pinned);
+        }
         let names = physical
             .iter()
             .map(|p| (p.key(), p.project.title.0.clone()))

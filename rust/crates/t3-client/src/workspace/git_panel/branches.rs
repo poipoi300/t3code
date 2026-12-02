@@ -120,11 +120,7 @@ impl Drop for PendingSelection {
 impl<P: Platform + Clone + 'static> GitPanel<P> {
     pub fn branch_selector(&self, key: &ThreadKey) -> BranchSelectorLease<P> {
         let (trigger, receiver) = mpsc::unbounded();
-        let clones = self.runtime.query::<WsSubscribeProjectClonesRpc>(
-            &key.environment,
-            t3_contracts::project_clone::ProjectCloneSubscribeInput {},
-            ResourcePolicy::default(),
-        );
+        let clones = self.runtime.project_clones(&key.environment);
         let core = Rc::new(Core {
             view: Resource::new(ResourcePolicy::default(), Generation::default()),
             optimistic: RefCell::new(None),
