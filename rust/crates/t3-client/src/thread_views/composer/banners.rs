@@ -1925,4 +1925,217 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn thread_reset_credit_choices_matches_ts_oracle_on_4000_generated_cases() {
+        // Matches `tests/banner_reset_credits_oracle.ts` bit-for-bit using xorshift32.
+        struct Rng(u32);
+        impl Rng {
+            fn next_u32(&mut self) -> u32 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                self.0 = x;
+                x
+            }
+            fn chance(&mut self, num: u32, den: u32) -> bool {
+                (self.next_u32() % den) < num
+            }
+            fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+                &items[(self.next_u32() as usize) % items.len()]
+            }
+        }
+
+        const TS: &[&str] = &[
+            "2026-06-20T00:00:00Z",
+            "2026-06-20T01:00:00Z",
+            "2026-06-20T02:00:00Z",
+        ];
+        const TS_ALT: &[&str] = &[
+            "2026-06-20T00:00:00.000Z",
+            "2026-06-20T02:00:00+01:00",
+            "2026-06-20T03:00:00.500+01:00",
+        ];
+        const EMAILS: &[Option<&str>] = &[
+            None,
+            Some("a@x.invalid"),
+            Some("A@X.invalid"),
+            Some("b@x.invalid"),
+        ];
+        const WS: &[Option<&str>] = &[None, None, Some("ws-1"), Some("ws-2")];
+        const COUNTS: &[u64] = &[0, 1, 1, 2];
+        const CREDIT_IDS: &[&str] = &["cr-1", "cr-2", "cr-3"];
+        const FPS: &[&str] = &["fp-1", "fp-2"];
+        const EXTRA_COUNTS: &[usize] = &[0, 0, 1, 2];
+        const SOURCE_COUNTS: &[usize] = &[0, 1, 1, 2];
+        const ACCOUNT_COUNTS: &[usize] = &[0, 1, 2, 3];
+
+        let stamp = |rng: &mut Rng| -> &'static str {
+            let idx = (rng.next_u32() as usize) % TS.len();
+            if rng.chance(1, 5) {
+                TS_ALT[idx]
+            } else {
+                TS[idx]
+            }
+        };
+        let win =
+            json!([{"id": "five_hour", "kind": "session", "label": "Session", "usedPercent": 100}]);
+        let gen_limits = |rng: &mut Rng| -> serde_json::Value {
+            let checked_at = stamp(rng);
+            let windows = if rng.chance(9, 10) {
+                win.clone()
+            } else {
+                json!([])
+            };
+            let mut d = json!({"checkedAt": checked_at, "windows": windows});
+            if rng.chance(3, 4) {
+                let count = *rng.pick(COUNTS);
+                let mut c = json!({"availableCount": count});
+                if rng.chance(7, 10) {
+                    c["nextCreditId"] = json!(*rng.pick(CREDIT_IDS));
+                }
+                d["resetCredits"] = c;
+            }
+            if rng.chance(2, 5) {
+                d["credentialFingerprint"] = json!(*rng.pick(FPS));
+            }
+            let u = rng.next_u32() % 100;
+            if u < 12 {
+                d["unavailable"] = json!({"reason": "probeFailed"});
+            } else if u < 20 {
+                d["unavailable"] = json!({"reason": "unsupported"});
+            }
+            d
+        };
+        let gen_provider = |rng: &mut Rng, iid: &str, first: bool| -> serde_json::Value {
+            let enabled = if first {
+                rng.chance(9, 10)
+            } else {
+                rng.chance(85, 100)
+            };
+            let mut auth = json!({"status": "authenticated"});
+            if let Some(email) = *rng.pick(EMAILS) {
+                auth["email"] = json!(email);
+            }
+            if let Some(ws) = *rng.pick(WS) {
+                auth["workspaceId"] = json!(ws);
+            }
+            let driver = if first || rng.chance(9, 10) {
+                "codex"
+            } else {
+                "claudeAgent"
+            };
+            let installed = rng.chance(93, 100);
+            let mut p = json!({
+                "instanceId": iid,
+                "driver": driver,
+                "displayName": iid,
+                "enabled": enabled,
+                "installed": installed,
+                "version": "1.0.0",
+                "status": if enabled { "ready" } else { "disabled" },
+                "auth": auth,
+                "checkedAt": TS[0],
+                "models": [],
+                "skills": [],
+                "slashCommands": [],
+            });
+            if rng.chance(1, 10) {
+                p["availability"] = json!("unavailable");
+            }
+            if rng.chance(95, 100) {
+                p["usageLimits"] = gen_limits(rng);
+            }
+            p
+        };
+        let gen_account = |rng: &mut Rng, aid: String| -> serde_json::Value {
+            let driver = if rng.chance(9, 10) {
+                "codex"
+            } else {
+                "claudeAgent"
+            };
+            let limits = gen_limits(rng);
+            let mut a = json!({"id": aid, "driver": driver, "usageLimits": limits});
+            if let Some(email) = *rng.pick(EMAILS) {
+                a["email"] = json!(email);
+            }
+            if let Some(ws) = *rng.pick(WS) {
+                a["workspaceId"] = json!(ws);
+            }
+            a
+        };
+
+        let expected: Vec<&str> = include_str!("banner_reset_credits_oracle.txt")
+            .lines()
+            .collect();
+        assert_eq!(expected.len(), 4000, "oracle must contain 4,000 TS cases");
+
+        let pool = LocalPool::new();
+        let spawner = pool.spawner();
+        let spawn: Spawner = Rc::new(move |task| spawner.spawn_local(task).expect("test task"));
+        let server = FakeEnvironment::new("env-a", spawn);
+        let mut base = serde_json::Value::Null;
+        server.edit_config(|c| {
+            base = c.clone();
+        });
+        let env = EnvironmentId("env-a".into());
+        let now_ms = crate::time::epoch_ms("2026-06-20T03:00:00Z").unwrap();
+        let target_id = t3_contracts::provider_instance::ProviderInstanceId("codex-a".into());
+
+        let mut rng = Rng(0x517c_c1b7);
+        let mut mismatches = Vec::new();
+        for (idx, expected_offer) in expected.iter().enumerate() {
+            let mut providers = vec![gen_provider(&mut rng, "codex-a", true)];
+            let extra = *rng.pick(EXTRA_COUNTS);
+            for e in 0..extra {
+                providers.push(gen_provider(
+                    &mut rng,
+                    if e == 0 { "codex-b" } else { "codex-c" },
+                    false,
+                ));
+            }
+            let num_sources = *rng.pick(SOURCE_COUNTS);
+            let mut sources = Vec::with_capacity(num_sources);
+            for s in 0..num_sources {
+                let num_accounts = *rng.pick(ACCOUNT_COUNTS);
+                let mut accounts = Vec::with_capacity(num_accounts);
+                for k in 0..num_accounts {
+                    accounts.push(gen_account(&mut rng, format!("h{s}-{k}")));
+                }
+                sources.push(json!({
+                    "id": format!("hub{s}"),
+                    "kind": "cliproxy",
+                    "label": format!("Hub{s}"),
+                    "checkedAt": TS[0],
+                    "accounts": accounts,
+                }));
+            }
+            let mut cfg = base.clone();
+            cfg["providers"] = json!(providers);
+            cfg["usageLimitSources"] = json!(sources);
+            let config: t3_contracts::server::ServerConfig = serde_json::from_value(cfg).unwrap();
+            let choices = thread_reset_credit_choices(&config, &env, &target_id, now_ms);
+            let actual = match choices.first() {
+                None => "none".to_owned(),
+                Some(c) => match &c.input {
+                    ProviderConsumeResetCreditInput::UsageLimitSourceConsumeResetCreditInput(s) => {
+                        format!("hub:{}:{}", s.account_id.0, s.credit_id.0)
+                    }
+                    ProviderConsumeResetCreditInput::ProviderInstanceConsumeResetCreditInput(i) => {
+                        format!("instance:{}", i.instance_id.0)
+                    }
+                },
+            };
+            if actual != *expected_offer && mismatches.len() < 10 {
+                mismatches.push(format!("case {idx}: ts={expected_offer} rust={actual}"));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "TS/Rust banner parity mismatches (first {}): {}",
+            mismatches.len(),
+            mismatches.join("; ")
+        );
+    }
 }
