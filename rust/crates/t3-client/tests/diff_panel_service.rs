@@ -1903,13 +1903,26 @@ fn reopening_a_refused_tool_detail_starts_one_fresh_read() {
     });
     h.run(service.select_tool_call(&key(), target.clone()))
         .unwrap();
-    let (_, watch) = until(&mut h, watch, |s| s.view.error.is_some());
+    let (_, mut watch) = until(&mut h, watch, |s| s.view.error.is_some());
     assert_eq!(reads.get(), 1);
     h.run(service.select_tool_call(&key(), target)).unwrap();
-    let (_, _) = until(&mut h, watch, |s| {
-        s.view.error.is_none() && matches!(s.view.body, DiffBody::Empty { .. })
+    let (send, loaded) = oneshot::channel();
+    h.spawn(async move {
+        while let Some(snapshot) = watch.next().await {
+            if snapshot.view.error.is_none() && matches!(snapshot.view.body, DiffBody::Empty { .. })
+            {
+                send.send(()).unwrap();
+                break;
+            }
+        }
     });
-    assert_eq!(reads.get(), 2);
+    h.settle();
+    assert_eq!(
+        reads.get(),
+        2,
+        "reselecting a refused call starts one fresh read"
+    );
+    assert_eq!(loaded.now_or_never(), Some(Ok(())));
 }
 
 #[test]
