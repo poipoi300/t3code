@@ -33,6 +33,7 @@ const RETRY_DELAY_MS: u64 = 1_000;
 const FIRST_FRAME_TIMEOUT_MS: u64 = 15_000;
 const NO_VIDEO: &str = "No video received from the device. Reconnect to try again.";
 const STALLED: &str = "Device stream stopped receiving video. Reconnecting…";
+const DECODE_FAILED: &str = "Could not display the device stream. Reconnect to try again.";
 /// Between the end of one screenshot and the start of the next.
 const POLL_DELAY_MS: u64 = 250;
 const PRIME_TIMEOUT_MS: u64 = 2_000;
@@ -231,16 +232,67 @@ struct Core<P> {
     target: DeviceTarget,
     shared: RefCell<Shared>,
     notify: Notify,
+    decode_failure: DecodeFailure,
+}
+
+/// Signals [`DeviceStream::run`] that the renderer could not decode a presented frame.
+#[derive(Clone, Default)]
+pub struct DecodeFailure(Rc<RefCell<DecodeFailureState>>);
+
+#[derive(Default)]
+struct DecodeFailureState {
+    failed: bool,
+    waker: Option<std::task::Waker>,
+}
+
+impl DecodeFailure {
+    /// Marks the stream failed so [`DeviceStream::run`] closes its socket and stops polling.
+    pub fn fail(&self) {
+        let mut state = self.0.borrow_mut();
+        if !state.failed {
+            state.failed = true;
+            if let Some(waker) = state.waker.take() {
+                waker.wake();
+            }
+        }
+    }
+
+    fn is_failed(&self) -> bool {
+        self.0.borrow().failed
+    }
+
+    async fn wait(&self) {
+        futures::future::poll_fn(|cx| {
+            let mut state = self.0.borrow_mut();
+            if state.failed {
+                std::task::Poll::Ready(())
+            } else {
+                state.waker = Some(cx.waker().clone());
+                std::task::Poll::Pending
+            }
+        })
+        .await
+    }
 }
 
 pub struct DeviceStream<P: Platform + Clone + 'static> {
     platform: P,
     target: DeviceTarget,
+    decode_failure: DecodeFailure,
 }
 
 impl<P: Platform + Clone + 'static> DeviceStream<P> {
     pub fn new(platform: P, target: DeviceTarget) -> Self {
-        Self { platform, target }
+        Self {
+            platform,
+            target,
+            decode_failure: DecodeFailure::default(),
+        }
+    }
+
+    /// A handle the view calls if the platform image decoder rejects a frame.
+    pub fn decode_failure(&self) -> DecodeFailure {
+        self.decode_failure.clone()
     }
 
     /// Streams until the view goes away, the hub refuses the ticket, or a frame breaks the
@@ -269,6 +321,7 @@ impl<P: Platform + Clone + 'static> DeviceStream<P> {
                 pending_orientation: None,
             }),
             notify: Rc::new(on_state),
+            decode_failure: self.decode_failure,
         });
         core.emit();
         let video = core.clone().video_loop();
@@ -477,29 +530,49 @@ impl<P: Platform + Clone + 'static> Core<P> {
     ) -> StreamEnd {
         if self.target.video_only {
             // A read-only connection watches; the hub would refuse its input socket.
-            while inputs.next().await.is_some() {}
-            return StreamEnd::Stopped;
+            let wait_inputs = async { while inputs.next().await.is_some() {} };
+            return match select(Box::pin(wait_inputs), Box::pin(self.decode_failure.wait())).await {
+                Either::Left(_) => StreamEnd::Stopped,
+                Either::Right(_) => self.fail(DECODE_FAILED),
+            };
         }
         loop {
             if !self.running() {
                 return StreamEnd::Stopped;
             }
+            if self.decode_failure.is_failed() {
+                return self.fail(DECODE_FAILED);
+            }
             let token = self.shared.borrow_mut().session.replace_input();
             self.shared.borrow_mut().input_detail = None;
             self.emit();
-            if self.avcc() && !self.target.serve_sim_only && self.prime().await {
-                return StreamEnd::Unauthorized;
+            if self.avcc() && !self.target.serve_sim_only {
+                match select(Box::pin(self.prime()), Box::pin(self.decode_failure.wait())).await {
+                    Either::Left((true, _)) => return StreamEnd::Unauthorized,
+                    Either::Left((false, _)) => {}
+                    Either::Right(_) => return self.fail(DECODE_FAILED),
+                }
             }
             if !self.running() {
                 return StreamEnd::Stopped;
             }
-            let opened = self
-                .platform
-                .websocket(SocketRequest {
+            let opened = match select(
+                self.platform.websocket(SocketRequest {
                     url: self.target.input_url(true),
                     protocols: Vec::new(),
-                })
-                .await;
+                }),
+                Box::pin(self.decode_failure.wait()),
+            )
+            .await
+            {
+                Either::Left((opened, _)) => opened,
+                Either::Right(((), opening)) => {
+                    if let Some(Ok(mut socket)) = opening.now_or_never() {
+                        let _ = socket.close().await;
+                    }
+                    return self.fail(DECODE_FAILED);
+                }
+            };
             let (close, detail) = match opened {
                 Ok(mut socket) => {
                     drain(&mut inputs);
@@ -512,6 +585,10 @@ impl<P: Platform + Clone + 'static> Core<P> {
                         Pump::Ended => {
                             let _ = socket.close().await;
                             return StreamEnd::Stopped;
+                        }
+                        Pump::DecodeFailed => {
+                            let _ = socket.close().await;
+                            return self.fail(DECODE_FAILED);
                         }
                         Pump::Closed(close) => {
                             let detail = close.reason.clone();
@@ -571,8 +648,10 @@ impl<P: Platform + Clone + 'static> Core<P> {
             }
             // Inputs sent while the socket is down are dropped, as the browser's `send` does.
             let wait = Box::pin(self.platform.sleep(RETRY_DELAY_MS));
-            if wait_discarding(&mut inputs, wait).await {
-                return StreamEnd::Stopped;
+            match wait_discarding(&mut inputs, wait, &self.decode_failure).await {
+                WaitOutcome::Ready => {}
+                WaitOutcome::Stopped => return StreamEnd::Stopped,
+                WaitOutcome::DecodeFailed => return self.fail(DECODE_FAILED),
             }
         }
     }
@@ -610,19 +689,23 @@ impl<P: Platform + Clone + 'static> Core<P> {
                 Frame(Result<Option<Frame>, PlatformError>),
                 Input(Option<DeviceInput>),
                 DuoDeadline,
+                DecodeFailed,
             }
             let event = {
                 let receive = socket.receive();
-                futures::pin_mut!(receive, duo_wait);
+                let decode_failed = self.decode_failure.wait();
+                futures::pin_mut!(receive, duo_wait, decode_failed);
                 let next = inputs.next();
                 futures::pin_mut!(next);
-                match select(select(receive, next), duo_wait).await {
+                match select(select(receive, next), select(duo_wait, decode_failed)).await {
                     Either::Left((Either::Left((frame, _)), _)) => Event::Frame(frame),
                     Either::Left((Either::Right((input, _)), _)) => Event::Input(input),
-                    Either::Right(_) => Event::DuoDeadline,
+                    Either::Right((Either::Left((_, _)), _)) => Event::DuoDeadline,
+                    Either::Right((Either::Right(((), _)), _)) => Event::DecodeFailed,
                 }
             };
             match event {
+                Event::DecodeFailed => return Pump::DecodeFailed,
                 Event::Frame(Ok(Some(Frame::Binary(bytes)))) => {
                     if bytes.len() > MAX_CONTROL_BYTES {
                         return Pump::Violation("Device input message was too large.".into());
@@ -920,6 +1003,8 @@ impl<P: Platform + Clone + 'static> Core<P> {
 enum Pump {
     /// The input queue closed.
     Ended,
+    /// The image decoder rejected a frame.
+    DecodeFailed,
     Closed(SocketClose),
     /// The peer broke a bound; the socket is closed and reconnected.
     Violation(String),
@@ -930,16 +1015,26 @@ fn drain(inputs: &mut (impl Stream<Item = DeviceInput> + Unpin)) {
     while let Some(Some(_)) = inputs.next().now_or_never() {}
 }
 
-/// Waits for `wait`, dropping inputs meanwhile. `true` when the queue closed first.
+enum WaitOutcome {
+    Ready,
+    Stopped,
+    DecodeFailed,
+}
+
+/// Waits for `wait`, dropping inputs meanwhile.
 async fn wait_discarding(
     inputs: &mut (impl Stream<Item = DeviceInput> + Unpin),
     mut wait: std::pin::Pin<Box<impl std::future::Future<Output = ()>>>,
-) -> bool {
+    decode_failure: &DecodeFailure,
+) -> WaitOutcome {
     loop {
-        match select(&mut wait, inputs.next()).await {
-            Either::Left(_) => return false,
-            Either::Right((Some(_), _)) => {}
-            Either::Right((None, _)) => return true,
+        let decode_failed = decode_failure.wait();
+        futures::pin_mut!(decode_failed);
+        match select(select(&mut wait, inputs.next()), decode_failed).await {
+            Either::Left((Either::Left(_), _)) => return WaitOutcome::Ready,
+            Either::Left((Either::Right((Some(_), _)), _)) => {}
+            Either::Left((Either::Right((None, _)), _)) => return WaitOutcome::Stopped,
+            Either::Right(_) => return WaitOutcome::DecodeFailed,
         }
     }
 }

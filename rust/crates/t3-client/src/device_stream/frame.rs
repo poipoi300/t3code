@@ -44,6 +44,30 @@ pub struct DeviceImage {
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 const PNG_IEND: [u8; 12] = [0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82];
 
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0_u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0_u32;
+    for &byte in bytes {
+        crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize];
+    }
+    !crc
+}
+
 /// Accepts a complete PNG or JPEG whose declared dimensions are within the caps.
 pub fn validate_image(bytes: Vec<u8>) -> Result<DeviceImage, FrameError> {
     if bytes.is_empty() {
@@ -82,6 +106,10 @@ fn check_dimensions(width: u32, height: u32) -> Result<(), FrameError> {
 }
 
 fn png_size(bytes: &[u8]) -> Result<(u32, u32), FrameError> {
+    // Check trailer first so a truncated or altered IEND keeps reporting Truncated.
+    if bytes.len() < 8 + 25 + PNG_IEND.len() || !bytes.ends_with(&PNG_IEND) {
+        return Err(FrameError::Truncated);
+    }
     // Signature, then IHDR: length 13, "IHDR", 13 bytes of data, CRC.
     let header = bytes.get(8..8 + 25).ok_or(FrameError::Truncated)?;
     if header[..4] != [0, 0, 0, 13] || &header[4..8] != b"IHDR" {
@@ -100,10 +128,54 @@ fn png_size(bytes: &[u8]) -> Result<(u32, u32), FrameError> {
     if !valid_depth || compression != 0 || filter != 0 || interlace > 1 {
         return Err(FrameError::Malformed);
     }
-    if bytes.len() < 8 + 25 + PNG_IEND.len() || !bytes.ends_with(&PNG_IEND) {
-        return Err(FrameError::Truncated);
+    let header_crc = u32::from_be_bytes([header[21], header[22], header[23], header[24]]);
+    if crc32(&header[4..21]) != header_crc {
+        return Err(FrameError::Malformed);
     }
-    Ok((width, height))
+    let mut at = 8 + 25;
+    let mut seen_idat = false;
+    while at < bytes.len() {
+        let chunk_header = bytes.get(at..at + 8).ok_or(FrameError::Truncated)?;
+        let len_u32 = u32::from_be_bytes([
+            chunk_header[0],
+            chunk_header[1],
+            chunk_header[2],
+            chunk_header[3],
+        ]);
+        if len_u32 > 0x7FFF_FFFF {
+            return Err(FrameError::Malformed);
+        }
+        let len = len_u32 as usize;
+        let Some(end) = at.checked_add(12).and_then(|n| n.checked_add(len)) else {
+            return Err(FrameError::Malformed);
+        };
+        if end > bytes.len() {
+            return Err(FrameError::Truncated);
+        }
+        let crc = u32::from_be_bytes([
+            bytes[end - 4],
+            bytes[end - 3],
+            bytes[end - 2],
+            bytes[end - 1],
+        ]);
+        if crc32(&bytes[at + 4..end - 4]) != crc {
+            return Err(FrameError::Malformed);
+        }
+        match &chunk_header[4..8] {
+            b"IHDR" => return Err(FrameError::Malformed),
+            b"IDAT" => seen_idat = true,
+            b"IEND" => {
+                return if seen_idat && len == 0 && end == bytes.len() {
+                    Ok((width, height))
+                } else {
+                    Err(FrameError::Malformed)
+                };
+            }
+            _ => {}
+        }
+        at = end;
+    }
+    Err(FrameError::Truncated)
 }
 
 fn jpeg_size(bytes: &[u8]) -> Result<(u32, u32), FrameError> {
@@ -111,6 +183,8 @@ fn jpeg_size(bytes: &[u8]) -> Result<(u32, u32), FrameError> {
         return Err(FrameError::Truncated);
     }
     let mut at = 2;
+    let mut dimensions: Option<(u32, u32)> = None;
+    let mut seen_sos = false;
     loop {
         // Every segment starts with 0xFF; extra 0xFF bytes are fill.
         if *bytes.get(at).ok_or(FrameError::Truncated)? != 0xFF {
@@ -122,8 +196,15 @@ fn jpeg_size(bytes: &[u8]) -> Result<(u32, u32), FrameError> {
         let marker = *bytes.get(at + 1).ok_or(FrameError::Truncated)?;
         at += 2;
         match marker {
-            // Markers that carry no length: TEM, RSTn, SOI, EOI. None may precede the frame header.
-            0x00 | 0x01 | 0xD0..=0xD9 => return Err(FrameError::Malformed),
+            0xD9 => {
+                return if at == bytes.len() && seen_sos {
+                    dimensions.ok_or(FrameError::Malformed)
+                } else {
+                    Err(FrameError::Malformed)
+                };
+            }
+            // Markers that carry no length: stuffed 0x00, TEM, RSTn, SOI.
+            0x00 | 0x01 | 0xD0..=0xD8 => return Err(FrameError::Malformed),
             _ => {}
         }
         let length = bytes.get(at..at + 2).ok_or(FrameError::Truncated)?;
@@ -136,6 +217,9 @@ fn jpeg_size(bytes: &[u8]) -> Result<(u32, u32), FrameError> {
             .ok_or(FrameError::Truncated)?;
         let is_frame = matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF);
         if is_frame {
+            if dimensions.is_some() {
+                return Err(FrameError::Malformed);
+            }
             // Precision, height, width, component count, then three bytes per component.
             if segment.len() < 6 {
                 return Err(FrameError::Malformed);
@@ -149,13 +233,44 @@ fn jpeg_size(bytes: &[u8]) -> Result<(u32, u32), FrameError> {
             }
             let height = u32::from(u16::from_be_bytes([segment[1], segment[2]]));
             let width = u32::from(u16::from_be_bytes([segment[3], segment[4]]));
-            return Ok((width, height));
+            dimensions = Some((width, height));
+            at += length;
+        } else if marker == 0xDA {
+            if dimensions.is_none() {
+                // Scan data before any frame header.
+                return Err(FrameError::Malformed);
+            }
+            seen_sos = true;
+            at += length;
+            loop {
+                let Some(offset) = bytes[at..].iter().position(|&b| b == 0xFF) else {
+                    return Err(FrameError::Truncated);
+                };
+                at += offset;
+                while bytes.get(at + 1) == Some(&0xFF) {
+                    at += 1;
+                }
+                let scan_marker = *bytes.get(at + 1).ok_or(FrameError::Truncated)?;
+                at += 2;
+                match scan_marker {
+                    0x00 | 0xD0..=0xD7 => continue,
+                    0xD9 => {
+                        return if at == bytes.len() {
+                            dimensions.ok_or(FrameError::Malformed)
+                        } else {
+                            Err(FrameError::Malformed)
+                        };
+                    }
+                    0x01 | 0xD8 => return Err(FrameError::Malformed),
+                    _ => {
+                        at -= 2;
+                        break;
+                    }
+                }
+            }
+        } else {
+            at += length;
         }
-        if marker == 0xDA {
-            // Scan data before any frame header.
-            return Err(FrameError::Malformed);
-        }
-        at += length;
     }
 }
 

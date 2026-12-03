@@ -87,6 +87,14 @@ fn follow_job(job: SharedJob, consumer: CommandConsumer) -> Job {
     .boxed_local()
 }
 impl CommandScheduler {
+    pub(crate) fn serial_permit(&self, lane: CommandLane) -> super::resources::AcquirePermit {
+        self.0
+            .borrow_mut()
+            .serial
+            .entry(lane)
+            .or_insert_with(|| LocalLimiter::new(1))
+            .acquire()
+    }
     pub fn is_pending(&self, lane: &CommandLane) -> bool {
         self.0.borrow().single.contains_key(lane)
     }
@@ -102,13 +110,7 @@ impl CommandScheduler {
         match mode {
             Concurrency::Parallel => job,
             Concurrency::Serial => {
-                let permit = self
-                    .0
-                    .borrow_mut()
-                    .serial
-                    .entry(lane)
-                    .or_insert_with(|| LocalLimiter::new(1))
-                    .acquire();
+                let permit = self.serial_permit(lane);
                 async move {
                     let _permit = permit.await;
                     job.await

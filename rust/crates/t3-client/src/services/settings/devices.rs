@@ -5,10 +5,12 @@ use crate::{
     composition::ClientRuntime,
     navigation::SettingsPage,
     platform::Platform,
+    preview::device::execute_device_command,
     rpc::{RpcEndpoint, SessionEndpoint},
+    services::scheduling::CommandScheduler,
     types::EnvironmentId,
 };
-use futures::{FutureExt, future::LocalBoxFuture, stream::LocalBoxStream};
+use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::LocalBoxStream};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -45,15 +47,40 @@ pub fn tool_actions(state: &DeviceServiceState, tool: &DeviceUpdateTool) -> Tool
     }
 }
 
+type ResolveEndpoint = Rc<dyn Fn() -> Result<SessionEndpoint, ClientError>>;
+
 #[derive(Clone)]
-pub struct DeviceSession(pub SessionEndpoint);
+pub struct DeviceSession {
+    environment: EnvironmentId,
+    scheduler: CommandScheduler,
+    resolve: ResolveEndpoint,
+}
 impl DeviceSession {
+    pub(crate) fn new(
+        environment: EnvironmentId,
+        scheduler: CommandScheduler,
+        resolve: ResolveEndpoint,
+    ) -> Self {
+        Self {
+            environment,
+            scheduler,
+            resolve,
+        }
+    }
+
+    fn session(&self) -> Result<SessionEndpoint, ClientError> {
+        (self.resolve)()
+    }
+
+    fn grants(&self, scope: AuthEnvironmentScope) -> bool {
+        self.session()
+            .is_ok_and(|endpoint| endpoint.grants_scope(scope) == Some(true))
+    }
+
     /// Updating a managed tool changes the host, which the server answers only to
     /// `orchestration:operate` (`requiredScopeForDeviceList`).
     pub fn can_operate(&self) -> bool {
-        self.0
-            .grants_scope(AuthEnvironmentScope::OrchestrationOperate)
-            == Some(true)
+        self.grants(AuthEnvironmentScope::OrchestrationOperate)
     }
     /// Updates `tool` when `state` still offers it; never sends an update the page would not show.
     pub async fn update_tool(
@@ -61,7 +88,8 @@ impl DeviceSession {
         state: &DeviceServiceState,
         tool: DeviceUpdateTool,
     ) -> Result<DeviceServiceState, ClientError> {
-        if !self.can_operate() {
+        let endpoint = self.session()?;
+        if endpoint.grants_scope(AuthEnvironmentScope::OrchestrationOperate) != Some(true) {
             return Err(ClientError::PermissionDenied {
                 method: "device.list".into(),
             });
@@ -82,7 +110,8 @@ impl DeviceSession {
         state: &DeviceServiceState,
         host: DeviceHostId,
     ) -> Result<DeviceServiceState, ClientError> {
-        if !self.can_operate() {
+        let endpoint = self.session()?;
+        if endpoint.grants_scope(AuthEnvironmentScope::OrchestrationOperate) != Some(true) {
             return Err(ClientError::PermissionDenied {
                 method: "device.list".into(),
             });
@@ -102,6 +131,7 @@ impl DeviceSession {
         &self,
         state: &DeviceServiceState,
     ) -> Result<DeviceServiceState, ClientError> {
+        let _ = self.session()?;
         if state.supports_tool_inspection.flatten() != Some(true) {
             return Err(ClientError::SessionChanged);
         }
@@ -113,40 +143,65 @@ impl DeviceSession {
         .await
     }
     pub fn state(&self) -> LocalBoxStream<'static, Result<DeviceServiceState, ClientError>> {
-        self.0.subscribe::<WsSubscribeDeviceStateRpc>(Empty {})
+        match self.session() {
+            Ok(endpoint) => endpoint.subscribe::<WsSubscribeDeviceStateRpc>(Empty {}),
+            Err(error) => futures::stream::once(async move { Err(error) }).boxed_local(),
+        }
     }
     pub fn writable(&self) -> bool {
-        self.0.grants_scope(AuthEnvironmentScope::SettingsWrite) == Some(true)
+        self.grants(AuthEnvironmentScope::SettingsWrite)
     }
     pub async fn configure(
         &self,
         hub: Option<bool>,
         agent: Option<bool>,
     ) -> Result<DeviceServiceState, ClientError> {
-        if !self.writable() {
-            return Err(ClientError::PermissionDenied {
-                method: "device.configure".into(),
-            });
-        }
-        self.0
-            .call::<WsDeviceConfigureRpc>(DeviceConfigureInput {
+        execute_device_command::<WsDeviceConfigureRpc>(
+            &self.scheduler,
+            self.environment.clone(),
+            || self.session(),
+            AuthEnvironmentScope::SettingsWrite,
+            DeviceConfigureInput {
                 enabled: hub.map(Some),
                 agent_access_enabled: agent.map(Some),
                 onboarding_completed: (hub == Some(true)).then_some(Some(true)),
-            })
-            .await
+            },
+        )
+        .await
     }
     pub async fn list(&self, input: DeviceListInput) -> Result<DeviceServiceState, ClientError> {
-        self.0.call::<WsDeviceListRpc>(input).await
+        let scope = if input
+            .update_tool
+            .as_ref()
+            .and_then(Option::as_ref)
+            .is_some()
+            || input
+                .retry_host_id
+                .as_ref()
+                .and_then(Option::as_ref)
+                .is_some()
+        {
+            AuthEnvironmentScope::OrchestrationOperate
+        } else {
+            AuthEnvironmentScope::OrchestrationRead
+        };
+        execute_device_command::<WsDeviceListRpc>(
+            &self.scheduler,
+            self.environment.clone(),
+            || self.session(),
+            scope,
+            input,
+        )
+        .await
     }
     pub async fn machine_gateway(&self) -> Result<String, ClientError> {
-        if !self.writable() {
+        let endpoint = self.session()?;
+        if endpoint.grants_scope(AuthEnvironmentScope::SettingsWrite) != Some(true) {
             return Err(ClientError::PermissionDenied {
                 method: "device.simlockIdentity".into(),
             });
         }
-        let identity = self
-            .0
+        let identity = endpoint
             .call::<WsDeviceSimlockIdentityRpc>(DeviceSimlockIdentityInput {
                 gateway_url: None,
                 host_id: None,
@@ -162,7 +217,8 @@ impl DeviceSession {
         token: Option<&Value>,
         saved_id: Option<&str>,
     ) -> Result<HostCheck, ClientError> {
-        if !self.writable() {
+        let endpoint = self.session()?;
+        if endpoint.grants_scope(AuthEnvironmentScope::SettingsWrite) != Some(true) {
             return Err(ClientError::PermissionDenied {
                 method: "device host check".into(),
             });
@@ -175,8 +231,7 @@ impl DeviceSession {
         }
         match kind {
             HostKind::Ssh => {
-                let host = self
-                    .0
+                let host = endpoint
                     .call::<WsDeviceTestHostRpc>(serde_json::from_value(draft.clone())?)
                     .await?;
                 Ok(HostCheck::Ssh(host))
@@ -186,7 +241,7 @@ impl DeviceSession {
                     input["accessToken"] = token.clone();
                 }
                 Ok(HostCheck::Eas(
-                    self.0
+                    endpoint
                         .call::<WsDeviceEasAccountRpc>(serde_json::from_value(input)?)
                         .await?,
                 ))
@@ -197,7 +252,7 @@ impl DeviceSession {
                     input["agentToken"] = token.clone();
                 }
                 Ok(HostCheck::Simlock(
-                    self.0
+                    endpoint
                         .call::<WsDeviceSimlockIdentityRpc>(serde_json::from_value(input)?)
                         .await?,
                 ))

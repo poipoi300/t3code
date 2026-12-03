@@ -24,6 +24,8 @@ use std::rc::Rc;
 
 type ResolveSession = dyn Fn(&EnvironmentId) -> Option<(u64, u64, SessionEndpoint)>;
 type BindSession = dyn Fn(&EnvironmentId) -> Result<BoundSettingsSession, ClientError>;
+type BindDeviceSession =
+    dyn Fn(&EnvironmentId) -> Result<super::devices::DeviceSession, ClientError>;
 
 /// A settings action on the session the user was looking at. Once that session is replaced,
 /// every request is refused with `SessionChanged` and nothing is sent.
@@ -87,6 +89,7 @@ impl BoundSettingsSession {
 pub struct SettingsSessions {
     resolve: Rc<ResolveSession>,
     bind: Rc<BindSession>,
+    device: Rc<BindDeviceSession>,
     storage: Rc<dyn Platform>,
     relay_configured: bool,
 }
@@ -98,6 +101,7 @@ impl SettingsSessions {
     ) -> Self {
         let client = client.clone();
         let binding_client = client.clone();
+        let device_client = client.clone();
         Self {
             relay_configured: client.relay_environments().is_some(),
             storage,
@@ -107,6 +111,15 @@ impl SettingsSessions {
                 Ok(BoundSettingsSession(Rc::new(move || {
                     binding.endpoint(&client, Some(&()))
                 })))
+            }),
+            device: Rc::new(move |id| {
+                let binding = device_client.bind_action(id, ())?;
+                let client = device_client.clone();
+                Ok(super::devices::DeviceSession::new(
+                    id.clone(),
+                    client.scheduler().clone(),
+                    Rc::new(move || binding.endpoint(&client, Some(&()))),
+                ))
             }),
             resolve: Rc::new(move |id| {
                 let peer = client.client(id)?;
@@ -127,6 +140,13 @@ impl SettingsSessions {
     /// Ties an action to `id`'s current session.
     pub fn bind(&self, id: &EnvironmentId) -> Result<BoundSettingsSession, ClientError> {
         (self.bind)(id)
+    }
+    /// Ties device settings actions to `id`'s current session on the `"device"` command lane.
+    pub fn device_session(
+        &self,
+        id: &EnvironmentId,
+    ) -> Result<super::devices::DeviceSession, ClientError> {
+        (self.device)(id)
     }
     pub async fn dismissed(&self) -> Result<Vec<String>, ClientError> {
         Ok(self

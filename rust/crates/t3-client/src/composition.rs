@@ -291,6 +291,10 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         &self.inner.platform
     }
 
+    pub(crate) fn scheduler(&self) -> &crate::services::scheduling::CommandScheduler {
+        &self.inner.commands.scheduler
+    }
+
     /// `source` names this client in the threads it creates (web, mobile). Direct, Tailscale
     /// and SSH environments only; [`Self::with_relay`] adds T3 Connect.
     pub fn new(

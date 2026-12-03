@@ -479,17 +479,51 @@ impl<P: Platform + Clone + 'static> DevicePreview<P> {
         scope: AuthEnvironmentScope,
         input: M::Payload,
     ) -> Result<M::Success, ClientError> {
-        let endpoint = access.binding.endpoint(
-            &self.runtime,
-            selected.filter(|thread| *thread == &self.thread),
-        )?;
+        execute_device_command::<M>(
+            self.runtime.scheduler(),
+            self.thread.environment.clone(),
+            || {
+                access.binding.endpoint(
+                    &self.runtime,
+                    selected.filter(|thread| *thread == &self.thread),
+                )
+            },
+            scope,
+            input,
+        )
+        .await
+    }
+}
+
+pub(crate) async fn execute_device_command<
+    M: t3_contracts::rpc::RpcMethod<Error = WsDeviceTestHostError>,
+>(
+    scheduler: &crate::services::scheduling::CommandScheduler,
+    environment: crate::types::EnvironmentId,
+    resolve: impl Fn() -> Result<SessionEndpoint, ClientError>,
+    scope: AuthEnvironmentScope,
+    input: M::Payload,
+) -> Result<M::Success, ClientError> {
+    let check = || -> Result<SessionEndpoint, ClientError> {
+        let endpoint = resolve()?;
         require_scope::<WsSubscribeDeviceStateRpc>(
             &endpoint,
             AuthEnvironmentScope::OrchestrationRead,
         )?;
         require_scope::<M>(&endpoint, scope)?;
-        endpoint.call_typed::<M>(input).await.map_err(command_error)
-    }
+        Ok(endpoint)
+    };
+    check()?;
+    let original = serde_json::to_value(&input)?;
+    let (lane, mode) = crate::services::policy::command_lane(environment, M::TAG, &original)?;
+    let _permit = match mode {
+        crate::services::scheduling::Concurrency::Serial => {
+            Some(scheduler.serial_permit(lane).await)
+        }
+        _ => None,
+    };
+    let endpoint = check()?;
+    endpoint.call_typed::<M>(input).await.map_err(command_error)
 }
 
 /// `device.name.replace(/[^a-z0-9-]/gi, "-")`: the name as a file name.

@@ -851,13 +851,11 @@ fn tools_state(update: Value, installed: &[&str]) -> DeviceServiceState {
 }
 
 fn settings_session(fixture: &Fixture) -> crate::services::settings::devices::DeviceSession {
-    let access = fixture.panel().access().expect("device access");
-    crate::services::settings::devices::DeviceSession(
-        access
-            .binding
-            .endpoint(&fixture.runtime, Some(&fixture.key))
-            .expect("session endpoint"),
-    )
+    fixture
+        .runtime
+        .settings_sessions()
+        .device_session(&fixture.key.environment)
+        .expect("device session")
 }
 
 #[test]
@@ -1136,4 +1134,132 @@ fn a_hub_ticket_minted_while_the_session_was_replaced_is_refused() {
         "{:?}",
         answer.map(|_| "a ticket")
     );
+}
+
+#[test]
+fn settings_device_commands_keep_typed_rejections() {
+    let mut f = Fixture::new(GRANTS, true);
+    for method in [LIST, CONFIGURE] {
+        f.server.reply(
+            method,
+            Err(json!({
+                "_tag": "DeviceOperationError",
+                "operation": "managed tool",
+                "reason": "request_failed",
+                "exitCode": null,
+                "cause": null
+            })),
+        );
+    }
+    let session = settings_session(&f);
+    let state = tools_state(json!(true), &["1.0.0"]);
+    let errors = f.pool.run_until(async {
+        [
+            session
+                .update_tool(&state, DeviceUpdateTool::Hub)
+                .await
+                .expect_err("failed update"),
+            session
+                .configure(Some(true), None)
+                .await
+                .expect_err("failed configure"),
+        ]
+    });
+    for error in errors {
+        assert_eq!(
+            error.to_string(),
+            "Device managed tool failed: Could not communicate with device support. Try refreshing devices."
+        );
+    }
+}
+
+#[test]
+fn settings_device_commands_distinguish_sent_and_unsent_disconnects() {
+    let mut f = Fixture::new(GRANTS, true);
+    let session = settings_session(&f);
+    let hold = f.server.defer_reply(LIST);
+    let state = tools_state(json!(true), &["1.0.0"]);
+    let mut sent = pin!(session.update_tool(&state, DeviceUpdateTool::Hub));
+    assert!(
+        sent.as_mut()
+            .poll(&mut Context::from_waker(noop_waker_ref()))
+            .is_pending()
+    );
+    f.pool.run_until_stalled();
+    assert_eq!(f.server.calls(LIST), [json!({"updateTool":"hub"})]);
+
+    f.server.disconnect_sockets();
+    let lost = f.pool.run_until(sent).expect_err("reply lost");
+    drop(hold);
+    let unsent = f
+        .pool
+        .run_until(session.configure(Some(true), None))
+        .expect_err("stale configure");
+    f.pool.run_until_stalled();
+    assert_eq!(f.server.calls(LIST), [json!({"updateTool":"hub"})]);
+    assert!(f.server.calls(CONFIGURE).is_empty());
+    assert_eq!(
+        lost.to_string(),
+        "Connection lost. The change may not have applied."
+    );
+    assert_eq!(
+        unsent.to_string(),
+        "Connection or selection changed. Review and try again."
+    );
+}
+
+#[test]
+fn settings_and_preview_share_the_device_command_lane() {
+    let mut f = Fixture::new(GRANTS, true);
+    let panel = f.panel();
+    let access = panel.access().expect("panel access");
+    let session = settings_session(&f);
+    let hold = f.server.defer_reply(CONFIGURE);
+    f.server.reply(LIST, Ok(state_value()));
+    let mut first = pin!(session.configure(Some(true), None));
+    let mut second = pin!(panel.list(&access, Some(&f.key)));
+    let mut cx = Context::from_waker(noop_waker_ref());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    f.pool.run_until_stalled();
+    assert_eq!(f.server.calls(CONFIGURE).len(), 1);
+    assert!(second.as_mut().poll(&mut cx).is_pending());
+    f.pool.run_until_stalled();
+    assert!(
+        f.server.calls(LIST).is_empty(),
+        "list ran while configure was in flight"
+    );
+    hold.send(Ok(state_value())).expect("complete configure");
+    f.pool.run_until(first).expect("configure");
+    f.pool.run_until(second).expect("list");
+    assert_eq!(f.server.calls(LIST), [json!({})]);
+}
+
+#[test]
+fn settings_device_commands_refuse_an_old_session_before_sending() {
+    let mut f = Fixture::new(GRANTS, true);
+    let old = settings_session(&f);
+    f.pool
+        .run_until(f.runtime.reconnect(&f.key.environment))
+        .expect("replace the session");
+    let state = tools_state(json!(true), &["1.0.0"]);
+    let errors = f.pool.run_until(async {
+        [
+            old.configure(Some(true), None)
+                .await
+                .expect_err("stale configure"),
+            old.update_tool(&state, DeviceUpdateTool::Hub)
+                .await
+                .expect_err("stale update"),
+            old.inspect_tools(&state)
+                .await
+                .expect_err("stale inspection"),
+        ]
+    });
+    for error in errors {
+        assert_eq!(
+            error.to_string(),
+            "Connection or selection changed. Review and try again."
+        );
+    }
+    f.assert_no_commands();
 }

@@ -413,3 +413,32 @@ fn a_hostile_ios_tree_is_capped_in_elements() {
             .all(|e| e.label.chars().count() == MAX_AX_LABEL_CHARS)
     );
 }
+
+#[test]
+fn ax_bounds_cannot_overflow_or_go_negative_in_layout() {
+    let platform = HubPlatform::default();
+    platform.hub.push_for("/accessibility", HubReply::Body(serde_json::to_vec(&serde_json::json!({
+        "nodes": [
+            {"id":0, "bounds":{"right":100, "bottom":200}},
+            {"id":1, "text":"Overflow", "bounds":{"left":-1e308_f64,"right":1e308_f64,"top":-20,"bottom":10}},
+            {"id":2, "text":"Reversed", "bounds":{"left":50,"right":20,"top":40,"bottom":10}}
+        ]
+    })).expect("Android fixture")));
+    platform.hub.push_for("/ax", HubReply::Body(serde_json::to_vec(&serde_json::json!([
+        {"frame":{"width":100,"height":200},"children":[
+            {"AXLabel":"Outside", "frame":{"x":-10,"y":1e308_f64,"width":1e308_f64,"height":10}}
+        ]}
+    ])).expect("iOS fixture")));
+    let mut pool = futures::executor::LocalPool::new();
+    for target in [target(), ios_target()] {
+        let tree = pool
+            .run_until(fetch_ax_tree(&platform, &target))
+            .expect("AX tree");
+        assert!(!tree.elements.is_empty());
+        for element in tree.elements {
+            for bound in [element.x, element.y, element.width, element.height] {
+                assert!((0. ..=1.).contains(&bound), "{element:?}");
+            }
+        }
+    }
+}

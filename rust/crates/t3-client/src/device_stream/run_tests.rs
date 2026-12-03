@@ -871,3 +871,48 @@ fn a_watch_only_stream_never_opens_the_input_socket() {
     assert!(h.platform.hub.socket_urls().is_empty());
     assert!(h.ended().is_none());
 }
+
+#[test]
+fn a_decode_failure_closes_the_socket_and_ends_the_stream() {
+    let mut pool = LocalPool::new();
+    let platform = HubPlatform::default();
+    let socket = HubSocket::default();
+    platform.hub.push_socket(socket.clone());
+    platform.hub.push_still(HubReply::Body(png(100, 200)));
+    let states = Rc::new(RefCell::new(Vec::new()));
+    let end = Rc::new(RefCell::new(None));
+    let (_inputs, receiver) = input_channel();
+    let stream = DeviceStream::new(platform.clone(), target(DevicePlatform::Android));
+    let decode_failure = stream.decode_failure();
+    let seen = states.clone();
+    let end_out = end.clone();
+    pool.spawner()
+        .spawn_local(async move {
+            let result = stream
+                .run(receiver, move |state| seen.borrow_mut().push(state.clone()))
+                .await;
+            *end_out.borrow_mut() = Some(result);
+        })
+        .expect("spawn");
+    pool.run_until_stalled();
+    assert_eq!(
+        states.borrow().last().expect("state").status,
+        StreamStatus::Streaming
+    );
+    decode_failure.fail();
+    pool.run_until_stalled();
+    assert!(socket.closed_by_client());
+    assert_eq!(
+        *end.borrow(),
+        Some(StreamEnd::Failed(
+            "Could not display the device stream. Reconnect to try again.".into()
+        ))
+    );
+    assert!(matches!(
+        states.borrow().last().expect("final state").status,
+        StreamStatus::Failed(_)
+    ));
+    platform.base.advance(1_000);
+    pool.run_until_stalled();
+    assert_eq!(platform.hub.screenshot_requests(), 1);
+}

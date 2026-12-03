@@ -288,6 +288,16 @@ fn number_or(value: Option<&Value>, fallback: f64) -> f64 {
         .unwrap_or(fallback)
 }
 
+/// Normalizes a screen coordinate or span into `[0, 1]`, guarding against overflow to infinity.
+fn norm_bound(value: f64, scale: f64) -> f64 {
+    let normalized = value / scale;
+    if normalized.is_finite() {
+        normalized.clamp(0., 1.)
+    } else {
+        0.
+    }
+}
+
 fn text_of(value: Option<&Value>) -> &str {
     value.and_then(Value::as_str).unwrap_or_default()
 }
@@ -342,6 +352,8 @@ fn flatten_ios(roots: &[Value]) -> Vec<AxElement> {
         let height = number_or(frame.get("height"), 0.);
         let covers_screen = (width - screen.0).abs() < 0.5 && (height - screen.1).abs() < 0.5;
         if !covers_screen && width > 0. && height > 0. {
+            let x = norm_bound(number_or(frame.get("x"), 0.), screen.0);
+            let y = norm_bound(number_or(frame.get("y"), 0.), screen.1);
             elements.push(AxElement {
                 id: match node.get("AXUniqueId") {
                     Some(Value::String(id)) => label(id),
@@ -349,10 +361,10 @@ fn flatten_ios(roots: &[Value]) -> Vec<AxElement> {
                 },
                 label: label(text_of(node.get("AXLabel"))),
                 role: label(text_of(node.get("type"))),
-                x: number_or(frame.get("x"), 0.) / screen.0,
-                y: number_or(frame.get("y"), 0.) / screen.1,
-                width: width / screen.0,
-                height: height / screen.1,
+                x,
+                y,
+                width: norm_bound(width, screen.0).min(1. - x),
+                height: norm_bound(height, screen.1).min(1. - y),
             });
         }
         if let Some(children) = node.get("children").and_then(Value::as_array) {
@@ -389,10 +401,14 @@ fn flatten_android(payload: &Value) -> Option<Vec<AxElement>> {
             break;
         }
         let bounds = node.get("bounds");
-        let left = number_or(bounds.and_then(|b| b.get("left")), 0.);
-        let top = number_or(bounds.and_then(|b| b.get("top")), 0.);
-        let width = (number_or(bounds.and_then(|b| b.get("right")), left) - left) / screen_width;
-        let height = (number_or(bounds.and_then(|b| b.get("bottom")), top) - top) / screen_height;
+        let left = number_or(bounds.and_then(|b| b.get("left")), 0.).clamp(0., screen_width);
+        let top = number_or(bounds.and_then(|b| b.get("top")), 0.).clamp(0., screen_height);
+        let right = number_or(bounds.and_then(|b| b.get("right")), left).clamp(left, screen_width);
+        let bottom = number_or(bounds.and_then(|b| b.get("bottom")), top).clamp(top, screen_height);
+        let x = norm_bound(left, screen_width);
+        let y = norm_bound(top, screen_height);
+        let width = norm_bound(right - left, screen_width);
+        let height = norm_bound(bottom - top, screen_height);
         let text = text_of(node.get("text"));
         let description = text_of(node.get("contentDescription"));
         let name = if text.is_empty() { description } else { text };
@@ -411,8 +427,8 @@ fn flatten_android(payload: &Value) -> Option<Vec<AxElement>> {
                     .next()
                     .unwrap_or_default(),
             ),
-            x: left / screen_width,
-            y: top / screen_height,
+            x,
+            y,
             width,
             height,
         });
