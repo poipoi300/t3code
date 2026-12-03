@@ -43,6 +43,8 @@ enum Scene {
     Approval,
     ParentWaiting,
     GoalFailure,
+    GoalUnavailable,
+    GoalSelectionChanged,
     Background,
     BackgroundFailure,
     BackgroundChild,
@@ -51,6 +53,7 @@ enum Scene {
     Copy,
     CopyFailed,
     DismissOffline,
+    LocalOverServer,
     StopFailureThenGoal,
     BranchMetadataFailure,
     BranchMetadataReplyLost,
@@ -143,11 +146,17 @@ fn ActivityFixture(props: FixtureProps) -> impl IntoElement {
                     json!({"id":"parent-request","kind":"user_input","createdAt":AT});
             }
         }
-        Scene::GoalFailure => {
+        Scene::GoalFailure | Scene::GoalUnavailable | Scene::GoalSelectionChanged => {
             shell["threads"][0]["goal"] =
                 json!({"objective":"Keep the timeline useful", "status":"paused"});
-            for message in ["Resume refused", "Clear refused"] {
-                server.reply(DISPATCH, Err(json!({"_tag":"EnvironmentAuthorizationError","message":message,"requiredScope":"orchestration:operate"})));
+            if scene == Scene::GoalUnavailable {
+                server.edit_config(|config| {
+                    config["providers"][0]["availability"] = json!("unavailable");
+                });
+            } else if scene == Scene::GoalFailure {
+                for message in ["Resume refused", "Clear refused"] {
+                    server.reply(DISPATCH, Err(json!({"_tag":"EnvironmentAuthorizationError","message":message,"requiredScope":"orchestration:operate"})));
+                }
             }
         }
         Scene::Background | Scene::BackgroundFailure | Scene::StopFailureThenGoal => {
@@ -219,7 +228,7 @@ fn ActivityFixture(props: FixtureProps) -> impl IntoElement {
             shell["threads"][0]["lastErrorCode"] = json!("chatgpt_workspace_usage_limit");
             server.script_clipboard_write(scene == Scene::Copy);
         }
-        Scene::DismissOffline => {
+        Scene::DismissOffline | Scene::LocalOverServer => {
             shell["threads"][0]["lastError"] = json!("Provider crashed");
         }
         Scene::ProviderDisconnected => {
@@ -255,6 +264,21 @@ fn ActivityFixture(props: FixtureProps) -> impl IntoElement {
     let recorded_calls = signal(String::new());
     let nav = Navigator::new(Route::Thread(key.clone()));
     provide_context(nav);
+    if scene == Scene::GoalSelectionChanged {
+        let platform = server.platform();
+        let gate = stored(None);
+        let child = child.clone();
+        on_key("f7", move |_| {
+            gate.replace(Some(platform.fake.defer_transaction()));
+        });
+        on_key("f8", move |_| {
+            nav.open(Route::Thread(child.clone()));
+            gate.replace(None)
+                .expect("held goal write")
+                .send(())
+                .expect("goal staging started");
+        });
+    }
     let panel = matches!(scene, Scene::PanelQuestion | Scene::PanelForce).then(|| {
         let host = PanelHost::new(Default::default(), |_| {});
         provide_context(host);
@@ -279,6 +303,11 @@ fn ActivityFixture(props: FixtureProps) -> impl IntoElement {
             client.open_thread(&key);
             if scene == Scene::PanelForce {
                 client.open_thread(&child);
+            }
+            if scene == Scene::LocalOverServer {
+                client
+                    .thread_actions()
+                    .set_local_thread_error(key.clone(), "Stop refused".into());
             }
             connected.set(true);
         }

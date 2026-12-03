@@ -1,6 +1,47 @@
 //! Thread banner regressions from the lane 29 review.
 use super::*;
 
+#[test]
+fn dismissing_a_local_error_reveals_the_server_error() {
+    let _lock = LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = start(Scene::LocalOverServer, 800.);
+    app.wait_for("Stop refused").expect("local error first");
+    assert!(!app.screen().shows("Provider crashed"));
+    app.press("role:button[Dismiss error]").expect("dismiss");
+    app.wait_for_gone("Stop refused", nsh_testing::WAIT)
+        .expect("local error dismissed");
+    app.wait_for("Provider crashed")
+        .expect("server error revealed");
+}
+
+#[test]
+fn resuming_a_goal_with_an_unavailable_provider_is_silent() {
+    let _lock = LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = start(Scene::GoalUnavailable, 800.);
+    app.wait_for("Goal paused Keep the timeline useful")
+        .expect("paused goal");
+    app.press("role:button[Resume]").expect("resume");
+    assert_eq!(calls(&mut app, "dispatch"), json!([]));
+    assert_eq!(app.screen().count("role:button[Dismiss error]"), Ok(0));
+    assert_eq!(app.screen().count("id:toast-title"), Ok(0));
+}
+
+#[test]
+fn goal_refused_after_selection_changes_shows_a_toast() {
+    let _lock = LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = start(Scene::GoalSelectionChanged, 800.);
+    app.wait_for("Goal paused Keep the timeline useful")
+        .expect("paused goal");
+    app.press_key("f7").expect("gate outbox staging");
+    app.press("role:button[Resume]").expect("resume");
+    app.press_key("f8").expect("select another thread");
+    app.wait_for("Connection or selection changed. Review and try again.")
+        .expect("shared refusal toast");
+    assert_eq!(app.screen().count("id:toast-title"), Ok(1));
+    assert_eq!(app.screen().count("role:button[Dismiss error]"), Ok(0));
+    assert_eq!(calls(&mut app, "dispatch"), json!([]));
+}
+
 /// TS: dismissing a thread error is local UI state; it never needs a live session.
 #[test]
 fn error_dismiss_works_while_disconnected() {

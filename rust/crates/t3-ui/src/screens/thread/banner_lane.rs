@@ -278,25 +278,7 @@ pub(super) fn branch_mismatch<P: Platform + Clone + 'static>(
                 match result {
                     Ok(()) if current().as_ref() == Some(&key) => focus_mounted(&key),
                     Ok(()) => {}
-                    Err(RestoreBranchError::SwitchCheckout(error)) => {
-                        failure("Failed to switch checkout", &error);
-                    }
-                    Err(RestoreBranchError::UpdateThread(ClientError::Cancelled)) => {}
-                    Err(RestoreBranchError::UpdateThread(error)) => {
-                        let message = error.to_string();
-                        let description = match error {
-                            ClientError::SessionChanged | ClientError::DeliveryUnknown => {
-                                Text::client_key(message)
-                            }
-                            _ => Text::content(message),
-                        };
-                        toast::toast_manager().add(toast::stacked_thread_toast(ToastOptions {
-                            variant: toast::Variant::Error,
-                            title: "Checkout switched, but the thread could not be updated".into(),
-                            description: Some(description),
-                            ..Default::default()
-                        }));
-                    }
+                    Err(error) => report_restore_error(error),
                 }
             });
         })
@@ -441,6 +423,30 @@ pub(super) fn branch_mismatch<P: Platform + Clone + 'static>(
     (item, popup)
 }
 
+fn report_restore_error(error: RestoreBranchError) {
+    match error {
+        RestoreBranchError::SwitchCheckout(error) => {
+            failure("Failed to switch checkout", &error);
+        }
+        RestoreBranchError::UpdateThread(ClientError::Cancelled) => {}
+        RestoreBranchError::UpdateThread(error) => {
+            let message = error.to_string();
+            let description = match error {
+                ClientError::SessionChanged | ClientError::DeliveryUnknown => {
+                    Text::client_key(message)
+                }
+                _ => Text::content(message),
+            };
+            toast::toast_manager().add(toast::stacked_thread_toast(ToastOptions {
+                variant: toast::Variant::Error,
+                title: "Checkout switched, but the thread could not be updated".into(),
+                description: Some(description),
+                ..Default::default()
+            }));
+        }
+    }
+}
+
 fn branch_confirmation(
     open: Signal<bool>,
     pending: Signal<Option<PendingRestore>>,
@@ -469,4 +475,55 @@ fn branch_confirmation(
                         }))))
         })
     }).into_element()
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+    use nsh_engine::{EngineConfig, Root};
+    use nsh_testing::Headless;
+
+    #[component]
+    fn RestoreNotifications() -> impl IntoElement {
+        crate::theme::install(&Default::default());
+        let cancelled = signal(false);
+        on_key("f7", move |_| {
+            report_restore_error(RestoreBranchError::UpdateThread(ClientError::Cancelled));
+            cancelled.set(true);
+        });
+        on_key("f8", |_| {
+            report_restore_error(RestoreBranchError::UpdateThread(
+                ClientError::DeliveryUnknown,
+            ));
+        });
+        toast::toast_provider(
+            view().child(text(move || {
+                if cancelled.get() {
+                    "Cancellation reported"
+                } else {
+                    "Restore notifications ready"
+                }
+            })),
+            toast::Position::TopRight,
+        )
+    }
+
+    #[test]
+    fn a_cancelled_thread_update_shows_no_toast() {
+        let mut app = Headless::start(EngineConfig {
+            ui_sets: crate::registries(),
+            ..EngineConfig::new(Root::of::<RestoreNotifications>())
+        })
+        .expect("mount restore notifications");
+        app.wait_for("Restore notifications ready")
+            .expect("fixture mounted");
+        app.press_key("f7").expect("report cancellation");
+        app.wait_for("Cancellation reported")
+            .expect("cancellation handled");
+        assert_eq!(app.screen().count("id:toast-title"), Ok(0));
+        app.press_key("f8").expect("report lost reply");
+        app.wait_for("Connection lost. The change may not have applied.")
+            .expect("the same notification path reports a lost reply");
+        assert_eq!(app.screen().count("id:toast-title"), Ok(1));
+    }
 }

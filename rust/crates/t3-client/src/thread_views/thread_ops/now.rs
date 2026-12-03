@@ -364,7 +364,7 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
                 && provider.available
                 && provider.snapshot.instance_id == models.selection.instance_id
         }) {
-            return Err(Self::refused("The selected provider is unavailable."));
+            return Ok(());
         }
         self.clear_local_thread_error(key);
         let branch = self.runtime.git_panel().local_checkout_branch(key);
