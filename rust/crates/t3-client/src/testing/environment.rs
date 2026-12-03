@@ -89,6 +89,7 @@ struct State {
     permissions: Option<Vec<String>>,
     hold_webhooks_while_offline: Option<bool>,
     deferred_link_state: Option<oneshot::Receiver<()>>,
+    deferred_media_ticket: Option<oneshot::Receiver<()>>,
     clipboard_allowed: Option<bool>,
     methods: Vec<(&'static str, CallKind)>,
     script: BTreeMap<String, VecDeque<ScriptedReply>>,
@@ -160,6 +161,13 @@ impl FakeEnvironment {
 
     pub fn set_hold_webhooks_while_offline(&self, hold: bool) {
         self.server.state.borrow_mut().hold_webhooks_while_offline = Some(hold);
+    }
+
+    /// Holds the next media websocket ticket (a device hub ticket) until the test releases it.
+    pub fn defer_media_ticket(&self) -> oneshot::Sender<()> {
+        let (send, receive) = oneshot::channel();
+        self.server.state.borrow_mut().deferred_media_ticket = Some(receive);
+        send
     }
 
     /// Holds the next cloud link-state response until the test releases it.
@@ -633,6 +641,12 @@ impl Platform for EnvironmentPlatform {
                     json!({"authenticated":true,"auth":{"policy":"remote-reachable","bootstrapMethods":[],"sessionMethods":[],"sessionCookieName":"session"},"permissions":permissions}),
                 ),
                 ("POST", "/api/auth/websocket-ticket" | "/api/auth/websocket-ticket/rpc" | "/api/auth/websocket-ticket/media") => {
+                    let held = (path == "/api/auth/websocket-ticket/media")
+                        .then(|| server.state.borrow_mut().deferred_media_ticket.take())
+                        .flatten();
+                    if let Some(held) = held {
+                        held.await.map_err(|_| PlatformError::Network("Dropped ticket response".into()))?;
+                    }
                     response(200, json!({"ticket":"ticket","expiresAt":"2036-01-01T00:00:00.000Z"}))
                 }
                 // A DPoP-bound exchange (through the relay) gets a DPoP token, as the server does.

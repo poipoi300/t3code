@@ -1073,3 +1073,67 @@ fn a_paste_reads_the_clipboard_text_cut_to_what_one_paste_sends() {
     fake.push_host(Err(crate::platform::PlatformError::Denied("no".into())));
     assert_eq!(fixture.pool.run_until(panel.clipboard_text()), None);
 }
+
+#[test]
+fn a_hub_ticket_minted_while_the_session_was_replaced_is_refused() {
+    let mut fixture = Fixture::new(GRANTS, true);
+    let panel = fixture.panel();
+    let access = panel.access().expect("device access");
+    let host: DeviceHostId = serde_json::from_value(json!("ssh-mac")).expect("host id");
+    let held = fixture.server.defer_media_ticket();
+    let mut call = panel
+        .hub_access(&access, Some(&fixture.key), &host)
+        .boxed_local();
+    for _ in 0..4 {
+        assert!(
+            call.as_mut()
+                .poll(&mut Context::from_waker(noop_waker_ref()))
+                .is_pending()
+        );
+        fixture.pool.run_until_stalled();
+    }
+    fixture
+        .pool
+        .run_until(fixture.runtime.reconnect(&fixture.key.environment))
+        .expect("reconnect while the ticket is minted");
+    fixture.pool.run_until_stalled();
+    held.send(()).expect("release the ticket");
+    let answer = fixture.pool.run_until(call);
+    assert!(
+        matches!(answer, Err(ClientError::SessionChanged)),
+        "{:?}",
+        answer.map(|_| "a ticket")
+    );
+
+    // A grant revoked while the ticket is minted keeps the ticket from the panel.
+    let access = panel.access().expect("the new session");
+    let held = fixture.server.defer_media_ticket();
+    let mut call = panel
+        .hub_access(&access, Some(&fixture.key), &host)
+        .boxed_local();
+    for _ in 0..4 {
+        assert!(
+            call.as_mut()
+                .poll(&mut Context::from_waker(noop_waker_ref()))
+                .is_pending()
+        );
+        fixture.pool.run_until_stalled();
+    }
+    fixture
+        .runtime
+        .client(&fixture.key.environment)
+        .expect("client")
+        .session()
+        .expect("session")
+        .update_grants(crate::permissions::SessionGrants {
+            scopes: ["settings:write".into()].into(),
+            valid: true,
+        });
+    held.send(()).expect("release the ticket");
+    let answer = fixture.pool.run_until(call);
+    assert!(
+        matches!(answer, Err(ClientError::PermissionDenied { .. })),
+        "{:?}",
+        answer.map(|_| "a ticket")
+    );
+}

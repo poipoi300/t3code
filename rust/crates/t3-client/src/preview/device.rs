@@ -267,16 +267,18 @@ impl<P: Platform + Clone + 'static> DevicePreview<P> {
             .client(&self.thread.environment)
             .and_then(|client| client.pull_request_http())
             .ok_or(ClientError::Disconnected)?;
-        let hub =
-            http.open_device_hub_access(&host_id.0)
-                .await
-                .map_err(|_| ClientError::Rejected {
-                    message: "Device hub access is unavailable. Try again.".into(),
-                    detail: None,
-                })?;
-        // The session may have been replaced while the ticket was minted.
-        access.binding.check(&self.runtime, selected)?;
-        Ok(hub)
+        let minted = http.open_device_hub_access(&host_id.0).await;
+        // The session may have been replaced, or its grant revoked, while the ticket was minted:
+        // the ticket is only handed out under the session and grant that asked for it.
+        let endpoint = access.binding.endpoint(&self.runtime, selected)?;
+        require_scope::<WsSubscribeDeviceStateRpc>(
+            &endpoint,
+            AuthEnvironmentScope::OrchestrationRead,
+        )?;
+        minted.map_err(|_| ClientError::Rejected {
+            message: "Device hub access is unavailable. Try again.".into(),
+            detail: None,
+        })
     }
 
     /// The live mirror of an open device. A connection that may read but not operate watches only.
