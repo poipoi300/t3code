@@ -147,7 +147,7 @@ pub(super) fn versions(p: Page, hub: bool) -> AnyElement {
 /// Install and start progress of this machine's device tools, with a retry for a failed start.
 /// Port of `DeviceHostUpdates.tsx` as the Devices page shows it (the local host only).
 pub(super) fn host_updates(p: Page) -> AnyElement {
-    use crate::ui::button::{ButtonContent, ButtonSize, ButtonVariant, button};
+    use crate::ui::button::{ButtonSize, ButtonVariant, button_reactive};
     use std::rc::Rc;
     use t3_client::preview::device::can_retry_host;
     use t3_contracts::device::DeviceHostStatus;
@@ -239,8 +239,8 @@ pub(super) fn host_updates(p: Page) -> AnyElement {
                                     let _ = retrying.try_set(false);
                                 });
                             };
-                            button(
-                                ButtonContent::Label(t(if retrying.get() { "Retrying…" } else { "Retry" })),
+                            button_reactive(
+                                move || t(if retrying.get() { "Retrying…" } else { "Retry" }),
                                 ButtonVariant::Outline,
                                 ButtonSize::Compact,
                                 move || retrying.get() || !primary.session.get().can_operate(),

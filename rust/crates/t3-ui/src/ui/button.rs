@@ -190,19 +190,82 @@ pub fn button(
     disabled: impl Fn() -> bool + 'static,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
-    let colors = move || variant_colors(variant, &palette());
     let m = metrics;
+    let colors = move || variant_colors(variant, &palette());
     let (label, glyph, show_label, custom) = match content {
         ButtonContent::Label(label) => (label, None, true, None),
         ButtonContent::Icon { icon, label } => (label, Some(icon), false, None),
         ButtonContent::IconLabel { icon, label } => (label, Some(icon), true, None),
         ButtonContent::Custom { label, child } => (label, None, false, Some(child)),
     };
+    let accessibility = SharedString::from(label.clone());
+    let label_child = show_label.then(|| {
+        text(SharedString::from(label))
+            .text_size(move || px(size.text_size(&m())))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || colors().foreground)
+            .number_of_lines(1u32)
+            .into_element()
+    });
+    build_button(
+        move || Some(accessibility.clone()),
+        variant,
+        size,
+        disabled,
+        on_press,
+        glyph,
+        label_child,
+        custom,
+    )
+}
+
+/// A label button whose displayed text and accessible name follow a reactive closure.
+pub fn button_reactive(
+    label: impl Fn() -> String + 'static,
+    variant: ButtonVariant,
+    size: ButtonSize,
+    disabled: impl Fn() -> bool + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let m = metrics;
+    let colors = move || variant_colors(variant, &palette());
+    let label = std::rc::Rc::new(label);
+    let accessibility_label = label.clone();
+    let label_child = text(move || SharedString::from(label()))
+        .text_size(move || px(size.text_size(&m())))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(move || colors().foreground)
+        .number_of_lines(1u32)
+        .into_element();
+    build_button(
+        move || Some(SharedString::from(accessibility_label())),
+        variant,
+        size,
+        disabled,
+        on_press,
+        None,
+        Some(label_child),
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_button(
+    accessibility: impl Fn() -> Option<SharedString> + 'static,
+    variant: ButtonVariant,
+    size: ButtonSize,
+    disabled: impl Fn() -> bool + 'static,
+    on_press: impl Fn() + 'static,
+    glyph: Option<Icon>,
+    label_child: Option<AnyElement>,
+    custom: Option<AnyElement>,
+) -> impl IntoElement {
+    let colors = move || variant_colors(variant, &palette());
+    let m = metrics;
     let disabled = std::rc::Rc::new(disabled);
     let disabled_for_opacity = disabled.clone();
-    let accessibility = SharedString::from(label.clone());
     nsh_base::button()
-        .accessibility_label(Some(accessibility))
+        .accessibility_label(accessibility)
         .disabled(move || disabled())
         .on_press(on_press)
         .flex_row()
@@ -243,13 +306,7 @@ pub fn button(
             EdgeInsets::all(px(slack))
         })
         .child(glyph.map(|glyph| icon(glyph, m().icon, move || colors().icon)))
-        .child(show_label.then(|| {
-            text(SharedString::from(label))
-                .text_size(move || px(size.text_size(&m())))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || colors().foreground)
-                .number_of_lines(1u32)
-        }))
+        .child(label_child)
         .child(custom)
 }
 

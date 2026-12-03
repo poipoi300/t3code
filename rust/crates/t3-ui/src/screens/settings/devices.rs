@@ -11,7 +11,7 @@ use crate::{
     runtime::tasks::{TaskOwner, watch},
     theme::tw,
     ui::{
-        button::{ButtonContent, ButtonSize, ButtonVariant, button},
+        button::{ButtonContent, ButtonSize, ButtonVariant, button, button_reactive},
         switch::{ControlState, Size, switch},
         toast::{ToastOptions, Variant, toast_manager},
     },
@@ -104,11 +104,12 @@ pub fn screen() -> AnyElement {
     let c = use_settings();
     let sessions = stored(use_context::<SettingsSessions>());
     let writer = stored(use_context::<SourceWriter>());
+    // Kept outside the reactive environment region so a disconnect keeps tool/retry feedback visible
+    // until retry or page remount (unlike TS, which keys and remounts on disconnect).
     let tool_pending = signal(None::<&'static str>);
     let tool_error = signal(None::<(bool, String)>);
     let retry_error = signal(None::<String>);
     let tool_tasks = TaskOwner::here();
-    let last_primary = stored(None::<EnvironmentId>);
     settings_page_container(region(
         move || {
             c.revision();
@@ -138,13 +139,6 @@ pub fn screen() -> AnyElement {
             (scope.map(|s| s.search.clone()), primary, members)
         },
         move |(_, primary, members)| {
-            if let Some(id) = primary.as_ref() {
-                if last_primary.with(|prev| prev.as_ref().is_some_and(|prev| prev != id)) {
-                    tool_error.set(None);
-                    retry_error.set(None);
-                }
-                let _ = last_primary.replace(Some(id.clone()));
-            }
             let members = members
                 .into_iter()
                 .filter_map(|m| {
@@ -421,22 +415,26 @@ fn tool_row(p: Page, hub: bool) -> AnyElement {
                     view()
                         .app_class(tw("flex flex-wrap gap-2"))
                         .child(offered.update.then(|| {
-                            btn(
-                                if p.tool_pending.get() == Some(update_key) {
-                                    "Updating…"
-                                } else {
-                                    "Update"
+                            btn_reactive(
+                                move || {
+                                    if p.tool_pending.get() == Some(update_key) {
+                                        "Updating…"
+                                    } else {
+                                        "Update"
+                                    }
                                 },
                                 disabled,
                                 move || run_tool_action(p, primary, hub, busy, false),
                             )
                         }))
                         .child(offered.inspect.then(|| {
-                            btn(
-                                if p.tool_pending.get() == Some("check") {
-                                    "Checking…"
-                                } else {
-                                    "Check versions"
+                            btn_reactive(
+                                move || {
+                                    if p.tool_pending.get() == Some("check") {
+                                        "Checking…"
+                                    } else {
+                                        "Check versions"
+                                    }
                                 },
                                 disabled,
                                 move || run_tool_action(p, primary, hub, busy, true),
@@ -456,6 +454,20 @@ fn btn(
 ) -> AnyElement {
     button(
         ButtonContent::Label(t(label)),
+        ButtonVariant::Outline,
+        ButtonSize::Sm,
+        disabled,
+        run,
+    )
+    .into_element()
+}
+fn btn_reactive(
+    label: impl Fn() -> &'static str + 'static,
+    disabled: impl Fn() -> bool + 'static,
+    run: impl Fn() + 'static,
+) -> AnyElement {
+    button_reactive(
+        move || t(label()),
         ButtonVariant::Outline,
         ButtonSize::Sm,
         disabled,

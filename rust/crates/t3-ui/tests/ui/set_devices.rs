@@ -5,7 +5,7 @@ use nsh_core::prelude::*;
 use nsh_engine::{EngineConfig, Root};
 use nsh_testing::Headless;
 use serde_json::json;
-use std::{rc::Rc, sync::Mutex, time::Duration};
+use std::{collections::VecDeque, rc::Rc, sync::Mutex, time::Duration};
 use t3_client::{
     ClientStore,
     composition::{ClientRuntime, Spawner},
@@ -37,6 +37,7 @@ enum Tools {
     RetryRejected,
     Inspect,
     Busy,
+    PendingLabels,
 }
 
 static FIXTURES: Mutex<()> = Mutex::new(());
@@ -53,6 +54,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         6 => Tools::RetryRejected,
         7 => Tools::Inspect,
         8 => Tools::Busy,
+        9 => Tools::PendingLabels,
         _ => panic!("unknown tool fixture"),
     };
     theme::install(&theme::ThemeChoice::default());
@@ -121,6 +123,23 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                 });
             }
             Tools::Inspect => server.reply("device.list", Ok(tools(&["1.1.0"]))),
+            Tools::PendingLabels => {
+                let pending = Rc::new(std::cell::RefCell::new(VecDeque::from([
+                    server.defer_reply("device.list"),
+                    server.defer_reply("device.list"),
+                    server.defer_reply("device.list"),
+                ])));
+                on_key("f9", move |_| {
+                    if let Some(reply) = pending.borrow_mut().pop_front() {
+                        let _ = reply.send(Err(json!({
+                            "_tag": "DeviceOperationError",
+                            "operation": "managed tool",
+                            "reason": "request_failed",
+                            "cause": null
+                        })));
+                    }
+                });
+            }
             _ => server.reply("device.list", Ok(tools(&["2.0.0"]))),
         }
         state = tools(&["1.0.0"]);
@@ -137,6 +156,11 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         state["hostStatus"] = json!("failed");
         state["hostStatuses"] = json!({"local":{"status":"failed","detail":"Local hub offline"},
                 "remote-ssh":{"status":"failed","detail":"SSH failed"}});
+        state["supportsHostRetry"] = json!(true);
+    }
+    if scenario == Tools::PendingLabels {
+        state["hostStatus"] = json!("failed");
+        state["hostStatuses"] = json!({"local":{"status":"failed","detail":"Local hub offline"}});
         state["supportsHostRetry"] = json!(true);
     }
     server.register("subscribeDeviceState", CallKind::Stream);
@@ -478,4 +502,55 @@ fn busy_device_support_disables_tool_updates_and_checks() {
             .enabled("role:button[Check versions] >> nth=0")
             .expect("check disabled while installing")
     );
+}
+
+#[test]
+fn tool_and_retry_buttons_track_their_pending_labels() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = start_tools(DESKTOP, true, false, Tools::PendingLabels);
+    app.wait_for("role:button[Check versions] >> nth=0")
+        .expect("check button");
+    app.wait_for("role:button[Update]").expect("update button");
+    app.wait_for("Local hub offline").expect("failed host");
+
+    app.press("role:button[Check versions] >> nth=0")
+        .expect("start check");
+    app.wait_for_within("role:button[Checking…] >> nth=0", Duration::from_secs(3))
+        .expect("checking label shown while inspect is pending");
+    assert!(
+        !app.screen()
+            .enabled("role:button[Checking…] >> nth=0")
+            .expect("checking button disabled")
+    );
+    app.press_key("f9").expect("resolve check");
+    app.wait_for_within(
+        "role:button[Check versions] >> nth=0",
+        Duration::from_secs(3),
+    )
+    .expect("check label restored");
+
+    app.press("role:button[Update]").expect("start update");
+    app.wait_for_within("role:button[Updating…]", Duration::from_secs(3))
+        .expect("updating label shown while update is pending");
+    assert!(
+        !app.screen()
+            .enabled("role:button[Updating…]")
+            .expect("updating button disabled")
+    );
+    app.press_key("f9").expect("resolve update");
+    app.wait_for_within("role:button[Update]", Duration::from_secs(3))
+        .expect("update label restored");
+
+    app.press("role:button[Retry] >> nth=0")
+        .expect("start host retry");
+    app.wait_for_within("role:button[Retrying…]", Duration::from_secs(3))
+        .expect("retrying label shown while retry is pending");
+    assert!(
+        !app.screen()
+            .enabled("role:button[Retrying…]")
+            .expect("retrying button disabled")
+    );
+    app.press_key("f9").expect("resolve retry");
+    app.wait_for_within("role:button[Retry] >> nth=0", Duration::from_secs(3))
+        .expect("retry label restored");
 }
