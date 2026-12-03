@@ -1,4 +1,8 @@
 //! Voice capture policy and bounded speech streaming; hosts perform audio and inference.
+pub mod consent;
+pub mod service;
+pub mod settings;
+
 use crate::platform::PlatformError;
 use std::{
     cell::RefCell,

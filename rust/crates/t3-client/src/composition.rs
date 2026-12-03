@@ -237,6 +237,8 @@ struct Inner<P: Platform + Clone + 'static> {
     composer_questions: Rc<crate::thread_views::composer::questions_service::PendingUserInputState>,
     composer_attachments:
         RefCell<BTreeMap<(EnvironmentId, String), composer_attachments::AttachmentDriver>>,
+    voice_consent: Rc<crate::voice::consent::VoiceConsentState>,
+    voice_microphones: Rc<RefCell<Vec<crate::platform::HostMicrophone>>>,
     composer_task: AbortHandle,
     navigation: crate::navigation::UrlClient<P>,
     new_threads: Rc<crate::navigation::new_thread::NewThreadState>,
@@ -460,6 +462,8 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                 composer_stash: Rc::default(),
                 composer_questions: Rc::default(),
                 composer_attachments: RefCell::default(),
+                voice_consent: Rc::default(),
+                voice_microphones: Rc::default(),
                 platform,
                 store,
                 git_panel: Rc::default(),

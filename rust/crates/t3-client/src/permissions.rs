@@ -458,6 +458,20 @@ mod tests {
     }
 }
 
+/// How a one-shot environment HTTP write ended without success.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OneShotError {
+    /// Refused before any byte left: the session changed or could not be authorized.
+    NotSent,
+    /// The request may have reached the environment, but no usable answer came back.
+    DeliveryUnknown,
+    /// The environment answered with an error status and, when it gave one, its message.
+    Rejected {
+        status: u16,
+        message: Option<String>,
+    },
+}
+
 #[derive(Clone)]
 pub struct EnvironmentHttpClient {
     platform: std::rc::Rc<dyn crate::platform::Platform>,
@@ -554,6 +568,112 @@ impl EnvironmentHttpClient {
         )
         .await
     }
+    /// A GET whose path carries a query (`/api/voice/models?benchmarks=1`).
+    pub(crate) async fn get_with_query<T: serde::de::DeserializeOwned>(
+        &self,
+        path_and_query: &str,
+        timeout_ms: u64,
+    ) -> Result<crate::authorization::Sensitive<T>, crate::authorization::AuthorizationError> {
+        use crate::authorization::{
+            AuthorizationError as Error, Sensitive, http_url_with_query, response_json,
+        };
+        self.exchange(
+            "GET",
+            |base| http_url_with_query(base, path_and_query),
+            None,
+            timeout_ms,
+            crate::authorization::MAX_AUTH_RESPONSE_BYTES,
+            |response| {
+                let result = response_json::<T>(response);
+                let renew = matches!(&result, Err(Error::CredentialRejected));
+                (result.map(Sensitive), renew)
+            },
+        )
+        .await
+    }
+
+    /// A non-idempotent JSON POST sent at most once: unlike [`Self::execute`] it never renews
+    /// and resends. `still_bound` is checked right before sending; once the request may have
+    /// left, every failure is `DeliveryUnknown`.
+    pub(crate) async fn post_once<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        timeout_ms: u64,
+        still_bound: impl Fn() -> bool,
+    ) -> Result<crate::authorization::Sensitive<T>, OneShotError> {
+        use crate::authorization::{
+            HttpAuthorization, Sensitive, auth_headers, http_url, request, send_http,
+        };
+        let mut base = self.prepared.http_base_url.clone();
+        let mut authorization = self.prepared.authorization.clone();
+        if let Some(remote) = &self.remote {
+            remote
+                .validate_session_at(&self.prepared.session, self.authorization_revision)
+                .await
+                .map_err(|_| OneShotError::NotSent)?;
+            if matches!(authorization, HttpAuthorization::Dpop { .. }) {
+                let (current, current_auth) = remote
+                    .authorize_dpop_http(&self.prepared.session, None)
+                    .await
+                    .map_err(|_| OneShotError::NotSent)?;
+                if self.relay_route {
+                    base = current;
+                }
+                authorization = current_auth;
+            }
+        } else if matches!(authorization, HttpAuthorization::Dpop { .. }) {
+            return Err(OneShotError::NotSent);
+        }
+        let url = http_url(&base, path).map_err(|_| OneShotError::NotSent)?;
+        let mut headers = auth_headers(&authorization, "POST", &url, self.signer.as_deref())
+            .await
+            .map_err(|_| OneShotError::NotSent)?
+            .into_inner();
+        headers.insert(
+            t3_contracts::environment::ORCHESTRATION_PROTOCOL_HEADER.into(),
+            t3_contracts::environment::ORCHESTRATION_PROTOCOL_VERSION_TEXT.into(),
+        );
+        headers.insert("content-type".into(), "application/json".into());
+        let credentials = if matches!(authorization, HttpAuthorization::Cookie) {
+            crate::platform::Credentials::Include
+        } else {
+            crate::platform::Credentials::Omit
+        };
+        if let Some(remote) = &self.remote {
+            remote
+                .validate_session_at(&self.prepared.session, self.authorization_revision)
+                .await
+                .map_err(|_| OneShotError::NotSent)?;
+        }
+        if !still_bound() {
+            return Err(OneShotError::NotSent);
+        }
+        let mut post = request("POST", url, headers, body, credentials);
+        post.max_response_bytes = crate::authorization::MAX_AUTH_RESPONSE_BYTES;
+        let response = send_http(self.platform.as_ref(), post, timeout_ms)
+            .await
+            .map_err(|_| OneShotError::DeliveryUnknown)?;
+        if (200..300).contains(&response.status) {
+            return serde_json::from_slice::<T>(&response.body)
+                .map(Sensitive)
+                .map_err(|_| OneShotError::DeliveryUnknown);
+        }
+        let message = serde_json::from_slice::<serde_json::Value>(&response.body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|message| !message.is_empty())
+                    .map(str::to_owned)
+            });
+        Err(OneShotError::Rejected {
+            status: response.status,
+            message,
+        })
+    }
+
     /// One request whose response comes back whatever its status, for routes that answer
     /// with more than JSON success (snapshots: 404 means missing). `url` builds the request URL
     /// from the current HTTP base, which a relay route renews with its token. A rejected DPoP
@@ -773,6 +893,46 @@ mod http_tests {
     }
     fn session() -> Value {
         json!({"authenticated":true,"auth":{"policy":"remote-reachable","bootstrapMethods":[],"sessionMethods":[],"sessionCookieName":"session"},"permissions":["orchestration:read"]})
+    }
+    #[test]
+    fn one_shot_posts_are_refused_unsent_or_sent_exactly_once() {
+        block_on(async {
+            let bearer = || HttpAuthorization::Bearer(Sensitive("MARKER_SECRET".into()));
+            let platform = Rc::new(TestPlatform::default());
+            let client =
+                EnvironmentHttpClient::new(platform.clone(), prepared(bearer()), None, None, false);
+            let unbound = client
+                .post_once::<Value>("/api/voice/models/select", b"{}".to_vec(), 1_000, || false)
+                .await;
+            assert_eq!(unbound.unwrap_err(), OneShotError::NotSent);
+            assert!(platform.requests.borrow().is_empty(), "nothing left");
+
+            platform.respond_error(crate::platform::PlatformError::Network("reset".into()));
+            let lost = client
+                .post_once::<Value>("/api/voice/models/select", b"{}".to_vec(), 1_000, || true)
+                .await;
+            assert_eq!(lost.unwrap_err(), OneShotError::DeliveryUnknown);
+            assert_eq!(platform.requests.borrow().len(), 1, "never resent");
+
+            platform.respond(403, json!({"message":"Not allowed."}));
+            let refused = client
+                .post_once::<Value>("/api/voice/models/select", b"{}".to_vec(), 1_000, || true)
+                .await;
+            assert_eq!(
+                refused.unwrap_err(),
+                OneShotError::Rejected {
+                    status: 403,
+                    message: Some("Not allowed.".into())
+                }
+            );
+            platform.respond(200, json!({"ok":true}));
+            let saved = client
+                .post_once::<Value>("/api/voice/models/select", b"{}".to_vec(), 1_000, || true)
+                .await
+                .unwrap();
+            assert_eq!(saved.into_inner(), json!({"ok":true}));
+            assert_eq!(platform.requests.borrow().len(), 3);
+        });
     }
     #[test]
     fn cookies_include_credentials_bearers_use_headers_and_all_paths_send_protocol_header() {

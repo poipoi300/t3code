@@ -2308,6 +2308,7 @@ impl Supervisor {
             }
             PlatformEvent::CredentialsChanged => ConnectionEvent::Wake(Wakeup::CredentialsChanged),
             PlatformEvent::RegistrationsChanged
+            | PlatformEvent::AudioDevicesChanged
             | PlatformEvent::StorageChanged(_)
             | PlatformEvent::OpenedLink(_) => {
                 return Vec::new();

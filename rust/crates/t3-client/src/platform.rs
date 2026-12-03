@@ -280,11 +280,40 @@ pub enum PlatformEvent {
     Suspended,
     CredentialsChanged,
     RegistrationsChanged,
+    AudioDevicesChanged,
     StorageChanged(StorageKey),
     /// The OS handed the running app a link (a mobile deep link such as `t3code://…?pairingUrl=`,
     /// or a claimed web link). Navigation reads it from the host's app URL history; pairing
     /// links are picked out with `connection::pairing_link`.
     OpenedLink(String),
+}
+/// An audio input as the host lists it. Hosts leave `device_id` and `label` empty until the user
+/// grants microphone access (`MediaDeviceInfo` before `getUserMedia`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostMicrophone {
+    pub device_id: String,
+    pub label: String,
+}
+/// Why a host could not open a microphone (`getUserMedia` error names).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MicrophoneError {
+    /// This host has no capture support.
+    Unsupported,
+    /// `NotAllowedError`: the user or the system refused access.
+    Denied,
+    /// `NotFoundError`: no audio input exists.
+    NotFound,
+    /// Any other failure, with a message that names no device or secret.
+    Failed(String),
+}
+/// Mono PCM opened by an explicit user gesture. `next_chunk` returns `Ok(None)` when the input
+/// ended on its own (unplugged), and `Err` when the recording failed.
+pub trait MicrophoneCapture {
+    fn sample_rate(&self) -> u32;
+    fn next_chunk(&mut self) -> LocalBoxFuture<'_, Result<Option<Vec<f32>>, MicrophoneError>>;
+    /// Releases the device. Idempotent.
+    fn stop(&mut self) -> LocalBoxFuture<'_, ()>;
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MimeData {
@@ -673,6 +702,19 @@ pub trait Platform: Storage {
             }
         }
         .boxed_local()
+    }
+    /// Lists audio inputs without prompting for access.
+    fn enumerate_microphones(&self) -> HostFuture<'_, Vec<HostMicrophone>> {
+        async { Ok(Vec::new()) }.boxed_local()
+    }
+    /// Opens `device_id` (empty: the system default), prompting for access when the host
+    /// needs to. A saved device that is gone falls back to the default (`openMicrophone`).
+    /// Only call this from an explicit user action.
+    fn open_microphone(
+        &self,
+        _device_id: String,
+    ) -> LocalBoxFuture<'_, Result<Box<dyn MicrophoneCapture>, MicrophoneError>> {
+        async { Err(MicrophoneError::Unsupported) }.boxed_local()
     }
     fn microphone_permission(&self) -> HostFuture<'_, bool> {
         async move {

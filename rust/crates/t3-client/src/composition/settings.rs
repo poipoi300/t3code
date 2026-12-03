@@ -17,6 +17,18 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         )
     }
 
+    pub fn voice_settings(&self) -> crate::voice::service::VoiceSettingsService<P> {
+        crate::voice::service::VoiceSettingsService::new(
+            self.clone(),
+            self.inner.voice_consent.clone(),
+            self.inner.voice_microphones.clone(),
+        )
+    }
+
+    pub(crate) fn platform(&self) -> &P {
+        &self.inner.platform
+    }
+
     /// A reconnect keeps its connection owner. Pairing again installs a new one, even if
     /// the server reports the same environment ID.
     pub(crate) async fn wait_for_settings_reconnect(

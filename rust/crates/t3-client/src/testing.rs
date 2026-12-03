@@ -41,6 +41,77 @@ pub struct FakePlatform {
 }
 type StoredValues = BTreeMap<StorageKey, Vec<u8>>;
 type Sleepers = Vec<(u64, u64, oneshot::Sender<()>)>;
+/// A scripted audio host. It never touches a real device: capture replays queued chunks.
+#[derive(Default)]
+struct FakeAudio {
+    supported: bool,
+    /// `None` until the user answers the first prompt.
+    permission: Option<bool>,
+    deny_prompt: bool,
+    open_error: Option<MicrophoneError>,
+    sample_rate: u32,
+    devices: Vec<HostMicrophone>,
+    chunks: VecDeque<Result<Option<Vec<f32>>, MicrophoneError>>,
+    live: Option<mpsc::UnboundedReceiver<Result<Option<Vec<f32>>, MicrophoneError>>>,
+    permission_prompts: u64,
+    enumerations: u64,
+    opened: Vec<String>,
+    capture_stops: u64,
+    played: Vec<MimeData>,
+    stopped_audio: u64,
+    play_fails: bool,
+}
+struct FakeMicrophoneCapture {
+    owner: Weak<FakeInner>,
+    sample_rate: u32,
+    chunks: VecDeque<Result<Option<Vec<f32>>, MicrophoneError>>,
+    live: Option<mpsc::UnboundedReceiver<Result<Option<Vec<f32>>, MicrophoneError>>>,
+    stopped: bool,
+}
+impl Drop for FakeMicrophoneCapture {
+    /// Dropping a capture releases the device, as hosts must.
+    fn drop(&mut self) {
+        if !self.stopped
+            && let Some(owner) = self.owner.upgrade()
+        {
+            owner.audio.borrow_mut().capture_stops += 1;
+        }
+    }
+}
+impl MicrophoneCapture for FakeMicrophoneCapture {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+    fn next_chunk(&mut self) -> LocalBoxFuture<'_, Result<Option<Vec<f32>>, MicrophoneError>> {
+        async move {
+            if self.stopped {
+                return Ok(None);
+            }
+            if let Some(chunk) = self.chunks.pop_front() {
+                return chunk;
+            }
+            match self.live.as_mut() {
+                // A live script that has nothing yet keeps the capture open, like a quiet room.
+                Some(live) => live.next().await.unwrap_or(Ok(None)),
+                None => futures::future::pending().await,
+            }
+        }
+        .boxed_local()
+    }
+    fn stop(&mut self) -> LocalBoxFuture<'_, ()> {
+        async move {
+            if !self.stopped {
+                self.stopped = true;
+                self.live = None;
+                self.chunks.clear();
+                if let Some(owner) = self.owner.upgrade() {
+                    owner.audio.borrow_mut().capture_stops += 1;
+                }
+            }
+        }
+        .boxed_local()
+    }
+}
 #[derive(Default)]
 struct FakeInner {
     ordinary: RefCell<StoredValues>,
@@ -60,6 +131,7 @@ struct FakeInner {
     opened_urls: RefCell<Vec<String>>,
     events: RefCell<Vec<mpsc::UnboundedSender<PlatformEvent>>>,
     route_policies: RefCell<Vec<crate::navigation::RoutePolicy>>,
+    audio: RefCell<FakeAudio>,
 }
 impl FakePlatform {
     /// Pause the next transaction before it checks its conditions.
@@ -116,6 +188,68 @@ impl FakePlatform {
 
     pub fn push_host(&self, response: Result<HostReply, PlatformError>) {
         self.inner.host.borrow_mut().push_back(response);
+    }
+    /// Adds fake audio inputs. Their ids and labels stay hidden until permission is granted.
+    pub fn set_microphones(&self, supported: bool, devices: Vec<HostMicrophone>) {
+        {
+            let mut audio = self.inner.audio.borrow_mut();
+            audio.supported = supported;
+            audio.devices = devices;
+            if audio.sample_rate == 0 {
+                audio.sample_rate = 16_000;
+            }
+        }
+        self.emit(PlatformEvent::AudioDevicesChanged);
+    }
+    pub fn set_microphone_permission(&self, permission: Option<bool>) {
+        self.inner.audio.borrow_mut().permission = permission;
+    }
+    /// The next permission prompt is refused.
+    pub fn deny_microphone_prompt(&self) {
+        self.inner.audio.borrow_mut().deny_prompt = true;
+    }
+    pub fn fail_microphone_open(&self, error: MicrophoneError) {
+        self.inner.audio.borrow_mut().open_error = Some(error);
+    }
+    pub fn set_microphone_sample_rate(&self, sample_rate: u32) {
+        self.inner.audio.borrow_mut().sample_rate = sample_rate;
+    }
+    /// Queues chunks for the next capture: `Ok(None)` ends it as an unplugged input would.
+    pub fn push_microphone_chunks(
+        &self,
+        chunks: impl IntoIterator<Item = Result<Option<Vec<f32>>, MicrophoneError>>,
+    ) {
+        self.inner.audio.borrow_mut().chunks.extend(chunks);
+    }
+    /// Feeds the next capture chunk by chunk after its queued chunks run out.
+    pub fn live_microphone(
+        &self,
+    ) -> mpsc::UnboundedSender<Result<Option<Vec<f32>>, MicrophoneError>> {
+        let (send, receive) = mpsc::unbounded();
+        self.inner.audio.borrow_mut().live = Some(receive);
+        send
+    }
+    pub fn microphone_permission_prompts(&self) -> u64 {
+        self.inner.audio.borrow().permission_prompts
+    }
+    pub fn microphone_enumerations(&self) -> u64 {
+        self.inner.audio.borrow().enumerations
+    }
+    /// The device ids captures were opened with, empty for the system default.
+    pub fn opened_microphones(&self) -> Vec<String> {
+        self.inner.audio.borrow().opened.clone()
+    }
+    pub fn microphone_capture_stops(&self) -> u64 {
+        self.inner.audio.borrow().capture_stops
+    }
+    pub fn played_audio(&self) -> Vec<MimeData> {
+        self.inner.audio.borrow().played.clone()
+    }
+    pub fn stopped_audio(&self) -> u64 {
+        self.inner.audio.borrow().stopped_audio
+    }
+    pub fn fail_audio_playback(&self) {
+        self.inner.audio.borrow_mut().play_fails = true;
     }
     pub fn emit(&self, event: PlatformEvent) {
         self.inner
@@ -296,10 +430,78 @@ impl Platform for FakePlatform {
         }
         .boxed_local()
     }
+    fn enumerate_microphones(&self) -> HostFuture<'_, Vec<HostMicrophone>> {
+        let mut audio = self.inner.audio.borrow_mut();
+        audio.enumerations += 1;
+        let granted = audio.permission == Some(true);
+        let devices = audio
+            .devices
+            .iter()
+            .map(|device| {
+                if granted {
+                    device.clone()
+                } else {
+                    HostMicrophone {
+                        device_id: String::new(),
+                        label: String::new(),
+                    }
+                }
+            })
+            .collect();
+        async move { Ok(devices) }.boxed_local()
+    }
+    fn open_microphone(
+        &self,
+        device_id: String,
+    ) -> LocalBoxFuture<'_, Result<Box<dyn MicrophoneCapture>, MicrophoneError>> {
+        let result = (|| {
+            let mut audio = self.inner.audio.borrow_mut();
+            if !audio.supported {
+                return Err(MicrophoneError::Unsupported);
+            }
+            if audio.permission.is_none() {
+                audio.permission_prompts += 1;
+                audio.permission = Some(!std::mem::take(&mut audio.deny_prompt));
+            }
+            if audio.permission != Some(true) {
+                return Err(MicrophoneError::Denied);
+            }
+            if let Some(error) = audio.open_error.take() {
+                return Err(error);
+            }
+            if audio.devices.is_empty() {
+                return Err(MicrophoneError::NotFound);
+            }
+            audio.opened.push(device_id);
+            Ok(Box::new(FakeMicrophoneCapture {
+                owner: Rc::downgrade(&self.inner),
+                sample_rate: audio.sample_rate,
+                chunks: std::mem::take(&mut audio.chunks),
+                live: audio.live.take(),
+                stopped: false,
+            }) as Box<dyn MicrophoneCapture>)
+        })();
+        async move { result }.boxed_local()
+    }
     fn host(&self, action: HostAction) -> HostFuture<'_, HostReply> {
         async move {
-            if let HostAction::OpenUrl(url) = action {
-                self.inner.opened_urls.borrow_mut().push(url);
+            match action {
+                HostAction::OpenUrl(url) => {
+                    self.inner.opened_urls.borrow_mut().push(url);
+                }
+                HostAction::PlayAudio(data) if self.inner.host.borrow().is_empty() => {
+                    let mut audio = self.inner.audio.borrow_mut();
+                    if audio.play_fails {
+                        return Err(PlatformError::InvalidData("audio playback failed".into()));
+                    }
+                    audio.played.push(data);
+                    return Ok(HostReply::Unit);
+                }
+                HostAction::StopAudio if self.inner.host.borrow().is_empty() => {
+                    self.inner.audio.borrow_mut().stopped_audio += 1;
+                    return Ok(HostReply::Unit);
+                }
+                _ => {}
             }
             self.inner
                 .host

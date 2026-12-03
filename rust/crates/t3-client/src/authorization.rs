@@ -159,6 +159,19 @@ pub(crate) fn http_url(base: &str, path: &str) -> Result<String, AuthorizationEr
     url.set_fragment(None);
     Ok(url.into())
 }
+pub(crate) fn http_url_with_query(
+    base: &str,
+    path_and_query: &str,
+) -> Result<String, AuthorizationError> {
+    let mut url = parse_endpoint(base, &["https", "http"])?;
+    let (path, query) = path_and_query
+        .split_once('?')
+        .map_or((path_and_query, None), |(p, q)| (p, Some(q)));
+    url.set_path(path);
+    url.set_query(query);
+    url.set_fragment(None);
+    Ok(url.into())
+}
 pub(crate) fn parse_endpoint(value: &str, schemes: &[&str]) -> Result<Url, AuthorizationError> {
     let url = Url::parse(value).map_err(|_| AuthorizationError::InvalidUrl)?;
     if !schemes.contains(&url.scheme())

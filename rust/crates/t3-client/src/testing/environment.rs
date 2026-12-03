@@ -79,6 +79,12 @@ enum ScriptedReply {
 }
 type DeferredRead = oneshot::Receiver<Option<Vec<u8>>>;
 
+enum ScriptedHttpReply {
+    Ready(Result<(u16, Value), PlatformError>),
+    Deferred(oneshot::Receiver<Result<(u16, Value), PlatformError>>),
+}
+type RecordedHttpCall = (String, String, Option<Value>, Vec<u8>);
+
 #[derive(Default)]
 struct State {
     shell: Option<Value>,
@@ -94,6 +100,8 @@ struct State {
     methods: Vec<(&'static str, CallKind)>,
     script: BTreeMap<String, VecDeque<ScriptedReply>>,
     calls: Vec<(String, Value)>,
+    http_script: BTreeMap<(String, String), VecDeque<ScriptedHttpReply>>,
+    http_calls: Vec<RecordedHttpCall>,
     deferred_reads: BTreeMap<StorageKey, DeferredRead>,
     deferred_socket: Option<oneshot::Receiver<()>>,
     socket_lifetimes: Vec<oneshot::Sender<()>>,
@@ -407,6 +415,56 @@ impl FakeEnvironment {
             .map(|(_, payload)| payload.clone())
             .collect()
     }
+
+    pub fn host_platform(&self) -> &FakePlatform {
+        &self.fake
+    }
+
+    pub fn http_reply(
+        &self,
+        method: &str,
+        path: &str,
+        answer: Result<(u16, Value), PlatformError>,
+    ) {
+        self.server
+            .state
+            .borrow_mut()
+            .http_script
+            .entry((method.into(), path.into()))
+            .or_default()
+            .push_back(ScriptedHttpReply::Ready(answer));
+    }
+
+    pub fn defer_http(
+        &self,
+        method: &str,
+        path: &str,
+    ) -> oneshot::Sender<Result<(u16, Value), PlatformError>> {
+        let (send, receive) = oneshot::channel();
+        self.server
+            .state
+            .borrow_mut()
+            .http_script
+            .entry((method.into(), path.into()))
+            .or_default()
+            .push_back(ScriptedHttpReply::Deferred(receive));
+        send
+    }
+
+    pub fn http_calls(&self, method: &str, path: &str) -> Vec<(Option<Value>, Vec<u8>)> {
+        self.server
+            .state
+            .borrow()
+            .http_calls
+            .iter()
+            .filter(|(m, p, _, _)| m == method && p == path)
+            .map(|(_, _, json, bytes)| (json.clone(), bytes.clone()))
+            .collect()
+    }
+
+    pub fn all_http_calls(&self) -> Vec<(String, String, Option<Value>, Vec<u8>)> {
+        self.server.state.borrow().http_calls.clone()
+    }
 }
 
 pub fn thread_row(id: &str, title: &str, project: &str) -> Value {
@@ -602,6 +660,15 @@ impl Platform for EnvironmentPlatform {
     fn set_route_policy(&self, policy: crate::navigation::RoutePolicy) {
         self.fake.set_route_policy(policy);
     }
+    fn enumerate_microphones(&self) -> HostFuture<'_, Vec<HostMicrophone>> {
+        self.fake.enumerate_microphones()
+    }
+    fn open_microphone(
+        &self,
+        device_id: String,
+    ) -> LocalBoxFuture<'_, Result<Box<dyn MicrophoneCapture>, MicrophoneError>> {
+        self.fake.open_microphone(device_id)
+    }
     fn http(&self, request: HttpRequest) -> HostFuture<'_, HttpResponse> {
         if is_hub_url(&request.url) {
             return self.hub.http(request);
@@ -613,6 +680,45 @@ impl Platform for EnvironmentPlatform {
             let path = url.path().to_owned();
             if url.host_str() == Some("relay.test") {
                 return Ok(relay_response(&server, &request, &path));
+            }
+            let path_and_query = match url.query() {
+                Some(query) => format!("{path}?{query}"),
+                None => path.clone(),
+            };
+            let scripted = {
+                let mut state = server.state.borrow_mut();
+                if path.starts_with("/api/voice/") {
+                    let parsed = serde_json::from_slice::<Value>(&request.body).ok();
+                    state.http_calls.push((
+                        request.method.clone(),
+                        path_and_query.clone(),
+                        parsed,
+                        request.body.clone(),
+                    ));
+                }
+                state
+                    .http_script
+                    .get_mut(&(request.method.clone(), path_and_query))
+                    .and_then(VecDeque::pop_front)
+                    .or_else(|| {
+                        state
+                            .http_script
+                            .get_mut(&(request.method.clone(), path.clone()))
+                            .and_then(VecDeque::pop_front)
+                    })
+            };
+            if let Some(scripted) = scripted {
+                let (status, payload) = match scripted {
+                    ScriptedHttpReply::Ready(answer) => answer?,
+                    ScriptedHttpReply::Deferred(wait) => wait
+                        .await
+                        .map_err(|_| PlatformError::Network("dropped HTTP reply".into()))??,
+                };
+                let resp = response(status, payload);
+                if resp.body.len() > request.max_response_bytes {
+                    return Err(PlatformError::TooLarge);
+                }
+                return Ok(resp);
             }
             let permissions = server.state.borrow().permissions.clone().unwrap_or_else(|| {
                 vec!["orchestration:read".into(), "orchestration:operate".into()]
