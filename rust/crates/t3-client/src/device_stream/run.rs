@@ -43,8 +43,22 @@ const MAX_QUEUED_INPUTS: usize = 256;
 const RELEASE_RESERVE: usize = 32;
 /// The longest key name or code a keyboard event may carry.
 const MAX_KEY_NAME: usize = 32;
-/// The most text one input may carry; `sendText` chunks it to 64 × 300 bytes anyway.
-const MAX_TEXT_BYTES: usize = 64 * 300;
+/// The most text one input may carry; `sendText` chunks it to 64 × 300 bytes anyway. A longer
+/// input is dropped whole, so callers cut a paste to this first ([`cut_text`]).
+pub const MAX_TEXT_BYTES: usize = 64 * 300;
+
+/// The longest prefix of `text` that fits [`MAX_TEXT_BYTES`], cut at a character boundary: what
+/// `sendText`'s 64 chunks would send of it.
+pub fn cut_text(mut text: String) -> String {
+    if text.len() > MAX_TEXT_BYTES {
+        let mut end = MAX_TEXT_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
+}
 
 const IOS_MSG_TOUCH: u8 = 0x03;
 const IOS_MSG_BUTTON: u8 = 0x04;

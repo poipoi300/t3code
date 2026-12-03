@@ -252,6 +252,238 @@ pub async fn set_android_fold<P: Platform>(
     fold_request(platform, access, device_id, Some(posture)).await
 }
 
+/// The most elements one tree draws. TypeScript caps only the iOS tree (`AX_ELEMENT_LIMIT`); this
+/// client caps both, since every element becomes a view.
+pub const AX_ELEMENT_LIMIT: usize = 500;
+/// The largest tree answer read. A full-screen Android hierarchy is tens of KiB; TypeScript reads
+/// any size.
+pub const MAX_AX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// A label longer than this is cut (the browser truncates it on screen).
+pub const MAX_AX_LABEL_CHARS: usize = 200;
+const UNEXPECTED_AX: &str = "Unexpected accessibility payload.";
+
+/// One element of the device's accessibility tree, normalized to the displayed screen (0..1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AxElement {
+    pub id: String,
+    pub label: String,
+    pub role: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AxTree {
+    pub elements: Vec<AxElement>,
+    pub errors: Vec<String>,
+}
+
+/// `numberOr`: a finite number, or the fallback.
+fn number_or(value: Option<&Value>, fallback: f64) -> f64 {
+    value
+        .and_then(Value::as_f64)
+        .filter(|number| number.is_finite())
+        .unwrap_or(fallback)
+}
+
+fn text_of(value: Option<&Value>) -> &str {
+    value.and_then(Value::as_str).unwrap_or_default()
+}
+
+fn label(text: &str) -> String {
+    text.chars().take(MAX_AX_LABEL_CHARS).collect()
+}
+
+/// `String(node.id ?? "")` for the ids a hub sends: strings and numbers.
+fn node_id(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(id)) => label(id),
+        Some(Value::Number(number)) => match number.as_f64() {
+            Some(id) if id.fract() == 0. && id.abs() < 1e15 => format!("{id:.0}"),
+            _ => number.to_string(),
+        },
+        Some(Value::Bool(flag)) => flag.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn unexpected(payload: &Value) -> AxTree {
+    AxTree {
+        elements: Vec::new(),
+        errors: vec![label(
+            payload
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or(UNEXPECTED_AX),
+        )],
+    }
+}
+
+/// `flattenIosAxTree`.
+fn flatten_ios(roots: &[Value]) -> Vec<AxElement> {
+    let root_frame = roots
+        .first()
+        .and_then(|root| root.get("frame"))
+        .filter(|frame| frame.is_object());
+    let screen_width = number_or(root_frame.and_then(|f| f.get("width")), 1.).max(1.);
+    let screen_height = number_or(root_frame.and_then(|f| f.get("height")), 1.).max(1.);
+    let mut elements = Vec::new();
+    // Depth is bounded by the JSON parser's recursion limit.
+    fn visit(node: &Value, path: String, screen: (f64, f64), elements: &mut Vec<AxElement>) {
+        if elements.len() >= AX_ELEMENT_LIMIT || !node.is_object() {
+            return;
+        }
+        let Some(frame) = node.get("frame").filter(|frame| frame.is_object()) else {
+            return;
+        };
+        let width = number_or(frame.get("width"), 0.);
+        let height = number_or(frame.get("height"), 0.);
+        let covers_screen = (width - screen.0).abs() < 0.5 && (height - screen.1).abs() < 0.5;
+        if !covers_screen && width > 0. && height > 0. {
+            elements.push(AxElement {
+                id: match node.get("AXUniqueId") {
+                    Some(Value::String(id)) => label(id),
+                    _ => path.clone(),
+                },
+                label: label(text_of(node.get("AXLabel"))),
+                role: label(text_of(node.get("type"))),
+                x: number_or(frame.get("x"), 0.) / screen.0,
+                y: number_or(frame.get("y"), 0.) / screen.1,
+                width: width / screen.0,
+                height: height / screen.1,
+            });
+        }
+        if let Some(children) = node.get("children").and_then(Value::as_array) {
+            for (index, child) in children.iter().enumerate() {
+                visit(child, format!("{path}.{index}"), screen, elements);
+            }
+        }
+    }
+    for (index, root) in roots.iter().enumerate() {
+        visit(
+            root,
+            index.to_string(),
+            (screen_width, screen_height),
+            &mut elements,
+        );
+    }
+    elements
+}
+
+/// The Android half of `fetchDeviceAxTree`.
+fn flatten_android(payload: &Value) -> Option<Vec<AxElement>> {
+    let nodes: Vec<&Value> = payload
+        .get("nodes")?
+        .as_array()?
+        .iter()
+        .filter(|node| node.is_object() && node.get("bounds").is_some_and(Value::is_object))
+        .collect();
+    let root = nodes.first().and_then(|node| node.get("bounds"));
+    let screen_width = number_or(root.and_then(|b| b.get("right")), 1.).max(1.);
+    let screen_height = number_or(root.and_then(|b| b.get("bottom")), 1.).max(1.);
+    let mut elements = Vec::new();
+    for node in nodes.iter().skip(1) {
+        if elements.len() >= AX_ELEMENT_LIMIT {
+            break;
+        }
+        let bounds = node.get("bounds");
+        let left = number_or(bounds.and_then(|b| b.get("left")), 0.);
+        let top = number_or(bounds.and_then(|b| b.get("top")), 0.);
+        let width = (number_or(bounds.and_then(|b| b.get("right")), left) - left) / screen_width;
+        let height = (number_or(bounds.and_then(|b| b.get("bottom")), top) - top) / screen_height;
+        let text = text_of(node.get("text"));
+        let description = text_of(node.get("contentDescription"));
+        let name = if text.is_empty() { description } else { text };
+        if width >= 0.95 && height >= 0.9 {
+            continue;
+        }
+        if name.is_empty() && node.get("clickable") != Some(&Value::Bool(true)) {
+            continue;
+        }
+        elements.push(AxElement {
+            id: node_id(node.get("id")),
+            label: label(name),
+            role: label(
+                text_of(node.get("className"))
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or_default(),
+            ),
+            x: left / screen_width,
+            y: top / screen_height,
+            width,
+            height,
+        });
+    }
+    Some(elements)
+}
+
+/// `fetchDeviceAxTree`: the element frames the overlay draws over the mirror.
+pub async fn fetch_ax_tree<P: Platform>(
+    platform: &P,
+    target: &DeviceTarget,
+) -> Result<AxTree, HubError> {
+    let ios = target.platform == t3_contracts::device::DevicePlatform::Ios;
+    let id = form_encode(&target.device_id);
+    let url = if ios {
+        format!(
+            "{}/vendor/serve-sim/helper/{}/ax",
+            target.access.http_base,
+            id.replace('+', "%20")
+        )
+    } else {
+        format!(
+            "{}/vendor/serve-emu/api/accessibility?device={id}",
+            target.access.http_base
+        )
+    };
+    let request = HttpRequest {
+        method: "GET".into(),
+        url: target.access.with_query(&url),
+        headers: BTreeMap::new(),
+        body: Vec::new(),
+        credentials: credentials(&target.access),
+        max_response_bytes: MAX_AX_RESPONSE_BYTES,
+    };
+    let response = platform.http(request).await.map_err(|error| {
+        HubError::new(
+            None,
+            if error == PlatformError::TooLarge {
+                "The device returned an oversized accessibility tree."
+            } else {
+                "Could not read the accessibility tree."
+            },
+        )
+    })?;
+    if !(200..300).contains(&response.status) {
+        return Err(HubError::new(
+            Some(response.status),
+            format!("Accessibility tree failed ({}).", response.status),
+        ));
+    }
+    let payload: Value =
+        serde_json::from_slice(&response.body).map_err(|_| HubError::new(None, UNEXPECTED_AX))?;
+    Ok(if ios {
+        match payload.as_array() {
+            Some(roots) => AxTree {
+                elements: flatten_ios(roots),
+                errors: Vec::new(),
+            },
+            None => unexpected(&payload),
+        }
+    } else {
+        match flatten_android(&payload) {
+            Some(elements) => AxTree {
+                elements,
+                errors: Vec::new(),
+            },
+            None => unexpected(&payload),
+        }
+    })
+}
+
 #[cfg(test)]
 #[path = "hub_api_tests.rs"]
 mod tests;

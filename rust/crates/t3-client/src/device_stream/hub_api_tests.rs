@@ -222,3 +222,170 @@ fn a_fold_command_that_never_answers_times_out() {
         "Fold command timed out."
     );
 }
+
+fn ios_target() -> DeviceTarget {
+    DeviceTarget {
+        platform: t3_contracts::device::DevicePlatform::Ios,
+        ..target()
+    }
+}
+
+fn ax(platform: &HubPlatform, target: &DeviceTarget) -> AxTree {
+    block_on(fetch_ax_tree(platform, target)).expect("ax tree")
+}
+
+#[test]
+fn the_android_tree_is_read_and_normalized_as_the_browser_does() {
+    let platform = HubPlatform::default();
+    let node = |id: u32, bounds: [f64; 4], extra: serde_json::Value| {
+        let mut node = json!({"id": id, "bounds": {
+            "left": bounds[0], "top": bounds[1], "right": bounds[2], "bottom": bounds[3]}});
+        node.as_object_mut()
+            .expect("object")
+            .extend(extra.as_object().expect("object").clone());
+        node
+    };
+    let payload = json!({"nodes": [
+        node(0, [0., 0., 1000., 2000.], json!({})),
+        node(5, [100., 200., 300., 400.],
+            json!({"text": "OK", "className": "android.widget.Button"})),
+        node(6, [0., 0., 1000., 1900.], json!({"text": "Covers the screen"})),
+        node(7, [10., 10., 20., 20.], json!({})),
+        node(8, [10., 10., 20., 20.], json!({"clickable": true})),
+        node(9, [0., 0., 10., 10.], json!({"contentDescription": "Menu"})),
+        {"id": 10, "text": "No bounds"},
+    ]});
+    platform
+        .hub
+        .push_still(HubReply::Body(payload.to_string().into_bytes()));
+    let tree = ax(&platform, &target());
+    assert!(tree.errors.is_empty());
+    let ids: Vec<_> = tree.elements.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, ["5", "8", "9"]);
+    let ok = &tree.elements[0];
+    assert_eq!((ok.label.as_str(), ok.role.as_str()), ("OK", "Button"));
+    assert_eq!((ok.x, ok.y, ok.width, ok.height), (0.1, 0.1, 0.2, 0.1));
+    assert_eq!(tree.elements[2].label, "Menu");
+    let request = &platform.hub.requests()[0];
+    assert_eq!(request.method, "GET");
+    assert!(
+        request
+            .url
+            .ends_with("/vendor/serve-emu/api/accessibility?device=emulator+5554&wsTicket=secret"),
+        "{}",
+        request.url
+    );
+    assert_eq!(request.max_response_bytes, MAX_AX_RESPONSE_BYTES);
+}
+
+#[test]
+fn the_ios_tree_is_flattened_with_paths_for_ids() {
+    let platform = HubPlatform::default();
+    let payload = json!([{
+        "frame": {"x": 0, "y": 0, "width": 400, "height": 800},
+        "type": "Application",
+        "children": [
+            {"AXUniqueId": "login", "AXLabel": "Log in", "type": "Button",
+             "frame": {"x": 40, "y": 80, "width": 200, "height": 40}},
+            {"type": "Image", "frame": {"x": 0, "y": 0, "width": 40, "height": 40},
+             "children": [{"frame": {"x": 0, "y": 0, "width": 0, "height": 10}}]},
+        ]
+    }]);
+    platform
+        .hub
+        .push_still(HubReply::Body(payload.to_string().into_bytes()));
+    let tree = ax(&platform, &ios_target());
+    let summary: Vec<_> = tree
+        .elements
+        .iter()
+        .map(|e| (e.id.as_str(), e.label.as_str(), e.role.as_str()))
+        .collect();
+    assert_eq!(
+        summary,
+        [("login", "Log in", "Button"), ("0.1", "", "Image")]
+    );
+    assert_eq!(
+        (
+            tree.elements[0].x,
+            tree.elements[0].y,
+            tree.elements[0].width
+        ),
+        (0.1, 0.1, 0.5)
+    );
+    assert!(
+        platform.hub.requests()[0]
+            .url
+            .contains("/vendor/serve-sim/helper/emulator%205554/ax?wsTicket=secret")
+    );
+}
+
+#[test]
+fn an_unexpected_payload_is_reported_not_drawn() {
+    for (target, body, error) in [
+        (
+            target(),
+            json!({"error": "uiautomator busy"}),
+            "uiautomator busy",
+        ),
+        (
+            target(),
+            json!({"nodes": 3}),
+            "Unexpected accessibility payload.",
+        ),
+        (ios_target(), json!({"error": "no helper"}), "no helper"),
+        (
+            ios_target(),
+            json!("text"),
+            "Unexpected accessibility payload.",
+        ),
+    ] {
+        let platform = HubPlatform::default();
+        platform
+            .hub
+            .push_still(HubReply::Body(body.to_string().into_bytes()));
+        let tree = ax(&platform, &target);
+        assert!(tree.elements.is_empty());
+        assert_eq!(tree.errors, [error]);
+    }
+    let platform = HubPlatform::default();
+    platform
+        .hub
+        .push_still(HubReply::Body(b"not json".to_vec()));
+    assert!(block_on(fetch_ax_tree(&platform, &target())).is_err());
+    let platform = HubPlatform::default();
+    platform.hub.push_still(HubReply::Status(401));
+    let error = block_on(fetch_ax_tree(&platform, &target())).expect_err("refused");
+    assert!(error.unauthorized());
+}
+
+#[test]
+fn a_hostile_tree_is_capped_in_elements_and_label_length() {
+    let platform = HubPlatform::default();
+    let mut nodes = vec![json!({"bounds": {"left": 0, "top": 0, "right": 100, "bottom": 100}})];
+    for index in 0..5_000 {
+        nodes.push(json!({"id": index, "text": "x".repeat(10_000),
+            "bounds": {"left": 1, "top": 1, "right": 2, "bottom": 2}}));
+    }
+    let body = json!({ "nodes": nodes }).to_string().into_bytes();
+    assert!(body.len() < MAX_AX_RESPONSE_BYTES * 16);
+    platform.hub.push_still(HubReply::Body(body));
+    // The body is far past the response cap: the hub request fails, nothing is parsed.
+    assert!(block_on(fetch_ax_tree(&platform, &target())).is_err());
+
+    let platform = HubPlatform::default();
+    let mut nodes = vec![json!({"bounds": {"left": 0, "top": 0, "right": 100, "bottom": 100}})];
+    for index in 0..2_000 {
+        nodes.push(json!({"id": index, "text": "y".repeat(600),
+            "bounds": {"left": 1, "top": 1, "right": 2, "bottom": 2}}));
+    }
+    platform.hub.push_still(HubReply::Body(
+        json!({ "nodes": nodes }).to_string().into_bytes(),
+    ));
+    let tree = ax(&platform, &target());
+    assert_eq!(tree.elements.len(), AX_ELEMENT_LIMIT);
+    assert!(
+        tree.elements
+            .iter()
+            .all(|e| e.label.chars().count() == MAX_AX_LABEL_CHARS)
+    );
+}

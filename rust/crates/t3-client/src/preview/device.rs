@@ -9,8 +9,8 @@ use crate::{
     device_stream::{
         DeviceStream,
         hub_api::{
-            AndroidFold, FoldPosture, HubError, capture_screenshot, read_android_fold,
-            set_android_fold,
+            AndroidFold, AxTree, FoldPosture, HubError, capture_screenshot, fetch_ax_tree,
+            read_android_fold, set_android_fold,
         },
     },
     platform::{HostResource, Platform, PlatformError},
@@ -370,6 +370,30 @@ impl<P: Platform + Clone + 'static> DevicePreview<P> {
     ) -> Result<AndroidFold, HubError> {
         self.require_session(access, selected, AuthEnvironmentScope::OrchestrationRead)?;
         read_android_fold(self.runtime.host_platform(), hub.expose(), &device.id.0).await
+    }
+
+    /// The clipboard's plain text for a paste into the device (`onPaste` → `sendText`), cut to
+    /// what one paste sends. `None` when the clipboard holds no text or cannot be read.
+    pub async fn clipboard_text(&self) -> Option<String> {
+        let data = self.runtime.host_platform().clipboard_read().await.ok()?;
+        let item = data
+            .into_iter()
+            .find(|item| item.mime.split(';').next() == Some("text/plain"))?;
+        let text = String::from_utf8(item.bytes).ok()?;
+        (!text.is_empty()).then(|| crate::device_stream::cut_text(text))
+    }
+
+    /// The element frames the accessibility overlay draws. Reading needs the same grant as
+    /// watching the device.
+    pub async fn ax_tree(
+        &self,
+        access: &DeviceAccess,
+        selected: Option<&ThreadKey>,
+        hub: Sensitive<DeviceHubAccess>,
+        device: &DeviceSummary,
+    ) -> Result<AxTree, HubError> {
+        self.require_session(access, selected, AuthEnvironmentScope::OrchestrationRead)?;
+        fetch_ax_tree(self.runtime.host_platform(), &self.hub_target(hub, device)).await
     }
 
     /// Folding moves the emulator, so the hub requires `orchestration:operate`.

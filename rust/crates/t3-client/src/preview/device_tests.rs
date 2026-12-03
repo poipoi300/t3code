@@ -986,3 +986,90 @@ fn the_settings_page_retries_a_failed_host_only_with_operate_access_and_advertis
     );
     watcher.assert_no_commands();
 }
+
+#[test]
+fn hub_requests_refuse_a_changed_selection_or_session_before_reaching_the_hub() {
+    const CHANGED: &str = "Connection or selection changed. Review and try again.";
+    let mut fixture = Fixture::new(GRANTS, true);
+    let panel = fixture.panel();
+    let access = panel.access().expect("device access");
+    let hub = Sensitive(DeviceHubAccess::default());
+    let refusals = |fixture: &mut Fixture, access: &DeviceAccess, selected: Option<&ThreadKey>| {
+        let pool = &mut fixture.pool;
+        [
+            pool.run_until(panel.save_screenshot(access, selected, hub.clone(), &device()))
+                .expect_err("screenshot")
+                .message,
+            pool.run_until(panel.android_fold(access, selected, &hub, &device()))
+                .expect_err("fold read")
+                .message,
+            pool.run_until(panel.set_android_fold(
+                access,
+                selected,
+                &hub,
+                &device(),
+                FoldPosture::Opened,
+            ))
+            .expect_err("fold change")
+            .message,
+            pool.run_until(panel.ax_tree(access, selected, hub.clone(), &device()))
+                .expect_err("ax tree")
+                .message,
+        ]
+    };
+    for selected in [
+        None,
+        Some(key("host", "other")),
+        Some(key("other", "thread")),
+    ] {
+        assert_eq!(
+            refusals(&mut fixture, &access, selected.as_ref()),
+            [CHANGED; 4]
+        );
+    }
+    let old = panel.access().expect("first session");
+    fixture
+        .pool
+        .run_until(fixture.runtime.reconnect(&fixture.key.environment))
+        .expect("reconnect");
+    fixture.pool.run_until_stalled();
+    let current = Some(fixture.key.clone());
+    assert_eq!(refusals(&mut fixture, &old, current.as_ref()), [CHANGED; 4]);
+    assert!(fixture.server.hub().requests().is_empty());
+}
+
+#[test]
+fn a_paste_reads_the_clipboard_text_cut_to_what_one_paste_sends() {
+    use crate::platform::{HostReply, MimeData};
+    let mut fixture = Fixture::new(GRANTS, true);
+    let panel = fixture.panel();
+    let fake = fixture.server.platform().fake;
+    let mime = |mime: &str, bytes: Vec<u8>| MimeData {
+        mime: mime.into(),
+        bytes,
+    };
+    fake.push_host(Ok(HostReply::Mime(vec![
+        mime("image/png", vec![1, 2, 3]),
+        mime("text/plain;charset=utf-8", "héllo".as_bytes().to_vec()),
+    ])));
+    assert_eq!(
+        fixture.pool.run_until(panel.clipboard_text()).as_deref(),
+        Some("héllo")
+    );
+    // A paste longer than 64 chunks of 300 bytes keeps its first 19,200 bytes, whole characters.
+    let long = "é".repeat(crate::device_stream::MAX_TEXT_BYTES);
+    fake.push_host(Ok(HostReply::Mime(vec![mime(
+        "text/plain",
+        format!("x{long}").into_bytes(),
+    )])));
+    let cut = fixture
+        .pool
+        .run_until(panel.clipboard_text())
+        .expect("text");
+    assert_eq!(cut.len(), crate::device_stream::MAX_TEXT_BYTES - 1);
+    assert!(cut.starts_with("xé"));
+    fake.push_host(Ok(HostReply::Mime(vec![mime("image/png", vec![1])])));
+    assert_eq!(fixture.pool.run_until(panel.clipboard_text()), None);
+    fake.push_host(Err(crate::platform::PlatformError::Denied("no".into())));
+    assert_eq!(fixture.pool.run_until(panel.clipboard_text()), None);
+}
