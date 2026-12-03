@@ -135,3 +135,27 @@ fn a_scoped_toggle_names_the_environment_that_lost_its_reply() {
     app.wait_for(r"text:/^The change may not have applied on Office\.\s+Saved on Laptop\.$/")
         .expect("the toast identifies both outcomes");
 }
+
+/// The text generation picker lists only models that write text, as the web filters
+/// `supportsTextGeneration` before `useTextGenerationTargets` (SettingsPanels.tsx).
+#[test]
+fn the_text_generation_picker_offers_only_text_generation_models() {
+    let mut app = start_connected_with(
+        TALL,
+        SettingsPage::Threads,
+        Remote::default(),
+        ReviewFixture::ImageModel,
+    );
+    app.wait_for("id:text-generation-model >> role:button[GPT Fixture]")
+        .expect("the text generation picker");
+    app.press("id:text-generation-model >> role:button[GPT Fixture]")
+        .expect("open the picker");
+    app.wait_for("role:button[/, Codex$/]")
+        .expect("the picker lists Codex models");
+    assert!(
+        !app.screen()
+            .matches("role:button[/Image Fixture/]")
+            .expect("selector"),
+        "a model that can't write text is offered"
+    );
+}

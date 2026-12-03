@@ -411,7 +411,7 @@ fn text_generation_control(
             untracked(|| {
                 let data = computed(move || {
                     let (targets, settings, project, _, selection) = state.get();
-                    Rc::new(PickerData::from_catalog(
+                    Rc::new(PickerData::from_text_generation_catalog(
                         &targets.providers,
                         &settings,
                         project.as_ref(),

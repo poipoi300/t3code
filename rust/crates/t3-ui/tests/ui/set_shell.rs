@@ -269,6 +269,8 @@ pub enum ReviewFixture {
     WorktreeCleanup,
     Keybindings,
     ScopedSettingsLostReply,
+    /// Codex also offers a model that can't write text (`supportsTextGeneration: false`).
+    ImageModel,
 }
 
 #[derive(Clone, PartialEq, Props)]
@@ -304,6 +306,22 @@ fn Connected(props: ConnectedProps) -> impl IntoElement {
         config["settings"]["snoozeLimitedThreads"] = serde_json::json!(false);
         if props.review == ReviewFixture::PublishedThemes as usize {
             config["environmentThemes"] = serde_json::json!([{"id":"dusk-lab","name":"Lab dusk","appearance":"dark","canvas":"#222233","accent":"#dd66aa"}]);
+        }
+        if props.review == ReviewFixture::ImageModel as usize {
+            config["providers"] = serde_json::json!([{
+                "instanceId": "codex", "driver": "codex", "displayName": "Codex",
+                "supportsTextGeneration": true, "enabled": true, "installed": true,
+                "version": null, "status": "ready", "auth": {"status": "unknown"},
+                "checkedAt": "1970-01-01T00:00:00.000Z",
+                "models": [
+                    {"slug": "gpt-fixture", "name": "GPT Fixture", "isCustom": false, "capabilities": null},
+                    {"slug": "image-fixture", "name": "Image Fixture", "isCustom": false,
+                     "capabilities": null, "supportsTextGeneration": false},
+                ],
+                "slashCommands": [], "skills": [],
+            }]);
+            config["settings"]["textGenerationModelSelection"] =
+                serde_json::json!({"instanceId": "codex", "model": "gpt-fixture"});
         }
         if props.policy {
             config["managedPolicy"] =
