@@ -17,40 +17,15 @@ use crate::{
     },
 };
 
+/// The 1Password reference `draft` names on `provider` (`secretRequestReference`).
 pub(in crate::screens::settings) fn reference(
     provider: &str,
     draft: &str,
 ) -> Option<SecretReference> {
-    let draft = t3_contracts::wire::trim_js(draft);
-    let path = draft.strip_prefix("op://")?;
-    let (path, query) = path
-        .split_once('?')
-        .map_or((path, None), |(path, query)| (path, Some(query)));
-    let name_byte = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
-    let valid_name = |part: &str| {
-        part.bytes().next().is_some_and(name_byte)
-            && part.bytes().next_back().is_some_and(name_byte)
-            && part.bytes().all(|b| name_byte(b) || b == b' ')
-    };
-    let valid_query = |query: &str| {
-        query.split_once('=').is_some_and(|(key, value)| {
-            !key.is_empty()
-                && key.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
-                && !value.is_empty()
-                && value
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-        })
-    };
-    (!provider.is_empty()
-        && draft.len() <= 1024
-        && (3..=4).contains(&path.split('/').count())
-        && path.split('/').all(valid_name)
-        && query.is_none_or(valid_query))
-    .then(|| SecretReference {
-        provider: SecretProviderId(provider.into()),
-        reference: draft.into(),
-    })
+    t3_client::services::settings::secret_sources::secret_reference(
+        &SecretProviderId(provider.into()),
+        draft,
+    )
 }
 
 pub(in crate::screens::settings) fn source_select(

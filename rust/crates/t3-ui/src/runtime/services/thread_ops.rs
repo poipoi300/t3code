@@ -470,15 +470,11 @@ pub fn secret_requests<P: Platform + Clone + 'static>(
 impl<P: Platform + Clone + 'static>
     crate::screens::thread::rows::secret_request::SecretRequestClient for SecretRequestBinding<P>
 {
-    fn answer(
+    fn bind(
         &self,
-        environment: t3_client::types::EnvironmentId,
-        input: t3_contracts::secret_request::SecretRequestAnswerInput,
-    ) -> LocalBoxFuture<
-        'static,
-        Result<(), t3_client::thread_views::secret_request::SecretAnswerError>,
-    > {
-        self.0.answer(environment, input)
+        environment: &t3_client::types::EnvironmentId,
+    ) -> t3_client::thread_views::secret_request::BoundSecretAnswers {
+        self.0.bind(environment)
     }
 }
 

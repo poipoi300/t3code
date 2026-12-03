@@ -35,6 +35,8 @@ struct SourceControlFixtureProps {
     multiple: bool,
     missing_cli: bool,
     hold_save: bool,
+    /// The environment reads secret references and has a 1Password provider.
+    sources: bool,
 }
 
 #[component]
@@ -69,6 +71,12 @@ fn SourceControlFixture(props: SourceControlFixtureProps) -> impl IntoElement {
         config["settings"]["sourceControlHosts"]["github"] = json!({
             "tokens": {"github.com":"••••••","code.example.test":"••••••"}
         });
+        if props.sources {
+            config["secretReferences"] = json!(true);
+            config["settings"]["secretProviders"] = json!({
+                "vault": {"kind":"one_password","label":"Personal vault","config":{"account":"my.1password.com"}}
+            });
+        }
     });
     let mut saved = serde_json::to_value(t3_contracts::settings::ServerSettings::default())
         .expect("saved settings fixture");
@@ -178,6 +186,12 @@ fn SourceControlFixture(props: SourceControlFixtureProps) -> impl IntoElement {
         }) {
             result.set("Token request verified");
         }
+        if calls.len() == 1
+            && calls[0]["patch"]["sourceControlHosts"]["github"]["tokens"]["github.com"]
+                == json!({"provider":"vault","reference":"op://Private/GitHub/token"})
+        {
+            result.set("Reference request verified");
+        }
         let cancel = server.calls("sourceControl.signInCancel");
         if cancel == [json!({"provider":"github","host":"github.com"})]
             && server.calls("sourceControl.signInWait") == cancel
@@ -211,6 +225,7 @@ fn start_fixture(window: (f32, f32), read_only: bool, multiple: bool) -> Headles
             multiple,
             missing_cli: false,
             hold_save: false,
+            sources: false,
         },
     )
 }
@@ -283,6 +298,7 @@ fn the_token_field_is_cleared_at_submit_before_the_save_answers() {
             multiple: false,
             missing_cli: false,
             hold_save: true,
+            sources: false,
         },
     );
     expand_github(&mut app);
@@ -319,6 +335,7 @@ fn a_lost_token_save_says_it_may_not_have_applied() {
             multiple: false,
             missing_cli: false,
             hold_save: true,
+            sources: false,
         },
     );
     expand_github(&mut app);
@@ -445,6 +462,7 @@ fn missing_cli_still_allows_tokens_but_hides_cli_accounts() {
             multiple: false,
             missing_cli: true,
             hold_save: false,
+            sources: false,
         },
     );
     expand_github(&mut app);
@@ -453,4 +471,77 @@ fn missing_cli_still_allows_tokens_but_hides_cli_accounts() {
     assert!(!app.screen().shows(
         "Sign in with gh auth login on the server host, then rescan to choose accounts here."
     ));
+}
+
+fn start_with_sources() -> Headless {
+    let mut app = start_configured_fixture(
+        DESKTOP,
+        SourceControlFixtureProps {
+            read_only: false,
+            multiple: false,
+            missing_cli: false,
+            hold_save: false,
+            sources: true,
+        },
+    );
+    expand_github(&mut app);
+    app.wait_for("role:combobox[GitHub token source]")
+        .expect("the token's source select");
+    app
+}
+
+/// SourceControlTokenSettings' SecretSourceInput: the token is saved as a reference to the
+/// configured provider, never resolved here.
+#[test]
+fn a_token_is_saved_as_a_reference_to_a_configured_provider() {
+    let mut app = start_with_sources();
+    app.press("role:combobox[GitHub token source]")
+        .expect("open sources");
+    app.press("role:option[Personal vault]").expect("vault");
+    app.wait_for("label:GitHub token reference")
+        .expect("the reference field");
+    app.type_text("label:GitHub token reference", "op://Private/GitHub")
+        .expect("an incomplete reference");
+    app.wait_for("Use a 1Password reference like op://vault/item/field.")
+        .expect("the definition's message");
+    assert!(
+        !app.screen().enabled("role:button[Save]").expect("save"),
+        "an invalid reference cannot be saved"
+    );
+    app.type_text("label:GitHub token reference", "/token")
+        .expect("complete the reference");
+    assert!(
+        !app.screen()
+            .shows("Use a 1Password reference like op://vault/item/field.")
+    );
+    app.press("role:button[Save]").expect("save");
+    app.settle();
+    app.press_key("ctrl+shift+u").expect("check the write");
+    app.wait_for("Reference request verified")
+        .expect("the reference reached the environment as a reference");
+}
+
+/// A secret typed for Value is dropped when another source is picked: switching back shows an
+/// empty field, and nothing typed is sent.
+#[test]
+fn switching_the_token_source_drops_the_typed_secret() {
+    let mut app = start_with_sources();
+    app.type_text("label:GitHub token", FIXTURE_TOKEN)
+        .expect("type a token");
+    app.press("role:combobox[GitHub token source]")
+        .expect("open sources");
+    app.press("role:option[Personal vault]").expect("vault");
+    app.press("role:combobox[GitHub token source]")
+        .expect("open sources");
+    app.press("role:option[Value]").expect("back to a value");
+    assert_eq!(
+        app.screen()
+            .input_text("label:GitHub token")
+            .expect("one field"),
+        Some("")
+    );
+    assert!(
+        !app.screen().enabled("role:button[Save]").expect("save"),
+        "nothing to save"
+    );
 }

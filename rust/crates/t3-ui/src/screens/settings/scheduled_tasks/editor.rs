@@ -1119,7 +1119,12 @@ fn schedule_fields(
                             matches!(task.schedule, ScheduledTaskSchedule::Webhook(_))
                         })
                     });
-                    webhook_fields(draft.webhook, actions, saved).into_element()
+                    let has_secret = task.with(|task| {
+                        task.as_ref()
+                            .and_then(|task| task.webhook.as_ref()?.as_ref())
+                            .is_some_and(|endpoint| endpoint.has_secret)
+                    });
+                    webhook_fields(draft.webhook, actions, saved, has_secret).into_element()
                 }
                 _ => {
                     let mut days = view().app_class(tw("flex flex-row flex-wrap gap-2"));
@@ -1598,7 +1603,13 @@ fn webhook_delivery_mode_row(hold: bool) -> impl IntoElement {
         ))
 }
 
-fn webhook_fields(draft: WebhookDraft, actions: EditorActions, saved: bool) -> impl IntoElement {
+/// `has_secret`: the saved task already signs with a secret, which an empty field keeps.
+fn webhook_fields(
+    draft: WebhookDraft,
+    actions: EditorActions,
+    saved: bool,
+    has_secret: bool,
+) -> impl IntoElement {
     let saving = actions.saving;
     view()
         .app_class(tw("flex flex-col gap-3"))
@@ -1623,10 +1634,14 @@ fn webhook_fields(draft: WebhookDraft, actions: EditorActions, saved: bool) -> i
                         .child(text_field("Signature prefix", draft.prefix, saving, false))
                         .child(field(
                             "Signing secret",
-                            crate::ui::input::masked_text_field(
+                            crate::screens::settings::secrets::input::secret_input(
                                 draft.secret,
-                                t("Leave empty to keep the saved secret"),
                                 t("Signing secret"),
+                                if has_secret {
+                                    t("Unchanged")
+                                } else {
+                                    t("Shared secret")
+                                },
                                 move || saving.get(),
                                 || {},
                             ),

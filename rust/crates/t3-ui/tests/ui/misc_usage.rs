@@ -920,6 +920,7 @@ fn ComposerSecretFocusFixture() -> impl IntoElement {
                 Rc::new(secret),
                 &ProjectedTurnItemVisibility::Local,
                 None,
+                Vec::new,
             ))
             .child(thread_composer(client, key)),
     )

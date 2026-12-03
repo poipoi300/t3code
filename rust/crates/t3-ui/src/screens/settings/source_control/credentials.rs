@@ -1,4 +1,6 @@
 //! Port of SourceControlTokenSettings, SourceControlAccountSettings and SourceControlAppSignInSettings.
+use std::rc::Rc;
+
 use nsh_core::prelude::*;
 use t3_client::{
     services::settings::{
@@ -20,7 +22,10 @@ use t3_contracts::{
 };
 
 use super::{Page, option_value, region};
-use crate::screens::settings::secrets::source;
+use crate::screens::settings::secrets::{
+    input::{SecretSourceDraft, SecretSourceInputProps, secret_source_input},
+    source,
+};
 use crate::{
     i18n::{Text, t, tr},
     runtime::services::links::link_opener_here,
@@ -192,9 +197,7 @@ fn credential_field(
 fn token_settings(panel: HostPanel) -> impl IntoElement {
     let opener = link_opener_here();
     let host = signal(panel.definition.public_host.to_owned());
-    let token = signal(String::new());
-    let reference = signal(String::new());
-    let provider_source = signal(None::<String>);
+    let draft = SecretSourceDraft::new();
     let sessions = stored(use_context::<SettingsSessions>());
     let selected_host = computed(move || normalize_forge_host(&host.get()));
     let current = computed(move || {
@@ -202,54 +205,31 @@ fn token_settings(panel: HostPanel) -> impl IntoElement {
             .saved
             .with(|saved| saved.tokens.get(&selected_host.get()).cloned())
     });
+    // Each host shows its own saved reference; a stored token is never shown.
     effect(move || {
         let _ = selected_host.get();
-        token.set(String::new());
-        match current.get() {
-            Some(SavedToken::Reference(saved)) => {
-                provider_source.set(Some(saved.provider.0));
-                reference.set(saved.reference);
-            }
-            _ => {
-                provider_source.set(None);
-                reference.set(String::new());
-            }
-        }
+        draft.show_saved(match current.get() {
+            Some(SavedToken::Reference(saved)) => Some(saved),
+            _ => None,
+        });
     });
-    let committed_reference = move || match current.get() {
-        Some(SavedToken::Reference(saved))
-            if Some(saved.provider.0.clone()) == provider_source.get()
-                && saved.reference == reference.get() =>
+    let committed_reference = move || match (current.get(), draft.value()) {
+        (Some(SavedToken::Reference(saved)), Some(SettingsSecretValue::Reference(typed)))
+            if saved == typed =>
         {
             Some(saved)
         }
         _ => None,
     };
     let ready = move || {
-        if panel.disabled() || selected_host.with(String::is_empty) {
-            return false;
-        }
-        if let Some(provider) = provider_source.get() {
-            reference.with(|draft| source::reference(&provider, draft).is_some())
-        } else {
-            token.with(|token| !token.trim().is_empty())
-        }
+        !panel.disabled() && !selected_host.with(String::is_empty) && draft.value().is_some()
     };
     let submit = move || {
         if !ready() {
             return;
         }
-        let value = if let Some(provider) = provider_source.get_untracked() {
-            let Some(reference) =
-                reference.with_untracked(|draft| source::reference(&provider, draft))
-            else {
-                return;
-            };
-            SettingsSecretValue::Reference(reference)
-        } else {
-            let draft = token.get_untracked();
-            token.set(String::new());
-            SettingsSecretValue::Literal(draft.trim().to_owned())
+        let Some(value) = draft.take() else {
+            return;
         };
         panel.commit(
             ForgeCredentialEdit::Token {
@@ -257,7 +237,7 @@ fn token_settings(panel: HostPanel) -> impl IntoElement {
                 value,
             },
             move || {
-                let _ = token.try_set(String::new());
+                let _ = draft.literal.try_set(String::new());
             },
         );
     };
@@ -265,7 +245,36 @@ fn token_settings(panel: HostPanel) -> impl IntoElement {
         "{provider} token",
         &[("provider", t3_i18n::Value::Text(panel.label.get()))],
     );
-    let field_label = token_label.clone();
+    let check = Rc::new(move || {
+        region(
+            move || {
+                panel.page.context.revision();
+                let view = panel.page.context.view()?;
+                let config = view.selected.representative.as_ref()?.config.as_ref()?;
+                (config.environment.capabilities.secret_source_check == Some(true)).then_some(())?;
+                let (serial, generation, _) = sessions.get()?.session(&panel.id.get())?;
+                committed_reference()?;
+                Some((serial, generation))
+            },
+            move |identity| {
+                let sessions = sessions.get()?;
+                let (serial, generation, _) = sessions.session(&panel.id.get())?;
+                let bound = sessions.bind(&panel.id.get()).ok()?;
+                (identity == Some((serial, generation)))
+                    .then(|| source::verification(bound, committed_reference))
+            },
+        )
+    });
+    let token_field = secret_source_input(SecretSourceInputProps {
+        label: token_label,
+        sources: Rc::new(move || panel.saved.with(|saved| saved.sources.clone())),
+        draft,
+        configured: Rc::new(move || current.get() == Some(SavedToken::Stored)),
+        placeholder: None,
+        disabled: Rc::new(move || panel.disabled()),
+        submit: Rc::new(submit),
+        check: Some(check),
+    });
     view().app_class(tw("flex flex-col gap-3"))
         .child(text(tr(
             "A token saved here is used before {variable} and the {cli} login, so {provider} works without the {cliLabel}. Give it {access}.",
@@ -293,55 +302,7 @@ fn token_settings(panel: HostPanel) -> impl IntoElement {
                     false, move || panel.disabled(), move |value| host.set(value), submit)))
             .child(view().app_class(tw("flex min-w-0 flex-1 flex-col gap-1.5"))
                 .child(text(t("Token")).app_class(tw("text-sm font-medium")))
-                .child(view().app_class(tw("flex flex-row items-center gap-2"))
-                    .child(region(
-                        move || (panel.saved.with(|saved| saved.sources.clone()), provider_source.get()),
-                        move |(sources, selected)| {
-                            if sources.is_empty() && selected.is_none() { return None; }
-                            Some(source::source_select(
-                                tr("{label} source", &[("label", t3_i18n::Value::Text(token_label.clone()))]),
-                                sources,
-                                provider_source,
-                                true,
-                                move || panel.disabled(),
-                                move |next| {
-                                    token.set(String::new());
-                                    reference.set(String::new());
-                                    provider_source.set(next);
-                                },
-                            ))
-                        },
-                    ))
-                    .child(region(
-                        move || provider_source.with(Option::is_some),
-                        move |use_reference| {
-                            let label = field_label.clone();
-                            if use_reference {
-                                source::reference_input(label, reference, provider_source,
-                                    move || panel.disabled(), submit).into_element()
-                            } else {
-                                credential_field(token, label, move || {
-                                    if current.get() == Some(SavedToken::Stored) {
-                                        t("Stored secret, enter a new value to replace")
-                                    } else { t("Not set") }
-                                }, true, move || panel.disabled(), move |value| token.set(value), submit).into_element()
-                            }
-                        },
-                    )))
-                .child(region(move || {
-                    panel.page.context.revision();
-                    let view = panel.page.context.view()?;
-                    let config = view.selected.representative.as_ref()?.config.as_ref()?;
-                    (config.environment.capabilities.secret_source_check == Some(true)).then_some(())?;
-                    let (serial, generation, _) = sessions.get()?.session(&panel.id.get())?;
-                    committed_reference()?;
-                    Some((serial, generation))
-                }, move |identity| {
-                    let sessions = sessions.get()?;
-                    let (serial, generation, _) = sessions.session(&panel.id.get())?;
-                    let bound = sessions.bind(&panel.id.get()).ok()?;
-                    (identity == Some((serial, generation))).then(|| source::verification(bound, committed_reference))
-                }))))
+                .child(token_field)))
         .child(view().app_class(tw("flex flex-row flex-wrap items-center justify-between gap-3"))
             .child(text(move || {
                 let saved = panel.saved.with(|saved| saved.tokens.keys().cloned().collect::<Vec<_>>());
@@ -359,7 +320,7 @@ fn token_settings(panel: HostPanel) -> impl IntoElement {
                     ButtonContent::Label(t("Remove")), ButtonVariant::Outline, ButtonSize::Xs,
                     move || panel.disabled(), move || panel.commit(ForgeCredentialEdit::Token {
                         host: selected_host.get_untracked(), value: SettingsSecretValue::Literal(String::new()),
-                    }, move || { let _ = token.try_set(String::new()); }),
+                    }, move || { let _ = draft.literal.try_set(String::new()); }),
                 )))
                 .child(button(ButtonContent::Label(t("Save")), ButtonVariant::Default, ButtonSize::Xs,
                     move || !ready(), submit))))

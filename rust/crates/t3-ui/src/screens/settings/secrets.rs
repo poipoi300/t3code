@@ -1,4 +1,5 @@
 //! Environment secret provider settings and reference verification.
+pub mod input;
 pub(super) mod source;
 
 use std::{collections::BTreeMap, rc::Rc};

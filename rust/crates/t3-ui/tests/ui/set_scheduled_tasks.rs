@@ -133,6 +133,7 @@ enum Case {
     ArchiveLiveChange,
     ReadOnly,
     BlockedWebhook,
+    SignedWebhook,
     FixedTime,
     Once,
     OnceTwelveHour,
@@ -888,6 +889,12 @@ fn publish_task(updates: &mpsc::UnboundedSender<Value>, step: usize, case: Case)
         }
         Case::WebhookHeld | Case::WebhookLive => row = webhook_task(true),
         Case::WebhookAddressMissing => row = webhook_task(false),
+        Case::SignedWebhook => {
+            row = webhook_task(false);
+            row["schedule"]["signature"] =
+                json!({"header":"x-hub-signature-256","encoding":"hex","prefix":"sha256="});
+            row["webhook"]["hasSecret"] = json!(true);
+        }
         Case::TaskScheduleChange if step > 0 => {
             row["schedule"] = json!({"type":"webhook","signature":null});
         }
@@ -1247,6 +1254,34 @@ fn edit_task(case: Case) -> Headless {
         .expect("edit task");
     app.wait_for("Edit task").expect("editor opens");
     app
+}
+
+/// ScheduledTasksSettings' signing secret: a password field whose placeholder says whether a
+/// saved secret is kept, which an empty field keeps.
+#[test]
+fn the_signing_secret_field_says_whether_the_saved_secret_is_kept() {
+    let mut app = edit_task(Case::Webhook);
+    app.press("role:switch[Require signature]")
+        .expect("require a signature");
+    app.wait_for("label:Signing secret").expect("secret field");
+    assert!(app.screen().matches("text:Shared secret").unwrap());
+    assert!(!app.screen().matches("text:Unchanged").unwrap());
+
+    let mut app = edit_task(Case::SignedWebhook);
+    app.wait_for("label:Signing secret").expect("secret field");
+    assert!(app.screen().matches("text:Unchanged").unwrap());
+    app.press("role:button[Save task]").expect("save");
+    let [saves, _, _, _, _] = read_calls(&mut app);
+    assert_eq!(saves.len(), 1);
+    assert_eq!(
+        saves[0]["schedule"]["signature"]["header"],
+        "x-hub-signature-256"
+    );
+    assert!(
+        saves[0]["schedule"]["signature"].get("secret").is_none(),
+        "an empty field keeps the saved secret: {}",
+        saves[0]["schedule"]
+    );
 }
 
 #[test]

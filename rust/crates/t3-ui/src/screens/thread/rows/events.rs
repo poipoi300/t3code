@@ -241,11 +241,19 @@ pub fn v2_event_timeline_row(row: TimelineRow, context: EventRowContext) -> impl
             {
                 v2_subagent_group(&row, &context)
             } else if let Item::SecretRequest(item) = &row.projected_item.item {
+                let (configs, environment) = (context.configs, context.key.environment.clone());
                 super::secret_request::secret_request_card(
                     context.key.environment.clone(),
                     Rc::new(item.as_ref().clone()),
                     &row.projected_item.visibility,
                     context.secret_requests.clone(),
+                    move || {
+                        configs.with(|configs| {
+                            t3_client::services::settings::secret_sources::secret_request_sources(
+                                configs.get(&environment).map(|config| &*config.0),
+                            )
+                        })
+                    },
                 )
             } else if let Item::LinkRequest(item) = &row.projected_item.item {
                 super::link_request::link_request_card(

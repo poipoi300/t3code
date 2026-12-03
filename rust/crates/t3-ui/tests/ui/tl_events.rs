@@ -12,7 +12,7 @@ use t3_client::thread_views::link_request::{LinkAnswerError, LinkableMachine};
 use t3_client::thread_views::messages_timeline::{
     MessagesTimelineRowContent, MessagesTimelineRowsInput, derive_messages_timeline_rows,
 };
-use t3_client::thread_views::secret_request::SecretAnswerError;
+use t3_client::thread_views::secret_request::{BoundSecretAnswers, SecretAnswerError};
 use t3_client::types::{EnvironmentId, ThreadId, ThreadKey};
 use t3_client::view_logic::session::TimelineEntry;
 use t3_contracts::peer_link::PeerLinkRequestAnswerInput;
@@ -75,37 +75,66 @@ fn secret(status: &str, visibility: &str) -> Rc<TimelineEntry> {
 }
 
 /// The client's `secrets.answerRequest`: records each answer, refuses while `refuse` is set.
+/// An answer is bound to the `session` it was bound on, as `SecretRequests::bind` is: once the
+/// fixture reconnects, it is refused unsent. While `lose` is set a reply is lost after sending.
 struct Secrets {
     answers: Signal<Vec<String>>,
     refuse: Signal<bool>,
+    session: Signal<u32>,
+    lose: Signal<bool>,
 }
 impl SecretRequestClient for Secrets {
-    fn answer(
-        &self,
-        environment: EnvironmentId,
-        input: SecretRequestAnswerInput,
-    ) -> LocalBoxFuture<'static, Result<(), SecretAnswerError>> {
-        let answer = match &input.answer {
-            SecretRequestAnswer::Save { secret } => format!("save {secret}"),
-            SecretRequestAnswer::Decline => "decline".into(),
-            SecretRequestAnswer::Reference { .. } => "reference".into(),
-        };
-        self.answers.update(|answers| {
-            answers.push(format!(
-                "{} {} {} {answer}",
-                environment.0, input.thread_id.0, input.turn_item_id.0
-            ))
-        });
-        let refuse = self.refuse.get_untracked();
-        futures::future::ready(if refuse {
-            Err(SecretAnswerError::Failed(
-                "This secret request was already answered.".into(),
-            ))
-        } else {
-            Ok(())
+    fn bind(&self, environment: &EnvironmentId) -> BoundSecretAnswers {
+        let (answers, refuse, session, lose) = (self.answers, self.refuse, self.session, self.lose);
+        let bound = session.get_untracked();
+        let environment = environment.clone();
+        BoundSecretAnswers::new(move |input: SecretRequestAnswerInput| {
+            if session.get_untracked() != bound {
+                return futures::future::ready(Err(SecretAnswerError::SessionChanged))
+                    .boxed_local();
+            }
+            let answer = match &input.answer {
+                SecretRequestAnswer::Save { secret } => format!("save {secret}"),
+                SecretRequestAnswer::Decline => "decline".into(),
+                SecretRequestAnswer::Reference { reference } => {
+                    format!("reference {} {}", reference.provider.0, reference.reference)
+                }
+            };
+            answers.update(|answers| {
+                answers.push(format!(
+                    "{} {} {} {answer}",
+                    environment.0, input.thread_id.0, input.turn_item_id.0
+                ))
+            });
+            futures::future::ready(if lose.get_untracked() {
+                Err(SecretAnswerError::DeliveryUnknown)
+            } else if refuse.get_untracked() {
+                Err(SecretAnswerError::Failed(
+                    "This secret request was already answered.".into(),
+                ))
+            } else {
+                Ok(())
+            })
+            .boxed_local()
         })
-        .boxed_local()
     }
+}
+
+/// The environment's configuration with a 1Password provider, on a server that takes reference
+/// answers when `references` is set.
+fn secret_config(references: bool) -> t3_contracts::server::ServerConfig {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/samples/ServerConfig.jsonl");
+    let text = std::fs::read_to_string(path).expect("ServerConfig sample");
+    let mut config: Value =
+        serde_json::from_str(text.lines().next().expect("a sample")).expect("sample json");
+    config["environment"]["environmentId"] = json!("environment");
+    config["secretReferences"] = json!(true);
+    config["secretRequestReferences"] = json!(references);
+    config["settings"]["secretProviders"] = json!({"vault": {
+        "kind": "one_password", "label": "Personal vault", "config": {"account": "my.1password.com"}
+    }});
+    serde_json::from_value(config).expect("server config")
 }
 
 fn link(status: &str, extra: Value) -> Rc<TimelineEntry> {
@@ -172,6 +201,8 @@ fn EventFixture() -> impl IntoElement {
     t3_ui::theme::install(&Default::default());
     t3_ui::i18n::set_language("en", &[]);
     let store = ClientStore::default();
+    let generation = store.begin_session(EnvironmentId("environment".into()));
+    let configs = store.clone();
     provide_context(Rt::new(
         store,
         Rc::new(Unavailable("fixture".into())),
@@ -181,7 +212,14 @@ fn EventFixture() -> impl IntoElement {
     provide_context(nav);
     let answers = signal(Vec::<String>::new());
     let refuse = signal(false);
-    provide_context(SecretRequestService(Rc::new(Secrets { answers, refuse })));
+    let session = signal(0u32);
+    let lose = signal(false);
+    provide_context(SecretRequestService(Rc::new(Secrets {
+        answers,
+        refuse,
+        session,
+        lose,
+    })));
     let link_answers = signal(Vec::<String>::new());
     let link_allowed = signal(true);
     provide_context(LinkRequestService(Rc::new(Links {
@@ -318,6 +356,31 @@ fn EventFixture() -> impl IntoElement {
         .child(control("Refuse answers", "refuse", move || {
             refuse.set(true)
         }))
+        .child(control("Reconnect", "reconnect", move || {
+            session.update(|session| *session += 1)
+        }))
+        .child(control("Lose replies", "lose", move || lose.set(true)))
+        .child(control("Offer sources", "sources", {
+            let configs = configs.clone();
+            move || {
+                assert!(configs.set_config(
+                    &EnvironmentId("environment".into()),
+                    generation,
+                    secret_config(true)
+                ));
+            }
+        }))
+        .child(control(
+            "Settings sources only",
+            "settings-sources",
+            move || {
+                assert!(configs.set_config(
+                    &EnvironmentId("environment".into()),
+                    generation,
+                    secret_config(false)
+                ));
+            },
+        ))
         .child(control("Deny link access", "deny-links", move || {
             link_allowed.set(false)
         }))
@@ -454,6 +517,129 @@ fn a_pending_secret_request_is_answered_through_the_client() {
         app.press("role:button[Decline]").expect("decline");
         app.wait_for("This secret request was already answered.")
             .expect("the server's reason, not a generic line");
+    }
+}
+
+/// SecretRequestCard answers with a configured secret reference, which is sent as a
+/// reference; a reference in the wrong syntax is refused on the card and never sent.
+#[test]
+fn a_secret_request_is_answered_with_a_reference_to_a_configured_provider() {
+    for window in [PHONE, DESKTOP] {
+        let mut app = fixture(window);
+        app.press("id:secret").expect("secret request");
+        app.wait_for("API key").expect("the card");
+        assert!(
+            !app.screen()
+                .matches("role:combobox[API key source]")
+                .unwrap(),
+            "no source without the environment's providers"
+        );
+        app.press("id:settings-sources")
+            .expect("providers on a server without reference answers");
+        app.settle();
+        assert!(
+            !app.screen()
+                .matches("role:combobox[API key source]")
+                .unwrap(),
+            "secretReferences alone does not offer reference answers"
+        );
+        app.press("id:sources").expect("reference answers");
+        app.wait_for("role:combobox[API key source]")
+            .expect("the source select");
+        app.press("role:combobox[API key source]")
+            .expect("open sources");
+        app.press("role:option[Personal vault]")
+            .expect("pick the vault");
+        app.wait_for("text:op://vault/item/field")
+            .expect("the provider's placeholder");
+        app.type_text("label:API key", "sk-not-a-reference")
+            .expect("type a literal by mistake");
+        app.press("role:button[Save securely]").expect("save");
+        app.wait_for("Use a 1Password reference like op://vault/item/field.")
+            .expect("the definition's message");
+        assert!(app.screen().shows("Answers:"), "nothing was sent");
+        app.clear("label:API key").expect("clear");
+        assert!(
+            !app.screen()
+                .shows("Use a 1Password reference like op://vault/item/field."),
+            "typing clears the error"
+        );
+        app.type_text("label:API key", " op://Private/Acme/credential ")
+            .expect("type the reference");
+        app.press("role:button[Save securely]").expect("save");
+        app.wait_for(
+            "Answers: environment thread secret reference vault op://Private/Acme/credential",
+        )
+        .expect("the reference, trimmed, and no value");
+    }
+}
+
+/// Switching the source drops what was typed for the other one, and a saved answer leaves the
+/// field: the value never stays behind to be undone back into view.
+#[test]
+fn a_typed_secret_is_cleared_when_it_is_saved_or_abandoned() {
+    let mut app = fixture(DESKTOP);
+    app.press("id:sources").expect("reference answers");
+    app.press("id:secret").expect("secret request");
+    app.wait_for("role:combobox[API key source]")
+        .expect("the source select");
+    app.type_text("label:API key", "sk-abandoned")
+        .expect("type");
+    app.press("role:combobox[API key source]")
+        .expect("open sources");
+    app.press("role:option[Personal vault]").expect("vault");
+    app.press("role:combobox[API key source]")
+        .expect("open sources");
+    app.press("role:option[Value]").expect("back to a value");
+    assert_eq!(
+        app.screen().input_text("label:API key").expect("one field"),
+        Some(""),
+        "the abandoned secret is gone"
+    );
+    app.type_text("label:API key", "sk-saved").expect("type");
+    app.press("role:button[Save securely]").expect("save");
+    app.wait_for("Answers: environment thread secret save sk-saved")
+        .expect("saved");
+    assert_eq!(
+        app.screen().input_text("label:API key").expect("one field"),
+        Some(""),
+        "a saved secret leaves the field"
+    );
+}
+
+/// The answer is bound to the session the card was shown on (SessionBoundAction): a replaced
+/// session refuses it unsent; a lost reply says it may have applied and is never sent again.
+#[test]
+fn a_secret_answer_is_refused_on_a_replaced_session_and_never_replayed() {
+    for window in [PHONE, DESKTOP] {
+        let mut app = fixture(window);
+        app.press("id:secret").expect("secret request");
+        app.wait_for("API key").expect("the card");
+        app.type_text("label:API key", "sk-test-1").expect("type");
+        app.press("id:reconnect").expect("replace the session");
+        app.press("role:button[Save securely]").expect("save");
+        app.wait_for("Connection or selection changed. Review and try again.")
+            .expect("the session refusal");
+        assert!(app.screen().shows("Answers:"), "nothing sent");
+        assert_eq!(
+            app.screen().input_text("label:API key").expect("one field"),
+            Some("sk-test-1"),
+            "kept for review"
+        );
+        app.press("id:lose").expect("lose the next reply");
+        app.press("role:button[Save securely]")
+            .expect("save on the current session");
+        app.wait_for("Connection lost. The change may not have applied.")
+            .expect("the lost reply");
+        app.wait_for("Answers: environment thread secret save sk-test-1")
+            .expect("sent once");
+        app.press("id:reconnect").expect("reconnect");
+        app.settle();
+        assert!(
+            app.screen()
+                .shows("Answers: environment thread secret save sk-test-1"),
+            "never sent again"
+        );
     }
 }
 

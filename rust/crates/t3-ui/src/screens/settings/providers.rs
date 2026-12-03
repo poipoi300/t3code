@@ -2510,12 +2510,15 @@ fn usage_sources(page: Rc<Page>, environment: ProviderEnvironment) -> AnyElement
             },
         )
     };
+    let secret_sources = computed(move || {
+        t3_client::services::settings::secret_sources::secret_sources(config.get().as_deref())
+    });
     let hub = region(
         move || can_manage.get(),
         move |can_manage| {
             can_manage.then(|| {
                 let (page, env) = (page.clone(), environment.id.clone());
-                add_usage_source(page, env, sources)
+                add_usage_source(page, env, sources, secret_sources)
             })
         },
     );
@@ -2616,7 +2619,11 @@ fn add_usage_source(
     page: Rc<Page>,
     env: EnvironmentId,
     sources: Memo<UsageLimitSources>,
+    secret_sources: Memo<Vec<t3_client::services::settings::secret_sources::SecretSource>>,
 ) -> AnyElement {
+    use crate::screens::settings::secrets::input::{
+        SecretSourceDraft, SecretSourceInputProps, secret_source_input,
+    };
     use crate::ui::dialog::{MaxWidth, PopupOptions, dialog, dialog_popup, dialog_title};
     dialog(signal(false), move |dialog_state| {
         view()
@@ -2633,21 +2640,22 @@ fn add_usage_source(
                     ..Default::default()
                 },
                 move || {
-                    use crate::ui::input::{InputSize, masked_text_field, text_field};
+                    use crate::ui::input::{InputSize, text_field};
                     let url = signal(String::new());
-                    let key = signal(String::new());
+                    let key = SecretSourceDraft::new();
                     let label = signal(String::new());
                     let (page, env, sources) = (page.clone(), env.clone(), sources);
+                    // AddUsageLimitSourceDialog: a valid source and a URL and key to save.
+                    let can_save = move || !url.get().trim().is_empty() && key.value().is_some();
                     let save = move || {
-                        let (raw_url, raw_key, raw_label) = (
-                            url.get_untracked(),
-                            key.get_untracked(),
-                            label.get_untracked(),
-                        );
-                        let (url, key, label) = (raw_url.trim(), raw_key.trim(), raw_label.trim());
-                        if url.is_empty() || key.is_empty() {
+                        let (raw_url, raw_label) = (url.get_untracked(), label.get_untracked());
+                        let (url, label) = (raw_url.trim(), raw_label.trim());
+                        if url.is_empty() {
                             return;
                         }
+                        let Some(key) = key.take() else {
+                            return;
+                        };
                         let id = t3_client::services::providers::usage_source_id(
                             url,
                             &sources.get_untracked(),
@@ -2679,13 +2687,16 @@ fn add_usage_source(
                             InputSize::Default,
                             save.clone(),
                         ))
-                        .child(masked_text_field(
-                            key,
-                            String::new(),
-                            t("Management key"),
-                            || false,
-                            save.clone(),
-                        ))
+                        .child(secret_source_input(SecretSourceInputProps {
+                            label: t("Management key"),
+                            sources: Rc::new(move || secret_sources.get()),
+                            draft: key,
+                            configured: Rc::new(|| false),
+                            placeholder: None,
+                            disabled: Rc::new(|| false),
+                            submit: Rc::new(save.clone()),
+                            check: None,
+                        }))
                         .child(text_field(
                             label,
                             t("Defaults to the hub's host name"),
@@ -2703,9 +2714,7 @@ fn add_usage_source(
                                     ButtonContent::Label(t("Add hub")),
                                     ButtonVariant::Default,
                                     ButtonSize::Xs,
-                                    move || {
-                                        url.get().trim().is_empty() || key.get().trim().is_empty()
-                                    },
+                                    move || !can_save(),
                                     save,
                                 )),
                         )

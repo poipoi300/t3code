@@ -1,24 +1,29 @@
 //! Port of apps/web/src/components/chat/SecretRequestCard.tsx SecretRequestCard and
 //! PendingSecretRequestForm. Display, link, answer and failure rules are the client's
-//! (`t3_client::thread_views::secret_request`); the answer goes through `secrets.answerRequest`.
+//! (`t3_client::thread_views::secret_request`); the answer goes through `secrets.answerRequest`
+//! on the session the card was shown on.
 //!
-//! Not ported: SecretSourceSelect and reference answers (behind the web's off-by-default
-//! `T3CODE_FEATURE_SECRETS` flag), and the form's click-to-focus (NSH gives no event target).
+//! A configured secret provider can answer instead of a pasted value (`SecretSourceSelect`): the
+//! card sends the reference and the server reads it.
+//!
+//! Not ported: the form's click-to-focus (NSH gives no event target).
 
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 
-use futures::future::LocalBoxFuture;
 use nsh_core::prelude::*;
+use t3_client::services::settings::secret_sources::{
+    INVALID_REFERENCE, REFERENCE_PLACEHOLDER, SecretSource, secret_reference,
+};
 use t3_client::thread_views::secret_request::{
-    SECRET_REQUEST_DEFAULT_PLACEHOLDER, SecretAnswerError, SecretRequestDisplay,
-    SecretRequestOutcome, SecretRequestReply, secret_request_answer_input, secret_request_display,
-    secret_request_link, secret_request_privacy_note,
+    BoundSecretAnswers, SECRET_REQUEST_DEFAULT_PLACEHOLDER, SecretAnswerError,
+    SecretRequestDisplay, SecretRequestOutcome, SecretRequestReply, secret_request_answer_input,
+    secret_request_display, secret_request_link, secret_request_privacy_note,
 };
 use t3_client::types::EnvironmentId;
 use t3_contracts::orchestration_v2::{ProjectedTurnItemVisibility, TurnItemSecretRequest};
-use t3_contracts::secret_request::SecretRequestAnswerInput;
 
 use crate::i18n::{Text, Value, t, tr};
+use crate::screens::settings::secrets::input::{SecretSourceDraft, secret_source_select};
 use crate::theme::{palette, tw};
 use crate::ui::button::{ButtonContent, ButtonSize, ButtonVariant, button};
 use crate::ui::icon::{Icon, icon};
@@ -28,26 +33,25 @@ use crate::runtime::tasks::watch;
 
 /// `serverEnvironment.answerSecretRequest`.
 pub trait SecretRequestClient {
-    fn answer(
-        &self,
-        environment: EnvironmentId,
-        input: SecretRequestAnswerInput,
-    ) -> LocalBoxFuture<'static, Result<(), SecretAnswerError>>;
+    /// Answers on the environment's current session; once it is replaced they are refused.
+    fn bind(&self, environment: &EnvironmentId) -> BoundSecretAnswers;
 }
 
 /// Overrides the host client's service (tests); screens bind from `Backend::client()`.
 #[derive(Clone)]
 pub struct SecretRequestService(pub Rc<dyn SecretRequestClient>);
 
+/// `sources` are the environment's `secretRequestSources`.
 pub fn secret_request_card(
     environment: EnvironmentId,
     item: Rc<TurnItemSecretRequest>,
     visibility: &ProjectedTurnItemVisibility,
     service: Option<SecretRequestService>,
+    sources: impl Fn() -> Vec<SecretSource> + 'static,
 ) -> AnyElement {
     match secret_request_display(&item.secret_status, visibility) {
         SecretRequestDisplay::Pending => {
-            pending_secret_request_form(environment, item, service).into_element()
+            pending_secret_request_form(environment, item, service, sources).into_element()
         }
         SecretRequestDisplay::PendingElsewhere { label } => answered_row(
             "data-v2-item-type-secret_request",
@@ -98,11 +102,28 @@ fn pending_secret_request_form(
     environment: EnvironmentId,
     item: Rc<TurnItemSecretRequest>,
     service: Option<SecretRequestService>,
+    sources: impl Fn() -> Vec<SecretSource> + 'static,
 ) -> impl IntoElement {
-    let secret = signal(String::new());
+    let sources = computed(sources);
+    let draft = SecretSourceDraft::new();
+    // `sources.find(id) ?? null`: a provider removed from the settings falls back to Value.
+    effect(move || {
+        if let Some(id) = draft.provider.get()
+            && !sources.with(|sources| sources.iter().any(|source| source.id == id))
+        {
+            draft.choose(None);
+        }
+    });
     let submitting = signal(false);
     let error = signal(None::<String>);
     let owner = Owner::current();
+    // Bound to the session the card was shown on. After a refusal the next answer binds anew,
+    // so "Review and try again" can be followed.
+    let bind = {
+        let (service, environment) = (service.clone(), environment.clone());
+        move || service.as_ref().map(|service| service.0.bind(&environment))
+    };
+    let binding = Rc::new(RefCell::new(bind()));
     let send = Rc::new({
         let item = item.clone();
         move |reply: SecretRequestReply| {
@@ -115,9 +136,11 @@ fn pending_secret_request_form(
             };
             submitting.set(true);
             error.set(None);
-            let answer = service
+            let answer = binding
+                .borrow()
                 .as_ref()
-                .map(|service| service.0.answer(environment.clone(), input));
+                .map(|binding| binding.answer(input));
+            let (binding, bind) = (binding.clone(), bind.clone());
             owner.run(|| {
                 watch(async move {
                     let result = match answer {
@@ -129,11 +152,16 @@ fn pending_secret_request_form(
                     let _ = submitting.try_set(false);
                     match result {
                         Ok(()) => {
-                            let _ = secret.try_set(String::new());
+                            let _ = draft.literal.try_set(String::new());
+                            let _ = draft.reference.try_set(String::new());
                         }
-                        Err(SecretAnswerError::Interrupted) => {}
-                        Err(SecretAnswerError::Failed(message)) => {
-                            let _ = error.try_set(Some(message));
+                        Err(failure) => {
+                            if failure == SecretAnswerError::SessionChanged {
+                                *binding.borrow_mut() = bind();
+                            }
+                            if let Some(message) = failure.message() {
+                                let _ = error.try_set(Some(message));
+                            }
                         }
                     }
                 });
@@ -142,10 +170,18 @@ fn pending_secret_request_form(
     });
     let save = {
         let send = send.clone();
-        move || {
-            send(SecretRequestReply::Save {
-                secret: secret.get_untracked(),
-            })
+        move || match draft.provider.get_untracked() {
+            None => send(SecretRequestReply::Save {
+                secret: draft.literal.get_untracked(),
+            }),
+            Some(source) => {
+                let reference = draft.reference.get_untracked();
+                if secret_reference(&source, &reference).is_none() {
+                    error.set(Some(INVALID_REFERENCE.to_owned()));
+                } else {
+                    send(SecretRequestReply::Reference { source, reference });
+                }
+            }
         }
     };
     let opener = crate::runtime::services::links::link_opener_here();
@@ -206,24 +242,71 @@ fn pending_secret_request_form(
         .child(
             view()
                 .app_class(tw("flex min-w-0 items-center gap-2"))
-                .child(
-                    view()
-                        .app_class(tw("min-w-0 flex-1"))
-                        .child(masked_text_field(
-                            secret,
-                            placeholder,
-                            item.label.0.clone(),
-                            move || submitting.get(),
-                            save.clone(),
-                        )),
-                )
+                .child({
+                    let label = item.label.0.clone();
+                    crate::screens::settings::shell::region(
+                        move || !sources.with(Vec::is_empty),
+                        move |shown| {
+                            shown.then(|| {
+                                secret_source_select(
+                                    label.clone(),
+                                    move || sources.get(),
+                                    draft.provider,
+                                    move || submitting.get(),
+                                    move |next| {
+                                        draft.choose(next);
+                                        error.set(None);
+                                    },
+                                )
+                            })
+                        },
+                    )
+                })
+                .child({
+                    let (label, save) = (item.label.0.clone(), save.clone());
+                    crate::screens::settings::shell::region(
+                        move || draft.provider.with(Option::is_some),
+                        move |reference| {
+                            let save = save.clone();
+                            let field = if reference {
+                                crate::ui::input::editable_input()
+                                    .label(label.clone())
+                                    .placeholder(t(REFERENCE_PLACEHOLDER))
+                                    .value(move || draft.reference.get())
+                                    .on_change(move |value: &str| {
+                                        draft.reference.set(value.to_owned());
+                                        error.set(None);
+                                    })
+                                    .submit_behavior(SubmitBehavior::Submit)
+                                    .on_submit(move |_: &str| save())
+                                    .disabled(move || submitting.get())
+                                    .app_class(tw("h-9 w-full min-w-0 rounded-lg border border-input bg-background px-3 font-mono text-sm"))
+                                    .into_element()
+                            } else {
+                                // A masked field keeps the value from screen readers too.
+                                masked_text_field(
+                                    draft.literal,
+                                    placeholder.clone(),
+                                    label.clone(),
+                                    move || submitting.get(),
+                                    save,
+                                )
+                                .into_element()
+                            };
+                            view().app_class(tw("min-w-0 flex-1")).child(field)
+                        },
+                    )
+                })
                 .child(button(
                     ButtonContent::Label(t("Save securely")),
                     ButtonVariant::Default,
                     ButtonSize::Default,
                     move || {
                         submitting.get()
-                            || secret.with(|s| t3_contracts::wire::trim_js(s).is_empty())
+                            || match draft.provider.get() {
+                                None => draft.literal.with(|s| t3_contracts::wire::trim_js(s).is_empty()),
+                                Some(_) => draft.reference.with(|s| t3_contracts::wire::trim_js(s).is_empty()),
+                            }
                     },
                     save,
                 )),

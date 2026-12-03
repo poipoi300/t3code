@@ -1,9 +1,10 @@
 //! Port of packages/client-runtime/src/secretRequest.ts and the web's `answerSecretRequest`
 //! command (apps/web/src/state/server.ts, `secrets.answerRequest`).
 //!
-//! Reference answers (`SecretSourceSelect`, `secretRequestSources`) are behind the web build's
-//! `T3CODE_FEATURE_SECRETS` flag, off by default, so the card offers no sources and they are not
-//! ported here.
+//! Reference answers name a configured secret provider (`secretRequestSources`); the server reads
+//! the reference, so the card never holds the value it points at.
+
+use std::rc::Rc;
 
 use futures::{FutureExt, future::LocalBoxFuture};
 use serde_json::Value;
@@ -14,11 +15,14 @@ use t3_contracts::orchestration_v2::{
 };
 use t3_contracts::orchestration_v2_id_table::IdOrIndex;
 use t3_contracts::rpc::WsSecretsAnswerRequestRpc;
+use t3_contracts::secret_reference::SecretProviderId;
 use t3_contracts::secret_request::{SecretRequestAnswer, SecretRequestAnswerInput};
 
+use crate::ClientError;
 use crate::composition::ClientRuntime;
 use crate::platform::Platform;
 use crate::rpc::{RpcCallError, RpcEndpoint};
+use crate::services::settings::secret_sources::secret_reference;
 use crate::types::EnvironmentId;
 
 pub const SECRET_REQUEST_DEFAULT_PLACEHOLDER: &str = "Paste the secret";
@@ -334,10 +338,17 @@ fn reason_link(reason: &str) -> Option<String> {
     (links.len() == 1).then(|| links.remove(0))
 }
 
-/// The answers this build's card offers (references are feature-flagged off; see the module doc).
+/// The card's answers. No `Debug`: `Save` holds the typed secret.
 #[derive(Clone, PartialEq, Eq)]
 pub enum SecretRequestReply {
-    Save { secret: String },
+    Save {
+        secret: String,
+    },
+    /// `reference` is the typed text; only a valid reference on `source` is sent.
+    Reference {
+        source: SecretProviderId,
+        reference: String,
+    },
     Decline,
 }
 
@@ -351,6 +362,9 @@ pub fn secret_request_answer_input(
     };
     let answer = match reply {
         SecretRequestReply::Decline => SecretRequestAnswer::Decline,
+        SecretRequestReply::Reference { source, reference } => SecretRequestAnswer::Reference {
+            reference: secret_reference(&source, &reference)?,
+        },
         SecretRequestReply::Save { secret } => {
             let secret = t3_contracts::wire::trim_js(&secret);
             if secret.is_empty() {
@@ -427,7 +441,40 @@ pub fn secret_request_failure_message(error: &RpcCallError) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecretAnswerError {
     Interrupted,
+    /// Refused before sending: the card's session was replaced. Nothing reached the server.
+    SessionChanged,
+    /// Sent, but the reply was lost: the answer may have been saved. Never sent again.
+    DeliveryUnknown,
     Failed(String),
+}
+
+impl SecretAnswerError {
+    /// What the card says; `None` for an interruption.
+    pub fn message(&self) -> Option<String> {
+        match self {
+            Self::Interrupted => None,
+            Self::SessionChanged => Some(ClientError::SessionChanged.to_string()),
+            Self::DeliveryUnknown => Some(ClientError::DeliveryUnknown.to_string()),
+            Self::Failed(message) => Some(message.clone()),
+        }
+    }
+}
+
+pub type SecretAnswer = LocalBoxFuture<'static, Result<(), SecretAnswerError>>;
+
+/// Answers bound to the session a card was shown on. Once that session is replaced, every
+/// answer is refused with `SessionChanged` and nothing is sent.
+#[derive(Clone)]
+pub struct BoundSecretAnswers(Rc<dyn Fn(SecretRequestAnswerInput) -> SecretAnswer>);
+
+impl BoundSecretAnswers {
+    pub fn new(answer: impl Fn(SecretRequestAnswerInput) -> SecretAnswer + 'static) -> Self {
+        Self(Rc::new(answer))
+    }
+
+    pub fn answer(&self, input: SecretRequestAnswerInput) -> SecretAnswer {
+        (self.0)(input)
+    }
 }
 
 /// `serverEnvironment.answerSecretRequest`, over the environment's live session.
@@ -441,30 +488,37 @@ impl<P: Platform + Clone + 'static> SecretRequests<P> {
         Self { runtime }
     }
 
-    pub fn answer(
-        &self,
-        environment: EnvironmentId,
-        input: SecretRequestAnswerInput,
-    ) -> LocalBoxFuture<'static, Result<(), SecretAnswerError>> {
-        let session = self
-            .runtime
-            .client(&environment)
-            .and_then(|client| client.session());
-        async move {
-            let Some(session) = session else {
-                return Err(SecretAnswerError::Failed(SECRET_REQUEST_FAILURE.to_owned()));
-            };
-            match session.command::<WsSecretsAnswerRequestRpc>(input).await {
-                Ok(()) => Ok(()),
-                Err(RpcCallError::Interrupted) => Err(SecretAnswerError::Interrupted),
-                Err(error) => Err(SecretAnswerError::Failed(secret_request_failure_message(
-                    &error,
-                ))),
+    /// Binds answers to the environment's current session. Without one, every answer is refused.
+    pub fn bind(&self, environment: &EnvironmentId) -> BoundSecretAnswers {
+        let binding = self.runtime.bind_action(environment, ()).ok();
+        let runtime = self.runtime.clone();
+        BoundSecretAnswers::new(move |input| {
+            let session = binding
+                .as_ref()
+                .and_then(|binding| binding.endpoint(&runtime, Some(&())).ok());
+            async move {
+                let Some(session) = session else {
+                    return Err(SecretAnswerError::SessionChanged);
+                };
+                session
+                    .command::<WsSecretsAnswerRequestRpc>(input)
+                    .await
+                    .map_err(|error| match error {
+                        RpcCallError::Interrupted => SecretAnswerError::Interrupted,
+                        RpcCallError::Unknown => SecretAnswerError::DeliveryUnknown,
+                        RpcCallError::NotSent(ClientError::Disconnected) => {
+                            SecretAnswerError::SessionChanged
+                        }
+                        error => SecretAnswerError::Failed(secret_request_failure_message(&error)),
+                    })
             }
-        }
-        .boxed_local()
+            .boxed_local()
+        })
     }
 }
+
+#[cfg(test)]
+mod session_tests;
 
 #[cfg(test)]
 mod tests {

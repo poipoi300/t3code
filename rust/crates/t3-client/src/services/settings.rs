@@ -8,6 +8,7 @@ pub mod scope;
 pub mod scoped;
 pub mod search;
 mod search_items;
+pub mod secret_sources;
 pub mod service;
 pub mod sessions;
 

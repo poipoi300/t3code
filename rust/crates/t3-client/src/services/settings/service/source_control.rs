@@ -34,7 +34,7 @@ pub struct HostCredentials {
     pub tokens: BTreeMap<String, SavedToken>,
     pub hosts: BTreeMap<String, HostChoice>,
     pub signed_in: bool,
-    pub sources: Vec<(String, String)>,
+    pub sources: Vec<crate::services::settings::secret_sources::SecretSource>,
 }
 
 #[derive(Clone, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -162,17 +162,7 @@ pub fn credentials(view: &SettingsScopeView, provider: &str, app_host: &str) -> 
             .and_then(|sign_ins| sign_ins.get(app_host))
             .and_then(Value::as_str)
             .is_some_and(|value| !value.is_empty()),
-        sources: if config.secret_references == Some(true) {
-            config
-                .settings
-                .secret_providers
-                .iter()
-                .filter(|(_, provider)| provider.kind == "one_password")
-                .map(|(id, provider)| (id.0.clone(), provider.label.0.clone()))
-                .collect()
-        } else {
-            Vec::new()
-        },
+        sources: crate::services::settings::secret_sources::secret_sources(Some(config)),
     }
 }
 

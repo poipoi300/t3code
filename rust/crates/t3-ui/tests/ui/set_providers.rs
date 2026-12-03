@@ -138,6 +138,12 @@ fn Providers(props: ProvidersFixture) -> impl IntoElement {
                 "limits":{"providers":{"allowedDrivers":["claudeAgent"],"lockedInstanceFields":{"codex":["displayName"]}}}
             });
         }
+        if props.scenario == "secret-sources" {
+            config["secretReferences"] = json!(true);
+            config["settings"]["secretProviders"] = json!({
+                "vault": {"kind":"one_password","label":"Personal vault","config":{"account":"my.1password.com"}}
+            });
+        }
         if props.scenario == "project-overrides" {
             config["environment"]["capabilities"]["projectProviderInstanceOverrides"] = json!(true);
             config["settings"]["projectSettingsOverrides"]["project"] =
@@ -823,6 +829,58 @@ fn provider_update_keeps_hub_dialog_and_auth_subscription() {
         calls(&mut app, &probe, "server.updateSettings")[0]["patch"]["usageLimitSources"]["cliproxy-draft.test"]
             ["url"],
         "https://draft.test"
+    );
+}
+
+/// AddUsageLimitSourceDialog's SecretSourceInput: the management key can be a reference to a
+/// configured provider, saved as that reference; an invalid one cannot be saved.
+#[test]
+fn a_hub_management_key_is_saved_as_a_reference() {
+    let (mut app, probe) = scenario("secret-sources");
+    app.wait_for("Usage providers").unwrap();
+    app.press("role:button[Add hub]").unwrap();
+    app.type_text("label:Hub URL", "https://vault-hub.test")
+        .unwrap();
+    app.press("role:combobox[Management key source]")
+        .expect("the key's source select");
+    app.press("role:option[Personal vault]").unwrap();
+    app.type_text("label:Management key reference", "hub-key")
+        .unwrap();
+    app.wait_for("Use a 1Password reference like op://vault/item/field.")
+        .expect("the definition's message");
+    assert!(
+        !app.screen()
+            .enabled("role:dialog[Add a CLIProxyAPI hub] >> role:button[Add hub]")
+            .unwrap(),
+        "an invalid reference cannot be saved"
+    );
+    app.clear("label:Management key reference").unwrap();
+    app.type_text(
+        "label:Management key reference",
+        "op://Private/Hub/management key",
+    )
+    .unwrap();
+    app.press("role:dialog[Add a CLIProxyAPI hub] >> role:button[Add hub]")
+        .unwrap();
+    app.settle();
+    let updates = calls(&mut app, &probe, "server.updateSettings");
+    assert_eq!(
+        updates.last().expect("the hub write")["patch"]["usageLimitSources"]["cliproxy-vault-hub.test"]
+            ["managementKey"],
+        json!({"provider":"vault","reference":"op://Private/Hub/management key"})
+    );
+}
+
+#[test]
+fn a_hub_offers_no_key_source_without_secret_references() {
+    let (mut app, _probe) = scenario("");
+    app.wait_for("role:button[Sign out]").unwrap();
+    app.press("role:button[Add hub]").unwrap();
+    app.wait_for("label:Management key").unwrap();
+    assert!(
+        !app.screen()
+            .matches("role:combobox[Management key source]")
+            .unwrap()
     );
 }
 
