@@ -463,6 +463,40 @@ fn notebook_rasters_are_capped_per_output_and_per_notebook() {
 }
 
 #[component]
+fn NotebookTables() -> impl IntoElement {
+    // One table of 15 columns by 100 rows (1,500 cells) in each of three markdown cells; the
+    // first cell of its header names it.
+    let table = |n: usize| {
+        let header = format!("|grid-{n}{}|\n", "|h".repeat(14));
+        let delimiter = format!("{}|\n", "|-".repeat(15));
+        let row = format!("{}|\n", "|c".repeat(15));
+        format!("{header}{delimiter}{}", row.repeat(99))
+    };
+    let cells = (1..=3)
+        .map(|n| serde_json::json!({"cell_type": "markdown", "source": table(n)}))
+        .collect();
+    surface_fixture(notebook_fixture(cells))
+}
+
+#[test]
+fn the_markdown_cells_of_a_notebook_draw_tables_from_one_budget() {
+    // The notebook allows 4,000 table cells in all: the first two cells' tables are drawn as
+    // grids, the third reads as lines of cells (its header's cells joined), not a grid of its own.
+    for viewport in [DESKTOP, PHONE] {
+        let mut app = start_root(viewport, Root::of::<NotebookTables>());
+        app.wait_for("text:grid-1")
+            .expect("the first table is a grid");
+        app.wait_for("text:grid-2")
+            .expect("the second table is a grid");
+        app.wait_for("text:/grid-3 \\| h/")
+            .expect("the third table reads as lines");
+        assert_eq!(app.screen().count("text:grid-1").expect("grids"), 1);
+        assert_eq!(app.screen().count("text:grid-2").expect("grids"), 1);
+        assert_eq!(app.screen().count("text:grid-3").expect("grids"), 0);
+    }
+}
+
+#[component]
 fn NotebookOutputFallbacks() -> impl IntoElement {
     surface_fixture(notebook_fixture(vec![
         saved_cell(vec![
