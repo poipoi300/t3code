@@ -18,6 +18,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 WORKER_FIXTURE = HERE.parents[2] / "t3-preview" / "driver" / "tests" / "worker-fixture.cjs"
+THREAD_SAMPLE = HERE.parents[3] / "fixtures" / "samples" / "OrchestrationV2AppThread.jsonl"
 VIEWPORT_JPEG = (HERE / "prv_2.jpg").read_bytes()
 
 PLAYWRIGHT = """
@@ -79,6 +80,44 @@ def pairing_url(server):
     raise RuntimeError("private preview server did not issue a pairing URL")
 
 
+def seed_thread(database: Path) -> None:
+    # Start from the exported contract so the payload includes all required fields.
+    with THREAD_SAMPLE.open(encoding="utf-8") as samples:
+        thread = json.loads(samples.readline())
+    timestamp = "2026-01-01T00:00:00Z"
+    thread.update(
+        createdBy="user",
+        creationSource="web",
+        id="thread",
+        projectId="project",
+        title="Preview test",
+        providerInstanceId="codex",
+        modelSelection={"instanceId": "codex", "model": "gpt-5.4"},
+        runtimeMode="full-access",
+        interactionMode="default",
+        branch=None,
+        worktreePath=None,
+        activeProviderThreadId=None,
+        lineage={"rootThreadId": "thread", "parentThreadId": None, "relationshipToParent": None},
+        forkedFrom=None,
+        createdAt=timestamp,
+        updatedAt=timestamp,
+        archivedAt=None,
+        settledAt=None,
+        settledOverride=None,
+        lastVisitedAt=None,
+        deletedAt=None,
+    )
+    with sqlite3.connect(database) as conn:
+        conn.execute("""
+            INSERT INTO orchestration_v2_projection_threads
+              (thread_id, project_id, title, default_provider, provider_instance_id,
+               runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+            VALUES (:id, :projectId, :title, :providerInstanceId, :providerInstanceId,
+                    :runtimeMode, :interactionMode, :createdAt, :updatedAt, :payload_json)
+        """, dict(thread, payload_json=json.dumps(thread)))
+
+
 def run(width, args):
     with tempfile.TemporaryDirectory(prefix="preview-live-", dir=args.scratch) as private:
         root = Path(private)
@@ -110,14 +149,7 @@ def run(width, args):
             )
             try:
                 url = pairing_url(server)
-                with sqlite3.connect(server_dir / "userdata/statev2.sqlite") as conn:
-                    conn.execute("""
-                        INSERT INTO orchestration_v2_projection_threads
-                          (thread_id, project_id, title, default_provider, runtime_mode,
-                           interaction_mode, created_at, updated_at, payload_json)
-                        VALUES ('thread', 'project', 'Preview test', 'codex', 'full-access',
-                                'default', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '{}')
-                    """)
+                seed_thread(server_dir / "userdata/statev2.sqlite")
                 info = root / "test-info.json"
                 with os.fdopen(os.open(info, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as out:
                     json.dump({"clientDir": str(root / "client"), "pairingUrl": url}, out)

@@ -19,6 +19,6 @@ bash <build root>/access/secret-service.sh \
 
 The server's home is the private directory too (`HOME` and `--home-dir`), so nothing reads the
 account's own. A failed test prints the end of the server's log, which goes with the directory.
-The exit code is the larger of the two test exit codes. The script writes one row into the server's
-`orchestration_v2_projection_threads` table, so it follows that schema; update the insert when the
-table changes.
+The exit code is the larger of the two test exit codes. The script seeds one row in
+`orchestration_v2_projection_threads` from the exported `OrchestrationV2AppThread.jsonl` contract
+sample. Each test waits for the server to load that projection before opening the preview.

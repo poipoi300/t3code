@@ -4,7 +4,7 @@ use crate::{
     pr_2::app_at,
     support::{DESKTOP, PHONE},
 };
-use futures::{FutureExt, future::LocalBoxFuture, stream::LocalBoxStream};
+use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::LocalBoxStream};
 use nsh_core::{platform::Lifecycle, prelude::*};
 use nsh_engine::Root;
 use serde_json::json;
@@ -874,10 +874,23 @@ fn LiveAnnotationFixture() -> impl IntoElement {
     run(async move {
         loading.load().await.expect("load real composer drafts");
         let environment = pair.await.expect("pair real preview host");
-        paired.set(Some(ThreadKey {
+        let key = ThreadKey {
             environment,
             thread: ThreadId("thread".into()),
-        }));
+        };
+        let mut changes = client.store().subscribe();
+        client.open_thread(&key);
+        while changes.next().await.is_some() {
+            let snapshot = client.store().snapshot();
+            if snapshot.environments[&key.environment]
+                .threads
+                .get(&key.thread)
+                .is_some_and(|thread| thread.status == t3_client::types::SyncStatus::Live)
+            {
+                paired.set(Some(key));
+                return;
+            }
+        }
     }
     .boxed_local());
     let verified = signal(false);
