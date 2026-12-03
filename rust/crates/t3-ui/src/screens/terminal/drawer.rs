@@ -885,6 +885,7 @@ fn drawer_body(drawer: Drawer, keys: Option<Keybindings>) -> impl IntoElement {
     }
 
     let aside = element_ref();
+    let visible = drawer.visible;
     if let Some(keys) = keys {
         keys.context.focus_within(aside, "terminalFocus");
     }
@@ -892,6 +893,7 @@ fn drawer_body(drawer: Drawer, keys: Option<Keybindings>) -> impl IntoElement {
     let resize_handle = nsh_base::resize_handle()
         .axis(nsh_core::geometry::Axis::Vertical)
         .edge(Some(nsh_base::HandleEdge::Leading))
+        .disabled(move || !visible.get())
         .accessibility_label(Some(SharedString::from(t("Resize terminal"))))
         .on_drag_start(move || {
             drag.replace(Some(DrawerDrag::start(0.0, drawer_height())));
@@ -925,6 +927,7 @@ fn drawer_body(drawer: Drawer, keys: Option<Keybindings>) -> impl IntoElement {
     view()
         .element_ref(&aside)
         .test_id("thread-terminal-drawer")
+        .accessibility_elements_hidden(move || !visible.get())
         .app_class(tw("relative flex min-w-0 flex-col overflow-hidden bg-background z-45 shrink-0 border-t border-border/80"))
         .h(height)
         .child(resize_handle)
@@ -950,6 +953,7 @@ struct ActionLabels {
 }
 
 fn empty_state(drawer: Drawer, label: Rc<dyn Fn() -> String>) -> impl IntoElement {
+    let visible = drawer.visible;
     view()
         .app_class(tw("flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-4 py-6 text-center text-sm text-muted-foreground"))
         .child(text(t("No terminal sessions for this thread yet.")))
@@ -962,7 +966,7 @@ fn empty_state(drawer: Drawer, label: Rc<dyn Fn() -> String>) -> impl IntoElemen
                     ButtonContent::Label(label),
                     ButtonVariant::Outline,
                     ButtonSize::Xs,
-                    move || !disabled.can_operate(),
+                    move || !visible.get() || !disabled.can_operate(),
                     move || {
                         if drawer.can_operate() {
                             drawer.launch(Placement::New);
@@ -977,13 +981,14 @@ fn empty_state(drawer: Drawer, label: Rc<dyn Fn() -> String>) -> impl IntoElemen
 fn terminal_panes(drawer: Drawer, labels: ActionLabels) -> impl IntoElement {
     let presentation = drawer.presentation;
     let has_sidebar = computed(move || presentation.with(|p| p.has_sidebar));
+    let visible = drawer.visible;
     let bar_drawer = drawer.clone();
     let bar_labels = labels.clone();
     let sidebar_drawer = drawer.clone();
     view()
         .app_class(tw("flex min-h-0 w-full flex-1 flex-col"))
         .child(dynamic(move || {
-            (!has_sidebar.get()).then(|| {
+            (!has_sidebar.get() && visible.get()).then(|| {
                 let (drawer, labels) = (bar_drawer.clone(), bar_labels.clone());
                 untracked(|| floating_actions(drawer, labels).into_element())
             })
@@ -1004,8 +1009,12 @@ fn terminal_panes(drawer: Drawer, labels: ActionLabels) -> impl IntoElement {
                     )
                     .child(dynamic(move || {
                         has_sidebar.get().then(|| {
-                            let (drawer, labels) = (sidebar_drawer.clone(), labels.clone());
-                            untracked(|| terminal_sidebar(drawer, labels).into_element())
+                            if visible.get() {
+                                let (drawer, labels) = (sidebar_drawer.clone(), labels.clone());
+                                untracked(|| terminal_sidebar(drawer, labels).into_element())
+                            } else {
+                                view().app_class(tw("w-36 min-w-36")).into_element()
+                            }
                         })
                     })),
             ),
@@ -1069,6 +1078,7 @@ fn floating_actions(drawer: Drawer, labels: ActionLabels) -> impl IntoElement {
     );
     let (da, db, dc, dd) = (drawer.clone(), drawer.clone(), drawer.clone(), drawer);
     view()
+        .test_id("thread-terminal-toolbar")
         .app_class(tw("pointer-events-none absolute right-2 top-2 z-20"))
         .child(
             view()
@@ -1187,6 +1197,7 @@ fn terminal_split_panes(drawer: Drawer) -> impl IntoElement {
                         launch,
                         ViewportFocus {
                             ready,
+                            visible: Some(visible),
                             consumed: Some(Rc::new(move || pending.set(None))),
                         },
                         exited,
@@ -1255,6 +1266,7 @@ fn terminal_sidebar(drawer: Drawer, labels: ActionLabels) -> impl IntoElement {
     let groups = computed(move || presentation.with(|p| p.groups.clone()));
     let close_shortcut = labels.close_shortcut.clone();
     view()
+        .test_id("thread-terminal-tabs")
         .app_class(tw("flex w-36 min-w-36 flex-col border border-border/70 bg-muted/10"))
         .child(
             view()

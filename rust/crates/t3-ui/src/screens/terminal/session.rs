@@ -5,6 +5,7 @@
 //!
 //! Output arrives in bursts: notices coalesce, and the surface is written once per display
 //! frame with only what it has not shown (`terminal_drawer::synchronize_terminal_session`).
+use futures::future::LocalBoxFuture;
 use nsh_core::prelude::*;
 use std::{cell::RefCell, rc::Rc, time::Duration};
 use t3_client::{
@@ -20,7 +21,7 @@ use t3_client::{
     },
 };
 
-use super::emulator::{TerminalSurface, terminal_surface};
+use super::emulator::{TerminalSurface, terminal_surface_with_visibility};
 use crate::{i18n::t, runtime::services::terminal::TerminalServices};
 
 use crate::runtime::tasks::watch;
@@ -171,9 +172,28 @@ fn report(surface: &TerminalSurface, error: ClientError, fallback: String) {
     surface.clone().write(&system_message(&message));
 }
 
+fn connect_input(
+    surface: &TerminalSurface,
+    write: impl Fn(String) -> Option<LocalBoxFuture<'static, Result<(), ClientError>>> + 'static,
+) {
+    let target = surface.downgrade();
+    surface.on_data(move |data| {
+        let Some(written) = write(data) else { return };
+        let target = target.clone();
+        watch(async move {
+            if let Err(error) = written.await
+                && let Some(target) = target.upgrade()
+            {
+                report(&target, error, t("Terminal write failed"));
+            }
+        });
+    });
+}
+
 /// The drawer consumes a request only once. The setup terminal can opt into automatic focus.
 pub struct ViewportFocus {
     pub(super) ready: Memo<bool>,
+    pub(super) visible: Option<Memo<bool>>,
     pub(super) consumed: Option<Rc<dyn Fn()>>,
 }
 
@@ -181,6 +201,7 @@ impl From<Memo<bool>> for ViewportFocus {
     fn from(ready: Memo<bool>) -> Self {
         Self {
             ready,
+            visible: None,
             consumed: None,
         }
     }
@@ -197,28 +218,22 @@ pub fn terminal_viewport(
     focus: impl Into<ViewportFocus>,
     on_session_exited: Rc<dyn Fn()>,
 ) -> impl IntoElement {
+    let ViewportFocus {
+        ready,
+        visible,
+        consumed,
+    } = focus.into();
     let lease = services.0.session(&key, &terminal, &launch);
     let surface = TerminalSurface::default();
     let pump: Rc<RefCell<Option<SessionPump>>> = Rc::default();
     surface.set_read_only(!services.0.can_operate(&key));
     {
-        let (services, key, terminal, target) = (
-            services.clone(),
-            key.clone(),
-            terminal.clone(),
-            surface.clone(),
-        );
-        surface.on_data(move |data| {
-            if !services.0.can_operate(&key) {
-                return;
-            }
-            let written = services.0.write(&key, &terminal, data);
-            let target = target.clone();
-            watch(async move {
-                if let Err(error) = written.await {
-                    report(&target, error, t("Terminal write failed"));
-                }
-            });
+        let (services, key, terminal) = (services.clone(), key.clone(), terminal.clone());
+        connect_input(&surface, move |data| {
+            services
+                .0
+                .can_operate(&key)
+                .then(|| services.0.write(&key, &terminal, data))
         });
     }
     {
@@ -299,8 +314,7 @@ pub fn terminal_viewport(
             }
         });
     }
-    let terminal = terminal_surface(surface.clone(), label);
-    let ViewportFocus { ready, consumed } = focus.into();
+    let terminal = terminal_surface_with_visibility(surface.clone(), label, visible);
     effect(move || {
         if ready.get() {
             let surface = surface.clone();
@@ -328,6 +342,19 @@ mod tests {
     use t3_client::services::terminal::{AttachGenerations, TerminalBufferState};
     use t3_client::services::terminal_sessions::SessionMode;
     use t3_contracts::terminal::TerminalAttachStreamEvent;
+
+    #[test]
+    fn dropping_a_viewport_releases_its_input_listener() {
+        let surface = TerminalSurface::default();
+        let writer = Rc::new(std::cell::Cell::new(None));
+        let released = Rc::downgrade(&writer);
+        connect_input(&surface, move |_| writer.take());
+        drop(surface);
+        assert!(
+            released.upgrade().is_none(),
+            "the listener retained the surface"
+        );
+    }
 
     /// Counts the work the pump does on the surface.
     #[derive(Default)]
