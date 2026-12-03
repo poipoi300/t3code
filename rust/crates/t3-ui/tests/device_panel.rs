@@ -53,13 +53,18 @@ enum Scenario {
     EmptyStream,
     Mirror,
     Refused,
+    Tools,
 }
 
 impl Scenario {
     fn mounts_active_device(self) -> bool {
         matches!(
             self,
-            Self::CloseAfterSwitch | Self::ReadOnlyActive | Self::Mirror | Self::Refused
+            Self::CloseAfterSwitch
+                | Self::ReadOnlyActive
+                | Self::Mirror
+                | Self::Refused
+                | Self::Tools
         )
     }
 
@@ -103,6 +108,13 @@ fn state(enabled: bool, onboarded: bool, open: bool) -> Value {
     })
 }
 
+fn detail(network: bool) -> Value {
+    json!({"hostId":"mac","deviceId":"pixel","readAt":NOW,
+        "foregroundApp":{"id":"com.example.app"},
+        "settings":{"appearance":"light","textSize":"default","reduceMotion":false,
+            "networkEnabled":network}})
+}
+
 fn session(thread: &str) -> Value {
     json!({"hostId":"mac","deviceId":"pixel","threadId":thread,"platform":"android","openedAt":NOW})
 }
@@ -123,6 +135,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         10 => Scenario::EmptyStream,
         11 => Scenario::Mirror,
         12 => Scenario::Refused,
+        13 => Scenario::Tools,
         _ => panic!("unknown fixture"),
     };
     t3_ui::theme::install(&Default::default());
@@ -248,6 +261,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         }
         Scenario::ReadOnlyActive => {
             host_server.stream_snapshot(STATE, vec![state(true, true, true)]);
+            host_server.reply("device.detail", Ok(detail(false)));
             host_server.hub().push_still(HubReply::Body(png(100, 200)));
             host_server.hub().push_socket(HubSocket::default());
         }
@@ -276,6 +290,35 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             let capture = hub.clone();
             on_key("f7", move |_| {
                 capture.push_still(HubReply::Body(png(100, 200)))
+            });
+        }
+        Scenario::Tools => {
+            host_server.stream_snapshot(STATE, vec![state(true, true, true)]);
+            host_server.reply("device.detail", Ok(detail(false)));
+            for network in [true, true, true, true, true] {
+                host_server.reply("device.action", Ok(detail(network)));
+            }
+            let hub = host_server.hub();
+            hub.push_still(HubReply::Body(png(100, 200)));
+            hub.push_socket(socket.clone());
+            let tree = json!({"nodes":[
+                {"id":0,"bounds":{"left":0,"top":0,"right":100,"bottom":200}},
+                {"id":1,"text":"Sign in","className":"android.widget.Button",
+                    "bounds":{"left":10,"top":20,"right":60,"bottom":40}}]});
+            for _ in 0..20 {
+                hub.push_for(
+                    "/vendor/serve-emu/api/accessibility",
+                    HubReply::Body(tree.to_string().into_bytes()),
+                );
+            }
+            let clipboard = host_server.platform().fake;
+            on_key("f7", move |_| {
+                clipboard.push_host(Ok(t3_client::platform::HostReply::Mime(vec![
+                    t3_client::platform::MimeData {
+                        mime: "text/plain".into(),
+                        bytes: b"pasted text".to_vec(),
+                    },
+                ])))
             });
         }
         Scenario::EmptyStream => {
@@ -369,6 +412,10 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             }
             Scenario::ReadOnly | Scenario::EmptyStream => {}
             Scenario::ReadOnlyActive => {
+                assert!(
+                    host_server.calls("device.action").is_empty(),
+                    "a watcher changed the device"
+                );
                 // A watcher never opens the input socket and never POSTs a capture it cannot use.
                 assert!(
                     host_server.hub().socket_urls().is_empty(),
@@ -379,6 +426,36 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                 // The first attempt and three renewals, then the panel stops asking.
                 assert_eq!(host_server.hub().screenshot_requests(), 4);
                 assert!(host_server.hub().socket_urls().is_empty());
+            }
+            Scenario::Tools => {
+                assert_eq!(
+                    host_server.calls("device.action"),
+                    [
+                        json!({"type":"setToggle","setting":"networkEnabled","value":true,
+                            "hostId":"mac","deviceId":"pixel"}),
+                        json!({"type":"terminateApp","appId":"com.example.app",
+                            "hostId":"mac","deviceId":"pixel"}),
+                        json!({"type":"openUrl","url":"myapp://home",
+                            "hostId":"mac","deviceId":"pixel"}),
+                        json!({"type":"setLocation","latitude":35.6762,"longitude":139.6503,
+                            "hostId":"mac","deviceId":"pixel"}),
+                        json!({"type":"setPermission","appId":"com.example.app",
+                            "permission":"camera","decision":"grant",
+                            "hostId":"mac","deviceId":"pixel"}),
+                    ]
+                );
+                let texts: Vec<_> = socket
+                    .sent_json()
+                    .into_iter()
+                    .filter(|message| message["type"] == "text")
+                    .collect();
+                assert_eq!(texts, [json!({"type":"text","text":"pasted text"})]);
+                assert!(host_server.hub().requests().iter().any(|request| {
+                    request.method == "GET"
+                        && request
+                            .url
+                            .contains("/vendor/serve-emu/api/accessibility?device=pixel")
+                }));
             }
             Scenario::Mirror => {
                 let sent = socket.sent_json();
@@ -772,6 +849,16 @@ fn a_watching_session_cannot_drive_the_mirror() {
     std::thread::sleep(std::time::Duration::from_millis(500));
     refuses_press(&mut app, "role:button[Home]");
     refuses_press(&mut app, "role:button[Back]");
+    // The tools open, but a watcher's controls stay disabled once the settings arrive.
+    app.press("role:button[Device tools]").expect("open tools");
+    app.wait_for("role:switch[Network]").expect("tools");
+    app.wait_for_gone(
+        "Reading device settings…",
+        std::time::Duration::from_secs(10),
+    )
+    .expect("settings read");
+    refuses_press(&mut app, "role:switch[Network]");
+    refuses_press(&mut app, "role:button[Terminate]");
     verify(&mut app);
 }
 
@@ -783,5 +870,40 @@ fn a_hub_that_keeps_refusing_tickets_is_asked_a_bounded_number_of_times() {
         .expect("the panel gives up");
     app.wait_for("role:button[Reconnect]")
         .expect("and offers a retry");
+    verify(&mut app);
+}
+
+#[test]
+fn an_operator_changes_the_device_through_its_tools() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = app(Scenario::Tools);
+    app.wait_for("role:button[Home]").expect("rail");
+    press_when_enabled(&mut app, "role:button[Home]");
+    app.press("role:button[Device tools]").expect("open tools");
+    app.wait_for("Tools").expect("tools panel");
+    press_when_enabled(&mut app, "role:switch[Network]");
+    press_when_enabled(&mut app, "role:button[Terminate]");
+    app.type_text("text:https://… or myapp://", "myapp://home")
+        .expect("url");
+    press_when_enabled(&mut app, "role:button[Open]");
+    press_when_enabled(&mut app, "role:button[Location preset]");
+    app.press("role:menuitem[Tokyo]").expect("preset");
+    // The permission goes to the foreground app when no app id is typed.
+    press_when_enabled(&mut app, "role:button[Grant]");
+    // The overlay draws the hub's accessibility frames over the mirror.
+    press_when_enabled(&mut app, "role:switch[Overlay element frames]");
+    app.wait_for("Sign in").expect("overlay label");
+    // A paste chord sends the clipboard's text to the emulator.
+    app.press_key("f7").expect("script the clipboard");
+    // A touch on the screen focuses it, as a click does in the browser.
+    app.drag(
+        "id:device-frame",
+        Point {
+            x: px(4.0),
+            y: px(4.0),
+        },
+    )
+    .expect("focus the screen");
+    app.press_key("ctrl+v").expect("paste");
     verify(&mut app);
 }

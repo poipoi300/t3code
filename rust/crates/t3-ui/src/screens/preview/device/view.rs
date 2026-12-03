@@ -16,7 +16,7 @@ use crate::{
 };
 use nsh_core::{KeyEvent, element::ImageSrc, prelude::*};
 use t3_client::{
-    device_stream::{DeviceInput, TouchPhase},
+    device_stream::{DeviceInput, TouchPhase, hub_api::AxElement},
     platform::Platform,
     workspace::project_files::assets::preview_data_url,
 };
@@ -26,11 +26,12 @@ use t3_contracts::device::{DevicePlatform, DeviceSummary};
 pub(super) const RAIL_WIDTH: f64 = 56.;
 
 pub(super) fn stream_view<P: Platform + Clone + 'static>(
-    _panel: Panel<P>,
+    panel: Panel<P>,
     mirror: Mirror,
     device: DeviceSummary,
     description: String,
     can_operate: bool,
+    ax: Signal<Vec<AxElement>>,
 ) -> impl IntoElement {
     let platform = device.platform.clone();
     let host = signal((0.0_f32, 0.0_f32));
@@ -83,7 +84,27 @@ pub(super) fn stream_view<P: Platform + Clone + 'static>(
     let touch = move |phase: TouchPhase, (x, y): (f64, f64)| {
         mirror.send(DeviceInput::Touch { phase, x, y });
     };
+    // `onPaste` → `sendText`: Android takes text; serve-sim input is HID codes, which cannot.
+    let android = platform == DevicePlatform::Android;
+    let paste = move || {
+        if !(android && can_operate && mirror.input_connected()) {
+            return;
+        }
+        panel.tasks.spawn(async move {
+            if let Some(text) = panel.service.get().clipboard_text().await {
+                let _ = mirror.send(DeviceInput::Text(text));
+            }
+        });
+    };
     let key = move |event: &KeyEvent, down: bool| {
+        // The browser's paste chords fire its paste event instead of a key.
+        let pastes = matches!(event.key.as_str(), "v" | "V")
+            && (event.modifiers.ctrl || event.modifiers.cmd)
+            || (event.modifiers.shift && event.key.as_str() == "Insert");
+        if down && pastes {
+            paste();
+            return;
+        }
         // The browser lets Cmd shortcuts through except Reload.
         if event.modifiers.cmd && !matches!(event.key.as_str(), "r" | "R") {
             return;
@@ -175,7 +196,12 @@ pub(super) fn stream_view<P: Platform + Clone + 'static>(
                                     })
                                     .rotate(move || deg(rotation.get() as f32))
                             },
-                        )),
+                        ))
+                        .child(dynamic(move || {
+                            let elements = ax.get();
+                            let (width, height) = size.get();
+                            (!elements.is_empty()).then(|| ax_overlay(elements, width, height))
+                        })),
                 ))
                 .child(
                     when(
@@ -244,4 +270,29 @@ pub(super) fn stream_view<P: Platform + Clone + 'static>(
             DevicePlatform::Ios => "device-stream-ios",
             DevicePlatform::Android => "device-stream-android",
         })
+}
+
+/// The accessibility frames drawn over the mirror (`axElements` in `DeviceStreamView.tsx`).
+fn ax_overlay(elements: Vec<AxElement>, width: f32, height: f32) -> impl IntoElement {
+    view()
+        .test_id("device-ax-overlay")
+        .pointer_events(PointerEvents::None)
+        .app_class(tw("pointer-events-none absolute inset-0"))
+        .children(elements.into_iter().map(move |element| {
+            let label = (!element.label.is_empty()).then(|| {
+                text(element.label.clone())
+                    .app_class(tw(
+                        "absolute -top-3.5 left-0 max-w-full truncate rounded-sm bg-info px-1 text-3xs leading-3.5 text-white",
+                    ))
+            });
+            view()
+                .label(element.label)
+                .app_class(tw("absolute border border-info/80 bg-info/10"))
+                .left(px(element.x as f32 * width))
+                .top(px(element.y as f32 * height))
+                .w(px(element.width as f32 * width))
+                .h(px(element.height as f32 * height))
+                .child(label)
+                .into_element()
+        }))
 }

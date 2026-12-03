@@ -25,6 +25,18 @@ pub fn text_field(
     field(value, placeholder, label, size, false, || false, on_submit)
 }
 
+/// `<Input disabled={..}>`: [`text_field`] that can be disabled.
+pub fn text_field_with(
+    value: Signal<String>,
+    placeholder: String,
+    label: String,
+    size: InputSize,
+    disabled: impl Fn() -> bool + 'static,
+    on_submit: impl Fn() + 'static,
+) -> nsh_base::Input {
+    field(value, placeholder, label, size, false, disabled, on_submit)
+}
+
 /// `<Input type="password" disabled={..}>`: the same field with what is typed hidden.
 pub fn masked_text_field(
     value: Signal<String>,

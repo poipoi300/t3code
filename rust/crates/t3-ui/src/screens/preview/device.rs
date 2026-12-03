@@ -8,6 +8,7 @@ mod layout;
 mod mirror;
 mod rail;
 mod setup;
+mod tools;
 mod view;
 mod workspace;
 
@@ -535,12 +536,18 @@ fn active_device<P: Platform + Clone + 'static>(
         let access = access.clone();
         Rc::new(move || panel.run(access.clone(), Command::Close(session.clone())))
     };
+    let host_diagnostics = diagnostics(&frame.state)
+        .find(|item| item.id == device.host_id.0)
+        .map(|item| item.detail);
     workspace::workspace(
         panel,
         access,
         device.clone(),
-        host_label,
-        host_kind,
+        workspace::WorkspaceHost {
+            label: host_label,
+            kind: host_kind,
+            diagnostics: host_diagnostics,
+        },
         Rc::new(move || panel.dismiss(false)),
         power_off,
     )
