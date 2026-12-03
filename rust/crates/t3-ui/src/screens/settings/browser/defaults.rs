@@ -68,7 +68,7 @@ pub(super) fn floating_preview(page: Page) -> impl IntoElement {
     };
     settings_row(
         SettingsRowProps::searchable("browser-auto-show-floating-preview")
-            .description(|| Text::from("Save a default for floating previews. Floating previews are still in development."))
+            .description(|| Text::from("Show the floating preview when an agent opens a browser or device unless the agent says otherwise."))
             .reset(RowReset::new(
                 "auto-show floating preview",
                 move || page.can_save() && value() != default,

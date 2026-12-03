@@ -38,6 +38,10 @@ const PLAYER: &str = "role:group[Floating browser preview]";
 #[derive(Clone, PartialEq, Props)]
 struct FixtureProps {
     auto_show: bool,
+    /// The first preview-event subscription fails on the server.
+    garbled: bool,
+    /// A 200-point composer spans the chat's bottom.
+    composer: bool,
 }
 
 fn session(tab: &str, reveal: bool) -> serde_json::Value {
@@ -86,6 +90,16 @@ fn MiniFixture(props: FixtureProps) -> impl IntoElement {
     };
     // With the preference off, only the second (forced) reveal may float; seeing it float proves
     // the first one was read and skipped.
+    // The first subscription fails on the server; the client must subscribe again to see the
+    // reveal on the next one.
+    if props.garbled {
+        let failing = server.stream_results("subscribePreviewEvents");
+        failing
+            .unbounded_send(Err(
+                json!({"_tag":"PreviewUnavailableError","message":"restarting"}),
+            ))
+            .expect("fail the first subscription");
+    }
     let events = if props.auto_show {
         vec![opened("agent-tab", 2, None)]
     } else {
@@ -158,23 +172,50 @@ fn MiniFixture(props: FixtureProps) -> impl IntoElement {
             });
         });
     }
+    let widths = signal(String::new());
+    {
+        let mini = mini.clone();
+        let thread = thread.clone();
+        on_key("f8", move |_| {
+            widths.set(format!(
+                "Width {:?}",
+                mini.player(&thread).and_then(|player| player.width)
+            ));
+        });
+    }
+    let composer = props.composer;
+    let obstacles = computed(move || t3_client::preview::mini_player::Obstacles {
+        composer: composer.then_some((
+            t3_client::preview::mini_player::Span {
+                left: 0.0,
+                right: 1_000.0,
+            },
+            200.0,
+        )),
+        details_card: None,
+    });
     let overlay_thread = thread.clone();
     let content = view()
         .w_full()
         .h_full()
         .child(text(move || inspection.get()))
+        .child(text(move || widths.get()))
         .child(when(paired, move || {
             view()
                 .w(px(1_000.0))
                 .h(px(700.0))
                 .app_class(t3_ui::theme::tw("relative"))
-                .child(mini.overlay(overlay_thread.clone(), canvas))
+                .child(mini.overlay(overlay_thread.clone(), canvas, obstacles))
         }))
         .child(right_panel_tabs(host, thread, registry, view()));
     toast_provider(content, Position::BottomRight)
 }
 
 fn start(auto_show: bool) -> Headless {
+    start_with(auto_show, false, false)
+}
+
+fn start_with(auto_show: bool, garbled: bool, composer: bool) -> Headless {
     Headless::start(EngineConfig {
         ui_sets: t3_ui::registries(),
         viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
@@ -183,7 +224,11 @@ fn start(auto_show: bool) -> Headless {
             idiom: nsh_core::platform::Idiom::Desktop,
             ..Default::default()
         },
-        ..EngineConfig::new(Root::new::<MiniFixture>(move || FixtureProps { auto_show }))
+        ..EngineConfig::new(Root::new::<MiniFixture>(move || FixtureProps {
+            auto_show,
+            garbled,
+            composer,
+        }))
     })
     .expect("headless mini-player")
 }
@@ -225,4 +270,78 @@ fn dragging_the_grip_moves_the_player_inside_the_chat_and_close_removes_it() {
     app.press("role:button[Close floating preview]")
         .expect("close");
     inspect(&mut app, "No floating browser");
+}
+
+/// The web follows a thread's preview state for the life of the page; a subscription that fails
+/// does not stop it noticing the next reveal.
+#[test]
+fn a_failed_subscription_does_not_stop_following_reveals() {
+    let mut app = start_with(true, true, false);
+    app.wait_for(PLAYER)
+        .expect("the reveal after the bad event still floats");
+    inspect(&mut app, "Floating agent-tab at None");
+}
+
+fn player_bounds(app: &Headless) -> Bounds<Points> {
+    app.screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|node| node.test_id.as_deref() == Some("preview-mini-player"))
+        .expect("the floating player")
+        .bounds
+}
+
+/// The player keeps clear of the composer: dragged far down, it stops above it.
+#[test]
+fn a_drag_stops_above_the_composer() {
+    let mut app = start_with(true, false, true);
+    app.wait_for(PLAYER).expect("floating");
+    app.drag(
+        "id:preview-mini-player-grip",
+        point(px(-300.0), px(5_000.0)),
+    )
+    .expect("drag the grip");
+    // 700 tall, a 200-point composer, a 200-point player and the 12-point gap.
+    inspect(&mut app, "Floating agent-tab at Some((368.0, 288.0))");
+}
+
+/// Like the web's pointer capture, the player follows the finger while it is down, and the
+/// store learns only where it was let go.
+#[test]
+fn the_player_follows_a_drag_before_it_ends() {
+    let mut app = start(true);
+    app.wait_for(PLAYER).expect("floating");
+    let before = player_bounds(&app);
+    app.drag_and_hold("id:preview-mini-player-grip", point(px(-100.0), px(50.0)))
+        .expect("hold mid-drag");
+    let during = player_bounds(&app);
+    assert_eq!(
+        (during.origin.x.0, during.origin.y.0),
+        (before.origin.x.0 - 100.0, before.origin.y.0 + 50.0),
+        "moved with the finger"
+    );
+    inspect(&mut app, "Floating agent-tab at None");
+    app.drop_held().expect("let go");
+    app.press_key("f9").expect("inspect");
+    app.wait_for("text:/^Floating agent-tab at Some/")
+        .expect("stored where it was let go");
+}
+
+/// `RESIZE_HANDLES`: a corner resizes along the source's aspect ratio and the width is kept.
+#[test]
+fn a_corner_handle_resizes_the_player() {
+    let mut app = start(true);
+    app.wait_for(PLAYER).expect("floating");
+    app.press_key("f8").expect("inspect width");
+    app.wait_for("Width None").expect("default width");
+    app.drag(
+        "id:preview-mini-player-resize-southwest",
+        point(px(-160.0), px(100.0)),
+    )
+    .expect("drag the bottom-left corner");
+    app.press_key("f8").expect("inspect width");
+    app.wait_for("Width Some(480.0)")
+        .expect("wider by the drag");
+    let bounds = player_bounds(&app);
+    assert_eq!((bounds.size.width.0, bounds.size.height.0), (480.0, 300.0));
 }

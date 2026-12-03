@@ -272,6 +272,39 @@ fn MountedThreadWorkspace(props: MountedThreadWorkspaceProps) -> impl IntoElemen
                 })
             })
         }));
+    // ThreadPreviewMiniPlayer's obstacles: the composer from the canvas floor, and the details
+    // card while it shows inline.
+    let composer_bounds = signal(None::<Bounds<Points>>);
+    let mini_obstacles = computed(move || {
+        use t3_client::preview::mini_player::{Obstacles, Span};
+        let (_, height) = canvas_size.get();
+        let composer = composer_bounds.get().map(|bounds| {
+            (
+                Span {
+                    left: f64::from(bounds.origin.x.0),
+                    right: f64::from(bounds.origin.x.0 + bounds.size.width.0),
+                },
+                f64::from(height - bounds.origin.y.0).max(0.0),
+            )
+        });
+        let card =
+            (inline.get() && measured_card.get() && host.thread_panel_open(&selected.get(), true))
+                .then(|| placement.get())
+                .flatten()
+                .map(|card| {
+                    (
+                        Span {
+                            left: f64::from(card.x),
+                            right: f64::from(card.x + card.width),
+                        },
+                        f64::from(card.y + card.height),
+                    )
+                });
+        Obstacles {
+            composer,
+            details_card: card,
+        }
+    });
     let canvas = view()
         .app_class(tw("relative flex min-h-0 min-w-0 flex-1"))
         .test_id("thread-workspace-canvas")
@@ -285,7 +318,14 @@ fn MountedThreadWorkspace(props: MountedThreadWorkspaceProps) -> impl IntoElemen
                 .min_w(px(0.0))
                 .pr(move || px(lane.get().inset_end))
                 .child(timeline::timeline(key.clone()))
-                .child(composer::composer(key.clone()))
+                // Measured so a floating preview keeps clear of it.
+                .child(
+                    view()
+                        .on_layout(move |bounds: &Bounds<Points>| {
+                            composer_bounds.set(Some(*bounds));
+                        })
+                        .child(composer::composer(key.clone())),
+                )
                 // The drawer shows itself while the thread's drawer is open; it stays mounted so
                 // its chords (`terminal.toggle`) work while it is closed.
                 .child(terminal.map(|terminal| (terminal.render)(key.clone()))),
@@ -293,7 +333,7 @@ fn MountedThreadWorkspace(props: MountedThreadWorkspaceProps) -> impl IntoElemen
         // ThreadPreviewMiniPlayer: a revealed browser floats over the chat.
         .child(
             use_context::<crate::screens::preview::mini_player::MiniPlayerHost>()
-                .map(|mini| mini.overlay(key.clone(), canvas_size)),
+                .map(|mini| mini.overlay(key.clone(), canvas_size, mini_obstacles)),
         )
         .child(
             view()

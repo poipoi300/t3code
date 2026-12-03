@@ -1372,11 +1372,13 @@ fn changing_viewport_mode_discards_the_older_dimension_draft_on_leave() {
     assert_inspection(&mut app, "viewport {\"_tag\":\"fill\"}");
 }
 
+/// The mini-player is mounted, so the row says what the setting does, in the web's words.
 #[test]
-fn floating_preview_copy_explains_that_only_the_preference_is_available() {
+fn floating_preview_copy_says_what_the_setting_does() {
     let mut app = tall_browser(BrowserHost::Ready, Scenario::Default);
     app.wait_for(
-        "Save a default for floating previews. Floating previews are still in development.",
+        "Show the floating preview when an agent opens a browser or device unless the agent says otherwise.",
     )
-    .expect("state the current behavior");
+    .expect("the web's description");
+    assert!(!app.screen().shows("text:/still in development/"));
 }
