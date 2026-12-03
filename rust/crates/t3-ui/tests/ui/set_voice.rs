@@ -146,7 +146,8 @@ fn VoiceFixture(props: VoiceFixtureProps) -> impl IntoElement {
         })
     };
     let (small_state, replies) = if setup.downloading {
-        ("downloading", 40)
+        // Enough answers that a poll loop restarted by each progress update keeps going.
+        ("downloading", 400)
     } else {
         ("downloadable", 8)
     };
@@ -806,7 +807,7 @@ fn a_test_replaced_while_the_microphone_opens_never_opens_it() {
 }
 
 #[test]
-fn without_operate_access_the_key_is_not_saved_even_from_the_field() {
+fn without_operate_access_the_dialog_asks_to_connect_and_saves_nothing() {
     let mut app = start(Setup {
         scopes: MANAGE,
         ..Setup::default()
@@ -814,14 +815,16 @@ fn without_operate_access_the_key_is_not_saved_even_from_the_field() {
     open_openai(&mut app);
     app.type_text("label:OpenAI API key", KEY)
         .expect("type key");
-    // `saveKey`: `if (!connected || !canManage || busy) return;`
+    // `connected` needs operate access: the key field gives way to the TS notice.
     app.press_key("ctrl+shift+o").expect("narrow the session");
-    app.wait_for_gone(
-        "role:button[Save and enable]",
-        std::time::Duration::from_secs(5),
-    )
-    .expect("no save button without operate access");
-    app.press_key("enter").expect("submit from the field");
+    app.wait_for("Connect to Workstation with dictation access to continue.")
+        .expect("the TS notice");
+    assert_eq!(app.screen().matches("label:OpenAI API key"), Ok(false));
+    assert_eq!(
+        app.screen().matches("role:button[Save and enable]"),
+        Ok(false)
+    );
+    app.press_key("enter").expect("Enter submits nothing");
     let _ = app.wait(std::time::Duration::from_millis(300));
     assert!(
         !app.screen()
