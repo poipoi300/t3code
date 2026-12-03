@@ -35,10 +35,12 @@ pub(crate) fn provide_guest_availability() {
     });
 }
 
-/// Whether a guest may be mounted under this context: where guests of one page share one
-/// credential store (the web), only once the platform has said how.
+/// Whether a guest may be mounted under this context: only once the platform has said how guests
+/// of one page share their credential store (the web gives every guest of a page one). A page that
+/// never called `provide_guest_availability` mounts none: a guest mounted without the answer is
+/// taken for the page's only one, and every later guest is refused.
 pub(crate) fn guest_ready() -> bool {
-    use_context::<GuestAvailability>().is_none_or(|availability| availability.1.get())
+    use_context::<GuestAvailability>().is_some_and(|availability| availability.1.get())
 }
 
 pub(crate) fn html_render_dialog_host() -> Option<AnyElement> {

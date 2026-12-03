@@ -360,6 +360,10 @@ fn mcp_document<P: Platform + Clone + 'static>(
             if stopped.get() {
                 return unavailable(title.clone()).into_element();
             }
+            // As an agent's page: no guest before the platform has said how guests share credentials.
+            if !super::super::guest_ready() {
+                return view().into_element();
+            }
             untracked(|| {
                 let frame = frame.clone();
                 guest_view(&frame.session, &src, &title, &permissions)

@@ -296,6 +296,40 @@ mod tests {
             .child(html_document("https://x.test/p", page, links))
     }
 
+    #[component]
+    fn NeverProvided() -> impl IntoElement {
+        let page = HtmlRenderReference {
+            attachment_id: "a".into(),
+            title: "Chart".into(),
+            height: 100.0,
+            heights: Vec::new(),
+        };
+        let links = PageLinks::web(crate::runtime::services::links::link_opener_here());
+        view()
+            .child(text("Page without availability"))
+            .child(html_document("https://x.test/p", page, links))
+    }
+
+    /// A page that forgets `provide_guest_availability` shows no guest at all, rather than one
+    /// that claims the page's credentials as if no other could share them.
+    #[test]
+    fn no_guest_is_mounted_by_a_page_that_never_asked_what_guests_can_do() {
+        let mut registry = Registry::new();
+        registry.register::<NeverProvided>();
+        let mut app = Headless::start(EngineConfig {
+            ui_sets: vec![registry],
+            ..EngineConfig::new(Root::of::<NeverProvided>())
+        })
+        .expect("starts");
+        app.wait_for("Page without availability").expect("the page");
+        // The headless engine cannot host a sandboxed guest: one that was mounted says so.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            !app.screen().shows("Unable to load Chart"),
+            "mounted without the answer"
+        );
+    }
+
     #[test]
     fn no_guest_is_mounted_before_the_platform_has_said_how_guests_share_credentials() {
         let mut registry = Registry::new();
