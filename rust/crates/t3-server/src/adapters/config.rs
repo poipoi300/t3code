@@ -53,6 +53,9 @@ pub struct LocalServices {
     update_managed: bool,
     /// The secret resolver started, so secret providers and references work here.
     secret_providers: bool,
+    /// `secrets.answerRequest` is served over that resolver, so a secret request can be
+    /// answered with a reference.
+    secret_request_references: bool,
     pub keybindings: Arc<KeybindingsService>,
     pub lifecycle: LifecycleEvents,
     themes: Arc<t3_host::environment_theme::EnvironmentThemes>,
@@ -130,6 +133,7 @@ impl LocalServices {
             update_search: None,
             update_managed: false,
             secret_providers: false,
+            secret_request_references: false,
             settings,
             keybindings,
             themes,
@@ -264,6 +268,10 @@ impl LocalServices {
                 .get::<t3_provider::secrets::SecretResolver>()
                 .is_some();
         }
+        // TS advertises it beside `secretReferences`; here it also needs the answer handler,
+        // which reads references through the same resolver.
+        self.secret_request_references =
+            self.secret_providers && served("secrets.answerRequest").is_some();
         #[cfg(not(feature = "providers"))]
         let _ = domains;
     }
@@ -291,6 +299,9 @@ impl LocalServices {
         if self.secret_providers {
             config["secretProviderSettings"] = json!(true);
             config["secretReferences"] = json!(true);
+        }
+        if self.secret_request_references {
+            config["secretRequestReferences"] = json!(true);
         }
         if let Some(policy) = self.update_policy.summary() {
             config["managedPolicy"] = json!(policy);
@@ -507,6 +518,7 @@ impl LocalServices {
             update_search: _,
             update_managed: _,
             secret_providers: _,
+            secret_request_references: _,
             keybindings,
             lifecycle: _,
             themes: _,

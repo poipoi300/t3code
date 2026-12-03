@@ -33,19 +33,41 @@ pub fn register_with(registry: &mut HandlerRegistry, domains: &Domains) -> crate
             checks = true;
             if let Some(answers) = secrets.requests.clone() {
                 requests = true;
+                let labels = secrets.clone();
                 registry.register::<WsSecretsAnswerRequestRpc, _, _>(move |_, input| {
                     let answers = answers.clone();
+                    let labels = labels.clone();
                     async move {
-                        answers.answer(input).await.map_err(|error| {
-                            Failure::Typed(WsSecretsAnswerRequestError::SecretRequestError(
-                                Box::new(t3_contracts::secret_request::SecretRequestError {
-                                    _tag: t3_contracts::secret_request::SecretRequestErrorTag::SecretRequestError,
+                        use t3_contracts::secret_request::{
+                            SecretRequestAnswer, SecretRequestError, SecretRequestErrorTag,
+                            SecretRequestFailureReason as Reason,
+                        };
+                        let provider = match &input.answer {
+                            SecretRequestAnswer::Reference { reference } => {
+                                Some(reference.provider.clone())
+                            }
+                            _ => None,
+                        };
+                        let Err(error) = answers.answer(input).await else {
+                            return Ok(());
+                        };
+                        // SecretRequests.ts: an unreadable reference names its provider.
+                        let provider = match (error.0, provider) {
+                            (Reason::ReferenceUnreadable, Some(provider)) => {
+                                Some(labels.provider_label(&provider).await)
+                            }
+                            _ => None,
+                        };
+                        Err(Failure::Typed(
+                            WsSecretsAnswerRequestError::SecretRequestError(Box::new(
+                                SecretRequestError {
+                                    _tag: SecretRequestErrorTag::SecretRequestError,
                                     reason: error.0,
-                                    provider: None,
+                                    provider,
                                     cause: None,
-                                }),
-                            ))
-                        })
+                                },
+                            )),
+                        ))
                     }
                 })?;
             }

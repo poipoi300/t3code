@@ -5,14 +5,16 @@ use crate::services::{DomainContext, Domains};
 use std::collections::BTreeMap;
 use t3_provider::secrets::{OnePassword, SecretResolver};
 
-/// `(secretProviderSettings, secretReferences, secretSourceCheck, otlpEndpointCheck)`.
-async fn advertised(local: &LocalServices) -> [Option<bool>; 4] {
+/// `(secretProviderSettings, secretReferences, secretSourceCheck, otlpEndpointCheck,
+/// secretRequestReferences)`.
+async fn advertised(local: &LocalServices) -> [Option<bool>; 5] {
     let config = local.get_config().await.unwrap();
     [
         config.secret_provider_settings,
         config.secret_references,
         config.environment.capabilities.secret_source_check,
         config.environment.capabilities.otlp_endpoint_check,
+        config.secret_request_references,
     ]
 }
 
@@ -47,7 +49,7 @@ async fn each_secret_feature_is_advertised_only_with_its_service() {
     let domains = Domains::default();
     let handlers = crate::handlers::registry_with(&domains).unwrap();
     local.advertise_secret_features(&domains, &handlers);
-    assert_eq!(advertised(&local).await, [None; 4], "no service started");
+    assert_eq!(advertised(&local).await, [None; 5], "no service started");
 
     let mut domains = Domains::default();
     domains
@@ -59,8 +61,8 @@ async fn each_secret_feature_is_advertised_only_with_its_service() {
     local.advertise_secret_features(&domains, &handlers);
     assert_eq!(
         advertised(&local).await,
-        [Some(true), Some(true), None, None],
-        "a resolver without the check handlers"
+        [Some(true), Some(true), None, None, None],
+        "a resolver without the check or answer handlers"
     );
 
     let mut domains = Domains::default();
@@ -81,7 +83,7 @@ async fn each_secret_feature_is_advertised_only_with_its_service() {
     local.advertise_secret_features(&domains, &handlers);
     assert_eq!(
         advertised(&local).await,
-        [None, None, None, Some(true)],
+        [None, None, None, Some(true), None],
         "telemetry without a resolver"
     );
 

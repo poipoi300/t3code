@@ -1860,3 +1860,140 @@ async fn storage_cleanup_obeys_scopes_and_preserves_projection_ownership() {
     drop((reader, writer));
     s.runtime.shutdown().await.unwrap();
 }
+
+// ---------------------------------------------------------------------------------------------
+// secrets.answerRequest with a configured secret reference
+
+#[tokio::test]
+async fn a_secret_request_is_answered_from_a_reference_the_server_reads() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    fake_op(&home.join("bin"));
+    settings(
+        home,
+        json!({
+            "providerInstances": {"replay": {"driver": "replay", "enabled": true}},
+            "secretProviders": {"vault": {"kind": "one_password", "label": "Team vault", "config": {"account": "acct"}}}
+        }),
+    );
+    let workspace = home.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (turns, mut started) = mpsc::unbounded_channel();
+    let (options, slot) = held_options(turns);
+    let server = start(home, path_env(&home.join("bin")), options).await;
+    server.served(&["secrets.answerRequest"]);
+    let adapter = slot.get().expect("started adapter").clone();
+    let (mut socket, mut client) = server.socket(&server.admin).await;
+
+    // Advertised beside secretReferences once the answer handler reads through the resolver.
+    let config = ok(unary(&mut socket, &mut client, "server.getConfig", json!({})).await);
+    assert_eq!(config["secretReferences"], true, "{config}");
+    assert_eq!(config["secretRequestReferences"], true, "{config}");
+
+    let layout = t3_config::home::HomeLayout {
+        base_dir: home.into(),
+        state_dir: home.join("userdata"),
+    };
+    t3_persistence::rusqlite::Connection::open(layout.database())
+        .unwrap()
+        .execute(
+            "INSERT INTO projection_projects
+             (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+             VALUES ('project:cards', 'Cards', ?1, '[]', '2026-11-14T12:00:00.000Z', '2026-11-14T12:00:00.000Z')",
+            [workspace.to_string_lossy()],
+        )
+        .unwrap();
+    ok(unary(
+        &mut socket,
+        &mut client,
+        "orchestration.dispatchCommand",
+        json!({"type":"thread.create","commandId":"command:thread","threadId":THREAD,"projectId":"project:cards","title":"Cards","modelSelection":{"instanceId":"replay","model":"replay-model"},"runtimeMode":"full-access","interactionMode":"default","branch":null,"worktreePath":null,"createdBy":"user","creationSource":"web"}),
+    )
+    .await);
+    ok(unary(
+        &mut socket,
+        &mut client,
+        "orchestration.dispatchCommand",
+        json!({"type":"message.dispatch","commandId":"command:message","threadId":THREAD,"messageId":"message:cards","text":"Hello","attachments":[],"dispatchMode":{"type":"start_immediately"},"createdBy":"user","creationSource":"web"}),
+    )
+    .await);
+    let turn = started.recv().await.expect("the turn started");
+    let secrets = adapter.secrets.clone().expect("secrets");
+    let runtime = secrets.cards.clone().expect("cards").runtime.clone();
+    for item in ["turn-item:unreadable", "turn-item:readable"] {
+        let pending: t3_contracts::orchestration_v2::InternalCommandSecretRequestRecord =
+            serde_json::from_value(json!({"commandId":format!("secret-request:{item}:pending"),"threadId":THREAD,"runId":turn.run_id,"nodeId":turn.root_node_id,"turnItemId":item,"label":"Deploy key","reason":"To deploy","secretStatus":"pending"})).unwrap();
+        let receipt = runtime
+            .threads
+            .dispatch(
+                t3_contracts::orchestration_v2::OrchestrationV2ServerCommand::Internal(Box::new(
+                    t3_contracts::orchestration_v2::OrchestrationV2InternalCommand::SecretRequestRecord(
+                        Box::new(pending),
+                    ),
+                )),
+            )
+            .await
+            .unwrap();
+        assert!(
+            receipt.status == t3_orchestration::stores::receipts::ReceiptStatus::Accepted,
+            "{:?}",
+            receipt.error
+        );
+    }
+
+    // An unreadable reference names the provider by its label and leaves the card pending.
+    let exit = unary(
+        &mut socket,
+        &mut client,
+        "secrets.answerRequest",
+        json!({"threadId": THREAD, "turnItemId": "turn-item:unreadable", "answer": {"type": "reference", "reference": {"provider": "vault", "reference": "op://vault/item/missing"}}}),
+    )
+    .await;
+    assert_eq!(
+        failure(exit),
+        json!({"_tag": "SecretRequestError", "reason": "reference_unreadable", "provider": "Team vault"})
+    );
+
+    let exit = unary(
+        &mut socket,
+        &mut client,
+        "secrets.answerRequest",
+        json!({"threadId": THREAD, "turnItemId": "turn-item:readable", "answer": {"type": "reference", "reference": {"provider": "vault", "reference": "op://vault/item/field"}}}),
+    )
+    .await;
+    let encoded = serde_json::to_string(&exit).unwrap();
+    assert!(!encoded.contains("s3cret-value"), "{encoded}");
+    assert_eq!(ok(exit), Value::Null);
+    let saved = cards(&adapter, "secret_request").await;
+    let status = |item: &str| {
+        saved
+            .iter()
+            .find(|card| card["id"] == item)
+            .map(|card| card["secretStatus"].clone())
+    };
+    assert_eq!(
+        status("turn-item:readable"),
+        Some(json!("saved")),
+        "{saved:?}"
+    );
+    assert_eq!(
+        status("turn-item:unreadable"),
+        Some(json!("pending")),
+        "{saved:?}"
+    );
+    assert!(!Value::Array(saved).to_string().contains("s3cret-value"));
+    let requests = secrets.requests.clone().expect("requests");
+    assert!(
+        requests
+            .saved_ref(
+                &THREAD.to_owned().into(),
+                &"turn-item:readable".to_owned().into()
+            )
+            .unwrap()
+            .is_some(),
+        "the read value is in the secret store behind a one-use ref"
+    );
+    drop(socket);
+    drop((adapter, secrets, requests, runtime, slot));
+    server.runtime.shutdown().await.unwrap();
+}

@@ -309,10 +309,26 @@ pub mod secrets {
         /// Absent without the composed orchestration runtime, whose cards it answers.
         pub requests: Option<Arc<SecretRequests>>,
         pub cards: Option<Arc<Cards>>,
+        settings: Arc<t3_config::settings::SettingsService>,
         worker: Mutex<Option<SecretExpiryWorker>>,
     }
 
     impl Secrets {
+        /// `SecretResolver.label`: the provider's configured label, else its id. Names the
+        /// provider of a reference that could not be read; never anything read from it.
+        pub async fn provider_label(
+            &self,
+            provider: &t3_contracts::secret_reference::SecretProviderId,
+        ) -> String {
+            let providers = self
+                .settings
+                .snapshot()
+                .await
+                .map(|settings| settings.secret_providers)
+                .unwrap_or_default();
+            t3_provider::secrets::SecretResolver::label(&providers, provider)
+        }
+
         #[cfg(feature = "local-services")]
         pub async fn start(
             context: &crate::services::DomainContext<'_>,
@@ -355,6 +371,7 @@ pub mod secrets {
                 check: SecretCheck::new(backend),
                 requests,
                 cards,
+                settings: context.local.settings.clone(),
                 worker: Mutex::new(worker),
             }))
         }
