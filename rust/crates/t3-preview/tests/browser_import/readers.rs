@@ -520,6 +520,46 @@ fn a_virtual_cookie_table_whose_row_claims_a_btree_is_not_read() {
     );
 }
 
+/// A generated column is code the database's own schema runs on every read (here it even
+/// stands in for the cookie's value): a cookie table with one, `VIRTUAL` or `STORED`, is not read.
+#[test]
+fn a_cookie_table_with_a_generated_column_is_not_read() {
+    for (kind, value, extra) in [
+        (
+            "virtual",
+            "value text generated always as ('computed') virtual",
+            "",
+        ),
+        (
+            "stored",
+            "value text",
+            ", shadow text generated always as (upper(value)) stored",
+        ),
+    ] {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let path = scratch.path().join("Cookies");
+        let connection = rusqlite::Connection::open(&path).expect("db");
+        connection
+            .execute_batch(&format!(
+                "create table meta(key text unique not null, value text);
+                 insert into meta values('version', '20');
+                 create table cookies(host_key text, name text, {value}, encrypted_value blob,
+                   path text, expires_utc integer, is_secure integer, is_httponly integer,
+                   samesite integer, top_frame_site_key text{extra});
+                 insert into cookies(host_key, name, encrypted_value, path, expires_utc,
+                   is_secure, is_httponly, samesite, top_frame_site_key)
+                   values('a.com', 'k', x'', '/', 0, 0, 0, -1, '');"
+            ))
+            .expect("generated column");
+        drop(connection);
+        assert_eq!(
+            read_chromium(&at(&path), &keys()).map(|read| read.cookies.len()),
+            Err(ReadFailure::ReadFailed),
+            "{kind}"
+        );
+    }
+}
+
 #[test]
 fn the_private_copy_does_not_trust_its_schema() {
     use t3_preview::browser_import::cookies::Snapshot;

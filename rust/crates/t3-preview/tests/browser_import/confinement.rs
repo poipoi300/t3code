@@ -400,3 +400,66 @@ fn files_longer_than_they_measured_still_share_one_limit() {
         );
     }
 }
+
+/// A FIFO where a file is expected must not hang the import: nothing will ever write to it.
+/// Listing already refuses a database that is not a regular file, so these are the two opens
+/// one can reach: the `-wal` log beside the database, and the database swapped for a FIFO
+/// after it was listed (while the keyring answers).
+#[test]
+fn a_fifo_in_place_of_the_log_or_the_database_does_not_hang_the_import() {
+    use nix::{sys::stat::Mode, unistd::mkfifo};
+    fn within_seconds<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(work());
+        });
+        receive
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the import hung opening a FIFO")
+    }
+    let fifo = |path: &std::path::Path| mkfifo(path, Mode::S_IRUSR | Mode::S_IWUSR).expect("fifo");
+
+    // A FIFO log is no log: the database alone is read.
+    let written = within_seconds(move || {
+        let home = Home::new();
+        let root = chrome_tree(&home, &[("Default", "One", 1)]);
+        fifo(&root.join("Default/Network/Cookies-wal"));
+        let sink = FakeSink::default();
+        let outcome = import_now(&importer(&home, &sink, &FakeKeyring::none()), "Default");
+        outcome
+            .map(|result| result.imported)
+            .map_err(|error| error.reason())
+    });
+    assert_eq!(written, Ok(1));
+
+    // The database swapped for a FIFO after it was listed is refused.
+    let outcome = within_seconds(move || {
+        let home = Home::new();
+        let root = chrome_tree(&home, &[("Default", "One", 1)]);
+        let database = root.join("Default/Network/Cookies");
+        let swap = move || {
+            std::fs::remove_file(&database).expect("remove");
+            mkfifo(&database, Mode::S_IRUSR | Mode::S_IWUSR).expect("fifo");
+        };
+        let sink = FakeSink::default();
+        let importer = importer_with(
+            &home,
+            std::sync::Arc::new(sink.clone()),
+            std::sync::Arc::new(HookKeyring(Box::new(swap))),
+        );
+        let outcome = import_now(&importer, "Default");
+        (
+            outcome
+                .map(|result| result.imported)
+                .map_err(|error| error.reason()),
+            sink.written().len(),
+        )
+    });
+    assert_eq!(
+        outcome,
+        (
+            Err(t3_contracts::browser_import::BrowserImportFailureReason::ReadFailed),
+            0
+        )
+    );
+}
