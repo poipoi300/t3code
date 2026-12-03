@@ -734,12 +734,14 @@ impl<P: Platform + Clone + 'static> ProjectScripts<P> {
                 cwd,
                 worktree_path: c.worktree_path,
             };
+            let terminals = scripts.service.runtime.terminals();
+            let pending = terminals.stage_script_launch(&scripts.key, launch.clone());
             endpoint
                 .command::<WsTerminalOpenRpc>(TerminalOpenInput {
                     thread_id: TrimmedNonEmptyString(scripts.key.thread.0.clone()),
                     terminal_id: TrimmedNonEmptyString(terminal_id.clone()),
-                    cwd: TrimmedNonEmptyString(launch.cwd.clone()),
-                    worktree_path: Some(launch.worktree_path.clone().map(TrimmedNonEmptyString)),
+                    cwd: TrimmedNonEmptyString(launch.cwd),
+                    worktree_path: Some(launch.worktree_path.map(TrimmedNonEmptyString)),
                     cols: Some(Some(120)),
                     rows: Some(Some(30)),
                     env: Some(Some(env)),
@@ -748,10 +750,12 @@ impl<P: Platform + Clone + 'static> ProjectScripts<P> {
                 })
                 .await
                 .map_err(RpcCallError::into_client_error)?;
-            scripts.service.runtime.terminals().place_script_terminal(
+            pending.accept();
+            // The attach stream can open a missing session. Mount the tab once the shell exists.
+            terminals.place(
                 &scripts.key,
                 &terminal_id,
-                launch,
+                crate::services::terminal_sessions::Placement::New,
             );
             endpoint
                 .command::<WsTerminalWriteRpc>(TerminalWriteInput {
@@ -774,15 +778,53 @@ mod terminal_drawer_tests {
     use crate::{
         ClientStore,
         composition::{ClientRuntime, Spawner},
-        services::terminal_sessions::Placement,
-        testing::environment::{FakeEnvironment, shell},
+        services::terminal_sessions::{Placement, TerminalSessions},
+        testing::environment::{EnvironmentPlatform, FakeEnvironment, shell},
         types::ThreadId,
     };
-    use futures::{channel::oneshot, executor::LocalPool, task::LocalSpawnExt};
+    use futures::{
+        channel::oneshot,
+        executor::LocalPool,
+        future::{AbortHandle, Abortable},
+        task::LocalSpawnExt,
+    };
     use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
 
     #[test]
     fn project_script_places_terminal_in_drawer_and_supplies_its_launch_location() {
+        script_launch_after_pending_open(DuringOpen::Stay);
+    }
+
+    #[test]
+    fn project_script_cannot_restore_an_override_cleared_during_open() {
+        script_launch_after_pending_open(DuringOpen::Switch);
+    }
+
+    #[test]
+    fn project_script_keeps_the_drawer_unchanged_when_open_is_rejected() {
+        script_launch_after_pending_open(DuringOpen::Reject);
+    }
+
+    #[test]
+    fn project_script_keeps_the_drawer_unchanged_when_open_is_cancelled() {
+        script_launch_after_pending_open(DuringOpen::Cancel);
+    }
+
+    #[test]
+    fn project_script_open_pending_does_not_attach_a_second_shell() {
+        script_launch_after_pending_open(DuringOpen::ConcurrentOpen);
+    }
+
+    #[derive(Clone, Copy)]
+    enum DuringOpen {
+        Stay,
+        Switch,
+        Reject,
+        Cancel,
+        ConcurrentOpen,
+    }
+
+    fn script_launch_after_pending_open(change: DuringOpen) {
         let mut pool = LocalPool::new();
         let tasks = pool.spawner();
         let spawn: Spawner = Rc::new(move |future| tasks.spawn_local(future).expect("local tasks"));
@@ -813,24 +855,109 @@ mod terminal_drawer_tests {
             thread: ThreadId("thread".into()),
         };
         let scripts = client.git_panel().project_scripts(&key);
+        let terminals = client.terminals();
+        let drawer = terminals.drawer(&key, None);
+        terminals.set_open(&key, true);
+        let snapshot_preference = server.defer_read(preferred_key());
         let release_open = server.defer_reply("terminal.open");
+        let (abort, pending) = AbortHandle::new_pair();
         let (completed, completion) = oneshot::channel();
         pool.spawner()
             .spawn_local(async move {
                 completed
-                    .send(scripts.run("run-project".into()).await)
+                    .send(Abortable::new(scripts.run("run-project".into()), pending).await)
                     .expect("script receiver");
             })
             .expect("script task");
         pool.run_until_stalled();
-        let opens = server.calls("terminal.open");
-        assert_eq!(opens[0]["cwd"], "/workspace/script-worktree");
+        let preference = server.defer_read(preferred_key());
+        snapshot_preference
+            .send(None)
+            .expect("resolve the script snapshot");
+        pool.run_until_stalled();
+        assert!(server.calls("terminal.open").is_empty());
         let generation = store.snapshot().environments[&key.environment].session;
         store.update_shell(&key.environment, generation, |state| {
             Rc::make_mut(state.snapshot.as_mut().expect("live shell")).threads[0].worktree_path =
                 Some(TrimmedNonEmptyString("/workspace/changed-worktree".into()));
             true
         });
+        preference.send(None).expect("resume the script launch");
+        pool.run_until_stalled();
+        let opens = server.calls("terminal.open");
+        assert_eq!(opens[0]["cwd"], "/workspace/script-worktree");
+        let id = opens[0]["terminalId"].as_str().expect("script terminal id");
+
+        match change {
+            DuringOpen::Stay | DuringOpen::Switch => {
+                assert_eq!(
+                    drawer.view().cwd.as_deref(),
+                    Some("/workspace/script-worktree"),
+                    "the override is available while the script opens"
+                );
+                assert_eq!(terminals.ui_state(&key).terminal_ids, ["term-1"]);
+                if matches!(change, DuringOpen::Switch) {
+                    terminals.clear_script_launch(&key);
+                }
+            }
+            DuringOpen::Reject => {
+                release_open
+                    .send(Err(json!({"message":"fixture refused the open"})))
+                    .expect("reject fake open");
+                assert!(
+                    pool.run_until(completion)
+                        .expect("script task")
+                        .expect("not aborted")
+                        .is_err()
+                );
+                assert_eq!(terminals.ui_state(&key).terminal_ids, ["term-1"]);
+                assert_eq!(terminals.ui_state(&key).active_terminal_id, "term-1");
+                assert!(server.calls("terminal.write").is_empty());
+                return;
+            }
+            DuringOpen::Cancel => {
+                abort.abort();
+                assert!(pool.run_until(completion).expect("script task").is_err());
+                assert_eq!(terminals.ui_state(&key).terminal_ids, ["term-1"]);
+                assert_eq!(
+                    drawer.view().cwd.as_deref(),
+                    Some("/workspace/changed-worktree")
+                );
+                assert!(server.calls("terminal.write").is_empty());
+                return;
+            }
+            DuringOpen::ConcurrentOpen => {
+                let (second, opened) = terminals
+                    .launch_drawer_terminal(&key, Placement::New, None)
+                    .expect("launch a drawer terminal while the script opens");
+                pool.run_until(opened).expect("second terminal opened");
+                let view = drawer.view();
+                let leases: Vec<_> = view
+                    .terminal_ids
+                    .iter()
+                    .map(|terminal| {
+                        let launch = view.launch(terminal).expect("terminal launch");
+                        terminals.session(
+                            &key.environment,
+                            TerminalSessions::<EnvironmentPlatform>::attach_input(
+                                &key, terminal, &launch,
+                            ),
+                        )
+                    })
+                    .collect();
+                pool.run_until_stalled();
+                let attached = server.calls("terminal.attach");
+                assert!(attached.iter().any(|call| call["terminalId"] == second));
+                assert!(
+                    attached.iter().all(|call| call["terminalId"] != id),
+                    "{attached:?}"
+                );
+                drop(leases);
+                abort.abort();
+                assert!(pool.run_until(completion).expect("script task").is_err());
+                return;
+            }
+        }
         release_open
             .send(Ok(json!({
                 "threadId":"thread","terminalId":opens[0]["terminalId"],
@@ -842,11 +969,12 @@ mod terminal_drawer_tests {
         let script_id = pool
             .run_until(completion)
             .expect("script task")
+            .expect("not aborted")
             .expect("fake script");
         let terminals = client.terminals();
         let ui = terminals.ui_state(&key);
         assert!(ui.terminal_open);
-        assert_eq!(ui.terminal_ids, [script_id]);
+        assert_eq!(ui.terminal_ids, ["term-1", script_id.as_str()]);
         assert_eq!(
             terminals
                 .default_launch_location(&key)
@@ -859,12 +987,14 @@ mod terminal_drawer_tests {
             .expect("split drawer");
         pool.run_until(opened).expect("fake terminal opens");
         let calls = server.calls("terminal.open");
-        assert_eq!(calls[1]["cwd"], "/workspace/script-worktree");
-        assert_eq!(calls[1]["worktreePath"], "/workspace/script-worktree");
-        assert_eq!(
-            calls[1]["env"]["T3CODE_WORKTREE_PATH"],
+        let expected = if matches!(change, DuringOpen::Stay) {
             "/workspace/script-worktree"
-        );
+        } else {
+            "/workspace/changed-worktree"
+        };
+        assert_eq!(calls[1]["cwd"], expected);
+        assert_eq!(calls[1]["worktreePath"], expected);
+        assert_eq!(calls[1]["env"]["T3CODE_WORKTREE_PATH"], expected);
 
         let other = ThreadKey {
             thread: ThreadId("other".into()),

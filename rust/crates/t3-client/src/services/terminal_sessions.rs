@@ -124,7 +124,7 @@ pub struct TerminalSessionsState {
     generations: Rc<RefCell<AttachGenerations>>,
     lifecycle: RefCell<BTreeMap<ThreadKey, Rc<Mutex<()>>>>,
     panel_ids: RefCell<BTreeMap<ThreadKey, Vec<String>>>,
-    script_launch: RefCell<Option<(ThreadKey, LaunchLocation)>>,
+    script_launch: RefCell<Option<Rc<ScriptLaunchContext>>>,
     input: RefCell<BTreeMap<InputSlot, Rc<InputQueue>>>,
     resizes: ResizeSlots,
 }
@@ -143,6 +143,42 @@ impl TerminalSessionsState {
 pub struct LaunchLocation {
     pub cwd: String,
     pub worktree_path: Option<String>,
+}
+
+struct ScriptLaunchContext {
+    thread: ThreadKey,
+    location: LaunchLocation,
+    pending: Cell<bool>,
+}
+
+/// Discards an unacknowledged launch when its RPC fails or its owner goes away.
+pub(crate) struct PendingScriptLaunch {
+    state: Rc<TerminalSessionsState>,
+    context: Option<Rc<ScriptLaunchContext>>,
+}
+
+impl PendingScriptLaunch {
+    pub(crate) fn accept(mut self) {
+        if let Some(context) = self.context.take() {
+            context.pending.set(false);
+        }
+    }
+}
+
+impl Drop for PendingScriptLaunch {
+    fn drop(&mut self) {
+        let mut current = self.state.script_launch.borrow_mut();
+        if self
+            .context
+            .as_ref()
+            .zip(current.as_ref())
+            .is_some_and(|(ours, active)| Rc::ptr_eq(ours, active))
+        {
+            current.take();
+            drop(current);
+            self.state.ui_changes.notify();
+        }
+    }
 }
 
 /// Where a shown terminal attaches: its launch directory and environment.
@@ -1197,36 +1233,67 @@ impl<P: Platform + Clone + 'static> TerminalSessions<P> {
     }
 
     pub fn place_script_terminal(&self, key: &ThreadKey, terminal: &str, location: LaunchLocation) {
-        self.state.script_launch.replace(
-            (self.default_launch_location(key).as_ref() != Some(&location))
-                .then(|| (key.clone(), location)),
-        );
+        self.set_script_launch(key, location, false);
         self.place(key, terminal, Placement::New);
+    }
+
+    /// Makes the checkout available before the open without mounting an attachable tab.
+    pub(crate) fn stage_script_launch(
+        &self,
+        key: &ThreadKey,
+        location: LaunchLocation,
+    ) -> PendingScriptLaunch {
+        let context = self.set_script_launch(key, location, true);
+        self.state.ui_changes.notify();
+        PendingScriptLaunch {
+            state: self.state.clone(),
+            context,
+        }
+    }
+
+    fn set_script_launch(
+        &self,
+        key: &ThreadKey,
+        location: LaunchLocation,
+        pending: bool,
+    ) -> Option<Rc<ScriptLaunchContext>> {
+        let context = (self.default_launch_location(key).as_ref() != Some(&location)).then(|| {
+            Rc::new(ScriptLaunchContext {
+                thread: key.clone(),
+                location,
+                pending: Cell::new(pending),
+            })
+        });
+        self.state.script_launch.replace(context.clone());
+        context
     }
 
     pub fn clear_script_launch(&self, key: &ThreadKey) {
         let mut current = self.state.script_launch.borrow_mut();
-        if current.as_ref().is_some_and(|(thread, _)| thread == key) {
+        if current
+            .as_ref()
+            .is_some_and(|context| &context.thread == key)
+        {
             current.take();
             self.state.ui_changes.notify();
         }
     }
 
     fn script_location(&self, key: &ThreadKey) -> Option<LaunchLocation> {
-        let location = self
+        let context = self
             .state
             .script_launch
             .borrow()
             .as_ref()
-            .filter(|(thread, _)| thread == key)
-            .map(|(_, location)| location.clone())?;
-        if !self.ui_state(key).terminal_open
-            || self.default_launch_location(key).as_ref() == Some(&location)
+            .filter(|context| &context.thread == key)
+            .cloned()?;
+        if (!context.pending.get() && !self.ui_state(key).terminal_open)
+            || self.default_launch_location(key).as_ref() == Some(&context.location)
         {
             self.clear_script_launch(key);
             return None;
         }
-        Some(location)
+        Some(context.location.clone())
     }
 
     pub fn default_launch_location(&self, key: &ThreadKey) -> Option<LaunchLocation> {
