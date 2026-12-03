@@ -367,8 +367,9 @@ async function attachViewer(command) {
   const session=await tab.page.context().newCDPSession(tab.page);
   const viewer={id:command.viewerId,session,pressedKeys:new Map(),pressedButtons:new Map(),requested:null,copyReads:Promise.resolve()};
   tab.viewers.set(viewer.id,viewer);
-  const still=()=>captureLock(tab,async()=>{const data=await bounded(Page.captureViewport(session,{format:"jpeg",quality:command.quality}),2000,null).catch(()=>null);if(data&&!tab.closing)viewerEvent(tab,viewer.id,{type:"frame",data,frameId:0});});
-  viewer.stream=new Screencast(session,command,(data,id)=>viewerEvent(tab,viewer.id,{type:"frame",data,frameId:id}),still);
+  // A still captured across a commit shows the page that was left; it is dropped rather than tagged with the new one.
+  const still=()=>captureLock(tab,async()=>{const navigationId=viewer.stream.navigation;const data=await bounded(Page.captureViewport(session,{format:"jpeg",quality:command.quality}),2000,null).catch(()=>null);if(data&&!tab.closing&&viewer.stream.navigation===navigationId)viewerEvent(tab,viewer.id,{type:"frame",data,frameId:0,navigationId});});
+  viewer.stream=new Screencast(session,command,(data,id,navigationId)=>viewerEvent(tab,viewer.id,{type:"frame",data,frameId:id,navigationId}),still,(navigationId,url)=>viewerEvent(tab,viewer.id,{type:"navigation",navigationId,url:Page.withoutDataPayload(url).slice(0,2048)}));
   await broadcastViewport(tab);await viewer.stream.start(1);if(!viewer.stream.started)void still();
   return {};
 }

@@ -427,6 +427,7 @@ fn stream_frames_are_bounded_and_control_cannot_be_buried() {
         dropped.extend(queue.push(ViewerOutput::Frame {
             data: vec![n as u8],
             frame_id: n,
+            navigation: None,
         }));
     }
     assert_eq!(dropped, (63..=70).collect::<Vec<_>>());
@@ -445,11 +446,11 @@ fn stream_frames_are_bounded_and_control_cannot_be_buried() {
 #[test]
 fn wire_flow_sends_only_latest_pending_frame_and_acknowledges_replaced_frames() {
     let mut flow = FrameFlow::default();
-    assert_eq!(flow.offer(vec![1], 1), (Some(vec![1]), None));
-    assert_eq!(flow.offer(vec![2], 2), (None, None));
-    assert_eq!(flow.offer(vec![3], 3), (None, Some(2)));
-    assert_eq!(flow.offer(vec![4], 4), (None, Some(3)));
-    assert_eq!(flow.ack(), (Some(vec![4]), Some(1)));
+    assert_eq!(flow.offer(vec![1], 1, None), (Some((vec![1], None)), None));
+    assert_eq!(flow.offer(vec![2], 2, None), (None, None));
+    assert_eq!(flow.offer(vec![3], 3, None), (None, Some(2)));
+    assert_eq!(flow.offer(vec![4], 4, None), (None, Some(3)));
+    assert_eq!(flow.ack(), (Some((vec![4], None)), Some(1)));
     assert_eq!(flow.ack(), (None, Some(4)));
     assert_eq!(flow.ack(), (None, None));
     assert!(check_socket_buffer(MAX_SOCKET_BUFFER_BYTES - 14, 0).is_ok());
@@ -531,4 +532,91 @@ fn configured_probe_accepts_navigation_documents_without_following_redirects() {
         assert!(!probe_is_web(status, Some("text/html"), Some("/elsewhere")));
     }
     assert!(!probe_is_web(200, Some("application/json"), None));
+}
+
+#[test]
+fn frames_keep_the_navigation_they_were_painted_for_through_parse_and_flow() {
+    let parsed =
+        parse_driver_output(json!({"type":"frame","data":"AQI=","frameId":7,"navigationId":3}))
+            .unwrap();
+    assert!(matches!(
+        parsed,
+        ViewerOutput::Frame { ref data, frame_id: 7, navigation: Some(3) } if data == &vec![1, 2]
+    ));
+    let untagged = parse_driver_output(json!({"type":"frame","data":"AQI=","frameId":8})).unwrap();
+    assert!(matches!(
+        untagged,
+        ViewerOutput::Frame {
+            navigation: None,
+            ..
+        }
+    ));
+    let navigation = parse_driver_output(
+        json!({"type":"navigation","navigationId":4,"url":"https://example.com/"}),
+    )
+    .unwrap();
+    assert!(matches!(navigation, ViewerOutput::Message(ref v) if v["navigationId"] == 4));
+
+    let mut flow = FrameFlow::default();
+    assert_eq!(
+        flow.offer(vec![1], 1, Some(1)),
+        (Some((vec![1], Some(1))), None)
+    );
+    assert_eq!(flow.offer(vec![2], 2, Some(1)), (None, None));
+    assert_eq!(flow.offer(vec![3], 3, Some(2)), (None, Some(2)));
+    assert_eq!(flow.ack(), (Some((vec![3], Some(2))), Some(1)));
+}
+
+#[test]
+fn the_wire_names_a_frames_navigation_only_when_it_changes() {
+    let mut tag = FrameTag::default();
+    assert_eq!(tag.before(None), None, "an untagged frame needs no tag");
+    assert_eq!(
+        tag.before(Some(1)),
+        Some(json!({"type":"frameNavigation","navigationId":1}))
+    );
+    assert_eq!(tag.before(Some(1)), None);
+    assert_eq!(
+        tag.before(Some(2)),
+        Some(json!({"type":"frameNavigation","navigationId":2}))
+    );
+    assert_eq!(
+        tag.before(None),
+        Some(json!({"type":"frameNavigation","navigationId":null})),
+        "an untagged frame after a tagged one must not inherit its tag"
+    );
+}
+
+#[test]
+fn a_full_viewer_queue_keeps_the_latest_navigation() {
+    let queue = ViewerQueue::default();
+    queue.push(ViewerOutput::Message(
+        json!({"type":"navigation","navigationId":1,"url":"https://a.example/"}),
+    ));
+    for n in 1..=70 {
+        queue.push(ViewerOutput::Frame {
+            data: vec![n as u8],
+            frame_id: n,
+            navigation: Some(1),
+        });
+    }
+    queue.push(ViewerOutput::Message(
+        json!({"type":"navigation","navigationId":2,"url":"https://b.example/"}),
+    ));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let kept = runtime.block_on(async {
+        let mut kept = vec![];
+        queue.close();
+        while let Some(item) = queue.recv().await {
+            if let ViewerOutput::Message(value) = item
+                && value["type"] == "navigation"
+            {
+                kept.push(value["navigationId"].as_u64());
+            }
+        }
+        kept
+    });
+    assert_eq!(kept, vec![Some(2)]);
 }

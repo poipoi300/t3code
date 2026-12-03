@@ -17,3 +17,28 @@ test('capture pause serializes restarts and disconnect cancels settle stills',as
   t.mock.timers.enable({apis:['Date','setTimeout'],now:1000});const f=fixture();await f.stream.start(1);await f.stream.pause();const count=f.sent.length;await f.stream.start(0.5);assert.equal(f.sent.length,count);
   await f.stream.resume();assert.equal(f.sent.at(-1)[1].maxWidth,640);f.frame(1);f.frame(2);f.stream.close();t.mock.timers.tick(200);assert.equal(f.stills,0);
 });
+function navigationFixture(){const sent=[],frames=[],navigations=[],listeners=new Map();let stills=0;const session={send:async(method,params)=>{sent.push([method,params]);return method==='Page.getFrameTree'?{frameTree:{frame:{id:'main'}}}:{};},on:(type,fn)=>listeners.set(type,fn)};const stream=new Screencast(session,{quality:70,maxWidth:1280,maxHeight:800},(data,id,navigation)=>frames.push({id,navigation}),async()=>{stills++;},(navigation,url)=>navigations.push({navigation,url}));const emit=(type,event)=>listeners.get(type)(event);return {stream,sent,frames,navigations,emit,frame:id=>emit('Page.screencastFrame',{sessionId:id,data:'frame'}),get stills(){return stills;}};}
+test('frames carry the navigation committed on the same session, and a main-frame commit starts a new one',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:1000});const f=navigationFixture();await f.stream.start(1);
+  assert.deepEqual(f.sent.slice(0,2).map(([method])=>method),['Page.enable','Page.getFrameTree']);
+  f.frame(1);
+  f.emit('Page.frameNavigated',{frame:{id:'child',parentId:'main',url:'https://ads.example/'}});
+  f.frame(2);
+  f.emit('Page.frameNavigated',{frame:{id:'main',url:'https://example.com/next',urlFragment:'#top'}});
+  f.frame(3);
+  assert.deepEqual(f.frames,[{id:1,navigation:0},{id:2,navigation:0},{id:3,navigation:1}]);
+  assert.deepEqual(f.navigations,[{navigation:1,url:'https://example.com/next#top'}]);
+  assert.equal(f.stills,1,'a commit asks for a fresh frame of the new page');
+  await f.stream.start(1);
+  assert.equal(f.sent.filter(([method])=>method==='Page.enable').length,1,'the Page domain is enabled once');
+  f.stream.close();
+});
+test('same-document navigation of the main frame counts, other frames do not',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:1000});const f=navigationFixture();await f.stream.start(1);
+  f.emit('Page.navigatedWithinDocument',{frameId:'child',url:'https://example.com/frame#x'});
+  f.emit('Page.navigatedWithinDocument',{frameId:'main',url:'https://example.com/#route'});
+  f.frame(1);
+  assert.deepEqual(f.navigations,[{navigation:1,url:'https://example.com/#route'}]);
+  assert.deepEqual(f.frames,[{id:1,navigation:1}]);
+  f.stream.close();
+});

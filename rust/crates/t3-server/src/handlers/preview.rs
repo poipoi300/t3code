@@ -255,7 +255,7 @@ mod viewer {
     use t3_preview::{
         browser::{PreviewViewer, ViewerOptions},
         driver::TabKey,
-        stream::{FrameFlow, ViewerOutput},
+        stream::{FrameFlow, FrameTag, ViewerOutput, WireFrame},
     };
 
     pub async fn upgrade(
@@ -393,6 +393,7 @@ mod viewer {
     }
     async fn pump(socket: &mut WebSocket, viewer: &PreviewViewer) -> Result<(), ()> {
         let mut flow = FrameFlow::default();
+        let mut tag = FrameTag::default();
         let mut actions = FuturesUnordered::new();
         loop {
             tokio::select! {
@@ -400,10 +401,10 @@ mod viewer {
                 biased;
                 _=actions.next(), if !actions.is_empty()=>{},
                 output=viewer.output.recv()=>match output {
-                    Some(ViewerOutput::Frame{data,frame_id})=>{
-                        let (send,dropped)=flow.offer(data,frame_id);
+                    Some(ViewerOutput::Frame{data,frame_id,navigation})=>{
+                        let (send,dropped)=flow.offer(data,frame_id,navigation);
                         if let Some(id)=dropped {actions.push(viewer.acknowledge(id).map(|_| ()).boxed());}
-                        if let Some(data)=send {socket.send(Message::Binary(data.into())).await.map_err(|_|())?;}
+                        if let Some(frame)=send {send_frame(socket,&mut tag,frame).await?;}
                     },
                     Some(ViewerOutput::Message(value))=>socket.send(Message::Text(value.to_string().into())).await.map_err(|_|())?,
                     Some(ViewerOutput::Gone)=>{socket.send(Message::Close(Some(CloseFrame{code:4404,reason:"tab closed".into()}))).await.map_err(|_|())?;return Ok(());},
@@ -411,19 +412,37 @@ mod viewer {
                     None=>return Ok(()),
                 },
                 input=socket.next()=>match input {
-                    Some(Ok(Message::Text(text)))=>{if let Ok(value)=serde_json::from_str::<serde_json::Value>(&text){receive(socket,viewer,&mut flow,&mut actions,value).await?;}},
+                    Some(Ok(Message::Text(text)))=>{if let Ok(value)=serde_json::from_str::<serde_json::Value>(&text){receive(socket,viewer,&mut flow,&mut tag,&mut actions,value).await?;}},
                     Some(Ok(Message::Ping(data)))=>socket.send(Message::Pong(data)).await.map_err(|_|())?,
                     Some(Ok(Message::Pong(_)))=>{},
-                    Some(Ok(Message::Binary(bytes)))=>{if let Ok(value)=serde_json::from_slice::<serde_json::Value>(&bytes){receive(socket,viewer,&mut flow,&mut actions,value).await?;}},
+                    Some(Ok(Message::Binary(bytes)))=>{if let Ok(value)=serde_json::from_slice::<serde_json::Value>(&bytes){receive(socket,viewer,&mut flow,&mut tag,&mut actions,value).await?;}},
                     _=>return Ok(()),
                 }
             }
         }
     }
+    /// A frame, preceded by its navigation when that differs from the last frame's.
+    async fn send_frame(
+        socket: &mut WebSocket,
+        tag: &mut FrameTag,
+        (data, navigation): WireFrame,
+    ) -> Result<(), ()> {
+        if let Some(message) = tag.before(navigation) {
+            socket
+                .send(Message::Text(message.to_string().into()))
+                .await
+                .map_err(|_| ())?;
+        }
+        socket
+            .send(Message::Binary(data.into()))
+            .await
+            .map_err(|_| ())
+    }
     async fn receive<'a>(
         socket: &mut WebSocket,
         viewer: &'a PreviewViewer,
         flow: &mut FrameFlow,
+        tag: &mut FrameTag,
         actions: &mut FuturesUnordered<BoxFuture<'a, ()>>,
         value: serde_json::Value,
     ) -> Result<(), ()> {
@@ -432,11 +451,8 @@ mod viewer {
             if let Some(id) = acked {
                 actions.push(viewer.acknowledge(id).map(|_| ()).boxed());
             }
-            if let Some(data) = send {
-                socket
-                    .send(Message::Binary(data.into()))
-                    .await
-                    .map_err(|_| ())?;
+            if let Some(frame) = send {
+                send_frame(socket, tag, frame).await?;
             }
         } else {
             actions.push(viewer.input(value).map(|_| ()).boxed());

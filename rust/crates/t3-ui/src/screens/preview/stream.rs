@@ -16,7 +16,7 @@ use nsh_core::{
 use t3_client::{
     platform::Platform,
     preview::{
-        PreviewControl, PreviewEvent,
+        FrameNavigation, PreviewControl, PreviewEvent,
         browser::BrowserPreview,
         host_setup_message, preview_modifiers,
         socket::{BrowserInput, KeyAction, MouseAction, MouseButton, PagePoint, Viewport},
@@ -197,6 +197,7 @@ pub(super) fn server_browser_surface<P: Platform + Clone + 'static>(
     let size = signal((0.0_f32, 0.0_f32));
     let page = signal(None::<Viewport>);
     let frame = signal_with(None::<Capture>, SignalEquals::Never);
+    let latest_navigation = signal(None::<u64>);
     let annotation = signal_with(None::<Rc<Annotation>>, SignalEquals::Never);
     let failed = signal(None::<StreamFailure>);
     let tasks = TaskOwner::here();
@@ -247,6 +248,7 @@ pub(super) fn server_browser_surface<P: Platform + Clone + 'static>(
         let tab = tab.get();
         let bounds = untracked(window);
         frame.set(None);
+        latest_navigation.set(None);
         annotation.set(None);
         page.set(None);
         failed.set(None);
@@ -291,11 +293,20 @@ pub(super) fn server_browser_surface<P: Platform + Clone + 'static>(
                                         }
                                     }
                                 }
-                                PreviewEvent::Frame(bytes) => {
+                                PreviewEvent::Navigation { id, .. } => {
+                                    latest_navigation.set(Some(id));
+                                }
+                                // A frame from a page the worker has left never reaches here: the
+                                // session acknowledges and drops it.
+                                PreviewEvent::Frame { bytes, navigation } => {
                                     if let Some(mut capture) = jpeg_capture(bytes) {
+                                        if let Some(navigation) = &navigation {
+                                            latest_navigation.set(Some(navigation.id));
+                                        }
                                         capture.page = page_identity(
                                             page.get_untracked(),
                                             snapshot.get_untracked(),
+                                            navigation.as_ref(),
                                         );
                                         frame.set(Some(capture));
                                     }
@@ -540,11 +551,9 @@ pub(super) fn server_browser_surface<P: Platform + Clone + 'static>(
         };
         let current = snapshot.get_untracked();
         // The frame has to belong to the page the snapshot names now.
-        let Some(page) = capture
-            .page
-            .clone()
-            .filter(|page| frame_matches(page, current.as_ref()))
-        else {
+        let Some(page) = capture.page.clone().filter(|page| {
+            frame_matches(page, current.as_ref(), latest_navigation.get_untracked())
+        }) else {
             return;
         };
         if !service.get().can_annotate() {
@@ -576,7 +585,13 @@ pub(super) fn server_browser_surface<P: Platform + Clone + 'static>(
                                 .as_ref()
                                 .and_then(|capture| capture.page.as_ref())
                                 .is_some_and(|page| {
-                                    snapshot.with(|current| frame_matches(page, current.as_ref()))
+                                    snapshot.with(|current| {
+                                        frame_matches(
+                                            page,
+                                            current.as_ref(),
+                                            latest_navigation.get(),
+                                        )
+                                    })
                                 })
                         })
                     },
@@ -808,28 +823,45 @@ fn scroll_touch(
 
 /// The page a frame arriving now belongs to: the committed page of the snapshot, with the
 /// viewport the worker last reported.
+/// A frame the worker tagged must also have been painted for the URL the snapshot reports: the
+/// snapshot can name the new page while a frame of the old one is still on its way.
 fn page_identity(
     viewport: Option<Viewport>,
     snapshot: Option<PreviewSessionSnapshot>,
+    navigation: Option<&FrameNavigation>,
 ) -> Option<PageIdentity> {
     let snapshot = snapshot?;
     let PreviewNavStatus::Success { url, title } = &snapshot.nav_status else {
         return None;
     };
+    if let Some(navigation) = navigation
+        && navigation.url.as_deref() != Some(url.0.as_str())
+    {
+        return None;
+    }
     Some(PageIdentity {
         thread_id: snapshot.thread_id.0.clone(),
         url: url.0.clone(),
         title: (!title.is_empty()).then(|| title.clone()),
         viewport: viewport?,
+        navigation: navigation.map(|navigation| navigation.id),
     })
 }
 
-/// Whether a frame tagged `page` still shows the page the snapshot reports.
-fn frame_matches(page: &PageIdentity, snapshot: Option<&PreviewSessionSnapshot>) -> bool {
-    snapshot.is_some_and(|snapshot| {
-        snapshot.thread_id.0 == page.thread_id
-            && matches!(&snapshot.nav_status, PreviewNavStatus::Success { url, .. } if url.0 == page.url)
-    })
+/// Whether a frame tagged `page` still shows the page the snapshot reports. A tagged frame must
+/// also belong to the latest commit the stream reported, which tells a reload or a return to the
+/// same URL apart from the page the frame was painted for.
+fn frame_matches(
+    page: &PageIdentity,
+    snapshot: Option<&PreviewSessionSnapshot>,
+    latest_navigation: Option<u64>,
+) -> bool {
+    page.navigation
+        .is_none_or(|navigation| latest_navigation == Some(navigation))
+        && snapshot.is_some_and(|snapshot| {
+            snapshot.thread_id.0 == page.thread_id
+                && matches!(&snapshot.nav_status, PreviewNavStatus::Success { url, .. } if url.0 == page.url)
+        })
 }
 
 fn jpeg_capture(bytes: Vec<u8>) -> Option<Capture> {
@@ -1068,6 +1100,7 @@ mod tests {
         let page = page_identity(
             Some(VIEWPORT),
             Some(snapshot("thread", success("https://a.test/", "A"))),
+            None,
         )
         .expect("identity");
         assert_eq!(page.url, "https://a.test/");
@@ -1076,6 +1109,7 @@ mod tests {
         let untitled = page_identity(
             Some(VIEWPORT),
             Some(snapshot("thread", success("https://a.test/", ""))),
+            None,
         )
         .expect("identity");
         assert_eq!(untitled.title, None);
@@ -1085,17 +1119,18 @@ mod tests {
     fn a_frame_without_a_committed_page_or_viewport_has_no_identity() {
         let loading = json!({"_tag": "Loading", "url": "https://a.test/", "title": ""});
         assert_eq!(
-            page_identity(Some(VIEWPORT), Some(snapshot("thread", loading))),
+            page_identity(Some(VIEWPORT), Some(snapshot("thread", loading)), None),
             None
         );
         assert_eq!(
             page_identity(
                 None,
-                Some(snapshot("thread", success("https://a.test/", "A")))
+                Some(snapshot("thread", success("https://a.test/", "A"))),
+                None
             ),
             None
         );
-        assert_eq!(page_identity(Some(VIEWPORT), None), None);
+        assert_eq!(page_identity(Some(VIEWPORT), None, None), None);
     }
 
     #[test]
@@ -1103,17 +1138,70 @@ mod tests {
         let page = page_identity(
             Some(VIEWPORT),
             Some(snapshot("thread", success("https://a.test/", "A"))),
+            None,
         )
         .expect("identity");
         let same = snapshot("thread", success("https://a.test/", "A (renamed)"));
-        assert!(frame_matches(&page, Some(&same)));
+        assert!(frame_matches(&page, Some(&same), None));
         let moved = snapshot("thread", success("https://b.test/", "B"));
-        assert!(!frame_matches(&page, Some(&moved)));
+        assert!(!frame_matches(&page, Some(&moved), None));
         let loading = json!({"_tag": "Loading", "url": "https://a.test/", "title": ""});
-        assert!(!frame_matches(&page, Some(&snapshot("thread", loading))));
+        assert!(!frame_matches(
+            &page,
+            Some(&snapshot("thread", loading)),
+            None
+        ));
         let other_thread = snapshot("other", success("https://a.test/", "A"));
-        assert!(!frame_matches(&page, Some(&other_thread)));
-        assert!(!frame_matches(&page, None));
+        assert!(!frame_matches(&page, Some(&other_thread), None));
+        assert!(!frame_matches(&page, None, None));
+    }
+
+    fn tagged(id: u64, url: Option<&str>) -> FrameNavigation {
+        FrameNavigation {
+            id,
+            url: url.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_tagged_frame_takes_its_url_from_the_worker_not_the_snapshot() {
+        let a = Some(snapshot("thread", success("https://a.test/", "A")));
+        let page = page_identity(
+            Some(VIEWPORT),
+            a.clone(),
+            Some(&tagged(2, Some("https://a.test/"))),
+        )
+        .expect("identity");
+        assert_eq!(page.navigation, Some(2));
+        // The snapshot already names page a, but the frame was painted for page b's predecessor.
+        assert_eq!(
+            page_identity(
+                Some(VIEWPORT),
+                a.clone(),
+                Some(&tagged(1, Some("https://old.test/")))
+            ),
+            None
+        );
+        // A commit whose URL was never heard has no identity to annotate.
+        assert_eq!(
+            page_identity(Some(VIEWPORT), a, Some(&tagged(3, None))),
+            None
+        );
+    }
+
+    #[test]
+    fn a_frame_from_an_earlier_navigation_of_the_same_url_cannot_be_annotated() {
+        let current = snapshot("thread", success("https://a.test/", "A"));
+        let page = page_identity(
+            Some(VIEWPORT),
+            Some(current.clone()),
+            Some(&tagged(1, Some("https://a.test/"))),
+        )
+        .expect("identity");
+        assert!(frame_matches(&page, Some(&current), Some(1)));
+        // The page reloaded (or went a -> b -> a): same URL, newer commit.
+        assert!(!frame_matches(&page, Some(&current), Some(2)));
+        assert!(!frame_matches(&page, Some(&current), None));
     }
 
     #[test]

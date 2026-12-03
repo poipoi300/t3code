@@ -199,7 +199,10 @@ fn stop_loading_preserves_the_stream_and_requires_viewer_control() {
         session.binary(1, vec![1]),
         vec![
             PreviewEvent::Send(json!({"type":"ack"})),
-            PreviewEvent::Frame(vec![1])
+            PreviewEvent::Frame {
+                bytes: vec![1],
+                navigation: None
+            }
         ]
     );
 }

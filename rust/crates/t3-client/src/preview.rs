@@ -104,10 +104,26 @@ impl PreviewControl {
         }
     }
 }
+/// The page a frame was painted for: the worker's count of main-frame commits on this
+/// connection, and that commit's URL when its `navigation` message arrived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameNavigation {
+    pub id: u64,
+    pub url: Option<String>,
+}
 #[derive(Debug, Clone, PartialEq)]
 pub enum PreviewEvent {
     Send(Value),
-    Frame(Vec<u8>),
+    /// `navigation` is `None` from a server that does not tag frames.
+    Frame {
+        bytes: Vec<u8>,
+        navigation: Option<FrameNavigation>,
+    },
+    /// The page's main frame committed a navigation; frames painted before it are stale.
+    Navigation {
+        id: u64,
+        url: String,
+    },
     Connected(bool),
     Viewport {
         width: f64,
@@ -162,6 +178,10 @@ pub struct PreviewSession {
     opened: bool,
     failures: u32,
     chooser: Option<String>,
+    /// The latest commit this connection has heard of, with its URL when known.
+    navigation: Option<FrameNavigation>,
+    /// The tag the server sent for the frames that follow.
+    frame_navigation: Option<u64>,
 }
 impl PreviewSession {
     pub fn new(target: PreviewTarget) -> Self {
@@ -174,6 +194,8 @@ impl PreviewSession {
             opened: false,
             failures: 0,
             chooser: None,
+            navigation: None,
+            frame_navigation: None,
         }
     }
     pub fn generation(&self) -> u64 {
@@ -188,6 +210,9 @@ impl PreviewSession {
         }
         self.generation = self.generation.wrapping_add(1);
         self.opened = false;
+        // Commit counts belong to the worker's viewer session, which a new socket replaces.
+        self.navigation = None;
+        self.frame_navigation = None;
         self.state = PreviewState::Connecting;
         Some(self.generation)
     }
@@ -206,10 +231,22 @@ impl PreviewSession {
             return vec![];
         }
         self.failures = 0;
-        vec![
-            PreviewEvent::Send(json!({"type":"ack"})),
-            PreviewEvent::Frame(bytes),
-        ]
+        let ack = PreviewEvent::Send(json!({"type":"ack"}));
+        let navigation = match self.frame_navigation {
+            None => None,
+            Some(id) => match &self.navigation {
+                // Painted for a page the worker has since left: acknowledged, never shown.
+                Some(latest) if id < latest.id => return vec![ack],
+                Some(latest) if id == latest.id => Some(latest.clone()),
+                // A commit whose message was dropped under back-pressure: newest, URL unknown.
+                _ => {
+                    let current = FrameNavigation { id, url: None };
+                    self.navigation = Some(current.clone());
+                    Some(current)
+                }
+            },
+        };
+        vec![ack, PreviewEvent::Frame { bytes, navigation }]
     }
     pub fn text(&mut self, generation: u64, text: &str) -> Vec<PreviewEvent> {
         if !self.current(generation) {
@@ -291,6 +328,29 @@ impl PreviewSession {
                 let height = v.get("height")?.as_f64()?;
                 self.failures = 0;
                 PreviewEvent::Viewport { width, height }
+            }
+            "navigation" => {
+                let id = v.get("navigationId")?.as_u64()?;
+                let url = v.get("url")?.as_str()?.to_owned();
+                if self
+                    .navigation
+                    .as_ref()
+                    .is_some_and(|latest| id < latest.id)
+                {
+                    return None;
+                }
+                self.navigation = Some(FrameNavigation {
+                    id,
+                    url: Some(url.clone()),
+                });
+                PreviewEvent::Navigation { id, url }
+            }
+            "frameNavigation" => {
+                self.frame_navigation = match v.get("navigationId")? {
+                    Value::Null => None,
+                    id => Some(id.as_u64()?),
+                };
+                return None;
             }
             "probe" => PreviewEvent::Probe {
                 x: v.get("x")?.as_f64()?,
@@ -493,6 +553,98 @@ mod tests {
         );
         assert!(s.send(json!({"type":"reload"})).is_none());
     }
+    fn frames(events: Vec<PreviewEvent>) -> Vec<(Vec<u8>, Option<FrameNavigation>)> {
+        events
+            .into_iter()
+            .filter_map(|event| match event {
+                PreviewEvent::Frame { bytes, navigation } => Some((bytes, navigation)),
+                _ => None,
+            })
+            .collect()
+    }
+    #[test]
+    fn a_frame_painted_before_the_latest_commit_is_acknowledged_but_never_shown() {
+        let mut s = session();
+        s.opened(1);
+        assert_eq!(
+            s.text(
+                1,
+                r#"{"type":"navigation","navigationId":1,"url":"https://a.example/"}"#
+            ),
+            vec![PreviewEvent::Navigation {
+                id: 1,
+                url: "https://a.example/".into()
+            }]
+        );
+        assert!(
+            s.text(1, r#"{"type":"frameNavigation","navigationId":1}"#)
+                .is_empty()
+        );
+        let current = FrameNavigation {
+            id: 1,
+            url: Some("https://a.example/".into()),
+        };
+        assert_eq!(frames(s.binary(1, vec![1])), vec![(vec![1], Some(current))]);
+        // The worker committed page b, then a frame of page a that was waiting goes out.
+        s.text(
+            1,
+            r#"{"type":"navigation","navigationId":2,"url":"https://b.example/"}"#,
+        );
+        let stale = s.binary(1, vec![2]);
+        assert_eq!(stale, vec![PreviewEvent::Send(json!({"type":"ack"}))]);
+        s.text(1, r#"{"type":"frameNavigation","navigationId":2}"#);
+        assert_eq!(
+            frames(s.binary(1, vec![3])),
+            vec![(
+                vec![3],
+                Some(FrameNavigation {
+                    id: 2,
+                    url: Some("https://b.example/".into())
+                })
+            )]
+        );
+    }
+    #[test]
+    fn a_frame_newer_than_any_commit_seen_moves_the_latest_on_without_a_url() {
+        let mut s = session();
+        s.opened(1);
+        s.text(
+            1,
+            r#"{"type":"navigation","navigationId":1,"url":"https://a.example/"}"#,
+        );
+        s.text(1, r#"{"type":"frameNavigation","navigationId":3}"#);
+        assert_eq!(
+            frames(s.binary(1, vec![1])),
+            vec![(vec![1], Some(FrameNavigation { id: 3, url: None }))]
+        );
+        s.text(1, r#"{"type":"frameNavigation","navigationId":1}"#);
+        assert!(
+            frames(s.binary(1, vec![2])).is_empty(),
+            "navigation 1 is now behind"
+        );
+    }
+    #[test]
+    fn untagged_frames_and_a_new_connection_carry_no_navigation() {
+        let mut s = session();
+        s.opened(1);
+        assert_eq!(frames(s.binary(1, vec![1])), vec![(vec![1], None)]);
+        s.text(
+            1,
+            r#"{"type":"navigation","navigationId":4,"url":"https://a.example/"}"#,
+        );
+        s.text(1, r#"{"type":"frameNavigation","navigationId":4}"#);
+        s.text(1, r#"{"type":"frameNavigation","navigationId":null}"#);
+        assert_eq!(frames(s.binary(1, vec![2])), vec![(vec![2], None)]);
+        s.text(1, r#"{"type":"frameNavigation","navigationId":4}"#);
+        let generation = s.reconnect().unwrap();
+        s.opened(generation);
+        // Counts restart with the new viewer session; nothing from the old one carries over.
+        s.text(generation, r#"{"type":"frameNavigation","navigationId":1}"#);
+        assert_eq!(
+            frames(s.binary(generation, vec![3])),
+            vec![(vec![3], Some(FrameNavigation { id: 1, url: None }))]
+        );
+    }
     #[test]
     fn read_only_stream_acknowledges_frames_but_refuses_every_mutation() {
         let mut s = session();
@@ -502,7 +654,10 @@ mod tests {
             s.binary(1, vec![1, 2]),
             vec![
                 PreviewEvent::Send(json!({"type":"ack"})),
-                PreviewEvent::Frame(vec![1, 2])
+                PreviewEvent::Frame {
+                    bytes: vec![1, 2],
+                    navigation: None
+                }
             ]
         );
         for kind in ["takeControl", "resize", "reload"] {

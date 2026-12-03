@@ -13,7 +13,13 @@ pub const VIEWER_OUTPUT_LIMIT: usize = 64;
 
 #[derive(Debug, Clone)]
 pub enum ViewerOutput {
-    Frame { data: Vec<u8>, frame_id: u64 },
+    /// `navigation` is the worker's count of main-frame commits on the viewer's session when the
+    /// frame was painted; `None` from a worker that does not count them.
+    Frame {
+        data: Vec<u8>,
+        frame_id: u64,
+        navigation: Option<u64>,
+    },
     Message(Value),
     Gone,
     Reconnect,
@@ -55,7 +61,7 @@ impl ViewerQueue {
             dropped.push(frame_id);
         } else if matches!(
             output.state_kind(),
-            Some("gone" | "reconnect" | "control" | "viewport" | "fileChooser")
+            Some("gone" | "reconnect" | "control" | "viewport" | "navigation" | "fileChooser")
         ) {
             buffer.items.push_back(output);
             let all = std::mem::take(&mut buffer.items);
@@ -67,22 +73,32 @@ impl ViewerQueue {
                 .iter()
                 .rfind(|item| item.state_kind() == Some("viewport"))
                 .cloned();
+            // Only the latest commit matters: it is what decides whether a frame is current.
+            let navigation = all
+                .iter()
+                .rfind(|item| item.state_kind() == Some("navigation"))
+                .cloned();
             let mut rest = VecDeque::new();
             for item in all {
                 match item {
                     ViewerOutput::Frame { frame_id, .. } => dropped.push(frame_id),
-                    item if matches!(item.state_kind(), Some("control" | "viewport")) => {}
+                    item if matches!(
+                        item.state_kind(),
+                        Some("control" | "viewport" | "navigation")
+                    ) => {}
                     item => rest.push_back(item),
                 }
             }
             let keep = VIEWER_OUTPUT_LIMIT
                 - usize::from(control.is_some())
-                - usize::from(viewport.is_some());
+                - usize::from(viewport.is_some())
+                - usize::from(navigation.is_some());
             while rest.len() > keep {
                 rest.pop_front();
             }
             rest.extend(control);
             rest.extend(viewport);
+            rest.extend(navigation);
             buffer.items = rest;
         }
         self.ready.notify_one();
@@ -109,26 +125,37 @@ impl ViewerQueue {
     }
 }
 
+/// A frame to put on the wire, with the navigation it was painted for.
+pub type WireFrame = (Vec<u8>, Option<u64>);
+
 /// Transport-neutral WebSocket pacing: one frame on the wire, one newest frame waiting.
 #[derive(Default)]
 pub struct FrameFlow {
     in_flight: Option<u64>,
-    pending: Option<(Vec<u8>, u64)>,
+    pending: Option<(WireFrame, u64)>,
 }
 impl FrameFlow {
-    pub fn offer(&mut self, data: Vec<u8>, id: u64) -> (Option<Vec<u8>>, Option<u64>) {
+    pub fn offer(
+        &mut self,
+        data: Vec<u8>,
+        id: u64,
+        navigation: Option<u64>,
+    ) -> (Option<WireFrame>, Option<u64>) {
         if self.in_flight.is_none() {
             self.in_flight = Some(id);
-            return (Some(data), None);
+            return (Some((data, navigation)), None);
         }
-        let replaced = self.pending.replace((data, id)).map(|(_, id)| id);
+        let replaced = self
+            .pending
+            .replace(((data, navigation), id))
+            .map(|(_, id)| id);
         (None, replaced)
     }
-    pub fn ack(&mut self) -> (Option<Vec<u8>>, Option<u64>) {
+    pub fn ack(&mut self) -> (Option<WireFrame>, Option<u64>) {
         let ack = self.in_flight.take();
-        let next = self.pending.take().map(|(data, id)| {
+        let next = self.pending.take().map(|(frame, id)| {
             self.in_flight = Some(id);
-            data
+            frame
         });
         (next, ack)
     }
@@ -138,6 +165,27 @@ impl FrameFlow {
             .into_iter()
             .chain(self.pending.take().map(|(_, id)| id))
             .collect()
+    }
+}
+
+/// Binary frames are bare JPEG, so a frame's navigation travels as a text message just before it.
+/// A frame held back by [`FrameFlow`] can reach the viewer after a later `navigation` message;
+/// the tag lets the viewer tell it from a frame of the new page. Viewers that do not know the
+/// message ignore it.
+#[derive(Default)]
+pub struct FrameTag {
+    sent: Option<Option<u64>>,
+}
+impl FrameTag {
+    /// The message to send before a frame painted for `navigation`, when the viewer does not
+    /// already hold that tag.
+    pub fn before(&mut self, navigation: Option<u64>) -> Option<Value> {
+        let previous = self.sent.replace(navigation);
+        let changed = match previous {
+            Some(previous) => previous != navigation,
+            None => navigation.is_some(),
+        };
+        changed.then(|| json!({"type":"frameNavigation","navigationId":navigation}))
     }
 }
 pub fn check_socket_buffer(queued: usize, next: usize) -> Result<()> {
@@ -161,12 +209,13 @@ pub fn parse_driver_output(value: Value) -> Result<ViewerOutput> {
             frame_id: value["frameId"]
                 .as_u64()
                 .ok_or_else(|| Error::InvalidInput("Missing frame id".into()))?,
+            navigation: value["navigationId"].as_u64(),
         },
         Some("gone") => ViewerOutput::Gone,
         Some("reconnect") => ViewerOutput::Reconnect,
         Some(
             "viewport" | "control" | "clipboard" | "download" | "fileChooser" | "fileChooserClosed"
-            | "popup" | "pointer" | "probe" | "findInPageResult",
+            | "popup" | "pointer" | "probe" | "findInPageResult" | "navigation",
         ) => ViewerOutput::Message(value),
         _ => return Err(Error::InvalidInput("Unknown viewer output".into())),
     })

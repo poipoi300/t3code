@@ -44,6 +44,8 @@ pub(super) struct PageIdentity {
     pub title: Option<String>,
     /// The page viewport in CSS pixels at that moment.
     pub viewport: Viewport,
+    /// The worker's commit the frame was painted for, when the server tags frames.
+    pub navigation: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -545,6 +547,7 @@ mod tests {
                         width: 800,
                         height: 600,
                     },
+                    navigation: None,
                 },
             });
             let tasks = TaskOwner::here();
