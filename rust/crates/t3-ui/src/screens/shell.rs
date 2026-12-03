@@ -21,8 +21,14 @@ use crate::ui::surface::{SeparatorOrientation, separator};
 
 pub fn app_shell() -> impl IntoElement {
     let compact = computed(move || layout_class() == LayoutClass::Compact);
+    let terminals = use_context::<crate::runtime::services::terminal::TerminalServices>();
+    let drawers = terminals.map(|services| {
+        let dock = super::terminal::dock::TerminalDock::new(services.clone(), navigator());
+        provide_context(dock);
+        dock.drawers(services, super::panel::workspace_panel_host())
+    });
     // Untracked: only the layout class switches the arrangement.
-    dynamic(move || {
+    let content = dynamic(move || {
         let compact = compact.get();
         untracked(|| {
             if compact {
@@ -31,7 +37,8 @@ pub fn app_shell() -> impl IntoElement {
                 split_shell().into_element()
             }
         })
-    })
+    });
+    view().flex_1().min_h(px(0.0)).child(content).child(drawers)
 }
 
 fn split_shell() -> impl IntoElement {

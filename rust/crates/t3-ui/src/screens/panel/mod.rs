@@ -166,7 +166,7 @@ fn MountedThreadWorkspace(props: MountedThreadWorkspaceProps) -> impl IntoElemen
         services.is_some() || runtime.backend().client().is_none(),
         "TerminalServices is not provided: app::provide_client_services provides it with the client"
     );
-    let terminal = services.map(|services| {
+    let terminal = services.clone().map(|services| {
         crate::screens::terminal::drawer::terminal_registration(services, key.clone())
     });
     provide_context(header::HeaderLayout {
@@ -179,6 +179,13 @@ fn MountedThreadWorkspace(props: MountedThreadWorkspaceProps) -> impl IntoElemen
         "PanelRegistry is not provided: app::provide_client_services (or provide_without_client)          provides it above the routes"
     );
     let registry = registry.unwrap_or_else(|| PanelRegistry::new(vec![]));
+    let registry = services.map_or(registry, |services| {
+        registry.with_registration(crate::screens::terminal::drawer::panel_registration(
+            services,
+            key.clone(),
+            host,
+        ))
+    });
     let thread_id = key.thread.clone();
     let shell = runtime.store.shell(key.environment.clone());
     let urls = use_context::<UrlState>();
@@ -325,10 +332,7 @@ fn MountedThreadWorkspace(props: MountedThreadWorkspaceProps) -> impl IntoElemen
                             composer_bounds.set(Some(*bounds));
                         })
                         .child(composer::composer(key.clone())),
-                )
-                // The drawer shows itself while the thread's drawer is open; it stays mounted so
-                // its chords (`terminal.toggle`) work while it is closed.
-                .child(terminal.map(|terminal| (terminal.render)(key.clone()))),
+                ),
         )
         // ThreadPreviewMiniPlayer: a revealed browser floats over the chat.
         .child(
@@ -360,6 +364,7 @@ fn MountedThreadWorkspace(props: MountedThreadWorkspaceProps) -> impl IntoElemen
         .bg(move || palette().background)
         .child(header)
         .child(canvas)
+        .child(terminal.map(|terminal| (terminal.render)(key.clone())))
         .child(automations.map(automations::Automations::dialog));
     view()
         .flex_1()
@@ -495,32 +500,66 @@ impl PanelHost {
             let before = store.by_thread.get(&scope).cloned().unwrap_or_default();
             (scope, before)
         });
-        self.apply(thread, action);
-        let mut removed = self.state.with_untracked(|store| {
-            let after = store.by_thread.get(&scope);
-            before
+        let (removed, revision) = self.state.with_untracked(|store| {
+            let mut preview = store.clone();
+            preview.apply(thread, action.clone());
+            let after = preview.by_thread.get(&scope);
+            let mut removed = before
                 .surfaces
-                .iter()
-                .filter(|s| !after.is_some_and(|panel| panel.surfaces.iter().any(|r| r.id == s.id)))
-                .collect::<Vec<_>>()
+                .into_iter()
+                .filter(|surface| {
+                    !after
+                        .is_some_and(|panel| panel.surfaces.iter().any(|row| row.id == surface.id))
+                })
+                .collect::<Vec<_>>();
+            removed.sort_by_key(|surface| before.active_surface_id.as_ref() == Some(&surface.id));
+            (removed, store.user_revision(&scope))
         });
-        removed.sort_by_key(|s| before.active_surface_id.as_ref() == Some(&s.id));
-        for removed in removed {
-            match &removed.content {
-                SurfaceContent::Preview {
-                    resource_id: Some(tab),
-                } if !tab.is_empty() => {
-                    if let Some(close) = &close_browser {
-                        close(scope.clone(), tab.clone());
-                    }
-                }
-                SurfaceContent::SideChat { thread_id } => {
-                    if let Some(close) = &close_side {
-                        (close.0)(&scope, thread_id);
-                    }
-                }
-                _ => {}
+        let terminals = removed
+            .iter()
+            .flat_map(|surface| match &surface.content {
+                SurfaceContent::Terminal { terminal_ids, .. } => terminal_ids.as_slice(),
+                _ => &[],
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let thread = thread.clone();
+        let finish = move || {
+            if self
+                .state
+                .with_untracked(|store| store.user_revision(&scope))
+                != revision
+            {
+                return false;
             }
+            self.apply(&thread, action);
+            for removed in removed {
+                match &removed.content {
+                    SurfaceContent::Preview {
+                        resource_id: Some(tab),
+                    } if !tab.is_empty() => {
+                        if let Some(close) = &close_browser {
+                            close(scope.clone(), tab.clone());
+                        }
+                    }
+                    SurfaceContent::SideChat { thread_id } => {
+                        if let Some(close) = &close_side {
+                            (close.0)(&scope, thread_id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            true
+        };
+        if !terminals.is_empty()
+            && let Some(close) = registry
+                .registration(SurfaceKind::Terminal)
+                .and_then(|row| row.terminal_close.clone())
+        {
+            close(terminals, Box::new(finish));
+        } else {
+            finish();
         }
     }
 
@@ -543,6 +582,18 @@ impl PanelHost {
         computed(move || {
             self.state
                 .with(|store| store.by_thread.get(&thread).cloned().unwrap_or_default())
+        })
+    }
+
+    pub(crate) fn active_panel_terminal(self, key: &ThreadKey) -> Option<String> {
+        self.state.with_untracked(|store| {
+            let surface = store.by_thread.get(store.host_ref(key))?.active()?;
+            match &surface.content {
+                SurfaceContent::Terminal {
+                    active_terminal_id, ..
+                } => Some(active_terminal_id.clone()),
+                _ => None,
+            }
         })
     }
 
@@ -663,6 +714,7 @@ type SurfacePending = Rc<dyn Fn(&Surface) -> bool>;
 type SurfaceGlyph = Rc<dyn Fn(&Surface) -> AnyElement>;
 type SurfaceView = Rc<dyn Fn(SurfaceContext) -> AnyElement>;
 type BrowserClose = Rc<dyn Fn(ThreadKey, String)>;
+type TerminalClose = Rc<dyn Fn(Vec<String>, Box<dyn FnOnce() -> bool>)>;
 
 pub struct PanelRegistration {
     pub kind: SurfaceKind,
@@ -677,6 +729,7 @@ pub struct PanelRegistration {
     pub tab_controls: Option<SurfaceView>,
     pub tab_menu: Option<SurfaceView>,
     browser_close: Option<BrowserClose>,
+    pub(crate) terminal_close: Option<TerminalClose>,
 }
 
 impl PanelRegistration {
@@ -697,6 +750,7 @@ impl PanelRegistration {
             tab_controls: None,
             tab_menu: None,
             browser_close: None,
+            terminal_close: None,
         }
     }
 
@@ -720,6 +774,13 @@ impl PanelRegistry {
             kinds.push(registration.kind);
         }
         Self(stored(registrations.into_iter().map(Rc::new).collect()))
+    }
+
+    fn with_registration(self, registration: PanelRegistration) -> Self {
+        let mut rows = self.0.get();
+        rows.retain(|row| row.kind != registration.kind);
+        rows.push(Rc::new(registration));
+        Self(stored(rows))
     }
 
     fn registration(self, kind: SurfaceKind) -> Option<Rc<PanelRegistration>> {

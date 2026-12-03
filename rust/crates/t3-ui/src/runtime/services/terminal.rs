@@ -15,6 +15,8 @@ use t3_client::{
     types::ThreadKey,
 };
 
+pub type OpenedTerminal = (String, LocalBoxFuture<'static, Result<(), ClientError>>);
+
 /// What the drawer, its panes and their sessions ask of the client.
 pub trait TerminalClient {
     fn load(&self) -> LocalBoxFuture<'static, Result<(), ClientError>>;
@@ -25,6 +27,15 @@ pub trait TerminalClient {
         terminal: &str,
         launch: &TerminalLaunch,
     ) -> TerminalSessionLease;
+    fn panel_terminals(&self, key: &ThreadKey) -> TerminalDrawerLease;
+    fn set_panel_ids(&self, key: &ThreadKey, ids: Vec<String>);
+    fn launch_in_panel(
+        &self,
+        key: &ThreadKey,
+        place: Box<dyn FnOnce(&str)>,
+        location: Option<LaunchLocation>,
+    ) -> Option<OpenedTerminal>;
+    fn prepare_panel_close(&self, key: &ThreadKey, terminal: &str) -> DeferredTerminalClose;
     fn can_operate(&self, key: &ThreadKey) -> bool;
     fn can_read(&self, key: &ThreadKey) -> bool;
     /// Whether the thread's drawer is open (its persisted tabs).
@@ -34,7 +45,8 @@ pub trait TerminalClient {
     /// Fires when any thread's tabs change.
     fn ui_changes(&self) -> LocalBoxStream<'static, ()>;
     fn set_open(&self, key: &ThreadKey, open: bool);
-    fn toggle(&self, key: &ThreadKey);
+    fn toggle(&self, key: &ThreadKey) -> Option<OpenedTerminal>;
+    fn clear_script_launch(&self, key: &ThreadKey);
     fn set_height(&self, key: &ThreadKey, height: f64);
     fn activate(&self, key: &ThreadKey, terminal: &str);
     /// Places a new tab or split and returns its id with the open still running.
@@ -43,7 +55,7 @@ pub trait TerminalClient {
         key: &ThreadKey,
         placement: Placement,
         location: Option<LaunchLocation>,
-    ) -> Option<(String, LocalBoxFuture<'static, Result<(), ClientError>>)>;
+    ) -> Option<OpenedTerminal>;
     fn close_terminal(
         &self,
         key: &ThreadKey,
@@ -83,6 +95,25 @@ impl<P: Platform + Clone + 'static> TerminalClient for TerminalSessions<P> {
             TerminalSessions::<P>::attach_input(key, terminal, launch),
         )
     }
+    fn panel_terminals(&self, key: &ThreadKey) -> TerminalDrawerLease {
+        TerminalSessions::panel_terminals(self, key)
+    }
+    fn set_panel_ids(&self, key: &ThreadKey, ids: Vec<String>) {
+        TerminalSessions::set_panel_ids(self, key, ids);
+    }
+    fn launch_in_panel(
+        &self,
+        key: &ThreadKey,
+        place: Box<dyn FnOnce(&str)>,
+        location: Option<LaunchLocation>,
+    ) -> Option<OpenedTerminal> {
+        use futures::FutureExt;
+        TerminalSessions::launch(self, key, place, location, None)
+            .map(|(id, opened)| (id, opened.map(|result| result.map(|_| ())).boxed_local()))
+    }
+    fn prepare_panel_close(&self, key: &ThreadKey, terminal: &str) -> DeferredTerminalClose {
+        self.prepare_panel_terminal_close(key, terminal)
+    }
     fn can_operate(&self, key: &ThreadKey) -> bool {
         TerminalSessions::can_operate(self, &key.environment)
     }
@@ -102,8 +133,13 @@ impl<P: Platform + Clone + 'static> TerminalClient for TerminalSessions<P> {
     fn set_open(&self, key: &ThreadKey, open: bool) {
         TerminalSessions::set_open(self, key, open);
     }
-    fn toggle(&self, key: &ThreadKey) {
-        TerminalSessions::toggle(self, key);
+    fn toggle(&self, key: &ThreadKey) -> Option<OpenedTerminal> {
+        use futures::FutureExt;
+        TerminalSessions::toggle(self, key)
+            .map(|(id, opened)| (id, opened.map(|result| result.map(|_| ())).boxed_local()))
+    }
+    fn clear_script_launch(&self, key: &ThreadKey) {
+        TerminalSessions::clear_script_launch(self, key);
     }
     fn set_height(&self, key: &ThreadKey, height: f64) {
         TerminalSessions::set_height(self, key, height);
@@ -116,7 +152,7 @@ impl<P: Platform + Clone + 'static> TerminalClient for TerminalSessions<P> {
         key: &ThreadKey,
         placement: Placement,
         location: Option<LaunchLocation>,
-    ) -> Option<(String, LocalBoxFuture<'static, Result<(), ClientError>>)> {
+    ) -> Option<OpenedTerminal> {
         use futures::FutureExt;
         self.launch_drawer_terminal(key, placement, location)
             .map(|(id, opened)| (id, opened.map(|result| result.map(|_| ())).boxed_local()))

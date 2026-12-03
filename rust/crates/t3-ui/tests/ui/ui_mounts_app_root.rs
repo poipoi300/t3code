@@ -225,6 +225,30 @@ impl<T: t3_ui::runtime::services::terminal::TerminalClient>
     ) -> t3_client::services::terminal_sessions::TerminalDrawerLease {
         self.0.drawer(key, launch)
     }
+    fn panel_terminals(
+        &self,
+        key: &ThreadKey,
+    ) -> t3_client::services::terminal_sessions::TerminalDrawerLease {
+        self.0.panel_terminals(key)
+    }
+    fn set_panel_ids(&self, key: &ThreadKey, ids: Vec<String>) {
+        self.0.set_panel_ids(key, ids)
+    }
+    fn launch_in_panel(
+        &self,
+        key: &ThreadKey,
+        place: Box<dyn FnOnce(&str)>,
+        location: Option<t3_client::services::terminal_sessions::LaunchLocation>,
+    ) -> Option<t3_ui::runtime::services::terminal::OpenedTerminal> {
+        self.0.launch_in_panel(key, place, location)
+    }
+    fn prepare_panel_close(
+        &self,
+        key: &ThreadKey,
+        terminal: &str,
+    ) -> t3_client::services::terminal_sessions::DeferredTerminalClose {
+        self.0.prepare_panel_close(key, terminal)
+    }
     fn session(
         &self,
         key: &ThreadKey,
@@ -251,8 +275,14 @@ impl<T: t3_ui::runtime::services::terminal::TerminalClient>
     fn set_open(&self, key: &ThreadKey, open: bool) {
         self.0.set_open(key, open)
     }
-    fn toggle(&self, key: &ThreadKey) {
+    fn toggle(
+        &self,
+        key: &ThreadKey,
+    ) -> Option<t3_ui::runtime::services::terminal::OpenedTerminal> {
         self.0.toggle(key)
+    }
+    fn clear_script_launch(&self, key: &ThreadKey) {
+        self.0.clear_script_launch(key)
     }
     fn set_height(&self, key: &ThreadKey, height: f64) {
         self.0.set_height(key, height)

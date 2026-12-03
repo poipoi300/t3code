@@ -8,24 +8,29 @@
 //!   web draws its own `h-1.5 any-pointer-coarse:h-4` band.
 //! - The height is capped by the window only: the chat column's height and the composer's
 //!   overlay are the thread screen's to report, and it reports neither yet.
-//! - A closed drawer unmounts its panes (their sessions detach and resume, with a replay, when it
-//!   reopens) where the web keeps them mounted at zero height; hidden threads keep no drawer.
 //! - The split panes are flex rows or columns of equal panes where the web uses a CSS grid of
 //!   `repeat(n, minmax(0, 1fr))`, and `first:border-*-0` is decided by index.
 use futures::StreamExt;
 use nsh_core::prelude::*;
 use std::rc::Rc;
 use t3_client::{
-    services::terminal_sessions::{Placement, TerminalDrawerView},
+    services::terminal_sessions::{Placement, TerminalDrawerLease, TerminalDrawerView},
     types::ThreadKey,
     view_logic::session::terminal_drawer::{
         ActionLabel, CloseConfirmation, DrawerDrag, DrawerLayout, DrawerPresentation, GroupKind,
         ResolvedGroup, TerminalLabel, action_label, clamp_drawer_height, close_confirmation,
         present_terminal_drawer, resolve_terminal_drawer_max_height, split_action_label,
     },
+    view_logic::shell::terminal_state::Group,
 };
 
-use super::session::{ViewportFocus, terminal_viewport};
+use super::{
+    dock::TerminalDock,
+    session::{ViewportFocus, terminal_viewport},
+};
+use crate::screens::panel::{
+    Action, PanelHost, PanelRegistration, Surface, SurfaceContent, SurfaceContext, SurfaceKind,
+};
 use crate::{
     i18n::{Value, t, tr},
     keys::bindings::{Keybindings, Scope},
@@ -42,29 +47,46 @@ use crate::{
 
 use crate::runtime::tasks::watch;
 
+pub(super) type FocusSignal = Signal<Option<(ThreadKey, String)>>;
+
 #[derive(Clone)]
-pub(crate) struct TerminalFocusRequest(ThreadKey, Signal<Option<String>>);
+pub(crate) struct TerminalFocusRequest(ThreadKey, FocusSignal);
 
 impl TerminalFocusRequest {
     pub(crate) fn request(&self, key: &ThreadKey, terminal: &str) {
         if &self.0 == key {
-            self.1.set(Some(terminal.to_owned()));
+            self.1.set(Some((key.clone(), terminal.to_owned())));
         }
     }
 }
 
-/// The drawer as the thread workspace mounts it (`screens::panel::TerminalRegistration`): the
-/// header's terminal toggle and the drawer under the composer.
 pub fn terminal_registration(
     services: TerminalServices,
     key: ThreadKey,
 ) -> crate::screens::panel::TerminalRegistration {
-    let focus_request = signal(None);
-    provide_context(TerminalFocusRequest(key.clone(), focus_request));
+    let dock = use_context::<TerminalDock>();
+    let focus = dock.map_or_else(|| signal(None), |dock| dock.focus);
+    provide_context(TerminalFocusRequest(key.clone(), focus));
     crate::screens::panel::TerminalRegistration {
-        control: terminal_control(services.clone(), key, focus_request),
+        control: terminal_control(services.clone(), key, focus),
         render: Rc::new(move |key| {
-            thread_terminal_drawer(services.clone(), key, focus_request).into_element()
+            if let Some(dock) = dock {
+                dock.slot(key).into_element()
+            } else {
+                let active = computed(|| true);
+                thread_terminal_drawer(
+                    services.clone(),
+                    key,
+                    DrawerVisibility {
+                        focus,
+                        active,
+                        visible: active,
+                        retained: None,
+                        dock_height: None,
+                    },
+                )
+                .into_element()
+            }
         }),
     }
 }
@@ -72,10 +94,20 @@ pub fn terminal_registration(
 fn toggle_drawer(
     services: &TerminalServices,
     key: &ThreadKey,
-    focus_request: Signal<Option<String>>,
+    focus: FocusSignal,
+    tasks: crate::runtime::tasks::TaskOwner,
 ) {
-    services.0.toggle(key);
-    focus_request.set(services.0.active_terminal(key));
+    if let Some((_, opened)) = services.0.toggle(key) {
+        tasks.spawn(async move {
+            let _ = opened.await;
+        });
+    }
+    focus.set(
+        services
+            .0
+            .active_terminal(key)
+            .map(|terminal| (key.clone(), terminal)),
+    );
 }
 
 /// The header's terminal toggle for `key`: open while the thread's drawer is, available with read
@@ -83,7 +115,7 @@ fn toggle_drawer(
 fn terminal_control(
     services: TerminalServices,
     key: ThreadKey,
-    focus_request: Signal<Option<String>>,
+    focus_request: FocusSignal,
 ) -> crate::screens::thread::header::TerminalControl {
     let state = {
         let key = key.clone();
@@ -110,10 +142,11 @@ fn terminal_control(
             }
         });
     }
+    let tasks = crate::runtime::tasks::TaskOwner::here();
     crate::screens::thread::header::TerminalControl {
         open: Prop::bind(move || current.get().0),
         available: Prop::bind(move || current.get().1),
-        on_toggle: Rc::new(move || toggle_drawer(&services, &key, focus_request)),
+        on_toggle: Rc::new(move || toggle_drawer(&services, &key, focus_request, tasks)),
     }
 }
 
@@ -225,7 +258,11 @@ struct Drawer {
     key: ThreadKey,
     view: Signal<Rc<TerminalDrawerView>>,
     presentation: Memo<Rc<DrawerPresentation>>,
-    focus_request: Signal<Option<String>>,
+    focus_request: FocusSignal,
+    active: Memo<bool>,
+    visible: Memo<bool>,
+    dock_height: Option<Signal<Option<(ThreadKey, f32)>>>,
+    panel: Option<SurfaceContext>,
     // Tabs and toolbar controls go with the terminals they open and close.
     tasks: crate::runtime::tasks::TaskOwner,
 }
@@ -237,12 +274,46 @@ impl Drawer {
     fn label(&self, terminal: &str) -> String {
         terminal_label_text(&self.view.with_untracked(|view| view.label(terminal)))
     }
+    fn request_focus(&self, terminal: Option<String>) {
+        if self.active.get_untracked() {
+            self.focus_request
+                .set(terminal.map(|terminal| (self.key.clone(), terminal)));
+        }
+    }
     fn launch(&self, placement: Placement) {
         if !self.services.0.can_operate(&self.key) {
             return;
         }
-        if let Some((terminal, opened)) = self.services.0.launch(&self.key, placement, None) {
-            self.focus_request.set(Some(terminal));
+        let was_active = self.active.get_untracked();
+        let launched = if let Some(panel) = &self.panel {
+            let panel = panel.clone();
+            let surface = panel
+                .surface
+                .with_untracked(|surface| surface.as_ref().map(|surface| surface.id.clone()));
+            self.services.0.launch_in_panel(
+                &self.key,
+                Box::new(move |terminal| {
+                    let action = match (placement, surface) {
+                        (Placement::Split | Placement::SplitVertical, Some(surface)) => {
+                            Action::SplitTerminal {
+                                surface,
+                                terminal: terminal.to_owned(),
+                                vertical: placement == Placement::SplitVertical,
+                            }
+                        }
+                        _ => Action::OpenSurface(Surface::terminal(terminal)),
+                    };
+                    panel.host.apply(&panel.thread, action);
+                }),
+                None,
+            )
+        } else {
+            self.services.0.launch(&self.key, placement, None)
+        };
+        if let Some((terminal, opened)) = launched {
+            if was_active {
+                self.focus_request.set(Some((self.key.clone(), terminal)));
+            }
             self.tasks.spawn(async move {
                 let _ = opened.await;
             });
@@ -259,16 +330,76 @@ impl Drawer {
         });
     }
     fn activate(&self, terminal: &str) {
-        self.services.0.activate(&self.key, terminal);
-        self.focus_request
-            .set(self.services.0.active_terminal(&self.key));
+        if let Some(panel) = &self.panel {
+            if let Some(surface) = panel
+                .surface
+                .with_untracked(|surface| surface.as_ref().map(|surface| surface.id.clone()))
+            {
+                panel.host.apply(
+                    &self.key,
+                    Action::ActivateTerminal {
+                        surface,
+                        terminal: terminal.to_owned(),
+                    },
+                );
+                self.request_focus(Some(terminal.to_owned()));
+            }
+        } else {
+            self.services.0.activate(&self.key, terminal);
+            self.request_focus(self.services.0.active_terminal(&self.key));
+        }
     }
     /// Closes without asking: the shell already ended.
     fn close(&self, terminal: &str) {
-        if let Some(closing) = self.services.0.close_terminal(&self.key, terminal) {
-            self.focus_request
-                .set(self.services.0.active_terminal(&self.key));
+        if self.panel.is_some() {
+            self.finish_close(
+                terminal,
+                self.services.0.prepare_panel_close(&self.key, terminal),
+            );
+        } else if let Some(closing) = self.services.0.close_terminal(&self.key, terminal) {
+            self.request_focus(self.services.0.active_terminal(&self.key));
             self.tasks.spawn(closing);
+        }
+    }
+    fn finish_close(
+        &self,
+        terminal: &str,
+        close: t3_client::services::terminal_sessions::DeferredTerminalClose,
+    ) {
+        match close() {
+            Ok(closing) => {
+                if let Some(panel) = &self.panel {
+                    let surface = panel.surface.with_untracked(|surface| {
+                        let surface = surface.as_ref()?;
+                        match &surface.content {
+                            SurfaceContent::Terminal { terminal_ids, .. }
+                                if terminal_ids.iter().any(|id| id == terminal) =>
+                            {
+                                Some(surface.id.clone())
+                            }
+                            _ => None,
+                        }
+                    });
+                    let Some(surface) = surface else { return };
+                    let was_visible = self.visible.get_untracked();
+                    panel.host.apply(
+                        &self.key,
+                        Action::CloseTerminal {
+                            surface,
+                            terminal: terminal.to_owned(),
+                        },
+                    );
+                    if was_visible {
+                        focus_panel_terminal(panel.host, &self.key, self.focus_request);
+                    }
+                } else {
+                    self.request_focus(self.services.0.active_terminal(&self.key));
+                }
+                self.tasks.spawn(closing);
+            }
+            Err(error) => {
+                crate::ui::toast::report_session_refusal(&error);
+            }
         }
     }
     fn confirm_close(&self, terminal: &str) {
@@ -285,36 +416,38 @@ impl Drawer {
                 initial_focus: None,
             }),
         );
-        let close = self.services.0.prepare_close(&self.key, terminal);
+        let close = if self.panel.is_some() {
+            self.services.0.prepare_panel_close(&self.key, terminal)
+        } else {
+            self.services.0.prepare_close(&self.key, terminal)
+        };
         let drawer = self.clone();
+        let terminal = terminal.to_owned();
         self.tasks.spawn(async move {
-            // Without a dialog host the web closes at once, as without its local API.
             let confirmed = match answer {
                 Some(answer) => answer.await,
                 None => true,
             };
             if confirmed {
-                match close() {
-                    Ok(closing) => {
-                        drawer
-                            .focus_request
-                            .set(drawer.services.0.active_terminal(&drawer.key));
-                        closing.await;
-                    }
-                    Err(error) => {
-                        crate::ui::toast::report_session_refusal(&error);
-                    }
-                }
+                drawer.finish_close(&terminal, close);
             }
         });
     }
 }
 
+pub(super) struct DrawerVisibility {
+    pub focus: FocusSignal,
+    pub active: Memo<bool>,
+    pub visible: Memo<bool>,
+    pub retained: Option<Memo<bool>>,
+    pub dock_height: Option<Signal<Option<(ThreadKey, f32)>>>,
+}
+
 /// The drawer of the thread `key`: shown while its drawer is open and its project resolves.
-fn thread_terminal_drawer(
+pub(super) fn thread_terminal_drawer(
     services: TerminalServices,
     key: ThreadKey,
-    focus_request: Signal<Option<String>>,
+    visibility: DrawerVisibility,
 ) -> impl IntoElement {
     {
         let services = services.clone();
@@ -322,20 +455,14 @@ fn thread_terminal_drawer(
             let _ = services.0.load().await;
         });
     }
-    let lease = Rc::new(services.0.drawer(&key, None));
-    let state = signal(Rc::new(lease.view()));
-    {
-        let lease = lease.clone();
-        watch(async move {
-            let mut changes = lease.changes();
-            while changes.next().await.is_some() {
-                let next = lease.view();
-                if state.with_untracked(|current| **current != next) {
-                    state.set(Rc::new(next));
-                }
-            }
-        });
-    }
+    let DrawerVisibility {
+        focus: focus_request,
+        active,
+        visible,
+        retained,
+        dock_height,
+    } = visibility;
+    let state = watch_drawer(services.0.drawer(&key, None));
     let presentation = computed(move || {
         state.with(|view| {
             Rc::new(present_terminal_drawer(
@@ -352,109 +479,366 @@ fn thread_terminal_drawer(
         view: state,
         presentation,
         focus_request,
+        active,
+        visible,
+        dock_height,
+        panel: None,
         tasks: crate::runtime::tasks::TaskOwner::here(),
     };
     let keys = use_context::<Keybindings>();
     if let Some(keys) = keys {
-        register_commands(keys, drawer.clone());
+        register_commands(keys, drawer.clone(), None);
     }
     let shown = computed(move || {
-        state
-            .with(|view| view.ui.terminal_open && view.project_root.is_some() && view.cwd.is_some())
+        state.with(|view| {
+            retained.map_or_else(|| view.ui.terminal_open, |open| open.get())
+                && view.project_root.is_some()
+                && view.cwd.is_some()
+        })
     });
-    let _lease = lease;
-    view()
-        .app_class(tw("flex shrink-0 flex-col"))
-        .child(dynamic(move || {
-            let _ = &_lease;
-            shown
-                .get()
-                .then(|| untracked(|| drawer_body(drawer.clone(), keys).into_element()))
-        }))
+    if let Some(height) = dock_height {
+        let key = drawer.key.clone();
+        effect(move || {
+            if active.get() && !shown.get() {
+                height.set(Some((key.clone(), 0.0)));
+            }
+        });
+    }
+    view().app_class(tw("flex shrink-0 flex-col")).child(when(
+        move || shown.get(),
+        move || drawer_body(drawer.clone(), keys),
+    ))
 }
 
-/// `useChatTerminalActions.ts`'s drawer chords, while the drawer is mounted.
-fn register_commands(keys: Keybindings, drawer: Drawer) {
-    let open_if_closed = {
-        let drawer = drawer.clone();
-        move || {
-            if !drawer.view.with_untracked(|view| view.ui.terminal_open) {
-                drawer.services.0.set_open(&drawer.key, true);
+fn watch_drawer(lease: TerminalDrawerLease) -> Signal<Rc<TerminalDrawerView>> {
+    let state = signal(Rc::new(lease.view()));
+    let mut changes = lease.changes();
+    watch(async move {
+        while changes.next().await.is_some() {
+            let next = lease.view();
+            if state.with_untracked(|current| **current != next) {
+                state.set(Rc::new(next));
             }
         }
-    };
-    let toggle = drawer.clone();
-    let (split, split_open) = (drawer.clone(), open_if_closed.clone());
-    let (vertical, vertical_open) = (drawer.clone(), open_if_closed.clone());
-    let (new, new_open) = (drawer.clone(), open_if_closed);
-    let close = drawer;
-    keys.register(
-        Scope::default()
-            .command("terminal.toggle", move |event| {
-                let open = toggle.view.with_untracked(|view| view.ui.terminal_open);
-                if !open
-                    && !toggle.services.0.can_read(&toggle.key)
-                    && !toggle.services.0.can_operate(&toggle.key)
-                {
-                    return false;
-                }
-                event.claim();
-                toggle_drawer(&toggle.services, &toggle.key, toggle.focus_request);
-                true
+    });
+    state
+}
+
+pub(crate) fn panel_registration(
+    services: TerminalServices,
+    key: ThreadKey,
+    host: PanelHost,
+) -> PanelRegistration {
+    use crate::i18n::Text as I18nText;
+    use crate::runtime::tasks::TaskOwner;
+
+    let panel = host.panel(key.clone());
+    let can_open = signal(services.0.can_operate(&key));
+    let changes = services.0.ui_changes();
+    {
+        let (services, key) = (services.clone(), key.clone());
+        effect(move || {
+            let ids = panel.with(terminal_panel_ids);
+            services.0.set_panel_ids(&key, ids);
+        });
+    }
+    {
+        let (services, key) = (services.clone(), key.clone());
+        let store_updates = crate::runtime::rt()
+            .store
+            .store()
+            .subscribe_environment(&key.environment);
+        watch(async move {
+            use futures::stream::select;
+            let mut changes = select(changes, store_updates.map(|_| ()));
+            while changes.next().await.is_some() {
+                can_open.set(services.0.can_operate(&key));
+            }
+        });
+    }
+    let tasks = TaskOwner::here();
+    let focus =
+        use_context::<TerminalFocusRequest>().map_or_else(|| signal(None), |request| request.1);
+    let open = services.clone();
+    let close = services.clone();
+    let mut registration = PanelRegistration::new(
+        SurfaceKind::Terminal,
+        Prop::bind(move || {
+            (!can_open.get()).then(|| {
+                I18nText::from("Terminal surfaces are only available from a project thread.")
             })
-            .command("terminal.split", move |event| {
-                if !split.services.0.can_operate(&split.key) {
-                    return false;
-                }
-                event.claim();
-                split_open();
-                split.launch(Placement::Split);
-                true
-            })
-            .command("terminal.splitVertical", move |event| {
-                if !vertical.services.0.can_operate(&vertical.key) {
-                    return false;
-                }
-                event.claim();
-                vertical_open();
-                vertical.launch(Placement::SplitVertical);
-                true
-            })
-            .command("terminal.new", move |event| {
-                if !new.services.0.can_operate(&new.key) {
-                    return false;
-                }
-                event.claim();
-                new_open();
-                new.launch(Placement::New);
-                true
-            })
-            .command("terminal.close", move |event| {
-                if !close.services.0.can_operate(&close.key) {
-                    return false;
-                }
-                event.claim();
-                let (open, active) = close.view.with_untracked(|view| {
-                    (view.ui.terminal_open, view.ui.active_terminal_id.clone())
+        }),
+        move |key| {
+            let target = key.clone();
+            let launched = open.0.launch_in_panel(
+                &key,
+                Box::new(move |id| {
+                    host.apply(&target, Action::OpenSurface(Surface::terminal(id)));
+                }),
+                None,
+            );
+            if let Some((id, opened)) = launched {
+                focus.set(Some((key, id)));
+                tasks.spawn(async move {
+                    let _ = opened.await;
                 });
-                if open {
-                    close.confirm_close(&active);
-                }
-                true
+            }
+        },
+        move |ctx| panel_body(services.clone(), ctx, focus, tasks).into_element(),
+    );
+    registration.terminal_close = Some(Rc::new(move |terminals, finish| {
+        if !close.0.can_operate(&key) {
+            return;
+        }
+        let labels = terminals
+            .iter()
+            .map(|id| {
+                terminal_label_text(
+                    &t3_client::view_logic::session::terminal_drawer::terminal_label(id),
+                )
+            })
+            .collect();
+        let Some(confirmation) = close_confirmation(labels) else {
+            return;
+        };
+        let answer = request_confirm_dialog(
+            close_confirmation_message(&confirmation),
+            Some(ConfirmDialogOptions {
+                variant: ConfirmDialogVariant::Destructive,
+                initial_focus: None,
             }),
+        );
+        let previously_active = host.active_panel_terminal(&key);
+        let prepared = terminals
+            .iter()
+            .map(|terminal| close.0.prepare_panel_close(&key, terminal))
+            .collect::<Vec<_>>();
+        let key = key.clone();
+        tasks.spawn(async move {
+            let confirmed = match answer {
+                Some(answer) => answer.await,
+                None => true,
+            };
+            if !confirmed {
+                return;
+            }
+            match prepared
+                .into_iter()
+                .map(|close| close())
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(closings) if finish() => {
+                    if host.active_panel_terminal(&key) != previously_active {
+                        focus_panel_terminal(host, &key, focus);
+                    }
+                    futures::future::join_all(closings).await;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    crate::ui::toast::report_session_refusal(&error);
+                }
+            }
+        });
+    }));
+    registration
+}
+
+fn focus_panel_terminal(host: PanelHost, key: &ThreadKey, focus: FocusSignal) {
+    focus.set(
+        host.active_panel_terminal(key)
+            .map(|terminal| (key.clone(), terminal)),
     );
 }
 
-fn drawer_body(drawer: Drawer, keys: Option<Keybindings>) -> impl IntoElement {
+pub(crate) fn terminal_panel_ids(panel: &crate::screens::panel::Panel) -> Vec<String> {
+    panel
+        .surfaces
+        .iter()
+        .filter_map(|surface| match &surface.content {
+            SurfaceContent::Terminal { terminal_ids, .. } => Some(terminal_ids.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .cloned()
+        .collect()
+}
+
+fn panel_body(
+    services: TerminalServices,
+    panel: SurfaceContext,
+    focus_request: FocusSignal,
+    tasks: crate::runtime::tasks::TaskOwner,
+) -> impl IntoElement {
+    let state = watch_drawer(services.0.panel_terminals(&panel.thread));
+    let surface = panel.surface;
+    let presentation = computed(move || {
+        let group = surface.with(|surface| {
+            let surface = surface.as_ref()?;
+            let SurfaceContent::Terminal {
+                terminal_ids,
+                active_terminal_id,
+                split_direction,
+                ..
+            } = &surface.content
+            else {
+                return None;
+            };
+            Some((
+                Group {
+                    id: surface.id.clone(),
+                    terminal_ids: terminal_ids.clone(),
+                    split_direction: split_direction.clone(),
+                },
+                active_terminal_id.clone(),
+            ))
+        });
+        Rc::new(match group {
+            Some((group, active)) => present_terminal_drawer(
+                &group.terminal_ids,
+                &active,
+                std::slice::from_ref(&group),
+                &group.id,
+            ),
+            None => present_terminal_drawer(&[], "", &[], ""),
+        })
+    });
+    let visible = panel.visible;
+    let focused = signal(false);
+    let drawer = Drawer {
+        services,
+        key: panel.thread.clone(),
+        view: state,
+        presentation,
+        focus_request,
+        active: visible,
+        visible,
+        dock_height: None,
+        panel: Some(panel),
+        tasks,
+    };
+    let keys = use_context::<Keybindings>();
+    let aside = element_ref();
+    if let Some(keys) = keys {
+        keys.context.focus_within(aside, "terminalFocus");
+        keys.context.focus_within(aside, "terminalPanelFocus");
+        aside.on_focus_in(move || focused.set(true));
+        aside.on_focus_out(move || focused.set(false));
+        register_commands(keys, drawer.clone(), Some(focused));
+    }
+    let labels = action_labels(presentation, keys);
+    view()
+        .element_ref(&aside)
+        .test_id("right-panel-terminal")
+        .app_class(tw(
+            "relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden",
+        ))
+        .child(when(
+            move || visible.get(),
+            move || terminal_panes(drawer.clone(), labels.clone()),
+        ))
+}
+
+/// `useChatTerminalActions.ts`'s drawer chords, while the drawer is mounted.
+fn register_commands(keys: Keybindings, drawer: Drawer, panel_focus: Option<Signal<bool>>) {
+    let toggle = drawer.clone();
+    let split = drawer.clone();
+    let vertical = drawer.clone();
+    let new = drawer.clone();
+    let active = drawer.active;
+    let close = drawer;
+    keys.register(
+        Scope {
+            when: Rc::new(move |_| {
+                active.get_untracked() && panel_focus.is_none_or(|focused| focused.get_untracked())
+            }),
+            ..Scope::default()
+        }
+        .command("terminal.toggle", move |event| {
+            if toggle.panel.is_some() {
+                return false;
+            }
+            let open = toggle.view.with_untracked(|view| view.ui.terminal_open);
+            if !open
+                && !toggle.services.0.can_read(&toggle.key)
+                && !toggle.services.0.can_operate(&toggle.key)
+            {
+                return false;
+            }
+            event.claim();
+            toggle_drawer(
+                &toggle.services,
+                &toggle.key,
+                toggle.focus_request,
+                toggle.tasks,
+            );
+            true
+        })
+        .command("terminal.split", move |event| {
+            if (split.panel.is_none() && keys.context.read().get("terminalPanelFocus"))
+                || !split.services.0.can_operate(&split.key)
+            {
+                return false;
+            }
+            event.claim();
+            split.split(false);
+            true
+        })
+        .command("terminal.splitVertical", move |event| {
+            if (vertical.panel.is_none() && keys.context.read().get("terminalPanelFocus"))
+                || !vertical.services.0.can_operate(&vertical.key)
+            {
+                return false;
+            }
+            event.claim();
+            vertical.split(true);
+            true
+        })
+        .command("terminal.new", move |event| {
+            if (new.panel.is_none() && keys.context.read().get("terminalPanelFocus"))
+                || !new.services.0.can_operate(&new.key)
+            {
+                return false;
+            }
+            event.claim();
+            new.launch(Placement::New);
+            true
+        })
+        .command("terminal.close", move |event| {
+            if (close.panel.is_none() && keys.context.read().get("terminalPanelFocus"))
+                || !close.services.0.can_operate(&close.key)
+            {
+                return false;
+            }
+            event.claim();
+            let (open, active) = close
+                .view
+                .with_untracked(|view| (view.ui.terminal_open, view.ui.active_terminal_id.clone()));
+            if close.panel.is_some() {
+                close.confirm_close(
+                    &close
+                        .presentation
+                        .with_untracked(|p| p.active_terminal_id.clone()),
+                );
+            } else if open {
+                close.confirm_close(&active);
+            }
+            true
+        }),
+    );
+}
+
+fn action_labels(
+    presentation: Memo<Rc<DrawerPresentation>>,
+    keys: Option<Keybindings>,
+) -> ActionLabels {
     let shortcut =
         move |command: &'static str| move || keys.and_then(|keys| keys.shortcut_label(command));
     let split_shortcut = shortcut("terminal.split");
     let vertical_shortcut = shortcut("terminal.splitVertical");
     let new_shortcut = shortcut("terminal.new");
     let close_shortcut = shortcut("terminal.close");
-    let presentation = drawer.presentation;
     let limit = move || presentation.with(|p| p.split_limit_reached);
-    let labels = ActionLabels {
+    ActionLabels {
         split: Rc::new(move || {
             split_label(
                 split_action_label(limit(), split_shortcut().as_deref()),
@@ -470,8 +854,12 @@ fn drawer_body(drawer: Drawer, keys: Option<Keybindings>) -> impl IntoElement {
         new: Rc::new(move || new_label(action_label(new_shortcut().as_deref()))),
         close: Rc::new(move || close_label(action_label(close_shortcut().as_deref()))),
         close_shortcut: Rc::new(close_shortcut),
-    };
+    }
+}
 
+fn drawer_body(drawer: Drawer, keys: Option<Keybindings>) -> impl IntoElement {
+    let presentation = drawer.presentation;
+    let labels = action_labels(presentation, keys);
     let window_height = move || f64::from(window().height.0);
     let drag_height = signal(None::<f64>);
     let drag = stored(None::<DrawerDrag>);
@@ -485,6 +873,16 @@ fn drawer_body(drawer: Drawer, keys: Option<Keybindings>) -> impl IntoElement {
     let drawer_height =
         move || clamp_drawer_height(state.with(|v| v.ui.terminal_height), max_height());
     let height = move || px(drag_height.get().unwrap_or_else(drawer_height) as f32);
+
+    if let Some(dock_height) = drawer.dock_height {
+        let key = drawer.key.clone();
+        let active = drawer.active;
+        effect(move || {
+            if active.get() {
+                dock_height.set(Some((key.clone(), height().0)));
+            }
+        });
+    }
 
     let aside = element_ref();
     if let Some(keys) = keys {
@@ -768,8 +1166,15 @@ fn terminal_split_panes(drawer: Drawer) -> impl IntoElement {
                 };
                 let target = terminal.clone();
                 let pending = drawer.focus_request;
+                let key = drawer.key.clone();
+                let visible = drawer.visible;
                 let ready = computed(move || {
-                    pending.with(|request| request.as_deref() == Some(target.as_str()))
+                    visible.get()
+                        && pending.with(|request| {
+                            request.as_ref().is_some_and(|(thread, terminal)| {
+                                *thread == key && *terminal == target
+                            })
+                        })
                         && pane.with(|pane| pane.active)
                         && view_signal.with(|view| view.can_operate)
                 });
@@ -782,7 +1187,7 @@ fn terminal_split_panes(drawer: Drawer) -> impl IntoElement {
                         launch,
                         ViewportFocus {
                             ready,
-                            pending: Some(pending),
+                            consumed: Some(Rc::new(move || pending.set(None))),
                         },
                         exited,
                     )

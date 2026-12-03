@@ -174,14 +174,14 @@ fn report(surface: &TerminalSurface, error: ClientError, fallback: String) {
 /// The drawer consumes a request only once. The setup terminal can opt into automatic focus.
 pub struct ViewportFocus {
     pub(super) ready: Memo<bool>,
-    pub(super) pending: Option<Signal<Option<String>>>,
+    pub(super) consumed: Option<Rc<dyn Fn()>>,
 }
 
 impl From<Memo<bool>> for ViewportFocus {
     fn from(ready: Memo<bool>) -> Self {
         Self {
             ready,
-            pending: None,
+            consumed: None,
         }
     }
 }
@@ -300,20 +300,21 @@ pub fn terminal_viewport(
         });
     }
     let terminal = terminal_surface(surface.clone(), label);
-    let ViewportFocus { ready, pending } = focus.into();
+    let ViewportFocus { ready, consumed } = focus.into();
     effect(move || {
         if ready.get() {
             let surface = surface.clone();
             let services = services.clone();
             let key = key.clone();
+            let consumed = consumed.clone();
             // The input belongs to the Terminal component, which mounts in this commit.
             after_answer(move || {
                 if ready.get_untracked()
-                    && (pending.is_none() || services.0.can_operate(&key))
+                    && (consumed.is_none() || services.0.can_operate(&key))
                     && surface.focus()
-                    && let Some(pending) = pending
+                    && let Some(consumed) = consumed
                 {
-                    pending.set(None);
+                    consumed();
                 }
             });
         }
