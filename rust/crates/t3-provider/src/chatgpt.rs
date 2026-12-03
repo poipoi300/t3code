@@ -989,7 +989,8 @@ pub fn validate_callback(value: &str, redirect: &str, state: &str) -> ServiceRes
         || callback.path() != expected.path()
         || !callback.username().is_empty()
         || callback.password().is_some()
-        || callback.fragment().is_some()
+        // TS checks `callback.hash`, which is empty for a bare trailing `#`.
+        || callback.fragment().is_some_and(|fragment| !fragment.is_empty())
         || single("state")?.as_deref() != Some(state)
         || client.as_ref().is_some_and(|s| {
             !s.strip_prefix("oaiapp_").is_some_and(|s| {

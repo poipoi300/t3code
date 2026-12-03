@@ -381,6 +381,8 @@ async fn callback_duplicates_wrong_origins_and_nonce_mismatch_never_publish_cred
         )
         .is_ok()
     );
+    // As TS's `callback.hash`, a bare trailing `#` carries no fragment.
+    assert!(validate_callback(&format!("{callback}#"), &pending.redirect_uri, &state).is_ok());
     h.verifier.0.lock().await.nonce = Some("wrong".into());
     assert_eq!(
         h.auth.finish(pending, &callback).await.unwrap_err(),
