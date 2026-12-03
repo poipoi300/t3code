@@ -56,3 +56,36 @@ test('a viewer attached to a page that already loaded learns its navigation and 
   assert.deepEqual(navigations.at(-1),{navigation:2,url:'https://example.com/next'});
   stream.close();
 });
+test('a fragment navigation that arrives while the page is being read is not lost to the seed',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:1000});const navigations=[],frames=[],listeners=new Map();let resolveTree;
+  const session={send:(method)=>method==='Page.getFrameTree'?new Promise(resolve=>{resolveTree=resolve;}):Promise.resolve({}),on:(type,fn)=>listeners.set(type,fn)};
+  const stream=new Screencast(session,{quality:70,maxWidth:1280,maxHeight:800},(data,id,navigation)=>frames.push({id,navigation}),async()=>{},(navigation,url)=>navigations.push({navigation,url}));
+  const starting=stream.start(1);
+  while(!resolveTree)await Promise.resolve();
+  // The main frame is not known yet: one of a child frame and one of the page arrive now.
+  listeners.get('Page.navigatedWithinDocument')({frameId:'child',url:'https://ads.example/#x'});
+  listeners.get('Page.navigatedWithinDocument')({frameId:'main',url:'https://spa.test/#after'});
+  resolveTree({frameTree:{frame:{id:'main',url:'https://spa.test/',urlFragment:'#before'}}});
+  await starting;
+  listeners.get('Page.screencastFrame')({sessionId:1,data:'frame'});
+  assert.deepEqual(navigations,[{navigation:1,url:'https://spa.test/#before'},{navigation:2,url:'https://spa.test/#after'}]);
+  assert.deepEqual(frames,[{id:1,navigation:2}],'frames name the page as it is now');
+  // Read once: a later fragment change of the page counts as usual, a child's does not.
+  listeners.get('Page.navigatedWithinDocument')({frameId:'child',url:'https://ads.example/#y'});
+  listeners.get('Page.navigatedWithinDocument')({frameId:'main',url:'https://spa.test/#later'});
+  assert.deepEqual(navigations.at(-1),{navigation:3,url:'https://spa.test/#later'});
+  stream.close();
+});
+test('a commit while the page is being read supersedes fragment changes of the page it replaced',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:1000});const navigations=[],listeners=new Map();let resolveTree;
+  const session={send:(method)=>method==='Page.getFrameTree'?new Promise(resolve=>{resolveTree=resolve;}):Promise.resolve({}),on:(type,fn)=>listeners.set(type,fn)};
+  const stream=new Screencast(session,{quality:70,maxWidth:1280,maxHeight:800},()=>{},async()=>{},(navigation,url)=>navigations.push({navigation,url}));
+  const starting=stream.start(1);
+  while(!resolveTree)await Promise.resolve();
+  listeners.get('Page.navigatedWithinDocument')({frameId:'main',url:'https://old.test/#gone'});
+  listeners.get('Page.frameNavigated')({frame:{id:'main',url:'https://new.test/'}});
+  resolveTree({frameTree:{frame:{id:'main',url:'https://new.test/'}}});
+  await starting;
+  assert.deepEqual(navigations,[{navigation:1,url:'https://new.test/'}]);
+  stream.close();
+});
