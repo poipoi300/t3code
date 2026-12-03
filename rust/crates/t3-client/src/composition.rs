@@ -238,7 +238,7 @@ struct Inner<P: Platform + Clone + 'static> {
     composer_attachments:
         RefCell<BTreeMap<(EnvironmentId, String), composer_attachments::AttachmentDriver>>,
     voice_consent: Rc<crate::voice::consent::VoiceConsentState>,
-    voice_microphones: Rc<RefCell<Vec<crate::platform::HostMicrophone>>>,
+    voice_microphones: Rc<crate::voice::service::Microphones>,
     composer_task: AbortHandle,
     navigation: crate::navigation::UrlClient<P>,
     new_threads: Rc<crate::navigation::new_thread::NewThreadState>,

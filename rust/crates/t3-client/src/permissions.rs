@@ -655,7 +655,13 @@ impl EnvironmentHttpClient {
             .await
             .map_err(|_| OneShotError::DeliveryUnknown)?;
         if (200..300).contains(&response.status) {
-            return serde_json::from_slice::<T>(&response.body)
+            // `HttpApiSchema.NoContent` routes answer 204 without a body: JSON `null`.
+            let body: &[u8] = if response.status == 204 {
+                b"null"
+            } else {
+                &response.body
+            };
+            return serde_json::from_slice::<T>(body)
                 .map(Sensitive)
                 .map_err(|_| OneShotError::DeliveryUnknown);
         }
@@ -932,6 +938,42 @@ mod http_tests {
                 .unwrap();
             assert_eq!(saved.into_inner(), json!({"ok":true}));
             assert_eq!(platform.requests.borrow().len(), 3);
+        });
+    }
+    /// `HttpApiSchema.NoContent` routes (`setCloudKey`) answer 204 with an empty body.
+    #[test]
+    fn a_no_content_answer_saves_a_one_shot_post() {
+        block_on(async {
+            let platform = Rc::new(TestPlatform::default());
+            let client = EnvironmentHttpClient::new(
+                platform.clone(),
+                prepared(HttpAuthorization::Bearer(Sensitive("token".into()))),
+                None,
+                None,
+                false,
+            );
+            let empty = |status| crate::platform::HttpResponse {
+                status,
+                headers: Default::default(),
+                body: Vec::new(),
+            };
+            let _ = platform.pending().send(empty(204));
+            let saved = client
+                .post_once::<Value>("/api/voice/cloud/openai/key", b"{}".to_vec(), 1_000, || {
+                    true
+                })
+                .await
+                .map(Sensitive::into_inner);
+            assert_eq!(saved, Ok(Value::Null));
+            // Any other success must carry its JSON answer.
+            let _ = platform.pending().send(empty(200));
+            let unknown = client
+                .post_once::<Value>("/api/voice/cloud/openai/key", b"{}".to_vec(), 1_000, || {
+                    true
+                })
+                .await;
+            assert_eq!(unknown.unwrap_err(), OneShotError::DeliveryUnknown);
+            assert_eq!(platform.requests.borrow().len(), 2, "each sent once");
         });
     }
     #[test]

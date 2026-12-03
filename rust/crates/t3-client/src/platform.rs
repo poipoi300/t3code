@@ -780,6 +780,8 @@ pub trait Platform: Storage {
         }
         .boxed_local()
     }
+    /// Plays `audio` on this device; resolves once playback ends or [`Self::stop_audio`]
+    /// stops it, as an audio element's `ended` does.
     fn play_audio(&self, audio: MimeData) -> HostFuture<'_, ()> {
         async move {
             match self.host(HostAction::PlayAudio(audio)).await? {

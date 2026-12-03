@@ -142,6 +142,94 @@ fn new_id(platform: &dyn Platform) -> Result<String, ClientError> {
     ))
 }
 
+/// A stored value, or `None` when it is missing or cannot be read.
+async fn read(platform: &dyn Platform, area: StorageArea, key: StorageKey) -> Option<Vec<u8>> {
+    platform.get(area, key).await.ok().flatten()
+}
+
+/// Consent the persistence import copied from the web app's local storage (`preferences.web`,
+/// under the original keys) or from the mobile app (`voiceGrantStorage.ts`).
+mod imported {
+    use super::{AUDIO_KEY, AudioGrant, CLEANUP_KEY, SavedChoice, StoredChoice, read};
+    use crate::{
+        persistence::decode_record,
+        platform::{Platform, StorageArea, StorageKey},
+    };
+    use serde::de::DeserializeOwned;
+
+    const WEB: &str = "preferences.web";
+
+    async fn payload<T: DeserializeOwned>(
+        platform: &dyn Platform,
+        area: StorageArea,
+        key: StorageKey,
+    ) -> Option<T> {
+        let bytes = read(platform, area, key.clone()).await?;
+        decode_record::<T>(&bytes, &key, 1)
+            .ok()
+            .map(|record| record.payload)
+    }
+
+    /// The web choice and its save marker, when the web app stored one.
+    pub(super) async fn web_audio(
+        platform: &dyn Platform,
+    ) -> Option<(Option<StoredChoice>, Result<bool, ()>)> {
+        let key = StorageKey::new(WEB, None, AUDIO_KEY);
+        let bytes = read(platform, StorageArea::Ordinary, key.clone()).await?;
+        let stored = decode_record::<Option<StoredChoice>>(&bytes, &key, 1)
+            .ok()
+            .and_then(|record| record.payload);
+        let marker = match &stored {
+            Some(StoredChoice::Pending { pending, .. }) => {
+                let marker =
+                    StorageKey::new(WEB, None, format!("{AUDIO_KEY}:saved:{}", pending.id));
+                match platform.get(StorageArea::Ordinary, marker.clone()).await {
+                    Ok(None) => Ok(false),
+                    // `activeChoice`: only the literal `true` applies it; anything else is off.
+                    Ok(Some(bytes)) => decode_record::<serde_json::Value>(&bytes, &marker, 1)
+                        .ok()
+                        .filter(|record| record.payload == serde_json::Value::Bool(true))
+                        .map(|_| true)
+                        .ok_or(()),
+                    Err(_) => Err(()),
+                }
+            }
+            _ => Ok(false),
+        };
+        Some((stored, marker))
+    }
+
+    /// `readVoiceGrant`: the grant applies only while the marker file names it. The marker is
+    /// read first, so hosts that never imported a mobile app leave the secure store alone.
+    pub(super) async fn mobile_audio(platform: &dyn Platform) -> Option<StoredChoice> {
+        let marker: String = payload(
+            platform,
+            StorageArea::Ordinary,
+            StorageKey::new("voice-grant-marker", None, "mobile"),
+        )
+        .await?;
+        let grant: AudioGrant = payload::<Option<AudioGrant>>(
+            platform,
+            StorageArea::Secure,
+            StorageKey::new("legacy.mobile-secure", None, "t3code.voice.audio-grant.v1"),
+        )
+        .await
+        .flatten()?;
+        (!grant.id.is_empty() && grant.id == marker)
+            .then_some(StoredChoice::Saved(SavedChoice::Grant(grant)))
+    }
+
+    pub(super) async fn web_cleanup(platform: &dyn Platform) -> Option<String> {
+        payload::<Option<String>>(
+            platform,
+            StorageArea::Ordinary,
+            StorageKey::new(WEB, None, CLEANUP_KEY),
+        )
+        .await
+        .flatten()
+    }
+}
+
 /// The device's voice consent, loaded once and written through this owner only.
 pub struct VoiceConsentState {
     current: RefCell<VoiceConsent>,
@@ -218,7 +306,9 @@ impl VoiceConsentState {
         }
     }
 
-    /// Reads both grants. Choices stay unset until this finishes.
+    /// Reads both grants. Choices stay unset until this finishes. As `readLocalStorageValue`
+    /// does, a record that cannot be read or decoded counts as never written; before this
+    /// device saved a choice, the one imported from the web or mobile app applies.
     pub fn load(
         self: &Rc<Self>,
         platform: Rc<dyn Platform>,
@@ -226,23 +316,30 @@ impl VoiceConsentState {
         let state = self.clone();
         async move {
             let _write = state.writes.acquire().await;
-            let stored = platform
-                .get(StorageArea::Ordinary, key(AUDIO_KEY))
-                .await?
-                .and_then(|bytes| decode::<StoredChoice>(AUDIO_KEY, &bytes));
-            let marker = match &stored {
-                Some(StoredChoice::Pending { pending, .. }) => platform
-                    .get(StorageArea::Ordinary, marker_key(&pending.id))
-                    .await
-                    .map(|marker| marker.is_some())
-                    .map_err(drop),
-                _ => Ok(false),
+            let platform = platform.as_ref();
+            let (stored, marker) = match read(platform, StorageArea::Ordinary, key(AUDIO_KEY)).await
+            {
+                Some(bytes) => {
+                    let stored = decode::<StoredChoice>(AUDIO_KEY, &bytes);
+                    let marker = match &stored {
+                        Some(StoredChoice::Pending { pending, .. }) => platform
+                            .get(StorageArea::Ordinary, marker_key(&pending.id))
+                            .await
+                            .map(|marker| marker.is_some())
+                            .map_err(drop),
+                        _ => Ok(false),
+                    };
+                    (stored, marker)
+                }
+                None => match imported::web_audio(platform).await {
+                    Some(imported) => imported,
+                    None => (imported::mobile_audio(platform).await, Ok(false)),
+                },
             };
-            let cleanup = platform
-                .get(StorageArea::Ordinary, key(CLEANUP_KEY))
-                .await?
-                .and_then(|bytes| decode::<Option<String>>(CLEANUP_KEY, &bytes))
-                .flatten();
+            let cleanup = match read(platform, StorageArea::Ordinary, key(CLEANUP_KEY)).await {
+                Some(bytes) => decode::<Option<String>>(CLEANUP_KEY, &bytes).flatten(),
+                None => imported::web_cleanup(platform).await,
+            };
             let audio = resolve(stored.as_ref(), marker);
             *state.stored.borrow_mut() = stored;
             state.publish(|consent| {
@@ -398,5 +495,41 @@ mod tests {
         );
         assert_eq!(resolve(Some(&pending), Err(())), AudioChoice::Off);
         assert_eq!(resolve(None, Ok(false)), AudioChoice::Unset);
+    }
+
+    /// `pendingCloudAudioChoice`'s commit: a late answer never acknowledges a newer choice.
+    #[test]
+    fn a_late_answer_acknowledges_only_its_own_choice() {
+        use crate::{
+            testing::FakePlatform, types::EnvironmentId, voice::settings::fixed_cloud_destination,
+        };
+        use t3_contracts::settings::VoiceTranscriptionDestinationMember2Provider as Fixed;
+        futures::executor::block_on(async {
+            let platform = FakePlatform::default();
+            let state = Rc::new(VoiceConsentState::default());
+            state.load(Rc::new(platform.clone())).await.unwrap();
+            let env = || EnvironmentId("env".into());
+            let older = state
+                .pending_cloud(&platform, fixed_cloud_destination(env(), Fixed::Openai))
+                .await
+                .unwrap();
+            let newer_destination = fixed_cloud_destination(env(), Fixed::Xai);
+            let newer = state
+                .pending_cloud(&platform, newer_destination.clone())
+                .await
+                .unwrap();
+            older.commit(&platform).await.unwrap();
+            assert_eq!(state.snapshot().audio, AudioChoice::Unset);
+            let reread = Rc::new(VoiceConsentState::default());
+            reread.load(Rc::new(platform.clone())).await.unwrap();
+            assert_eq!(reread.snapshot().audio, AudioChoice::Unset, "nothing saved");
+
+            newer.commit(&platform).await.unwrap();
+            let applied = state.snapshot();
+            assert_eq!(
+                applied.grant().map(|grant| &grant.destination),
+                Some(&newer_destination)
+            );
+        });
     }
 }

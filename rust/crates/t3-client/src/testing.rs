@@ -60,6 +60,11 @@ struct FakeAudio {
     played: Vec<MimeData>,
     stopped_audio: u64,
     play_fails: bool,
+    /// Holds the next open until the test releases it.
+    open_gate: Option<oneshot::Receiver<()>>,
+    /// Playback lasts until stopped, instead of ending at once.
+    hold_playback: bool,
+    playback_end: Option<oneshot::Sender<()>>,
 }
 struct FakeMicrophoneCapture {
     owner: Weak<FakeInner>,
@@ -127,6 +132,8 @@ struct FakeInner {
     write_count: Cell<u64>,
     next_transaction: RefCell<Option<oneshot::Receiver<()>>>,
     fail_removal_in: RefCell<Option<String>>,
+    /// The record whose next read fails.
+    fail_read: RefCell<Option<String>>,
     http: RefCell<VecDeque<Result<HttpResponse, PlatformError>>>,
     http_requests: RefCell<Vec<HttpRequest>>,
     sockets: RefCell<VecDeque<ScriptedSocket>>,
@@ -151,6 +158,11 @@ impl FakePlatform {
     /// Fail the next transaction that removes a record in this namespace.
     pub fn fail_next_removal(&self, namespace: &str) {
         self.inner.fail_removal_in.replace(Some(namespace.into()));
+    }
+
+    /// Fail the next read of the record `record` (in any namespace).
+    pub fn fail_next_read(&self, record: &str) {
+        self.inner.fail_read.replace(Some(record.into()));
     }
 
     /// Every route policy the client published, in order.
@@ -220,6 +232,16 @@ impl FakePlatform {
         }
         self.emit(PlatformEvent::AudioDevicesChanged);
     }
+    /// Replaces the inputs without announcing it, as a host that missed the change would.
+    pub fn swap_microphones_quietly(&self, devices: Vec<HostMicrophone>) {
+        self.inner.audio.borrow_mut().devices = devices;
+    }
+    /// Holds the next microphone open until the returned sender fires (or is dropped).
+    pub fn hold_microphone_open(&self) -> oneshot::Sender<()> {
+        let (release, wait) = oneshot::channel();
+        self.inner.audio.borrow_mut().open_gate = Some(wait);
+        release
+    }
     pub fn set_microphone_permission(&self, permission: Option<bool>) {
         self.inner.audio.borrow_mut().permission = permission;
     }
@@ -266,6 +288,10 @@ impl FakePlatform {
     }
     pub fn stopped_audio(&self) -> u64 {
         self.inner.audio.borrow().stopped_audio
+    }
+    /// Playback keeps going until `StopAudio`, as a long clip would.
+    pub fn hold_audio_playback(&self) {
+        self.inner.audio.borrow_mut().hold_playback = true;
     }
     pub fn fail_audio_playback(&self) {
         self.inner.audio.borrow_mut().play_fails = true;
@@ -349,7 +375,15 @@ impl Storage for FakePlatform {
         .boxed_local()
     }
     fn get(&self, area: StorageArea, key: StorageKey) -> HostFuture<'_, Option<Vec<u8>>> {
-        async move { Ok(self.values(area).borrow().get(&key).cloned()) }.boxed_local()
+        async move {
+            let failing = self.inner.fail_read.borrow().as_deref() == Some(key.record.as_str());
+            if failing {
+                self.inner.fail_read.replace(None);
+                return Err(PlatformError::Storage("scripted read failure".into()));
+            }
+            Ok(self.values(area).borrow().get(&key).cloned())
+        }
+        .boxed_local()
     }
     fn write(&self, area: StorageArea, writes: Vec<StorageWrite>) -> HostFuture<'_, ()> {
         async move {
@@ -473,7 +507,8 @@ impl Platform for FakePlatform {
         &self,
         device_id: String,
     ) -> LocalBoxFuture<'_, Result<Box<dyn MicrophoneCapture>, MicrophoneError>> {
-        let result = (|| {
+        let gate = self.inner.audio.borrow_mut().open_gate.take();
+        let open = move || {
             let mut audio = self.inner.audio.borrow_mut();
             if !audio.supported {
                 return Err(MicrophoneError::Unsupported);
@@ -499,8 +534,20 @@ impl Platform for FakePlatform {
                 live: audio.live.take(),
                 stopped: false,
             }) as Box<dyn MicrophoneCapture>)
-        })();
-        async move { result }.boxed_local()
+        };
+        // Without a gate the host answers at once; a held open reaches the device only once
+        // released, so dropping it first never opens anything.
+        match gate {
+            None => {
+                let result = open();
+                async move { result }.boxed_local()
+            }
+            Some(gate) => async move {
+                let _ = gate.await;
+                open()
+            }
+            .boxed_local(),
+        }
     }
     fn host(&self, action: HostAction) -> HostFuture<'_, HostReply> {
         async move {
@@ -513,15 +560,29 @@ impl Platform for FakePlatform {
                     self.inner.opened_urls.borrow_mut().push(url);
                 }
                 HostAction::PlayAudio(data) if self.inner.host.borrow().is_empty() => {
-                    let mut audio = self.inner.audio.borrow_mut();
-                    if audio.play_fails {
-                        return Err(PlatformError::InvalidData("audio playback failed".into()));
+                    let ended = {
+                        let mut audio = self.inner.audio.borrow_mut();
+                        if audio.play_fails {
+                            return Err(PlatformError::InvalidData("audio playback failed".into()));
+                        }
+                        audio.played.push(data);
+                        audio.hold_playback.then(|| {
+                            let (end, ended) = oneshot::channel();
+                            audio.playback_end = Some(end);
+                            ended
+                        })
+                    };
+                    if let Some(ended) = ended {
+                        let _ = ended.await;
                     }
-                    audio.played.push(data);
                     return Ok(HostReply::Unit);
                 }
                 HostAction::StopAudio if self.inner.host.borrow().is_empty() => {
-                    self.inner.audio.borrow_mut().stopped_audio += 1;
+                    let mut audio = self.inner.audio.borrow_mut();
+                    audio.stopped_audio += 1;
+                    if let Some(end) = audio.playback_end.take() {
+                        let _ = end.send(());
+                    }
                     return Ok(HostReply::Unit);
                 }
                 HostAction::BrowserImportRun(request) => {

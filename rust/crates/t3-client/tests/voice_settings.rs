@@ -9,7 +9,8 @@ use std::{cell::RefCell, rc::Rc};
 use t3_client::{
     ClientError, ClientStore,
     composition::{ClientRuntime, Spawner},
-    platform::{HostMicrophone, MicrophoneError},
+    persistence::{ImportedRecord, read_mobile_document, read_mobile_secure, read_web_storage},
+    platform::{HostMicrophone, MicrophoneError, Storage, StorageWrite},
     testing::environment::{EnvironmentPlatform, FakeEnvironment},
     types::EnvironmentId,
     voice::{
@@ -49,6 +50,17 @@ struct Harness {
 
 impl Harness {
     fn new(scopes: &[&str]) -> Self {
+        let mut harness = Self::unloaded(scopes);
+        let voice = harness.runtime.voice_settings();
+        harness
+            .pool
+            .run_until(voice.load_consent())
+            .expect("consent");
+        harness
+    }
+
+    /// Paired, with client settings loaded but consent not read yet.
+    fn unloaded(scopes: &[&str]) -> Self {
         let pool = LocalPool::new();
         let handle = pool.spawner();
         let spawner: Spawner = Rc::new(move |task| {
@@ -79,12 +91,20 @@ impl Harness {
             .pool
             .run_until(preferences.load())
             .expect("client settings");
-        let voice = harness.runtime.voice_settings();
         harness
-            .pool
-            .run_until(voice.load_consent())
-            .expect("consent");
-        harness
+    }
+
+    /// Stores what an import of the old app's storage would have written.
+    fn import(&mut self, records: Vec<ImportedRecord>) {
+        let platform = self.server.host_platform().clone();
+        for imported in records {
+            let write = StorageWrite {
+                key: imported.record.key(),
+                value: Some(imported.record.encode().unwrap()),
+            };
+            self.run(platform.write(imported.area, vec![write]))
+                .unwrap();
+        }
     }
 
     fn run<T>(&mut self, future: impl std::future::Future<Output = T>) -> T {
@@ -187,9 +207,8 @@ fn saving_a_key_enables_the_cloud_choice_only_after_the_environment_saved_it() {
         Some(serde_json::to_value(&local).unwrap()),
         "the previous choice applies while the save is in flight"
     );
-    reply
-        .send(Ok((200, json!({"openai":true,"xai":false}))))
-        .unwrap();
+    // `setCloudKey` answers `HttpApiSchema.NoContent`: 204 with an empty body.
+    reply.send(Ok((204, json!(null)))).unwrap();
     h.pool.run_until_stalled();
     assert!(matches!(done.borrow_mut().take(), Some(Ok(()))));
     assert_eq!(
@@ -665,7 +684,8 @@ fn playback_goes_to_this_device_only() {
     let voice = h.runtime.voice_settings();
     h.run(voice.play_recording(vec![1, 2, 3])).unwrap();
     assert_eq!(audio.played_audio()[0].mime, "audio/wav");
-    h.run(voice.stop_playback());
+    voice.stop_playback();
+    h.pool.run_until_stalled();
     assert_eq!(audio.stopped_audio(), 1);
     audio.fail_audio_playback();
     assert!(h.run(voice.play_recording(vec![1])).is_err());
@@ -673,4 +693,172 @@ fn playback_goes_to_this_device_only() {
         h.server.all_http_calls().is_empty(),
         "no audio left the device"
     );
+}
+
+#[test]
+fn refreshing_announces_a_changed_microphone_list_even_when_the_order_stays() {
+    use futures::{FutureExt, StreamExt};
+    let mut h = Harness::new(OPERATE);
+    let audio = h.server.host_platform().clone();
+    audio.set_microphones(true, microphones());
+    audio.set_microphone_permission(Some(true));
+    let voice = h.runtime.voice_settings();
+    h.run(voice.refresh_microphones());
+    h.pool.run_until_stalled();
+    let order = voice.microphone_order();
+    let mut changes = voice.changes();
+    while changes.next().now_or_never().flatten().is_some() {}
+
+    // The USB microphone is unplugged and the host missed it: Refresh finds out.
+    audio.swap_microphones_quietly(vec![microphones()[0].clone()]);
+    h.run(voice.refresh_microphones());
+    assert_eq!(voice.microphone_order(), order, "the saved order stays");
+    assert_eq!(voice.microphones().len(), 1);
+    assert!(
+        changes.next().now_or_never().flatten().is_some(),
+        "the page hears that the list changed"
+    );
+}
+
+#[test]
+fn a_failed_consent_read_counts_as_never_chosen_and_later_choices_apply() {
+    let mut h = Harness::unloaded(OPERATE);
+    let audio = h.server.host_platform().clone();
+    let voice = h.runtime.voice_settings();
+    audio.fail_next_read("t3code:voice-audio-grant:v1");
+    // `readLocalStorageValue` falls back to the initial value when a read fails.
+    h.run(voice.load_consent()).unwrap();
+    assert!(voice.consent().hydrated);
+    assert_eq!(voice.consent().audio, AudioChoice::Unset);
+    h.run(voice.choose_audio_destination(Some(environment_destination(Harness::env()))))
+        .unwrap();
+    let destination = voice.destination();
+    assert!(destination.hydrated && destination.prepared);
+    assert_eq!(destination.environment_id, Some(Harness::env()));
+
+    h.run(voice.choose_transcript_cleanup(true)).unwrap();
+    let again = ClientRuntime::new(
+        h.server.platform(),
+        ClientStore::default(),
+        OrchestrationV2CreationSource::Web,
+        Rc::new(|_| {}),
+    );
+    let reread = again.voice_settings();
+    audio.fail_next_read("t3code:voice-cleanup-grant:v1");
+    h.run(reread.load_consent()).unwrap();
+    assert!(reread.consent().hydrated);
+    assert_eq!(reread.consent().cleanup, None);
+    assert_eq!(reread.consent().audio, voice.consent().audio);
+}
+
+#[test]
+fn a_test_cancelled_while_the_microphone_opens_never_opens_it() {
+    let mut h = Harness::new(OPERATE);
+    let audio = h.server.host_platform().clone();
+    audio.set_microphones(true, microphones());
+    audio.set_microphone_permission(Some(true));
+    let gate = audio.hold_microphone_open();
+    let voice = h.runtime.voice_settings();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let done = Rc::new(RefCell::new(None));
+    let slot = done.clone();
+    let test = voice.record_microphone_test(String::new(), stopped, |_, _| {});
+    h.pool
+        .spawner()
+        .spawn_local(async move { *slot.borrow_mut() = Some(test.await) })
+        .unwrap();
+    h.pool.run_until_stalled();
+    // The row goes away while the host is still opening the microphone.
+    drop(stop);
+    h.pool.run_until_stalled();
+    let result = done.borrow_mut().take().expect("the test ended").unwrap();
+    assert!(result.recording.is_none() && result.error.is_none());
+    let _ = gate.send(());
+    h.pool.run_until_stalled();
+    assert!(audio.opened_microphones().is_empty(), "never opened");
+}
+
+fn grant_json(id: &str, destination: serde_json::Value) -> serde_json::Value {
+    json!({"id": id, "destination": destination})
+}
+
+#[test]
+fn consent_imported_from_the_web_app_applies_until_a_choice_is_made_here() {
+    let local = json!({"kind":"environment","environmentId":"env"});
+    let cloud =
+        serde_json::to_value(fixed_cloud_destination(Harness::env(), Fixed::Openai)).unwrap();
+    let web = |key: &str, value: serde_json::Value| {
+        read_web_storage(key, &serde_json::to_vec(&value).unwrap(), false).unwrap()
+    };
+
+    let mut h = Harness::unloaded(OPERATE);
+    h.import(web(
+        "t3code:voice-audio-grant:v1",
+        grant_json("web-1", local.clone()),
+    ));
+    h.import(web("t3code:voice-cleanup-grant:v1", json!("clean-1")));
+    let voice = h.runtime.voice_settings();
+    h.run(voice.load_consent()).unwrap();
+    assert_eq!(voice.consent().grant().unwrap().id, "web-1");
+    assert_eq!(voice.consent().cleanup.as_deref(), Some("clean-1"));
+    // A choice made here wins over the imported one from then on.
+    h.run(voice.choose_audio_destination(None)).unwrap();
+    let again = ClientRuntime::new(
+        h.server.platform(),
+        ClientStore::default(),
+        OrchestrationV2CreationSource::Web,
+        Rc::new(|_| {}),
+    );
+    h.run(again.voice_settings().load_consent()).unwrap();
+    assert_eq!(again.voice_settings().consent().audio, AudioChoice::Off);
+
+    // `activeChoice`: a pending cloud choice applies with its `true` save marker, the previous
+    // choice applies without one, and any other marker means off.
+    for (marker, expected) in [
+        (Some(json!(true)), Some("cloud-1")),
+        (None, Some("web-0")),
+        (Some(json!(false)), None),
+    ] {
+        let mut h = Harness::unloaded(OPERATE);
+        h.import(web(
+            "t3code:voice-audio-grant:v1",
+            json!({
+                "pending": grant_json("cloud-1", cloud.clone()),
+                "previous": grant_json("web-0", local.clone())
+            }),
+        ));
+        if let Some(marker) = marker {
+            h.import(web("t3code:voice-audio-grant:v1:saved:cloud-1", marker));
+        }
+        let voice = h.runtime.voice_settings();
+        h.run(voice.load_consent()).unwrap();
+        match expected {
+            Some(id) => assert_eq!(voice.consent().grant().unwrap().id, id),
+            None => assert_eq!(voice.consent().audio, AudioChoice::Off),
+        }
+    }
+}
+
+#[test]
+fn consent_imported_from_the_mobile_app_needs_both_of_its_records() {
+    let local = json!({"kind":"environment","environmentId":"env"});
+    for (marker, applies) in [("m-1", true), ("other", false)] {
+        let mut h = Harness::unloaded(OPERATE);
+        h.import(
+            read_mobile_secure(
+                "t3code.voice.audio-grant.v1",
+                &serde_json::to_vec(&grant_json("m-1", local.clone())).unwrap(),
+            )
+            .unwrap(),
+        );
+        h.import(read_mobile_document("voice-audio-grant-id", marker.as_bytes()).unwrap());
+        let voice = h.runtime.voice_settings();
+        h.run(voice.load_consent()).unwrap();
+        if applies {
+            assert_eq!(voice.consent().grant().unwrap().id, "m-1");
+        } else {
+            // `readVoiceGrant`: clearing either store revokes the grant.
+            assert_eq!(voice.consent().audio, AudioChoice::Unset);
+        }
+    }
 }

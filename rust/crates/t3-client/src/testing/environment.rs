@@ -578,11 +578,16 @@ fn is_hub_url(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|url| url.path().starts_with("/api/device-hub/"))
 }
 
+/// A 204 carries no body, as HTTP requires, whatever `body` the script gave.
 fn response(status: u16, body: Value) -> HttpResponse {
     HttpResponse {
         status,
         headers: Default::default(),
-        body: serde_json::to_vec(&body).unwrap_or_default(),
+        body: if status == 204 {
+            Vec::new()
+        } else {
+            serde_json::to_vec(&body).unwrap_or_default()
+        },
     }
 }
 

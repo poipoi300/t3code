@@ -440,6 +440,13 @@ pub fn filter_available_settings_search_items(
                     | "browser-recording-mouse-presses"
             )
         })
+        // Voice rows not ported yet: the model test (composer dictation) and the cleanup model.
+        .filter(|item| {
+            !matches!(
+                item.id,
+                "transcription-test" | "speech-post-processing-model"
+            )
+        })
         .filter(|item| {
             (!item.cloud_only || a.has_cloud_public_config)
                 && (!item.environment_only || a.has_environment)

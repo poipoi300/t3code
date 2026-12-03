@@ -125,7 +125,7 @@ pub struct MicrophoneTestResult {
 pub struct VoiceSettingsService<P: Platform + Clone + 'static> {
     runtime: ClientRuntime<P>,
     consent: Rc<VoiceConsentState>,
-    microphones: Rc<RefCell<Vec<HostMicrophone>>>,
+    microphones: Rc<Microphones>,
 }
 
 fn query_error(error: AuthorizationError) -> ClientError {
@@ -178,11 +178,38 @@ fn credential_reference(
     }
 }
 
+/// The audio inputs from the last enumeration, and who hears when that list changes.
+#[derive(Default)]
+pub struct Microphones {
+    devices: RefCell<Vec<HostMicrophone>>,
+    listeners: RefCell<Vec<futures::channel::mpsc::UnboundedSender<()>>>,
+}
+
+impl Microphones {
+    fn changes(&self) -> LocalBoxStream<'static, ()> {
+        let (sender, receiver) = futures::channel::mpsc::unbounded();
+        self.listeners.borrow_mut().push(sender);
+        receiver.boxed_local()
+    }
+
+    /// Stores a new enumeration and announces it when it differs, even if the saved order
+    /// stays the same (an unplugged input changes only "Not connected").
+    fn replace(&self, devices: Vec<HostMicrophone>) {
+        if *self.devices.borrow() == devices {
+            return;
+        }
+        *self.devices.borrow_mut() = devices;
+        self.listeners
+            .borrow_mut()
+            .retain(|listener| listener.unbounded_send(()).is_ok());
+    }
+}
+
 impl<P: Platform + Clone + 'static> VoiceSettingsService<P> {
     pub(crate) fn new(
         runtime: ClientRuntime<P>,
         consent: Rc<VoiceConsentState>,
-        microphones: Rc<RefCell<Vec<HostMicrophone>>>,
+        microphones: Rc<Microphones>,
     ) -> Self {
         Self {
             runtime,
@@ -205,6 +232,7 @@ impl<P: Platform + Clone + 'static> VoiceSettingsService<P> {
             self.runtime.changes(),
             self.runtime.composer_preferences().changes(),
             devices.boxed_local(),
+            self.microphones.changes(),
         ])
         .boxed_local()
     }
@@ -554,7 +582,7 @@ impl<P: Platform + Clone + 'static> VoiceSettingsService<P> {
 
     /// The audio inputs from the last enumeration.
     pub fn microphones(&self) -> Vec<HostMicrophone> {
-        self.microphones.borrow().clone()
+        self.microphones.devices.borrow().clone()
     }
 
     pub fn microphone_order(&self) -> Vec<VoiceMicrophoneEntry> {
@@ -569,7 +597,7 @@ impl<P: Platform + Clone + 'static> VoiceSettingsService<P> {
         let this = self.clone();
         async move {
             let devices = platform.enumerate_microphones().await.unwrap_or_default();
-            *microphones.borrow_mut() = devices.clone();
+            microphones.replace(devices.clone());
             let _ = this
                 .update_microphone_order(move |order| remember_microphones(order, &devices))
                 .await;
@@ -605,8 +633,9 @@ impl<P: Platform + Clone + 'static> VoiceSettingsService<P> {
     /// Records up to ten seconds from `device_id` (empty: the system default) for playback on
     /// this device; nothing is sent anywhere. Opening asks for access, so call this only from
     /// the user's Record action. `on_level` gets the meter level and recorded seconds at most
-    /// once per chunk. `stop` ends the recording early; dropping the future cancels it, and
-    /// the host releases the device when the capture is dropped.
+    /// once per chunk. `stop` (fired or dropped) ends the recording early, or abandons the open
+    /// with an empty result before the device opens; dropping the future cancels it, and the
+    /// host releases the device when the capture is dropped.
     pub fn record_microphone_test(
         &self,
         device_id: String,
@@ -616,17 +645,24 @@ impl<P: Platform + Clone + 'static> VoiceSettingsService<P> {
         let platform = self.runtime.platform().clone();
         let this = self.clone();
         async move {
-            let mut capture = platform
-                .open_microphone(device_id)
-                .await
-                .map_err(open_error)?;
+            let mut stop = stop;
+            // Cancelled while the host opens it (or the test went away): the open is dropped,
+            // so the device is never opened for a test nobody watches.
+            let mut capture = match select(platform.open_microphone(device_id), &mut stop).await {
+                Either::Left((opened, _)) => opened.map_err(open_error)?,
+                Either::Right(_) => {
+                    return Ok(MicrophoneTestResult {
+                        recording: None,
+                        error: None,
+                    });
+                }
+            };
             // Labels and device ids become readable once access is granted.
             this.refresh_microphones().await;
             let Some(mut recorder) = LoopbackRecorder::new(capture.sample_rate()) else {
                 capture.stop().await;
                 return Err(MicrophoneTestError(MICROPHONE_RECORDING_FAILED));
             };
-            let mut stop = stop;
             let mut ended = None;
             loop {
                 let next = match select(capture.next_chunk(), &mut stop).await {
@@ -679,12 +715,16 @@ impl<P: Platform + Clone + 'static> VoiceSettingsService<P> {
         .boxed_local()
     }
 
-    pub fn stop_playback(&self) -> LocalBoxFuture<'static, ()> {
+    /// Stops this device's playback. It runs on the client, so a page that is going away
+    /// can still stop what it started.
+    pub fn stop_playback(&self) {
         let platform = self.runtime.platform().clone();
-        async move {
-            let _ = platform.stop_audio().await;
-        }
-        .boxed_local()
+        let _ = self.runtime.spawn(
+            async move {
+                let _ = platform.stop_audio().await;
+            }
+            .boxed_local(),
+        );
     }
 }
 
