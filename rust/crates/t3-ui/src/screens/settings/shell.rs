@@ -580,7 +580,6 @@ pub(super) fn show_outcome(outcome: &SettingsUpdateOutcome) {
         crate::ui::toast::show_session_refusal();
         return;
     }
-    let partial_refusal = session_refused && !outcome.saved_environments.is_empty();
     let description = toast
         .description
         .iter()
@@ -588,7 +587,10 @@ pub(super) fn show_outcome(outcome: &SettingsUpdateOutcome) {
         .collect::<Vec<_>>()
         .join(" ");
     toast_manager().add(ToastOptions {
-        variant: if toast.error || partial_refusal {
+        // TS shows every batch with a failed environment as an error. A description is
+        // present exactly when the batch mixed a failure with another destination; a lone
+        // lost reply keeps the shared warning.
+        variant: if toast.error || !description.is_empty() {
             ToastVariant::Error
         } else {
             ToastVariant::Warning
@@ -2719,6 +2721,60 @@ mod outcome_tests {
                 *text == "Connection changed on Office. Review and try again. Saved on Laptop."
             }),
             "the destination lines collapse to a space"
+        );
+    }
+
+    #[component]
+    fn LostAndSavedOutcome() -> impl IntoElement {
+        crate::theme::install(&Default::default());
+        let present = button(
+            ButtonContent::Label("Present outcome".into()),
+            ButtonVariant::Outline,
+            ButtonSize::Sm,
+            || false,
+            || {
+                // What `summarize_writes` returns when Office's reply is lost and Laptop saves.
+                show_outcome(&SettingsUpdateOutcome {
+                    failed: true,
+                    toast: Some(SettingsToast {
+                        error: false,
+                        title: SettingsText::key(
+                            "Connection lost. The change may not have applied.",
+                        ),
+                        description: vec![
+                            SettingsText::with(
+                                "The change may not have applied on {labels}.",
+                                "labels",
+                                "Office",
+                            ),
+                            SettingsText::with("Saved on {labels}.", "labels", "Laptop"),
+                        ],
+                    }),
+                    saved_environments: vec!["Laptop".into()],
+                });
+            },
+        );
+        crate::ui::toast::toast_provider(
+            view().child(present),
+            crate::ui::toast::Position::TopRight,
+        )
+    }
+
+    #[test]
+    fn a_lost_reply_in_a_partly_saved_batch_is_an_error() {
+        // TS (useScopedSettings.ts) uses type "error" for every batch with a failed environment.
+        let _fixture = FIXTURE.lock().unwrap_or_else(|error| error.into_inner());
+        let mut app = mount(Root::of::<LostAndSavedOutcome>());
+        app.wait_for("role:button[Present outcome]")
+            .expect("outcome fixture loaded");
+        app.press("role:button[Present outcome]")
+            .expect("present the outcome");
+        app.wait_for("The change may not have applied on Office. Saved on Laptop.")
+            .expect("both destinations named");
+        assert_eq!(
+            app.screen().matches("role:button[Copy error]"),
+            Ok(true),
+            "a partly saved batch with a lost reply uses an error toast"
         );
     }
 
