@@ -293,6 +293,8 @@ pub(super) fn microphone_test(page: Page) -> impl IntoElement {
     // signals are gone by then).
     let audible_on_unmount = Rc::new(Cell::new(false));
     let audible = stored(audible_on_unmount.clone());
+    // Bumped by each play, pause and discard, so only the current playback's end updates state.
+    let playback_generation = stored(0_u64);
     let playback_failed = signal(false);
     // The stop handle of the capture in progress; dropping it with the test cancels it.
     let stop = stored(Rc::new(RefCell::new(None::<oneshot::Sender<()>>)));
@@ -304,6 +306,7 @@ pub(super) fn microphone_test(page: Page) -> impl IntoElement {
         attempt.with(|attempt| *attempt.borrow_mut() += 1);
     };
     let discard = move || {
+        playback_generation.with(|generation| *generation += 1);
         if audible.with(|audible| audible.replace(false))
             && let Some(api) = page.api()
         {
@@ -329,10 +332,9 @@ pub(super) fn microphone_test(page: Page) -> impl IntoElement {
         // A late answer may arrive after this row went away: it is then not current.
         let is_current = move || attempt.try_with(|attempt| *attempt.borrow()) == Some(current);
         let mut started = false;
+        // The service reports no level once `stop` fired or was dropped, so a released attempt
+        // never reaches this.
         let on_level = Box::new(move |next: f32, seconds: f64| {
-            if !is_current() {
-                return;
-            }
             if !started {
                 started = true;
                 let _ = phase.try_set(Phase::Recording);
@@ -448,10 +450,15 @@ pub(super) fn microphone_test(page: Page) -> impl IntoElement {
                             .app_class(tw("min-w-0 flex-1 text-xs text-muted-foreground"))
                             .into_element(),
                         Phase::Recording => recording_panel(level, elapsed).into_element(),
-                        Phase::Ready if has_recording => {
-                            playback(page, recording, playing, audible, playback_failed)
-                                .into_element()
-                        }
+                        Phase::Ready if has_recording => playback(
+                            page,
+                            recording,
+                            playing,
+                            audible,
+                            playback_generation,
+                            playback_failed,
+                        )
+                        .into_element(),
                         _ => return None,
                     }
                 };
@@ -544,11 +551,16 @@ fn playback(
     recording: Signal<Option<(Rc<Vec<u8>>, f64)>>,
     playing: Signal<bool>,
     audible: Stored<Rc<Cell<bool>>>,
+    generation: Stored<u64>,
     failed: Signal<bool>,
 ) -> impl IntoElement {
     let duration = recording.with_untracked(|recording| recording.as_ref().map_or(0.0, |r| r.1));
     let toggle = move || {
         let Some(api) = page.api() else { return };
+        let current = generation.with(|generation| {
+            *generation += 1;
+            *generation
+        });
         if playing.get_untracked() {
             playing.set(false);
             audible.with(|audible| audible.set(false));
@@ -565,6 +577,10 @@ fn playback(
         let ended = audible.with(|audible| audible.clone());
         page.context.spawn(async move {
             let result = play.await;
+            // A playback paused, replaced or discarded since then is no longer this one.
+            if generation.try_with(|generation| *generation) != Some(current) {
+                return;
+            }
             ended.set(false);
             let _ = playing.try_set(false);
             if result.is_err() {

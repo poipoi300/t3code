@@ -732,13 +732,16 @@ fn footer(state: Dialog) -> impl IntoElement {
                 if !connected {
                     return None;
                 }
+                // Removing writes the environment's settings, as "Remove key…" does.
                 if remove {
-                    return Some(action(
-                        t("Remove key"),
-                        ButtonVariant::Destructive,
-                        Box::new(move || state.busy.get()),
-                        Box::new(move || state.save_key(None, false)),
-                    ));
+                    return can_manage.then(|| {
+                        action(
+                            t("Remove key"),
+                            ButtonVariant::Destructive,
+                            Box::new(move || state.busy.get()),
+                            Box::new(move || state.save_key(None, false)),
+                        )
+                    });
                 }
                 let primary = |label: String, disabled: Box<dyn Fn() -> bool>| {
                     Some(action(

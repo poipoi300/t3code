@@ -356,7 +356,15 @@ fn voice_settings_panel() -> impl IntoElement {
         let load = api.load_consent();
         let refresh = api.refresh_microphones();
         context.spawn(async move {
-            let _ = load.await;
+            // Unreadable consent loads as off; say so rather than look like a choice.
+            if load.await.is_err() {
+                error_toast(
+                    "Could not read your dictation choices",
+                    Some(t(
+                        "Dictation and transcript cleanup stay off until you choose again.",
+                    )),
+                );
+            }
             refresh.await;
         });
     }
