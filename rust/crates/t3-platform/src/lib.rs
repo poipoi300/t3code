@@ -5,6 +5,8 @@
 //! `t3-client`.
 
 mod common;
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+pub mod drop_paths;
 pub mod guest;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod isolated;

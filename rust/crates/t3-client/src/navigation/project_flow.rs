@@ -1702,14 +1702,7 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
             .is_some_and(Option::is_some)
         {
             let endpoint = self.endpoint(&existing.environment)?;
-            let input = serde_json::from_value(
-                json!({"type":"project.update","commandId":operations::allocate_command_id(&self.platform,None)?,"projectId":existing.project.id,"archived":false}),
-            )?;
-            if let Err(error) = self
-                .projects
-                .update(existing.environment.clone(), &endpoint, input)
-                .await
-            {
+            if let Err(error) = self.unarchive_project(&existing, &endpoint).await {
                 self.state.notices.borrow_mut().push(Notice {
                     title: "Failed to unarchive project".into(),
                     description: error.to_string(),
@@ -1718,6 +1711,20 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
             }
         }
         self.open_existing(existing.key()).await
+    }
+    async fn unarchive_project(
+        &self,
+        project: &EnvironmentProject,
+        endpoint: &SessionEndpoint,
+    ) -> Result<(), ClientError> {
+        let input = serde_json::from_value(
+            json!({"type":"project.update","commandId":operations::allocate_command_id(&self.platform,None)?,"projectId":project.project.id,"archived":false}),
+        )?;
+        self.projects
+            .update(project.environment.clone(), endpoint, input)
+            .await
+            .map_err(project_write_error)?;
+        Ok(())
     }
     async fn open_existing(&self, key: ProjectKey) -> Result<Destination, ClientError> {
         let shell = self.runtime.store().shared_shell(&key.environment);
@@ -1814,6 +1821,98 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
         self.runtime.settings().primary_environment().as_ref() == Some(environment)
     }
 
+    /// OS paths can only go to the desktop's own environment, through its local route.
+    pub fn desktop_drop_ready(&self, environment: &EnvironmentId) -> bool {
+        let Some(client) = self.runtime.client(environment) else {
+            return false;
+        };
+        let Some(active) = client.active_route_id() else {
+            return false;
+        };
+        self.runtime.environments().iter().any(|entry| {
+            &entry.id == environment
+                && entry.routes.iter().any(|route| {
+                    route.id == active
+                        && matches!(
+                            route.mode,
+                            crate::connection::ConnectionMode::Local
+                                | crate::connection::ConnectionMode::Remote
+                        )
+                })
+        }) && client
+            .http_base_url()
+            .is_some_and(|url| crate::thread_views::link_request::is_loopback_url(&url))
+            && self.endpoint(environment).is_ok()
+            && self.config(environment).is_ok()
+            && self.runtime.store().shared_shell(environment).is_some()
+    }
+
+    pub async fn open_dropped_folder(
+        &self,
+        environment: &EnvironmentId,
+        workspace_root: String,
+        desktop_os: t3_contracts::environment::ExecutionEnvironmentPlatformOs,
+    ) -> Result<Destination, ClientError> {
+        if !self.desktop_drop_ready(environment) {
+            return Err(ClientError::Disconnected);
+        }
+        let config = self.config(environment)?;
+        let server_os = &config.environment.platform.os;
+        if server_os != &desktop_os {
+            let host = platform_name(&desktop_os);
+            let server = platform_name(server_os);
+            return Err(ClientError::Rejected {
+                message: format!(
+                    "The command path is for {host}, but the desktop app's primary environment uses {server}. Cross-platform path mapping is not supported."
+                ),
+                detail: None,
+            });
+        }
+        let endpoint = self.endpoint(environment)?;
+        let generation = self.generation(environment);
+        let key = if let Some(existing) = operations::find_existing_add_project(
+            &self.all_projects(),
+            environment,
+            &workspace_root,
+        ) {
+            if existing
+                .project
+                .archived_at
+                .as_ref()
+                .is_some_and(Option::is_some)
+            {
+                self.unarchive_project(existing, &endpoint).await?;
+            }
+            existing.key()
+        } else {
+            let project_id = ProjectId(operations::allocate_command_id(&self.platform, None)?.0);
+            let command = operations::build_project_create_command(
+                operations::allocate_command_id(&self.platform, None)?,
+                project_id.clone(),
+                workspace_root,
+            );
+            let t3_contracts::project::ProjectMutation::Create(mut command) = command else {
+                return Err(ClientError::Cancelled);
+            };
+            command.create_workspace_root_if_missing = Some(Some(false));
+            let changes = self.runtime.store().subscribe();
+            self.projects
+                .create(environment.clone(), &endpoint, command)
+                .await
+                .map_err(project_write_error)?;
+            let key = ProjectKey {
+                environment: environment.clone(),
+                project: project_id,
+            };
+            self.wait_project(&key, generation, changes, 10_000).await?;
+            key
+        };
+        if self.generation(environment) != generation || !self.desktop_drop_ready(environment) {
+            return Err(ClientError::SessionChanged);
+        }
+        self.open_draft(key).await
+    }
+
     pub async fn submit_picked_folder(
         &self,
         revision: u64,
@@ -1858,6 +1957,16 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
         })();
         let picked = picked.map_err(|error| self.palette_failure(&draft, error.into()))?;
         self.submit_palette_path(revision, Some(picked)).await
+    }
+}
+
+fn platform_name(os: &t3_contracts::environment::ExecutionEnvironmentPlatformOs) -> &'static str {
+    use t3_contracts::environment::ExecutionEnvironmentPlatformOs as Os;
+    match os {
+        Os::Linux => "linux",
+        Os::Darwin => "darwin",
+        Os::Windows => "windows",
+        Os::Unknown => "unknown",
     }
 }
 

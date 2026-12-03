@@ -86,6 +86,71 @@ impl Drop for AttachmentDriver {
         }
     }
 }
+pub(crate) struct DiscardedSidebarDraft<P: Platform + Clone + 'static> {
+    runtime: std::rc::Weak<Inner<P>>,
+    id: String,
+    pub(crate) environment: EnvironmentId,
+    session: Value,
+    draft: Value,
+    logical_projects: Vec<String>,
+    references: crate::thread_views::composer::mobile_drafts::AttachmentReferences,
+}
+
+impl<P: Platform + Clone + 'static> DiscardedSidebarDraft<P> {
+    pub(crate) fn restore(mut self) -> Result<(), ClientError> {
+        use crate::thread_views::drafts::web_has_user_content;
+
+        let runtime = self.runtime.upgrade().ok_or(ClientError::Cancelled)?;
+        runtime.composer_drafts.update(|document| {
+            if web_has_user_content(&document["draftsByThreadKey"][&self.id])
+                || !document["draftThreadsByThreadKey"][&self.id]["promotedTo"].is_null()
+            {
+                return Err(ClientError::Rejected {
+                    message: "The draft has new content.".into(),
+                    detail: None,
+                });
+            }
+            if self.draft.is_object() {
+                document["draftsByThreadKey"][&self.id] = self.draft.clone();
+            }
+            document["draftThreadsByThreadKey"][&self.id] = self.session.clone();
+            if let Some(projects) =
+                document["logicalProjectDraftThreadKeyByLogicalProjectKey"].as_object_mut()
+            {
+                for project in &self.logical_projects {
+                    projects
+                        .entry(project)
+                        .or_insert_with(|| Value::from(self.id.clone()));
+                }
+            }
+            Ok(())
+        })?;
+        self.references.uploads.clear();
+        Ok(())
+    }
+}
+
+impl<P: Platform + Clone + 'static> Drop for DiscardedSidebarDraft<P> {
+    fn drop(&mut self) {
+        let ids = std::mem::take(&mut self.references.uploads);
+        if ids.is_empty() {
+            return;
+        }
+        if let Some(inner) = self.runtime.upgrade() {
+            let spawn = inner.spawn.clone();
+            spawn(
+                async move {
+                    let runtime = ClientRuntime { inner };
+                    if runtime.inner.composer_drafts.flush().await.is_ok() {
+                        let _ = runtime.release_unreferenced_draft_uploads(ids).await;
+                    }
+                }
+                .boxed_local(),
+            );
+        }
+    }
+}
+
 impl<P: Platform + Clone + 'static> ClientRuntime<P> {
     pub(crate) fn retire_composer_attachments(&self, keys: &[String]) {
         self.inner
@@ -93,15 +158,70 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
             .borrow_mut()
             .retain(|(_, key), _| !keys.contains(key));
     }
+    pub(crate) fn take_sidebar_draft(
+        &self,
+        id: &str,
+    ) -> Result<Option<DiscardedSidebarDraft<P>>, ClientError> {
+        use crate::thread_views::composer::{mobile_drafts::AttachmentReferences, web_sessions};
+
+        let drafts = &self.inner.composer_drafts;
+        let document = drafts.document();
+        let document = document.borrow();
+        let session = &document["draftThreadsByThreadKey"][id];
+        let draft = &document["draftsByThreadKey"][id];
+        if !session["promotedTo"].is_null() {
+            return Ok(None);
+        }
+        let Some(environment) = session["environmentId"].as_str() else {
+            return Ok(None);
+        };
+        let environment = EnvironmentId(environment.into());
+        let session = session.clone();
+        let draft = draft.clone();
+        let logical_projects = document["logicalProjectDraftThreadKeyByLogicalProjectKey"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, key)| *key == id)
+            .map(|(project, _)| project.clone())
+            .collect();
+        drop(document);
+        drafts.update(|document| {
+            web_sessions::clear(document, id);
+            Ok(())
+        })?;
+
+        let mut references = AttachmentReferences::default();
+        let attachments = draft_attachment_values(&draft).collect::<Vec<_>>();
+        references.retain_owner(&json!({"attachments":attachments}));
+        if let Some(mut driver) = self
+            .inner
+            .composer_attachments
+            .borrow_mut()
+            .remove(&(environment.clone(), id.into()))
+        {
+            references
+                .uploads
+                .extend(driver.session.uploaded_references());
+            driver.task.take();
+            driver.session.refresh();
+        }
+        Ok(Some(DiscardedSidebarDraft {
+            runtime: Rc::downgrade(&self.inner),
+            id: id.into(),
+            environment,
+            session,
+            draft,
+            logical_projects,
+            references,
+        }))
+    }
+
     pub(crate) async fn discard_deleted_thread_drafts(
         &self,
         threads: &[ThreadKey],
     ) -> Result<(), ClientError> {
         use crate::thread_views::composer::{mobile_drafts::AttachmentReferences, web_sessions};
-        use t3_contracts::{
-            assets::AttachmentDeleteInput, base_schemas::TrimmedNonEmptyString,
-            rpc::WsAttachmentsDeleteRpc,
-        };
         let drafts = &self.inner.composer_drafts;
         if !drafts.loaded() {
             drafts.load().await?;
@@ -139,8 +259,23 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
             }
         }
         drafts.flush().await?;
+        self.release_unreferenced_draft_uploads(candidates.uploads)
+            .await
+    }
+
+    async fn release_unreferenced_draft_uploads(
+        &self,
+        uploads: BTreeSet<(String, String)>,
+    ) -> Result<(), ClientError> {
+        use crate::thread_views::composer::mobile_drafts::AttachmentReferences;
+        use t3_contracts::{
+            assets::AttachmentDeleteInput, base_schemas::TrimmedNonEmptyString,
+            rpc::WsAttachmentsDeleteRpc,
+        };
+
+        let drafts = &self.inner.composer_drafts;
         let mut failure = None;
-        for (environment, id) in candidates.uploads {
+        for (environment, id) in uploads {
             let environment = EnvironmentId(environment);
             let Some(messages) = self.messages(&environment) else {
                 failure.get_or_insert(ClientError::Disconnected);
@@ -196,6 +331,75 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                 failure.get_or_insert(error);
             }
         }
+        failure.map_or(Ok(()), Err)
+    }
+
+    /// Stage in the scoped row's draft before navigating. The shared attachment driver uploads
+    /// the result when the destination environment is ready.
+    pub async fn stage_sidebar_files(
+        &self,
+        key: ThreadKey,
+        files: Vec<crate::platform::HostResource>,
+        read_drop: impl Fn(String, u64) -> LocalBoxFuture<'static, Result<Vec<u8>, ClientError>>,
+    ) -> Result<(), ClientError> {
+        use crate::thread_views::composer::attachment_intake::{FileKind, IncomingFile, classify};
+        use t3_contracts::chat_attachment::{
+            PROVIDER_SEND_TURN_MAX_ATTACHMENTS, PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+        };
+
+        self.inner.composer_drafts.load().await?;
+        if !self
+            .store()
+            .shared_shell(&key.environment)
+            .is_some_and(|shell| shell.threads.iter().any(|thread| thread.id == key.thread))
+        {
+            return Err(ClientError::Cancelled);
+        }
+        let session = self.composer_attachments(&ComposerTarget::Thread(key))?;
+        let mut failure = None;
+        for file in files {
+            if session.remaining_slots() == 0
+                && !session
+                    .items()
+                    .iter()
+                    .any(|item| item.needs_reattach && item.name == file.name)
+            {
+                failure = Some(ClientError::InvalidPayload(format!(
+                    "You can attach up to {PROVIDER_SEND_TURN_MAX_ATTACHMENTS} files per message."
+                )));
+                continue;
+            }
+            let limit = match classify(&file.name, &file.mime) {
+                FileKind::File => session.capabilities().staging_limit().unwrap_or_default(),
+                FileKind::Image => PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+                FileKind::UnsupportedImage => 0,
+            };
+            let bytes = if limit == 0 {
+                // Intake owns the unsupported-type and unavailable-capability messages.
+                Vec::new()
+            } else {
+                match read_drop(file.handle, limit).await {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        failure = Some(error);
+                        continue;
+                    }
+                }
+            };
+            if let Err(error) = session
+                .intake_bytes(vec![IncomingFile {
+                    name: file.name,
+                    mime: file.mime,
+                    bytes,
+                    source: None,
+                    insertion: None,
+                }])
+                .await
+            {
+                failure = Some(error);
+            }
+        }
+        session.save_images().await;
         failure.map_or(Ok(()), Err)
     }
 

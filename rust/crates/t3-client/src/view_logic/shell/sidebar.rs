@@ -717,6 +717,8 @@ pub fn group_threads_by_project<'a, 'b, T>(
         .collect()
 }
 
+#[path = "sidebar_chrome.rs"]
+pub mod chrome;
 #[path = "sidebar_gestures.rs"]
 pub mod gestures;
 #[path = "presentation.rs"]

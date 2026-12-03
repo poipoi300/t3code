@@ -30,8 +30,13 @@ struct Entry {
     key: ThreadKey,
     label: &'static str,
     claim: UndoToken,
-    steps: Vec<Action>,
+    action: Restore,
 }
+enum Restore {
+    Thread(Vec<Action>),
+    Draft(Box<dyn FnOnce() -> Result<(), ClientError>>),
+}
+
 #[derive(Default)]
 pub struct UndoState {
     registry: ThreadUndoRegistry,
@@ -146,7 +151,7 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
             key: key.clone(),
             label,
             claim,
-            steps,
+            action: Restore::Thread(steps),
         }))
     }
     pub(super) fn commit_thread_undo(&self, mut pending: PendingUndo) {
@@ -164,6 +169,28 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
         self.state.undo.claimed.set(true);
         self.state.actions.notify();
     }
+    pub fn discard_sidebar_draft(&self, id: &str) -> Result<bool, ClientError> {
+        let Some(discarded) = self.runtime.take_sidebar_draft(id)? else {
+            return Ok(false);
+        };
+        let key = ThreadKey {
+            environment: discarded.environment.clone(),
+            thread: crate::types::ThreadId(id.into()),
+        };
+        let claim = self
+            .state
+            .undo
+            .registry
+            .begin("discard".into(), key.clone());
+        self.commit_thread_undo(PendingUndo(Some(Entry {
+            key,
+            label: "Discarded",
+            claim,
+            action: Restore::Draft(Box::new(move || discarded.restore())),
+        })));
+        Ok(true)
+    }
+
     fn refresh_undo(&self) {
         let expired = self
             .state
@@ -260,7 +287,14 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
             let results = futures::future::join_all(entries.into_iter().map(|entry| {
                 let service = service.clone();
                 async move {
-                    for step in entry.steps {
+                    let steps = match entry.action {
+                        Restore::Thread(steps) => steps,
+                        Restore::Draft(restore) => {
+                            restore()?;
+                            return Ok((entry.key, entry.label));
+                        }
+                    };
+                    for step in steps {
                         if let Action::Lifecycle(ThreadLifecycleAction::Snooze { until }) = &step
                             && crate::time::epoch_ms(&until.0)
                                 .is_some_and(|d| d <= service.platform.now_epoch_ms() as i64)
