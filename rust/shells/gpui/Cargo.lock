@@ -7100,6 +7100,7 @@ dependencies = [
  "imara-diff",
  "log",
  "percent-encoding",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
