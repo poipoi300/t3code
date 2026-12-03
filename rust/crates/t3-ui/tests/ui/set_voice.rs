@@ -12,7 +12,7 @@ use t3_client::{
     ClientStore,
     composition::{ClientRuntime, Spawner},
     platform::HostMicrophone,
-    testing::environment::FakeEnvironment,
+    testing::{CallKind, environment::FakeEnvironment},
     types::EnvironmentId,
     voice::settings::environment_destination,
 };
@@ -36,6 +36,12 @@ struct Setup {
     /// Hold the key save until the test drops or answers it.
     hold_key: bool,
     download_conflict: bool,
+    /// A model downloads: progress is polled. The clock is manual so time can be counted.
+    downloading: bool,
+    /// Microphone access was granted before the page opened.
+    granted: bool,
+    /// The saved order already names the USB microphone.
+    saved_usb: bool,
 }
 
 #[derive(Clone, PartialEq, Props)]
@@ -44,15 +50,26 @@ struct VoiceFixtureProps {
     local: bool,
     hold_key: bool,
     download_conflict: bool,
+    downloading: bool,
+    granted: bool,
+    saved_usb: bool,
+    files: bool,
 }
 
 #[component]
 fn VoiceFixture(props: VoiceFixtureProps) -> impl IntoElement {
     let setup = Setup {
-        scopes: if props.manage { MANAGE } else { OPERATE },
+        scopes: match (props.manage, props.files) {
+            (true, true) => FILES,
+            (true, false) => MANAGE,
+            _ => OPERATE,
+        },
         local: props.local,
         hold_key: props.hold_key,
         download_conflict: props.download_conflict,
+        downloading: props.downloading,
+        granted: props.granted,
+        saved_usb: props.saved_usb,
     };
     theme::install(&theme::ThemeChoice::default());
     provide_context(Navigator::new(Route::Settings(SettingsPage::Voice)));
@@ -70,7 +87,26 @@ fn VoiceFixture(props: VoiceFixtureProps) -> impl IntoElement {
         config["environment"]["capabilities"]["voiceTranscription"] = json!(true);
         config["environment"]["capabilities"]["cloudVoiceTranscription"] = json!(true);
     });
+    // Settings writes answer, and the server then pushes the saved settings, as it does.
+    server.register("server.updateSettings", CallKind::Unary);
+    server.reply("server.updateSettings", Ok(json!(null)));
+    let mut config = json!(null);
+    server.edit_config(|current| config = current.clone());
+    let config_updates = server.stream_updates("subscribeServerConfig");
+    let _ = config_updates
+        .unbounded_send(json!({"version":1,"type":"snapshot","config":config.clone()}));
+    on_key("ctrl+shift+s", move |_| {
+        let mut settings = config["settings"].clone();
+        settings["speechProjectCustomWords"] = json!([{"term":"Tauri","aliases":[]}]);
+        let _ = config_updates.unbounded_send(
+            json!({"version":1,"type":"settingsUpdated","payload":{"settings":settings}}),
+        );
+    });
     let audio = server.host_platform().clone();
+    audio.hold_audio_playback();
+    if setup.granted {
+        audio.set_microphone_permission(Some(true));
+    }
     audio.set_microphones(
         true,
         vec![
@@ -109,7 +145,23 @@ fn VoiceFixture(props: VoiceFixtureProps) -> impl IntoElement {
             "supportsTranslation": false, "active": active, "state": state
         })
     };
-    for _ in 0..8 {
+    let (small_state, replies) = if setup.downloading {
+        ("downloading", 40)
+    } else {
+        ("downloadable", 8)
+    };
+    let mut models = vec![
+        model("base", "installed", true),
+        model("small", small_state, false),
+    ];
+    if setup.downloading {
+        // A size the server could not report yet.
+        let mut zero = model("zero", "downloading", false);
+        zero["size"] = json!(0);
+        zero["downloaded"] = json!(10);
+        models.push(zero);
+    }
+    for reply in 0..replies {
         server.http_reply(
             "GET",
             "/api/voice/status",
@@ -120,7 +172,8 @@ fn VoiceFixture(props: VoiceFixtureProps) -> impl IntoElement {
                     "size": 75_000_000, "supportsStreaming": false, "supportsTranslation": true,
                     "languages": ["en", "fr"], "supportsLanguageDetection": true,
                     "acceleration": "auto", "benchmarkTier": "accelerated",
-                    "modelUnloadTimeout": "min_5", "gpuDevices": []
+                    "modelUnloadTimeout": "min_5", "gpuDevices": [],
+                    "supportsModelLinking": true
                 }),
             )),
         );
@@ -129,10 +182,14 @@ fn VoiceFixture(props: VoiceFixtureProps) -> impl IntoElement {
             "/api/voice/models",
             Ok((
                 200,
-                json!({"models": [
-                    model("base", "installed", true),
-                    model("small", "downloadable", false)
-                ]}),
+                // Each poll reports more of the download, as a real one does.
+                json!({"models": models.iter().map(|model| {
+                    let mut model = model.clone();
+                    if model["state"] == "downloading" && model["size"] != json!(0) {
+                        model["downloaded"] = json!(reply * 1_000_000);
+                    }
+                    model
+                }).collect::<Vec<_>>()}),
             )),
         );
     }
@@ -146,6 +203,11 @@ fn VoiceFixture(props: VoiceFixtureProps) -> impl IntoElement {
         },
     );
 
+    server.http_reply(
+        "POST",
+        "/api/voice/models/link",
+        Ok((400, json!({"message":"No model at that path."}))),
+    );
     let store = ClientStore::default();
     let client = ClientRuntime::new(
         server.platform(),
@@ -157,6 +219,7 @@ fn VoiceFixture(props: VoiceFixtureProps) -> impl IntoElement {
     let pairing = client.clone();
     let pairing_input = server.pairing();
     let local = setup.local;
+    let saved_usb = setup.saved_usb;
     spawner(
         async move {
             pairing.pair(pairing_input).await.expect("pair");
@@ -167,6 +230,17 @@ fn VoiceFixture(props: VoiceFixtureProps) -> impl IntoElement {
                 .expect("client settings");
             let voice = pairing.voice_settings();
             voice.load_consent().await.expect("consent");
+            if saved_usb {
+                voice
+                    .update_microphone_order(|_| {
+                        vec![
+                            t3_client::voice::settings::system_default_microphone(),
+                            t3_client::voice::settings::device_microphone("usb", "USB Mic"),
+                        ]
+                    })
+                    .await
+                    .expect("saved order");
+            }
             if local {
                 voice
                     .choose_audio_destination(Some(environment_destination(EnvironmentId(
@@ -190,8 +264,26 @@ fn VoiceFixture(props: VoiceFixtureProps) -> impl IntoElement {
             .grant()
             .map(|grant| serde_json::to_value(&grant.destination).expect("json"));
         let order = voice.voice_settings().microphone_order();
+        let polls = checks.http_calls("GET", "/api/voice/models").len();
+        let shared = checks
+            .calls("server.updateSettings")
+            .iter()
+            .filter_map(|call| {
+                call["patch"]["speechProjectCustomWords"]
+                    .as_array()
+                    .cloned()
+            })
+            .map(|words| {
+                words
+                    .iter()
+                    .filter_map(|word| word["term"].as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+                    .join("+")
+            })
+            .collect::<Vec<_>>()
+            .join(",");
         result.set(format!(
-            "posts={} key-sent={} destination={} prompts={} order={} downloads={} cleanup={}",
+            "posts={} key-sent={} destination={} prompts={} order={} downloads={} cleanup={} polls={polls} opened={} stopped={} played={} shared={shared}",
             keys.len(),
             keys.iter().any(|body| body["key"] == KEY),
             destination.map_or("none".into(), |d| d["kind"]
@@ -209,6 +301,9 @@ fn VoiceFixture(props: VoiceFixtureProps) -> impl IntoElement {
                 .join(","),
             posts(&checks, "/api/voice/models/download").len(),
             consent.cleanup.is_some(),
+            audio_checks.opened_microphones().len(),
+            audio_checks.stopped_audio(),
+            audio_checks.played_audio().len(),
         ));
     });
     let drop_held = held.clone();
@@ -236,14 +331,52 @@ fn VoiceFixture(props: VoiceFixtureProps) -> impl IntoElement {
     });
     let deny = audio.clone();
     on_key("ctrl+shift+n", move |_| deny.deny_microphone_prompt());
+    // The USB microphone is unplugged and the host does not announce it.
+    let unplug = audio.clone();
+    on_key("ctrl+shift+r", move |_| {
+        unplug.swap_microphones_quietly(vec![HostMicrophone {
+            device_id: "default".into(),
+            label: "Default".into(),
+        }]);
+    });
+    let gate = Rc::new(RefCell::new(None));
+    let hold = (audio.clone(), gate.clone());
+    on_key("ctrl+shift+h", move |_| {
+        *hold.1.borrow_mut() = Some(hold.0.hold_microphone_open());
+    });
+    let release = gate.clone();
+    on_key("ctrl+shift+g", move |_| {
+        if let Some(gate) = release.borrow_mut().take() {
+            let _ = gate.send(());
+        }
+    });
+    // The session is replaced by one that may change settings but not operate.
+    let narrow = server.clone();
+    let narrowing = client.clone();
+    let narrow_spawner = spawner.clone();
+    on_key("ctrl+shift+o", move |_| {
+        narrow.set_permissions(&["orchestration:read", "settings:write"]);
+        narrow.disconnect_sockets();
+        let again = narrowing.reconnect(&EnvironmentId("env".into()));
+        narrow_spawner(
+            async move {
+                let _ = again.await;
+            }
+            .boxed_local(),
+        );
+    });
+    // Leaves the settings page.
+    let shown = signal(true);
+    on_key("ctrl+shift+v", move |_| shown.set(false));
     provide_context(Rt::new(store, Rc::new(client.clone()), Choice::Client));
     let page = view()
         .flex_1()
         .child(when(move || ready.get(), || text("Fixture paired")))
         .child(text(move || result.get()))
-        .child(untracked(|| {
-            shell::screen_for(SettingsPage::Voice, &client)
-        }));
+        .child(when(
+            move || shown.get(),
+            move || untracked(|| shell::screen_for(SettingsPage::Voice, &client)),
+        ));
     t3_ui::ui::toast::toast_provider(page, t3_ui::ui::toast::Position::BottomRight)
 }
 
@@ -260,12 +393,19 @@ fn start(setup: Setup) -> Headless {
         ui_sets: t3_ui::registries(),
         viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
         ..EngineConfig::new(Root::new::<VoiceFixture>(move || VoiceFixtureProps {
-            manage: setup.scopes == MANAGE,
+            manage: setup.scopes == MANAGE || setup.scopes == FILES,
+            files: setup.scopes == FILES,
             local: setup.local,
             hold_key: setup.hold_key,
             download_conflict: setup.download_conflict,
+            downloading: setup.downloading,
+            granted: setup.granted,
+            saved_usb: setup.saved_usb,
         }))
     };
+    if setup.downloading {
+        config.clock = nsh_core::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    }
     config.environment.os = nsh_core::platform::Os::Linux;
     config.environment.idiom = nsh_core::platform::Idiom::Desktop;
     let mut app = Headless::start(config).expect("headless voice settings");
@@ -297,6 +437,12 @@ const MANAGE: &[&str] = &[
     "orchestration:read",
     "orchestration:operate",
     "settings:write",
+];
+const FILES: &[&str] = &[
+    "orchestration:read",
+    "orchestration:operate",
+    "settings:write",
+    "filesystem:read",
 ];
 
 fn open_openai(app: &mut Headless) {
@@ -436,7 +582,9 @@ fn the_microphone_test_asks_for_access_only_when_recording() {
     app.press("role:button[Record]").expect("record");
     app.wait_for("role:button[Play recording]")
         .expect("ten seconds recorded");
-    assert!(app.screen().shows("0:00 / 0:10"));
+    // Host playback reports no position, so only the length shows, never a stuck clock.
+    assert!(app.screen().shows("0:10"));
+    assert!(!app.screen().shows("0:00 / 0:10"));
     check(&mut app, "prompts=1 order=default,device:usb");
     app.press("role:button[Discard recording]")
         .expect("discard");
@@ -524,4 +672,277 @@ fn the_dictionary_adds_comma_separated_terms_once() {
     app.wait_for("role:button[Remove Bun]")
         .expect("second term");
     assert_eq!(app.screen().matches("role:button[Remove tauri]"), Ok(false));
+}
+
+/// The report line once, without waiting: the clock stays where the test put it.
+fn report(app: &mut Headless) -> String {
+    app.press_key("ctrl+shift+u").expect("report");
+    app.settle();
+    app.screen()
+        .texts()
+        .into_iter()
+        .find(|text| text.starts_with("posts="))
+        .expect("report line")
+        .to_owned()
+}
+
+fn field(report: &str, name: &str) -> usize {
+    report
+        .split(' ')
+        .find_map(|part| part.strip_prefix(&format!("{name}=")))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("{name} in {report}"))
+}
+
+#[test]
+fn download_progress_is_polled_once_a_second() {
+    let mut app = start(Setup {
+        scopes: MANAGE,
+        local: true,
+        downloading: true,
+        ..Setup::default()
+    });
+    app.wait_for("Whisper small").expect("model list");
+    let before = field(&report(&mut app), "polls");
+    app.wait(std::time::Duration::from_millis(3_000))
+        .expect("three seconds pass");
+    let polls = field(&report(&mut app), "polls") - before;
+    assert!(
+        (2..=4).contains(&polls),
+        "VoiceSettingsPanel polls once a second while a model downloads: {polls} in 3 s"
+    );
+}
+
+#[test]
+fn a_model_without_a_known_size_shows_no_progress_yet() {
+    let mut app = start(Setup {
+        scopes: MANAGE,
+        local: true,
+        downloading: true,
+        ..Setup::default()
+    });
+    app.wait_for("Whisper zero").expect("model list");
+    app.wait_for("label:Whisper zero download progress")
+        .expect("progress bar");
+    assert!(app.screen().shows("0% downloaded"));
+    assert!(
+        !app.screen()
+            .texts()
+            .iter()
+            .any(|text| text.contains("9223372036854775807")),
+        "no division by a zero size"
+    );
+}
+
+#[test]
+fn refreshing_shows_a_microphone_that_went_away() {
+    let mut app = start(Setup {
+        scopes: MANAGE,
+        granted: true,
+        ..Setup::default()
+    });
+    app.wait_for("USB Mic").expect("the granted list names it");
+    check(&mut app, "order=default,device:usb");
+    assert!(!app.screen().shows("Not connected"));
+    app.press_key("ctrl+shift+r").expect("unplug quietly");
+    app.press("role:button[Refresh microphones]")
+        .expect("refresh");
+    app.wait_for("Not connected")
+        .expect("the saved microphone is no longer connected");
+}
+
+#[test]
+fn connection_stays_unknown_until_microphone_access() {
+    let mut app = start(Setup {
+        scopes: MANAGE,
+        saved_usb: true,
+        ..Setup::default()
+    });
+    app.wait_for("USB Mic").expect("the saved microphone");
+    check(&mut app, "prompts=0 order=default,device:usb");
+    let _ = app.wait(std::time::Duration::from_millis(200));
+    assert!(
+        !app.screen().shows("Not connected"),
+        "device ids are hidden before access, so connection is unknown"
+    );
+}
+
+#[test]
+fn leaving_the_page_stops_the_recording_playing_back() {
+    let mut app = start(Setup {
+        scopes: MANAGE,
+        ..Setup::default()
+    });
+    app.wait_for("role:button[Record]").expect("record button");
+    app.press_key("ctrl+shift+m").expect("queue audio");
+    app.press("role:button[Record]").expect("record");
+    app.wait_for("role:button[Play recording]")
+        .expect("recorded");
+    app.press("role:button[Play recording]").expect("play");
+    check(&mut app, "played=1 stopped=0");
+    app.press_key("ctrl+shift+v").expect("leave the page");
+    check(&mut app, "played=1 stopped=1");
+}
+
+#[test]
+fn a_test_replaced_while_the_microphone_opens_never_opens_it() {
+    let mut app = start(Setup {
+        scopes: MANAGE,
+        granted: true,
+        ..Setup::default()
+    });
+    app.wait_for("USB Mic").expect("listed");
+    app.press_key("ctrl+shift+h").expect("hold the open");
+    app.press("role:button[Record]").expect("record");
+    app.wait_for("Opening microphone…").expect("opening");
+    // Another preferred microphone starts a new test (`key={selectedMicrophone}`).
+    app.press("role:button[Move USB Mic up]").expect("move up");
+    check(&mut app, "order=device:usb,default");
+    app.wait_for("role:button[Record]").expect("a fresh test");
+    app.press_key("ctrl+shift+g")
+        .expect("the host finishes opening");
+    let _ = app.wait(std::time::Duration::from_millis(200));
+    check(&mut app, "opened=0");
+}
+
+#[test]
+fn without_operate_access_the_key_is_not_saved_even_from_the_field() {
+    let mut app = start(Setup {
+        scopes: MANAGE,
+        ..Setup::default()
+    });
+    open_openai(&mut app);
+    app.type_text("label:OpenAI API key", KEY)
+        .expect("type key");
+    // `saveKey`: `if (!connected || !canManage || busy) return;`
+    app.press_key("ctrl+shift+o").expect("narrow the session");
+    app.wait_for_gone(
+        "role:button[Save and enable]",
+        std::time::Duration::from_secs(5),
+    )
+    .expect("no save button without operate access");
+    app.press_key("enter").expect("submit from the field");
+    let _ = app.wait(std::time::Duration::from_millis(300));
+    assert!(
+        !app.screen()
+            .shows("Connection or selection changed. Review and try again."),
+        "nothing was attempted"
+    );
+    check(&mut app, "posts=0 key-sent=false destination=none");
+}
+
+#[test]
+fn a_jump_to_a_hidden_voice_row_focuses_its_fallback() {
+    // Rows reveal a search target as they lay out, so the jump comes from another page, as in
+    // SET-SEARCH.
+    let mut app = crate::set_shell::start(DESKTOP, SettingsPage::General);
+    app.wait_for("Notifications").expect("general page");
+    app.type_text("role:combobox[Search settings]", "Transcription models")
+        .expect("search");
+    app.wait_for("role:option[Transcription models]")
+        .expect("listed");
+    app.clear_commands();
+    app.press("role:option[Transcription models]")
+        .expect("jump");
+    app.wait_for("Route voice").expect("the voice page");
+    // `searchTargetFallbacks`: with "Transcribe with" off, the models row is not shown.
+    app.wait_until(
+        "the destination row is focused",
+        std::time::Duration::from_secs(3),
+        |screen| {
+            let Ok(target) = screen.id("id:voice-transcription-destination") else {
+                return false;
+            };
+            screen
+                .commands()
+                .iter()
+                .any(|(id, command)| *id == target && matches!(command, nsh_core::Command::Focus))
+        },
+    )
+    .expect("focused the fallback");
+}
+
+#[test]
+fn search_offers_only_the_voice_rows_this_page_shows() {
+    let mut app = start(Setup {
+        scopes: MANAGE,
+        ..Setup::default()
+    });
+    app.wait_for(DESTINATION).expect("voice page");
+    for (query, shown) in [
+        ("Project dictionary", true),
+        ("Cleanup model", false),
+        ("Test model", false),
+    ] {
+        app.type_text("role:combobox[Search settings]", query)
+            .expect("search");
+        let _ = app.wait(std::time::Duration::from_millis(100));
+        assert_eq!(
+            app.screen().matches(&format!("role:option[{query}]")),
+            Ok(shown),
+            "{query}"
+        );
+        app.press("role:button[Clear settings search]")
+            .expect("clear");
+    }
+}
+
+#[test]
+fn the_shared_dictionary_saves_to_the_environment() {
+    let mut app = start(Setup {
+        scopes: MANAGE,
+        ..Setup::default()
+    });
+    // "All projects across All environments": the environment-wide dictionary.
+    app.wait_for("Shared dictionary")
+        .expect("shared dictionary row");
+    assert!(
+        app.screen()
+            .shows("Used by everyone who dictates on this environment.")
+    );
+    let field = "label:Add a word or phrase to the shared dictionary";
+    app.type_text(field, "Tauri").expect("type");
+    app.press_key("enter").expect("add");
+    check(&mut app, "shared=Tauri");
+    app.press_key("ctrl+shift+s")
+        .expect("the server pushes the saved settings");
+    app.wait_for("role:button[Remove Tauri]")
+        .expect("listed from the server");
+}
+
+#[test]
+fn microphones_reorder_by_dragging_the_grip() {
+    let mut app = start(Setup {
+        scopes: MANAGE,
+        granted: true,
+        ..Setup::default()
+    });
+    app.wait_for("USB Mic").expect("listed");
+    check(&mut app, "order=default,device:usb");
+    app.drag(
+        "id:microphone-grip-device:usb",
+        nsh_core::geometry::point(px(0.0), px(-40.0)),
+    )
+    .expect("drag up one row");
+    check(&mut app, "order=device:usb,default");
+}
+
+#[test]
+fn a_failed_link_keeps_the_typed_path() {
+    let mut app = start(Setup {
+        scopes: FILES,
+        local: true,
+        ..Setup::default()
+    });
+    let field = "label:Path to a model file or folder already on this environment";
+    app.wait_for(field).expect("link form");
+    app.type_text(field, "/models/whisper.bin").expect("type");
+    app.press("role:button[Use existing]").expect("link");
+    app.wait_for("Could not use a model from that path")
+        .expect("the failure");
+    assert_eq!(
+        app.screen().input_text(field),
+        Ok(Some("/models/whisper.bin")),
+        "the path stays for another try"
+    );
 }

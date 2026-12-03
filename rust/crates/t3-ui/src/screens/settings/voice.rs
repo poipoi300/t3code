@@ -123,7 +123,7 @@ pub(super) trait VoiceApi {
         on_level: Box<dyn FnMut(f32, f64)>,
     ) -> LocalBoxFuture<'static, Result<MicrophoneTestResult, MicrophoneTestError>>;
     fn play_recording(&self, wav: Vec<u8>) -> LocalBoxFuture<'static, Result<(), ()>>;
-    fn stop_playback(&self) -> LocalBoxFuture<'static, ()>;
+    fn stop_playback(&self);
 }
 
 impl<P: Platform + Clone + 'static> VoiceApi for VoiceSettingsService<P> {
@@ -224,8 +224,8 @@ impl<P: Platform + Clone + 'static> VoiceApi for VoiceSettingsService<P> {
     fn play_recording(&self, wav: Vec<u8>) -> LocalBoxFuture<'static, Result<(), ()>> {
         VoiceSettingsService::play_recording(self, wav)
     }
-    fn stop_playback(&self) -> LocalBoxFuture<'static, ()> {
-        VoiceSettingsService::stop_playback(self)
+    fn stop_playback(&self) {
+        VoiceSettingsService::stop_playback(self);
     }
 }
 
@@ -247,6 +247,8 @@ struct Page {
     revision: Signal<u64>,
     /// `pendingCloud`: the cloud configuration dialog's provider and environment.
     pending_cloud: Signal<Option<(CloudSpeechProvider, EnvironmentId)>>,
+    /// `model`: the prepared environment reported a supported transcription model.
+    speech_model: Signal<bool>,
 }
 
 impl Page {
@@ -332,7 +334,9 @@ fn voice_settings_panel() -> impl IntoElement {
         api: stored(use_context::<Services>()),
         revision: signal(0),
         pending_cloud: signal(None),
+        speech_model: signal(false),
     };
+    context.set_search_fallbacks(move || search_fallbacks(page));
     if let Some(api) = page.api() {
         let mut changes = api.changes();
         watch(async move {
@@ -391,7 +395,9 @@ fn voice_settings_panel() -> impl IntoElement {
             .child(settings_section(
                 "voice-dictionary",
                 Text::from("Dictionary"),
-                view().child(dictionary_row(page)),
+                view()
+                    .child(dictionary_row(page))
+                    .child(project_dictionary_row(page)),
             ))
             .child(settings_section(
                 "speech-post-processing",
@@ -399,6 +405,30 @@ fn voice_settings_panel() -> impl IntoElement {
                 cleanup_rows(page),
             )),
     )
+}
+
+/// `searchTargetFallbacks` for the rows this page shows (Test model and Cleanup model are not
+/// offered by search here).
+fn search_fallbacks(page: Page) -> Vec<(&'static str, &'static str)> {
+    const DESTINATION: &str = "voice-transcription-destination";
+    let destination = page.destination();
+    let prepared = destination.cloud_provider.is_none() && destination.prepared;
+    let model = prepared && page.speech_model.get();
+    let cleanup = page.consent().cleanup.is_some();
+    let mut fallbacks = Vec::new();
+    if !model && destination.cloud_provider.is_none() {
+        fallbacks.push(("speech-language", DESTINATION));
+    }
+    if !prepared {
+        fallbacks.push(("speech-models", DESTINATION));
+    }
+    if !model {
+        fallbacks.push(("speech-hardware", DESTINATION));
+    }
+    if !cleanup {
+        fallbacks.push(("speech-correction-word", "speech-post-processing"));
+    }
+    fallbacks
 }
 
 fn shortcut_row(page: Page) -> impl IntoElement {
@@ -598,25 +628,90 @@ fn dictionary_row(page: Page) -> impl IntoElement {
     settings_row({
         let mut props = SettingsRowProps::searchable("speech-dictionary")
             .description(|| Text::from("Names and terms to spell your way, saved on this device."))
-            .children(move || dictionary_editor(page, "dictionary", words));
+            .children(move || {
+                dictionary_editor(
+                    "dictionary",
+                    words,
+                    move |words| page.update_client(json!({ "speechCustomWords": words })),
+                    || false,
+                )
+            });
         props.title = Text::from("Your dictionary");
         props
     })
 }
 
-fn save_words(page: Page, words: Vec<SpeechCustomWord>) {
-    page.update_client(json!({ "speechCustomWords": words }));
+/// `ProjectDictionaryRow`: the scope's dictionary on the environment
+/// (`speechProjectCustomWords`), shared by everyone who dictates there.
+fn project_dictionary_row(page: Page) -> impl IntoElement {
+    let context = page.context;
+    let words = move || -> Vec<SpeechCustomWord> {
+        serde_json::from_value(context.setting("speechProjectCustomWords")).unwrap_or_default()
+    };
+    region(
+        move || {
+            context.view().map(|view| {
+                (
+                    view.scope.is_project_scope(),
+                    super::shell::scope_label(&view.scope.label),
+                )
+            })
+        },
+        move |scope| {
+            let (project, label) = scope?;
+            let offline = move || {
+                context
+                    .view()
+                    .is_none_or(|view| view.selected.connected.is_empty())
+            };
+            let mut props = SettingsRowProps::searchable("speech-project-dictionary")
+                .server(&["speechProjectCustomWords"])
+                .description(move || {
+                    if project {
+                        Text::content(tr(
+                            "Used by everyone who dictates in {label}.",
+                            &[("label", t3_i18n::Value::Text(label.clone()))],
+                        ))
+                    } else {
+                        Text::from("Used by everyone who dictates on this environment.")
+                    }
+                })
+                .children(move || {
+                    dictionary_editor(
+                        if project {
+                            "project dictionary"
+                        } else {
+                            "shared dictionary"
+                        },
+                        words,
+                        move |words| context.update(json!({ "speechProjectCustomWords": words })),
+                        offline,
+                    )
+                });
+            props.title = Text::from(if project {
+                "Project dictionary"
+            } else {
+                "Shared dictionary"
+            });
+            Some(settings_row(props))
+        },
+    )
 }
 
+/// `DictionaryEditor`.
 fn dictionary_editor(
-    page: Page,
     label: &'static str,
     words: impl Fn() -> Vec<SpeechCustomWord> + Copy + 'static,
+    save_words: impl Fn(Vec<SpeechCustomWord>) + Copy + 'static,
+    disabled: impl Fn() -> bool + Copy + 'static,
 ) -> AnyElement {
     let draft = signal(String::new());
     let alias_for = signal(None::<String>);
     let alias = signal(String::new());
     let add_terms = move || {
+        if disabled() {
+            return;
+        }
         let current = words();
         if let Some(terms) = draft.with_untracked(|draft| parse_dictionary_terms(&current, draft)) {
             let mut next = current;
@@ -624,11 +719,14 @@ fn dictionary_editor(
                 term,
                 aliases: Vec::new(),
             }));
-            save_words(page, next);
+            save_words(next);
             draft.set(String::new());
         }
     };
     let add_alias = move || {
+        if disabled() {
+            return;
+        }
         let Some(term) = alias_for.get_untracked() else {
             return;
         };
@@ -645,7 +743,7 @@ fn dictionary_editor(
                     entry
                 })
                 .collect();
-            save_words(page, next);
+            save_words(next);
         }
         alias_for.set(None);
         alias.set(String::new());
@@ -663,6 +761,7 @@ fn dictionary_editor(
                         ))
                         .placeholder(t("Add words, separated by commas"))
                         .max_length(5_100)
+                        .disabled(disabled)
                         .value(move || draft.get())
                         .on_change(move |value: &str| draft.set(value.to_owned()))
                         .submit_behavior(SubmitBehavior::Submit)
@@ -678,7 +777,10 @@ fn dictionary_editor(
                     },
                     ButtonVariant::Outline,
                     ButtonSize::Default,
-                    move || draft.with(|draft| parse_dictionary_terms(&words(), draft).is_none()),
+                    move || {
+                        disabled()
+                            || draft.with(|draft| parse_dictionary_terms(&words(), draft).is_none())
+                    },
                     add_terms,
                 )),
         )
@@ -738,7 +840,7 @@ fn dictionary_editor(
                                     },
                                     ButtonVariant::GhostMuted,
                                     ButtonSize::Xs,
-                                    move || full,
+                                    move || disabled() || full,
                                     move || {
                                         alias.set(String::new());
                                         alias_for.set(Some(alias_term.clone()));
@@ -756,13 +858,13 @@ fn dictionary_editor(
                                 },
                                 ButtonVariant::GhostMuted,
                                 ButtonSize::IconXs,
-                                || false,
+                                disabled,
                                 move || {
                                     let next = words()
                                         .into_iter()
                                         .filter(|entry| entry.term != remove_term)
                                         .collect();
-                                    save_words(page, next);
+                                    save_words(next);
                                 },
                             )),
                     );

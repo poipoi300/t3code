@@ -1,6 +1,10 @@
 //! Ports of MicrophoneOrderList.tsx and MicrophoneTest.tsx.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    rc::Rc,
+};
 
 use futures::channel::oneshot;
 use nsh_core::prelude::*;
@@ -59,7 +63,31 @@ pub(super) fn microphone_row(page: Page) -> impl IntoElement {
     )
 }
 
-/// `MicrophoneOrderList`. Keyboard and pointer users both reorder with the step buttons.
+/// `PointerSensor`'s `activationConstraint: { distance: 4 }`.
+fn drag_started(delta: Point<Points>) -> bool {
+    delta.x.0.hypot(delta.y.0) > 4.0
+}
+
+/// `closestCenter` along the list (`restrictToVerticalAxis`): the row whose middle is nearest
+/// to the dragged row's middle, earlier rows first on a tie.
+fn closest_row(
+    frames: &BTreeMap<String, Bounds<Points>>,
+    keys: &[String],
+    center: f32,
+) -> Option<usize> {
+    keys.iter()
+        .enumerate()
+        .filter_map(|(index, key)| {
+            frames
+                .get(key)
+                .map(|frame| (index, (frame.center().y.0 - center).abs()))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+        .map(|(index, _)| index)
+}
+
+/// `MicrophoneOrderList`. Keyboard users reorder with the step buttons; on wide rows a grip
+/// also drags a microphone to another place, as the web's sortable list does.
 fn order_list(
     page: Page,
     order: Vec<VoiceMicrophoneEntry>,
@@ -69,6 +97,14 @@ fn order_list(
     // Device ids stay hidden until microphone permission, so connection is unknown before it.
     let devices_known = devices.iter().any(|device| !device.device_id.is_empty());
     let count = order.len();
+    let keys: Rc<Vec<String>> = Rc::new(order.iter().map(microphone_entry_key).collect());
+    let frames = stored(BTreeMap::<String, Bounds<Points>>::new());
+    let context = page.context;
+    // The grip shows where the row has room for it (`@min-[32rem]/settings-row:flex`).
+    let wide = move || {
+        context.content_width.get() >= 512.0
+            || context.content_width.get() == 0.0 && window().width.0 >= 640.0
+    };
     let mut list = view()
         .role(AccessibilityRole::List)
         .label(t("Microphones, preferred first"))
@@ -101,7 +137,51 @@ fn order_list(
                 });
             }
         };
-        let (up, down, forget) = (key.clone(), key.clone(), key.clone());
+        let (up, down, forget, dragged) = (key.clone(), key.clone(), key.clone(), key.clone());
+        let offset = signal(0.0_f32);
+        let active = signal(false);
+        let row_key = key.clone();
+        let keys = keys.clone();
+        let grip_id = format!("microphone-grip-{key}");
+        let grip = move || {
+            let (dragged, keys) = (dragged.clone(), keys.clone());
+            view()
+            .test_id(&grip_id)
+            .accessible(false)
+            .app_class(tw(
+                "flex size-6 shrink-0 cursor-grab items-center justify-center rounded text-muted-foreground/70 hover:text-foreground",
+            ))
+            .claim_touches(TouchClaim::on_move().ask(move |request: &ClaimRequest| {
+                if drag_started(request.event.gesture.delta) {
+                    request.claim();
+                }
+            }))
+            .keep_touches(true)
+            .on_responder_grant(move |_: &ResponderEvent| active.set(true))
+            .on_responder_move(move |event: &ResponderEvent| offset.set(event.gesture.delta.y.0))
+            .on_responder_release(move |event: &ResponderEvent| {
+                let delta = event.gesture.delta.y.0;
+                offset.set(0.0);
+                active.set(false);
+                let target = frames.with(|frames| {
+                    let center = frames.get(&dragged)?.center().y.0 + delta;
+                    closest_row(frames, &keys, center)
+                });
+                let from = keys.iter().position(|key| *key == dragged);
+                if let (Some(from), Some(to)) = (from, target)
+                    && from != to
+                {
+                    move_by(dragged.clone(), to as isize - from as isize);
+                }
+            })
+            .on_responder_terminate(move |_: &ResponderEvent| {
+                offset.set(0.0);
+                active.set(false);
+            })
+            .child(crate::ui::icon::icon(Icon::GripVertical, 14.0, move || {
+                crate::theme::palette().muted_foreground
+            }))
+        };
         let status = if key == in_use {
             Some(text(t("In use")).app_class(tw(
                 "rounded-sm bg-success/12 px-1 text-2xs text-success-foreground",
@@ -113,9 +193,18 @@ fn order_list(
         };
         list = list.child(
             view()
-                .app_class(tw(
-                    "flex flex-row items-center gap-x-2 py-1.5 ps-3 pe-1.5 border-b border-border/60",
-                ))
+                .on_layout(move |bounds: &Bounds<Points>| {
+                    let _ = frames.try_with(|frames| frames.insert(row_key.clone(), *bounds));
+                })
+                .translate_y(move || px(offset.get()))
+                .z_index(move || if active.get() { 10 } else { 0 })
+                .app_class(move || {
+                    Some(tw(if active.get() {
+                        "flex flex-row items-center gap-x-2 py-1.5 ps-3 pe-1.5 border-b border-border/60 rounded-lg bg-background shadow-md"
+                    } else {
+                        "flex flex-row items-center gap-x-2 py-1.5 ps-3 pe-1.5 border-b border-border/60"
+                    }))
+                })
                 .child(
                     text(format!("{}", index + 1))
                         .app_class(tw("w-4 text-xs text-muted-foreground")),
@@ -123,6 +212,7 @@ fn order_list(
                 .child(text(name.clone()).app_class(tw("min-w-0 text-sm leading-5")))
                 .child(status)
                 .child(view().flex_1())
+                .child(when(wide, grip))
                 .child(button(
                     ButtonContent::Icon {
                         icon: Icon::ArrowUp,
@@ -199,6 +289,10 @@ pub(super) fn microphone_test(page: Page) -> impl IntoElement {
     let elapsed = signal(0_u64);
     let recording = signal(None::<(Rc<Vec<u8>>, f64)>);
     let playing = signal(false);
+    // Whether this test's recording is playing, readable while the row is torn down (its
+    // signals are gone by then).
+    let audible_on_unmount = Rc::new(Cell::new(false));
+    let audible = stored(audible_on_unmount.clone());
     let playback_failed = signal(false);
     // The stop handle of the capture in progress; dropping it with the test cancels it.
     let stop = stored(Rc::new(RefCell::new(None::<oneshot::Sender<()>>)));
@@ -210,10 +304,10 @@ pub(super) fn microphone_test(page: Page) -> impl IntoElement {
         attempt.with(|attempt| *attempt.borrow_mut() += 1);
     };
     let discard = move || {
-        if playing.get_untracked()
+        if audible.with(|audible| audible.replace(false))
             && let Some(api) = page.api()
         {
-            page.context.spawn(api.stop_playback());
+            api.stop_playback();
         }
         playing.set(false);
         recording.set(None);
@@ -232,7 +326,8 @@ pub(super) fn microphone_test(page: Page) -> impl IntoElement {
         let (send, receive) = oneshot::channel();
         stop.with(|stop| *stop.borrow_mut() = Some(send));
         let current = attempt.with(|attempt| *attempt.borrow());
-        let is_current = move || attempt.with(|attempt| *attempt.borrow()) == current;
+        // A late answer may arrive after this row went away: it is then not current.
+        let is_current = move || attempt.try_with(|attempt| *attempt.borrow()) == Some(current);
         let mut started = false;
         let on_level = Box::new(move |next: f32, seconds: f64| {
             if !is_current() {
@@ -254,7 +349,7 @@ pub(super) fn microphone_test(page: Page) -> impl IntoElement {
             if !is_current() {
                 return;
             }
-            stop.with(|stop| stop.borrow_mut().take());
+            let _ = stop.try_with(|stop| stop.borrow_mut().take());
             let _ = level.try_set(0.0);
             match result {
                 Ok(result) => {
@@ -281,9 +376,16 @@ pub(super) fn microphone_test(page: Page) -> impl IntoElement {
         discard();
         error.set(None);
     };
-    // The capture is released when the row unmounts.
+    // Unmounting (leaving the page, another preferred microphone) releases the capture, or
+    // abandons it while it opens, and stops a playback this test started.
+    let api = page.api();
     cleanup(move || {
         let _ = stop.try_with(|stop| stop.borrow_mut().take());
+        if audible_on_unmount.get()
+            && let Some(api) = &api
+        {
+            api.stop_playback();
+        }
     });
 
     let control = move || {
@@ -347,7 +449,8 @@ pub(super) fn microphone_test(page: Page) -> impl IntoElement {
                             .into_element(),
                         Phase::Recording => recording_panel(level, elapsed).into_element(),
                         Phase::Ready if has_recording => {
-                            playback(page, recording, playing, playback_failed).into_element()
+                            playback(page, recording, playing, audible, playback_failed)
+                                .into_element()
                         }
                         _ => return None,
                     }
@@ -434,11 +537,13 @@ fn recording_panel(level: Signal<f32>, elapsed: Signal<u64>) -> impl IntoElement
         )
 }
 
-/// `MicrophonePlayback`, without a scrubber: hosts play a clip from its start.
+/// `MicrophonePlayback`, without a scrubber or position: hosts play a clip from its start and
+/// report no position, so the recording's length shows instead of a clock that never moves.
 fn playback(
     page: Page,
     recording: Signal<Option<(Rc<Vec<u8>>, f64)>>,
     playing: Signal<bool>,
+    audible: Stored<Rc<Cell<bool>>>,
     failed: Signal<bool>,
 ) -> impl IntoElement {
     let duration = recording.with_untracked(|recording| recording.as_ref().map_or(0.0, |r| r.1));
@@ -446,7 +551,8 @@ fn playback(
         let Some(api) = page.api() else { return };
         if playing.get_untracked() {
             playing.set(false);
-            page.context.spawn(api.stop_playback());
+            audible.with(|audible| audible.set(false));
+            api.stop_playback();
             return;
         }
         let Some((wav, _)) = recording.get_untracked() else {
@@ -454,9 +560,12 @@ fn playback(
         };
         failed.set(false);
         playing.set(true);
+        audible.with(|audible| audible.set(true));
         let play = api.play_recording(wav.as_ref().clone());
+        let ended = audible.with(|audible| audible.clone());
         page.context.spawn(async move {
             let result = play.await;
+            ended.set(false);
             let _ = playing.try_set(false);
             if result.is_err() {
                 let _ = failed.try_set(true);
@@ -494,7 +603,8 @@ fn playback(
         ))
         .child(view().flex_1())
         .child(
-            text(format!("{} / {}", clock(0.0), clock(duration)))
+            text(clock(duration))
+                .label(format!("{}: {}", t("Recording length"), clock(duration)))
                 .app_class(tw("shrink-0 text-xs text-muted-foreground")),
         )
 }

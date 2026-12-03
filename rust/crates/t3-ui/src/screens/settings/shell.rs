@@ -120,7 +120,7 @@ pub(super) fn settings_description(lines: &[SettingsText]) -> Option<Text> {
     (!description.is_empty()).then(|| Text::content(description))
 }
 
-fn scope_label(label: &ScopeLabel) -> String {
+pub(super) fn scope_label(label: &ScopeLabel) -> String {
     match label {
         ScopeLabel::Key(key) => Text::client_key(*key).resolve().to_string(),
         ScopeLabel::Content(text) => text.clone(),
@@ -242,6 +242,9 @@ pub struct SettingsContext {
     pub restore_signal: Signal<u64>,
     /// The settings screen's owner: writes started by a control outlive it (rule 7).
     tasks: crate::runtime::tasks::TaskOwner,
+    /// `searchTargetFallbacks`: the row a search jump focuses instead of one the page hides,
+    /// with the registration that set them.
+    search_fallbacks: Signal<(u64, Vec<(&'static str, &'static str)>)>,
 }
 
 /// A region rebuilt only when `input` changes (or the UI language does), its content built
@@ -327,6 +330,7 @@ impl SettingsContext {
             view,
             client,
             tasks: crate::runtime::tasks::TaskOwner::here(),
+            search_fallbacks: signal((0, Vec::new())),
             content_width: signal(0.0),
             restore_signal: signal(0),
         }
@@ -513,8 +517,50 @@ impl SettingsContext {
     }
 
     /// The anchor a search jump asked for (`location.hash`).
-    pub fn target_id(self) -> String {
+    fn requested_target_id(self) -> String {
         self.location.hash()
+    }
+
+    /// The anchor to reveal: the one asked for, or the page's fallback while it hides that row.
+    pub fn target_id(self) -> String {
+        let requested = self.requested_target_id();
+        self.search_fallbacks
+            .with(|(_, fallbacks)| {
+                fallbacks
+                    .iter()
+                    .find(|(hidden, _)| *hidden == requested)
+                    .map(|(_, fallback)| (*fallback).to_owned())
+            })
+            .unwrap_or(requested)
+    }
+
+    /// `SettingsPageContainer`'s `searchTargetFallbacks`, kept current while the page shows.
+    pub fn set_search_fallbacks(
+        self,
+        fallbacks: impl Fn() -> Vec<(&'static str, &'static str)> + 'static,
+    ) {
+        thread_local! {
+            static REGISTRATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+        let registration = REGISTRATIONS.with(|next| {
+            next.set(next.get() + 1);
+            next.get()
+        });
+        effect(move || {
+            let next = (registration, fallbacks());
+            if self
+                .search_fallbacks
+                .with_untracked(|current| *current != next)
+            {
+                self.search_fallbacks.set(next);
+            }
+        });
+        // A remounted page may register before the old one goes: clear only our own.
+        cleanup(move || {
+            if self.search_fallbacks.try_get().map(|(owner, _)| owner) == Some(registration) {
+                let _ = self.search_fallbacks.try_set((0, Vec::new()));
+            }
+        });
     }
 
     /// `clearTargetHash`.
@@ -914,7 +960,7 @@ fn settings_scope_boundary(context: SettingsContext) -> impl IntoElement {
         }
     });
     let notice = computed(move || {
-        let target = context.target_id();
+        let target = context.requested_target_id();
         context.view().and_then(|view| {
             t3_client::services::settings::search::search_target_notice(&view, &target)
         })

@@ -124,6 +124,16 @@ impl Catalog {
         }
     }
     fn run(self, label: &'static str, change: SpeechModelChange, download: Option<String>) {
+        self.run_then(label, change, download, || {});
+    }
+    /// `run`, with `saved` once the environment applied the change.
+    fn run_then(
+        self,
+        label: &'static str,
+        change: SpeechModelChange,
+        download: Option<String>,
+        saved: impl FnOnce() + 'static,
+    ) {
         if !self.can_manage {
             return;
         }
@@ -138,8 +148,9 @@ impl Catalog {
         }
         let work = api.change_model(&binding, change);
         self.page.context.spawn(async move {
-            if let Err(error) = work.await {
-                report_write_error(label, &error);
+            match work.await {
+                Ok(()) => saved(),
+                Err(error) => report_write_error(label, &error),
             }
             if download.is_some() {
                 let _ = self.requested_download.try_set(None);
@@ -187,10 +198,12 @@ fn rows(page: Page, cloud: bool, environment: Option<VoiceEnvironment>) -> impl 
             revision: stored(Rc::new(Cell::new(0))),
         };
         page.context.spawn(catalog.refresh(true));
-        // Polls progress while a download runs, once a second.
+        // Polls progress while a download runs, once a second. The memo changes only when a
+        // download starts or ends: progress updates must not restart the wait.
+        let downloading = computed(move || catalog.downloading());
         let polling = stored(Rc::new(Cell::new(0_u64)));
         effect(move || {
-            let downloading = catalog.downloading();
+            let downloading = downloading.get();
             let generation = polling.with(|p| {
                 p.set(p.get() + 1);
                 p.get()
@@ -208,6 +221,16 @@ fn rows(page: Page, cloud: bool, environment: Option<VoiceEnvironment>) -> impl 
         catalog
     });
     let model = move || catalog.and_then(|catalog| catalog.supported());
+    // The page's `model`, for its search fallbacks.
+    effect(move || {
+        let supported = model().is_some();
+        if page.speech_model.get_untracked() != supported {
+            page.speech_model.set(supported);
+        }
+    });
+    cleanup(move || {
+        let _ = page.speech_model.try_set(false);
+    });
     view()
         .child(region(
             move || (cloud, model()),
@@ -763,9 +786,14 @@ fn model_card(
         model.state,
         EnvironmentSpeechModelState::Downloading | EnvironmentSpeechModelState::Verifying
     );
-    let progress = model.downloaded.as_ref().map_or(0.0, |downloaded| {
-        downloaded.value() / model.size.value() * 100.0
-    });
+    // A size the environment has not learned yet shows no progress rather than dividing by it.
+    let progress = model
+        .downloaded
+        .as_ref()
+        .filter(|_| model.size.value() > 0.0)
+        .map_or(0.0, |downloaded| {
+            (downloaded.value() / model.size.value() * 100.0).clamp(0.0, 100.0)
+        });
     let badge = |label: &str| {
         text(t(label)).app_class(tw("rounded-md border border-border px-1.5 text-2xs"))
     };
@@ -990,12 +1018,15 @@ fn link_form(catalog: Catalog, path: Signal<String>) -> impl IntoElement {
         if value.trim().is_empty() || untracked(|| catalog.controls_disabled()) {
             return;
         }
-        catalog.run(
+        // Cleared once linked, as the web does, so a failed path can be fixed and retried.
+        catalog.run_then(
             "Could not use a model from that path",
             SpeechModelChange::Link(value),
             None,
+            move || {
+                let _ = path.try_set(String::new());
+            },
         );
-        path.set(String::new());
     };
     view()
         .app_class(tw("mb-2 flex flex-row flex-wrap items-center gap-2"))
