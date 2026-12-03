@@ -2,7 +2,14 @@
 //! splits it into code, tests, mocks, generated files and docs. In lists the split is read on
 //! the first pointer or focus intent, so rows nobody hovers cost the host nothing; a view of one
 //! pull request reads it eagerly so it is ready before the hover.
-use std::rc::Rc;
+//!
+//! The web's query cache keeps one read per pull request for the whole screen; here a
+//! [`BreakdownCache`] made above the list's rebuilds does that job.
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, VecDeque},
+    rc::Rc,
+};
 
 use futures::future::LocalBoxFuture;
 use nsh_core::prelude::*;
@@ -14,7 +21,7 @@ use t3_contracts::pull_request::{
 
 use crate::{
     i18n::t,
-    runtime::tasks::watch,
+    runtime::tasks::TaskOwner,
     theme::tw,
     ui::tooltip::{TooltipOptions, tooltip, tooltip_create_handle},
 };
@@ -29,6 +36,9 @@ pub type BreakdownRead = Rc<
 
 const KIND_LABELS: [&str; 5] = ["Code", "Tests", "Mocks", "Generated", "Docs"];
 
+/// Reads on the wire at once; further hovers wait their turn, oldest first.
+const MAX_IN_FLIGHT: usize = 4;
+
 /// `formatDiffCount`: `Intl.NumberFormat` in the locale.
 fn count(value: u64) -> String {
     crate::i18n::formats().decimal(value as f64)
@@ -36,50 +46,157 @@ fn count(value: u64) -> String {
 
 #[derive(Clone, PartialEq)]
 enum Breakdown {
+    /// Not read yet, or waiting for its read.
     Pending,
     Ready(Option<PullRequestChangeBreakdownCounts>),
     Failed,
 }
 
-/// One pull request's split, read at most once while this element lives.
-#[derive(Clone, Copy)]
-pub(super) struct BreakdownState {
-    requested: Signal<bool>,
-    result: Signal<Breakdown>,
+/// The environment and pull request a split belongs to.
+type Key = (String, String);
+
+fn key(environment: &EnvironmentId, reference: &PullRequestRef) -> Key {
+    (
+        environment.0.clone(),
+        serde_json::to_string(reference).unwrap_or_default(),
+    )
 }
 
-impl BreakdownState {
-    pub(super) fn new(
-        read: BreakdownRead,
+struct Read {
+    key: Key,
+    environment: EnvironmentId,
+    reference: PullRequestRef,
+}
+
+struct Reads {
+    read: BreakdownRead,
+    owner: TaskOwner,
+    waiting: RefCell<VecDeque<Read>>,
+    in_flight: Cell<usize>,
+    /// Bumped by [`BreakdownCache::clear`]; a reply from an earlier one is dropped.
+    generation: Cell<u64>,
+}
+
+/// One screen's splits, each read at most once (until [`Self::clear`]) however often its rows
+/// are rebuilt. Make it outside the `dynamic` that builds the rows: it owns the reads.
+#[derive(Clone)]
+pub(super) struct BreakdownCache {
+    results: Signal<BTreeMap<Key, Breakdown>>,
+    reads: Rc<Reads>,
+}
+
+impl BreakdownCache {
+    pub(super) fn new(read: BreakdownRead) -> Self {
+        Self {
+            results: signal(BTreeMap::new()),
+            reads: Rc::new(Reads {
+                read,
+                owner: TaskOwner::here(),
+                waiting: RefCell::new(VecDeque::new()),
+                in_flight: Cell::new(0),
+                generation: Cell::new(0),
+            }),
+        }
+    }
+
+    /// The row for one pull request; `eager` reads it now instead of on the first intent.
+    pub(super) fn state(
+        &self,
         environment: EnvironmentId,
         reference: PullRequestRef,
         eager: bool,
-    ) -> Self {
-        let state = Self {
-            requested: signal(eager),
-            result: signal(Breakdown::Pending),
+    ) -> BreakdownState {
+        let state = BreakdownState {
+            cache: self.clone(),
+            read: Rc::new(Read {
+                key: key(&environment, &reference),
+                environment,
+                reference,
+            }),
         };
-        // `requested` turns true once and never back, so this reads at most once.
-        effect(move || {
-            if !state.requested.get() {
-                return;
-            }
-            let request = read(environment.clone(), reference.clone());
-            watch(async move {
-                let next = match request.await {
-                    Ok(breakdown) => Breakdown::Ready(breakdown),
-                    Err(()) => Breakdown::Failed,
-                };
-                let _ = state.result.try_set(next);
-            });
-        });
+        if eager {
+            // After the build, not inside it.
+            let eager = state.clone();
+            effect(move || untracked(|| eager.request()));
+        }
         state
     }
 
-    fn request(self) {
-        if !self.requested.get_untracked() {
-            self.requested.set(true);
+    /// Drops every split and waiting read, as the web's `refreshTrigger` on a list refresh.
+    pub(super) fn clear(&self) {
+        let reads = &self.reads;
+        reads.generation.set(reads.generation.get() + 1);
+        reads.waiting.borrow_mut().clear();
+        let _ = self.results.try_set(BTreeMap::new());
+    }
+
+    fn request(&self, read: &Read) {
+        let known = self
+            .results
+            .with_untracked(|results| results.contains_key(&read.key));
+        if known {
+            return;
         }
+        self.results.update(|results| {
+            results.insert(read.key.clone(), Breakdown::Pending);
+        });
+        self.reads.waiting.borrow_mut().push_back(Read {
+            key: read.key.clone(),
+            environment: read.environment.clone(),
+            reference: read.reference.clone(),
+        });
+        self.pump();
+    }
+
+    /// Starts waiting reads while fewer than [`MAX_IN_FLIGHT`] are on the wire.
+    fn pump(&self) {
+        let reads = &self.reads;
+        while reads.in_flight.get() < MAX_IN_FLIGHT {
+            let Some(next) = reads.waiting.borrow_mut().pop_front() else {
+                return;
+            };
+            reads.in_flight.set(reads.in_flight.get() + 1);
+            let generation = reads.generation.get();
+            let request = (reads.read)(next.environment, next.reference);
+            let cache = self.clone();
+            reads.owner.spawn(async move {
+                let result = match request.await {
+                    Ok(breakdown) => Breakdown::Ready(breakdown),
+                    Err(()) => Breakdown::Failed,
+                };
+                let reads = &cache.reads;
+                reads.in_flight.set(reads.in_flight.get() - 1);
+                if reads.generation.get() == generation {
+                    // The signal lives as long as this task: both belong to the cache's owner.
+                    cache.results.update(|results| {
+                        results.insert(next.key, result);
+                    });
+                }
+                cache.pump();
+            });
+        }
+    }
+}
+
+/// One pull request's split in a [`BreakdownCache`].
+#[derive(Clone)]
+pub(super) struct BreakdownState {
+    cache: BreakdownCache,
+    read: Rc<Read>,
+}
+
+impl BreakdownState {
+    fn request(&self) {
+        self.cache.request(&self.read);
+    }
+
+    fn result(&self) -> Breakdown {
+        self.cache.results.with(|results| {
+            results
+                .get(&self.read.key)
+                .cloned()
+                .unwrap_or(Breakdown::Pending)
+        })
     }
 }
 
@@ -139,19 +256,21 @@ pub(super) fn change_breakdown_stat(
     };
     let handle = tooltip_create_handle();
     // Nothing to show once the host answered without a split.
+    let disabled = state.clone();
     effect(move || {
         handle.set_disabled(matches!(
-            state.result.get(),
+            disabled.result(),
             Breakdown::Ready(None) | Breakdown::Failed
         ))
     });
+    let shown = state.clone();
     let popup = tooltip(
         handle,
         TooltipOptions {
             side: Placement::Bottom,
             ..Default::default()
         },
-        dynamic(move || match state.result.get() {
+        dynamic(move || match shown.result() {
             Breakdown::Ready(Some(breakdown)) => grid(&breakdown, &total),
             Breakdown::Pending => text(t("Loading breakdown")).into_element(),
             _ => view().into_element(),
@@ -169,14 +288,16 @@ pub(super) fn change_breakdown_stat(
     // TooltipTrigger with the web's `onPointerEnter`/`onFocus` intents; a press (a phone's only
     // intent) reads the split too and shows it.
     let trigger = element_ref();
-    trigger.on_focus_in(move || state.request());
+    let focused = state.clone();
+    trigger.on_focus_in(move || focused.request());
+    let hovered = state.clone();
     let label = format!("+{} -{}", count(additions), count(deletions));
     Some(
         view()
             .element_ref(&trigger)
             .app_class(tw("w-fit"))
             .tooltip(popup)
-            .on_mouse_enter(move |_: &MouseEvent| state.request())
+            .on_mouse_enter(move |_: &MouseEvent| hovered.request())
             .child(
                 nsh_base::button()
                     .accessibility_label(label)

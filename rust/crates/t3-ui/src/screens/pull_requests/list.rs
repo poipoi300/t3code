@@ -569,6 +569,17 @@ pub fn screen() -> AnyElement {
         owner: crate::runtime::tasks::TaskOwner::here(),
     });
     let reload = move || refresh.update(|r| *r += 1);
+    // Above the rows' rebuilds, so a re-sort, filter or page keeps the splits already read; a
+    // refresh drops them, as the web's `refreshTrigger`.
+    let breakdowns = service
+        .as_ref()
+        .map(|client| super::breakdown::BreakdownCache::new(client.breakdown.clone()));
+    if let Some(cache) = breakdowns.clone() {
+        effect(move || {
+            refresh.get();
+            untracked(|| cache.clear());
+        });
+    }
     let service = stored(service);
     effect(move || {
         let targets = scope.get().unwrap_or_default();
@@ -1196,7 +1207,7 @@ pub fn screen() -> AnyElement {
         .child(filters_menu)
         .child(action("Refresh pull requests", Icon::RefreshCw, reload));
     let content = dynamic(move || {
-        let Some(client) = service.get() else {
+        let (Some(client), Some(breakdowns)) = (service.get(), breakdowns.clone()) else {
             return view()
                 .child(text(t("Pull requests unavailable")))
                 .child(text(t(
@@ -1221,7 +1232,7 @@ pub fn screen() -> AnyElement {
                         refresh,
                         more,
                         stack: client.stack.clone(),
-                        breakdown: client.breakdown.clone(),
+                        breakdown: breakdowns.clone(),
                     },
                 )
             })
@@ -1298,7 +1309,7 @@ struct ListActions {
     refresh: Signal<u64>,
     more: Signal<u64>,
     stack: super::stack::StackRead,
-    breakdown: super::breakdown::BreakdownRead,
+    breakdown: super::breakdown::BreakdownCache,
 }
 
 fn list_body(
@@ -1468,8 +1479,7 @@ fn list_body(
             });
             // `PullRequestChangeBreakdownStat` in the row's status, read on first hover or focus.
             let breakdown = super::breakdown::change_breakdown_stat(
-                super::breakdown::BreakdownState::new(
-                    actions.breakdown.clone(),
+                actions.breakdown.state(
                     row.environment.clone(),
                     PullRequestRef {
                         project_id: proj_id.clone(),

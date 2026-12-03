@@ -10,7 +10,7 @@ use nsh_core::prelude::*;
 use nsh_engine::Root;
 use nsh_testing::Headless;
 use serde_json::{Value, json};
-use std::{rc::Rc, time::Duration};
+use std::{cell::RefCell, collections::VecDeque, rc::Rc, time::Duration};
 use t3_client::{
     ClientStore,
     composition::{ClientRuntime, Spawner},
@@ -25,6 +25,9 @@ use t3_ui::{
 const BREAKDOWN: &str = "pullRequests.changeBreakdown";
 const ACCESS: &str = "sourceControl.appAccess";
 
+/// Breakdown replies a fixture holds until f10.
+type Held = Rc<RefCell<VecDeque<futures::channel::oneshot::Sender<Result<Value, Value>>>>>;
+
 fn breakdown() -> Value {
     json!({
         "code": {"additions": 1200, "deletions": 0},
@@ -36,6 +39,22 @@ fn breakdown() -> Value {
 }
 
 fn fixture(server: FakeEnvironment, spawner: Spawner, client_label: &'static str) -> AnyElement {
+    // Held breakdown replies; f10 answers the oldest.
+    let held: Held = Rc::default();
+    fixture_with(server, spawner, client_label, held)
+}
+
+fn fixture_with(
+    server: FakeEnvironment,
+    spawner: Spawner,
+    client_label: &'static str,
+    held: Held,
+) -> AnyElement {
+    on_key("f10", move |_| {
+        if let Some(reply) = held.borrow_mut().pop_front() {
+            let _ = reply.send(Ok(breakdown()));
+        }
+    });
     let store = ClientStore::default();
     let platform = server.platform();
     let host = platform.fake.clone();
@@ -91,15 +110,38 @@ fn ListFixture() -> impl IntoElement {
     let server = FakeEnvironment::new("forge", spawner.clone());
     server.set_permissions(&["orchestration:read"]);
     server.register(BREAKDOWN, CallKind::Unary);
-    server.reply(
-        "pullRequests.list",
-        Ok(answer(vec![
-            entry(14, "Sized change", "open", 1234),
-            entry(15, "Empty change", "open", 0),
-        ])),
-    );
-    server.reply(BREAKDOWN, Ok(breakdown()));
+    // A second answer for a refresh.
+    for _ in 0..2 {
+        server.reply(
+            "pullRequests.list",
+            Ok(answer(vec![
+                entry(14, "Sized change", "open", 1234),
+                entry(15, "Empty change", "open", 0),
+                entry(16, "Larger change", "open", 5000),
+            ])),
+        );
+        server.reply(BREAKDOWN, Ok(breakdown()));
+    }
     fixture(server, spawner, "List fixture")
+}
+
+/// Six sized rows whose breakdown replies wait for f10.
+#[component]
+fn BurstFixture() -> impl IntoElement {
+    let spawner = spawner_here();
+    let server = FakeEnvironment::new("forge", spawner.clone());
+    server.set_permissions(&["orchestration:read"]);
+    server.register(BREAKDOWN, CallKind::Unary);
+    let rows = (1..=6)
+        .map(|number| entry(number, &format!("Change {number}"), "open", 100 + number))
+        .collect::<Vec<_>>();
+    for _ in 0..2 {
+        server.reply("pullRequests.list", Ok(answer(rows.clone())));
+    }
+    let held = Rc::new(RefCell::new(
+        (0..8).map(|_| server.defer_reply(BREAKDOWN)).collect(),
+    ));
+    fixture_with(server, spawner, "Burst fixture", held)
 }
 
 #[component]
@@ -206,6 +248,99 @@ fn phone_list_reads_the_breakdown_when_the_stat_is_pressed() {
         .expect("the split shows");
     app.press("role:button[+1,234 -0]").expect("press again");
     assert_eq!(observed(&mut app)["breakdown"], json!([reference()]));
+}
+
+fn numbers(app: &mut Headless) -> Vec<u64> {
+    observed(app)["breakdown"]
+        .as_array()
+        .expect("breakdown calls")
+        .iter()
+        .map(|call| call["number"].as_u64().expect("number"))
+        .collect()
+}
+
+/// The list's breakdowns outlive a rebuild: after a re-sort the row's split is still there,
+/// and hovering it again reads nothing.
+#[test]
+fn a_re_sorted_list_keeps_the_breakdown_it_read() {
+    let mut app = app_at(DESKTOP, Root::of::<ListFixture>());
+    app.wait_for("role:button[+1,234 -0]")
+        .expect("the row's stat");
+    app.hover("role:button[+1,234 -0]").expect("hover the stat");
+    app.wait_for_within("Tests", Duration::from_secs(5))
+        .expect("the split");
+    app.press("role:button[Sort pull requests]")
+        .expect("sort menu");
+    app.press("Largest shown").expect("size sort");
+    app.settle();
+    app.hover("role:button[+1,234 -0]")
+        .expect("hover the re-sorted row");
+    app.wait_for_within("Tests", Duration::from_secs(5))
+        .expect("the split, already read");
+    assert_eq!(numbers(&mut app), [14]);
+}
+
+/// Refresh drops the read splits, as the web's `refreshTrigger`, and the next hover reads again.
+#[test]
+fn refreshing_the_list_reads_the_breakdown_again() {
+    let mut app = app_at(DESKTOP, Root::of::<ListFixture>());
+    app.wait_for("role:button[+1,234 -0]")
+        .expect("the row's stat");
+    app.hover("role:button[+1,234 -0]").expect("hover the stat");
+    app.wait_for_within("Tests", Duration::from_secs(5))
+        .expect("the split");
+    app.press("role:button[Refresh pull requests]")
+        .expect("refresh");
+    app.settle();
+    app.hover("role:button[+1,234 -0]")
+        .expect("hover after the refresh");
+    app.wait_for_within("Tests", Duration::from_secs(5))
+        .expect("the split, read again");
+    assert_eq!(numbers(&mut app), [14, 14]);
+}
+
+/// Hovering down a long list keeps at most four reads on the wire, one per pull request; the
+/// rest wait their turn.
+#[test]
+fn hovering_many_rows_keeps_few_breakdown_reads_in_flight() {
+    let mut app = app_at(DESKTOP, Root::of::<BurstFixture>());
+    app.wait_for("role:button[+106 -0]").expect("the rows");
+    for number in 1..=6 {
+        app.hover(&format!("role:button[+{} -0]", 100 + number))
+            .expect("hover a stat");
+    }
+    app.hover("role:button[+101 -0]")
+        .expect("hover the first again");
+    assert_eq!(numbers(&mut app), [1, 2, 3, 4]);
+    app.press_key("f10").expect("answer the first");
+    assert_eq!(numbers(&mut app), [1, 2, 3, 4, 5]);
+    for _ in 0..4 {
+        app.press_key("f10").expect("answer another");
+    }
+    assert_eq!(numbers(&mut app), [1, 2, 3, 4, 5, 6]);
+}
+
+/// A reply to a read from before a refresh never lands: the row waits for its new read.
+#[test]
+fn a_reply_from_before_a_refresh_is_dropped() {
+    let mut app = app_at(DESKTOP, Root::of::<BurstFixture>());
+    app.wait_for("role:button[+101 -0]").expect("the rows");
+    app.hover("role:button[+101 -0]").expect("hover the stat");
+    app.press("role:button[Refresh pull requests]")
+        .expect("refresh");
+    app.settle();
+    app.hover("role:button[+101 -0]")
+        .expect("hover after the refresh");
+    app.wait_for_within("Loading breakdown", Duration::from_secs(5))
+        .expect("the new read is pending");
+    app.press_key("f10").expect("answer the old read");
+    app.settle();
+    assert!(app.screen().shows("Loading breakdown"));
+    assert!(!app.screen().shows("Total"), "the old reply landed");
+    app.press_key("f10").expect("answer the new read");
+    app.wait_for_within("Total", Duration::from_secs(5))
+        .expect("the new reply");
+    assert_eq!(numbers(&mut app), [1, 1]);
 }
 
 fn open_detail(window: (f32, f32)) -> Headless {

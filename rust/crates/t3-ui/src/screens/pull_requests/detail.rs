@@ -255,6 +255,7 @@ fn load(
     let links_env = env.clone();
     let links_ref = reference.clone();
     let breakdown_ref = reference.clone();
+    let breakdowns = super::breakdown::BreakdownCache::new(reads.breakdown.clone());
     let runtime = crate::runtime::rt();
     let config = runtime.store.environment_config(env.clone());
     let shell = runtime.store.shell(env.clone());
@@ -413,8 +414,7 @@ fn load(
                                 remembered_touched,
                                 save_merge_method: reads.save_merge_method.clone(),
                                 on_select_layer: on_select_layer.clone(),
-                                breakdown: super::breakdown::BreakdownState::new(
-                                    reads.breakdown.clone(),
+                                breakdown: breakdowns.state(
                                     review_env.clone(),
                                     breakdown_ref.clone(),
                                     true,
@@ -536,6 +536,7 @@ fn detail_tabs(
     }));
     let host_label = super::host_display_label(&initial_pr.provider.0);
     let header_session = session.clone();
+    let header_breakdown = options.breakdown.clone();
     let header_view = dynamic(move || {
         let Some(pr) = pr_detail.get() else {
             return view().into_element();
@@ -548,7 +549,7 @@ fn detail_tabs(
             owner,
         );
         let stat = super::breakdown::change_breakdown_stat(
-            options.breakdown,
+            header_breakdown.clone(),
             pr.additions,
             pr.deletions,
             "shrink-0 font-mono text-xs",

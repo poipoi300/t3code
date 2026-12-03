@@ -647,6 +647,8 @@ fn pickers_flow(window: (f32, f32)) {
         .expect("reviewer requested toast");
     app.wait_for("Carol (@carol)")
         .expect("reviewer chip updated on summary while popover stays open");
+    app.wait_for("label:Already asked")
+        .expect("the asked candidate is marked");
     app.press("role:button[carol]")
         .expect("second reviewer toggle inside the same open popover");
     app.wait_for("Review request to carol taken back")
@@ -661,6 +663,8 @@ fn pickers_flow(window: (f32, f32)) {
     app.press("role:button[bug]").expect("apply bug label");
     app.wait_for("bug")
         .expect("label chip reflected while popover stays open");
+    app.wait_for("label:Applied")
+        .expect("the applied candidate is marked");
     app.press("role:button[bug]")
         .expect("second label toggle inside the same open popover");
     app.press_key("Escape").expect("close label picker");
