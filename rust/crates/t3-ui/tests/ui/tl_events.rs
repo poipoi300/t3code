@@ -77,15 +77,23 @@ fn secret(status: &str, visibility: &str) -> Rc<TimelineEntry> {
 /// The client's `secrets.answerRequest`: records each answer, refuses while `refuse` is set.
 /// An answer is bound to the `session` it was bound on, as `SecretRequests::bind` is: once the
 /// fixture reconnects, it is refused unsent. While `lose` is set a reply is lost after sending.
+/// While `hold` is set a sent answer is never answered.
 struct Secrets {
     answers: Signal<Vec<String>>,
     refuse: Signal<bool>,
     session: Signal<u32>,
     lose: Signal<bool>,
+    hold: Signal<bool>,
 }
 impl SecretRequestClient for Secrets {
     fn bind(&self, environment: &EnvironmentId) -> BoundSecretAnswers {
-        let (answers, refuse, session, lose) = (self.answers, self.refuse, self.session, self.lose);
+        let (answers, refuse, session, lose, hold) = (
+            self.answers,
+            self.refuse,
+            self.session,
+            self.lose,
+            self.hold,
+        );
         let bound = session.get_untracked();
         let environment = environment.clone();
         BoundSecretAnswers::new(move |input: SecretRequestAnswerInput| {
@@ -106,6 +114,9 @@ impl SecretRequestClient for Secrets {
                     environment.0, input.thread_id.0, input.turn_item_id.0
                 ))
             });
+            if hold.get_untracked() {
+                return futures::future::pending().boxed_local();
+            }
             futures::future::ready(if lose.get_untracked() {
                 Err(SecretAnswerError::DeliveryUnknown)
             } else if refuse.get_untracked() {
@@ -123,6 +134,11 @@ impl SecretRequestClient for Secrets {
 /// The environment's configuration with a 1Password provider, on a server that takes reference
 /// answers when `references` is set.
 fn secret_config(references: bool) -> t3_contracts::server::ServerConfig {
+    secret_config_with(references, true)
+}
+
+/// [`secret_config`], with the 1Password provider removed unless `provider` is set.
+fn secret_config_with(references: bool, provider: bool) -> t3_contracts::server::ServerConfig {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/samples/ServerConfig.jsonl");
     let text = std::fs::read_to_string(path).expect("ServerConfig sample");
@@ -131,9 +147,13 @@ fn secret_config(references: bool) -> t3_contracts::server::ServerConfig {
     config["environment"]["environmentId"] = json!("environment");
     config["secretReferences"] = json!(true);
     config["secretRequestReferences"] = json!(references);
-    config["settings"]["secretProviders"] = json!({"vault": {
-        "kind": "one_password", "label": "Personal vault", "config": {"account": "my.1password.com"}
-    }});
+    config["settings"]["secretProviders"] = if provider {
+        json!({"vault": {
+            "kind": "one_password", "label": "Personal vault", "config": {"account": "my.1password.com"}
+        }})
+    } else {
+        json!({})
+    };
     serde_json::from_value(config).expect("server config")
 }
 
@@ -214,11 +234,13 @@ fn EventFixture() -> impl IntoElement {
     let refuse = signal(false);
     let session = signal(0u32);
     let lose = signal(false);
+    let hold = signal(false);
     provide_context(SecretRequestService(Rc::new(Secrets {
         answers,
         refuse,
         session,
         lose,
+        hold,
     })));
     let link_answers = signal(Vec::<String>::new());
     let link_allowed = signal(true);
@@ -360,6 +382,17 @@ fn EventFixture() -> impl IntoElement {
             session.update(|session| *session += 1)
         }))
         .child(control("Lose replies", "lose", move || lose.set(true)))
+        .child(control("Hold replies", "hold", move || hold.set(true)))
+        .child(control("Remove the provider", "remove-provider", {
+            let configs = configs.clone();
+            move || {
+                assert!(configs.set_config(
+                    &EnvironmentId("environment".into()),
+                    generation,
+                    secret_config_with(true, false)
+                ));
+            }
+        }))
         .child(control("Offer sources", "sources", {
             let configs = configs.clone();
             move || {
@@ -641,6 +674,71 @@ fn a_secret_answer_is_refused_on_a_replaced_session_and_never_replayed() {
             "never sent again"
         );
     }
+}
+
+/// PendingSecretRequestForm's in-flight guard: Enter pressed twice before the card renders
+/// sends one answer while the first is unanswered.
+#[test]
+fn a_double_submit_while_an_answer_is_pending_sends_it_once() {
+    let mut app = fixture(DESKTOP);
+    app.press("id:hold").expect("hold replies");
+    app.press("id:secret").expect("secret request");
+    app.wait_for("API key").expect("the card");
+    app.type_text("label:API key", "sk-once").expect("type");
+    app.press_keys(&["Return", "Return"])
+        .expect("submit twice before the card renders");
+    app.settle();
+    assert!(
+        app.screen()
+            .shows("Answers: environment thread secret save sk-once"),
+        "exactly one answer"
+    );
+    assert!(
+        !app.screen()
+            .enabled("role:button[Save securely]")
+            .expect("save"),
+        "the pending answer locks the form"
+    );
+}
+
+/// A provider removed from the settings while it is picked falls back to Value
+/// (`sources.find(id) ?? null`): nothing can send a reference to it.
+#[test]
+fn a_picked_provider_removed_from_the_settings_falls_back_to_a_value() {
+    let mut app = fixture(DESKTOP);
+    app.press("id:sources").expect("reference answers");
+    app.press("id:secret").expect("secret request");
+    app.wait_for("role:combobox[API key source]")
+        .expect("the source select");
+    app.press("role:combobox[API key source]")
+        .expect("open sources");
+    app.press("role:option[Personal vault]").expect("vault");
+    app.type_text("label:API key", "op://Private/Acme/credential")
+        .expect("type a reference");
+    app.press("id:remove-provider")
+        .expect("remove the provider from the settings");
+    app.settle();
+    assert!(
+        !app.screen()
+            .matches("role:combobox[API key source]")
+            .unwrap(),
+        "no sources left to pick"
+    );
+    assert_eq!(
+        app.screen().input_text("label:API key").expect("one field"),
+        Some(""),
+        "the reference for the removed provider is gone"
+    );
+    assert!(
+        app.screen().matches("text:Paste the secret").unwrap(),
+        "the value field is back"
+    );
+    assert!(
+        !app.screen()
+            .enabled("role:button[Save securely]")
+            .expect("save"),
+        "nothing to send"
+    );
 }
 
 #[test]

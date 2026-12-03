@@ -2625,6 +2625,7 @@ fn add_usage_source(
         SecretSourceDraft, SecretSourceInputProps, secret_source_input,
     };
     use crate::ui::dialog::{MaxWidth, PopupOptions, dialog, dialog_popup, dialog_title};
+    let sessions = use_context::<t3_client::services::settings::sessions::SettingsSessions>();
     dialog(signal(false), move |dialog_state| {
         view()
             .child(view().app_class(tw("px-3 py-2 sm:px-4")).child(action(
@@ -2644,7 +2645,11 @@ fn add_usage_source(
                     let url = signal(String::new());
                     let key = SecretSourceDraft::new();
                     let label = signal(String::new());
-                    let (page, env, sources) = (page.clone(), env.clone(), sources);
+                    // The hub write goes to the session this dialog was opened on.
+                    let bound = sessions
+                        .as_ref()
+                        .and_then(|sessions| sessions.bind(&env).ok());
+                    let (page, sources) = (page.clone(), sources);
                     // AddUsageLimitSourceDialog: a valid source and a URL and key to save.
                     let can_save = move || !url.get().trim().is_empty() && key.value().is_some();
                     let save = move || {
@@ -2666,14 +2671,20 @@ fn add_usage_source(
                             config["label"] = json!(label);
                         }
                         dialog_state.close();
-                        page.request(
-                            env.clone(),
-                            Command::Update(SettingsPatch::from_iter([(
-                                "usageLimitSources".into(),
-                                json!({id.0:config}),
-                            )])),
-                            "Could not update usage providers",
-                        );
+                        let Some(bound) = bound.clone() else {
+                            crate::ui::toast::show_session_refusal();
+                            return;
+                        };
+                        let patch = json!({"usageLimitSources": {id.0: config}});
+                        // Under the settings screen (useSettings' updateSettings), so a lost
+                        // reply is still reported after a reconnect rebuilds this page.
+                        page.context.spawn(async move {
+                            if let Err(error) = bound.update_settings(patch).await
+                                && !crate::ui::toast::report_interrupted_write(&error)
+                            {
+                                show_error("Could not update usage providers", error);
+                            }
+                        });
                     };
                     view()
                         .app_class(tw("flex flex-col gap-2 px-3 py-3 sm:px-4"))

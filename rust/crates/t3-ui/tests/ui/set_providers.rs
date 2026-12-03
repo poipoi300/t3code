@@ -173,6 +173,16 @@ fn Providers(props: ProvidersFixture) -> impl IntoElement {
     });
     let saved = serde_json::to_value(t3_contracts::settings::ServerSettings::default())
         .expect("settings reply");
+    if props.scenario == "hub-disconnect" {
+        // The hub write reaches the server, which never answers before the socket drops.
+        let reply = stored(server.defer_reply("server.updateSettings"));
+        let host = server.clone();
+        on_key("ctrl+shift+d", move |_| {
+            assert_eq!(host.calls("server.updateSettings").len(), 1);
+            host.disconnect_sockets();
+            reply.with(|_| ());
+        });
+    }
     for _ in 0..4 {
         server.reply("server.updateSettings", Ok(saved.clone()));
     }
@@ -868,6 +878,32 @@ fn a_hub_management_key_is_saved_as_a_reference() {
         updates.last().expect("the hub write")["patch"]["usageLimitSources"]["cliproxy-vault-hub.test"]
             ["managementKey"],
         json!({"provider":"vault","reference":"op://Private/Hub/management key"})
+    );
+}
+
+/// useSettings' updateSettings: a hub write whose reply is lost to a disconnect still says so
+/// after the reconnect rebuilds the page.
+#[test]
+fn a_hub_write_lost_to_a_disconnect_is_reported() {
+    let (mut app, _probe) = scenario("hub-disconnect");
+    app.wait_for("Usage providers").unwrap();
+    app.press("role:button[Add hub]").unwrap();
+    app.type_text("label:Hub URL", "https://lost-hub.test")
+        .unwrap();
+    app.type_text("label:Management key", "hub-key").unwrap();
+    app.press("role:dialog[Add a CLIProxyAPI hub] >> role:button[Add hub]")
+        .unwrap();
+    app.settle();
+    app.press_key("ctrl+shift+d")
+        .expect("disconnect after the write reaches the server");
+    app.wait_for_within(
+        "Connection lost. The change may not have applied.",
+        std::time::Duration::from_secs(3),
+    )
+    .expect("the unknown delivery is reported");
+    assert!(
+        !app.screen().shows("Could not update usage providers"),
+        "a lost reply is a warning, not a failure"
     );
 }
 

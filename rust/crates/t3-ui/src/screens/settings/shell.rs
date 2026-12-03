@@ -678,7 +678,10 @@ pub fn screen_for<P: t3_client::platform::Platform + Clone + 'static>(
         }
         if matches!(
             page,
-            SettingsPage::Secrets | SettingsPage::Diagnostics | SettingsPage::SourceControl
+            SettingsPage::Secrets
+                | SettingsPage::Diagnostics
+                | SettingsPage::SourceControl
+                | SettingsPage::Providers
         ) {
             provide_context(client.settings_sessions());
         }
