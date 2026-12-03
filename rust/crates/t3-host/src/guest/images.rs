@@ -866,6 +866,26 @@ mod tests {
         assert!(image_paths(&reply(1, 100, 170), false).is_empty());
     }
 
+    #[test]
+    fn a_table_wider_than_the_column_cap_authorises_no_image_outside_it() {
+        // A table of two rows is far inside the cell caps whatever its width (514 cells at 257
+        // columns), so only `MAX_GFM_TABLE_COLUMNS` refuses it: 256 columns still authorise the
+        // image outside the table, 257 authorise nothing.
+        let reply = |columns: usize| {
+            format!(
+                "![ok](/work/ok.png)\n\n{}|\n{}|\n{}|\n",
+                "|a".repeat(columns),
+                "|-".repeat(columns),
+                "|b".repeat(columns),
+            )
+        };
+        assert_eq!(
+            image_paths(&reply(MAX_GFM_TABLE_COLUMNS), false),
+            ["/work/ok.png"]
+        );
+        assert!(image_paths(&reply(MAX_GFM_TABLE_COLUMNS + 1), false).is_empty());
+    }
+
     /// The time the test thread has spent on a CPU. Wall-clock bounds failed under the gate's
     /// load (2026-12-02); the thread's CPU time only grows while it runs.
     fn thread_cpu_time() -> std::time::Duration {
