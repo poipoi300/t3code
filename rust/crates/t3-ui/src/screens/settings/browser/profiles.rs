@@ -9,7 +9,7 @@ use t3_contracts::browser_profile::{
 
 use super::{
     BrowserPreference, Page, ProfileDataAction, ProfileDataOperation, ProfileDataUnavailable,
-    SettingsRowProps, default_profile, region, settings_row,
+    SettingsRowProps, default_profile, import_wizard::ImportMenu, region, settings_row,
 };
 use crate::{
     i18n::{Text, Value, t, tr},
@@ -149,17 +149,20 @@ pub(super) fn manage(page: Page) -> impl IntoElement {
     };
     let full =
         move || page.context.client_settings().browser_profiles.len() >= BROWSER_PROFILE_MAX_COUNT;
+    let import = ImportMenu::new(page);
     view().child(settings_row(
         SettingsRowProps::searchable("browser-profiles")
             .description(|| Text::from("Profiles separate cookies and logins. Incognito data is cleared when the app closes."))
             .status(move || full().then(|| Text::from("You’ve reached the profile limit")))
             .control(move || {
-                menu_button(t("Add profile"), move || !controls.can_edit(),
+                menu_button(t("Add profile"), move || !controls.can_edit() || import.busy(),
                     text(t("Add profile")).app_class(tw("rounded-md border border-border px-3 py-1.5 text-sm")),
-                    MenuOptions { align: Align::End, ..Default::default() },
-                    menu_popup(menu_item(t("Blank profile"), ItemOptions { disabled: Prop::bind(full), ..Default::default() },
-                        menu_item_label(t("Blank profile")),
-                        move || page.save(BrowserPreference::CreateProfile { name: t("New profile") }))),
+                    MenuOptions { align: Align::End, open: Some(import.menu_open), ..Default::default() },
+                    menu_popup(view()
+                        .child(menu_item(t("Blank profile"), ItemOptions { disabled: Prop::bind(full), ..Default::default() },
+                            menu_item_label(t("Blank profile")),
+                            move || page.save(BrowserPreference::CreateProfile { name: t("New profile") })))
+                        .child(import.rows())),
                 )
             })
             .children(move || {
@@ -180,7 +183,7 @@ pub(super) fn manage(page: Page) -> impl IntoElement {
     )).child(region(
         move || controls.dialog_open.get(),
         move |open| open.then(|| confirmation_dialog(controls)),
-    ))
+    )).child(import.wizard())
 }
 
 fn unavailable_message(reason: ProfileDataUnavailable) -> String {

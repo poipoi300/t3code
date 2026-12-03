@@ -404,6 +404,24 @@ pub enum HostAction {
     RemoveResource {
         handle: String,
     },
+    /// The browsers on this machine that cookies can be imported from
+    /// (`HostReply::Document`, a JSON array of `BrowserImportSource`). Desktop shells that can
+    /// read host browser profiles answer it; every other host is `Unsupported`.
+    BrowserImportSources,
+    /// Copies one source profile's cookies into an isolated destination profile
+    /// (`HostReply::Document`, a `crate::preview::browser_import::BrowserImportHostReply`). The
+    /// request carries no secret; the host reads and writes the cookie values itself.
+    BrowserImportRun(BrowserImportRequest),
+}
+/// What the user confirmed in the import wizard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserImportRequest {
+    pub source_id: t3_contracts::browser_import::BrowserImportSourceId,
+    /// A directory from the host's own listing of the source.
+    pub source_profile_directory: String,
+    pub target_profile_id: String,
+    /// The destination must not exist yet (a new profile), or must already exist.
+    pub new_profile: bool,
 }
 #[derive(Clone, PartialEq)]
 pub enum HostReply {
@@ -506,6 +524,8 @@ impl std::fmt::Debug for HostAction {
             Self::Registrations => "Registrations",
             Self::ClearEnvironment(_) => "ClearEnvironment",
             Self::RemoveResource { .. } => "RemoveResource",
+            Self::BrowserImportSources => "BrowserImportSources",
+            Self::BrowserImportRun(_) => "BrowserImportRun",
         };
         f.write_str(name)
     }
@@ -525,6 +545,12 @@ impl std::fmt::Debug for HostReply {
 pub trait Platform: Storage {
     /// Whether this host can provision an SSH environment and handle its authentication.
     fn can_provision_ssh(&self) -> bool {
+        false
+    }
+
+    /// Whether this host can read other browsers' cookies for the import wizard
+    /// (`HostAction::BrowserImportSources`).
+    fn can_import_browser_cookies(&self) -> bool {
         false
     }
 

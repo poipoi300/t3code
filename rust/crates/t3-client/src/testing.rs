@@ -112,6 +112,9 @@ impl MicrophoneCapture for FakeMicrophoneCapture {
         .boxed_local()
     }
 }
+/// Runs as the fake host receives a `BrowserImportRun`.
+type ImportHook = Rc<dyn Fn(&crate::platform::BrowserImportRequest)>;
+
 #[derive(Default)]
 struct FakeInner {
     ordinary: RefCell<StoredValues>,
@@ -129,6 +132,10 @@ struct FakeInner {
     sockets: RefCell<VecDeque<ScriptedSocket>>,
     host: RefCell<VecDeque<Result<HostReply, PlatformError>>>,
     opened_urls: RefCell<Vec<String>>,
+    import_requests: RefCell<Vec<crate::platform::BrowserImportRequest>>,
+    /// Replies to the import host actions only, so other host actions cannot take them.
+    import_replies: RefCell<VecDeque<Result<HostReply, PlatformError>>>,
+    import_hook: RefCell<Option<ImportHook>>,
     events: RefCell<Vec<mpsc::UnboundedSender<PlatformEvent>>>,
     route_policies: RefCell<Vec<crate::navigation::RoutePolicy>>,
     audio: RefCell<FakeAudio>,
@@ -186,6 +193,18 @@ impl FakePlatform {
         self.inner.opened_urls.borrow().clone()
     }
 
+    /// Runs `hook` as the host receives each `BrowserImportRun`, before it answers.
+    pub fn on_import(&self, hook: impl Fn(&crate::platform::BrowserImportRequest) + 'static) {
+        *self.inner.import_hook.borrow_mut() = Some(Rc::new(hook));
+    }
+    /// Queues the reply to the next `BrowserImportSources` or `BrowserImportRun`.
+    pub fn push_import_reply(&self, response: Result<HostReply, PlatformError>) {
+        self.inner.import_replies.borrow_mut().push_back(response);
+    }
+    /// Every `BrowserImportRun` the client sent to the host, in order.
+    pub fn import_requests(&self) -> Vec<crate::platform::BrowserImportRequest> {
+        self.inner.import_requests.borrow().clone()
+    }
     pub fn push_host(&self, response: Result<HostReply, PlatformError>) {
         self.inner.host.borrow_mut().push_back(response);
     }
@@ -485,6 +504,10 @@ impl Platform for FakePlatform {
     }
     fn host(&self, action: HostAction) -> HostFuture<'_, HostReply> {
         async move {
+            let import = matches!(
+                action,
+                HostAction::BrowserImportSources | HostAction::BrowserImportRun(_)
+            );
             match action {
                 HostAction::OpenUrl(url) => {
                     self.inner.opened_urls.borrow_mut().push(url);
@@ -501,7 +524,17 @@ impl Platform for FakePlatform {
                     self.inner.audio.borrow_mut().stopped_audio += 1;
                     return Ok(HostReply::Unit);
                 }
+                HostAction::BrowserImportRun(request) => {
+                    let hook = self.inner.import_hook.borrow().clone();
+                    if let Some(hook) = hook {
+                        hook(&request);
+                    }
+                    self.inner.import_requests.borrow_mut().push(request);
+                }
                 _ => {}
+            }
+            if import && let Some(reply) = self.inner.import_replies.borrow_mut().pop_front() {
+                return reply;
             }
             self.inner
                 .host

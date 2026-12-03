@@ -307,6 +307,8 @@ pub fn codex_needs_setup(provider: &ServerProvider, settings: Option<&ServerSett
 pub enum ManagedCapability {
     RemoteClients,
     Connect,
+    /// Importing cookies from another browser (`limits.browserCookieImport`).
+    BrowserCookieImport,
 }
 
 pub fn managed_capability_denial(
@@ -324,6 +326,10 @@ pub fn managed_capability_denial(
             "connecting from other devices",
         ),
         ManagedCapability::Connect => (limits.connect == Some(false), "T3 Connect"),
+        ManagedCapability::BrowserCookieImport => (
+            limits.browser_cookie_import == Some(false),
+            "importing browser cookies",
+        ),
     };
     denied.then(|| {
         format!(

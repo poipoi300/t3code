@@ -160,6 +160,8 @@ mod set_appearance;
 mod set_archived;
 #[path = "ui/set_browser.rs"]
 mod set_browser;
+#[path = "ui/set_browser_import.rs"]
+mod set_browser_import;
 #[path = "ui/set_chat.rs"]
 mod set_chat;
 #[path = "ui/set_connections.rs"]

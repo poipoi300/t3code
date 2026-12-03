@@ -7,15 +7,19 @@ use t3_client::{
     ClientError,
     composition::ClientRuntime,
     platform::Platform,
-    preview::settings::{
-        BrowserCompatibility, BrowserPreference, CUSTOM_SEARCH_URL_MAX_LENGTH, ProfileDataAction,
-        ProfileDataOperation, ProfileDataUnavailable, default_profile, profile_catalog,
-        valid_custom_search_url,
+    preview::{
+        browser_import::{ImportOutcome, WizardTarget},
+        settings::{
+            BrowserCompatibility, BrowserPreference, CUSTOM_SEARCH_URL_MAX_LENGTH, ImportAction,
+            ProfileDataAction, ProfileDataOperation, ProfileDataUnavailable, default_profile,
+            profile_catalog, valid_custom_search_url,
+        },
     },
     services::settings::service::{SettingsScopeView, SettingsUpdateOutcome},
     types::EnvironmentId,
 };
 use t3_contracts::{
+    browser_import::BrowserImportSource,
     browser_profile::DEFAULT_BROWSER_PROFILE_ID,
     settings::{BrowserLinkTarget, BrowserSearchEngine},
 };
@@ -36,6 +40,7 @@ use crate::{
 };
 
 mod defaults;
+mod import_wizard;
 mod profiles;
 
 type Compatibility = dyn Fn(&EnvironmentId) -> BrowserCompatibility;
@@ -50,6 +55,18 @@ type SetAgentAccess =
     dyn Fn(&SettingsScopeView, bool) -> LocalBoxFuture<'static, SettingsUpdateOutcome>;
 type BindProfile = dyn Fn(ProfileDataOperation, String) -> Result<ProfileDataAction, ClientError>;
 type RunProfile = dyn Fn(ProfileDataAction) -> LocalBoxFuture<'static, Result<(), ClientError>>;
+type ImportSources =
+    dyn Fn() -> LocalBoxFuture<'static, Result<Vec<BrowserImportSource>, ClientError>>;
+type BindImport = dyn Fn(
+    &EnvironmentId,
+    &BrowserImportSource,
+    &str,
+    WizardTarget,
+) -> Result<ImportAction, ClientError>;
+type ImportDestination = dyn Fn() -> Option<(EnvironmentId, String)>;
+type ImportDenial = dyn Fn(&EnvironmentId) -> Option<String>;
+type RunImport =
+    dyn Fn(ImportAction) -> LocalBoxFuture<'static, Result<ImportOutcome, ClientError>>;
 
 #[derive(Clone)]
 pub(super) struct Services {
@@ -61,6 +78,13 @@ pub(super) struct Services {
     profile_data_availability: Rc<dyn Fn() -> Result<(), ProfileDataUnavailable>>,
     bind_profile: Rc<BindProfile>,
     run_profile: Rc<RunProfile>,
+    can_import: Rc<dyn Fn() -> bool>,
+    import_destination: Rc<ImportDestination>,
+    import_denial: Rc<ImportDenial>,
+    import_sources: Rc<ImportSources>,
+    bind_import: Rc<BindImport>,
+    run_import: Rc<RunImport>,
+    new_profile_id: Rc<dyn Fn() -> Result<String, ClientError>>,
 }
 
 impl Services {
@@ -73,7 +97,18 @@ impl Services {
         let profile_data = settings.clone();
         let profile_binding = settings.clone();
         let profile_run = settings.clone();
+        let import = [(); 7].map(|()| settings.clone());
+        let [can_import, destination, denial, sources, bind, run, new_id] = import;
         Self {
+            can_import: Rc::new(move || can_import.can_import()),
+            import_destination: Rc::new(move || destination.import_destination()),
+            import_denial: Rc::new(move |environment| denial.import_denial(environment)),
+            import_sources: Rc::new(move || sources.import_sources()),
+            bind_import: Rc::new(move |environment, source, directory, target| {
+                bind.bind_import(environment, source, directory, target)
+            }),
+            run_import: Rc::new(move |action| run.run_import(action)),
+            new_profile_id: Rc::new(move || new_id.new_import_profile_id()),
             set_agent_access: Rc::new(move |view, enabled| {
                 scoped_settings.update_bound(
                     view,
@@ -103,6 +138,7 @@ impl Services {
 #[derive(Clone, PartialEq)]
 struct Host {
     environment: EnvironmentId,
+    label: String,
     compatibility: BrowserCompatibility,
 }
 
@@ -189,6 +225,7 @@ pub fn screen() -> AnyElement {
         });
         Some(Host {
             environment,
+            label: selected.label.clone(),
             compatibility,
         })
     });

@@ -859,6 +859,10 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         self.inner.platform.can_provision_ssh()
     }
 
+    pub fn can_import_browser_cookies(&self) -> bool {
+        self.inner.platform.can_import_browser_cookies()
+    }
+
     /// Launches T3 Code on an SSH host through the desktop (`Platform::ssh_provision`), saves it
     /// with the token it returns, then connects in the background through the tunnel the
     /// desktop keeps (`Platform::ssh_prepare`). Ports TypeScript's `registerSsh`.

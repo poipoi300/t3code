@@ -164,6 +164,7 @@ impl FakeEnvironment {
             hub: self.hub.clone(),
             additional: BTreeMap::new(),
             ssh_provisioning: false,
+            browser_import: false,
         }
     }
 
@@ -589,6 +590,8 @@ fn response(status: u16, body: Value) -> HttpResponse {
 pub struct EnvironmentPlatform {
     /// Tests may script SSH host replies through the fake platform.
     pub ssh_provisioning: bool,
+    /// Tests may script the browser import host through the fake platform.
+    pub browser_import: bool,
     pub fake: FakePlatform,
     server: Rc<Server>,
     hub: super::device_hub::FakeHub,
@@ -638,6 +641,9 @@ impl Storage for EnvironmentPlatform {
 impl Platform for EnvironmentPlatform {
     fn can_provision_ssh(&self) -> bool {
         self.ssh_provisioning
+    }
+    fn can_import_browser_cookies(&self) -> bool {
+        self.browser_import
     }
     fn now_epoch_ms(&self) -> u64 {
         self.fake.now_epoch_ms()

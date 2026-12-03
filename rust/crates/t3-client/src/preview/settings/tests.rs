@@ -14,21 +14,21 @@ use futures::{executor::LocalPool, task::LocalSpawnExt};
 use serde_json::{Value, json};
 use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
 
-const REPORT: &str = "preview.reportProfiles";
+pub(super) const REPORT: &str = "preview.reportProfiles";
 const OPEN: &str = "preview.open";
-const CLEAR: &str = "preview.clearProfile";
+pub(super) const CLEAR: &str = "preview.clearProfile";
 const URL: &str = "https://example.test/";
 
-struct Fixture {
-    pool: LocalPool,
-    client: ClientRuntime<EnvironmentPlatform>,
-    host: FakeEnvironment,
-    peer: FakeEnvironment,
-    key: StorageKey,
+pub(super) struct Fixture {
+    pub(super) pool: LocalPool,
+    pub(super) client: ClientRuntime<EnvironmentPlatform>,
+    pub(super) host: FakeEnvironment,
+    pub(super) peer: FakeEnvironment,
+    pub(super) key: StorageKey,
 }
 
 impl Fixture {
-    fn new(default: &str) -> Self {
+    pub(super) fn new(default: &str) -> Self {
         let mut pool = LocalPool::new();
         let spawner = pool.spawner();
         let spawn: Spawner = Rc::new(move |future| {
@@ -81,7 +81,7 @@ impl Fixture {
         }
     }
 
-    fn stored_settings(&mut self) -> ClientSettingsSchema {
+    pub(super) fn stored_settings(&mut self) -> ClientSettingsSchema {
         let raw = self
             .pool
             .run_until(
@@ -96,7 +96,7 @@ impl Fixture {
             .payload
     }
 
-    fn set_host_browser_capability(&self, enabled: bool) {
+    pub(super) fn set_host_browser_capability(&self, enabled: bool) {
         let environment = EnvironmentId("host".into());
         let store = self.client.store();
         let state = store.snapshot();

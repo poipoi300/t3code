@@ -1,6 +1,7 @@
 //! Browser and device preview clients. The host owns JPEG decoding and presentation.
 pub mod annotation;
 pub mod browser;
+pub mod browser_import;
 pub mod device;
 pub mod file_path;
 pub mod gesture;
