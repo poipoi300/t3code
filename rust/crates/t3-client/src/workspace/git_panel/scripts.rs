@@ -730,12 +730,16 @@ impl<P: Platform + Clone + 'static> ProjectScripts<P> {
             if let Some(path) = &c.worktree_path {
                 env.insert("T3CODE_WORKTREE_PATH".into(), path.clone());
             }
+            let launch = crate::services::terminal_sessions::LaunchLocation {
+                cwd,
+                worktree_path: c.worktree_path,
+            };
             endpoint
                 .command::<WsTerminalOpenRpc>(TerminalOpenInput {
                     thread_id: TrimmedNonEmptyString(scripts.key.thread.0.clone()),
                     terminal_id: TrimmedNonEmptyString(terminal_id.clone()),
-                    cwd: TrimmedNonEmptyString(cwd),
-                    worktree_path: Some(c.worktree_path.map(TrimmedNonEmptyString)),
+                    cwd: TrimmedNonEmptyString(launch.cwd.clone()),
+                    worktree_path: Some(launch.worktree_path.clone().map(TrimmedNonEmptyString)),
                     cols: Some(Some(120)),
                     rows: Some(Some(30)),
                     env: Some(Some(env)),
@@ -744,6 +748,11 @@ impl<P: Platform + Clone + 'static> ProjectScripts<P> {
                 })
                 .await
                 .map_err(RpcCallError::into_client_error)?;
+            scripts.service.runtime.terminals().place_script_terminal(
+                &scripts.key,
+                &terminal_id,
+                launch,
+            );
             endpoint
                 .command::<WsTerminalWriteRpc>(TerminalWriteInput {
                     thread_id: TrimmedNonEmptyString(scripts.key.thread.0.clone()),
@@ -756,5 +765,128 @@ impl<P: Platform + Clone + 'static> ProjectScripts<P> {
             Ok(terminal_id)
         }
         .boxed_local()
+    }
+}
+
+#[cfg(test)]
+mod terminal_drawer_tests {
+    use super::*;
+    use crate::{
+        ClientStore,
+        composition::{ClientRuntime, Spawner},
+        services::terminal_sessions::Placement,
+        testing::environment::{FakeEnvironment, shell},
+        types::ThreadId,
+    };
+    use futures::{channel::oneshot, executor::LocalPool, task::LocalSpawnExt};
+    use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
+
+    #[test]
+    fn project_script_places_terminal_in_drawer_and_supplies_its_launch_location() {
+        let mut pool = LocalPool::new();
+        let tasks = pool.spawner();
+        let spawn: Spawner = Rc::new(move |future| tasks.spawn_local(future).expect("local tasks"));
+        let server = FakeEnvironment::new("env", spawn.clone());
+        let mut workspace = shell(&[("thread", "Terminal thread"), ("other", "Other thread")]);
+        workspace["threads"][0]["worktreePath"] = json!("/workspace/script-worktree");
+        server.set_shell(workspace);
+        server.set_permissions(&["orchestration:read", "terminal:read", "terminal:operate"]);
+        server.edit_config(|config| {
+            config["settings"]["defaultProjectScripts"] = json!([{
+                "id":"run-project","name":"Run","command":"printf fake","icon":"play",
+                "runOnWorktreeCreate":false
+            }]);
+            config["settings"]["projectSettingsFolded"] = json!(true);
+        });
+        let store = ClientStore::default();
+        let client = ClientRuntime::new(
+            server.platform(),
+            store.clone(),
+            OrchestrationV2CreationSource::Web,
+            spawn,
+        );
+        pool.run_until(client.pair(server.pairing()))
+            .expect("fake pair");
+        pool.run_until_stalled();
+        let key = ThreadKey {
+            environment: EnvironmentId("env".into()),
+            thread: ThreadId("thread".into()),
+        };
+        let scripts = client.git_panel().project_scripts(&key);
+        let release_open = server.defer_reply("terminal.open");
+        let (completed, completion) = oneshot::channel();
+        pool.spawner()
+            .spawn_local(async move {
+                completed
+                    .send(scripts.run("run-project".into()).await)
+                    .expect("script receiver");
+            })
+            .expect("script task");
+        pool.run_until_stalled();
+        let opens = server.calls("terminal.open");
+        assert_eq!(opens[0]["cwd"], "/workspace/script-worktree");
+        let generation = store.snapshot().environments[&key.environment].session;
+        store.update_shell(&key.environment, generation, |state| {
+            Rc::make_mut(state.snapshot.as_mut().expect("live shell")).threads[0].worktree_path =
+                Some(TrimmedNonEmptyString("/workspace/changed-worktree".into()));
+            true
+        });
+        release_open
+            .send(Ok(json!({
+                "threadId":"thread","terminalId":opens[0]["terminalId"],
+                "cwd":"/workspace/script-worktree","worktreePath":"/workspace/script-worktree",
+                "status":"running","pid":1,"history":"","exitCode":null,"exitSignal":null,
+                "label":"","updatedAt":"2026-06-20T00:00:00.000Z"
+            })))
+            .expect("complete fake open");
+        let script_id = pool
+            .run_until(completion)
+            .expect("script task")
+            .expect("fake script");
+        let terminals = client.terminals();
+        let ui = terminals.ui_state(&key);
+        assert!(ui.terminal_open);
+        assert_eq!(ui.terminal_ids, [script_id]);
+        assert_eq!(
+            terminals
+                .default_launch_location(&key)
+                .expect("new thread location")
+                .cwd,
+            "/workspace/changed-worktree"
+        );
+        let (_, opened) = terminals
+            .launch_drawer_terminal(&key, Placement::Split, None)
+            .expect("split drawer");
+        pool.run_until(opened).expect("fake terminal opens");
+        let calls = server.calls("terminal.open");
+        assert_eq!(calls[1]["cwd"], "/workspace/script-worktree");
+        assert_eq!(calls[1]["worktreePath"], "/workspace/script-worktree");
+        assert_eq!(
+            calls[1]["env"]["T3CODE_WORKTREE_PATH"],
+            "/workspace/script-worktree"
+        );
+
+        let other = ThreadKey {
+            thread: ThreadId("other".into()),
+            ..key.clone()
+        };
+        let (_, opened) = terminals
+            .launch_drawer_terminal(&other, Placement::New, None)
+            .expect("other drawer");
+        pool.run_until(opened).expect("other terminal opens");
+        assert_eq!(
+            server.calls("terminal.open")[2]["cwd"],
+            "/workspace/project"
+        );
+
+        terminals.set_open(&key, false);
+        let (_, opened) = terminals
+            .launch_drawer_terminal(&key, Placement::New, None)
+            .expect("reopen drawer");
+        pool.run_until(opened).expect("fake terminal opens");
+        assert_eq!(
+            server.calls("terminal.open")[3]["cwd"],
+            "/workspace/changed-worktree"
+        );
     }
 }

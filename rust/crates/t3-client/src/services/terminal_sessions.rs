@@ -18,6 +18,7 @@ use crate::{
     composition::ClientRuntime,
     platform::{Platform, StorageArea, StorageKey, StorageWrite},
     rpc::{RpcCallError, RpcEndpoint, RpcMethod, SessionEndpoint},
+    store::StoreSnapshot,
     types::{EnvironmentId, ThreadId, ThreadKey},
     view_logic::{
         session::terminal_drawer::{
@@ -122,6 +123,8 @@ pub struct TerminalSessionsState {
     sessions: RefCell<BTreeMap<String, Weak<SessionShared>>>,
     generations: Rc<RefCell<AttachGenerations>>,
     lifecycle: RefCell<BTreeMap<ThreadKey, Rc<Mutex<()>>>>,
+    panel_ids: RefCell<BTreeMap<ThreadKey, Vec<String>>>,
+    script_launch: RefCell<Option<(ThreadKey, LaunchLocation)>>,
     input: RefCell<BTreeMap<InputSlot, Rc<InputQueue>>>,
     resizes: ResizeSlots,
 }
@@ -148,6 +151,46 @@ pub struct TerminalLaunch {
     pub cwd: String,
     pub worktree_path: Option<String>,
     pub env: BTreeMap<String, String>,
+}
+
+/// Reconcile the currently mounted drawers against the open, live thread list.
+pub fn mounted_drawer_threads(
+    snapshot: &StoreSnapshot,
+    current: &[ThreadKey],
+    active: Option<&ThreadKey>,
+    is_open: impl Fn(&ThreadKey) -> bool,
+) -> Vec<ThreadKey> {
+    use crate::view_logic::{
+        chat_view::reconcile_mounted_terminal_thread_ids,
+        shell::navigation::{legacy_thread_key, parse_legacy_thread_key},
+    };
+
+    let eligible = |key: &&ThreadKey| {
+        is_open(key)
+            && snapshot
+                .environments
+                .get(&key.environment)
+                .and_then(|environment| environment.shell.snapshot.as_ref())
+                .is_some_and(|shell| {
+                    shell.threads.iter().any(|thread| {
+                        thread.id == key.thread
+                            && thread.archived_at.is_none()
+                            && thread.deleted_at.is_none()
+                    })
+                })
+    };
+    let open: Vec<_> = current
+        .iter()
+        .filter(eligible)
+        .map(legacy_thread_key)
+        .collect();
+    let active_open = active.is_some_and(|active| eligible(&active));
+    let active = active.map(legacy_thread_key);
+    let current: Vec<_> = current.iter().map(legacy_thread_key).collect();
+    reconcile_mounted_terminal_thread_ids(&current, &open, active.as_deref(), active_open, None)
+        .into_iter()
+        .filter_map(|key| parse_legacy_thread_key(&key))
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -524,11 +567,47 @@ impl<P: Platform + Clone + 'static> TerminalSessions<P> {
     }
 
     pub fn set_open(&self, key: &ThreadKey, open: bool) {
+        if !open {
+            self.clear_script_launch(key);
+        }
         self.update_ui(|store| store.set_open(key, open));
     }
-    pub fn toggle(&self, key: &ThreadKey) {
-        let open = self.ui_state(key).terminal_open;
-        self.set_open(key, !open);
+
+    pub fn toggle(
+        &self,
+        key: &ThreadKey,
+    ) -> Option<(
+        String,
+        LocalBoxFuture<'static, Result<TerminalSessionSnapshot, ClientError>>,
+    )> {
+        let ui = self.ui_state(key);
+        let panel_ids = self
+            .state
+            .panel_ids
+            .borrow()
+            .get(key)
+            .cloned()
+            .unwrap_or_default();
+        if !ui.terminal_open
+            && !panel_ids.is_empty()
+            && ui.terminal_ids.iter().all(|id| panel_ids.contains(id))
+            && self.can_operate(&key.environment)
+        {
+            let metadata = self.metadata(&key.environment);
+            if let Some(existing) = metadata
+                .sessions(&key.thread.0)
+                .into_iter()
+                .flatten()
+                .find(|session| !panel_ids.contains(&session.terminal_id))
+            {
+                self.ensure(key, &existing.terminal_id, true, true);
+                return None;
+            }
+            // Opening an empty drawer first would insert term-1, which a panel may own.
+            return self.launch_drawer_terminal(key, Placement::New, None);
+        }
+        self.set_open(key, !ui.terminal_open);
+        None
     }
     pub fn set_height(&self, key: &ThreadKey, height: f64) {
         self.update_ui(|store| store.update(key, |state| state.set_height(height)));
@@ -1104,6 +1183,52 @@ impl<P: Platform + Clone + 'static> TerminalSessions<P> {
         ))
     }
 
+    pub fn set_panel_ids(&self, key: &ThreadKey, ids: Vec<String>) {
+        let mut current = self.state.panel_ids.borrow_mut();
+        if current.get(key).map(Vec::as_slice).unwrap_or_default() == ids {
+            return;
+        }
+        if ids.is_empty() {
+            current.remove(key);
+        } else {
+            current.insert(key.clone(), ids);
+        }
+        self.state.ui_changes.notify();
+    }
+
+    pub fn place_script_terminal(&self, key: &ThreadKey, terminal: &str, location: LaunchLocation) {
+        self.state.script_launch.replace(
+            (self.default_launch_location(key).as_ref() != Some(&location))
+                .then(|| (key.clone(), location)),
+        );
+        self.place(key, terminal, Placement::New);
+    }
+
+    pub fn clear_script_launch(&self, key: &ThreadKey) {
+        let mut current = self.state.script_launch.borrow_mut();
+        if current.as_ref().is_some_and(|(thread, _)| thread == key) {
+            current.take();
+            self.state.ui_changes.notify();
+        }
+    }
+
+    fn script_location(&self, key: &ThreadKey) -> Option<LaunchLocation> {
+        let location = self
+            .state
+            .script_launch
+            .borrow()
+            .as_ref()
+            .filter(|(thread, _)| thread == key)
+            .map(|(_, location)| location.clone())?;
+        if !self.ui_state(key).terminal_open
+            || self.default_launch_location(key).as_ref() == Some(&location)
+        {
+            self.clear_script_launch(key);
+            return None;
+        }
+        Some(location)
+    }
+
     pub fn default_launch_location(&self, key: &ThreadKey) -> Option<LaunchLocation> {
         let (root, worktree) = self.project(key)?;
         Some(LaunchLocation {
@@ -1128,11 +1253,19 @@ impl<P: Platform + Clone + 'static> TerminalSessions<P> {
                     .collect::<Vec<_>>()
             });
         let drawer_ids = self.ui_state(key).terminal_ids;
+        let mut panel_ids = self
+            .state
+            .panel_ids
+            .borrow()
+            .get(key)
+            .cloned()
+            .unwrap_or_default();
+        panel_ids.extend_from_slice(panel);
         let platform = self.platform.clone();
         drawer::allocate_terminal_id(
             known.as_deref(),
             &drawer_ids,
-            panel,
+            &panel_ids,
             self.can_read(&key.environment),
             move || {
                 crate::operations::allocate_command_id(&platform, None)
@@ -1200,7 +1333,7 @@ impl<P: Platform + Clone + 'static> TerminalSessions<P> {
         self.launch(
             key,
             move |terminal| service.place(&target, terminal, placement),
-            location,
+            location.or_else(|| self.script_location(key)),
             None,
         )
     }
@@ -1225,6 +1358,37 @@ impl<P: Platform + Clone + 'static> TerminalSessions<P> {
         })
     }
 
+    /// Bind a panel close before the confirmation can outlive the connection.
+    pub fn prepare_panel_terminal_close(
+        &self,
+        key: &ThreadKey,
+        terminal: &str,
+    ) -> DeferredTerminalClose {
+        let service = self.clone();
+        let slot = (key.clone(), terminal.to_owned());
+        let binding = self.runtime.bind_action(&key.environment, slot.clone());
+        Box::new(move || {
+            let exists = service
+                .state
+                .panel_ids
+                .borrow()
+                .get(&slot.0)
+                .is_some_and(|ids| ids.contains(&slot.1));
+            binding?.check(&service.runtime, exists.then_some(&slot))?;
+            if !service.can_operate(&slot.0.environment) {
+                return Err(ClientError::PermissionDenied {
+                    method: WsTerminalCloseRpc::NAME.into(),
+                });
+            }
+            let closing = service.close_session(&slot.0, &slot.1);
+            Ok(async move {
+                service.close_tab(&slot.0, &slot.1);
+                closing.await;
+            }
+            .boxed_local())
+        })
+    }
+
     /// Closes a drawer tab: its session ends and its history goes.
     pub fn close_drawer_terminal(
         &self,
@@ -1244,11 +1408,21 @@ impl<P: Platform + Clone + 'static> TerminalSessions<P> {
         key: &ThreadKey,
         metadata: &TerminalMetadataLease,
         launch: Option<&LaunchLocation>,
+        panel: bool,
     ) -> TerminalDrawerView {
+        let override_location = self.script_location(key);
+        let launch = launch.or(override_location.as_ref());
         let ui = self.ui_state(key);
         let can_operate = self.can_operate(&key.environment);
         let project = self.project(key);
-        let sessions = metadata.sessions(&key.thread.0);
+        let panel_ids = self.state.panel_ids.borrow();
+        let excluded = |terminal: &String| {
+            !panel && panel_ids.get(key).is_some_and(|ids| ids.contains(terminal))
+        };
+        let sessions = metadata.sessions(&key.thread.0).map(|mut sessions| {
+            sessions.retain(|summary| !excluded(&summary.terminal_id));
+            sessions
+        });
         let mut labels = BTreeMap::new();
         let mut launches = BTreeMap::new();
         for summary in sessions.iter().flatten() {
@@ -1296,7 +1470,11 @@ impl<P: Platform + Clone + 'static> TerminalSessions<P> {
         TerminalDrawerView {
             key: key.clone(),
             terminal_ids: if can_operate {
-                ui.terminal_ids.clone()
+                ui.terminal_ids
+                    .iter()
+                    .filter(|id| !excluded(id))
+                    .cloned()
+                    .collect()
             } else {
                 server_terminal_ids.clone().unwrap_or_default()
             },
@@ -1315,12 +1493,19 @@ impl<P: Platform + Clone + 'static> TerminalSessions<P> {
     /// Adopts the server's sessions as the thread's tabs when the two diverge, except while
     /// the server still lags tabs opened here.
     fn reconcile_drawer(&self, key: &ThreadKey, metadata: &TerminalMetadataLease) {
+        let panel_ids = self.state.panel_ids.borrow();
         let server: Vec<String> = metadata
             .sessions(&key.thread.0)
             .unwrap_or_default()
             .iter()
+            .filter(|summary| {
+                !panel_ids
+                    .get(key)
+                    .is_some_and(|ids| ids.contains(&summary.terminal_id))
+            })
             .map(|summary| summary.terminal_id.clone())
             .collect();
+        drop(panel_ids);
         let client = self.ui_state(key).terminal_ids;
         if drawer::should_reconcile_terminal_ids(&server, &client) {
             self.reconcile(key, &server);
@@ -1329,9 +1514,25 @@ impl<P: Platform + Clone + 'static> TerminalSessions<P> {
 
     /// One thread's drawer. `launch` overrides where new terminals start (a script run's).
     pub fn drawer(&self, key: &ThreadKey, launch: Option<LaunchLocation>) -> TerminalDrawerLease {
+        self.drawer_or_panel(key, launch, false)
+    }
+
+    /// A right-panel terminal reads the same location and labels without owning drawer tabs.
+    pub fn panel_terminals(&self, key: &ThreadKey) -> TerminalDrawerLease {
+        self.drawer_or_panel(key, None, true)
+    }
+
+    fn drawer_or_panel(
+        &self,
+        key: &ThreadKey,
+        launch: Option<LaunchLocation>,
+        panel: bool,
+    ) -> TerminalDrawerLease {
         let metadata = self.metadata(&key.environment);
         let service = self.clone();
-        let reconcile = {
+        let reconcile = if panel {
+            AbortHandle::new_pair().0
+        } else {
             let service = self.clone();
             let key = key.clone();
             let metadata = metadata.clone();
@@ -1350,7 +1551,7 @@ impl<P: Platform + Clone + 'static> TerminalSessions<P> {
         let view = {
             let key = key.clone();
             let metadata = metadata.clone();
-            Rc::new(move || service.drawer_view(&key, &metadata, launch.as_ref()))
+            Rc::new(move || service.drawer_view(&key, &metadata, launch.as_ref(), panel))
         };
         let changes = {
             let service = self.clone();
@@ -1392,4 +1593,82 @@ fn apply(
         DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
         &mut generations.borrow_mut(),
     );
+}
+
+#[cfg(test)]
+mod drawer_slots_tests {
+    use super::*;
+    use crate::{ClientStore, testing::environment::shell};
+
+    fn keys(count: usize) -> (StoreSnapshot, Vec<ThreadKey>) {
+        let store = ClientStore::default();
+        let environment = EnvironmentId("terminal-env".into());
+        let session = store.begin_session(environment.clone());
+        let keys: Vec<_> = (0..count)
+            .map(|index| ThreadKey {
+                environment: environment.clone(),
+                thread: ThreadId(format!("thread-{index}")),
+            })
+            .collect();
+        let rows: Vec<_> = keys
+            .iter()
+            .map(|key| (key.thread.0.as_str(), "Thread"))
+            .collect();
+        store.apply_shell(
+            &environment,
+            session,
+            vec![
+                serde_json::from_value(
+                    serde_json::json!({"kind":"snapshot","snapshot":shell(&rows)}),
+                )
+                .expect("fixture shell"),
+            ],
+        );
+        (store.snapshot(), keys)
+    }
+
+    #[test]
+    fn drawer_slots_keep_open_threads_in_visit_order() {
+        let (snapshot, keys) = keys(2);
+        let first = mounted_drawer_threads(&snapshot, &[], Some(&keys[0]), |_| true);
+        let next = mounted_drawer_threads(&snapshot, &first, Some(&keys[1]), |_| true);
+        assert_eq!(next, keys);
+        let back = mounted_drawer_threads(&snapshot, &next, Some(&keys[0]), |_| true);
+        assert_eq!(back, [keys[1].clone(), keys[0].clone()]);
+    }
+
+    #[test]
+    fn drawer_slots_cap_the_hidden_threads() {
+        let (snapshot, keys) = keys(12);
+        let before = mounted_drawer_threads(&snapshot, &keys[..10], Some(&keys[10]), |_| true);
+        assert_eq!(before, keys[..11]);
+        let after = mounted_drawer_threads(&snapshot, &before, Some(&keys[11]), |_| true);
+        assert_eq!(after, keys[1..]);
+    }
+
+    #[test]
+    fn drawer_slots_release_closed_and_archived_threads() {
+        let (mut snapshot, keys) = keys(3);
+        let environment = Rc::make_mut(
+            snapshot
+                .environments
+                .get_mut(&keys[0].environment)
+                .expect("environment"),
+        );
+        let shell = Rc::make_mut(
+            Rc::make_mut(&mut environment.shell)
+                .snapshot
+                .as_mut()
+                .expect("shell"),
+        );
+        let archived = shell.threads.remove(0);
+        shell.archived_threads.push(archived);
+        let after = mounted_drawer_threads(&snapshot, &keys, Some(&keys[2]), |key| key != &keys[1]);
+        assert_eq!(after, keys[2..]);
+        // Either guard is required, independently of the other's input.
+        assert_eq!(
+            mounted_drawer_threads(&snapshot, &keys, Some(&keys[2]), |_| true),
+            keys[1..]
+        );
+    }
 }
