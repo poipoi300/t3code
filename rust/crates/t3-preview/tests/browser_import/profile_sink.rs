@@ -192,3 +192,35 @@ async fn a_profile_another_browser_holds_is_refused() {
     let sink = ChromiumProfileSink::new(executable, profiles).without_sandbox();
     assert!(sink.set("profile-busy", &cookie("a", "1")).await.is_err());
 }
+
+/// A new profile is given back with whatever its browser wrote; a dropped import's guard only
+/// takes it back while it is still empty, since a browser may still be writing to it.
+#[tokio::test]
+async fn a_given_back_profile_goes_whole_and_a_released_one_only_while_empty() {
+    let dir = tempfile::tempdir().expect("dir");
+    let profiles = dir.path().join("profiles");
+    let outside = dir.path().join("outside");
+    mkdir(&outside);
+    write(&outside.join("keep"), "x");
+    let sink = ChromiumProfileSink::new("/nonexistent".into(), profiles.clone());
+
+    assert_eq!(sink.prepare(Target::New("abandoned")).await, Ok(()));
+    let claimed = profiles.join("abandoned");
+    mkdir(&claimed.join("Default"));
+    write(&claimed.join("Default/Cookies"), "browser state");
+    std::os::unix::fs::symlink(&outside, claimed.join("link")).expect("link");
+    sink.abandon("abandoned").await;
+    assert!(!claimed.exists());
+    assert!(
+        outside.join("keep").exists(),
+        "a symlink inside is not followed"
+    );
+
+    assert_eq!(sink.prepare(Target::New("busy")).await, Ok(()));
+    write(&profiles.join("busy/Local State"), "{}");
+    sink.release_unused("busy");
+    assert!(profiles.join("busy/Local State").exists());
+    assert_eq!(sink.prepare(Target::New("empty")).await, Ok(()));
+    sink.release_unused("empty");
+    assert!(!profiles.join("empty").exists());
+}

@@ -56,6 +56,9 @@ async fn imports_into_a_new_profile_and_flushes_once() {
         vec!["chrome"],
         "the Chrome keyring entry, once"
     );
+    // A settled import keeps its new profile: neither given back nor released by the drop guard.
+    let log = sink.log.lock().unwrap();
+    assert!(log.abandoned.is_empty() && log.released.is_empty());
 }
 
 #[tokio::test]
@@ -435,8 +438,10 @@ fn sink_without_browser(
 async fn an_existing_profile_that_was_never_launched_is_a_valid_destination() {
     // `resolvePartitionScope` maps "default" (or any saved profile) to its partition whether or
     // not the browser ever ran it; the directory appears when it first does.
+    // Nothing to write, so this sink (which has no browser) never starts one: the result shows
+    // the destination itself was accepted.
     let home = Home::new();
-    chrome(&home, &[ChromiumRow::plain("a.com", "one", "1")]);
+    chrome(&home, &[]);
     let profiles = home.outside().join("profiles");
     let importer = importer_with(
         &home,
@@ -446,9 +451,12 @@ async fn an_existing_profile_that_was_never_launched_is_a_valid_destination() {
     let result = importer
         .import(&input(Id::Chrome, "Default"), Target::Existing("default"))
         .await;
-    // The destination is accepted; this sink has no browser, so the cookie itself is skipped.
     let result = result.expect("an unlaunched profile is a destination");
-    assert_eq!((result.imported, result.skipped), (0, 1));
+    assert_eq!((result.imported, result.skipped), (0, 0));
+    assert!(
+        !profiles.join("default").exists(),
+        "an existing profile is never created or removed here"
+    );
 }
 
 #[tokio::test]
@@ -582,4 +590,117 @@ fn a_cancelled_import_holds_the_slot_until_its_blocking_work_ends() {
             .all(|(profile, _)| profile == "profile-c"),
         "the cancelled import wrote nothing"
     );
+}
+
+/// TS `getSession` failing is `sessionUnavailable`; a browser that cannot start is the same
+/// failure here, not every cookie skipped. A new profile it was meant for is given back.
+#[tokio::test]
+async fn a_browser_that_cannot_start_fails_the_import_and_gives_the_new_profile_back() {
+    let home = Home::new();
+    chrome(
+        &home,
+        &[
+            ChromiumRow::plain("a.com", "one", "1"),
+            ChromiumRow::plain("b.com", "two", "2"),
+        ],
+    );
+    let profiles = home.outside().join("profiles");
+    let importer = importer_with(
+        &home,
+        sink_without_browser(&profiles),
+        Arc::new(FakeKeyring::none()),
+    );
+    let error = importer
+        .import(&input(Id::Chrome, "Default"), Target::New("fresh"))
+        .await
+        .expect_err("no browser to write with");
+    assert_eq!(error.reason(), Reason::SessionUnavailable);
+    assert!(!profiles.join("fresh").exists());
+    // An existing profile fails the same way and is left where it is.
+    std::fs::create_dir_all(profiles.join("kept")).expect("existing profile");
+    let error = importer
+        .import(&input(Id::Chrome, "Default"), Target::Existing("kept"))
+        .await
+        .expect_err("no browser to write with");
+    assert_eq!(error.reason(), Reason::SessionUnavailable);
+    assert!(profiles.join("kept").is_dir());
+}
+
+/// The wizard saves a new profile only when cookies were imported (`importBrowserCookiesIntoTarget`),
+/// so a new profile that received none is given back rather than left unlisted on disk.
+#[tokio::test]
+async fn a_new_profile_that_received_no_cookie_is_given_back() {
+    let home = Home::new();
+    chrome(&home, &[]);
+    let profiles = home.outside().join("profiles");
+    let result = importer_with(
+        &home,
+        sink_without_browser(&profiles),
+        Arc::new(FakeKeyring::none()),
+    )
+    .import(&input(Id::Chrome, "Default"), Target::New("fresh"))
+    .await
+    .expect("nothing to import is not a failure");
+    assert_eq!((result.imported, result.skipped), (0, 0));
+    assert!(!profiles.join("fresh").exists());
+
+    // Every cookie refused by the destination: the same.
+    let home = Home::new();
+    chrome(&home, &[ChromiumRow::plain("a.com", "reject-me", "1")]);
+    let sink = FakeSink::default();
+    sink.log
+        .lock()
+        .unwrap()
+        .reject_names
+        .insert("reject-me".into());
+    let result = importer(&home, &sink, &FakeKeyring::none())
+        .import(&input(Id::Chrome, "Default"), Target::New("p"))
+        .await
+        .expect("import");
+    assert_eq!((result.imported, result.skipped), (0, 1));
+    assert_eq!(sink.log.lock().unwrap().abandoned, ["p"]);
+}
+
+/// An import dropped after it claimed a new profile gives the still-empty directory back, so
+/// the next attempt can claim it.
+#[test]
+fn a_dropped_import_gives_its_still_empty_new_profile_back() {
+    let home = Home::new();
+    chrome(&home, &[ChromiumRow::plain("a.com", "one", "1")]);
+    let profiles = home.outside().join("profiles");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let keyring = GatedKeyring::new();
+    // Declared after the runtime so it drops first (see the single-flight test).
+    struct ReleaseOnDrop(GatedKeyring);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    let _release = ReleaseOnDrop(keyring.clone());
+    let importer = Arc::new(importer_with(
+        &home,
+        sink_without_browser(&profiles),
+        Arc::new(keyring.clone()),
+    ));
+    let first = {
+        let importer = importer.clone();
+        runtime.spawn(async move {
+            importer
+                .import(&input(Id::Chrome, "Default"), Target::New("fresh"))
+                .await
+        })
+    };
+    keyring.wait_entered();
+    assert!(
+        profiles.join("fresh").is_dir(),
+        "claimed before the keyring"
+    );
+    first.abort();
+    let _ = runtime.block_on(first);
+    assert!(!profiles.join("fresh").exists());
 }

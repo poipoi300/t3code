@@ -34,9 +34,19 @@ pub trait CookieSink: Send + Sync {
     /// refused. An existing profile need not have been opened yet (`resolvePartitionScope` maps
     /// any saved profile, "default" among them, to its partition whether or not it ever ran).
     async fn prepare(&self, target: Target<'_>) -> Result<(), SinkFailure>;
-    /// Gives back a new profile [`CookieSink::prepare`] claimed, when the import ended without
-    /// writing to it.
+    /// Gives back a new profile [`CookieSink::prepare`] claimed, when the import failed or wrote
+    /// no cookie to it (the wizard saves a new profile only when cookies were imported), with
+    /// whatever the sink's own writes left in it.
     async fn abandon(&self, _profile_id: &str) {}
+    /// Gives back a claimed new profile that is still empty, without waiting: the import was
+    /// dropped before it settled.
+    fn release_unused(&self, _profile_id: &str) {}
+    /// Opens the destination for writing. Called once, before the first write, when there is a
+    /// cookie to write. Failing here is the destination being unavailable (TS `getSession`),
+    /// not a cookie it refused.
+    async fn open(&self, _profile_id: &str) -> Result<(), SinkFailure> {
+        Ok(())
+    }
     async fn set(&self, profile_id: &str, cookie: &ImportedCookie) -> Result<(), SinkFailure>;
     /// Makes written cookies durable. Called once, after the last write, when any was written.
     async fn flush(&self, profile_id: &str) -> Result<(), SinkFailure>;
@@ -308,6 +318,13 @@ impl BrowserImporter {
             .prepare(target)
             .await
             .map_err(|_| fail(Reason::SessionUnavailable))?;
+        let mut claim = Claim {
+            sink: self.sink.as_ref(),
+            profile_id: match target {
+                Target::New(id) => Some(id),
+                Target::Existing(_) => None,
+            },
+        };
 
         let read = self
             .read(
@@ -317,15 +334,21 @@ impl BrowserImporter {
                 flight.clone(),
             )
             .await;
-        match read {
+        let result = match read {
             Ok(read) => self.write(profile_id, read).await,
-            Err(reason) => {
-                if let Target::New(id) = target {
-                    self.sink.abandon(id).await;
-                }
-                Err(fail(reason))
-            }
+            Err(reason) => Err(reason),
         }
+        .map_err(fail);
+        let wrote_nothing = result
+            .as_ref()
+            .map_or(true, |written| written.imported == 0);
+        if let Target::New(id) = target
+            && wrote_nothing
+        {
+            self.sink.abandon(id).await;
+        }
+        claim.profile_id = None;
+        result
     }
 
     async fn read(
@@ -348,7 +371,11 @@ impl BrowserImporter {
         &self,
         profile_id: &str,
         read: CookieRead,
-    ) -> Result<BrowserImportResult, ImportError> {
+    ) -> Result<BrowserImportResult, Reason> {
+        if read.cookies.iter().any(plausible) && self.sink.open(profile_id).await.is_err() {
+            self.sink.finish(profile_id).await;
+            return Err(Reason::SessionUnavailable);
+        }
         let mut imported = 0i64;
         let mut skipped = read.undecryptable as i64;
         let mut domains: BTreeSet<String> = read.undecryptable_hosts.iter().cloned().collect();
@@ -376,6 +403,21 @@ impl BrowserImporter {
             skipped,
             skipped_domains: ordered,
         })
+    }
+}
+
+/// A new profile [`CookieSink::prepare`] claimed, given back if the import is dropped before it
+/// settles. Only a directory that is still empty goes; the import disarms it once it settled.
+struct Claim<'a> {
+    sink: &'a dyn CookieSink,
+    profile_id: Option<&'a str>,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if let Some(profile_id) = self.profile_id {
+            self.sink.release_unused(profile_id);
+        }
     }
 }
 

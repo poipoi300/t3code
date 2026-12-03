@@ -258,6 +258,8 @@ pub struct SinkLog {
     pub reject_names: BTreeSet<String>,
     pub existence_checks: usize,
     pub abandoned: Vec<String>,
+    /// Claims given back by a dropped import's guard.
+    pub released: Vec<String>,
 }
 
 #[derive(Clone, Default)]
@@ -304,6 +306,13 @@ impl CookieSink for FakeSink {
         let mut log = self.log.lock().unwrap();
         log.existing.remove(profile_id);
         log.abandoned.push(profile_id.to_owned());
+    }
+    fn release_unused(&self, profile_id: &str) {
+        self.log
+            .lock()
+            .unwrap()
+            .released
+            .push(profile_id.to_owned());
     }
     async fn set(&self, profile_id: &str, cookie: &ImportedCookie) -> Result<(), SinkFailure> {
         let mut log = self.log.lock().unwrap();

@@ -253,8 +253,28 @@ impl CookieSink for ChromiumProfileSink {
     }
 
     async fn abandon(&self, profile_id: &str) {
-        // Only an empty directory is removed: anything inside is not this import's to delete.
-        let _ = tokio::fs::remove_dir(self.directory(profile_id)).await;
+        // The directory was created for this import (`create_dir` in `prepare`), so what is in it
+        // is what this sink's browser wrote. Removal does not follow symlinks inside it.
+        let _ = tokio::fs::remove_dir_all(self.directory(profile_id)).await;
+    }
+
+    fn release_unused(&self, profile_id: &str) {
+        // Only an empty directory: a browser this sink started may still be writing to it.
+        let _ = std::fs::remove_dir(self.directory(profile_id));
+    }
+
+    async fn open(&self, profile_id: &str) -> Result<(), SinkFailure> {
+        let mut guard = self.session.lock().await;
+        if guard
+            .as_ref()
+            .is_none_or(|open| open.profile_id != profile_id)
+        {
+            if let Some(stale) = guard.take() {
+                let _ = stale.close().await;
+            }
+            *guard = Some(self.launch(profile_id).await?);
+        }
+        Ok(())
     }
 
     async fn set(&self, profile_id: &str, cookie: &ImportedCookie) -> Result<(), SinkFailure> {
