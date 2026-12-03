@@ -6991,8 +6991,12 @@ name = "t3-client"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "crc32fast",
  "futures",
+ "imara-diff",
+ "log",
  "percent-encoding",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
