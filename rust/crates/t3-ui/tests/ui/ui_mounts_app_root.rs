@@ -1102,7 +1102,7 @@ fn a_settings_route_renders_the_shell_with_its_navigation_and_pages() {
 
 #[test]
 fn a_settings_page_not_built_yet_renders_inside_the_shell() {
-    let mut app = start_host_tree(DESKTOP, SettingsPage::Voice);
+    let mut app = start_host_tree(DESKTOP, SettingsPage::SnapShot);
     app.wait_for("This screen is not built yet in the Rust client.")
         .expect("the page's not-built body");
     assert!(

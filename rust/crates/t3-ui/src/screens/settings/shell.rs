@@ -624,6 +624,9 @@ pub fn screen_for<P: t3_client::platform::Platform + Clone + 'static>(
         if page == SettingsPage::Projects {
             provide_context(super::projects::Services::new(client));
         }
+        if page == SettingsPage::Voice {
+            provide_context(super::voice::Services::new(client));
+        }
         if page == SettingsPage::SourceControl {
             provide_context(super::source_control::Services::new(client));
         }
