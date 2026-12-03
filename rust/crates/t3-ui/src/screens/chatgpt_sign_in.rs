@@ -37,6 +37,7 @@ use crate::{
         services::links::{LinkOpener, link_opener_here},
         tasks::TaskOwner,
     },
+    screens::settings::shell::region,
     theme::tw,
     ui::{
         button::{ButtonContent, ButtonSize, ButtonVariant, button},
@@ -117,6 +118,20 @@ struct Picker {
     key: Key,
     accounts: Vec<(String, String)>,
     select: Rc<dyn Fn(String)>,
+    removal: Option<AccountRemoval>,
+}
+
+/// `ChatGptAccountPicker`'s "Remove connection": the saved accounts as the live sign-in state
+/// lists them, and how to remove one.
+#[derive(Clone)]
+pub(crate) struct AccountRemoval {
+    /// The saved accounts, tracked: `(auth method, name, removable)`.
+    pub(crate) accounts: Rc<dyn Fn() -> Vec<(String, String, bool)>>,
+    /// The session may remove saved sign-ins (`providers:manage`).
+    pub(crate) allowed: bool,
+    pub(crate) busy: Signal<bool>,
+    pub(crate) error: Signal<Option<String>>,
+    pub(crate) remove: Rc<dyn Fn(String)>,
 }
 
 pub(crate) struct SignIn {
@@ -541,10 +556,22 @@ impl SignIn {
         accounts: Vec<(String, String)>,
         select: impl Fn(String) + 'static,
     ) {
+        self.pick_account_with(key, accounts, select, None);
+    }
+
+    /// [`Self::pick_account`] that can also remove a saved account.
+    pub(crate) fn pick_account_with(
+        &self,
+        key: Key,
+        accounts: Vec<(String, String)>,
+        select: impl Fn(String) + 'static,
+        removal: Option<AccountRemoval>,
+    ) {
         self.picker.set(Some(Shared(Rc::new(Picker {
             key,
             accounts,
             select: Rc::new(select),
+            removal,
         }))));
         self.picker_open.set(true);
     }
@@ -581,36 +608,99 @@ pub(crate) fn account_picker(sign_in: Rc<SignIn>) -> AnyElement {
                 let Some(Shared(picker)) = picker.get_untracked() else {
                     return view().into_element();
                 };
-                let chosen = signal(
-                    picker
-                        .accounts
-                        .first()
-                        .map_or_else(|| CHANGE_ACCOUNT.to_owned(), |(id, _)| id.clone()),
+                // The saved accounts as listed now: a removed one leaves the list.
+                let listed = {
+                    let picker = picker.clone();
+                    computed(move || match &picker.removal {
+                        Some(removal) => (removal.accounts)(),
+                        None => picker
+                            .accounts
+                            .iter()
+                            .map(|(id, name)| (id.clone(), name.clone(), false))
+                            .collect(),
+                    })
+                };
+                let chosen = signal(None::<String>);
+                // ChatGptAccountPicker's selectedMethodId: the choice while it is listed, else
+                // the first account, else a different account.
+                let selected = computed(move || {
+                    let accounts = listed.get();
+                    match chosen.get() {
+                        Some(id) if id == CHANGE_ACCOUNT => id,
+                        Some(id) if accounts.iter().any(|(listed, ..)| *listed == id) => id,
+                        _ => accounts
+                            .first()
+                            .map_or_else(|| CHANGE_ACCOUNT.to_owned(), |(id, ..)| id.clone()),
+                    }
+                });
+                let rows = region(
+                    move || listed.get(),
+                    move |accounts| {
+                        let options = accounts
+                            .into_iter()
+                            .map(|(id, name, _)| (id, name))
+                            .chain([(CHANGE_ACCOUNT.to_owned(), t("Use a different account"))]);
+                        let mut rows = view().app_class(tw("flex flex-col gap-3"));
+                        for (id, name) in options {
+                            let (checked, select) = (id.clone(), id);
+                            rows = rows.child(
+                                view()
+                                    .app_class(tw(
+                                        "flex flex-row items-center gap-3 rounded-lg border px-3 py-3",
+                                    ))
+                                    .child(radio(
+                                        SharedString::from(name.clone()),
+                                        ControlState {
+                                            checked: Prop::bind(move || {
+                                                selected.with(|id| *id == checked)
+                                            }),
+                                            ..Default::default()
+                                        },
+                                        move |_| chosen.set(Some(select.clone())),
+                                    ))
+                                    .child(text(name).app_class(tw("min-w-0 text-sm font-medium"))),
+                            );
+                        }
+                        rows
+                    },
                 );
-                let options = picker
-                    .accounts
-                    .iter()
-                    .cloned()
-                    .chain([(CHANGE_ACCOUNT.to_owned(), t("Use a different account"))]);
-                let mut rows = view().app_class(tw("flex flex-col gap-3"));
-                for (id, name) in options {
-                    let (checked, select) = (id.clone(), id);
-                    rows = rows.child(
-                        view()
-                            .app_class(tw(
-                                "flex flex-row items-center gap-3 rounded-lg border px-3 py-3",
-                            ))
-                            .child(radio(
-                                SharedString::from(name.clone()),
-                                ControlState {
-                                    checked: Prop::bind(move || chosen.with(|id| *id == checked)),
-                                    ..Default::default()
-                                },
-                                move |_| chosen.set(select.clone()),
-                            ))
-                            .child(text(name).app_class(tw("min-w-0 text-sm font-medium"))),
-                    );
-                }
+                let removal = picker.removal.clone().map(|removal| {
+                    let (error, busy) = (removal.error, removal.busy);
+                    let removable = computed(move || {
+                        let id = selected.get();
+                        listed.with(|accounts| {
+                            accounts
+                                .iter()
+                                .any(|(listed, _, removable)| *listed == id && *removable)
+                        })
+                    });
+                    view()
+                        .child(region(
+                            move || error.get(),
+                            |error| {
+                                error.map(|error| {
+                                    text(error)
+                                        .role(AccessibilityRole::Alert)
+                                        .app_class(tw("text-sm text-destructive"))
+                                })
+                            },
+                        ))
+                        .child(region(
+                            move || removable.get(),
+                            move |removable| {
+                                let remove = removal.remove.clone();
+                                removable.then(|| {
+                                    button(
+                                        ButtonContent::Label(t("Remove connection")),
+                                        ButtonVariant::Ghost,
+                                        ButtonSize::Xs,
+                                        move || busy.get() || !removal.allowed,
+                                        move || remove(selected.get_untracked()),
+                                    )
+                                })
+                            },
+                        ))
+                });
                 let select = picker.select.clone();
                 view()
                     .app_class(tw("flex flex-col gap-3 px-6 py-4"))
@@ -619,13 +709,14 @@ pub(crate) fn account_picker(sign_in: Rc<SignIn>) -> AnyElement {
                         "On OpenAI, sign in with the account you choose here.".into()
                     }))
                     .child(radio_group("ChatGPT account to connect", rows))
+                    .child(removal)
                     .child(press(
                         "Continue with ChatGPT",
                         ButtonVariant::Default,
                         false,
                         move || {
                             open.set(false);
-                            select(chosen.get_untracked());
+                            select(selected.get_untracked());
                         },
                     ))
                     .into_element()

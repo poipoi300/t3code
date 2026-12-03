@@ -6,7 +6,7 @@ use t3_contracts::{
         AcpRegistryListSessionsResult, AcpRegistryManagedBinaryUninstallInput,
     },
     auth::AuthEnvironmentScope as Scope,
-    base_schemas::ProjectId,
+    base_schemas::{ProjectId, TrimmedNonEmptyString},
     device::DeviceToolVersions,
     model::PROVIDER_DISPLAY_NAMES,
     provider_instance::{
@@ -14,13 +14,15 @@ use t3_contracts::{
         default_instance_id_for_driver,
     },
     provider_setup::{
-        ProviderAuthCancelInput, ProviderAuthRespondInput, ProviderAuthStartInput,
-        ProviderAuthState, ProviderInstallCancelInput, ProviderInstallState, ProviderSetupInput,
+        ProviderAuthCancelInput, ProviderAuthCompleteInput, ProviderAuthRemoveMethodInput,
+        ProviderAuthRespondInput, ProviderAuthResponse, ProviderAuthStartInput, ProviderAuthState,
+        ProviderInstallCancelInput, ProviderInstallState, ProviderSetupInput,
     },
     rpc::{
-        WsProviderAuthCancelRpc, WsProviderAuthLogoutRpc, WsProviderAuthRespondRpc,
-        WsProviderAuthStartRpc, WsProviderAuthSubscribeRpc, WsProviderInstallCancelRpc,
-        WsProviderInstallRemoveRpc, WsProviderInstallStartRpc, WsProviderInstallSubscribeRpc,
+        WsProviderAuthCancelRpc, WsProviderAuthCompleteRpc, WsProviderAuthLogoutRpc,
+        WsProviderAuthRemoveMethodRpc, WsProviderAuthRespondRpc, WsProviderAuthStartRpc,
+        WsProviderAuthSubscribeRpc, WsProviderInstallCancelRpc, WsProviderInstallRemoveRpc,
+        WsProviderInstallStartRpc, WsProviderInstallSubscribeRpc,
         WsServerDeleteAcpRegistrySessionRpc, WsServerImportAcpRegistrySessionRpc,
         WsServerListAcpRegistrySessionsRpc, WsServerRefreshProvidersRpc,
         WsServerUninstallAcpRegistryManagedBinaryRpc, WsServerUpdateSettingsPayload,
@@ -33,11 +35,13 @@ use crate::{
     ClientError,
     composition::ClientRuntime,
     platform::Platform,
-    rpc::{RpcEndpoint, SessionEndpoint},
+    rpc::{RpcCallError, RpcEndpoint, SessionEndpoint},
     services::settings::scoped::{SettingsPatch, required_scopes_for_server_settings_patch},
     types::EnvironmentId,
 };
 
+#[cfg(test)]
+mod bound_tests;
 pub mod chatgpt;
 
 pub const DEVICE_TOOL_UPDATE_OWNERSHIP: &str = "This environment's T3 server chooses device tool versions for itself and its SSH hosts. Update that server to receive newer tool versions; updating only your browser or mobile app does not update a remote server.";
@@ -330,31 +334,7 @@ impl<P: Platform + Clone + 'static> ProviderSettings<P> {
         mutation: Option<ProviderInstanceMutation>,
     ) -> Result<(), ClientError> {
         let session = self.session(environment)?;
-        let mut scopes = if patch.is_empty() && mutation.is_some() {
-            Vec::new()
-        } else {
-            required_scopes_for_server_settings_patch(&patch)
-        };
-        if mutation.is_some() {
-            scopes.push(Scope::ProvidersManage);
-        }
-        if scopes
-            .into_iter()
-            .any(|scope| session.grants_scope(scope) != Some(true))
-        {
-            return Err(ClientError::PermissionDenied {
-                method: "server.updateSettings".into(),
-            });
-        }
-        let input = WsServerUpdateSettingsPayload {
-            patch: serde_json::from_value(serde_json::to_value(patch)?)?,
-            provider_instance_mutation: mutation,
-        };
-        session
-            .command::<WsServerUpdateSettingsRpc>(input)
-            .await
-            .map_err(crate::rpc::RpcCallError::into_client_error)?;
-        Ok(())
+        save_on(&session, patch, mutation, RpcCallError::into_client_error).await
     }
 
     pub async fn update(
@@ -369,8 +349,18 @@ impl<P: Platform + Clone + 'static> ProviderSettings<P> {
     pub async fn update_model_preferences(
         &self,
         environment: &EnvironmentId,
-        mut patch: SettingsPatch,
+        patch: SettingsPatch,
     ) -> Result<(), ClientError> {
+        let patch = self.seed_model_preferences(environment, patch).await?;
+        self.update(environment, patch).await
+    }
+
+    /// `patch` with this device's model preferences to migrate, if the server has none yet.
+    async fn seed_model_preferences(
+        &self,
+        environment: &EnvironmentId,
+        mut patch: SettingsPatch,
+    ) -> Result<SettingsPatch, ClientError> {
         let snapshot = self.0.store().snapshot();
         let settings = &snapshot
             .environments
@@ -403,7 +393,7 @@ impl<P: Platform + Clone + 'static> ProviderSettings<P> {
                 patch.insert("migrateModelPreferences".into(), Value::Object(migration));
             }
         }
-        self.update(environment, patch).await
+        Ok(patch)
     }
 
     pub async fn mutate_instance(
@@ -421,6 +411,20 @@ impl<P: Platform + Clone + 'static> ProviderSettings<P> {
         id: ProviderInstanceId,
         enabled: bool,
     ) -> Result<(), ClientError> {
+        let settings_write = self.grants(environment, Scope::SettingsWrite);
+        let (patch, mutation) = self.enable_change(environment, id, enabled, settings_write)?;
+        self.save(environment, patch, Some(mutation)).await
+    }
+
+    /// The write that turns `id` on or off. With `settings_write`, turning off the text
+    /// generation provider also resets its selection.
+    fn enable_change(
+        &self,
+        environment: &EnvironmentId,
+        id: ProviderInstanceId,
+        enabled: bool,
+        settings_write: bool,
+    ) -> Result<(SettingsPatch, ProviderInstanceMutation), ClientError> {
         let snapshot = self.0.store().snapshot();
         let config = snapshot
             .environments
@@ -456,7 +460,7 @@ impl<P: Platform + Clone + 'static> ProviderSettings<P> {
         }
         let mut patch = SettingsPatch::default();
         if !enabled
-            && self.grants(environment, Scope::SettingsWrite)
+            && settings_write
             && crate::services::settings::models::text_generation_selection(
                 &config.settings,
                 &config.providers.0,
@@ -471,15 +475,294 @@ impl<P: Platform + Clone + 'static> ProviderSettings<P> {
                 serde_json::to_value(default)?,
             );
         }
-        self.save(
-            environment,
+        Ok((
             patch,
-            Some(ProviderInstanceMutation::Upsert {
+            ProviderInstanceMutation::Upsert {
                 instance_id: id,
                 instance,
-            }),
+            },
+        ))
+    }
+
+    /// The id of a ChatGPT account added as its own Codex instance (`codex_${randomUUID()}`).
+    pub fn new_chatgpt_account_id(&self) -> Result<ProviderInstanceId, ClientError> {
+        let id = crate::operations::allocate_command_id(self.0.platform(), None)?;
+        Ok(ProviderInstanceId(format!("codex_{}", id.0)))
+    }
+
+    /// Ties provider writes to `environment`'s current session.
+    pub fn bind(
+        &self,
+        environment: &EnvironmentId,
+    ) -> Result<BoundProviderSettings<P>, ClientError> {
+        Ok(BoundProviderSettings {
+            binding: self.0.bind_action(environment, ())?,
+            settings: self.clone(),
+            environment: environment.clone(),
+        })
+    }
+}
+
+/// `server.updateSettings` on `session`, refused before sending unless it grants every scope
+/// the patch and mutation need.
+async fn save_on(
+    session: &SessionEndpoint,
+    patch: SettingsPatch,
+    mutation: Option<ProviderInstanceMutation>,
+    failure: fn(RpcCallError) -> ClientError,
+) -> Result<(), ClientError> {
+    let mut scopes = if patch.is_empty() && mutation.is_some() {
+        Vec::new()
+    } else {
+        required_scopes_for_server_settings_patch(&patch)
+    };
+    if mutation.is_some() {
+        scopes.push(Scope::ProvidersManage);
+    }
+    if scopes
+        .into_iter()
+        .any(|scope| session.grants_scope(scope) != Some(true))
+    {
+        return Err(ClientError::PermissionDenied {
+            method: "server.updateSettings".into(),
+        });
+    }
+    let input = WsServerUpdateSettingsPayload {
+        patch: serde_json::from_value(serde_json::to_value(patch)?)?,
+        provider_instance_mutation: mutation,
+    };
+    session
+        .command::<WsServerUpdateSettingsRpc>(input)
+        .await
+        .map_err(failure)?;
+    Ok(())
+}
+
+/// A bound write that never left is refused as a replaced session; one whose reply was lost
+/// may have applied.
+fn bound_failure(error: RpcCallError) -> ClientError {
+    match error {
+        RpcCallError::Unknown => ClientError::DeliveryUnknown,
+        RpcCallError::NotSent(ClientError::Disconnected) => ClientError::SessionChanged,
+        error => error.into_client_error(),
+    }
+}
+
+/// The longest pasted redirect URL `provider.auth.complete` takes (`ProviderAuthCompleteInput`).
+pub const MAX_CALLBACK_URL_LENGTH: usize = 16_384;
+/// The most terminal input one `provider.auth.respond` carries (`ProviderAuthResponse`).
+pub const MAX_TERMINAL_INPUT_LENGTH: usize = 4_096;
+
+/// Provider writes on the session a view was opened on (`SessionBoundAction`). Once that
+/// session is replaced every write is refused with `SessionChanged` and nothing is sent. A
+/// write whose reply is lost is `DeliveryUnknown`; nothing here sends it again.
+#[derive(Clone)]
+pub struct BoundProviderSettings<P: Platform + Clone + 'static> {
+    settings: ProviderSettings<P>,
+    environment: EnvironmentId,
+    binding: crate::services::sessions::SessionBoundAction<()>,
+}
+
+impl<P: Platform + Clone + 'static> BoundProviderSettings<P> {
+    pub fn environment(&self) -> &EnvironmentId {
+        &self.environment
+    }
+
+    fn session(&self) -> Result<SessionEndpoint, ClientError> {
+        self.binding.endpoint(&self.settings.0, Some(&()))
+    }
+
+    /// The bound session, refused before sending without `providers:manage`.
+    fn manage(&self) -> Result<SessionEndpoint, ClientError> {
+        let session = self.session()?;
+        if session.grants_scope(Scope::ProvidersManage) != Some(true) {
+            return Err(ClientError::PermissionDenied {
+                method: "providers:manage".into(),
+            });
+        }
+        Ok(session)
+    }
+
+    /// One provider setup command; its typed failure reads as its `detail`, as TS shows it.
+    async fn setup<M: crate::rpc::RpcMethod>(
+        &self,
+        input: M::Input,
+    ) -> Result<M::Output, ClientError>
+    where
+        M::Output: 'static,
+    {
+        self.manage()?
+            .command::<M>(input)
+            .await
+            .map_err(chatgpt::command_error)
+    }
+
+    pub async fn update(&self, patch: SettingsPatch) -> Result<(), ClientError> {
+        save_on(&self.session()?, patch, None, bound_failure).await
+    }
+
+    pub async fn update_model_preferences(&self, patch: SettingsPatch) -> Result<(), ClientError> {
+        self.session()?;
+        let patch = self
+            .settings
+            .seed_model_preferences(&self.environment, patch)
+            .await?;
+        self.update(patch).await
+    }
+
+    pub async fn mutate_instance(
+        &self,
+        mutation: ProviderInstanceMutation,
+    ) -> Result<(), ClientError> {
+        save_on(
+            &self.session()?,
+            SettingsPatch::default(),
+            Some(mutation),
+            bound_failure,
         )
         .await
+    }
+
+    pub async fn set_enabled(
+        &self,
+        id: ProviderInstanceId,
+        enabled: bool,
+    ) -> Result<(), ClientError> {
+        let session = self.session()?;
+        let settings_write = session.grants_scope(Scope::SettingsWrite) == Some(true);
+        let (patch, mutation) =
+            self.settings
+                .enable_change(&self.environment, id, enabled, settings_write)?;
+        save_on(&session, patch, Some(mutation), bound_failure).await
+    }
+
+    pub async fn refresh(&self) -> Result<(), ClientError> {
+        let input = serde_json::from_value(json!({"refreshModels":true,"reloadSecrets":true}))?;
+        self.session()?
+            .command::<WsServerRefreshProvidersRpc>(input)
+            .await
+            .map_err(bound_failure)?;
+        Ok(())
+    }
+
+    pub async fn start_auth(
+        &self,
+        input: ProviderAuthStartInput,
+    ) -> Result<ProviderAuthState, ClientError> {
+        self.setup::<WsProviderAuthStartRpc>(input).await
+    }
+
+    pub async fn respond_auth(
+        &self,
+        input: ProviderAuthRespondInput,
+    ) -> Result<ProviderAuthState, ClientError> {
+        if let ProviderAuthResponse::Terminal { data, .. } = &input.response
+            && data.encode_utf16().count() > MAX_TERMINAL_INPUT_LENGTH
+        {
+            return Err(ClientError::InvalidPayload(
+                "Terminal input is longer than one response takes.".into(),
+            ));
+        }
+        self.setup::<WsProviderAuthRespondRpc>(input).await
+    }
+
+    /// Finishes a browser sign-in with the redirect URL the user pasted. The URL is only
+    /// passed on: the server that started the sign-in checks it belongs to it.
+    pub async fn complete_auth(
+        &self,
+        instance_id: ProviderInstanceId,
+        flow_id: TrimmedNonEmptyString,
+        callback_url: &str,
+    ) -> Result<ProviderAuthState, ClientError> {
+        let callback_url = callback_url.trim();
+        if callback_url.is_empty() || callback_url.encode_utf16().count() > MAX_CALLBACK_URL_LENGTH
+        {
+            return Err(ClientError::InvalidPayload(
+                "Paste the full redirect URL.".into(),
+            ));
+        }
+        self.setup::<WsProviderAuthCompleteRpc>(ProviderAuthCompleteInput {
+            instance_id,
+            flow_id,
+            callback_url: TrimmedNonEmptyString(callback_url.to_owned()),
+        })
+        .await
+    }
+
+    pub async fn cancel_auth(
+        &self,
+        input: ProviderAuthCancelInput,
+    ) -> Result<ProviderAuthState, ClientError> {
+        self.setup::<WsProviderAuthCancelRpc>(input).await
+    }
+
+    pub async fn logout(
+        &self,
+        input: ProviderSetupInput,
+    ) -> Result<ProviderAuthState, ClientError> {
+        self.setup::<WsProviderAuthLogoutRpc>(input).await
+    }
+
+    /// Removes a saved sign-in (`ChatGptAccountPicker`'s "Remove connection").
+    pub async fn remove_auth_method(
+        &self,
+        input: ProviderAuthRemoveMethodInput,
+    ) -> Result<ProviderAuthState, ClientError> {
+        self.setup::<WsProviderAuthRemoveMethodRpc>(input).await
+    }
+
+    pub async fn start_install(
+        &self,
+        input: ProviderSetupInput,
+    ) -> Result<ProviderInstallState, ClientError> {
+        self.setup::<WsProviderInstallStartRpc>(input).await
+    }
+
+    pub async fn cancel_install(
+        &self,
+        input: ProviderInstallCancelInput,
+    ) -> Result<ProviderInstallState, ClientError> {
+        self.setup::<WsProviderInstallCancelRpc>(input).await
+    }
+
+    pub async fn remove_install(
+        &self,
+        input: ProviderSetupInput,
+    ) -> Result<ProviderInstallState, ClientError> {
+        self.setup::<WsProviderInstallRemoveRpc>(input).await
+    }
+
+    pub async fn uninstall_registry_binary(
+        &self,
+        input: AcpRegistryManagedBinaryUninstallInput,
+    ) -> Result<(), ClientError> {
+        self.manage()?
+            .command::<WsServerUninstallAcpRegistryManagedBinaryRpc>(input)
+            .await
+            .map(drop)
+            .map_err(bound_failure)
+    }
+
+    pub async fn import_session(
+        &self,
+        input: AcpRegistryImportSessionInput,
+    ) -> Result<crate::types::ThreadId, ClientError> {
+        self.session()?
+            .command::<WsServerImportAcpRegistrySessionRpc>(input)
+            .await
+            .map(|result| result.thread_id)
+            .map_err(bound_failure)
+    }
+
+    pub async fn delete_session(
+        &self,
+        input: AcpRegistryDeleteSessionInput,
+    ) -> Result<(), ClientError> {
+        self.session()?
+            .command::<WsServerDeleteAcpRegistrySessionRpc>(input)
+            .await
+            .map(drop)
+            .map_err(bound_failure)
     }
 }
 

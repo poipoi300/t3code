@@ -79,19 +79,24 @@ fn Providers(props: ProvidersFixture) -> impl IntoElement {
             spawn(future);
         });
     });
-    let server = if props.scenario == "managed" {
+    let managed_scenario = props.scenario.starts_with("managed");
+    let server = if managed_scenario {
         FakeEnvironment::at_origin("provider-machine", "http://localhost:3499", spawner.clone())
     } else {
         FakeEnvironment::new("provider-machine", spawner.clone())
     };
-    server.set_permissions(&[
-        "orchestration:read",
-        "orchestration:operate",
-        "providers:manage",
-        "settings:write",
-        "terminal:read",
-        "terminal:operate",
-    ]);
+    if props.scenario == "read-only" {
+        server.set_permissions(&["orchestration:read", "settings:write"]);
+    } else {
+        server.set_permissions(&[
+            "orchestration:read",
+            "orchestration:operate",
+            "providers:manage",
+            "settings:write",
+            "terminal:read",
+            "terminal:operate",
+        ]);
+    }
     server.edit_config(|config| {
         config["environment"]["platform"]["os"] = json!("linux");
         config["providers"] = json!([{
@@ -161,10 +166,10 @@ fn Providers(props: ProvidersFixture) -> impl IntoElement {
         if !props.scenario.is_empty() {
             config["providers"][0]["auth"]["status"] = json!("unknown");
         }
-        if props.scenario == "managed" || props.scenario == "remote-managed" {
+        if managed_scenario || props.scenario == "remote-managed" {
             config["settings"]["providerInstances"]["codex"]["config"] = json!({"setupMode":"managed"});
         }
-        if props.scenario == "install" || props.scenario == "managed" {
+        if props.scenario == "install" || managed_scenario {
             config["providers"][0]["setup"]["canInstall"] = json!(true);
             if props.scenario == "install" {
                 config["settings"]["providerInstances"]["codex"]["enabled"] = json!(false);
@@ -173,12 +178,29 @@ fn Providers(props: ProvidersFixture) -> impl IntoElement {
     });
     let saved = serde_json::to_value(t3_contracts::settings::ServerSettings::default())
         .expect("settings reply");
-    if props.scenario == "hub-disconnect" {
-        // The hub write reaches the server, which never answers before the socket drops.
-        let reply = stored(server.defer_reply("server.updateSettings"));
+    if props.scenario == "terminal-refused" {
+        // The first keystroke's reply is held; ctrl+shift+e refuses it.
+        let reply = stored(Some(server.defer_reply("provider.auth.respond")));
+        on_key("ctrl+shift+e", move |_| {
+            if let Some(reply) = reply.replace(None) {
+                let _ = reply.send(Err(json!({
+                    "_tag":"ProviderSetupError","instanceId":"codex","operation":"respond",
+                    "detail":"The sign-in program exited."
+                })));
+            }
+        });
+    }
+    let deferred = match props.scenario.as_str() {
+        "hub-disconnect" => Some("server.updateSettings"),
+        "callback-lost" => Some("provider.auth.complete"),
+        _ => None,
+    };
+    if let Some(method) = deferred {
+        // The write reaches the server, which never answers before the socket drops.
+        let reply = stored(server.defer_reply(method));
         let host = server.clone();
         on_key("ctrl+shift+d", move |_| {
-            assert_eq!(host.calls("server.updateSettings").len(), 1);
+            assert_eq!(host.calls(method).len(), 1);
             host.disconnect_sockets();
             reply.with(|_| ());
         });
@@ -237,7 +259,7 @@ fn Providers(props: ProvidersFixture) -> impl IntoElement {
     let script_log = Rc::new(RefCell::new(WireLog::new()));
     let mut streams = BTreeMap::new();
     let initial = match props.scenario.as_str() {
-        "terminal" => auth(
+        "terminal" | "terminal-refused" => auth(
             "waiting",
             json!({"type":"terminal","id":"auth-interaction","output":"Private prompt"}),
         ),
@@ -252,6 +274,22 @@ fn Providers(props: ProvidersFixture) -> impl IntoElement {
             let mut waiting = auth("waiting", Value::Null);
             waiting["authorizationUrl"] = json!("https://signin.test/fallback");
             waiting
+        }
+        "callback" | "callback-refused" | "callback-lost" | "managed-waiting" => auth(
+            "waiting",
+            json!({
+                "type":"browser","id":"auth-interaction","url":"https://signin.test/callback",
+                "requiresConsent":false,"acceptsCallback":true
+            }),
+        ),
+        "managed-saved" => {
+            let mut idle = auth("idle", Value::Null);
+            idle["methods"] = json!([
+                {"id":"chatgpt","name":"Sign in with ChatGPT","description":null,"type":"agent"},
+                {"id":"chatgpt-profile:work","name":"work@example.com","description":null,"type":"agent","canRemove":true},
+                {"id":"chatgpt-change-account","name":"Use a different ChatGPT account","description":null,"type":"agent"}
+            ]);
+            idle
         }
         "signed-in" => auth("succeeded", Value::Null),
         "invalid-url" => auth(
@@ -271,9 +309,9 @@ fn Providers(props: ProvidersFixture) -> impl IntoElement {
         _ => auth("idle", Value::Null),
     };
     streams.insert("provider.auth.subscribe", initial);
-    if matches!(props.scenario.as_str(), "install" | "managed") {
+    if props.scenario == "install" || managed_scenario {
         let mut runtime = install("idle");
-        if props.scenario == "managed" {
+        if managed_scenario {
             runtime["installedVersion"] = runtime["version"].clone();
         }
         streams.insert("provider.install.subscribe", runtime);
@@ -294,15 +332,38 @@ fn Providers(props: ProvidersFixture) -> impl IntoElement {
                 Err(
                     json!({"_tag":"ProviderSetupError","instanceId":"codex","operation":"respond","detail":"Consent refused"}),
                 )
+            } else if props.scenario == "terminal" {
+                // The sign-in program turns echo off: what is typed never comes back.
+                Ok(auth(
+                    "waiting",
+                    json!({"type":"terminal","id":"auth-interaction","output":"Private prompt"}),
+                ))
             } else {
                 Ok(auth("waiting", Value::Null))
             },
         ),
+        (
+            "provider.auth.complete",
+            if props.scenario == "callback-refused" {
+                Err(json!({
+                    "_tag":"ProviderSetupError","instanceId":"codex","operation":"complete",
+                    "detail":"This redirect URL does not belong to the active ChatGPT sign-in."
+                }))
+            } else {
+                Ok(auth("verifying", Value::Null))
+            },
+        ),
+        ("provider.auth.removeMethod", Ok(auth("idle", Value::Null))),
         ("provider.install.start", Ok(install("downloading"))),
         ("provider.install.cancel", Ok(install("cancelled"))),
         ("provider.install.remove", Ok(install("succeeded"))),
     ] {
         server.register(method, TestCallKind::Unary);
+        if method == "provider.auth.respond" && props.scenario == "terminal" {
+            for _ in 0..64 {
+                server.reply(method, response.clone());
+            }
+        }
         server.reply(method, response);
     }
     let store = ClientStore::default();
@@ -349,7 +410,7 @@ fn Providers(props: ProvidersFixture) -> impl IntoElement {
         assert!(store.set_config(&id, environment.session, config));
     });
     let reconnected = signal(false);
-    if props.scenario == "reconnect-confirmation" {
+    {
         let runtime = client.clone();
         let spawn = spawner.clone();
         on_key("ctrl+shift+r", move |_| {
@@ -410,6 +471,8 @@ fn Providers(props: ProvidersFixture) -> impl IntoElement {
                 "provider.auth.respond",
                 "provider.auth.cancel",
                 "provider.auth.logout",
+                "provider.auth.complete",
+                "provider.auth.removeMethod",
                 "provider.install.start",
                 "provider.install.cancel",
                 "provider.install.remove",
@@ -458,7 +521,7 @@ fn start_scenario(
         ui_sets: t3_ui::registries(),
         viewport: size(px(width), px(1400.0)),
         ..EngineConfig::new(Root::new::<Providers>(move || ProvidersFixture {
-            two_environments: scenario != "managed",
+            two_environments: !scenario.starts_with("managed"),
             probe: root_probe,
             scenario: scenario.clone(),
         }))
@@ -803,21 +866,236 @@ impl WebSocket for ScriptSocket {
     }
 }
 
+/// Records whether each mounted input is masked (`InputConfig::secure`), as it mounts.
+fn observe_secure(
+    app: &mut Headless,
+) -> std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<nsh_core::NodeId, bool>>> {
+    let secure = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let observed = secure.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let nsh_core::MountItem::Input { id, config } = item {
+                observed
+                    .lock()
+                    .expect("input configs")
+                    .insert(*id, config.secure);
+            }
+        }
+    });
+    secure
+}
+
+fn assert_masked(
+    app: &Headless,
+    secure: &std::sync::Mutex<std::collections::BTreeMap<nsh_core::NodeId, bool>>,
+    field: &str,
+) {
+    let id = app.screen().id(field).expect("the field");
+    assert_eq!(
+        secure.lock().expect("input configs").get(&id),
+        Some(&true),
+        "{field} is masked"
+    );
+}
+
 fn scenario(name: &str) -> (Headless, Probe) {
     start_scenario(1280.0, nsh_core::platform::Idiom::Desktop, name)
 }
 
+/// ProviderAuthTerminal: the program's output is shown and what is typed goes to it, in order,
+/// without being echoed here; Cancel still ends the flow.
 #[test]
-fn auth_terminal_does_not_display_or_accept_secret_input() {
+fn auth_terminal_shows_output_and_sends_input_without_echo() {
     let (mut app, probe) = scenario("terminal");
     app.wait_for("role:button[Cancel]")
         .expect("terminal authentication is running");
-    assert!(!app.screen().shows("Private prompt"));
-    assert!(!app.screen().matches("label:Terminal input").unwrap());
+    app.wait_for("Complete sign-in in the terminal below.")
+        .expect("TS's terminal description");
+    app.wait_for("Private prompt")
+        .expect("the program's output is shown");
+    app.type_text("label:Provider sign-in terminal", "hunter2")
+        .expect("type into the sign-in terminal");
+    app.press_key("Return").expect("submit the prompt");
+    app.settle();
+    let sent = calls(&mut app, &probe, "provider.auth.respond");
+    let typed: String = sent
+        .iter()
+        .map(|call| {
+            assert_eq!(call["instanceId"], "codex");
+            assert_eq!(call["flowId"], "auth-flow");
+            assert_eq!(call["interactionId"], "auth-interaction");
+            assert_eq!(call["response"]["type"], "terminal");
+            call["response"]["data"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(typed, "hunter2\r", "{sent:?}");
+    assert!(
+        !app.screen().shows("hunter2"),
+        "typed input is never echoed locally"
+    );
     app.press("role:button[Cancel]").unwrap();
     assert_eq!(
         calls(&mut app, &probe, "provider.auth.cancel"),
         [json!({"instanceId":"codex","flowId":"auth-flow"})]
+    );
+}
+
+/// ProviderAuthenticationSection's callback form: the pasted URL goes to
+/// `provider.auth.complete` for the running flow, is never opened here, and the field empties
+/// once the server takes it.
+#[test]
+fn a_pasted_redirect_url_completes_the_browser_sign_in() {
+    let (mut app, probe) = scenario("callback");
+    let secure = observe_secure(&mut app);
+    let field = "label:If the final localhost page does not load, paste its full URL here.";
+    app.wait_for(field).expect("the callback form");
+    assert_masked(&app, &secure, field);
+    assert!(
+        !app.screen().enabled("role:button[Continue]").unwrap(),
+        "nothing to send yet"
+    );
+    let url = "http://127.0.0.1:1455/auth/callback?code=private-code&state=private-state";
+    app.type_text(field, &format!("  {url} ")).unwrap();
+    app.press("role:button[Continue]").unwrap();
+    app.settle();
+    assert_eq!(
+        calls(&mut app, &probe, "provider.auth.complete"),
+        [json!({"instanceId":"codex","flowId":"auth-flow","callbackUrl":url})]
+    );
+    app.press_key("ctrl+shift+u").unwrap();
+    assert!(
+        !WIRE_LOGS.lock().expect("wire logs")[&probe.0].contains_key("OpenUrl"),
+        "the pasted URL is never opened"
+    );
+    assert!(!app.screen().shows("private-code"));
+}
+
+/// A redirect URL the server refuses shows TS's wording (the error's `detail`), and the
+/// draft stays for another try.
+#[test]
+fn a_refused_redirect_url_says_why() {
+    let (mut app, probe) = scenario("callback-refused");
+    let field = "label:If the final localhost page does not load, paste its full URL here.";
+    app.wait_for(field).unwrap();
+    app.type_text(
+        field,
+        "https://untrusted.invalid/auth/callback?code=c&state=bad",
+    )
+    .unwrap();
+    app.press("role:button[Continue]").unwrap();
+    app.wait_for("This redirect URL does not belong to the active ChatGPT sign-in.")
+        .expect("the server's refusal");
+    assert_eq!(calls(&mut app, &probe, "provider.auth.complete").len(), 1);
+    assert!(
+        app.screen().enabled("role:button[Continue]").unwrap(),
+        "the draft stays"
+    );
+}
+
+/// useSettings' interrupted write: a redirect URL whose reply is lost may have been used, so it
+/// is reported as such and not sent again.
+#[test]
+fn a_redirect_url_lost_to_a_disconnect_is_not_sent_again() {
+    let (mut app, probe) = scenario("callback-lost");
+    let field = "label:If the final localhost page does not load, paste its full URL here.";
+    app.wait_for(field).unwrap();
+    app.type_text(field, "http://127.0.0.1:1455/auth/callback?code=c&state=s")
+        .unwrap();
+    app.press("role:button[Continue]").unwrap();
+    app.settle();
+    app.press_key("ctrl+shift+d")
+        .expect("disconnect after the URL reaches the server");
+    app.wait_for_within(
+        "Connection lost. The change may not have applied.",
+        std::time::Duration::from_secs(3),
+    )
+    .expect("the unknown delivery is reported");
+    app.settle();
+    assert_eq!(
+        calls(&mut app, &probe, "provider.auth.complete").len(),
+        1,
+        "never replayed"
+    );
+}
+
+/// ManagedCodexSetup's "Having trouble signing in?": the masked redirect URL field finishes a
+/// waiting ChatGPT sign-in.
+#[test]
+fn a_managed_sign_in_takes_a_pasted_redirect_url() {
+    let (mut app, probe) = scenario("managed-waiting");
+    let secure = observe_secure(&mut app);
+    app.wait_for("role:button[Having trouble signing in?]")
+        .expect("the managed fallback");
+    assert!(
+        !app.screen()
+            .matches("label:If the final localhost page does not load, paste its full URL here.")
+            .unwrap(),
+        "a managed sign-in uses its own form"
+    );
+    app.press("role:button[Having trouble signing in?]")
+        .unwrap();
+    app.wait_for(
+        "If sign-in doesn't return to T3 Code, paste the URL from the final localhost page.",
+    )
+    .unwrap();
+    let url = "http://127.0.0.1:1455/auth/callback?code=private-code&state=private-state";
+    app.type_text("label:ChatGPT sign-in redirect URL", url)
+        .unwrap();
+    assert_masked(&app, &secure, "label:ChatGPT sign-in redirect URL");
+    assert!(!app.screen().texts().contains(&url), "the field is masked");
+    app.press("role:button[Try sign-in in your browser]")
+        .unwrap();
+    app.press("role:button[Connect]").unwrap();
+    app.settle();
+    assert_eq!(
+        calls(&mut app, &probe, "provider.auth.complete"),
+        [json!({"instanceId":"codex","flowId":"auth-flow","callbackUrl":url})]
+    );
+    assert_eq!(
+        calls(&mut app, &probe, "OpenUrl"),
+        [json!("https://signin.test/callback")],
+        "only the sign-in page opens, never the pasted URL"
+    );
+}
+
+/// ChatGptAccountPicker's "Remove connection" removes the chosen saved account.
+#[test]
+fn a_saved_chatgpt_connection_can_be_removed() {
+    let (mut app, probe) = scenario("managed-saved");
+    app.wait_for("role:button[Reconnect account]").unwrap();
+    app.press("role:button[Reconnect account]").unwrap();
+    app.wait_for("Reconnect ChatGPT").unwrap();
+    app.press("role:button[Remove connection]").unwrap();
+    app.settle();
+    assert_eq!(
+        calls(&mut app, &probe, "provider.auth.removeMethod"),
+        [json!({"instanceId":"codex","methodId":"chatgpt-profile:work"})]
+    );
+    assert!(calls(&mut app, &probe, "provider.auth.start").is_empty());
+}
+
+/// Without `providers:manage` the page offers no sign-in, sign-out or removal, and subscribes
+/// to nothing that needs it.
+#[test]
+fn a_session_without_providers_manage_offers_no_auth_actions() {
+    let (mut app, probe) = scenario("read-only");
+    app.wait_for("Limited permissions").unwrap();
+    app.wait_for("role:button[Select Fixture Codex]").unwrap();
+    for control in [
+        "role:button[Sign in]",
+        "role:button[Sign out]",
+        "role:button[Change account]",
+        "role:button[Remove connection]",
+    ] {
+        assert!(!app.screen().matches(control).unwrap(), "{control}");
+    }
+    app.press_key("ctrl+shift+u").unwrap();
+    assert!(
+        !WIRE_LOGS.lock().expect("wire logs")[&probe.0].contains_key("provider.auth.subscribe"),
+        "no sign-in state is read without providers:manage"
     );
 }
 
@@ -973,8 +1251,8 @@ fn refused_browser_consent_does_not_open_the_url() {
     .unwrap();
     app.press("role:button[Sign in]").unwrap();
     app.press("role:button[Open sign-in page]").unwrap();
-    app.wait_for("The server rejected the request.: Consent refused")
-        .unwrap();
+    // TS shows a ProviderSetupError as its detail.
+    app.wait_for("Consent refused").unwrap();
     assert_eq!(
         calls(&mut app, &probe, "provider.auth.start"),
         [json!({"instanceId":"codex"})]
@@ -1133,14 +1411,18 @@ fn managed_chatgpt_sign_in_uses_the_server_callback() {
     );
 }
 
+/// ManagedCodexSetup: with a saved account, "Use a different account" signs in with another.
 #[test]
 fn managed_chatgpt_sign_in_uses_the_chosen_method() {
-    let (mut app, probe) = scenario("managed");
+    let (mut app, probe) = scenario("managed-saved");
     app.wait_for("Installed.").unwrap();
-    app.press("role:combobox[Sign-in method]").unwrap();
-    app.press("role:option[Use a different ChatGPT account]")
-        .unwrap();
-    app.press("role:button[Continue with ChatGPT]").unwrap();
+    assert!(
+        !app.screen()
+            .matches("role:combobox[Sign-in method]")
+            .unwrap(),
+        "a managed ChatGPT row picks with its buttons"
+    );
+    app.press("role:button[Use a different account]").unwrap();
     app.wait_until("sign-in started", nsh_testing::WAIT, |_| {
         WIRE_LOGS
             .lock()
@@ -1338,4 +1620,150 @@ fn renamed_provider_preserves_the_credentials_draft() {
             "response":{"type":"credentials","values":{"apiKey":"fixture-secret"}}
         })]
     );
+}
+
+/// A provider write whose reply is lost to a disconnect may have applied: the shared warning,
+/// not a failure toast.
+#[test]
+fn a_provider_write_lost_to_a_disconnect_is_reported() {
+    let (mut app, _probe) = scenario("hub-disconnect");
+    app.wait_for("role:switch[Enable Fixture Codex]").unwrap();
+    app.press("role:switch[Enable Fixture Codex]").unwrap();
+    app.settle();
+    app.press_key("ctrl+shift+d")
+        .expect("disconnect after the write reaches the server");
+    app.wait_for_within(
+        "Connection lost. The change may not have applied.",
+        std::time::Duration::from_secs(3),
+    )
+    .expect("the unknown delivery is reported");
+    assert!(!app.screen().shows("Could not update provider instance"));
+}
+
+/// Sign out is bound as its confirmation opens: an answer given after a reconnect is refused
+/// with the shared wording and nothing is sent.
+#[test]
+fn a_sign_out_confirmed_after_a_reconnect_is_refused() {
+    let (mut app, probe) = desktop();
+    app.wait_until("sign-out loaded", nsh_testing::WAIT, |screen| {
+        screen
+            .accessibility_state("role:button[Sign out]")
+            .is_ok_and(|state| !state.disabled)
+    })
+    .unwrap();
+    app.press("role:button[Sign out]").unwrap();
+    app.wait_for("role:button[Confirm]").unwrap();
+    app.press_key("ctrl+shift+r").unwrap();
+    app.wait_for("Provider environment reconnected").unwrap();
+    app.press("role:button[Confirm]").unwrap();
+    app.wait_for("Connection or selection changed. Review and try again.")
+        .expect("the shared session refusal");
+    assert!(calls(&mut app, &probe, "provider.auth.logout").is_empty());
+}
+
+/// AddCodexAccountDialog: the account is its own managed Codex instance named after it, made
+/// on the session the dialog opened on; the dialog then follows its setup.
+#[test]
+fn a_chatgpt_account_is_added_as_its_own_managed_instance() {
+    let (mut app, probe) = desktop();
+    app.wait_for("role:button[Add provider]").unwrap();
+    app.press("role:button[Add provider]").unwrap();
+    app.press("role:combobox[Provider]").unwrap();
+    app.press("role:option[Codex]").unwrap();
+    app.press("role:button[Continue with ChatGPT]").unwrap();
+    app.wait_for("Add ChatGPT account").unwrap();
+    app.wait_for("Each account has its own Codex instance and sign-in. Choose the other account on the sign-in page.")
+        .unwrap();
+    app.wait_for("We do not recommend managing multiple Codex accounts in T3 Code.")
+        .expect("an authenticated Codex is already set up");
+    app.clear("label:Account name").unwrap();
+    assert!(
+        !app.screen().enabled("role:button[Continue]").unwrap(),
+        "an account needs a name"
+    );
+    app.type_text("label:Account name", " Work ").unwrap();
+    app.press("role:button[Continue]").unwrap();
+    app.wait_for("ChatGPT - Work").expect("the account's title");
+    app.wait_for("Preparing managed setup.").unwrap();
+    let updates = calls(&mut app, &probe, "server.updateSettings");
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    let mutation = &updates[0]["providerInstanceMutation"];
+    assert_eq!(mutation["operation"], "create");
+    let id = mutation["instanceId"].as_str().expect("instance id");
+    assert!(
+        id.starts_with("codex_") && id.len() == "codex_".len() + 36,
+        "{id}"
+    );
+    assert_eq!(
+        mutation["instance"],
+        json!({
+            "driver":"codex","displayName":"ChatGPT - Work","enabled":true,
+            "config":{"enabled":true,"setupMode":"managed"}
+        })
+    );
+    app.press("role:button[Finish later]").unwrap();
+    app.wait_for_gone(
+        "Preparing managed setup.",
+        std::time::Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(calls(&mut app, &probe, "server.updateSettings").len(), 1);
+}
+
+/// ProviderAuthTerminal: once a send fails, what was typed behind it is dropped, never sent
+/// later, and the terminal says it is no longer available.
+#[test]
+fn terminal_input_queued_behind_a_failed_send_is_dropped() {
+    let (mut app, probe) = scenario("terminal-refused");
+    app.wait_for("Private prompt").unwrap();
+    app.type_text("label:Provider sign-in terminal", "a")
+        .unwrap();
+    app.settle();
+    app.type_text("label:Provider sign-in terminal", "b")
+        .unwrap();
+    app.settle();
+    let sent = calls(&mut app, &probe, "provider.auth.respond");
+    assert_eq!(sent.len(), 1, "one send in flight: {sent:?}");
+    app.press_key("ctrl+shift+e")
+        .expect("refuse the first send");
+    app.wait_for("The provider sign-in terminal is no longer available.")
+        .unwrap();
+    app.settle();
+    let sent = calls(&mut app, &probe, "provider.auth.respond");
+    assert_eq!(sent.len(), 1, "the queued input is dropped: {sent:?}");
+    assert!(!app.screen().shows("The sign-in program exited."));
+    // What is typed next goes alone: the dropped input never follows it.
+    app.type_text("label:Provider sign-in terminal", "c")
+        .unwrap();
+    app.settle();
+    let sent = calls(&mut app, &probe, "provider.auth.respond");
+    let typed: Vec<_> = sent
+        .iter()
+        .filter(|call| call["response"].get("size").is_none())
+        .map(|call| {
+            call["response"]["data"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(typed, ["c"], "{sent:?}");
+}
+
+/// AddCodexAccountDialog adds one account for one Continue: a second Return while the first is
+/// on its way adds nothing.
+#[test]
+fn a_chatgpt_account_is_added_once_for_a_double_return() {
+    let (mut app, probe) = desktop();
+    app.wait_for("role:button[Add provider]").unwrap();
+    app.press("role:button[Add provider]").unwrap();
+    app.press("role:combobox[Provider]").unwrap();
+    app.press("role:option[Codex]").unwrap();
+    app.press("role:button[Continue with ChatGPT]").unwrap();
+    app.wait_for("label:Account name").unwrap();
+    app.type_text("label:Account name", " two").unwrap();
+    app.press_keys(&["Return", "Return"]).unwrap();
+    app.wait_for("ChatGPT - Personal two").unwrap();
+    app.settle();
+    assert_eq!(calls(&mut app, &probe, "server.updateSettings").len(), 1);
 }

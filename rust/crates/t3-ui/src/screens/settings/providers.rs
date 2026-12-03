@@ -1,6 +1,10 @@
 //! Providers settings for the environment selected by the settings route.
 
-use std::{collections::BTreeSet, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeSet,
+    rc::Rc,
+};
 
 use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::LocalBoxStream};
 use nsh_core::prelude::*;
@@ -11,8 +15,8 @@ use t3_client::{
     platform::Platform,
     services::{
         providers::{
-            ProviderConfirmation, ProviderConfirmationTarget, ProviderSettings,
-            ProviderSettingsRow, ProviderStatusTone,
+            BoundProviderSettings, ProviderConfirmation, ProviderConfirmationTarget,
+            ProviderSettings, ProviderSettingsRow, ProviderStatusTone,
             chatgpt::{ChatGptSignInRoute, chatgpt_account_email, chatgpt_saved_accounts},
             provider_driver_allowed, provider_override_patch, provider_settings_rows,
             provider_settings_status,
@@ -29,14 +33,14 @@ use t3_contracts::{
         AcpRegistryListSessionsResult, AcpRegistryManagedBinaryUninstallInput,
     },
     auth::AuthEnvironmentScope as Scope,
-    base_schemas::ProjectId,
+    base_schemas::{ProjectId, TrimmedNonEmptyString},
     model_selection::ModelSelection,
     provider_instance::{ProviderInstanceConfig, ProviderInstanceId, ProviderInstanceMutation},
     provider_setup::{
         ProviderAuthCancelInput, ProviderAuthInteraction, ProviderAuthPhase,
-        ProviderAuthRespondInput, ProviderAuthResponse, ProviderAuthStartInput, ProviderAuthState,
-        ProviderBrowserAuthAction, ProviderInstallCancelInput, ProviderInstallPhase,
-        ProviderInstallState, ProviderSetupInput,
+        ProviderAuthRemoveMethodInput, ProviderAuthRespondInput, ProviderAuthResponse,
+        ProviderAuthStartInput, ProviderAuthState, ProviderBrowserAuthAction,
+        ProviderInstallCancelInput, ProviderInstallPhase, ProviderInstallState, ProviderSetupInput,
     },
     server::{ServerConfig, ServerProvider, ServerProviderAuthStatus},
 };
@@ -51,7 +55,9 @@ use crate::{
         services::{links::link_opener_here, terminal::TerminalServices},
         tasks::{TaskOwner, watch},
     },
-    screens::chatgpt_sign_in::{CHANGE_ACCOUNT, Handoff, SignIn, Stage, account_picker},
+    screens::chatgpt_sign_in::{
+        AccountRemoval, CHANGE_ACCOUNT, Handoff, SignIn, Stage, account_picker,
+    },
     state::url::UrlState,
     theme::{cn, tw},
     ui::{
@@ -68,20 +74,25 @@ enum Command {
     Update(SettingsPatch),
     ModelPreferences(SettingsPatch),
     UninstallRegistryBinary(AcpRegistryManagedBinaryUninstallInput),
-    UpdateDevice(SettingsPatch),
-    SetLoadWeight(t3_contracts::base_schemas::TrimmedNonEmptyString, i64),
     Instance(ProviderInstanceMutation),
     Enable(ProviderInstanceId, bool),
-    Refresh,
-    RefreshAfterSetup,
     DeleteSession(AcpRegistryDeleteSessionInput),
+}
+
+/// This device's own settings: nothing goes to an environment.
+enum DeviceCommand {
+    Update(SettingsPatch),
+    SetLoadWeight(t3_contracts::base_schemas::TrimmedNonEmptyString, i64),
 }
 
 enum AuthCommand {
     Start(ProviderAuthStartInput),
     Respond(ProviderAuthRespondInput),
+    /// A pasted redirect URL for the flow: passed on, never opened or fetched here.
+    Complete(ProviderInstanceId, TrimmedNonEmptyString, String),
     Cancel(ProviderAuthCancelInput),
     Logout(ProviderSetupInput),
+    RemoveMethod(ProviderAuthRemoveMethodInput),
 }
 
 #[derive(Clone)]
@@ -100,19 +111,89 @@ type BindHandoff =
     Rc<dyn Fn(&EnvironmentId, &ProviderInstanceId) -> Result<Rc<dyn Handoff>, ClientError>>;
 type BindConfirmation =
     Rc<dyn Fn(&EnvironmentId, ProviderConfirmationTarget) -> ProviderConfirmation>;
+type BindWrites = Rc<dyn Fn(&EnvironmentId) -> Result<Bound, ClientError>>;
 type OpenSetupTerminal = Rc<
     dyn Fn(
         &SetupTerminal,
     ) -> Result<(String, LocalBoxStream<'static, SetupTerminalState>), ClientError>,
 >;
 
+/// Provider writes on one environment session ([`BoundProviderSettings`]): refused with
+/// `SessionChanged` once it is replaced, `DeliveryUnknown` when a reply is lost, never resent.
+#[derive(Clone)]
+struct Bound {
+    command: Rc<dyn Fn(Command) -> Call<()>>,
+    auth: Rc<dyn Fn(AuthCommand) -> Call<ProviderAuthState>>,
+    install: Rc<dyn Fn(InstallCommand) -> Call<ProviderInstallState>>,
+    import_session: Rc<dyn Fn(AcpRegistryImportSessionInput) -> Call<ThreadId>>,
+}
+
+impl Bound {
+    fn new<P: Platform + Clone + 'static>(bound: BoundProviderSettings<P>) -> Self {
+        let (auth, install, import) = (bound.clone(), bound.clone(), bound.clone());
+        Self {
+            command: Rc::new(move |command| {
+                let bound = bound.clone();
+                async move {
+                    match command {
+                        Command::Update(patch) => bound.update(patch).await,
+                        Command::ModelPreferences(patch) => {
+                            bound.update_model_preferences(patch).await
+                        }
+                        Command::UninstallRegistryBinary(input) => {
+                            bound.uninstall_registry_binary(input).await
+                        }
+                        Command::Instance(mutation) => bound.mutate_instance(mutation).await,
+                        Command::Enable(id, enabled) => bound.set_enabled(id, enabled).await,
+                        Command::DeleteSession(input) => bound.delete_session(input).await,
+                    }
+                }
+                .boxed_local()
+            }),
+            auth: Rc::new(move |command| {
+                let bound = auth.clone();
+                async move {
+                    match command {
+                        AuthCommand::Start(input) => bound.start_auth(input).await,
+                        AuthCommand::Respond(input) => bound.respond_auth(input).await,
+                        AuthCommand::Complete(instance, flow, url) => {
+                            bound.complete_auth(instance, flow, &url).await
+                        }
+                        AuthCommand::Cancel(input) => bound.cancel_auth(input).await,
+                        AuthCommand::Logout(input) => bound.logout(input).await,
+                        AuthCommand::RemoveMethod(input) => bound.remove_auth_method(input).await,
+                    }
+                }
+                .boxed_local()
+            }),
+            install: Rc::new(move |command| {
+                let bound = install.clone();
+                async move {
+                    match command {
+                        InstallCommand::Start(input) => bound.start_install(input).await,
+                        InstallCommand::Cancel(input) => bound.cancel_install(input).await,
+                        InstallCommand::Remove(input) => bound.remove_install(input).await,
+                    }
+                }
+                .boxed_local()
+            }),
+            import_session: Rc::new(move |input| {
+                let bound = import.clone();
+                async move { bound.import_session(input).await }.boxed_local()
+            }),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Services {
     grants: Grants,
     confirmation: BindConfirmation,
-    command: Request<Command>,
-    auth: Request<AuthCommand, ProviderAuthState>,
-    install: Request<InstallCommand, ProviderInstallState>,
+    /// Binds writes to an environment's current session.
+    bind: BindWrites,
+    device: Rc<dyn Fn(DeviceCommand) -> Call<()>>,
+    /// Asks the environment to check its providers again; `true` after a setup terminal.
+    refresh: Request<bool>,
     auth_state: Follow<ProviderAuthState>,
     install_state: Follow<ProviderInstallState>,
     setup_terminal: OpenSetupTerminal,
@@ -129,7 +210,8 @@ pub(super) struct Services {
         String,
     >,
     list_sessions: Request<AcpRegistryListSessionsInput, AcpRegistryListSessionsResult>,
-    import_session: Request<AcpRegistryImportSessionInput, ThreadId>,
+    /// A new instance id for an added ChatGPT account (`codex_${randomUUID()}`).
+    new_instance_id: Rc<dyn Fn() -> Option<ProviderInstanceId>>,
 }
 
 impl Services {
@@ -137,89 +219,45 @@ impl Services {
         let settings = ProviderSettings::new(client);
         let grants = settings.clone();
         let confirmation = settings.clone();
-        let commands = settings.clone();
+        let binder = settings.clone();
+        let refresher = settings.clone();
         let client_settings = client.settings();
         let first_run = client.first_run();
         let terminal_setup = first_run.clone();
         let chatgpt_route = settings.clone();
         let chatgpt_handoff = settings.clone();
         let managed_auth = first_run.clone();
-        let auth = settings.clone();
-        let install = settings.clone();
         let auth_state = settings.clone();
         let list_sessions = settings.clone();
-        let import_session = settings.clone();
+        let device_settings = settings.clone();
+        let ids = settings.clone();
         Self {
             chatgpt: SignIn::here(),
             grants: Rc::new(move |environment, scope| grants.grants(environment, scope)),
             confirmation: Rc::new(move |environment, target| {
                 confirmation.bind_confirmation(environment, target)
             }),
-            command: Rc::new(move |environment, command| {
-                let settings = commands.clone();
-                let client_settings = client_settings.clone();
-                let first_run = first_run.clone();
+            bind: Rc::new(move |environment| binder.bind(environment).map(Bound::new)),
+            device: Rc::new(move |command| {
+                let (client_settings, settings) =
+                    (client_settings.clone(), device_settings.clone());
                 async move {
                     match command {
-                        Command::Update(patch) => settings.update(&environment, patch).await,
-                        Command::ModelPreferences(patch) => {
-                            settings.update_model_preferences(&environment, patch).await
-                        }
-                        Command::UninstallRegistryBinary(input) => {
-                            settings
-                                .uninstall_registry_binary(&environment, input)
-                                .await
-                        }
-                        Command::UpdateDevice(patch) => client_settings.update_client(patch).await,
-                        Command::SetLoadWeight(id, weight) => {
+                        DeviceCommand::Update(patch) => client_settings.update_client(patch).await,
+                        DeviceCommand::SetLoadWeight(id, weight) => {
                             settings.set_load_weight(id, weight).await
                         }
-                        Command::Instance(mutation) => {
-                            settings.mutate_instance(&environment, mutation).await
-                        }
-                        Command::Enable(id, enabled) => {
-                            settings.set_enabled(&environment, id, enabled).await
-                        }
-                        Command::Refresh => settings.refresh(&environment).await,
-                        Command::RefreshAfterSetup => {
-                            first_run.refresh_providers(&environment, None).await
-                        }
-                        Command::DeleteSession(input) => {
-                            settings.delete_session(&environment, input).await
-                        }
                     }
                 }
                 .boxed_local()
             }),
-            auth: Rc::new(move |environment, command| {
-                let settings = auth.clone();
+            refresh: Rc::new(move |environment, after_setup| {
+                let (settings, first_run) = (refresher.clone(), first_run.clone());
                 async move {
-                    match command {
-                        AuthCommand::Start(input) => settings.start_auth(&environment, input).await,
-                        AuthCommand::Respond(input) => {
-                            settings.respond_auth(&environment, input).await
-                        }
-                        AuthCommand::Cancel(input) => {
-                            settings.cancel_auth(&environment, input).await
-                        }
-                        AuthCommand::Logout(input) => settings.logout(&environment, input).await,
-                    }
-                }
-                .boxed_local()
-            }),
-            install: Rc::new(move |environment, command| {
-                let settings = install.clone();
-                async move {
-                    match command {
-                        InstallCommand::Start(input) => {
-                            settings.start_install(&environment, input).await
-                        }
-                        InstallCommand::Cancel(input) => {
-                            settings.cancel_install(&environment, input).await
-                        }
-                        InstallCommand::Remove(input) => {
-                            settings.remove_install(&environment, input).await
-                        }
+                    if after_setup {
+                        first_run.refresh_providers(&environment, None).await
+                    } else {
+                        settings.refresh(&environment).await
                     }
                 }
                 .boxed_local()
@@ -254,10 +292,7 @@ impl Services {
                 let service = list_sessions.clone();
                 async move { service.list_sessions(&environment, input).await }.boxed_local()
             }),
-            import_session: Rc::new(move |environment, input| {
-                let service = import_session.clone();
-                async move { service.import_session(&environment, input).await }.boxed_local()
-            }),
+            new_instance_id: Rc::new(move || ids.new_chatgpt_account_id().ok()),
         }
     }
 }
@@ -273,16 +308,35 @@ struct Page {
 }
 
 impl Page {
-    fn spawn_action(&self, confirmed: bool, task: impl std::future::Future<Output = ()> + 'static) {
-        if confirmed {
-            self.context.spawn(task);
-        } else {
-            self.tasks.spawn(task);
+    /// Writes on `env`'s current session, or the session refusal when it has none.
+    fn bind(&self, env: &EnvironmentId) -> Option<Bound> {
+        let bound = (self.services.bind)(env).ok();
+        if bound.is_none() {
+            crate::ui::toast::show_session_refusal();
+        }
+        bound
+    }
+
+    /// A write made by one press, bound to the session it is pressed on.
+    fn request(&self, env: EnvironmentId, command: Command, error: &'static str) {
+        if let Some(bound) = self.bind(&env) {
+            self.write(&bound, command, error);
         }
     }
 
-    fn request(&self, env: EnvironmentId, command: Command, error: &'static str) {
-        let future = (self.services.command)(env, command);
+    /// A write on `bound`, under the settings screen (useSettings' updateSettings), so a lost
+    /// reply is still reported after a reconnect rebuilds this page.
+    fn write(&self, bound: &Bound, command: Command, error: &'static str) {
+        let future = (bound.command)(command);
+        self.context.spawn(async move {
+            if let Err(err) = future.await {
+                show_error(error, err);
+            }
+        });
+    }
+
+    fn device(&self, command: DeviceCommand, error: &'static str) {
+        let future = (self.services.device)(command);
         self.tasks.spawn(async move {
             if let Err(err) = future.await {
                 show_error(error, err);
@@ -291,8 +345,53 @@ impl Page {
     }
 }
 
+/// A draft's write goes to the session it was started on. A refused write lets the next
+/// attempt, made after reviewing it, bind the session shown by then.
+#[derive(Clone)]
+struct Draft {
+    page: Rc<Page>,
+    env: EnvironmentId,
+    bound: Rc<RefCell<Option<Bound>>>,
+}
+
+impl Draft {
+    fn new(page: Rc<Page>, env: EnvironmentId) -> Self {
+        Self {
+            page,
+            env,
+            bound: Rc::default(),
+        }
+    }
+
+    /// The draft opens, or is first edited: it belongs to the current session.
+    fn start(&self) {
+        if self.bound.borrow().is_none() {
+            let bound = (self.page.services.bind)(&self.env).ok();
+            self.bound.replace(bound);
+        }
+    }
+
+    /// Starts the draft at its first edit of `value`.
+    fn start_on_edit(self, value: Signal<String>) {
+        effect(move || {
+            if !value.with(String::is_empty) {
+                untracked(|| self.start());
+            }
+        });
+    }
+
+    /// The session to send the draft on, taken so a refusal is not reused.
+    fn take(&self) -> Option<Bound> {
+        let bound = self.bound.take();
+        if bound.is_none() {
+            return self.page.bind(&self.env);
+        }
+        bound
+    }
+}
+
 fn show_error(title: &'static str, error: ClientError) {
-    if crate::ui::toast::report_session_refusal(&error) {
+    if crate::ui::toast::report_interrupted_write(&error) {
         return;
     }
     toast_manager().add(ToastOptions {
@@ -509,7 +608,7 @@ fn environment_panel(
                 return;
             }
             changing.set(true);
-            let future = (page.services.command)(env.clone(), Command::Refresh);
+            let future = (page.services.refresh)(env.clone(), false);
             page.tasks.spawn(async move {
                 let result = future.await;
                 changing.set(false);
@@ -672,7 +771,7 @@ fn environment_panel(
     let environment_page = page.clone();
     let balancing = region(
         move || machines.get(),
-        move |machines| load_balancing(page.clone(), context, &machines, &env),
+        move |machines| load_balancing(page.clone(), context, &machines),
     );
     view()
         .app_class(tw("flex flex-col gap-8"))
@@ -1084,50 +1183,47 @@ fn instance_info(
                     if let Some(confirmation) = request_confirm_dialog(message, Some(options)) {
                         let (page, env, id, cleanup) =
                             (page.clone(), env.clone(), id.clone(), cleanup.clone());
-                        let bound = (page.services.confirmation)(
+                        let confirmed = (page.services.confirmation)(
                             &env,
                             ProviderConfirmationTarget::Instance(id.clone()),
                         );
+                        // Bound as the dialog opens: its answer is refused after a reconnect.
+                        let bound = (page.services.bind)(&env);
                         page.context.spawn(async move {
-                            if confirmation.await {
-                                if let Err(error) = bound.check() {
+                            if !confirmation.await {
+                                return;
+                            }
+                            let bound = match (confirmed.check(), bound) {
+                                (Ok(()), Ok(bound)) => bound,
+                                (Err(error), _) | (_, Err(error)) => {
+                                    let error = match error {
+                                        ClientError::Disconnected => ClientError::SessionChanged,
+                                        error => error,
+                                    };
                                     show_error("Could not update provider instance", error);
                                     return;
                                 }
-                                if let Err(error) = (page.services.command)(
-                                    env.clone(),
-                                    Command::Instance(ProviderInstanceMutation::Remove {
-                                        instance_id: id,
-                                    }),
-                                )
-                                .await
-                                {
-                                    show_error("Could not update provider instance", error);
-                                } else {
-                                    let _ = page.selected.try_set(None);
-                                    if cleanup.is_some()
-                                        && let Err(error) = bound.check_session()
-                                    {
-                                        crate::ui::toast::report_session_refusal(&error);
-                                        return;
-                                    }
-                                    if let Some(input) = cleanup
-                                        && let Err(error) = (page.services.command)(
-                                            env,
-                                            Command::UninstallRegistryBinary(input),
-                                        )
-                                        .await
-                                    {
-                                        toast_manager().add(ToastOptions {
-                                            variant: Variant::Warning,
-                                            title: Text::from(
-                                                "Provider deleted, but managed files remain",
-                                            ),
-                                            description: Some(Text::content(error.to_string())),
-                                            ..Default::default()
-                                        });
-                                    }
-                                }
+                            };
+                            let removed = (bound.command)(Command::Instance(
+                                ProviderInstanceMutation::Remove { instance_id: id },
+                            ))
+                            .await;
+                            if let Err(error) = removed {
+                                show_error("Could not update provider instance", error);
+                                return;
+                            }
+                            let _ = page.selected.try_set(None);
+                            if let Some(input) = cleanup
+                                && let Err(error) =
+                                    (bound.command)(Command::UninstallRegistryBinary(input)).await
+                                && !crate::ui::toast::report_interrupted_write(&error)
+                            {
+                                toast_manager().add(ToastOptions {
+                                    variant: Variant::Warning,
+                                    title: Text::from("Provider deleted, but managed files remain"),
+                                    description: Some(Text::content(error.to_string())),
+                                    ..Default::default()
+                                });
                             }
                         });
                     }
@@ -1138,6 +1234,9 @@ fn instance_info(
     let can_edit_name = can_manage && !name_locked;
     let name_row = base.map(|instance| {
         let (page, env, id) = (page.clone(), env.clone(), row.id.clone());
+        let session = Draft::new(page.clone(), env.clone());
+        let edited = signal(String::new());
+        session.clone().start_on_edit(edited);
         let old = instance
             .display_name
             .as_ref()
@@ -1154,7 +1253,8 @@ fn instance_info(
                     }
                 })
                 .control(move || {
-                    let (page, env, id, old) = (page.clone(), env.clone(), id.clone(), old.clone());
+                    let (page, id, old, session) =
+                        (page.clone(), id.clone(), old.clone(), session.clone());
                     let initial = old.clone();
                     crate::ui::input::editable_input()
                         .app_class(tw(
@@ -1163,7 +1263,10 @@ fn instance_info(
                         .label(t("Display name"))
                         .disabled(!can_edit_name)
                         .value(move || draft.get().unwrap_or_else(|| initial.clone()))
-                        .on_change(move |value: &str| draft.set(Some(value.to_owned())))
+                        .on_change(move |value: &str| {
+                            edited.set(value.to_owned());
+                            draft.set(Some(value.to_owned()));
+                        })
                         .on_submit(move |value: &str| {
                             let value = value.trim();
                             if value != old
@@ -1174,14 +1277,16 @@ fn instance_info(
                             {
                                 instance.display_name =
                                     Some((!value.is_empty()).then(|| value.to_owned()));
-                                page.request(
-                                    env.clone(),
-                                    Command::Instance(ProviderInstanceMutation::Upsert {
-                                        instance_id: id.clone(),
-                                        instance,
-                                    }),
-                                    "Could not update provider instance",
-                                );
+                                if let Some(bound) = session.take() {
+                                    page.write(
+                                        &bound,
+                                        Command::Instance(ProviderInstanceMutation::Upsert {
+                                            instance_id: id.clone(),
+                                            instance,
+                                        }),
+                                        "Could not update provider instance",
+                                    );
+                                }
                             }
                         })
                 }),
@@ -1411,11 +1516,12 @@ fn setup_terminal_dialog(page: Rc<Page>, terminal: SetupTerminal) -> AnyElement 
         let page = page.clone();
         Rc::new(move || {
             active.set(None);
-            page.request(
-                env.clone(),
-                Command::RefreshAfterSetup,
-                "Could not refresh provider status",
-            );
+            let refreshed = (page.services.refresh)(env.clone(), true);
+            page.tasks.spawn(async move {
+                if let Err(error) = refreshed.await {
+                    show_error("Could not refresh provider status", error);
+                }
+            });
         })
     };
     dialog(signal(true), |dialog_state| {
@@ -1530,6 +1636,20 @@ impl Account {
         confirmation: Option<crate::ui::confirm::Confirmation>,
         success: impl FnOnce() + 'static,
     ) {
+        // Bound as the action is asked for: with a confirmation, as its dialog opens.
+        let bound = (self.page.services.bind)(&self.env).ok();
+        self.run_on(bound, command, confirmation, success);
+    }
+
+    /// Runs `command` on `bound`, the session the draft or press it answers was made on. A
+    /// refused or lost write is said where the user is; any other failure shows on the row.
+    fn run_on(
+        &self,
+        bound: Option<Bound>,
+        command: AuthCommand,
+        confirmation: Option<crate::ui::confirm::Confirmation>,
+        success: impl FnOnce() + 'static,
+    ) {
         if self.pending.get_untracked() {
             return;
         }
@@ -1543,19 +1663,23 @@ impl Account {
             );
             (answer, binding)
         });
-        self.page.spawn_action(confirmed.is_some(), async move {
+        self.page.context.spawn(async move {
             if let Some((answer, binding)) = confirmed {
                 if !answer.await {
                     let _ = account.pending.try_set(false);
                     return;
                 }
-                if let Err(error) = binding.check() {
-                    crate::ui::toast::report_session_refusal(&error);
+                if binding.check().is_err() {
+                    crate::ui::toast::show_session_refusal();
                     let _ = account.pending.try_set(false);
                     return;
                 }
             }
-            match (account.page.services.auth)(account.env.clone(), command).await {
+            let result = match bound {
+                Some(bound) => (bound.auth)(command).await,
+                None => Err(ClientError::SessionChanged),
+            };
+            match result {
                 Ok(value) => {
                     if value.phase != ProviderAuthPhase::Failed {
                         success();
@@ -1563,7 +1687,9 @@ impl Account {
                     let _ = account.state.try_set(Some(value));
                 }
                 Err(error) => {
-                    let _ = account.error.try_set(Some(error.to_string()));
+                    if !crate::ui::toast::report_interrupted_write(&error) {
+                        let _ = account.error.try_set(Some(error.to_string()));
+                    }
                 }
             }
             let _ = account.pending.try_set(false);
@@ -1629,7 +1755,7 @@ fn auth_row(
             (provider.auth.status, provider.installed, can_sign_out)
         })
     });
-    let interaction = auth_interaction_view(account.clone());
+    let interaction = auth_interaction_view(account.clone(), managed);
     // The managed account row is the view a ChatGPT sign-in of this provider belongs to, as
     // TypeScript keys `ManagedCodexSetup` there: whatever takes the row ends the sign-in.
     let hold = region(move || managed.get(), {
@@ -1692,15 +1818,24 @@ fn auth_row(
             let desc: String = if let Some(progress) = progress {
                 progress
             } else if active {
-                t(match interaction {
-                    Some(ProviderAuthInteraction::Terminal { .. }) => {
-                        "Terminal sign-in is unavailable here."
-                    }
-                    Some(ProviderAuthInteraction::Credentials { .. }) => {
-                        "Enter your credentials below."
-                    }
-                    _ => "Finish signing in in your browser.",
-                })
+                // ProviderAuthenticationSection's accountDescription while signing in.
+                let phase = state.as_ref().map(|state| state.phase.clone());
+                match phase {
+                    Some(ProviderAuthPhase::Starting) => state
+                        .as_ref()
+                        .and_then(|state| state.message.clone())
+                        .unwrap_or_else(|| t("Starting sign-in…")),
+                    Some(ProviderAuthPhase::Verifying) => t("Checking your account…"),
+                    _ => t(match interaction {
+                        Some(ProviderAuthInteraction::Terminal { .. }) => {
+                            "Complete sign-in in the terminal below."
+                        }
+                        Some(ProviderAuthInteraction::Credentials { .. }) => {
+                            "Enter your credentials below."
+                        }
+                        _ => "Finish signing in in your browser.",
+                    }),
+                }
             } else if managed && route == ChatGptSignInRoute::Unavailable {
                 t("ChatGPT sign-in is unavailable on this remote connection.")
             } else if signed_in {
@@ -1737,8 +1872,9 @@ fn auth_row(
                         }
                         return buttons;
                     }
-                    // As TS, a handed-off row picks the method with its buttons and account picker.
-                    if !handed_off && let Some(methods) = state.as_ref().and_then(|s| s.methods.as_ref()).filter(|methods| methods.len() > 1) {
+                    // As TS, a managed ChatGPT row picks the account with its buttons and account
+                    // picker (ManagedCodexSetup); other providers offer their methods.
+                    if !managed && let Some(methods) = state.as_ref().and_then(|s| s.methods.as_ref()).filter(|methods| methods.len() > 1) {
                         let method = account.method;
                         let mut props = SelectProps::new("Sign-in method");
                         let mut items = vec![SelectItem::new("", t("Provider default"))];
@@ -1751,25 +1887,35 @@ fn auth_row(
                     }
                     let start = account.clone();
                     if handed_off {
-                        buttons = buttons.child(handoff_actions(&account, state.as_ref(), signed_in, !enabled));
+                        let bind = {
+                            let account = account.clone();
+                            move || (account.page.services.chatgpt_handoff)(&account.env, &account.target.instance_id)
+                        };
+                        let (chatgpt, key) = (account.page.services.chatgpt.clone(), (account.env.clone(), account.target.instance_id.clone()));
+                        // Bound as the choice is offered: a choice made after a reconnect is refused.
+                        let open: Starter = Rc::new(move || {
+                            let bound = RefCell::new(Some(bind()));
+                            let (chatgpt, key) = (chatgpt.clone(), key.clone());
+                            Rc::new(move |method: String| {
+                                if let Some(bound) = bound.take() {
+                                    chatgpt.start(key.clone(), bound, method, false);
+                                }
+                            })
+                        });
+                        buttons = buttons.child(managed_actions(&account, state.as_ref(), signed_in, !enabled, open));
                     } else if managed {
                         let opener = link_opener_here();
-                        buttons = buttons.child(action(if signed_in { "Change account" } else { "Continue with ChatGPT" },
-                            ButtonVariant::Outline, pending || !enabled || route != ChatGptSignInRoute::Direct, move || {
-                                if start.pending.get_untracked() { return; }
-                                start.pending.set(true);
-                                start.error.set(None);
-                                let future = (start.page.services.managed_sign_in)(start.env.clone(), (start.target.instance_id.clone(), start.method.get_untracked()));
-                                let (start, opener) = (start.clone(), opener.clone());
-                                start.page.tasks.spawn(async move {
-                                    match future.await {
-                                        Ok(url) if start.pending.try_set(false) => opener.open(url),
-                                        Ok(_) => {}
-                                        Err(error) => { let _ = start.error.try_set(Some(error.to_string())); }
-                                    }
-                                    let _ = start.pending.try_set(false);
-                                });
-                            }));
+                        let open: Starter = Rc::new(move || {
+                            let (start, opener) = (start.clone(), opener.clone());
+                            Rc::new(move |method: String| direct_sign_in(&start, &opener, method))
+                        });
+                        buttons = buttons.child(managed_actions(
+                            &account,
+                            state.as_ref(),
+                            signed_in,
+                            pending || !enabled || route != ChatGptSignInRoute::Direct,
+                            open,
+                        ));
                     } else {
                         buttons = buttons.child(action(if signed_in { "Change account" } else { "Sign in" },
                             ButtonVariant::Outline, pending || !enabled || !installed || state.is_none(), move || {
@@ -1804,12 +1950,48 @@ fn auth_row(
         .into_element()
 }
 
-/// The idle controls of a ChatGPT account signed in through this computer.
-fn handoff_actions(
+/// Offers a sign-in with a chosen auth method; called as the choice is offered.
+type Starter = Rc<dyn Fn() -> Rc<dyn Fn(String)>>;
+
+/// A managed ChatGPT sign-in on this environment's own loopback callback. `opener` is taken
+/// where the control is built: a press has no owner to find one.
+fn direct_sign_in(
+    account: &Rc<Account>,
+    opener: &crate::runtime::services::links::LinkOpener,
+    method: String,
+) {
+    if account.pending.get_untracked() {
+        return;
+    }
+    account.pending.set(true);
+    account.error.set(None);
+    let future = (account.page.services.managed_sign_in)(
+        account.env.clone(),
+        (
+            account.target.instance_id.clone(),
+            Some(TrimmedNonEmptyString(method)),
+        ),
+    );
+    let (start, opener) = (account.clone(), opener.clone());
+    account.page.tasks.spawn(async move {
+        match future.await {
+            Ok(url) if start.pending.try_set(false) => opener.open(url),
+            Ok(_) => {}
+            Err(error) => {
+                let _ = start.error.try_set(Some(error.to_string()));
+            }
+        }
+        let _ = start.pending.try_set(false);
+    });
+}
+
+/// ManagedCodexSetup's idle controls: connect, or pick a saved account (removing one) first.
+fn managed_actions(
     account: &Rc<Account>,
     state: Option<&ProviderAuthState>,
     signed_in: bool,
     disabled: bool,
+    open: Starter,
 ) -> AnyElement {
     let accounts: Vec<(String, String)> = chatgpt_saved_accounts(state)
         .into_iter()
@@ -1817,14 +1999,6 @@ fn handoff_actions(
         .collect();
     let chatgpt = account.page.services.chatgpt.clone();
     let key = (account.env.clone(), account.target.instance_id.clone());
-    let bind = {
-        let account = account.clone();
-        move || (account.page.services.chatgpt_handoff)(&account.env, &account.target.instance_id)
-    };
-    let start = {
-        let (chatgpt, key, bind) = (chatgpt.clone(), key.clone(), bind.clone());
-        move |method: &str| chatgpt.start(key.clone(), bind(), method.to_owned(), false)
-    };
     let saved = !accounts.is_empty();
     let label = if signed_in {
         "Change account"
@@ -1834,20 +2008,56 @@ fn handoff_actions(
         "Continue with ChatGPT"
     };
     let connect = {
-        let start = start.clone();
+        let (open, account) = (open.clone(), account.clone());
         move || {
             // Changing the account asks which one even with none saved.
             if !signed_in && !saved {
-                return start("chatgpt");
+                return open()("chatgpt".into());
             }
-            // Bound as the dialog opens: its choice is refused after a reconnect.
-            let bound = std::cell::RefCell::new(Some(bind()));
-            let (picked, key) = (chatgpt.clone(), key.clone());
-            chatgpt.pick_account(key.clone(), accounts.clone(), move |method| {
-                if let Some(bound) = bound.take() {
-                    picked.start(key.clone(), bound, method, false);
-                }
-            });
+            let select = open();
+            // The saved accounts as the sign-in lists them now, and their removal on the
+            // session this dialog opened on.
+            let listed = account.state;
+            let bound = RefCell::new((account.page.services.bind)(&account.env).ok());
+            let remover = account.clone();
+            let removal = AccountRemoval {
+                accounts: Rc::new(move || {
+                    listed.with(|state| {
+                        chatgpt_saved_accounts(state.as_ref())
+                            .into_iter()
+                            .map(|method| {
+                                (
+                                    method.id.0.clone(),
+                                    method.name.0.clone(),
+                                    method.can_remove == Some(true),
+                                )
+                            })
+                            .collect()
+                    })
+                }),
+                allowed: (account.page.services.grants)(&account.env, Scope::ProvidersManage),
+                busy: account.pending,
+                error: account.error,
+                remove: Rc::new(move |method: String| {
+                    // A removal sent on a replaced session is refused; the next binds anew.
+                    let session = bound.borrow_mut().take();
+                    remover.run_on(
+                        session,
+                        AuthCommand::RemoveMethod(ProviderAuthRemoveMethodInput {
+                            instance_id: remover.target.instance_id.clone(),
+                            method_id: TrimmedNonEmptyString(method),
+                        }),
+                        None,
+                        || {},
+                    );
+                }),
+            };
+            chatgpt.pick_account_with(
+                key.clone(),
+                accounts.clone(),
+                move |method| select(method),
+                Some(removal),
+            );
         }
     };
     let mut buttons = view()
@@ -1858,41 +2068,450 @@ fn handoff_actions(
             "Use a different account",
             ButtonVariant::Ghost,
             disabled,
-            move || start(CHANGE_ACCOUNT),
+            move || open()(CHANGE_ACCOUNT.into()),
         ));
     }
     buttons.into_element()
 }
 
-fn auth_interaction_view(account: Rc<Account>) -> AnyElement {
+/// What a running sign-in shows, keyed so a draft or terminal outlives its flow's updates.
+#[derive(Clone, PartialEq)]
+enum Shown {
+    /// A terminal interaction; its output follows the state without rebuilding it.
+    Terminal(TrimmedNonEmptyString, TrimmedNonEmptyString),
+    Interaction(TrimmedNonEmptyString, ProviderAuthInteraction),
+    /// A sign-in page with no interaction (`authorizationUrl`).
+    Page(Option<TrimmedNonEmptyString>, String),
+}
+
+fn auth_interaction_view(account: Rc<Account>, managed: Memo<bool>) -> AnyElement {
     let state = account.state;
     let pending = account.pending;
     // A credential draft belongs to the auth interaction. Provider status, name and
     // pending changes can update the account row independently.
-    region(
+    let shown = computed(move || {
+        let state = state.get()?;
+        if !auth_running(Some(&state)) {
+            return None;
+        }
+        match (state.flow_id, state.interaction.flatten()) {
+            (Some(flow), Some(ProviderAuthInteraction::Terminal { id, .. })) => {
+                Some(Shown::Terminal(flow, id))
+            }
+            (Some(flow), Some(interaction)) => Some(Shown::Interaction(flow, interaction)),
+            (flow, _) => state.authorization_url.map(|url| Shown::Page(flow, url)),
+        }
+    });
+    // ManagedCodexSetup's callbackCompletion: a waiting ChatGPT sign-in can be finished
+    // with the redirect URL pasted from the browser.
+    let waiting_page = computed(move || {
+        if !managed.get() {
+            return None;
+        }
+        let state = state.get()?;
+        if state.phase != ProviderAuthPhase::Waiting {
+            return None;
+        }
+        let url = match state.interaction.flatten() {
+            Some(ProviderAuthInteraction::Browser { url, .. }) => Some(url.0),
+            _ => state.authorization_url,
+        }?;
+        Some((state.flow_id?, url))
+    });
+    let interaction = {
+        let account = account.clone();
+        region(
+            move || (shown.get(), managed.get()),
+            move |(shown, managed)| {
+                shown.map(|shown| match shown {
+                    Shown::Terminal(flow, id) => auth_terminal(account.clone(), flow, id),
+                    Shown::Interaction(flow, interaction) => {
+                        auth_interaction(account.clone(), flow, interaction, pending, managed)
+                    }
+                    Shown::Page(flow, url) => view()
+                        .child(browser_action(
+                            "Open browser",
+                            url,
+                            pending,
+                            |opener, url| opener.open(url),
+                        ))
+                        .child(
+                            flow.filter(|_| !managed)
+                                .map(|flow| callback_form(account.clone(), flow)),
+                        )
+                        .into_element(),
+                })
+            },
+        )
+    };
+    let fallback = region(
+        move || waiting_page.get(),
+        move |page| page.map(|(flow, url)| managed_callback(account.clone(), flow, url)),
+    );
+    view().child(interaction).child(fallback).into_element()
+}
+
+/// Keeps a pasted redirect URL within what `provider.auth.complete` takes, as the field's
+/// `maxLength` does.
+fn bound_callback_draft(value: Signal<String>) {
+    use t3_client::services::providers::MAX_CALLBACK_URL_LENGTH;
+    effect(move || {
+        let long = value.with(|draft| draft.encode_utf16().count() > MAX_CALLBACK_URL_LENGTH);
+        if long {
+            untracked(|| {
+                let draft = value.get_untracked();
+                let mut kept = 0;
+                let end = draft
+                    .char_indices()
+                    .find(|(_, character)| {
+                        kept += character.len_utf16();
+                        kept > MAX_CALLBACK_URL_LENGTH
+                    })
+                    .map_or(draft.len(), |(index, _)| index);
+                value.set(draft[..end].to_owned());
+            });
+        }
+    });
+}
+
+/// Sends a pasted redirect URL for `flow` on the session the draft was started on. It is only
+/// passed on: the server that started the sign-in checks it, and nothing here opens it.
+fn complete_with_pasted_url(
+    account: &Rc<Account>,
+    session: &Draft,
+    flow: &TrimmedNonEmptyString,
+    value: Signal<String>,
+) {
+    let url = value.get_untracked();
+    if url.trim().is_empty() || account.pending.get_untracked() {
+        return;
+    }
+    let Some(bound) = session.take() else {
+        return;
+    };
+    account.run_on(
+        Some(bound),
+        AuthCommand::Complete(account.target.instance_id.clone(), flow.clone(), url),
+        None,
+        // A new value also drops the field's undo history.
         move || {
-            let state = state.get()?;
-            auth_running(Some(&state)).then(|| {
-                (
-                    state.flow_id.zip(state.interaction.flatten()),
-                    state.authorization_url,
+            let _ = value.try_set(String::new());
+        },
+    );
+}
+
+/// ProviderAuthenticationSection's callback form, for a browser sign-in that accepts one.
+fn callback_form(account: Rc<Account>, flow: TrimmedNonEmptyString) -> AnyElement {
+    let value = signal(String::new());
+    bound_callback_draft(value);
+    let session = Draft::new(account.page.clone(), account.env.clone());
+    session.clone().start_on_edit(value);
+    let pending = account.pending;
+    let submit = Rc::new(move || complete_with_pasted_url(&account, &session, &flow, value));
+    let label = t("If the final localhost page does not load, paste its full URL here.");
+    view()
+        .app_class(tw("flex flex-col gap-2 px-3 py-2 text-sm sm:px-4"))
+        .child(text(label.clone()))
+        .child(crate::ui::input::masked_text_field(
+            value,
+            String::new(),
+            label,
+            move || pending.get(),
+            {
+                let submit = submit.clone();
+                move || submit()
+            },
+        ))
+        .child(button(
+            ButtonContent::Label(t("Continue")),
+            ButtonVariant::Outline,
+            ButtonSize::Xs,
+            move || pending.get() || value.with(|url| url.trim().is_empty()),
+            move || submit(),
+        ))
+        .into_element()
+}
+
+/// ManagedCodexSetup's "Having trouble signing in?": paste the URL of the final localhost page
+/// when the browser cannot return to this machine.
+fn managed_callback(account: Rc<Account>, flow: TrimmedNonEmptyString, url: String) -> AnyElement {
+    let expanded = signal(false);
+    let toggle = nsh_base::button()
+        .accessibility_label(SharedString::from(t("Having trouble signing in?")))
+        .on_press(move || expanded.set(!expanded.get_untracked()))
+        .app_class(tw("flex flex-row items-center gap-1.5 rounded-sm text-left leading-relaxed outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"))
+        .child(text(t("Complete sign-in in your browser.")))
+        .child(region(
+            move || expanded.get(),
+            |open| {
+                crate::ui::icon::icon_with_class(
+                    Icon::ChevronRight,
+                    if open {
+                        "size-3 shrink-0 rotate-90"
+                    } else {
+                        "size-3 shrink-0"
+                    },
                 )
+            },
+        ));
+    let completion = region(
+        move || expanded.get(),
+        move |open| {
+            open.then(|| {
+                let value = signal(String::new());
+                bound_callback_draft(value);
+                let session = Draft::new(account.page.clone(), account.env.clone());
+                session.clone().start_on_edit(value);
+                let pending = account.pending;
+                let submit = {
+                    let (account, flow) = (account.clone(), flow.clone());
+                    Rc::new(move || complete_with_pasted_url(&account, &session, &flow, value))
+                };
+                let opener = link_opener_here();
+                let page = url.clone();
+                let allowed = t3_client::persistence::external_links::is_web_url(&page);
+                view()
+                    .app_class(tw("flex w-full flex-col gap-3 border-t border-border/50 pt-3"))
+                    .child(text(t(
+                        "If sign-in doesn't return to T3 Code, paste the URL from the final localhost page.",
+                    )))
+                    .child(
+                        view()
+                            .app_class(tw("flex flex-col gap-2 sm:flex-row sm:items-center"))
+                            .child(view().app_class(tw("min-w-0 flex-1")).child(
+                                crate::ui::input::masked_text_field(
+                                    value,
+                                    t("Paste the URL from the sign-in tab"),
+                                    t("ChatGPT sign-in redirect URL"),
+                                    move || pending.get(),
+                                    {
+                                        let submit = submit.clone();
+                                        move || submit()
+                                    },
+                                ),
+                            ))
+                            .child(button(
+                                ButtonContent::Label(t("Connect")),
+                                ButtonVariant::Outline,
+                                ButtonSize::Xs,
+                                move || pending.get() || value.with(|url| url.trim().is_empty()),
+                                move || submit(),
+                            )),
+                    )
+                    .child(button(
+                        ButtonContent::Label(t("Try sign-in in your browser")),
+                        ButtonVariant::GhostMuted,
+                        ButtonSize::Xs,
+                        move || !allowed,
+                        move || {
+                            if allowed {
+                                opener.open(page.clone());
+                            }
+                        },
+                    ))
             })
         },
-        move |active| {
-            active.and_then(|(interaction, browser)| match interaction {
-                Some((flow, interaction)) => Some(auth_interaction(
-                    account.clone(),
-                    flow,
-                    interaction,
-                    pending,
-                )),
-                None => browser.map(|url| {
-                    browser_action("Open browser", url, pending, |opener, url| opener.open(url))
+    );
+    view()
+        .app_class(tw(
+            "flex flex-col gap-3 px-3 py-3 text-xs leading-relaxed text-muted-foreground sm:px-4",
+        ))
+        .child(toggle)
+        .child(completion)
+        .into_element()
+}
+
+/// The UTF-16 length TS measures output and offsets in.
+fn utf16_len(text: &str) -> u64 {
+    text.encode_utf16().count() as u64
+}
+
+/// The last `count` UTF-16 units of `text` (`output.slice(-count)`), widened to whole
+/// characters.
+fn utf16_tail(text: &str, count: u64) -> &str {
+    let mut skip = utf16_len(text).saturating_sub(count);
+    for (index, character) in text.char_indices() {
+        if skip == 0 {
+            return &text[index..];
+        }
+        skip = skip.saturating_sub(character.len_utf16() as u64);
+    }
+    ""
+}
+
+/// `ProviderAuthTerminal`: the sign-in program's output and what is typed into it. Nothing is
+/// echoed here: the terminal shows only what the program writes, so a prompt that turns echo
+/// off keeps the secret off screen. Input goes out in order, at most
+/// [`MAX_TERMINAL_INPUT_LENGTH`] units per response, on the session the terminal opened on, and
+/// the queue is dropped (never resent) once one fails.
+fn auth_terminal(
+    account: Rc<Account>,
+    flow: TrimmedNonEmptyString,
+    id: TrimmedNonEmptyString,
+) -> AnyElement {
+    use crate::screens::terminal::emulator::{TerminalSurface, terminal_surface};
+    use t3_client::{
+        services::providers::MAX_TERMINAL_INPUT_LENGTH,
+        view_logic::session::terminal_drawer::TerminalSurfaceSink,
+    };
+    use t3_contracts::provider_setup::ProviderAuthTerminalSize;
+    let surface = TerminalSurface::default();
+    let output = computed({
+        let (state, flow, id) = (account.state, flow.clone(), id.clone());
+        move || {
+            state.with(|state| {
+                let state = state.as_ref()?;
+                if state.flow_id.as_ref() != Some(&flow) {
+                    return None;
+                }
+                match state.interaction.as_ref()?.as_ref()? {
+                    ProviderAuthInteraction::Terminal {
+                        id: current,
+                        output,
+                        output_offset,
+                    } if *current == id => Some((output.clone(), *output_offset)),
+                    _ => None,
+                }
+            })
+        }
+    });
+    // Output reaches the surface in order, from a task that starts once it is mounted.
+    let (updates, mut received) = futures::channel::mpsc::unbounded();
+    effect(move || {
+        if let Some(next) = output.get() {
+            let _ = updates.unbounded_send(next);
+        }
+    });
+    let mut sink = surface.clone();
+    watch(async move {
+        // The surface's terminal mounts with this build's commit.
+        next_frame().await;
+        let mut written = 0_u64;
+        while let Some((output, offset)) = received.next().await {
+            let length = utf16_len(&output);
+            let offset = offset.unwrap_or(length);
+            if offset > written && offset - written <= length {
+                sink.write(utf16_tail(&output, offset - written));
+            } else if offset != written {
+                sink.reset_and_write(&output);
+            }
+            written = offset;
+        }
+    });
+    let queue: Rc<RefCell<std::collections::VecDeque<ProviderAuthRespondInput>>> = Rc::default();
+    let sending = Rc::new(Cell::new(false));
+    let session = Draft::new(account.page.clone(), account.env.clone());
+    session.start();
+    let respond = Rc::new(
+        move |data: String, size: Option<ProviderAuthTerminalSize>| {
+            {
+                let mut queued = queue.borrow_mut();
+                let mut chunk = String::new();
+                let mut units = 0;
+                for character in data.chars() {
+                    if units + character.len_utf16() > MAX_TERMINAL_INPUT_LENGTH {
+                        queued.push_back(terminal_input(
+                            &account,
+                            &flow,
+                            &id,
+                            std::mem::take(&mut chunk),
+                            size.clone(),
+                        ));
+                        units = 0;
+                    }
+                    units += character.len_utf16();
+                    chunk.push(character);
+                }
+                if !chunk.is_empty() || data.is_empty() {
+                    queued.push_back(terminal_input(&account, &flow, &id, chunk, size));
+                }
+            }
+            if sending.replace(true) {
+                return;
+            }
+            let (account, queue, sending, session) = (
+                account.clone(),
+                queue.clone(),
+                sending.clone(),
+                session.clone(),
+            );
+            account.page.context.spawn(async move {
+                loop {
+                    let Some(input) = queue.borrow_mut().pop_front() else {
+                        break;
+                    };
+                    if session.bound.borrow().is_none() {
+                        session.start();
+                    }
+                    let bound = session.bound.borrow().clone();
+                    let result = match bound {
+                        Some(bound) => (bound.auth)(AuthCommand::Respond(input)).await,
+                        None => Err(ClientError::SessionChanged),
+                    };
+                    match result {
+                        Ok(state) => {
+                            let _ = account.state.try_set(Some(state));
+                        }
+                        Err(error) => {
+                            // What was typed after a failure is dropped, never sent later.
+                            queue.borrow_mut().clear();
+                            if matches!(error, ClientError::SessionChanged) {
+                                session.bound.take();
+                            }
+                            if !crate::ui::toast::report_interrupted_write(&error) {
+                                let _ = account.error.try_set(Some(t(
+                                    "The provider sign-in terminal is no longer available.",
+                                )));
+                            }
+                            break;
+                        }
+                    }
+                }
+                sending.set(false);
+            });
+        },
+    );
+    {
+        let respond = respond.clone();
+        surface.on_data(move |data| respond(data, None));
+    }
+    surface.on_resize(move |grid| {
+        if (1..=500).contains(&grid.cols) && (1..=200).contains(&grid.rows) {
+            respond(
+                String::new(),
+                Some(ProviderAuthTerminalSize {
+                    cols: grid.cols,
+                    rows: grid.rows,
                 }),
-            })
-        },
-    )
+            );
+        }
+    });
+    view()
+        .app_class(tw("px-3 py-2 sm:px-4"))
+        .child(
+            view()
+                .app_class(tw(
+                    "relative overflow-hidden rounded-md border border-border",
+                ))
+                .h(px(256.0))
+                .child(terminal_surface(surface, t("Provider sign-in terminal"))),
+        )
+        .into_element()
+}
+
+fn terminal_input(
+    account: &Account,
+    flow: &TrimmedNonEmptyString,
+    id: &TrimmedNonEmptyString,
+    data: String,
+    size: Option<t3_contracts::provider_setup::ProviderAuthTerminalSize>,
+) -> ProviderAuthRespondInput {
+    ProviderAuthRespondInput {
+        instance_id: account.target.instance_id.clone(),
+        flow_id: flow.clone(),
+        interaction_id: id.clone(),
+        response: ProviderAuthResponse::Terminal { data, size },
+    }
 }
 
 fn browser_action(
@@ -1919,9 +2538,10 @@ fn browser_action(
 
 fn auth_interaction(
     account: Rc<Account>,
-    flow: t3_contracts::base_schemas::TrimmedNonEmptyString,
+    flow: TrimmedNonEmptyString,
     interaction: ProviderAuthInteraction,
     pending: Signal<bool>,
+    managed: bool,
 ) -> AnyElement {
     use crate::ui::input::{InputSize, masked_text_field, text_field};
     let panel = view().app_class(tw("flex flex-col gap-2 px-3 py-2 sm:px-4"));
@@ -1930,32 +2550,37 @@ fn auth_interaction(
             id,
             url,
             requires_consent,
-            ..
-        } => panel
-            .child(browser_action(
-                "Open sign-in page",
-                url.0,
-                pending,
-                move |opener, url| {
-                    if requires_consent {
-                        account.run_after(
-                            AuthCommand::Respond(ProviderAuthRespondInput {
-                                instance_id: account.target.instance_id.clone(),
-                                flow_id: flow.clone(),
-                                interaction_id: id.clone(),
-                                response: ProviderAuthResponse::Browser {
-                                    action: ProviderBrowserAuthAction::Accept,
-                                },
-                            }),
-                            None,
-                            move || opener.open(url),
-                        );
-                    } else {
-                        opener.open(url);
-                    }
-                },
-            ))
-            .into_element(),
+            accepts_callback,
+        } => {
+            let callback = (accepts_callback == Some(true) && !managed)
+                .then(|| callback_form(account.clone(), flow.clone()));
+            panel
+                .child(browser_action(
+                    "Open sign-in page",
+                    url.0,
+                    pending,
+                    move |opener, url| {
+                        if requires_consent {
+                            account.run_after(
+                                AuthCommand::Respond(ProviderAuthRespondInput {
+                                    instance_id: account.target.instance_id.clone(),
+                                    flow_id: flow.clone(),
+                                    interaction_id: id.clone(),
+                                    response: ProviderAuthResponse::Browser {
+                                        action: ProviderBrowserAuthAction::Accept,
+                                    },
+                                }),
+                                None,
+                                move || opener.open(url),
+                            );
+                        } else {
+                            opener.open(url);
+                        }
+                    },
+                ))
+                .child(callback)
+                .into_element()
+        }
         ProviderAuthInteraction::DeviceCode { url, user_code, .. } => panel
             .child(text(tr(
                 "Enter code {code} in your browser.",
@@ -1968,6 +2593,7 @@ fn auth_interaction(
                 |opener, url| opener.open(url),
             ))
             .into_element(),
+        // Mounted by `auth_interaction_view`, keyed so its output does not rebuild it.
         ProviderAuthInteraction::Terminal { .. } => panel.into_element(),
         ProviderAuthInteraction::Credentials { id, fields } => {
             let mut controls = panel;
@@ -2052,8 +2678,8 @@ fn install_row(
             }
             pending.set(true);
             request_error.set(None);
-            let (page, env) = (page.clone(), env.clone());
-            let call = page.services.install.clone();
+            // Bound as the action is asked for: with a confirmation, as its dialog opens.
+            let bound = (page.services.bind)(&env).ok();
             let confirmed = confirmation.map(|answer| {
                 let binding = (page.services.confirmation)(
                     &env,
@@ -2061,24 +2687,30 @@ fn install_row(
                 );
                 (answer, binding)
             });
-            page.spawn_action(confirmed.is_some(), async move {
+            page.context.spawn(async move {
                 if let Some((answer, binding)) = confirmed {
                     if !answer.await {
                         let _ = pending.try_set(false);
                         return;
                     }
-                    if let Err(error) = binding.check() {
-                        crate::ui::toast::report_session_refusal(&error);
+                    if binding.check().is_err() {
+                        crate::ui::toast::show_session_refusal();
                         let _ = pending.try_set(false);
                         return;
                     }
                 }
-                match call(env, op).await {
+                let result = match bound {
+                    Some(bound) => (bound.install)(op).await,
+                    None => Err(ClientError::SessionChanged),
+                };
+                match result {
                     Ok(result) => {
                         let _ = state.try_set(Some(result));
                     }
                     Err(reason) => {
-                        let _ = request_error.try_set(Some(reason.to_string()));
+                        if !crate::ui::toast::report_interrupted_write(&reason) {
+                            let _ = request_error.try_set(Some(reason.to_string()));
+                        }
                     }
                 }
                 let _ = pending.try_set(false);
@@ -2331,13 +2963,11 @@ fn models_section(
                 move || custom.get(),
                 move |open| {
                     open.then(|| {
-                        let (page, env, id, configured, names) = (
-                            page.clone(),
-                            env.clone(),
-                            id.clone(),
-                            configured.clone(),
-                            names.clone(),
-                        );
+                        let (page, id, configured, names) =
+                            (page.clone(), id.clone(), configured.clone(), names.clone());
+                        // The form's model goes to the session it was opened on.
+                        let session = Draft::new(page.clone(), env.clone());
+                        session.start();
                         let save = move || {
                             let draft = draft.get_untracked();
                             let slug = draft.trim();
@@ -2360,9 +2990,12 @@ fn models_section(
                             models.push(json!(slug));
                             config.insert("customModels".into(), Value::Array(models));
                             instance.config = Some(Value::Object(config));
+                            let Some(bound) = session.take() else {
+                                return;
+                            };
                             custom.set(false);
-                            page.request(
-                                env.clone(),
+                            page.write(
+                                &bound,
                                 Command::Instance(ProviderInstanceMutation::Upsert {
                                     instance_id: id.clone(),
                                     instance,
@@ -2579,25 +3212,29 @@ fn usage_source_rows(
                         }),
                     ) {
                         let (page, env, id) = (page.clone(), env.clone(), id.clone());
-                        let bound = (page.services.confirmation)(
+                        let confirmed = (page.services.confirmation)(
                             &env,
                             ProviderConfirmationTarget::UsageLimitSource(id.clone()),
                         );
+                        // Bound as the dialog opens: its answer is refused after a reconnect.
+                        let bound = (page.services.bind)(&env);
                         page.context.spawn(async move {
-                            if confirmation.await {
-                                if let Err(error) = bound.check() {
-                                    show_error("Could not update usage providers", error);
+                            if !confirmation.await {
+                                return;
+                            }
+                            let bound = match (confirmed.check(), bound) {
+                                (Ok(()), Ok(bound)) => bound,
+                                _ => {
+                                    crate::ui::toast::show_session_refusal();
                                     return;
                                 }
-                                let patch = SettingsPatch::from_iter([(
-                                    "usageLimitSources".into(),
-                                    json!({id.0: null}),
-                                )]);
-                                if let Err(err) =
-                                    (page.services.command)(env, Command::Update(patch)).await
-                                {
-                                    show_error("Could not update usage providers", err);
-                                }
+                            };
+                            let patch = SettingsPatch::from_iter([(
+                                "usageLimitSources".into(),
+                                json!({id.0: null}),
+                            )]);
+                            if let Err(err) = (bound.command)(Command::Update(patch)).await {
+                                show_error("Could not update usage providers", err);
                             }
                         });
                     }
@@ -2745,18 +3382,16 @@ fn load_balancing(
     page: Rc<Page>,
     context: SettingsContext,
     machines: &[(EnvironmentId, String)],
-    env: &EnvironmentId,
 ) -> Option<AnyElement> {
     if machines.len() < 2 {
         return None;
     }
     let enabled = computed(move || context.client_settings().load_balancing_enabled);
     let enabled_write = {
-        let (page, env) = (page.clone(), env.clone());
+        let page = page.clone();
         move |enabled| {
-            page.request(
-                env.clone(),
-                Command::UpdateDevice(SettingsPatch::from_iter([(
+            page.device(
+                DeviceCommand::Update(SettingsPatch::from_iter([(
                     "loadBalancingEnabled".into(),
                     json!(enabled),
                 )])),
@@ -2769,12 +3404,12 @@ fn load_balancing(
             .description(|| "New threads in shared projects start on the machine with the most free CPU and memory, weighted by each machine's preference.".into())
             .control(move || switch("Automatically balance load", ControlState { checked: Prop::bind(move || enabled.get()), ..Default::default() }, SwitchSize::Default, enabled_write.clone()))));
     for (other, name) in machines {
-        let (page, env, id) = (page.clone(), env.clone(), other.0.clone());
+        let (page, id) = (page.clone(), other.0.clone());
         let name = name.clone();
         let weight_id = t3_contracts::base_schemas::TrimmedNonEmptyString(id.clone());
         entries = entries.child(settings_row(
             SettingsRowProps::titled("", Text::content(name.clone())).control(move || {
-                let (page, env, id) = (page.clone(), env.clone(), id.clone());
+                let (page, id) = (page.clone(), id.clone());
                 let weight_id = weight_id.clone();
                 let mut props = SelectProps::new(Text::content(tr(
                     "{label} load preference",
@@ -2806,12 +3441,8 @@ fn load_balancing(
                     let Some(weight) = value.and_then(|value| value.parse::<i64>().ok()) else {
                         return;
                     };
-                    page.request(
-                        env.clone(),
-                        Command::SetLoadWeight(
-                            t3_contracts::base_schemas::TrimmedNonEmptyString(id.clone()),
-                            weight,
-                        ),
+                    page.device(
+                        DeviceCommand::SetLoadWeight(TrimmedNonEmptyString(id.clone()), weight),
                         "Could not update load balancing",
                     );
                 })
@@ -2933,11 +3564,13 @@ fn acp_sessions(
                                 if s.pending.get_untracked() {
                                     return;
                                 }
+                                let Some(bound) = s.page.bind(&s.env) else {
+                                    return;
+                                };
                                 s.pending.set(true);
                                 let id = session.session_id.clone();
-                                let future = (s.page.services.import_session)(
-                                    s.env.clone(),
-                                    AcpRegistryImportSessionInput {
+                                let future =
+                                    (bound.import_session)(AcpRegistryImportSessionInput {
                                         instance_id: s.instance.clone(),
                                         project_id,
                                         session_id: id.clone(),
@@ -2951,9 +3584,8 @@ fn acp_sessions(
                                                 value,
                                             ))
                                         }),
-                                    },
-                                );
-                                subject.page.tasks.spawn(async move {
+                                    });
+                                subject.page.context.spawn(async move {
                                     match future.await {
                                         Ok(thread) => {
                                             if let Some(Some(mut list)) = s.result.try_get()
@@ -3001,10 +3633,13 @@ fn acp_sessions(
                                 }
                                 subject.pending.set(true);
                                 let (s, session_id) = (subject.clone(), session.session_id.clone());
-                                let bound = (s.page.services.confirmation)(
+                                let confirmed = (s.page.services.confirmation)(
                                     &s.env,
                                     ProviderConfirmationTarget::Instance(s.instance.clone()),
                                 );
+                                // Bound as the dialog opens: its answer is refused after a
+                                // reconnect.
+                                let bound = (s.page.services.bind)(&s.env).ok();
                                 subject.page.context.spawn(async move {
                                     if confirmation.await {
                                         let current = s.project.try_get().flatten().as_ref()
@@ -3014,20 +3649,20 @@ fn acp_sessions(
                                                     .iter()
                                                     .any(|session| session.session_id == session_id)
                                             });
-                                        if !current || bound.check().is_err() {
+                                        let bound =
+                                            bound.filter(|_| current && confirmed.check().is_ok());
+                                        let Some(bound) = bound else {
                                             crate::ui::toast::show_session_refusal();
                                             let _ = s.pending.try_set(false);
                                             return;
-                                        }
+                                        };
                                         let command =
                                             Command::DeleteSession(AcpRegistryDeleteSessionInput {
                                                 instance_id: s.instance.clone(),
                                                 project_id,
                                                 session_id: session_id.clone(),
                                             });
-                                        match (s.page.services.command)(s.env.clone(), command)
-                                            .await
-                                        {
+                                        match (bound.command)(command).await {
                                             Ok(()) => {
                                                 if let Some(Some(mut list)) = s.result.try_get() {
                                                     list.sessions
@@ -3114,10 +3749,346 @@ fn add_provider(page: Rc<Page>, environment: ProviderEnvironment) -> AnyElement 
             .collect::<Vec<_>>(),
         _ => Vec::new(),
     });
-    region(
-        move || drivers.get(),
-        move |drivers| add_provider_form(page.clone(), environment.id.clone(), config, drivers),
+    // A policy that owns Codex's launch settings also rules out ChatGPT's own runtime.
+    let chatgpt_allowed = computed(move || {
+        !config.get().is_some_and(|config| {
+            config
+                .managed_policy
+                .as_ref()
+                .and_then(|policy| policy.limits.as_ref())
+                .and_then(|limits| limits.providers.as_ref())
+                .and_then(|providers| providers.locked_instance_fields.as_ref())
+                .and_then(|locked| locked.iter().find(|(driver, _)| driver.0 == "codex"))
+                .is_some_and(|(_, paths)| paths.iter().any(|path| path == "config.setupMode"))
+        })
+    });
+    let adding = signal(false);
+    let form = {
+        let (page, env) = (page.clone(), environment.id.clone());
+        region(
+            move || (drivers.get(), chatgpt_allowed.get()),
+            move |(drivers, chatgpt)| {
+                add_provider_form(
+                    page.clone(),
+                    env.clone(),
+                    config,
+                    drivers,
+                    chatgpt.then_some(adding),
+                )
+            },
+        )
+    };
+    view()
+        .child(form)
+        .child(add_chatgpt_account(page, environment, adding))
+        .into_element()
+}
+
+/// The managed ChatGPT account the new instance signs in with: TS's `ManagedCodexSetup` with
+/// `autoStart`, which starts the sign-in once the provider can set up.
+fn chatgpt_account_setup(
+    page: Rc<Page>,
+    environment: ProviderEnvironment,
+    id: ProviderInstanceId,
+    display: String,
+    provider: Memo<Option<ServerProvider>>,
+) -> AnyElement {
+    let env = environment.id.clone();
+    let account = Account::new(
+        page.clone(),
+        env.clone(),
+        ProviderSetupInput {
+            instance_id: id.clone(),
+        },
+    );
+    account.follow();
+    let started = Rc::new(Cell::new(false));
+    let opener = link_opener_here();
+    {
+        let account = account.clone();
+        effect(move || {
+            let ready =
+                provider.with(|provider| provider.is_some()) && account.state.with(Option::is_some);
+            if !ready || started.replace(true) {
+                return;
+            }
+            untracked(
+                || match (account.page.services.chatgpt_route)(&account.env) {
+                    ChatGptSignInRoute::Direct => {
+                        direct_sign_in(&account, &opener, "chatgpt".into())
+                    }
+                    ChatGptSignInRoute::Handoff(_) => {
+                        let bound = (account.page.services.chatgpt_handoff)(
+                            &account.env,
+                            &account.target.instance_id,
+                        );
+                        account.page.services.chatgpt.start(
+                            (account.env.clone(), account.target.instance_id.clone()),
+                            bound,
+                            "chatgpt".into(),
+                            false,
+                        );
+                    }
+                    ChatGptSignInRoute::Unavailable => {}
+                },
+            );
+        });
+    }
+    auth_row(
+        account,
+        provider,
+        computed(|| true),
+        computed(move || display.clone()),
+        computed(|| true),
     )
+}
+
+/// `AddCodexAccountDialog`: a ChatGPT account added as its own managed Codex instance, which
+/// then signs in. The instance is created on the session the dialog opened on.
+fn add_chatgpt_account(
+    page: Rc<Page>,
+    environment: ProviderEnvironment,
+    open: Signal<bool>,
+) -> AnyElement {
+    use crate::ui::dialog::{
+        MaxWidth, PopupOptions, dialog, dialog_description, dialog_popup, dialog_title,
+    };
+    use crate::ui::input::{InputSize, text_field_with};
+    use t3_client::services::providers::chatgpt::uses_chatgpt_sharing;
+    const FAQ: &str = "https://github.com/pingdotgg/t3code/blob/main/docs/user/faq.md#can-i-add-a-bunch-of-accounts-for-one-provider";
+    let config = environment.config;
+    let can_manage = environment.can_manage;
+    dialog(open, move |dialog_state| {
+        let (page, environment) = (page.clone(), environment.clone());
+        dialog_popup(
+            dialog_state,
+            PopupOptions {
+                max_width: MaxWidth::TwoXl,
+                ..Default::default()
+            },
+            move || {
+                let env = environment.id.clone();
+                let name = signal(t("Personal"));
+                let pending = signal(false);
+                let created = signal(None::<(ProviderInstanceId, String)>);
+                let session = Draft::new(page.clone(), env.clone());
+                session.start();
+                let provider = computed(move || {
+                    let (id, _) = created.get()?;
+                    config
+                        .get()?
+                        .providers
+                        .0
+                        .iter()
+                        .find(|provider| provider.instance_id == id)
+                        .cloned()
+                });
+                // Closes itself once the new account connects.
+                effect(move || {
+                    if provider.with(|provider| uses_chatgpt_sharing(provider.as_ref())) {
+                        untracked(|| dialog_state.close());
+                    }
+                });
+                let create = {
+                    let (page, env) = (page.clone(), env.clone());
+                    move || {
+                        // A closing dialog keeps its fields until it is gone: no second account.
+                        if !dialog_state.open.get_untracked() || pending.get_untracked() {
+                            return;
+                        }
+                        let raw = name.get_untracked();
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty()
+                            || !(page.services.grants)(&env, Scope::ProvidersManage)
+                        {
+                            return;
+                        }
+                        let Some(id) = (page.services.new_instance_id)() else {
+                            return;
+                        };
+                        let Some(bound) = session.take() else {
+                            return;
+                        };
+                        let display = format!("ChatGPT - {trimmed}");
+                        pending.set(true);
+                        let future = (bound.command)(Command::Instance(
+                            ProviderInstanceMutation::Create {
+                                instance_id: id.clone(),
+                                instance: ProviderInstanceConfig {
+                                    driver: t3_contracts::provider_instance::ProviderDriverKind(
+                                        "codex".into(),
+                                    ),
+                                    display_name: Some(Some(display.clone())),
+                                    accent_color: None,
+                                    config: Some(json!({"enabled":true,"setupMode":"managed"})),
+                                    environment: None,
+                                    enabled: Some(true),
+                                },
+                            },
+                        ));
+                        let selected = page.selected;
+                        page.context.spawn(async move {
+                            match future.await {
+                                Ok(()) => {
+                                    let _ = selected.try_set(Some(id.clone()));
+                                    let _ = created.try_set(Some((id, display)));
+                                }
+                                Err(error) => {
+                                    if !crate::ui::toast::report_interrupted_write(&error) {
+                                        log::warn!("Could not add the ChatGPT account: {error}");
+                                    }
+                                }
+                            }
+                            let _ = pending.try_set(false);
+                        });
+                    }
+                };
+                let create = Rc::new(create);
+                let note = computed(move || {
+                    config.get().is_some_and(|config| {
+                        config.providers.0.iter().any(|provider| {
+                            provider.driver.0 == "codex"
+                                && provider.auth.status == ServerProviderAuthStatus::Authenticated
+                        })
+                    })
+                });
+                let form = {
+                    let create = create.clone();
+                    move || {
+                        let submit = create.clone();
+                        let opener = link_opener_here();
+                        view()
+                            .app_class(tw("flex flex-col gap-3"))
+                            .child(settings_row(
+                                SettingsRowProps::titled("", "Account name".into())
+                                    .description(|| "Shown in the provider list and model picker.".into())
+                                    .control(move || {
+                                        let submit = submit.clone();
+                                        text_field_with(
+                                            name,
+                                            t("e.g. Personal or Work"),
+                                            t("Account name"),
+                                            InputSize::Default,
+                                            move || pending.get(),
+                                            move || submit(),
+                                        )
+                                    }),
+                            ))
+                            .child(region(
+                                move || note.get(),
+                                move |shown| {
+                                    let opener = opener.clone();
+                                    shown.then(|| {
+                                        use crate::ui::alert::{self, Slots};
+                                        alert::alert(
+                                            alert::Props {
+                                                variant: alert::Variant::Info,
+                                                ..Default::default()
+                                            },
+                                            move |context| Slots {
+                                                icons: vec![alert::alert_icon(context, Icon::Info).into_element()],
+                                                content: vec![alert::alert_description(
+                                                    context,
+                                                    view()
+                                                        .app_class(tw("flex flex-row flex-wrap items-baseline gap-1"))
+                                                        .child(text(t(
+                                                            "We do not recommend managing multiple Codex accounts in T3 Code.",
+                                                        )))
+                                                        .child(button(
+                                                            ButtonContent::Label(t("More info")),
+                                                            ButtonVariant::Link,
+                                                            ButtonSize::Xs,
+                                                            || false,
+                                                            move || opener.open(FAQ.to_owned()),
+                                                        )),
+                                                )
+                                                .into_element()],
+                                                ..Default::default()
+                                            },
+                                        )
+                                    })
+                                },
+                            ))
+                    }
+                };
+                let setup = {
+                    let (page, environment) = (page.clone(), environment.clone());
+                    move |(id, display): (ProviderInstanceId, String)| {
+                        let (page, environment) = (page.clone(), environment.clone());
+                        region(
+                            move || provider.with(|provider| provider.as_ref().is_some_and(|provider| provider.setup.clone().flatten().is_some())),
+                            move |ready| {
+                                if ready {
+                                    chatgpt_account_setup(page.clone(), environment.clone(), id.clone(), display.clone(), provider)
+                                } else {
+                                    settings_row(
+                                        SettingsRowProps::titled("", "Codex runtime".into())
+                                            .description(|| "Preparing managed setup.".into()),
+                                    )
+                                    .into_element()
+                                }
+                            },
+                        )
+                    }
+                };
+                let body = region(
+                    move || created.get(),
+                    move |created| match created {
+                        Some(created) => setup(created).into_element(),
+                        None => form().into_element(),
+                    },
+                );
+                let footer = region(
+                    move || created.with(Option::is_some),
+                    move |finished| {
+                        let mut footer = view().app_class(tw("flex flex-row justify-end gap-2"));
+                        if finished {
+                            footer = footer.child(action("Finish later", ButtonVariant::Outline, false, move || dialog_state.close()));
+                        } else {
+                            let create = create.clone();
+                            footer = footer
+                                .child(button(
+                                    ButtonContent::Label(t("Cancel")),
+                                    ButtonVariant::Outline,
+                                    ButtonSize::Xs,
+                                    move || pending.get(),
+                                    move || dialog_state.close(),
+                                ))
+                                .child(crate::ui::button::button_reactive(
+                                    move || {
+                                        t(if pending.get() { "Adding account…" } else { "Continue" })
+                                    },
+                                    ButtonVariant::Default,
+                                    ButtonSize::Xs,
+                                    move || {
+                                        pending.get()
+                                            || name.with(|name| name.trim().is_empty())
+                                            || !can_manage.get()
+                                            || !dialog_state.open.get()
+                                    },
+                                    move || create(),
+                                ));
+                        }
+                        footer
+                    },
+                );
+                view()
+                    .app_class(tw("flex flex-col gap-3 px-6 py-4"))
+                    .child(dialog_title(dialog_state, move || {
+                        created.get().map_or_else(
+                            || "Add ChatGPT account".into(),
+                            |(_, display)| Text::content(display),
+                        )
+                    }))
+                    .child(dialog_description(dialog_state, || {
+                        "Each account has its own Codex instance and sign-in. Choose the other account on the sign-in page.".into()
+                    }))
+                    .child(body)
+                    .child(footer)
+            },
+        )
+    })
+    .into_element()
 }
 
 fn add_provider_form(
@@ -3125,6 +4096,7 @@ fn add_provider_form(
     env: EnvironmentId,
     config: Memo<Option<Rc<ServerConfig>>>,
     drivers: Vec<(&'static str, &'static str)>,
+    chatgpt: Option<Signal<bool>>,
 ) -> Option<AnyElement> {
     use crate::ui::input::{InputSize, text_field};
     use t3_contracts::{model::PROVIDER_DISPLAY_NAMES, provider_instance::ProviderDriverKind};
@@ -3175,7 +4147,10 @@ fn add_provider_form(
                             t3_client::services::providers::provider_instance_id_error(&key.0, used)
                                 .map(|message| (message, id))
                         });
-                        let (page, env) = (page.clone(), env.clone());
+                        // The new instance goes to the session the form was opened on.
+                        let session = Draft::new(page.clone(), env.clone());
+                        session.start();
+                        let page = page.clone();
                         let save = move || {
                             if error.get_untracked().is_some() {
                                 return;
@@ -3190,16 +4165,18 @@ fn add_provider_form(
                                 environment: None,
                                 enabled: Some(true),
                             };
+                            let Some(bound) = session.take() else {
+                                return;
+                            };
                             open.set(false);
-                            let future = (page.services.command)(
-                                env.clone(),
-                                Command::Instance(ProviderInstanceMutation::Create {
+                            let future = (bound.command)(Command::Instance(
+                                ProviderInstanceMutation::Create {
                                     instance_id: id.clone(),
                                     instance,
-                                }),
-                            );
+                                },
+                            ));
                             let selected = page.selected;
-                            page.tasks.spawn(async move {
+                            page.context.spawn(async move {
                                 match future.await {
                                     Ok(()) => {
                                         let _ = selected.try_set(Some(id));
@@ -3250,6 +4227,24 @@ fn add_provider_form(
                             ))
                             .child(action("Cancel", ButtonVariant::Outline, false, move || {
                                 open.set(false)
+                            }))
+                            .child(chatgpt.map(|adding| {
+                                region(
+                                    move || driver.get() == "codex",
+                                    move |codex| {
+                                        codex.then(|| {
+                                            action(
+                                                "Continue with ChatGPT",
+                                                ButtonVariant::Default,
+                                                false,
+                                                move || {
+                                                    open.set(false);
+                                                    adding.set(true);
+                                                },
+                                            )
+                                        })
+                                    },
+                                )
                             }))
                     })
                 },

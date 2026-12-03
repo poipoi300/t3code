@@ -300,6 +300,14 @@ impl<P: Platform + Clone + 'static> ProviderSettings<P> {
     }
 }
 
+/// `usesChatGptSharing`: the provider is signed in with a ChatGPT plan it shares.
+pub fn uses_chatgpt_sharing(provider: Option<&t3_contracts::server::ServerProvider>) -> bool {
+    provider.is_some_and(|provider| {
+        provider.auth.status == t3_contracts::server::ServerProviderAuthStatus::Authenticated
+            && provider.auth.subscription_sharing == Some(Some(true))
+    })
+}
+
 /// The saved ChatGPT accounts a sign-in can reuse.
 pub fn chatgpt_saved_accounts(state: Option<&ProviderAuthState>) -> Vec<&ProviderAuthMethod> {
     state
