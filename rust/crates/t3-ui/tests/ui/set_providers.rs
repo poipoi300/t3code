@@ -881,6 +881,30 @@ fn a_hub_management_key_is_saved_as_a_reference() {
     );
 }
 
+/// AddUsageLimitSourceDialog saves once: a second Return while the dialog is closing does not
+/// write the hub again, whether the key is typed or a reference (a reference stays in the
+/// draft after the first save takes it).
+#[test]
+fn a_hub_is_saved_once_when_return_is_pressed_twice() {
+    let (mut app, probe) = scenario("secret-sources");
+    app.wait_for("Usage providers").unwrap();
+    app.press("role:button[Add hub]").unwrap();
+    app.type_text("label:Hub URL", "https://double-ref.test")
+        .unwrap();
+    app.press("role:combobox[Management key source]")
+        .expect("the key's source select");
+    app.press("role:option[Personal vault]").unwrap();
+    app.type_text("label:Management key reference", "op://Private/Hub/key")
+        .unwrap();
+    app.press_keys(&["Return", "Return"]).unwrap();
+    app.settle();
+    assert_eq!(
+        calls(&mut app, &probe, "server.updateSettings").len(),
+        1,
+        "one hub write for one dialog"
+    );
+}
+
 /// useSettings' updateSettings: a hub write whose reply is lost to a disconnect still says so
 /// after the reconnect rebuilds the page.
 #[test]

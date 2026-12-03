@@ -2653,11 +2653,21 @@ fn add_usage_source(
                     // AddUsageLimitSourceDialog: a valid source and a URL and key to save.
                     let can_save = move || !url.get().trim().is_empty() && key.value().is_some();
                     let save = move || {
-                        let (raw_url, raw_label) = (url.get_untracked(), label.get_untracked());
-                        let (url, label) = (raw_url.trim(), raw_label.trim());
-                        if url.is_empty() {
+                        // A closing dialog keeps its fields mounted until the exit transition
+                        // ends; a second Return in that window must not save again.
+                        if !dialog_state.open.get_untracked() {
                             return;
                         }
+                        let (raw_url, raw_label) = (url.get_untracked(), label.get_untracked());
+                        let (url, label) = (raw_url.trim(), raw_label.trim());
+                        if url.is_empty() || key.value().is_none() {
+                            return;
+                        }
+                        // Refused before sending: the dialog and its key stay for a retry.
+                        let Some(bound) = bound.clone() else {
+                            crate::ui::toast::show_session_refusal();
+                            return;
+                        };
                         let Some(key) = key.take() else {
                             return;
                         };
@@ -2671,10 +2681,6 @@ fn add_usage_source(
                             config["label"] = json!(label);
                         }
                         dialog_state.close();
-                        let Some(bound) = bound.clone() else {
-                            crate::ui::toast::show_session_refusal();
-                            return;
-                        };
                         let patch = json!({"usageLimitSources": {id.0: config}});
                         // Under the settings screen (useSettings' updateSettings), so a lost
                         // reply is still reported after a reconnect rebuilds this page.
@@ -2725,7 +2731,7 @@ fn add_usage_source(
                                     ButtonContent::Label(t("Add hub")),
                                     ButtonVariant::Default,
                                     ButtonSize::Xs,
-                                    move || !can_save(),
+                                    move || !can_save() || !dialog_state.open.get(),
                                     save,
                                 )),
                         )
