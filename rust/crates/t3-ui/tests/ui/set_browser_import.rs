@@ -315,3 +315,24 @@ fn a_host_that_cannot_read_browsers_offers_no_import() {
     assert!(!app.screen().shows("Import from"));
     inspect(&mut app, "Import requests 0; new []; profiles []");
 }
+
+/// Return typed twice on the focused Import button, faster than the wizard re-renders, reaches
+/// the button both times: only the synchronous in-flight guard keeps it to one import.
+#[test]
+fn a_second_press_before_the_wizard_moves_on_does_not_import_twice() {
+    let mut app = start(Case::Imports);
+    open_wizard(&mut app);
+    app.wait_for("12 cookies").expect("cookie count");
+    // The configure step's sixth stop is Import (the screen does not report the focus; the
+    // finished import below proves the Returns pressed it).
+    for _ in 0..6 {
+        app.press_key("tab").expect("move the focus");
+    }
+    app.press_keys(&["Return", "Return"])
+        .expect("press Import twice, typed ahead");
+    app.wait_for("Imported 3 cookies").expect("done step");
+    inspect(
+        &mut app,
+        r#"Import requests 1; new [true]; profiles ["Firefox"]"#,
+    );
+}

@@ -83,8 +83,6 @@ struct Wizard {
     environment: Stored<EnvironmentId>,
     environment_name: Stored<String>,
     new_profile_id: Stored<Option<String>>,
-    /// Guards synchronously so a second press cannot start a second import.
-    in_flight: Signal<bool>,
 }
 
 impl Wizard {
@@ -123,10 +121,11 @@ impl Wizard {
         }
     }
 
+    /// Only the Import and Try again buttons call this, and it leaves their steps before it
+    /// returns: the engine commits between presses, so a second press finds no button
+    /// (`a_second_press_before_the_wizard_moves_on_does_not_import_twice`). The web needs an
+    /// in-flight ref because React applies the step change after the event.
     fn run_import(self) {
-        if self.in_flight.get_untracked() {
-            return;
-        }
         let Some(services) = self.services() else {
             return;
         };
@@ -153,12 +152,10 @@ impl Wizard {
                 return;
             }
         };
-        self.in_flight.set(true);
         self.step.set(WizardStep::Importing);
         let outcome = (services.run_import)(action);
         self.page.context.spawn(async move {
             let result = outcome.await;
-            let _ = self.in_flight.try_set(false);
             match result {
                 Ok(outcome) => {
                     let _ = self.step.try_set(outcome_to_step(outcome));
@@ -267,7 +264,6 @@ pub(super) fn wizard(page: Page, session: ImportSession, on_closed: Rc<dyn Fn()>
         environment: stored(session.environment),
         environment_name: stored(session.environment_name),
         new_profile_id: stored((services.new_profile_id)().ok()),
-        in_flight: signal(false),
     };
     effect(move || {
         if !wizard.open.get() {
