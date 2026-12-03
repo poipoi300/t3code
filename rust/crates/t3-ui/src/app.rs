@@ -323,6 +323,9 @@ pub fn provide_client_services<P: Platform + Clone + 'static>(client: &ClientRun
     // side chats register here when their lanes land (briefs/ui-mounts-notes.md).
     let diff_runtime = diff::diff_panel_runtime(client);
     provide_context(diff_runtime.clone());
+    provide_context(crate::screens::preview::mini_player::MiniPlayerHost::new(
+        client, host,
+    ));
     provide_context(PanelRegistry::new(vec![
         crate::screens::preview::pane::registration(client, host),
         crate::screens::preview::device::registration(client, host),

@@ -290,6 +290,11 @@ fn MountedThreadWorkspace(props: MountedThreadWorkspaceProps) -> impl IntoElemen
                 // its chords (`terminal.toggle`) work while it is closed.
                 .child(terminal.map(|terminal| (terminal.render)(key.clone()))),
         )
+        // ThreadPreviewMiniPlayer: a revealed browser floats over the chat.
+        .child(
+            use_context::<crate::screens::preview::mini_player::MiniPlayerHost>()
+                .map(|mini| mini.overlay(key.clone(), canvas_size)),
+        )
         .child(
             view()
                 .app_class(move || {

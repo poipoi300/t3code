@@ -5,6 +5,8 @@ pub mod browser_import;
 pub mod device;
 pub mod file_path;
 pub mod gesture;
+pub mod media_actions;
+pub mod mini_player;
 pub mod open;
 pub mod settings;
 pub mod socket;

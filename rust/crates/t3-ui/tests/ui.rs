@@ -130,6 +130,10 @@ mod prv_2;
 mod prv_3;
 #[path = "ui/prv_4.rs"]
 mod prv_4;
+#[path = "ui/prv_media.rs"]
+mod prv_media;
+#[path = "ui/prv_mini.rs"]
+mod prv_mini;
 #[path = "ui/sb_actions_1.rs"]
 mod sb_actions_1;
 #[path = "ui/sb_actions_2.rs"]
