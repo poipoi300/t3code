@@ -28,6 +28,11 @@ use t3_contracts::device::DevicePlatform;
 use t3_rpc::Frame;
 
 const RETRY_DELAY_MS: u64 = 1_000;
+/// `FIRST_FRAME_TIMEOUT_MS`: how long the stream may go without a frame once it is connecting,
+/// and how long one screenshot may take before the feed counts as stalled (the AVCC read timer).
+const FIRST_FRAME_TIMEOUT_MS: u64 = 15_000;
+const NO_VIDEO: &str = "No video received from the device. Reconnect to try again.";
+const STALLED: &str = "Device stream stopped receiving video. Reconnecting…";
 /// Between the end of one screenshot and the start of the next.
 const POLL_DELAY_MS: u64 = 250;
 const PRIME_TIMEOUT_MS: u64 = 2_000;
@@ -200,7 +205,9 @@ struct Shared {
     frame: Option<DeviceImage>,
     has_frame: bool,
     sequence: u64,
-    started: u64,
+    /// `frameTimer`: armed whenever the stream is connecting, cleared by a frame. Reaching it
+    /// fails the stream.
+    frame_deadline: Option<u64>,
     rotation_cursor: Option<Orientation>,
     pending_orientation: Option<u64>,
 }
@@ -243,7 +250,7 @@ impl<P: Platform + Clone + 'static> DeviceStream<P> {
                 frame: None,
                 has_frame: false,
                 sequence: 0,
-                started: now,
+                frame_deadline: Some(now.saturating_add(FIRST_FRAME_TIMEOUT_MS)),
                 rotation_cursor: None,
                 pending_orientation: None,
             }),
@@ -337,9 +344,15 @@ impl<P: Platform + Clone + 'static> Core<P> {
         StreamEnd::Failed(message.to_owned())
     }
 
+    /// TypeScript's `connecting`: back to connecting, with the no-video deadline armed unless it
+    /// already is.
     fn connecting(&self, detail: Option<String>) {
+        let now = self.now();
         {
             let mut shared = self.shared.borrow_mut();
+            shared
+                .frame_deadline
+                .get_or_insert(now.saturating_add(FIRST_FRAME_TIMEOUT_MS));
             if shared.session.status == StreamStatus::Streaming {
                 shared.session.status = StreamStatus::Connecting;
             }
@@ -357,29 +370,28 @@ impl<P: Platform + Clone + 'static> Core<P> {
                 return StreamEnd::Stopped;
             }
             let token = self.shared.borrow().session.token();
-            let deadline = {
-                let shared = self.shared.borrow();
-                (!shared.has_frame).then(|| (shared.started + 15_000).saturating_sub(self.now()))
-            };
+            let deadline = self.shared.borrow().frame_deadline;
+            let now = self.now();
+            if deadline.is_some_and(|at| now >= at) {
+                return self.fail(NO_VIDEO);
+            }
+            // One screenshot may take as long as the AVCC read timer, and never past the deadline
+            // (which is at most that far away).
+            let limit = deadline.map_or(FIRST_FRAME_TIMEOUT_MS, |at| at - now);
             let fetch = self
                 .platform
                 .http(self.request("POST", url.clone(), MAX_FRAME_BYTES));
-            let outcome = match deadline {
-                Some(remaining) => {
-                    match select(fetch, Box::pin(self.platform.sleep(remaining))).await {
-                        Either::Left((result, _)) => Some(result),
-                        Either::Right(_) => None,
-                    }
-                }
-                None => Some(fetch.await),
+            let outcome = match select(fetch, Box::pin(self.platform.sleep(limit))).await {
+                Either::Left((result, _)) => Some(result),
+                Either::Right(_) => None,
             };
             let now = self.now();
             let Some(result) = outcome else {
-                // The first frame is overdue.
-                self.shared.borrow_mut().session.tick(now, false);
-                if let StreamStatus::Failed(message) = self.shared.borrow().session.status.clone() {
-                    return StreamEnd::Failed(message);
+                if deadline.is_some_and(|at| now >= at) {
+                    return self.fail(NO_VIDEO);
                 }
+                self.connecting(Some(STALLED.into()));
+                self.platform.sleep(RETRY_DELAY_MS).await;
                 continue;
             };
             let response = match result {
@@ -415,6 +427,7 @@ impl<P: Platform + Clone + 'static> Core<P> {
                     return StreamEnd::Stopped;
                 }
                 shared.has_frame = true;
+                shared.frame_deadline = None;
                 shared.detail = None;
                 if !self.avcc() {
                     // Without a screen-config channel the frame is the screen.

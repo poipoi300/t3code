@@ -298,6 +298,60 @@ fn no_first_frame_in_fifteen_seconds_fails_with_the_browser_message() {
     );
 }
 
+const STALLED: &str = "Device stream stopped receiving video. Reconnecting…";
+const NO_VIDEO: &str = "No video received from the device. Reconnect to try again.";
+
+#[test]
+fn a_feed_that_stops_answering_after_a_frame_reconnects_and_keeps_the_frame() {
+    let mut h = Harness::start(DevicePlatform::Android);
+    h.platform.hub.push_socket(HubSocket::default());
+    h.platform.hub.push_still(HubReply::Body(png(100, 200)));
+    h.settle();
+    assert_eq!(h.last().status, StreamStatus::Streaming);
+    // The next screenshot never answers.
+    h.advance(250);
+    h.advance(14_999);
+    assert_eq!(h.last().status, StreamStatus::Streaming);
+    h.advance(1);
+    let state = h.last();
+    assert_eq!(state.status, StreamStatus::Connecting);
+    assert_eq!(state.detail.as_deref(), Some(STALLED));
+    assert!(state.has_frame && state.frame.is_some());
+    assert_eq!(h.platform.hub.screenshot_requests(), 2);
+    h.platform.hub.push_still(HubReply::Body(jpeg(100, 200)));
+    h.advance(1_000);
+    assert_eq!(h.platform.hub.screenshot_requests(), 3);
+    assert_eq!(h.last().status, StreamStatus::Streaming);
+    assert!(h.ended().is_none());
+}
+
+#[test]
+fn a_feed_that_never_recovers_fails_fifteen_seconds_after_it_dropped() {
+    let mut h = Harness::start(DevicePlatform::Android);
+    h.platform.hub.push_socket(HubSocket::default());
+    h.platform.hub.push_still(HubReply::Body(png(100, 200)));
+    for _ in 0..40 {
+        h.platform.hub.push_still(HubReply::Status(500));
+    }
+    h.settle();
+    assert_eq!(h.last().status, StreamStatus::Streaming);
+    // The hub errors from the next poll on: the stream drops to connecting at 250 ms.
+    h.advance(250);
+    assert_eq!(h.last().status, StreamStatus::Connecting);
+    // Step the clock so each one-second retry runs when it is due.
+    for _ in 0..(14_999 / 50) {
+        h.advance(50);
+    }
+    h.advance(14_999 % 50);
+    assert!(h.ended().is_none(), "{:?}", h.last());
+    assert!(
+        h.platform.hub.screenshot_requests() >= 15,
+        "it kept retrying"
+    );
+    h.advance(1);
+    assert_eq!(h.ended(), Some(StreamEnd::Failed(NO_VIDEO.into())));
+}
+
 #[test]
 fn android_input_uses_the_serve_emu_messages() {
     let mut h = Harness::start(DevicePlatform::Android);
