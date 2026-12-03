@@ -186,8 +186,17 @@ pub fn popover_trigger(
     children: impl IntoElement,
 ) -> impl IntoElement {
     let label = label.into();
+    popover_trigger_reactive(handle, move || label.clone(), disabled, children)
+}
+
+pub fn popover_trigger_reactive(
+    handle: PopoverHandle,
+    label: impl Fn() -> Text + 'static,
+    disabled: impl Fn() -> bool + 'static,
+    children: impl IntoElement,
+) -> impl IntoElement {
     nsh_base::button()
-        .accessibility_label(move || Some(label.resolve()))
+        .accessibility_label(move || Some(label().resolve()))
         .disabled(disabled)
         .on_layout(move |bounds: &Bounds<Points>| handle.measure_anchor(*bounds))
         .child(children)

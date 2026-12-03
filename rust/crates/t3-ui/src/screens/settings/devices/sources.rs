@@ -364,9 +364,20 @@ fn availability(p: Page, row: Option<Stored<HostRow>>) -> AnyElement {
                     .app_class(tw("text-xs text-muted-foreground")),
                 );
                 if let Some(id) = retry {
+                    let can_operate = {
+                        let env = env.clone();
+                        move || {
+                            p.members.with(|members| {
+                                members
+                                    .iter()
+                                    .find(|m| m.member.get().id == env)
+                                    .is_some_and(|m| m.session.get().can_operate())
+                            })
+                        }
+                    };
                     block = block.child(btn(
                         if id == "local" { "Refresh" } else { "Retry" },
-                        move || p.pending.get(),
+                        move || p.pending.get() || !can_operate(),
                         move || {
                             let Some(m) = p.members.with(|members| {
                                 members.iter().find(|m| m.member.get().id == env).copied()
@@ -374,6 +385,9 @@ fn availability(p: Page, row: Option<Stored<HostRow>>) -> AnyElement {
                                 return;
                             };
                             let session = m.session.get();
+                            if p.pending.get_untracked() || !session.can_operate() {
+                                return;
+                            }
                             let input = DeviceListInput {
                                 update_tool: None,
                                 inspect_only: None,

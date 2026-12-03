@@ -55,7 +55,11 @@ struct Page {
     tool_pending: Signal<Option<&'static str>>,
     /// The last failed update, by tool (`hub` when true).
     tool_error: Signal<Option<(bool, String)>>,
+    /// The last failed host retry from `DeviceHostUpdates`.
+    retry_error: Signal<Option<String>>,
     tasks: TaskOwner,
+    /// Owns tool updates and host retries outside `region` so disconnect rebuilds never cancel them.
+    tool_tasks: TaskOwner,
 }
 impl Page {
     fn project(self) -> bool {
@@ -100,6 +104,11 @@ pub fn screen() -> AnyElement {
     let c = use_settings();
     let sessions = stored(use_context::<SettingsSessions>());
     let writer = stored(use_context::<SourceWriter>());
+    let tool_pending = signal(None::<&'static str>);
+    let tool_error = signal(None::<(bool, String)>);
+    let retry_error = signal(None::<String>);
+    let tool_tasks = TaskOwner::here();
+    let last_primary = stored(None::<EnvironmentId>);
     settings_page_container(region(
         move || {
             c.revision();
@@ -114,14 +123,14 @@ pub fn screen() -> AnyElement {
                 .iter()
                 .flat_map(|s| {
                     s.selected.connected.iter().filter_map(|e| {
-                        let (serial, generation, ep) =
-                            sessions.get()?.session(&e.environment_id)?;
+                        let (serial, generation, _) = sessions.get()?.session(&e.environment_id)?;
+                        let device = sessions.get()?.device_session(&e.environment_id).ok()?;
                         Some(Member {
                             id: e.environment_id.clone(),
                             label: settings_scope_environment_label(e, &s.selected.environments),
                             serial,
                             generation,
-                            writable: DeviceSession(ep).writable(),
+                            writable: device.writable(),
                         })
                     })
                 })
@@ -129,11 +138,17 @@ pub fn screen() -> AnyElement {
             (scope.map(|s| s.search.clone()), primary, members)
         },
         move |(_, primary, members)| {
+            if let Some(id) = primary.as_ref() {
+                if last_primary.with(|prev| prev.as_ref().is_some_and(|prev| prev != id)) {
+                    tool_error.set(None);
+                    retry_error.set(None);
+                }
+                let _ = last_primary.replace(Some(id.clone()));
+            }
             let members = members
                 .into_iter()
                 .filter_map(|m| {
-                    let (_, _, ep) = sessions.get()?.session(&m.id)?;
-                    let session = DeviceSession(ep);
+                    let session = sessions.get()?.device_session(&m.id).ok()?;
                     let state = signal(None);
                     let mut updates = session.state();
                     watch(async move {
@@ -159,9 +174,11 @@ pub fn screen() -> AnyElement {
                 primary,
                 members: stored(members),
                 pending: signal(false),
-                tool_pending: signal(None),
-                tool_error: signal(None),
+                tool_pending,
+                tool_error,
+                retry_error,
                 tasks: TaskOwner::here(),
+                tool_tasks,
             };
             view()
                 .app_class(tw("flex flex-col gap-8"))
@@ -328,9 +345,57 @@ fn control(p: Page, hub: bool) -> AnyElement {
     )
     .into_element()
 }
+fn tool_error_alert(p: Page, hub: bool) -> AnyElement {
+    dynamic(move || {
+        p.tool_error
+            .get()
+            .filter(|(failed_hub, _)| *failed_hub == hub)
+            .map(|(_, message)| {
+                text(message)
+                    .role(AccessibilityRole::Alert)
+                    .app_class(tw("text-xs text-destructive"))
+            })
+    })
+    .into_element()
+}
+fn run_tool_action(p: Page, primary: Live, hub: bool, busy: bool, check: bool) {
+    if p.pending.get_untracked() || p.tool_pending.get_untracked().is_some() || busy {
+        return;
+    }
+    let Some(state) = primary.state.get_untracked() else {
+        return;
+    };
+    let update_key = if hub { "update-hub" } else { "update-agent" };
+    p.tool_pending
+        .set(Some(if check { "check" } else { update_key }));
+    p.tool_error.set(None);
+    let session = primary.session.get();
+    let tool = if hub {
+        DeviceUpdateTool::Hub
+    } else {
+        DeviceUpdateTool::Agent
+    };
+    p.tool_tasks.spawn(async move {
+        let result = if check {
+            session.inspect_tools(&state).await
+        } else {
+            session.update_tool(&state, tool).await
+        };
+        match result {
+            Ok(state) => {
+                let _ = primary.state.try_set(Some(Rc::new(state)));
+            }
+            Err(err) if !check => {
+                let _ = p.tool_error.try_set(Some((hub, err.to_string())));
+            }
+            _ => {}
+        }
+        let _ = p.tool_pending.try_set(None);
+    });
+}
 fn tool_row(p: Page, hub: bool) -> AnyElement {
     let Some(primary) = p.primary else {
-        return view().into_element();
+        return tool_error_alert(p, hub);
     };
     let tool = move || {
         if hub {
@@ -340,72 +405,49 @@ fn tool_row(p: Page, hub: bool) -> AnyElement {
         }
     };
     let update_key = if hub { "update-hub" } else { "update-agent" };
-    region(
-        move || {
-            primary
-                .state
-                .get()
-                .map(|s| (tool_actions(&s, &tool()), busy(&s)))
-        },
-        move |state| {
-            state.map(|(offered, busy)| {
-                let run = move |check: bool| {
-                    if p.pending.get_untracked() || p.tool_pending.get_untracked().is_some() || busy
-                    {
-                        return;
-                    }
-                    let Some(state) = primary.state.get_untracked() else {
-                        return;
-                    };
-                    p.tool_pending
-                        .set(Some(if check { "check" } else { update_key }));
-                    p.tool_error.set(None);
-                    let session = primary.session.get();
-                    p.tasks.spawn(async move {
-                        let result = if check {
-                            session.inspect_tools(&state).await
-                        } else {
-                            session.update_tool(&state, tool()).await
-                        };
-                        match result {
-                            Ok(state) => primary.state.set(Some(Rc::new(state))),
-                            Err(err) if !check => {
-                                p.tool_error.set(Some((hub, err.to_string())));
-                            }
-                            _ => {}
-                        }
-                        p.tool_pending.set(None);
-                    });
-                };
-                let disabled = move || busy || p.pending.get() || p.tool_pending.get().is_some();
-                view()
-                    .app_class(tw("flex flex-wrap gap-2"))
-                    .child(offered.update.then(|| {
-                        btn(
-                            if p.tool_pending.get() == Some(update_key) {
-                                "Updating…"
-                            } else {
-                                "Update"
-                            },
-                            disabled,
-                            move || run(false),
-                        )
-                    }))
-                    .child(offered.inspect.then(|| {
-                        btn(
-                            if p.tool_pending.get() == Some("check") {
-                                "Checking…"
-                            } else {
-                                "Check versions"
-                            },
-                            disabled,
-                            move || run(true),
-                        )
-                    }))
-                    .child(versions::versions(p, hub))
-            })
-        },
-    )
+    view()
+        .app_class(tw("flex flex-col gap-2"))
+        .child(region(
+            move || {
+                primary
+                    .state
+                    .get()
+                    .map(|s| (tool_actions(&s, &tool()), busy(&s)))
+            },
+            move |state| {
+                state.map(|(offered, busy)| {
+                    let disabled =
+                        move || busy || p.pending.get() || p.tool_pending.get().is_some();
+                    view()
+                        .app_class(tw("flex flex-wrap gap-2"))
+                        .child(offered.update.then(|| {
+                            btn(
+                                if p.tool_pending.get() == Some(update_key) {
+                                    "Updating…"
+                                } else {
+                                    "Update"
+                                },
+                                disabled,
+                                move || run_tool_action(p, primary, hub, busy, false),
+                            )
+                        }))
+                        .child(offered.inspect.then(|| {
+                            btn(
+                                if p.tool_pending.get() == Some("check") {
+                                    "Checking…"
+                                } else {
+                                    "Check versions"
+                                },
+                                disabled,
+                                move || run_tool_action(p, primary, hub, busy, true),
+                            )
+                        }))
+                        .child(versions::versions(p, hub))
+                })
+            },
+        ))
+        .child(tool_error_alert(p, hub))
+        .into_element()
 }
 fn btn(
     label: &'static str,
@@ -428,4 +470,164 @@ fn error(title: &'static str, description: String) {
         description: Some(Text::content(description)),
         ..Default::default()
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::FutureExt;
+    use nsh_engine::{EngineConfig, Root};
+    use nsh_testing::Headless;
+    use serde_json::json;
+    use std::sync::Mutex;
+    use t3_client::{
+        ClientStore,
+        composition::{ClientRuntime, Spawner},
+        testing::{CallKind, environment::FakeEnvironment},
+    };
+    use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
+
+    static FIXTURE: Mutex<()> = Mutex::new(());
+
+    #[component]
+    fn BusyGateHarness() -> impl IntoElement {
+        crate::theme::install(&Default::default());
+        provide_context(crate::state::nav::Navigator::new(
+            crate::state::nav::Route::Settings(crate::state::nav::SettingsPage::Devices),
+        ));
+        let owner = Owner::current();
+        let spawner: Spawner = Rc::new(move |task| {
+            owner.run(|| {
+                spawn(task);
+            });
+        });
+        let server = FakeEnvironment::new("devices", spawner.clone());
+        server.set_permissions(&[
+            "orchestration:read",
+            "orchestration:operate",
+            "settings:write",
+        ]);
+        server.register("device.list", CallKind::Unary);
+        let state_json = json!({
+            "supportsToolUpdate": true,
+            "supportsToolInspection": true,
+            "hostStatus": "ready",
+            "hostStatuses": {},
+            "devices": [],
+            "sessions": [],
+            "hosts": [{
+                "id": "local",
+                "label": "This machine",
+                "kind": "local",
+                "agentDeviceInstalled": true,
+                "hubInstalled": true,
+                "platforms": [],
+                "tools": {
+                    "hub": {"requiredVersion": "2.0.0", "installedVersions": ["1.0.0"], "runningVersion": null},
+                    "agent": {"requiredVersion": "2.0.0", "installedVersions": ["2.0.0"], "runningVersion": null}
+                }
+            }],
+            "onboardingCompleted": true,
+            "agentAccessEnabled": true,
+            "hubBasePath": "/api/device-hub",
+            "revision": 1
+        });
+        server.reply("device.list", Ok(state_json.clone()));
+        let client = ClientRuntime::new(
+            server.platform(),
+            ClientStore::default(),
+            OrchestrationV2CreationSource::Web,
+            spawner.clone(),
+        );
+        let env_id = EnvironmentId("devices".into());
+        let context = SettingsContext::for_task_environment(
+            crate::runtime::services::settings::settings(&client),
+            &env_id,
+        );
+        let sessions = client.settings_sessions();
+        let ready = signal(false);
+        let outcome = signal(String::new());
+        let pair_client = client.clone();
+        let pair_server = server.clone();
+        let pair_env = env_id.clone();
+        let inspect_server = server.clone();
+        on_key("f9", move |_| {
+            assert_eq!(
+                inspect_server.calls("device.list"),
+                [json!({"updateTool": "hub"})]
+            );
+            outcome.set("calls=1".into());
+        });
+        spawn(
+            async move {
+                let mut changes = pair_client.changes();
+                pair_client.pair(pair_server.pairing()).await.expect("pair");
+                let session = loop {
+                    if let Ok(session) = sessions.device_session(&pair_env) {
+                        break session;
+                    }
+                    changes.next().await.expect("client change");
+                };
+                let parsed: DeviceServiceState =
+                    serde_json::from_value(state_json).expect("device state");
+                let live = Live {
+                    member: stored(Member {
+                        id: pair_env,
+                        label: "Devices".into(),
+                        serial: 1,
+                        generation: 1,
+                        writable: true,
+                    }),
+                    session: stored(session),
+                    state: signal(Some(Rc::new(parsed))),
+                };
+                let page = Page {
+                    context,
+                    sessions: stored(Some(sessions)),
+                    writer: stored(None),
+                    members: stored(vec![live]),
+                    primary: Some(live),
+                    pending: signal(false),
+                    tool_pending: signal(None),
+                    tool_error: signal(None),
+                    retry_error: signal(None),
+                    tasks: TaskOwner::here(),
+                    tool_tasks: TaskOwner::here(),
+                };
+                // While busy, pending, or another tool command is in flight, the gate drops the run.
+                run_tool_action(page, live, true, true, false);
+                assert_eq!(page.tool_pending.get_untracked(), None);
+                page.pending.set(true);
+                run_tool_action(page, live, true, false, false);
+                assert_eq!(page.tool_pending.get_untracked(), None);
+                page.pending.set(false);
+                page.tool_pending.set(Some("check"));
+                run_tool_action(page, live, true, false, false);
+                assert_eq!(page.tool_pending.get_untracked(), Some("check"));
+                assert!(pair_server.calls("device.list").is_empty());
+
+                // Once clear, one run is allowed through.
+                page.tool_pending.set(None);
+                run_tool_action(page, live, true, false, false);
+                assert_eq!(page.tool_pending.get_untracked(), Some("update-hub"));
+                ready.set(true);
+            }
+            .boxed_local(),
+        );
+        view()
+            .child(text(move || if ready.get() { "ready" } else { "waiting" }))
+            .child(text(move || outcome.get()))
+    }
+
+    #[test]
+    fn tool_action_gate_blocks_busy_pending_and_reentrant_runs() {
+        let _guard = FIXTURE.lock().unwrap_or_else(|error| error.into_inner());
+        let mut app = Headless::start(EngineConfig::new(Root::new::<BusyGateHarness>(|| ())))
+            .expect("start busy gate harness");
+        app.wait_for("ready").expect("gate assertions passed");
+        app.settle();
+        app.press_key("f9").expect("inspect device.list calls");
+        app.wait_for("calls=1")
+            .expect("exactly one call sent when clear");
+    }
 }

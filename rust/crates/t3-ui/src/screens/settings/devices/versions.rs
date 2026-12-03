@@ -7,7 +7,9 @@ use crate::{
     theme::tw,
     ui::{
         icon::{Icon, icon_with_class},
-        popover::{PopoverOptions, popover, popover_create_handle, popover_title, popover_trigger},
+        popover::{
+            PopoverOptions, popover, popover_create_handle, popover_title, popover_trigger_reactive,
+        },
     },
 };
 use nsh_core::prelude::*;
@@ -82,9 +84,9 @@ pub(super) fn versions(p: Page, hub: bool) -> AnyElement {
             ],
         )
     };
-    let trigger = popover_trigger(
+    let trigger = popover_trigger_reactive(
         handle,
-        label(),
+        move || crate::i18n::Text::content(label()),
         || false,
         icon_with_class(Icon::Info, "size-3.5"),
     );
@@ -150,86 +152,105 @@ pub(super) fn host_updates(p: Page) -> AnyElement {
     use t3_client::preview::device::can_retry_host;
     use t3_contracts::device::DeviceHostStatus;
 
+    let retry_alert = dynamic(move || {
+        p.retry_error.get().map(|message| {
+            text(message)
+                .role(AccessibilityRole::Alert)
+                .app_class(tw("text-xs text-destructive"))
+        })
+    });
     let Some(primary) = p.primary else {
-        return view().into_element();
+        return retry_alert.into_element();
     };
     let retrying = signal(false);
-    region(
-        move || {
-            let state = primary.state.get()?;
-            if state.host_status == DeviceHostStatus::Disabled {
-                return None;
-            }
-            let host = state
-                .hosts
-                .iter()
-                .find(|host| host.kind == DeviceHostKind::Local)?;
-            let status = state.host_statuses.get(&host.id)?;
-            let fallback = match status.status {
-                DeviceHostStatus::Installing => "Installing device tools…",
-                DeviceHostStatus::Starting => "Starting device tools…",
-                DeviceHostStatus::Failed => "Device support could not start.",
-                _ => return None,
-            };
-            Some((
-                host.id.clone(),
-                host.label.0.clone(),
-                status
-                    .detail
-                    .clone()
-                    .flatten()
-                    .unwrap_or_else(|| t(fallback)),
-                status.status == DeviceHostStatus::Failed,
-                can_retry_host(&state, &host.id),
-                Rc::clone(&state),
-            ))
-        },
-        move |entry| {
-            entry.map(|(id, label, detail, failed, retryable, state)| {
-                view()
-                    .role(if failed {
-                        AccessibilityRole::Alert
-                    } else {
-                        AccessibilityRole::Summary
-                    })
-                    .app_class(tw(
-                        "flex items-start gap-3 rounded-md border border-border/60 px-3 py-2 text-xs",
-                    ))
-                    .child(
-                        view()
-                            .app_class(tw("flex min-w-0 flex-1 flex-col"))
-                            .child(text(label).app_class(tw("font-medium")))
-                            .child(text(detail).app_class(tw("text-muted-foreground")))
-                            .child(failed.then(|| {
-                                text(t("Check the host connection and network access, then retry. Your device settings are saved."))
-                                    .app_class(tw("mt-1 text-muted-foreground"))
-                            })),
-                    )
-                    .child(retryable.then(|| {
-                        let run = move || {
-                            if retrying.get_untracked() || p.tool_pending.get_untracked().is_some() {
-                                return;
-                            }
-                            retrying.set(true);
-                            let (session, id, state) =
-                                (primary.session.get(), id.clone(), Rc::clone(&state));
-                            p.tasks.spawn(async move {
-                                if let Ok(next) = session.retry_host(&state, id).await {
-                                    primary.state.set(Some(Rc::new(next)));
-                                }
-                                let _ = retrying.try_set(false);
-                            });
-                        };
-                        button(
-                            ButtonContent::Label(t(if retrying.get() { "Retrying…" } else { "Retry" })),
-                            ButtonVariant::Outline,
-                            ButtonSize::Compact,
-                            move || retrying.get() || !primary.session.get().can_operate(),
-                            run,
+    view()
+        .app_class(tw("flex flex-col gap-2"))
+        .child(region(
+            move || {
+                let state = primary.state.get()?;
+                if state.host_status == DeviceHostStatus::Disabled {
+                    return None;
+                }
+                let host = state
+                    .hosts
+                    .iter()
+                    .find(|host| host.kind == DeviceHostKind::Local)?;
+                let status = state.host_statuses.get(&host.id)?;
+                let fallback = match status.status {
+                    DeviceHostStatus::Installing => "Installing device tools…",
+                    DeviceHostStatus::Starting => "Starting device tools…",
+                    DeviceHostStatus::Failed => "Device support could not start.",
+                    _ => return None,
+                };
+                Some((
+                    host.id.clone(),
+                    host.label.0.clone(),
+                    status
+                        .detail
+                        .clone()
+                        .flatten()
+                        .unwrap_or_else(|| t(fallback)),
+                    status.status == DeviceHostStatus::Failed,
+                    can_retry_host(&state, &host.id),
+                    Rc::clone(&state),
+                ))
+            },
+            move |entry| {
+                entry.map(|(id, label, detail, failed, retryable, state)| {
+                    view()
+                        .role(if failed {
+                            AccessibilityRole::Alert
+                        } else {
+                            AccessibilityRole::Summary
+                        })
+                        .app_class(tw(
+                            "flex items-start gap-3 rounded-md border border-border/60 px-3 py-2 text-xs",
+                        ))
+                        .child(
+                            view()
+                                .app_class(tw("flex min-w-0 flex-1 flex-col"))
+                                .child(text(label).app_class(tw("font-medium")))
+                                .child(text(detail).app_class(tw("text-muted-foreground")))
+                                .child(failed.then(|| {
+                                    text(t("Check the host connection and network access, then retry. Your device settings are saved."))
+                                        .app_class(tw("mt-1 text-muted-foreground"))
+                                })),
                         )
-                    }))
-                    .into_element()
-            })
-        },
-    )
+                        .child(retryable.then(|| {
+                            let run = move || {
+                                if retrying.get_untracked()
+                                    || p.tool_pending.get_untracked().is_some()
+                                {
+                                    return;
+                                }
+                                retrying.set(true);
+                                p.retry_error.set(None);
+                                let (session, id, state) =
+                                    (primary.session.get(), id.clone(), Rc::clone(&state));
+                                p.tool_tasks.spawn(async move {
+                                    match session.retry_host(&state, id).await {
+                                        Ok(next) => {
+                                            let _ = primary.state.try_set(Some(Rc::new(next)));
+                                        }
+                                        Err(err) => {
+                                            let _ = p.retry_error.try_set(Some(err.to_string()));
+                                        }
+                                    }
+                                    let _ = retrying.try_set(false);
+                                });
+                            };
+                            button(
+                                ButtonContent::Label(t(if retrying.get() { "Retrying…" } else { "Retry" })),
+                                ButtonVariant::Outline,
+                                ButtonSize::Compact,
+                                move || retrying.get() || !primary.session.get().can_operate(),
+                                run,
+                            )
+                        }))
+                        .into_element()
+                })
+            },
+        ))
+        .child(retry_alert)
+        .into_element()
 }

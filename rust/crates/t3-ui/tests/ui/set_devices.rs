@@ -5,7 +5,7 @@ use nsh_core::prelude::*;
 use nsh_engine::{EngineConfig, Root};
 use nsh_testing::Headless;
 use serde_json::json;
-use std::rc::Rc;
+use std::{rc::Rc, sync::Mutex, time::Duration};
 use t3_client::{
     ClientStore,
     composition::{ClientRuntime, Spawner},
@@ -22,11 +22,39 @@ use t3_ui::{
 struct FixtureProps {
     writable: bool,
     one_pool: bool,
-    /// 0: no managed tools; 1: stale tools and an operator; 2: stale tools and no operate scope.
+    /// Device state and RPC replies for the tool and host actions.
     tools: u32,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+enum Tools {
+    None,
+    Operator,
+    Watcher,
+    UpdateRejected,
+    UpdateDisconnected,
+    SourcesWatcher,
+    RetryRejected,
+    Inspect,
+    Busy,
+}
+
+static FIXTURES: Mutex<()> = Mutex::new(());
+
 #[component]
 fn Fixture(props: FixtureProps) -> impl IntoElement {
+    let scenario = match props.tools {
+        0 => Tools::None,
+        1 => Tools::Operator,
+        2 => Tools::Watcher,
+        3 => Tools::UpdateRejected,
+        4 => Tools::UpdateDisconnected,
+        5 => Tools::SourcesWatcher,
+        6 => Tools::RetryRejected,
+        7 => Tools::Inspect,
+        8 => Tools::Busy,
+        _ => panic!("unknown tool fixture"),
+    };
     theme::install(&theme::ThemeChoice::default());
     provide_context(Navigator::new(Route::Settings(SettingsPage::Devices)));
     let owner = Owner::current();
@@ -40,7 +68,10 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     if props.writable {
         scopes.push("settings:write");
     }
-    if props.tools == 1 {
+    if !matches!(
+        scenario,
+        Tools::None | Tools::Watcher | Tools::SourcesWatcher
+    ) {
         scopes.push("orchestration:operate");
     }
     server.set_permissions(&scopes);
@@ -58,7 +89,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     let state = json!({"supportsEasHosts":true,"supportsSimlockHosts":true,"supportsToolInspection":true,
         "hostStatus":"ready","hostStatuses":{},"devices":[],"sessions":[],"hosts":[],"onboardingCompleted":true,"agentAccessEnabled":true,"hubBasePath":"/api/device-hub","revision":1});
     let mut state = state;
-    if props.tools != 0 {
+    if scenario != Tools::None {
         let tool = |installed: &[&str]| json!({"requiredVersion":"2.0.0","installedVersions":installed,"runningVersion":null});
         let tools = |installed: &[&str]| {
             let mut next = state.clone();
@@ -68,8 +99,45 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             next
         };
         server.register("device.list", CallKind::Unary);
-        server.reply("device.list", Ok(tools(&["2.0.0"])));
+        match scenario {
+            Tools::UpdateRejected | Tools::RetryRejected => {
+                server.reply(
+                    "device.list",
+                    Err(json!({
+                        "_tag":"DeviceOperationError",
+                        "operation":"managed tool",
+                        "reason":"request_failed",
+                        "cause":null
+                    })),
+                );
+            }
+            Tools::UpdateDisconnected => {
+                let reply = stored(server.defer_reply("device.list"));
+                let host = server.clone();
+                on_key("f9", move |_| {
+                    assert_eq!(host.calls("device.list"), [json!({"updateTool":"hub"})]);
+                    host.disconnect_sockets();
+                    reply.with(|_| ());
+                });
+            }
+            Tools::Inspect => server.reply("device.list", Ok(tools(&["1.1.0"]))),
+            _ => server.reply("device.list", Ok(tools(&["2.0.0"]))),
+        }
         state = tools(&["1.0.0"]);
+    }
+    if scenario == Tools::Busy {
+        state["hostStatus"] = json!("installing");
+        state["hostStatuses"] = json!({"local": {"status": "installing", "detail": null}});
+    }
+    if matches!(scenario, Tools::SourcesWatcher | Tools::RetryRejected) {
+        server.edit_config(|config| {
+            config["settings"]["deviceHosts"] =
+                json!([{"kind":"ssh","id":"remote-ssh","label":"Remote Mac","target":"mac.test"}]);
+        });
+        state["hostStatus"] = json!("failed");
+        state["hostStatuses"] = json!({"local":{"status":"failed","detail":"Local hub offline"},
+                "remote-ssh":{"status":"failed","detail":"SSH failed"}});
+        state["supportsHostRetry"] = json!(true);
     }
     server.register("subscribeDeviceState", CallKind::Stream);
     server.stream_snapshot("subscribeDeviceState", vec![state.clone()]);
@@ -144,27 +212,30 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         );
     });
     provide_context(Rt::new(store, Rc::new(client.clone()), Choice::Client));
-    view()
-        .flex_1()
-        .child(text(move || observed.get()))
-        .child(untracked(|| {
-            shell::screen_for(SettingsPage::Devices, &client)
-        }))
+    t3_ui::ui::toast::toast_provider(
+        view()
+            .flex_1()
+            .child(text(move || observed.get()))
+            .child(untracked(|| {
+                shell::screen_for(SettingsPage::Devices, &client)
+            })),
+        t3_ui::ui::toast::Position::BottomRight,
+    )
 }
 fn start(window: (f32, f32), writable: bool) -> Headless {
     start_with(window, writable, false)
 }
 fn start_with(window: (f32, f32), writable: bool, one_pool: bool) -> Headless {
-    start_tools(window, writable, one_pool, 0)
+    start_tools(window, writable, one_pool, Tools::None)
 }
-fn start_tools(window: (f32, f32), writable: bool, one_pool: bool, tools: u32) -> Headless {
+fn start_tools(window: (f32, f32), writable: bool, one_pool: bool, tools: Tools) -> Headless {
     let mut config = EngineConfig {
         ui_sets: t3_ui::registries(),
         viewport: size(px(window.0), px(window.1)),
         ..EngineConfig::new(Root::new::<Fixture>(move || FixtureProps {
             writable,
             one_pool,
-            tools,
+            tools: tools as u32,
         }))
     };
     config.environment.idiom = if window == PHONE {
@@ -289,7 +360,7 @@ fn uncommitted_reference_selection_preserves_saved_expo_token() {
 
 #[test]
 fn an_operator_updates_the_stale_hub_once_and_the_row_follows_the_new_state() {
-    let mut app = start_tools(DESKTOP, true, false, 1);
+    let mut app = start_tools(DESKTOP, true, false, Tools::Operator);
     app.wait_for("role:button[Update]")
         .expect("hub is behind its required version");
     app.press("role:button[Update]").expect("update the hub");
@@ -302,7 +373,7 @@ fn an_operator_updates_the_stale_hub_once_and_the_row_follows_the_new_state() {
 
 #[test]
 fn a_watcher_cannot_send_a_tool_update() {
-    let mut app = start_tools(DESKTOP, true, false, 2);
+    let mut app = start_tools(DESKTOP, true, false, Tools::Watcher);
     app.wait_for("role:button[Update]")
         .expect("offered by the state");
     app.press("role:button[Update]").expect("press");
@@ -310,4 +381,101 @@ fn a_watcher_cannot_send_a_tool_update() {
     app.press_key("ctrl+shift+l").expect("observe");
     app.wait_for("device.list []")
         .expect("nothing reached the host");
+}
+
+const DEVICE_ERROR: &str = "Device managed tool failed: Could not communicate with device support. Try refreshing devices.";
+
+#[test]
+fn a_tool_update_failure_is_visible_with_the_details_closed() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = start_tools(DESKTOP, true, false, Tools::UpdateRejected);
+    app.wait_for("role:button[Update]").expect("update offered");
+    app.press("role:button[Update]").expect("update");
+    app.wait_for_within(DEVICE_ERROR, Duration::from_secs(3))
+        .expect("inline update error");
+}
+
+#[test]
+fn a_tool_update_that_loses_its_connection_leaves_visible_feedback() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = start_tools(DESKTOP, true, false, Tools::UpdateDisconnected);
+    app.wait_for("role:button[Update]").expect("update offered");
+    app.press("role:button[Update]").expect("update");
+    app.press_key("f9")
+        .expect("disconnect after the update reaches the server");
+    app.wait_for("text:/Version unknown/")
+        .expect("disconnected page rebuilt");
+    app.wait_for_within(
+        "Connection lost. The change may not have applied.",
+        Duration::from_secs(3),
+    )
+    .expect("unknown delivery survives the page rebuild");
+}
+
+#[test]
+fn a_failed_host_retry_surfaces_the_device_error() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = start_tools(DESKTOP, true, false, Tools::RetryRejected);
+    app.wait_for("Local hub offline").expect("failed host");
+    app.press("role:button[Retry] >> nth=0")
+        .expect("retry the local host");
+    app.wait_for_within(DEVICE_ERROR, Duration::from_secs(3))
+        .expect("retry error shown");
+}
+
+#[test]
+fn read_only_watchers_cannot_refresh_local_sources() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = start_tools(DESKTOP, false, false, Tools::SourcesWatcher);
+    app.wait_for("role:button[Refresh]").expect("local refresh");
+    assert!(
+        app.press("role:button[Refresh]").is_err(),
+        "watcher could refresh"
+    );
+}
+
+#[test]
+fn read_only_watchers_cannot_retry_ssh_sources() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = start_tools(DESKTOP, false, false, Tools::SourcesWatcher);
+    app.wait_for("role:button[Retry] >> nth=1")
+        .expect("SSH retry");
+    assert!(
+        app.press("role:button[Retry] >> nth=1").is_err(),
+        "watcher could retry"
+    );
+    app.press_key("ctrl+shift+l").expect("inspect calls");
+    app.wait_for("device.list []").expect("no RPC sent");
+}
+
+#[test]
+fn the_version_details_trigger_tracks_the_version_after_inspection() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = start_tools(DESKTOP, true, false, Tools::Inspect);
+    app.wait_for("role:button[Device hub: version 1.0.0. Show details]")
+        .expect("initial version");
+    app.press("role:button[Check versions] >> nth=0")
+        .expect("inspect tools");
+    app.wait_for_within(
+        "role:button[Device hub: version 1.1.0. Show details]",
+        Duration::from_secs(3),
+    )
+    .expect("updated accessible version");
+}
+
+#[test]
+fn busy_device_support_disables_tool_updates_and_checks() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = start_tools(DESKTOP, true, false, Tools::Busy);
+    app.wait_for("role:button[Update]").expect("update button");
+    assert!(
+        !app.screen()
+            .enabled("role:button[Update]")
+            .expect("update disabled while installing")
+    );
+    assert!(
+        !app.screen()
+            .enabled("role:button[Check versions] >> nth=0")
+            .expect("check disabled while installing")
+    );
 }
