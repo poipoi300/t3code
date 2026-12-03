@@ -1,4 +1,7 @@
-use super::{AppFailure, AppOperation, GuestGeneration};
+use super::{
+    AppDownload, AppFailure, AppOperation, GuestGeneration,
+    downloads::{DownloadBytes, check_download_count, download_bytes, download_prompt},
+};
 use crate::{
     ClientError,
     composition::ClientRuntime,
@@ -97,6 +100,49 @@ impl<P: Platform + Clone + 'static> McpAppRequests<P> {
             },
         )
         .await
+    }
+
+    /// TS `downloadFile`'s question: `Save {names} from {server}?`. A file linked to a resource is
+    /// read on the session the reader answered on, so a reply after a reconnect or another
+    /// selection refuses instead of reading on a session the reader never saw.
+    pub async fn approve_download<F: std::future::Future<Output = bool>>(
+        &self,
+        files: &[AppDownload],
+        server: &str,
+        confirm: impl FnOnce(String) -> F,
+    ) -> Result<(), AppFailure> {
+        self.live()?;
+        check_download_count(files)?;
+        // TS saves an embedded file without the server; only a linked one is read on a session.
+        let linked = files
+            .iter()
+            .any(|file| matches!(file, AppDownload::Link { .. }));
+        let binding = if linked {
+            Some(self.action_session()?.0)
+        } else {
+            None
+        };
+        let prompt = download_prompt(files, server);
+        match binding {
+            Some(binding) => self.approve(&binding, confirm(prompt)).await,
+            None if confirm(prompt).await => self.live(),
+            None => Err(refused("Declined by the user.")),
+        }
+    }
+
+    /// One file's bytes: an embedded file's own, or the first content of its linked resource.
+    pub async fn download_bytes(&self, file: &AppDownload) -> Result<DownloadBytes, AppFailure> {
+        self.live()?;
+        let content = match file {
+            AppDownload::Link { uri, .. } => self
+                .read_resource(uri.clone())
+                .await?
+                .contents
+                .into_iter()
+                .next(),
+            AppDownload::Embedded { .. } => None,
+        };
+        download_bytes(file, content.as_ref())
     }
 
     pub async fn run<F: std::future::Future<Output = bool>>(
@@ -308,7 +354,7 @@ impl<P: Platform + Clone + 'static> McpAppRequests<P> {
 /// Server-chosen names go into a confirmation prompt whose dialog title is the first line ending in
 /// `?`. Line breaks and other control characters would let a name write that line, so each run of
 /// them becomes one space.
-fn one_line(text: &str) -> String {
+pub(super) fn one_line(text: &str) -> String {
     text.split(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()

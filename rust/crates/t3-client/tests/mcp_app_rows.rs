@@ -13,7 +13,10 @@ use t3_client::{
     ClientStore,
     composition::ClientRuntime,
     connection::PairingInput,
-    mcp_apps::{AppFailure, AppOperation, GuestGeneration, McpAppRequests},
+    mcp_apps::{
+        AppDownload, AppFailure, AppOperation, GuestGeneration, McpAppRequests,
+        downloads::DownloadBytes,
+    },
     permissions::SessionGrants,
     platform::Platform,
     thread_views::outbox::DispatchMode,
@@ -522,4 +525,197 @@ fn approval_refuses_a_replacement_session(operation: AppOperation, method: &str)
         )))
     );
     assert!(calls(&harness, method).is_empty());
+}
+
+fn link(name: &str) -> AppDownload {
+    AppDownload::Link {
+        name: name.into(),
+        uri: "ui://weather/report".into(),
+        mime_type: None,
+    }
+}
+
+fn embedded(name: &str) -> AppDownload {
+    AppDownload::Embedded {
+        name: name.into(),
+        mime_type: "text/plain".into(),
+        bytes: b"inline".to_vec(),
+    }
+}
+
+#[test]
+fn a_download_is_asked_once_and_its_linked_file_read_from_the_source_item() {
+    let mut harness = Harness::new("env");
+    let runtime = setup(&mut harness, &["orchestration:read"]);
+    let client = app(&runtime, &GuestGeneration::default());
+    let files = vec![link("../r\u{202E}vsc.exe"), embedded("notes.txt")];
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let prompts = asked.clone();
+    let approval = {
+        let (client, files) = (client.clone(), files.clone());
+        harness.run(async move {
+            client
+                .approve_download(&files, "weather\nserver", |prompt| {
+                    prompts.borrow_mut().push(prompt);
+                    futures::future::ready(true)
+                })
+                .await
+        })
+    };
+    assert_eq!(approval, Ok(()));
+    assert_eq!(
+        *asked.borrow(),
+        ["Save -rvsc.exe, notes.txt from weather server?"]
+    );
+    respond(
+        &harness,
+        "mcpApps.readResource",
+        json!({"contents":[{"uri":"ui://weather/report","blob":"aGk=","mimeType":"text/csv"}]}),
+    );
+    let linked = {
+        let (client, file) = (client.clone(), files[0].clone());
+        harness.run(async move { client.download_bytes(&file).await })
+    };
+    assert_eq!(
+        linked,
+        Ok(DownloadBytes {
+            name: "-rvsc.exe".into(),
+            mime_type: "text/csv".into(),
+            bytes: b"hi".to_vec(),
+        })
+    );
+    assert_eq!(
+        calls(&harness, "mcpApps.readResource"),
+        [json!({"threadId":"t1","itemId":"item","uri":"ui://weather/report"})]
+    );
+    let inline = {
+        let (client, file) = (client.clone(), files[1].clone());
+        harness.run(async move { client.download_bytes(&file).await })
+    };
+    assert_eq!(inline.map(|file| file.bytes), Ok(b"inline".to_vec()));
+    assert_eq!(calls(&harness, "mcpApps.readResource").len(), 1);
+}
+
+#[test]
+fn a_download_is_refused_when_declined_too_large_a_batch_or_its_document_is_gone() {
+    let mut harness = Harness::new("env");
+    let runtime = setup(&mut harness, &["orchestration:read"]);
+    let generation = GuestGeneration::default();
+    let client = app(&runtime, &generation);
+    let declined = {
+        let client = client.clone();
+        harness.run(async move {
+            client
+                .approve_download(&[link("a.csv")], "weather", |_| {
+                    futures::future::ready(false)
+                })
+                .await
+        })
+    };
+    assert_eq!(
+        declined,
+        Err(AppFailure::Refused("Declined by the user.".into()))
+    );
+    let asked = Rc::new(std::cell::Cell::new(false));
+    let many = {
+        let (client, asked) = (client.clone(), asked.clone());
+        harness.run(async move {
+            client
+                .approve_download(&vec![embedded("a.txt"); 17], "weather", |_| {
+                    asked.set(true);
+                    futures::future::ready(true)
+                })
+                .await
+        })
+    };
+    assert_eq!(
+        many,
+        Err(AppFailure::Refused(
+            "Too many files to save at once.".into()
+        ))
+    );
+    assert!(!asked.get(), "refused before the reader is asked");
+    // The read scope is checked before a linked file is read.
+    grant(&runtime, &[]);
+    let denied = {
+        let client = client.clone();
+        harness.run(async move { client.download_bytes(&link("a.csv")).await })
+    };
+    assert!(matches!(denied, Err(AppFailure::Failed(_))), "{denied:?}");
+    grant(&runtime, &["orchestration:read"]);
+    let closed = generation.clone();
+    let stale = {
+        let client = client.clone();
+        harness.run(async move {
+            client
+                .approve_download(&[link("a.csv")], "weather", |_| async move {
+                    closed.close();
+                    true
+                })
+                .await
+        })
+    };
+    assert_eq!(
+        stale,
+        Err(AppFailure::Refused("The app document is closed.".into()))
+    );
+    let after = harness.run(async move { client.download_bytes(&embedded("a.txt")).await });
+    assert_eq!(
+        after,
+        Err(AppFailure::Refused("The app document is closed.".into()))
+    );
+    assert!(calls(&harness, "mcpApps.readResource").is_empty());
+}
+
+#[test]
+fn a_download_answered_after_a_reconnect_reads_nothing() {
+    let mut harness = Harness::new("env");
+    let runtime = setup(&mut harness, &["orchestration:read"]);
+    let client = app(&runtime, &GuestGeneration::default());
+    let (approve, answer) = futures::channel::oneshot::channel();
+    let result = Rc::new(RefCell::new(None));
+    let output = result.clone();
+    harness.spawn(async move {
+        *output.borrow_mut() = Some(
+            client
+                .approve_download(&[link("a.csv")], "weather", |_| async move {
+                    answer.await.unwrap()
+                })
+                .await,
+        );
+    });
+    harness.settle();
+    let id = environment("env");
+    harness.run(runtime.reconnect(&id)).unwrap();
+    harness.settle();
+    grant(&runtime, &["orchestration:read"]);
+    approve.send(true).unwrap();
+    harness.settle();
+    assert_eq!(
+        result.borrow_mut().take(),
+        Some(Err(AppFailure::Refused(
+            t3_client::ClientError::SessionChanged.to_string()
+        )))
+    );
+    assert!(calls(&harness, "mcpApps.readResource").is_empty());
+}
+
+#[test]
+fn files_embedded_in_the_request_save_without_a_connection() {
+    let mut harness = Harness::new("env");
+    let runtime = setup(&mut harness, &["orchestration:read"]);
+    let client = app(&runtime, &GuestGeneration::default());
+    harness.run(runtime.remove(&environment("env"))).unwrap();
+    harness.settle();
+    let approval = {
+        let client = client.clone();
+        harness.run(async move {
+            client
+                .approve_download(&[embedded("a.txt")], "weather", |_| {
+                    futures::future::ready(true)
+                })
+                .await
+        })
+    };
+    assert_eq!(approval, Ok(()));
 }

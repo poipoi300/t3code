@@ -128,7 +128,13 @@ pub fn html_render_frame(row: TimelineRow, thread: ThreadKey) -> impl IntoElemen
     })
 }
 
-pub fn mcp_app_frame(row: TimelineRow, conversation: ThreadKey) -> impl IntoElement {
+/// `awaiting`: the conversation waits for the reader (TS `awaitingUser`), and full-screen apps
+/// step aside.
+pub fn mcp_app_frame(
+    row: TimelineRow,
+    conversation: ThreadKey,
+    awaiting: Memo<bool>,
+) -> impl IntoElement {
     each(
         move || {
             row.with(|row| {
@@ -146,9 +152,9 @@ pub fn mcp_app_frame(row: TimelineRow, conversation: ThreadKey) -> impl IntoElem
                 request.app.attachment_id.clone(),
             )
         },
-        |row, _| {
+        move |row, _| {
             let client = crate::runtime::rt().backend().client()?;
-            Some(guest::mcp_app(row, client))
+            Some(guest::mcp_app(row, client, awaiting))
         },
     )
 }

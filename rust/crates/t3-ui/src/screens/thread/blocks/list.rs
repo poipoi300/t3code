@@ -1356,7 +1356,11 @@ fn standalone_row(
         ),
         RowKind::McpApp => options.thread.map_or_else(
             || view().into_element(),
-            |context| mcp_app_timeline_row(mcp_app_frame(row, context.key)).into_element(),
+            |context| {
+                let pending = context.approvals.pending;
+                let awaiting = computed(move || pending.with(|pending| !pending.is_empty()));
+                mcp_app_timeline_row(mcp_app_frame(row, context.key, awaiting)).into_element()
+            },
         ),
     }
 }

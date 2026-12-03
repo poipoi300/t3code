@@ -1,12 +1,15 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use nsh_core::prelude::*;
 use serde_json::{Value, json};
 use t3_client::{
     composition::ClientRuntime,
     mcp_apps::{
-        AppEffect, AppFailure, AppOperation, GuestGeneration, McpAppHost, McpAppRequests,
-        mcp_app_style_variables,
+        AppDownload, AppEffect, AppFailure, AppOperation, GuestGeneration, McpAppHost,
+        McpAppRequests, downloads::DownloadBytes, mcp_app_style_variables,
     },
     platform::Platform,
     services::asset_urls::AssetUrls,
@@ -20,7 +23,11 @@ use crate::{
     i18n::t,
     runtime::tasks::{TaskOwner, watch},
     theme::tw,
-    ui::button::{ButtonContent, ButtonSize, ButtonVariant, button},
+    ui::{
+        button::{ButtonContent, ButtonSize, ButtonVariant, button},
+        confirm::is_confirm_dialog_active,
+        icon::Icon,
+    },
 };
 
 use super::super::McpAppRow;
@@ -49,9 +56,49 @@ fn host_sandbox(csp: Option<Value>, permissions: Option<Value>) -> Value {
     )
 }
 
+/// How the app shows (TS `McpAppDisplayMode`; T3 offers no picture-in-picture).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DisplayMode {
+    Inline,
+    Fullscreen,
+}
+
+impl DisplayMode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Inline => "inline",
+            Self::Fullscreen => "fullscreen",
+        }
+    }
+}
+
+thread_local! {
+    /// The one app shown full screen (TS: the element marked `data-mcp-app-fullscreen`).
+    static FULLSCREEN: Cell<Option<u64>> = const { Cell::new(None) };
+    static NEXT_FRAME: Cell<u64> = const { Cell::new(0) };
+}
+
+fn next_frame_id() -> u64 {
+    NEXT_FRAME.with(|next| {
+        next.set(next.get() + 1);
+        next.get()
+    })
+}
+
+/// Whether the platform saves an app's files: where it has a save dialog and a file system. The
+/// web's guests get no `downloadFile` capability (a page there cannot hand the browser a file).
+fn downloads_supported() -> bool {
+    cfg!(not(any(
+        target_arch = "wasm32",
+        target_os = "android",
+        target_os = "ios"
+    )))
+}
+
 pub(crate) fn mcp_app<P: Platform + Clone + 'static>(
     request: ReadSignal<McpAppRow>,
     client: ClientRuntime<P>,
+    awaiting: Memo<bool>,
 ) -> AnyElement {
     let row = request.get_untracked();
     let revision = computed(move || request.with(|request| request.revision.clone()));
@@ -71,7 +118,7 @@ pub(crate) fn mcp_app<P: Platform + Clone + 'static>(
                 ))
                 .into_element();
         }
-        untracked(|| mount_mcp(row.clone(), client.clone(), closed, revision))
+        untracked(|| mount_mcp(row.clone(), client.clone(), closed, revision, awaiting))
     })
     .into_element()
 }
@@ -81,6 +128,7 @@ fn mount_mcp<P: Platform + Clone + 'static>(
     client: ClientRuntime<P>,
     closed: Signal<bool>,
     revision: Memo<String>,
+    awaiting: Memo<bool>,
 ) -> AnyElement {
     let loaded = signal(None::<Result<String, ()>>);
     let assets = client.asset_urls();
@@ -103,7 +151,14 @@ fn mount_mcp<P: Platform + Clone + 'static>(
     dynamic(move || {
         let loaded = loaded.get()?;
         Some(untracked(|| match loaded {
-            Ok(src) => mcp_document(&src, row.clone(), client.clone(), closed, revision),
+            Ok(src) => mcp_document(
+                &src,
+                row.clone(),
+                client.clone(),
+                closed,
+                revision,
+                awaiting,
+            ),
             Err(()) => unavailable(format!("the {} app", row.app.server)).into_element(),
         }))
     })
@@ -123,9 +178,56 @@ struct AppFrame<P: Platform + Clone + 'static> {
     height: Signal<f64>,
     closed: Signal<bool>,
     opening_link: Signal<bool>,
+    /// TS `displayMode`, and this frame's claim on the one full-screen slot.
+    display: Signal<DisplayMode>,
+    id: u64,
+    fullscreen_supported: bool,
+    /// The conversation waits for the reader (an approval): the app steps aside (TS `awaitingUser`).
+    awaiting: Memo<bool>,
+    /// A download is being confirmed or saved; the app's next one is refused meanwhile.
+    saving: Signal<bool>,
 }
 
 impl<P: Platform + Clone + 'static> AppFrame<P> {
+    pub(super) fn show(&self, mode: DisplayMode) {
+        FULLSCREEN.with(|slot| match mode {
+            DisplayMode::Fullscreen => slot.set(Some(self.id)),
+            DisplayMode::Inline if slot.get() == Some(self.id) => slot.set(None),
+            DisplayMode::Inline => {}
+        });
+        let _ = self.display.try_set(mode);
+    }
+
+    /// TS `requestDisplayMode`: full screen only for the reader's own click or key in this app
+    /// (the engine attests it), never while the conversation waits for the reader, a confirmation
+    /// is open or another app is full screen. Anything else keeps the current mode.
+    pub(super) fn request_display_mode(&self, mode: &str, active: bool) -> DisplayMode {
+        let current = self.display.get_untracked();
+        match mode {
+            "inline" => {
+                self.show(DisplayMode::Inline);
+                DisplayMode::Inline
+            }
+            "fullscreen"
+                if self.fullscreen_supported
+                    && active
+                    && !self.awaiting.get_untracked()
+                    && !is_confirm_dialog_active()
+                    && FULLSCREEN.with(|slot| slot.get().is_none_or(|id| id == self.id)) =>
+            {
+                self.show(DisplayMode::Fullscreen);
+                DisplayMode::Fullscreen
+            }
+            _ => current,
+        }
+    }
+
+    /// TS `ask`: the app returns inline so a question about it is never under it.
+    async fn ask(&self, prompt: String) -> bool {
+        self.show(DisplayMode::Inline);
+        ask(prompt).await
+    }
+
     fn receive(&self, event: &GuestEvent) {
         if !self.session.event(event) {
             self.generation.close();
@@ -169,10 +271,11 @@ impl<P: Platform + Clone + 'static> AppFrame<P> {
             }
             match effect {
                 AppEffect::Post(message) => self.session.post(generation, &message),
+                // A full-screen app reports the screen's height; the inline height stays.
                 AppEffect::SizeChanged {
                     height: Some(height),
                     ..
-                } => {
+                } if self.display.get_untracked() == DisplayMode::Inline => {
                     self.height.set(clamp_mcp_app_height(height));
                 }
                 AppEffect::SizeChanged { .. } => {}
@@ -185,6 +288,12 @@ impl<P: Platform + Clone + 'static> AppFrame<P> {
                             frame.apply(effects, generation, false);
                         }
                     });
+                }
+                // TS onRequestTeardown: a full-screen app is returned inline first.
+                AppEffect::RequestTeardown
+                    if self.display.get_untracked() == DisplayMode::Fullscreen =>
+                {
+                    self.show(DisplayMode::Inline);
                 }
                 AppEffect::RequestTeardown => {
                     let effects = self.host.borrow_mut().teardown(self.assets.monotonic_ms());
@@ -234,7 +343,7 @@ impl<P: Platform + Clone + 'static> AppFrame<P> {
                     ));
                 }
                 self.opening_link.set(true);
-                let approved = ask(format!("Open {url}?")).await;
+                let approved = self.ask(format!("Open {url}?")).await;
                 let _ = self.opening_link.try_set(false);
                 if !approved || !self.live(generation) {
                     return Err(AppFailure::Refused("Declined by the user.".into()));
@@ -245,19 +354,111 @@ impl<P: Platform + Clone + 'static> AppFrame<P> {
                     .map_err(|error| AppFailure::Failed(error.to_string()))?;
                 Ok(json!({}))
             }
-            AppOperation::DisplayMode(_) => Ok(json!("inline")),
-            AppOperation::Download(_) => {
-                Err(AppFailure::Refused("App downloads are unavailable.".into()))
+            AppOperation::DisplayMode(mode) => {
+                Ok(json!(self.request_display_mode(&mode, active).name()))
+            }
+            AppOperation::Download(files) => {
+                if !downloads_supported() {
+                    return Err(AppFailure::Refused("App downloads are unavailable.".into()));
+                }
+                one_at_a_time(
+                    self.saving,
+                    "A download is already awaiting confirmation.",
+                    self.download(files, generation),
+                )
+                .await
             }
             operation => {
                 self.requests
                     .run(operation, &self.server, |prompt| async move {
-                        self.live(generation) && ask(prompt).await && self.live(generation)
+                        self.live(generation) && self.ask(prompt).await && self.live(generation)
                     })
                     .await
             }
         }
     }
+
+    /// TS `downloadFile`: asked once, then each file read (a linked one from the server), checked
+    /// and saved in turn; a reader who cancels a save stops the rest.
+    async fn download(
+        &self,
+        files: Vec<AppDownload>,
+        generation: DocumentGeneration,
+    ) -> Result<Value, AppFailure> {
+        download_files(
+            &self.requests,
+            &self.server,
+            &files,
+            || self.live(generation),
+            |prompt| self.ask(prompt),
+            save,
+        )
+        .await
+    }
+}
+
+/// Rust only: one request of a kind at a time. While `busy`, another is refused with `refusal`
+/// and asks nothing, so an app cannot stack questions behind the one the reader is answering.
+async fn one_at_a_time<T>(
+    busy: Signal<bool>,
+    refusal: &str,
+    work: impl std::future::Future<Output = Result<T, AppFailure>>,
+) -> Result<T, AppFailure> {
+    if busy.get_untracked() {
+        return Err(AppFailure::Refused(refusal.into()));
+    }
+    busy.set(true);
+    let result = work.await;
+    let _ = busy.try_set(false);
+    result
+}
+
+/// TS `downloadFile`'s order: one question for the whole request, then each file read and checked
+/// before it is saved, and nothing saved for a document that is gone.
+pub(super) async fn download_files<P, Asked, Saved>(
+    requests: &McpAppRequests<P>,
+    server: &str,
+    files: &[AppDownload],
+    live: impl Fn() -> bool,
+    ask: impl FnOnce(String) -> Asked,
+    save: impl Fn(DownloadBytes) -> Saved,
+) -> Result<Value, AppFailure>
+where
+    P: Platform + Clone + 'static,
+    Asked: std::future::Future<Output = bool>,
+    Saved: std::future::Future<Output = Result<(), AppFailure>>,
+{
+    let live = &live;
+    requests
+        .approve_download(files, server, |prompt| async move {
+            live() && ask(prompt).await && live()
+        })
+        .await?;
+    for file in files {
+        let file = requests.download_bytes(file).await?;
+        if !live() {
+            return Err(AppFailure::Refused("The app document is closed.".into()));
+        }
+        save(file).await?;
+    }
+    Ok(json!({}))
+}
+
+/// Asks where to save `file` (suggesting its safe name) and writes it there. Never opened.
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+async fn save(file: DownloadBytes) -> Result<(), AppFailure> {
+    let dialog = nsh_core::file_dialog::SaveDialog::new().file_name(file.name.clone());
+    match nsh_core::element::pick_save_path(dialog).await {
+        Ok(Some(path)) => t3_client::mcp_apps::downloads::write_new_file(&path, &file.bytes)
+            .map_err(|error| AppFailure::Failed(error.to_string())),
+        Ok(None) => Err(AppFailure::Refused("Declined by the user.".into())),
+        Err(error) => Err(AppFailure::Failed(error)),
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+async fn save(_: DownloadBytes) -> Result<(), AppFailure> {
+    Err(AppFailure::Refused("App downloads are unavailable.".into()))
 }
 
 fn mcp_document<P: Platform + Clone + 'static>(
@@ -266,6 +467,7 @@ fn mcp_document<P: Platform + Clone + 'static>(
     client: ClientRuntime<P>,
     closed: Signal<bool>,
     revision: Memo<String>,
+    awaiting: Memo<bool>,
 ) -> AnyElement {
     let generation = GuestGeneration::default();
     let Ok(requests) = McpAppRequests::new(
@@ -278,11 +480,27 @@ fn mcp_document<P: Platform + Clone + 'static>(
         return unavailable(format!("the {} app", row.app.server)).into_element();
     };
     let width = signal(HTML_RENDER_COLUMN_WIDTH);
+    let frame_height = signal(0.0_f64);
     let definition = signal(None::<Value>);
+    let display = signal(DisplayMode::Inline);
+    // Full screen needs the reader's own click in the app, which only an engine that attests the
+    // guest's activation can tell (TS: `navigator.userActivation` in the app's page).
+    let fullscreen_supported = use_context::<super::super::GuestAvailability>()
+        .is_some_and(|availability| availability.0.get_untracked().activation);
     let context = move || {
-        let mut context = json!({"theme":appearance(),"displayMode":"inline","availableDisplayModes":["inline"],
+        let mode = display.get();
+        let modes = if fullscreen_supported {
+            json!(["inline", "fullscreen"])
+        } else {
+            json!(["inline"])
+        };
+        let dimensions = match mode {
+            DisplayMode::Fullscreen => json!({"width":width.get(),"height":frame_height.get()}),
+            DisplayMode::Inline => json!({"width":width.get(),"maxHeight":MCP_APP_MAX_HEIGHT}),
+        };
+        let mut context = json!({"theme":appearance(),"displayMode":mode.name(),"availableDisplayModes":modes,
             "styles":{"variables":mcp_app_style_variables(&theme_variables())},
-            "containerDimensions":{"width":width.get(),"maxHeight":MCP_APP_MAX_HEIGHT},"platform":if cfg!(target_arch = "wasm32") { "web" } else { "desktop" }});
+            "containerDimensions":dimensions,"platform":if cfg!(target_arch = "wasm32") { "web" } else { "desktop" }});
         if let Some(tool) = definition.get() {
             context["toolInfo"] = json!({"tool":tool});
         }
@@ -297,7 +515,7 @@ fn mcp_document<P: Platform + Clone + 'static>(
         sandbox,
         context(),
     )
-    .with_guest_capabilities(open_links, false);
+    .with_guest_capabilities(open_links, downloads_supported());
     let frame = AppFrame {
         generation,
         host: Rc::new(RefCell::new(host)),
@@ -310,11 +528,20 @@ fn mcp_document<P: Platform + Clone + 'static>(
         height: signal(MCP_APP_DEFAULT_HEIGHT),
         closed,
         opening_link: signal(false),
+        display,
+        id: next_frame_id(),
+        fullscreen_supported,
+        awaiting,
+        saving: signal(false),
     };
     cleanup({
-        let generation = frame.generation.clone();
-        move || generation.close()
+        let (generation, frame) = (frame.generation.clone(), frame.clone());
+        move || {
+            generation.close();
+            frame.show(DisplayMode::Inline);
+        }
     });
+    step_aside(&frame);
     effect({
         let frame = frame.clone();
         move || {
@@ -348,36 +575,111 @@ fn mcp_document<P: Platform + Clone + 'static>(
     let title = format!("{} app", row.app.server);
     let stopped = frame.session.stopped;
     let permissions = row.app.allow_attribute();
-    let border = if row.app.prefers_border {
+    let inline_class = if row.app.prefers_border {
         "w-full rounded-lg border border-border"
     } else {
         "w-full"
     };
-    let src = src.to_owned();
-    view()
-        .app_class(tw(border))
-        .child(dynamic(move || {
-            if stopped.get() {
-                return unavailable(title.clone()).into_element();
-            }
-            // As an agent's page: no guest before the platform has said how guests share credentials.
-            if !super::super::guest_ready() {
-                return view().into_element();
-            }
-            untracked(|| {
-                let frame = frame.clone();
-                guest_view(&frame.session, &src, &title, &permissions)
-                    .h(move || px(height.get() as f32))
-                    .on_layout(move |bounds: &Bounds<Points>| {
-                        if bounds.size.width.0 > 0.0 {
-                            width.set(f64::from(bounds.size.width.0));
-                        }
-                    })
-                    .on_event(move |event: &GuestEvent| frame.receive(event))
-                    .into_element()
+    let server = row.app.server.clone();
+    let chrome = {
+        let frame = frame.clone();
+        dynamic(move || {
+            (display.get() == DisplayMode::Fullscreen).then(|| {
+                untracked(|| fullscreen_chrome(server.clone(), frame.clone()).into_element())
             })
-        }))
+        })
+    };
+    let src = src.to_owned();
+    // TS keeps the inline row's height while the app is full screen, so the timeline does not jump,
+    // and moves the same frame to the top layer, so the app does not reload.
+    let fullscreen = move || display.get() == DisplayMode::Fullscreen;
+    view()
+        .h(move || px(height.get() as f32))
+        .app_class(tw("w-full"))
+        .child(
+            view()
+                .app_class(move || {
+                    Some(tw(if fullscreen() {
+                        "fixed inset-0 z-50 flex flex-col bg-background"
+                    } else {
+                        inline_class
+                    }))
+                })
+                .child(chrome)
+                .child(dynamic(move || {
+                    if stopped.get() {
+                        return unavailable(title.clone()).into_element();
+                    }
+                    // As an agent's page: no guest before the platform has said how guests share credentials.
+                    if !super::super::guest_ready() {
+                        return view().into_element();
+                    }
+                    untracked(|| {
+                        let frame = frame.clone();
+                        guest_view(&frame.session, &src, &title, &permissions)
+                            .h(move || {
+                                px(if fullscreen() {
+                                    (window().height.0 - FULLSCREEN_CHROME_HEIGHT).max(0.0)
+                                } else {
+                                    height.get() as f32
+                                })
+                            })
+                            .on_layout(move |bounds: &Bounds<Points>| {
+                                if bounds.size.width.0 > 0.0 {
+                                    width.set(f64::from(bounds.size.width.0));
+                                    frame_height.set(f64::from(bounds.size.height.0));
+                                }
+                            })
+                            .on_event(move |event: &GuestEvent| frame.receive(event))
+                            .into_element()
+                    })
+                })),
+        )
         .into_element()
+}
+
+/// TS: the app steps aside whenever the conversation starts waiting for the reader.
+fn step_aside<P: Platform + Clone + 'static>(frame: &AppFrame<P>) {
+    let frame = frame.clone();
+    effect(move || {
+        if frame.awaiting.get() {
+            untracked(|| frame.show(DisplayMode::Inline));
+        }
+    });
+}
+
+/// The `h-10` bar above a full-screen app: drawn by the app, above the guest's own area, so a page
+/// can neither cover nor imitate it.
+const FULLSCREEN_CHROME_HEIGHT: f32 = 40.0;
+
+/// TS McpAppFrame's full-screen chrome: the server's name and the way back.
+fn fullscreen_chrome<P: Platform + Clone + 'static>(
+    server: String,
+    frame: AppFrame<P>,
+) -> impl IntoElement {
+    let exit = frame.clone();
+    view()
+        .role(AccessibilityRole::Toolbar)
+        .app_class(tw(
+            "h-10 shrink-0 flex-row items-center justify-between border-b border-border px-3 text-sm",
+        ))
+        .on_key_down(move |event: &nsh_core::KeyEvent| {
+            // TS: Escape light-dismisses the popover.
+            if event.key.as_ref() == "Escape" {
+                frame.show(DisplayMode::Inline);
+            }
+        })
+        .child(text(SharedString::from(server)).app_class(tw("truncate")))
+        .child(button(
+            ButtonContent::Icon {
+                icon: Icon::Minimize2,
+                label: t("Exit full screen"),
+            },
+            ButtonVariant::Ghost,
+            ButtonSize::IconSm,
+            || false,
+            move || exit.show(DisplayMode::Inline),
+        ))
 }
 
 #[cfg(test)]
@@ -385,6 +687,7 @@ mod tests {
     use super::*;
     use nsh_engine::{EngineConfig, Root};
     use nsh_testing::Headless;
+    use std::cell::Cell;
     use std::rc::Rc;
     use t3_client::{
         ClientStore,
@@ -432,6 +735,11 @@ mod tests {
             height: signal(MCP_APP_DEFAULT_HEIGHT),
             closed: signal(false),
             opening_link: signal(false),
+            display: signal(DisplayMode::Inline),
+            id: next_frame_id(),
+            fullscreen_supported: true,
+            awaiting: computed(|| false),
+            saving: signal(false),
         }
     }
 
@@ -506,5 +814,344 @@ mod tests {
         .expect("teardown probe starts");
         app.wait_for("text:Teardown finished")
             .expect("assertions passed");
+    }
+
+    fn start<C: Component<Props: Default> + 'static>() -> Headless {
+        let mut registry = Registry::new();
+        registry.register::<C>();
+        Headless::start(EngineConfig {
+            ui_sets: vec![registry],
+            ..EngineConfig::new(Root::of::<C>())
+        })
+        .expect("probe starts")
+    }
+
+    #[component]
+    fn FullScreenGate() -> impl IntoElement {
+        let a = frame();
+        let b = frame();
+        // Without the reader's own click in the app, it stays inline.
+        assert_eq!(
+            a.request_display_mode("fullscreen", false),
+            DisplayMode::Inline
+        );
+        assert_eq!(
+            a.request_display_mode("fullscreen", true),
+            DisplayMode::Fullscreen
+        );
+        assert_eq!(a.display.get_untracked(), DisplayMode::Fullscreen);
+        // One app at a time.
+        assert_eq!(
+            b.request_display_mode("fullscreen", true),
+            DisplayMode::Inline
+        );
+        // A mode T3 does not offer keeps the current one.
+        assert_eq!(a.request_display_mode("pip", true), DisplayMode::Fullscreen);
+        assert_eq!(a.request_display_mode("inline", false), DisplayMode::Inline);
+        assert_eq!(
+            b.request_display_mode("fullscreen", true),
+            DisplayMode::Fullscreen
+        );
+        b.show(DisplayMode::Inline);
+        // A conversation waiting for the reader keeps every app inline.
+        let waiting = AppFrame {
+            awaiting: computed(|| true),
+            ..frame()
+        };
+        assert_eq!(
+            waiting.request_display_mode("fullscreen", true),
+            DisplayMode::Inline
+        );
+        // An engine that cannot attest activation offers no full screen.
+        let unattested = AppFrame {
+            fullscreen_supported: false,
+            ..frame()
+        };
+        assert_eq!(
+            unattested.request_display_mode("fullscreen", true),
+            DisplayMode::Inline
+        );
+        text(SharedString::from("Full screen gate finished"))
+    }
+
+    #[test]
+    fn full_screen_needs_the_readers_click_and_shows_one_app_at_a_time() {
+        let mut app = start::<FullScreenGate>();
+        app.wait_for("text:Full screen gate finished")
+            .expect("gate assertions passed");
+    }
+
+    #[component]
+    fn FullScreenUnderQuestion() -> impl IntoElement {
+        let app = frame();
+        let mode = app.display;
+        view()
+            .child(crate::ui::confirm::confirm_dialog_host())
+            .child(button(
+                ButtonContent::Label("Ask".into()),
+                ButtonVariant::Ghost,
+                ButtonSize::Xs,
+                || false,
+                || {
+                    let _ = crate::ui::confirm::request_confirm_dialog("Delete the thread?", None);
+                },
+            ))
+            .child(button(
+                ButtonContent::Label("Request full screen".into()),
+                ButtonVariant::Ghost,
+                ButtonSize::Xs,
+                || false,
+                move || {
+                    app.request_display_mode("fullscreen", true);
+                },
+            ))
+            .child(text(move || format!("mode {:?}", mode.get())))
+    }
+
+    #[test]
+    fn an_open_confirmation_keeps_an_app_from_covering_it() {
+        let mut app = start::<FullScreenUnderQuestion>();
+        app.wait_for("mode Inline").expect("inline");
+        app.press("role:button[Ask]").expect("ask");
+        app.wait_for("Delete the thread?").expect("the question");
+        app.press("role:button[Request full screen]")
+            .expect("request");
+        app.wait(std::time::Duration::from_millis(100))
+            .expect("settle");
+        assert!(app.screen().shows("mode Inline"), "covered the question");
+    }
+
+    #[component]
+    fn FullScreenChrome() -> impl IntoElement {
+        let waiting = signal(false);
+        let app = AppFrame {
+            awaiting: computed(move || waiting.get()),
+            ..frame()
+        };
+        step_aside(&app);
+        let mode = app.display;
+        let enter = app.clone();
+        view()
+            .child(button(
+                ButtonContent::Label("Enter".into()),
+                ButtonVariant::Ghost,
+                ButtonSize::Xs,
+                || false,
+                move || enter.show(DisplayMode::Fullscreen),
+            ))
+            .child(button(
+                ButtonContent::Label("Wait for the reader".into()),
+                ButtonVariant::Ghost,
+                ButtonSize::Xs,
+                || false,
+                move || waiting.set(true),
+            ))
+            .child(fullscreen_chrome("weather".into(), app))
+            .child(text(move || format!("mode {:?}", mode.get())))
+    }
+
+    #[test]
+    fn a_full_screen_app_always_has_the_hosts_way_out() {
+        let mut app = start::<FullScreenChrome>();
+        app.wait_for("weather").expect("the server's name");
+        app.press("role:button[Enter]").expect("enter");
+        app.wait_for("mode Fullscreen").expect("full screen");
+        app.press("role:button[Exit full screen]").expect("exit");
+        app.wait_for("mode Inline").expect("inline again");
+        app.press("role:button[Enter]").expect("enter again");
+        app.wait_for("mode Fullscreen").expect("full screen");
+        app.press("role:button[Wait for the reader]")
+            .expect("approval");
+        app.wait_for("mode Inline").expect("stepped aside");
+    }
+
+    #[component]
+    fn OneDownloadAtATime() -> impl IntoElement {
+        let busy = signal(false);
+        let outcome = signal(String::new());
+        TaskOwner::here().spawn(async move {
+            const REFUSAL: &str = "A download is already awaiting confirmation.";
+            let (release, wait) = futures::channel::oneshot::channel::<()>();
+            // The first is still being asked when the second comes.
+            let first = one_at_a_time(busy, REFUSAL, async {
+                let _ = wait.await;
+                Ok("first")
+            });
+            let second = async {
+                let second = one_at_a_time(busy, REFUSAL, async { Ok("second") }).await;
+                let _ = release.send(());
+                second
+            };
+            let (first, second) = futures::join!(first, second);
+            // Once the first is answered, the next is asked again.
+            let third = one_at_a_time(busy, REFUSAL, async { Ok("third") }).await;
+            outcome.set(format!("{first:?}, {second:?}, {third:?}"));
+        });
+        text(move || outcome.get())
+    }
+
+    #[test]
+    fn a_second_download_is_refused_while_the_first_is_asked() {
+        let mut app = start::<OneDownloadAtATime>();
+        app.wait_for(
+            "text:Ok(\"first\"), Err(Refused(\"A download is already awaiting confirmation.\")), Ok(\"third\")",
+        )
+        .expect("one at a time");
+    }
+
+    #[test]
+    fn escape_from_the_hosts_bar_leaves_full_screen() {
+        // Linux: the simulated backend whose keys reach the focused view.
+        let mut registry = Registry::new();
+        registry.register::<FullScreenChrome>();
+        let mut config = EngineConfig {
+            ui_sets: vec![registry],
+            ..EngineConfig::new(Root::of::<FullScreenChrome>())
+        };
+        config.environment.os = nsh_core::platform::Os::Linux;
+        let mut app = Headless::start(config).expect("probe starts");
+        app.wait_for("weather").expect("the server's name");
+        app.press("role:button[Enter]").expect("enter");
+        app.wait_for("mode Fullscreen").expect("full screen");
+        // Enter, then Wait for the reader, then the bar's own button.
+        for _ in 0..3 {
+            app.press_key("tab").expect("tab");
+        }
+        app.press_key("escape").expect("escape");
+        app.wait_for("mode Inline").expect("inline again");
+    }
+
+    fn embedded(name: &str, bytes: &[u8]) -> AppDownload {
+        AppDownload::Embedded {
+            name: name.into(),
+            mime_type: "text/plain".into(),
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    #[component]
+    fn DownloadOrder() -> impl IntoElement {
+        let app = frame();
+        let done = signal(false);
+        TaskOwner::here().spawn(async move {
+            let saved = Rc::new(RefCell::new(Vec::<String>::new()));
+            let asked = Rc::new(RefCell::new(Vec::<String>::new()));
+            let files = vec![
+                embedded("a.txt", b"one"),
+                embedded("../b.txt", b"two"),
+                embedded("c.txt", b"three"),
+            ];
+            // The reader cancels the second save: the third is never asked for.
+            let (record, prompts) = (saved.clone(), asked.clone());
+            let cancelled = download_files(
+                &app.requests,
+                "weather",
+                &files,
+                || true,
+                move |prompt| {
+                    prompts.borrow_mut().push(prompt);
+                    futures::future::ready(true)
+                },
+                move |file: DownloadBytes| {
+                    record.borrow_mut().push(file.name.clone());
+                    futures::future::ready(if file.name == "-b.txt" {
+                        Err(AppFailure::Refused("Declined by the user.".into()))
+                    } else {
+                        Ok(())
+                    })
+                },
+            )
+            .await;
+            assert_eq!(
+                cancelled,
+                Err(AppFailure::Refused("Declined by the user.".into()))
+            );
+            assert_eq!(*asked.borrow(), ["Save a.txt, -b.txt, c.txt from weather?"]);
+            assert_eq!(*saved.borrow(), ["a.txt", "-b.txt"]);
+
+            // Declined: nothing saved.
+            saved.borrow_mut().clear();
+            let record = saved.clone();
+            let declined = download_files(
+                &app.requests,
+                "weather",
+                &files,
+                || true,
+                |_| futures::future::ready(false),
+                move |file: DownloadBytes| {
+                    record.borrow_mut().push(file.name);
+                    futures::future::ready(Ok(()))
+                },
+            )
+            .await;
+            assert_eq!(
+                declined,
+                Err(AppFailure::Refused("Declined by the user.".into()))
+            );
+            assert!(saved.borrow().is_empty());
+
+            // The document went away after the answer: nothing saved.
+            let checks = Rc::new(Cell::new(0));
+            let (counted, record) = (checks.clone(), saved.clone());
+            let gone = download_files(
+                &app.requests,
+                "weather",
+                &files,
+                move || {
+                    counted.set(counted.get() + 1);
+                    counted.get() <= 2
+                },
+                |_| futures::future::ready(true),
+                move |file: DownloadBytes| {
+                    record.borrow_mut().push(file.name);
+                    futures::future::ready(Ok(()))
+                },
+            )
+            .await;
+            assert_eq!(
+                gone,
+                Err(AppFailure::Refused("The app document is closed.".into()))
+            );
+            assert!(saved.borrow().is_empty());
+
+            // A file over 25 MiB is refused before it is saved.
+            let big = vec![embedded(
+                "big.bin",
+                &vec![0; t3_client::thread_views::embedded_content::MAX_DOWNLOAD_BYTES + 1],
+            )];
+            let record = saved.clone();
+            let large = download_files(
+                &app.requests,
+                "weather",
+                &big,
+                || true,
+                |_| futures::future::ready(true),
+                move |file: DownloadBytes| {
+                    record.borrow_mut().push(file.name);
+                    futures::future::ready(Ok(()))
+                },
+            )
+            .await;
+            assert_eq!(
+                large,
+                Err(AppFailure::Refused("big.bin is too large to save.".into()))
+            );
+            assert!(saved.borrow().is_empty());
+            done.set(true);
+        });
+        text(move || {
+            if done.get() {
+                "Downloads finished"
+            } else {
+                "Downloading"
+            }
+        })
+    }
+
+    #[test]
+    fn an_app_download_is_asked_once_and_saved_file_by_file() {
+        let mut app = start::<DownloadOrder>();
+        app.wait_for("text:Downloads finished")
+            .expect("download assertions passed");
     }
 }

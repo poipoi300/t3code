@@ -1,4 +1,5 @@
 //! Pure MCP Apps bridge. Host effects are completed explicitly and cannot outlive disposal.
+pub mod downloads;
 mod requests;
 pub use requests::McpAppRequests;
 
