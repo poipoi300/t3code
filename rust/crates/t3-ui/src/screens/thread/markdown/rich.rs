@@ -112,6 +112,70 @@ pub fn markdown_image_copy(alt: &str, src: &str, title: Option<&str>) -> String 
     format!("![{alt}]({destination}{suffix})")
 }
 
+/// The media menu of a chat image (`actionsSource`): what it names and, for a file inside the
+/// workspace, the thread whose file viewer opens it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MarkdownMediaActions {
+    pub actions: t3_client::preview::media_actions::AssetMediaActions,
+    /// The host whose files the media is read from; `None` for a web URL.
+    pub host_environment: Option<t3_client::types::EnvironmentId>,
+    pub thread: Option<t3_client::types::ThreadKey>,
+}
+
+impl MarkdownMediaActions {
+    /// A web image or video in markdown: its menu copies the URL when it is `http(s)`.
+    pub fn url(
+        kind: t3_client::preview::media_actions::MediaKind,
+        name: &str,
+        src: Option<String>,
+        uri: &str,
+    ) -> Self {
+        let reference = t3_client::preview::media_actions::MediaReference::url(uri);
+        Self {
+            actions: t3_client::preview::media_actions::AssetMediaActions {
+                source: t3_client::preview::media_actions::MediaSource {
+                    kind,
+                    name: name.to_owned(),
+                    src,
+                    reference,
+                    can_open_file: false,
+                },
+                open_file: None,
+            },
+            host_environment: None,
+            thread: None,
+        }
+    }
+
+    /// Wraps `child` in the media menu.
+    pub fn wrap(self, child: impl IntoElement) -> AnyElement {
+        let open: Option<Rc<dyn Fn()>> = self
+            .actions
+            .open_file
+            .clone()
+            .zip(self.thread.clone())
+            .zip(use_context::<crate::screens::panel::PanelHost>())
+            .map(|((path, thread), panel)| {
+                Rc::new(move || {
+                    panel.apply(
+                        &thread,
+                        crate::screens::panel::Action::OpenFile {
+                            path: path.clone(),
+                            line: None,
+                        },
+                    );
+                }) as Rc<dyn Fn()>
+            });
+        crate::screens::preview::media::media_actions(
+            self.actions.source,
+            crate::screens::preview::media::media_host(self.host_environment.as_ref()),
+            open,
+            child,
+        )
+        .into_element()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct MarkdownMediaProps {
     pub src: Option<String>,
@@ -122,6 +186,8 @@ pub struct MarkdownMediaProps {
     pub original_url: Option<String>,
     pub copy_markdown: Option<String>,
     pub size: Option<AuthoredImageSize>,
+    /// The media menu, when the image has one (`MediaActions`).
+    pub actions: Option<MarkdownMediaActions>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -153,7 +219,7 @@ pub fn chat_markdown_image(
     props: Memo<MarkdownMediaProps>,
     state: MarkdownImageState,
     standalone: bool,
-) -> impl IntoElement {
+) -> AnyElement {
     let authored_size = computed(move || props.with(|p| p.size));
     let source = computed(move || {
         props
@@ -169,7 +235,7 @@ pub fn chat_markdown_image(
     let settled = computed(move || {
         source.get().is_some() && !failed.get() && (!standalone || state.loaded_src.get().is_some())
     });
-    view().app_class(tw("max-w-full")).child(dynamic(move || {
+    let image = view().app_class(tw("max-w-full")).child(dynamic(move || {
         let src = source.get();
         let failed = failed.get();
         let settled = settled.get();
@@ -204,7 +270,13 @@ pub fn chat_markdown_image(
             };
             frame.into_element()
         })
-    }))
+    }));
+    // The menu is built once, around the image's states: what it names does not change with
+    // the image loading, and a menu rebuilt with each state would outlive its own props.
+    match props.with_untracked(|p| p.actions.clone()) {
+        Some(actions) => actions.wrap(image),
+        None => image.into_element(),
+    }
 }
 
 fn media_size(

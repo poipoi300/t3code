@@ -121,16 +121,21 @@ fn ImagesFixture() -> impl IntoElement {
 }
 
 fn fixture(window: (f32, f32)) -> Headless {
+    fixture_with(window, |_| {})
+}
+
+fn fixture_with(window: (f32, f32), configure: impl FnOnce(&mut EngineConfig)) -> Headless {
     let mut sets = t3_ui::registries();
     let mut fixtures = Registry::new();
     fixtures.register::<ImagesFixture>();
     sets.push(fixtures);
-    Headless::start(EngineConfig {
+    let mut config = EngineConfig {
         ui_sets: sets,
         viewport: size(px(window.0), px(window.1)),
         ..EngineConfig::new(Root::of::<ImagesFixture>())
-    })
-    .expect("fixture")
+    };
+    configure(&mut config);
+    Headless::start(config).expect("fixture")
 }
 
 #[test]
@@ -157,4 +162,33 @@ fn without_an_asset_service_images_are_unavailable_not_loading() {
     app.wait_for("Image unavailable · first.png")
         .expect("no asset service: the fallback, never a frame that keeps loading");
     assert_eq!(app.screen().count("label:Loading image"), Ok(0));
+}
+
+/// TimelineWorkEntryRow's images are ChatMarkdownAssetImage, which wraps each in MediaActions
+/// (`assetMediaActionsSource`): the host file's path copies; saving and copying the image are
+/// shown but cannot be chosen until the client has the asset and a binary clipboard.
+#[test]
+fn a_viewed_image_has_the_media_menu_and_copies_its_path() {
+    // A context menu opens with a mouse: a desktop, not the default phone idiom.
+    let mut app = fixture_with(DESKTOP, |config| {
+        config.environment.os = nsh_core::platform::Os::Linux;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    });
+    app.wait_for(r"label:/^\/repo\/first\.png$/")
+        .expect("the image's media menu target");
+    app.right_click(r"label:/^\/repo\/first\.png$/")
+        .expect("open the media menu");
+    app.wait_for("role:menuitem[Copy full path]").expect("menu");
+    for unavailable in ["Save image", "Copy image"] {
+        let pressed = app.press(&format!("role:menuitem[{unavailable}]"));
+        assert!(
+            pressed
+                .as_ref()
+                .is_err_and(|error| error.contains("disabled")),
+            "{unavailable} must not look enabled: {pressed:?}"
+        );
+    }
+    app.press("role:menuitem[Copy full path]")
+        .expect("copy the path");
+    assert_eq!(app.screen().clipboard(), Some("/repo/first.png"));
 }

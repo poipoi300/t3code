@@ -109,19 +109,31 @@ impl FileMediaPlatform for NshMedia {
     }
 }
 
+/// `actions` is the media menu of a workspace video (`MediaVideoPlayer`'s `actionsSource`).
 pub(crate) fn playback_preview(
     asset: PreviewAsset,
     kind: PlaybackKind,
     name: String,
     visible: Memo<bool>,
-) -> impl IntoElement {
+    actions: Option<t3_client::preview::media_actions::MediaSource>,
+) -> AnyElement {
     let platform = media_platform();
     let (cap, too_large) = kind.limit();
-    asset_preview(asset, cap, move |result| match result {
+    let environment = asset.environment.clone();
+    let preview = asset_preview(asset, cap, move |result| match result {
         Ok(bytes) if !bytes.is_empty() => platform.playback(kind, name.clone(), bytes, visible),
         Err(AssetReadError::TooLarge) => asset_failure(t(too_large)).into_element(),
         _ => asset_failure(t(kind.failure())).into_element(),
-    })
+    });
+    match actions {
+        Some(source) => crate::screens::preview::media::media_actions_filling(
+            source,
+            crate::screens::preview::media::media_host(Some(&environment)),
+            preview,
+        )
+        .into_element(),
+        None => preview.into_element(),
+    }
 }
 
 fn media_platform() -> Rc<dyn FileMediaPlatform> {

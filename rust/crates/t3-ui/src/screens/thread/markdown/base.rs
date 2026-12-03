@@ -129,9 +129,13 @@ pub fn chat_markdown_with_root_classes(
             )
             .into_element()
         })
-        .render_image(move |image: &Image| match &images {
-            Some(renderer) => (renderer.0)(image),
-            None => markdown_image(image),
+        // TextView renders images while tracking, as it does custom nodes: a label or theme read
+        // must not rebuild the image and dispose its media menu's props.
+        .render_image(move |image: &Image| {
+            untracked(|| match &images {
+                Some(renderer) => (renderer.0)(image),
+                None => markdown_image(image),
+            })
         })
         .selectable(true)
         .on_image_press(move |image: &Image| {
@@ -201,11 +205,31 @@ fn markdown_image(image: &Image) -> AnyElement {
             .get(..scheme.len())
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
     });
-    markdown_image_at(image, direct.then(|| image.src.clone()))
+    let src = direct.then(|| image.src.clone());
+    // ChatMarkdown's `actionsSource`: the authored source, copied only when it is a web URL.
+    let actions = super::rich::MarkdownMediaActions::url(
+        t3_client::preview::media_actions::MediaKind::Image,
+        if image.alt.is_empty() {
+            "image"
+        } else {
+            &image.alt
+        },
+        src.clone(),
+        &image.src,
+    );
+    markdown_image_with(image, src, Some(actions))
 }
 
 /// ChatMarkdownImage for `image` loading from `src`, or its unavailable fallback without one.
 pub(crate) fn markdown_image_at(image: &Image, src: Option<String>) -> AnyElement {
+    markdown_image_with(image, src, None)
+}
+
+fn markdown_image_with(
+    image: &Image,
+    src: Option<String>,
+    actions: Option<super::rich::MarkdownMediaActions>,
+) -> AnyElement {
     use super::rich::{
         MarkdownImageState, MarkdownMediaProps, MediaKind, authored_image_size_style,
         chat_markdown_image, chat_markdown_image_fallback, markdown_image_copy,
@@ -226,13 +250,20 @@ pub(crate) fn markdown_image_at(image: &Image, src: Option<String>) -> AnyElemen
         )),
         size: authored_image_size_style(width.as_deref(), height.as_deref(), 30.0),
         source_failed: !found,
+        actions,
         ..Default::default()
     };
+    let actions = props.actions.clone();
     let props = computed(move || props.clone());
     if found {
-        chat_markdown_image(props, MarkdownImageState::default(), false).into_element()
+        chat_markdown_image(props, MarkdownImageState::default(), false)
     } else {
-        chat_markdown_image_fallback(props, MediaKind::Image).into_element()
+        // ChatMarkdownImageFallback keeps the media menu of the source it could not show.
+        let fallback = chat_markdown_image_fallback(props, MediaKind::Image);
+        match actions {
+            Some(actions) => actions.wrap(fallback),
+            None => fallback.into_element(),
+        }
     }
 }
 

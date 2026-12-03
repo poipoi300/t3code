@@ -352,19 +352,34 @@ fn MarkdownRootFixture(props: RootProps) -> impl IntoElement {
 }
 
 fn root(math: bool, source: &'static str) -> Headless {
+    root_with(math, source, |_| {})
+}
+
+fn root_with(
+    math: bool,
+    source: &'static str,
+    configure: impl FnOnce(&mut EngineConfig),
+) -> Headless {
     let mut sets = t3_ui::registries();
     let mut fixtures = Registry::new();
     fixtures.register::<MarkdownRootFixture>();
     sets.push(fixtures);
-    Headless::start(EngineConfig {
+    let mut config = EngineConfig {
         ui_sets: sets,
         viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
         ..EngineConfig::new(Root::new::<MarkdownRootFixture>(move || RootProps {
             math,
             source: source.to_owned(),
         }))
-    })
-    .expect("markdown root")
+    };
+    configure(&mut config);
+    Headless::start(config).expect("markdown root")
+}
+
+/// A context menu opens with a mouse: a desktop, not the default phone idiom.
+fn desktop(config: &mut EngineConfig) {
+    config.environment.os = nsh_core::platform::Os::Linux;
+    config.environment.idiom = nsh_core::platform::Idiom::Desktop;
 }
 
 /// Math renders through MarkdownMath only with `mathRenderingEnabled`; off (the default), `$x^2$`
@@ -402,4 +417,36 @@ fn default_markdown_requests_the_authored_remote_image() {
         .expect("fail the exact authored URL");
     app.wait_for("Image unavailable · authored logo")
         .expect("default renderer received its direct image error");
+}
+
+/// ChatMarkdown's `img` passes MediaActions an `actionsSource` whose reference is the authored
+/// URL when it is a web URL (`mediaUrlReference`).
+#[test]
+fn a_markdown_web_image_has_the_media_menu_and_copies_its_url() {
+    let mut app = root_with(false, "![logo](https://example.com/logo.png)", desktop);
+    // Headless runs load no image: a failed load shows the fallback, which keeps the menu.
+    app.fail_images("https://example.com/*")
+        .expect("fail the load");
+    app.wait_for("label:https://example.com/logo.png")
+        .expect("the image's media menu target");
+    app.right_click("label:https://example.com/logo.png")
+        .expect("open the media menu");
+    app.press("role:menuitem[Copy URL]").expect("copy the URL");
+    assert_eq!(
+        app.screen().clipboard(),
+        Some("https://example.com/logo.png")
+    );
+    // A data URL is drawn but is not a reference: nothing to copy.
+    let mut data = root_with(
+        false,
+        "![dot](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==)",
+        desktop,
+    );
+    data.fail_images("data:*").expect("fail the load");
+    data.wait_for(r"text:/^Image unavailable · dot/")
+        .expect("the fallback, named by its alt text");
+    data.right_click(r"text:/^Image unavailable · dot/")
+        .expect("open the media menu");
+    data.wait_for("role:menuitem[Save image]").expect("menu");
+    assert_eq!(data.screen().count("role:menuitem[Copy URL]"), Ok(0));
 }

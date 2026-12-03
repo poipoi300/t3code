@@ -24,10 +24,10 @@ fn MediaFixture(props: FixtureProps) -> impl IntoElement {
         kind: MediaKind::Image,
         name: "shot.png".into(),
         src: Some("data:image/png;base64,AA==".into()),
-        reference: Some(MediaReference::File {
-            path: "C:/repo/shots/shot.png".into(),
-            relative_path: Some("shots/shot.png".into()),
-        }),
+        reference: Some(MediaReference::file(
+            "C:/repo/shots/shot.png",
+            Some("c:\\repo"),
+        )),
         can_open_file: true,
     };
     let content = view()
@@ -35,7 +35,6 @@ fn MediaFixture(props: FixtureProps) -> impl IntoElement {
             source,
             MediaHost {
                 can_read: props.can_read,
-                ..Default::default()
             },
             Some(Rc::new(move || opened.set(true))),
             text("Screenshot"),

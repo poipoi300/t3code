@@ -20,10 +20,11 @@ use t3_contracts::base_schemas::ThreadId;
 use crate::runtime::services::assets::{AssetUrlBinding, host_asset_urls};
 use crate::runtime::{Shared, rt};
 use crate::screens::thread::markdown::rich::{
-    AuthoredImageSize, MarkdownImageState, MarkdownMediaProps, asset_media_props,
-    authored_image_size_style, chat_markdown_image,
+    AuthoredImageSize, MarkdownImageState, MarkdownMediaActions, MarkdownMediaProps,
+    asset_media_props, authored_image_size_style, chat_markdown_image,
 };
 use crate::theme::tw;
+use t3_client::preview::media_actions::{MediaKind, asset_media_actions_source};
 
 /// The client row's data: `{ kind: "viewed-images", paths }`.
 #[derive(Clone, Debug, PartialEq)]
@@ -99,6 +100,7 @@ pub fn viewed_images_timeline_row(
         })
     });
     let workspace_root = context.workspace_root;
+    let thread = context.thread.clone();
     let images = computed(move || {
         let root = workspace_root.get();
         paths.get().map(|row| {
@@ -118,7 +120,12 @@ pub fn viewed_images_timeline_row(
     dynamic(move || {
         let images = images.get()?;
         let environment = environment.clone();
+        let thread = ThreadKey {
+            environment: environment.clone(),
+            thread: t3_client::types::ThreadId(thread.0.clone()),
+        };
         let assets = assets.clone();
+        let root = workspace_root.get();
         Some(untracked(move || {
             let mut gallery = view()
                 .app_class(tw("flex flex-wrap items-start gap-2 px-0.5"))
@@ -129,6 +136,10 @@ pub fn viewed_images_timeline_row(
                     image.clone(),
                     10.0,
                     assets.clone(),
+                    MediaContext {
+                        thread: thread.clone(),
+                        workspace_root: root.clone(),
+                    },
                 ));
             }
             gallery.into_element()
@@ -157,6 +168,13 @@ fn asset_image_size(state: &AssetUrlState, max_height_rem: f32) -> Option<Author
     }
 }
 
+/// What an asset image's media menu needs from its row: the thread whose file viewer opens a
+/// workspace file, and the workspace a path is relative to.
+struct MediaContext {
+    thread: ThreadKey,
+    workspace_root: Option<String>,
+}
+
 /// Port of ChatMarkdownMedia.tsx ChatMarkdownAssetImage for an image (`kind` "image",
 /// `standalone`). Without a host client there is no asset service, so the image is the
 /// unavailable fallback rather than a loading frame that never resolves.
@@ -165,6 +183,7 @@ fn chat_markdown_asset_image(
     image: Rc<ViewedImageAsset>,
     max_height_rem: f32,
     assets: Option<AssetUrlBinding>,
+    media: MediaContext,
 ) -> impl IntoElement {
     let state = signal(if assets.is_some() {
         AssetUrlState::Loading
@@ -182,9 +201,10 @@ fn chat_markdown_asset_image(
             }
         });
     }
+    let host = environment_for_actions(&image.resource, &media.thread.environment);
     let props = computed(move || {
         state.with(|state| {
-            asset_media_props(
+            let mut props = asset_media_props(
                 state,
                 None,
                 &image.src_fragment,
@@ -193,10 +213,42 @@ fn chat_markdown_asset_image(
                     size: asset_image_size(state, max_height_rem),
                     ..Default::default()
                 },
-            )
+            );
+            // `assetMediaActionsSource` with `kind` "image" and the alt text as its name.
+            let name = if image.alt.is_empty() {
+                "image"
+            } else {
+                &image.alt
+            };
+            props.actions = Some(MarkdownMediaActions {
+                actions: asset_media_actions_source(
+                    &image.resource,
+                    MediaKind::Image,
+                    name,
+                    props.src.clone(),
+                    media.workspace_root.as_deref(),
+                    None,
+                ),
+                host_environment: host.clone(),
+                thread: Some(media.thread.clone()),
+            });
+            props
         })
     });
     chat_markdown_image(props, MarkdownImageState::default(), true)
+}
+
+/// `useMediaActions`' `hostEnvironmentId`: media read from the host's files needs its grant.
+fn environment_for_actions(
+    resource: &t3_contracts::assets::AssetResource,
+    environment: &EnvironmentId,
+) -> Option<EnvironmentId> {
+    use t3_contracts::assets::AssetResource;
+    matches!(
+        resource,
+        AssetResource::WorkspaceFile { .. } | AssetResource::MediaFile { .. }
+    )
+    .then(|| environment.clone())
 }
 
 #[cfg(test)]

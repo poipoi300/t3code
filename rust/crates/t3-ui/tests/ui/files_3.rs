@@ -17,7 +17,8 @@ use crate::files_2::{
 };
 use crate::support::{DESKTOP, PHONE};
 use nsh_core::prelude::*;
-use nsh_engine::Root;
+use nsh_engine::{EngineConfig, Root};
+use nsh_testing::Headless;
 use t3_client::{
     platform::{Credentials, HttpRequest, Platform, PlatformError},
     workspace::project_files::{assets::AssetReadError, read::FileReadView, tree::Problem},
@@ -986,4 +987,32 @@ fn a_database_of_nested_views_previews_at_once() {
         app.wait_for("text:1–1 of 1").expect("the table's row");
         assert!(!app.screen().shows("damaged"));
     }
+}
+
+/// FilePreviewPanel wraps a workspace image in MediaActions: its paths copy, relative to the
+/// workspace; saving and copying the image are shown but cannot be chosen yet.
+#[test]
+fn a_workspace_image_has_the_media_menu() {
+    // A context menu opens with a mouse: a desktop, not the default phone idiom.
+    let mut config = EngineConfig {
+        ui_sets: t3_ui::registries(),
+        viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
+        ..EngineConfig::new(Root::of::<ImageCase>())
+    };
+    config.environment.os = nsh_core::platform::Os::Linux;
+    config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    let mut app = Headless::start(config).expect("file surface starts");
+    app.wait_for("text:512 × 1").expect("image");
+    app.right_click(r"label:/^\/repo\/photo\.png$/")
+        .expect("open the media menu");
+    app.press("role:menuitem[Copy relative path]")
+        .expect("copy the relative path");
+    assert_eq!(app.screen().clipboard(), Some("photo.png"));
+    app.right_click(r"label:/^\/repo\/photo\.png$/")
+        .expect("reopen the media menu");
+    let save = app.press("role:menuitem[Save image]");
+    assert!(
+        save.as_ref().is_err_and(|error| error.contains("disabled")),
+        "{save:?}"
+    );
 }

@@ -620,10 +620,19 @@ fn file_surface(props: SurfaceProps) -> impl IntoElement {
                     resource,
                     revision,
                 };
+                // FilePreviewPanel's `actionsSource`: the file's path, relative to the workspace.
+                let actions = |kind| t3_client::preview::media_actions::MediaSource {
+                    kind,
+                    name: path.clone(),
+                    src: None,
+                    reference: Some(t3_client::preview::media_actions::MediaReference::file(&absolute, Some(&cwd))),
+                    can_open_file: false,
+                };
                 if kinds.image {
                     let resource = preview::workspace_asset_resource(AssetKind::WorkspaceFile, &thread_id, false, &cwd, &absolute);
                     let asset = asset(resource, mutation.get());
-                    return Some(untracked(|| file_formats::image_preview(asset, path).into_element()));
+                    let actions = actions(t3_client::preview::media_actions::MediaKind::Image);
+                    return Some(untracked(|| file_formats::image_preview(asset, path, Some(actions))));
                 }
                 let notebook = preview::office_preview_kind(&path) == Some("ipynb");
                 let playback = if kinds.video {
@@ -636,7 +645,9 @@ fn file_surface(props: SurfaceProps) -> impl IntoElement {
                 if let Some(kind) = playback {
                     let resource = preview::workspace_asset_resource(AssetKind::MediaFile, &thread_id, false, &cwd, &absolute);
                     let asset = asset(resource, mutation.get());
-                    return Some(untracked(|| file_formats::playback_preview(asset, kind, path, visible).into_element()));
+                    let actions = (kind == file_formats::PlaybackKind::Video)
+                        .then(|| actions(t3_client::preview::media_actions::MediaKind::Video));
+                    return Some(untracked(|| file_formats::playback_preview(asset, kind, path, visible, actions)));
                 }
                 let name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
                 if kinds.pdf {
@@ -979,9 +990,7 @@ fn attachment_file_preview(
         revision: None,
     };
     let body = match attachment_preview(&name, &mime_type) {
-        Some(AttachmentPreview::Raster) => {
-            file_formats::image_preview(asset, name.clone()).into_element()
-        }
+        Some(AttachmentPreview::Raster) => file_formats::image_preview(asset, name.clone(), None),
         Some(AttachmentPreview::Notebook) => {
             file_formats::notebook_asset_preview(asset).into_element()
         }
@@ -1015,7 +1024,7 @@ fn attachment_file_preview(
             } else {
                 PlaybackKind::Video
             };
-            file_formats::playback_preview(asset, kind, name.clone(), visible).into_element()
+            file_formats::playback_preview(asset, kind, name.clone(), visible, None)
         }
         None => file_formats::no_preview(t("Open it in an app that supports this format."))
             .into_element(),

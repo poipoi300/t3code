@@ -83,8 +83,15 @@ fn static_png(bytes: &[u8]) -> bool {
     false
 }
 
-pub(crate) fn image_preview(asset: PreviewAsset, name: String) -> impl IntoElement {
-    asset_preview(asset, IMAGE_MAX_BYTES, move |result| match result {
+/// `actions` is the media menu of a workspace image (`FilePreviewPanel`'s `actionsSource`); it
+/// covers the image and its failure message alike.
+pub(crate) fn image_preview(
+    asset: PreviewAsset,
+    name: String,
+    actions: Option<t3_client::preview::media_actions::MediaSource>,
+) -> AnyElement {
+    let environment = asset.environment.clone();
+    let preview = asset_preview(asset, IMAGE_MAX_BYTES, move |result| match result {
         Err(AssetReadError::TooLarge) => {
             asset_failure(t("Preview limited to files under 12 MB.")).into_element()
         }
@@ -98,7 +105,16 @@ pub(crate) fn image_preview(asset: PreviewAsset, name: String) -> impl IntoEleme
             }
             None => asset_failure(t("Unable to load image.")).into_element(),
         },
-    })
+    });
+    match actions {
+        Some(source) => crate::screens::preview::media::media_actions_filling(
+            source,
+            crate::screens::preview::media::media_host(Some(&environment)),
+            preview,
+        )
+        .into_element(),
+        None => preview.into_element(),
+    }
 }
 
 pub(super) fn preview_image_content(
