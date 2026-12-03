@@ -97,6 +97,13 @@ impl VoiceBinding {
     }
 }
 
+/// The answer a one-shot voice route declares on success.
+enum Declared {
+    NoContent,
+    Models,
+    Status,
+}
+
 /// The environment-side model changes on the Models and Advanced rows.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SpeechModelChange {
@@ -507,12 +514,32 @@ impl<P: Platform + Clone + 'static> VoiceSettingsService<P> {
                 .client(&binding.environment)
                 .and_then(|client| client.voice_http())
                 .ok_or(ClientError::SessionChanged)?;
+            // `EnvironmentVoiceHttpApi`'s declared success for each route.
+            let (success, answer) = match &operation {
+                VoiceOperation::SetCloudKey { .. } => (204, Declared::NoContent),
+                VoiceOperation::Acceleration(_) | VoiceOperation::UnloadTimeout(_) => {
+                    (200, Declared::Status)
+                }
+                _ => (200, Declared::Models),
+            };
             let plan = operation.request(false)?;
             let still_bound = || binding.action.check(&runtime, Some(&())).is_ok();
-            http.post_once::<serde_json::Value>(&plan.path, plan.body, plan.timeout_ms, still_bound)
-                .await
-                .map(drop)
-                .map_err(write_error)
+            let (path, body, timeout) = (&plan.path, plan.body, plan.timeout_ms);
+            match answer {
+                Declared::NoContent => http
+                    .post_once::<()>(path, body, timeout, success, still_bound)
+                    .await
+                    .map(drop),
+                Declared::Models => http
+                    .post_once::<EnvironmentSpeechModels>(path, body, timeout, success, still_bound)
+                    .await
+                    .map(drop),
+                Declared::Status => http
+                    .post_once::<EnvironmentSpeechStatus>(path, body, timeout, success, still_bound)
+                    .await
+                    .map(drop),
+            }
+            .map_err(write_error)
         }
         .boxed_local()
     }
@@ -648,9 +675,10 @@ impl<P: Platform + Clone + 'static> VoiceSettingsService<P> {
             let mut stop = stop;
             // Cancelled while the host opens it (or the test went away): the open is dropped,
             // so the device is never opened for a test nobody watches.
-            let mut capture = match select(platform.open_microphone(device_id), &mut stop).await {
-                Either::Left((opened, _)) => opened.map_err(open_error)?,
-                Either::Right(_) => {
+            // `stop` is polled first: a stop that came with the device or a chunk wins.
+            let mut capture = match select(&mut stop, platform.open_microphone(device_id)).await {
+                Either::Right((opened, _)) => opened.map_err(open_error)?,
+                Either::Left(_) => {
                     return Ok(MicrophoneTestResult {
                         recording: None,
                         error: None,
@@ -665,9 +693,9 @@ impl<P: Platform + Clone + 'static> VoiceSettingsService<P> {
             };
             let mut ended = None;
             loop {
-                let next = match select(capture.next_chunk(), &mut stop).await {
-                    Either::Left((next, _)) => next,
-                    Either::Right(_) => break,
+                let next = match select(&mut stop, capture.next_chunk()).await {
+                    Either::Right((next, _)) => next,
+                    Either::Left(_) => break,
                 };
                 match next {
                     Ok(Some(chunk)) => {

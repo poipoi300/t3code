@@ -2585,14 +2585,6 @@ pub fn read_mobile_document(path: &str, bytes: &[u8]) -> Result<Vec<ImportedReco
                 StorageArea::Ordinary,
             )])
         }
-        "voice-audio-grant-id" => Ok(vec![imported(
-            "voice-grant",
-            None,
-            "mobile",
-            1,
-            raw,
-            StorageArea::Ordinary,
-        )]),
         _ if path.starts_with("incoming-shares/") => {
             if raw["schemaVersion"] != 1
                 || !has_strings(&raw, &["id", "createdAt", "text"])

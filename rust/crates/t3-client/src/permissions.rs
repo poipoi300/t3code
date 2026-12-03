@@ -594,12 +594,15 @@ impl EnvironmentHttpClient {
 
     /// A non-idempotent JSON POST sent at most once: unlike [`Self::execute`] it never renews
     /// and resends. `still_bound` is checked right before sending; once the request may have
-    /// left, every failure is `DeliveryUnknown`.
+    /// left, every failure is `DeliveryUnknown`. Only the route's declared `success` status
+    /// with its declared answer counts as done: `204` (`HttpApiSchema.NoContent`) answers JSON
+    /// `null`, and any other success, like a client generated from the schema, is not done.
     pub(crate) async fn post_once<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
         body: Vec<u8>,
         timeout_ms: u64,
+        success: u16,
         still_bound: impl Fn() -> bool,
     ) -> Result<crate::authorization::Sensitive<T>, OneShotError> {
         use crate::authorization::{
@@ -654,9 +657,8 @@ impl EnvironmentHttpClient {
         let response = send_http(self.platform.as_ref(), post, timeout_ms)
             .await
             .map_err(|_| OneShotError::DeliveryUnknown)?;
-        if (200..300).contains(&response.status) {
-            // `HttpApiSchema.NoContent` routes answer 204 without a body: JSON `null`.
-            let body: &[u8] = if response.status == 204 {
+        if response.status == success {
+            let body: &[u8] = if success == 204 {
                 b"null"
             } else {
                 &response.body
@@ -664,6 +666,10 @@ impl EnvironmentHttpClient {
             return serde_json::from_slice::<T>(body)
                 .map(Sensitive)
                 .map_err(|_| OneShotError::DeliveryUnknown);
+        }
+        // An undeclared success may still have been applied.
+        if (200..300).contains(&response.status) {
+            return Err(OneShotError::DeliveryUnknown);
         }
         let message = serde_json::from_slice::<serde_json::Value>(&response.body)
             .ok()
@@ -908,21 +914,39 @@ mod http_tests {
             let client =
                 EnvironmentHttpClient::new(platform.clone(), prepared(bearer()), None, None, false);
             let unbound = client
-                .post_once::<Value>("/api/voice/models/select", b"{}".to_vec(), 1_000, || false)
+                .post_once::<Value>(
+                    "/api/voice/models/select",
+                    b"{}".to_vec(),
+                    1_000,
+                    200,
+                    || false,
+                )
                 .await;
             assert_eq!(unbound.unwrap_err(), OneShotError::NotSent);
             assert!(platform.requests.borrow().is_empty(), "nothing left");
 
             platform.respond_error(crate::platform::PlatformError::Network("reset".into()));
             let lost = client
-                .post_once::<Value>("/api/voice/models/select", b"{}".to_vec(), 1_000, || true)
+                .post_once::<Value>(
+                    "/api/voice/models/select",
+                    b"{}".to_vec(),
+                    1_000,
+                    200,
+                    || true,
+                )
                 .await;
             assert_eq!(lost.unwrap_err(), OneShotError::DeliveryUnknown);
             assert_eq!(platform.requests.borrow().len(), 1, "never resent");
 
             platform.respond(403, json!({"message":"Not allowed."}));
             let refused = client
-                .post_once::<Value>("/api/voice/models/select", b"{}".to_vec(), 1_000, || true)
+                .post_once::<Value>(
+                    "/api/voice/models/select",
+                    b"{}".to_vec(),
+                    1_000,
+                    200,
+                    || true,
+                )
                 .await;
             assert_eq!(
                 refused.unwrap_err(),
@@ -933,7 +957,13 @@ mod http_tests {
             );
             platform.respond(200, json!({"ok":true}));
             let saved = client
-                .post_once::<Value>("/api/voice/models/select", b"{}".to_vec(), 1_000, || true)
+                .post_once::<Value>(
+                    "/api/voice/models/select",
+                    b"{}".to_vec(),
+                    1_000,
+                    200,
+                    || true,
+                )
                 .await
                 .unwrap();
             assert_eq!(saved.into_inner(), json!({"ok":true}));
@@ -959,18 +989,29 @@ mod http_tests {
             };
             let _ = platform.pending().send(empty(204));
             let saved = client
-                .post_once::<Value>("/api/voice/cloud/openai/key", b"{}".to_vec(), 1_000, || {
-                    true
-                })
+                .post_once::<Value>(
+                    "/api/voice/cloud/openai/key",
+                    b"{}".to_vec(),
+                    1_000,
+                    204,
+                    || true,
+                )
                 .await
                 .map(Sensitive::into_inner);
             assert_eq!(saved, Ok(Value::Null));
-            // Any other success must carry its JSON answer.
-            let _ = platform.pending().send(empty(200));
+            // Only the declared status saves: a `200`, even with a JSON `null`, does not.
+            let _ = platform.pending().send(crate::platform::HttpResponse {
+                body: b"null".to_vec(),
+                ..empty(200)
+            });
             let unknown = client
-                .post_once::<Value>("/api/voice/cloud/openai/key", b"{}".to_vec(), 1_000, || {
-                    true
-                })
+                .post_once::<Value>(
+                    "/api/voice/cloud/openai/key",
+                    b"{}".to_vec(),
+                    1_000,
+                    204,
+                    || true,
+                )
                 .await;
             assert_eq!(unknown.unwrap_err(), OneShotError::DeliveryUnknown);
             assert_eq!(platform.requests.borrow().len(), 2, "each sent once");

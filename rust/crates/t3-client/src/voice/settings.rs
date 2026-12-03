@@ -1013,6 +1013,21 @@ mod tests {
             Some("bun js")
         );
         assert_eq!(validate_dictionary_alias(&existing, "Bun", "BUNN"), None);
+        let aliases = |count: usize| {
+            vec![SpeechCustomWord {
+                term: "Bun".into(),
+                aliases: (0..count).map(|i| format!("a{i}")).collect(),
+            }]
+        };
+        assert_eq!(
+            validate_dictionary_alias(&aliases(MAX_CUSTOM_WORD_ALIASES - 1), "Bun", "last")
+                .as_deref(),
+            Some("last")
+        );
+        assert_eq!(
+            validate_dictionary_alias(&aliases(MAX_CUSTOM_WORD_ALIASES), "Bun", "extra"),
+            None
+        );
     }
 
     #[test]

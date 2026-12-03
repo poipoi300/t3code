@@ -65,6 +65,9 @@ struct FakeAudio {
     /// Playback lasts until stopped, instead of ending at once.
     hold_playback: bool,
     playback_end: Option<oneshot::Sender<()>>,
+    /// Each playback lasts, even past `StopAudio`, until the test ends it.
+    manual_playback_end: bool,
+    playback_ends: Vec<Option<oneshot::Sender<()>>>,
 }
 struct FakeMicrophoneCapture {
     owner: Weak<FakeInner>,
@@ -134,6 +137,8 @@ struct FakeInner {
     fail_removal_in: RefCell<Option<String>>,
     /// The record whose next read fails.
     fail_read: RefCell<Option<String>>,
+    /// Reads and listings of the secure store.
+    secure_reads: Cell<usize>,
     http: RefCell<VecDeque<Result<HttpResponse, PlatformError>>>,
     http_requests: RefCell<Vec<HttpRequest>>,
     sockets: RefCell<VecDeque<ScriptedSocket>>,
@@ -163,6 +168,11 @@ impl FakePlatform {
     /// Fail the next read of the record `record` (in any namespace).
     pub fn fail_next_read(&self, record: &str) {
         self.inner.fail_read.replace(Some(record.into()));
+    }
+
+    /// How many times the secure store was read or listed.
+    pub fn secure_reads(&self) -> usize {
+        self.inner.secure_reads.get()
     }
 
     /// Every route policy the client published, in order.
@@ -293,6 +303,30 @@ impl FakePlatform {
     pub fn hold_audio_playback(&self) {
         self.inner.audio.borrow_mut().hold_playback = true;
     }
+    /// Each playback lasts until [`Self::end_playback`] ends it, even after `StopAudio`, as a
+    /// host that answers the stop before the clip's own end would.
+    pub fn end_playbacks_manually(&self) {
+        self.inner.audio.borrow_mut().manual_playback_end = true;
+    }
+    /// Ends the `index`th playback since playbacks became manual.
+    pub fn end_playback(&self, index: usize) {
+        let end = self
+            .inner
+            .audio
+            .borrow_mut()
+            .playback_ends
+            .get_mut(index)
+            .and_then(Option::take);
+        if let Some(end) = end {
+            let _ = end.send(());
+        }
+    }
+    /// Fails the `index`th playback since playbacks became manual.
+    pub fn fail_playback(&self, index: usize) {
+        if let Some(end) = self.inner.audio.borrow_mut().playback_ends.get_mut(index) {
+            end.take();
+        }
+    }
     pub fn fail_audio_playback(&self) {
         self.inner.audio.borrow_mut().play_fails = true;
     }
@@ -376,6 +410,11 @@ impl Storage for FakePlatform {
     }
     fn get(&self, area: StorageArea, key: StorageKey) -> HostFuture<'_, Option<Vec<u8>>> {
         async move {
+            if area == StorageArea::Secure {
+                self.inner
+                    .secure_reads
+                    .set(self.inner.secure_reads.get() + 1);
+            }
             let failing = self.inner.fail_read.borrow().as_deref() == Some(key.record.as_str());
             if failing {
                 self.inner.fail_read.replace(None);
@@ -402,6 +441,11 @@ impl Storage for FakePlatform {
     }
     fn list(&self, area: StorageArea, namespace: String) -> HostFuture<'_, Vec<StorageKey>> {
         async move {
+            if area == StorageArea::Secure {
+                self.inner
+                    .secure_reads
+                    .set(self.inner.secure_reads.get() + 1);
+            }
             Ok(self
                 .values(area)
                 .borrow()
@@ -566,14 +610,23 @@ impl Platform for FakePlatform {
                             return Err(PlatformError::InvalidData("audio playback failed".into()));
                         }
                         audio.played.push(data);
-                        audio.hold_playback.then(|| {
+                        if audio.manual_playback_end {
                             let (end, ended) = oneshot::channel();
-                            audio.playback_end = Some(end);
-                            ended
-                        })
+                            audio.playback_ends.push(Some(end));
+                            Some(ended)
+                        } else {
+                            audio.hold_playback.then(|| {
+                                let (end, ended) = oneshot::channel();
+                                audio.playback_end = Some(end);
+                                ended
+                            })
+                        }
                     };
-                    if let Some(ended) = ended {
-                        let _ = ended.await;
+                    if let Some(ended) = ended
+                        && ended.await.is_err()
+                        && self.inner.audio.borrow().manual_playback_end
+                    {
+                        return Err(PlatformError::InvalidData("audio playback failed".into()));
                     }
                     return Ok(HostReply::Unit);
                 }

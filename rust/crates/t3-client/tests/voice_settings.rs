@@ -9,8 +9,10 @@ use std::{cell::RefCell, rc::Rc};
 use t3_client::{
     ClientError, ClientStore,
     composition::{ClientRuntime, Spawner},
-    persistence::{ImportedRecord, read_mobile_document, read_mobile_secure, read_web_storage},
-    platform::{HostMicrophone, MicrophoneError, Storage, StorageWrite},
+    persistence::{
+        ImportedRecord, Record, read_mobile_document, read_mobile_secure, read_web_storage,
+    },
+    platform::{HostMicrophone, MicrophoneError, Storage, StorageArea, StorageKey, StorageWrite},
     testing::environment::{EnvironmentPlatform, FakeEnvironment},
     types::EnvironmentId,
     voice::{
@@ -219,6 +221,29 @@ fn saving_a_key_enables_the_cloud_choice_only_after_the_environment_saved_it() {
         h.posts("/api/voice/cloud/openai/key"),
         vec![json!({"key": SECRET})]
     );
+
+    // `HttpApiSchema.NoContent` is the only declared success: a `200` is not a saved key.
+    h.run(voice.choose_audio_destination(Some(local.clone())))
+        .unwrap();
+    h.server.http_reply(
+        "POST",
+        "/api/voice/cloud/openai/key",
+        Ok((200, json!(null))),
+    );
+    let error = h
+        .run(voice.set_cloud_key(
+            &binding,
+            CloudSpeechProvider::Openai,
+            Some(SettingsSecretValue::Literal(SECRET.into())),
+            Some(cloud),
+        ))
+        .unwrap_err();
+    assert!(matches!(error, ClientError::DeliveryUnknown), "{error:?}");
+    assert_eq!(
+        grant_destination(&voice.consent().audio),
+        Some(serde_json::to_value(&local).unwrap()),
+        "the previous choice still applies"
+    );
 }
 
 #[test]
@@ -338,7 +363,7 @@ fn a_secret_reference_is_saved_as_a_reference_and_removal_sends_null() {
         h.server.http_reply(
             "POST",
             "/api/voice/cloud/openrouter/key",
-            Ok((200, json!({"openai":false,"xai":false,"openrouter":true}))),
+            Ok((204, json!(null))),
         );
     }
     h.run(voice.set_cloud_key(
@@ -374,6 +399,8 @@ fn model_changes_post_once_and_surface_the_environment_message() {
     ]);
     let voice = h.runtime.voice_settings();
     let binding = voice.bind(&Harness::env()).unwrap();
+    let models = json!({"models":[]});
+    let status = json!({"supported":false,"reason":"No GPU"});
     let cases = [
         (
             SpeechModelChange::Download("small".into()),
@@ -412,9 +439,28 @@ fn model_changes_post_once_and_surface_the_environment_message() {
         ),
     ];
     for (change, path, body) in cases {
-        h.server.http_reply("POST", path, Ok((200, json!({}))));
-        h.run(voice.change_model(&binding, change)).unwrap();
-        assert_eq!(h.posts(path), vec![body], "{path}");
+        // Each route declares its answer: the model list, or the speech status.
+        let answer = if path.starts_with("/api/voice/models/") {
+            &models
+        } else {
+            &status
+        };
+        h.server.http_reply("POST", path, Ok((200, answer.clone())));
+        h.run(voice.change_model(&binding, change.clone())).unwrap();
+        assert_eq!(h.posts(path), vec![body.clone()], "{path}");
+        // An answer that is not the declared one may still have been applied, so it is never
+        // reported as done.
+        for wrong in [(204, json!(null)), (200, json!(null))] {
+            h.server.http_reply("POST", path, Ok(wrong));
+            let error = h
+                .run(voice.change_model(&binding, change.clone()))
+                .unwrap_err();
+            assert!(
+                matches!(error, ClientError::DeliveryUnknown),
+                "{path}: {error:?}"
+            );
+        }
+        assert_eq!(h.posts(path).len(), 3, "{path}: each sent once");
     }
     h.server.http_reply(
         "POST",
@@ -425,7 +471,7 @@ fn model_changes_post_once_and_surface_the_environment_message() {
         .run(voice.change_model(&binding, SpeechModelChange::Download("large".into())))
         .unwrap_err();
     assert_eq!(error.to_string(), "Another download is running.");
-    assert_eq!(h.posts("/api/voice/models/download").len(), 2);
+    assert_eq!(h.posts("/api/voice/models/download").len(), 4);
     let empty = h
         .run(voice.change_model(&binding, SpeechModelChange::Link("   ".into())))
         .unwrap_err();
@@ -485,9 +531,8 @@ fn listing_microphones_never_prompts_and_learns_names_only_after_access() {
     assert!(voice.microphones().iter().all(|m| m.device_id.is_empty()));
     assert_eq!(voice.microphone_order(), vec![system_default_microphone()]);
 
-    audio.push_microphone_chunks([Ok(Some(vec![0.25; 1_600]))]);
-    let (stop, stopped) = oneshot::channel();
-    drop(stop);
+    audio.push_microphone_chunks([Ok(Some(vec![0.25; 1_600])), Ok(None)]);
+    let (_stop, stopped) = oneshot::channel::<()>();
     let _ = h.run(voice.record_microphone_test(String::new(), stopped, |_, _| {}));
     assert_eq!(audio.microphone_permission_prompts(), 1);
     assert_eq!(audio.opened_microphones(), vec![String::new()]);
@@ -637,6 +682,64 @@ fn microphone_test_failures_use_the_web_wording() {
     );
 }
 
+/// A stop that arrives together with audio wins: the abandoned test reports no level for it,
+/// so a page that started another test never sees the old one's meter.
+#[test]
+fn a_stop_that_arrives_with_a_chunk_reports_no_level_for_it() {
+    let mut h = Harness::new(OPERATE);
+    let audio = h.server.host_platform().clone();
+    audio.set_microphones(true, microphones());
+    audio.set_microphone_permission(Some(true));
+    let feed = audio.live_microphone();
+    let voice = h.runtime.voice_settings();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let levels = Rc::new(RefCell::new(0));
+    let counted = levels.clone();
+    let test = voice.record_microphone_test(String::new(), stopped, move |_, _| {
+        *counted.borrow_mut() += 1;
+    });
+    h.pool
+        .spawner()
+        .spawn_local(async move {
+            let _ = test.await;
+        })
+        .unwrap();
+    feed.unbounded_send(Ok(Some(vec![0.2; 1_600]))).unwrap();
+    h.pool.run_until_stalled();
+    assert_eq!(*levels.borrow(), 1);
+    feed.unbounded_send(Ok(Some(vec![0.2; 1_600]))).unwrap();
+    drop(stop);
+    h.pool.run_until_stalled();
+    assert_eq!(*levels.borrow(), 1, "no level after the stop");
+}
+
+/// A stop that arrives as the device finishes opening wins: the device is not used.
+#[test]
+fn a_stop_that_arrives_with_the_open_device_never_records() {
+    let mut h = Harness::new(OPERATE);
+    let audio = h.server.host_platform().clone();
+    audio.set_microphones(true, microphones());
+    audio.set_microphone_permission(Some(true));
+    audio.push_microphone_chunks([Ok(Some(vec![0.2; 1_600]))]);
+    let gate = audio.hold_microphone_open();
+    let voice = h.runtime.voice_settings();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let done = Rc::new(RefCell::new(None));
+    let slot = done.clone();
+    let test = voice.record_microphone_test(String::new(), stopped, |_, _| {});
+    h.pool
+        .spawner()
+        .spawn_local(async move { *slot.borrow_mut() = Some(test.await) })
+        .unwrap();
+    h.pool.run_until_stalled();
+    gate.send(()).unwrap();
+    stop.send(()).unwrap();
+    h.pool.run_until_stalled();
+    let result = done.borrow_mut().take().unwrap().unwrap();
+    assert!(result.recording.is_none() && result.error.is_none());
+    assert!(audio.opened_microphones().is_empty(), "never opened");
+}
+
 #[test]
 fn stopping_or_dropping_the_test_releases_the_microphone() {
     let mut h = Harness::new(OPERATE);
@@ -720,35 +823,196 @@ fn refreshing_announces_a_changed_microphone_list_even_when_the_order_stays() {
     );
 }
 
-#[test]
-fn a_failed_consent_read_counts_as_never_chosen_and_later_choices_apply() {
-    let mut h = Harness::unloaded(OPERATE);
-    let audio = h.server.host_platform().clone();
-    let voice = h.runtime.voice_settings();
-    audio.fail_next_read("t3code:voice-audio-grant:v1");
-    // `readLocalStorageValue` falls back to the initial value when a read fails.
-    h.run(voice.load_consent()).unwrap();
-    assert!(voice.consent().hydrated);
-    assert_eq!(voice.consent().audio, AudioChoice::Unset);
-    h.run(voice.choose_audio_destination(Some(environment_destination(Harness::env()))))
-        .unwrap();
-    let destination = voice.destination();
-    assert!(destination.hydrated && destination.prepared);
-    assert_eq!(destination.environment_id, Some(Harness::env()));
-
-    h.run(voice.choose_transcript_cleanup(true)).unwrap();
-    let again = ClientRuntime::new(
+fn fresh_runtime(h: &Harness) -> ClientRuntime<EnvironmentPlatform> {
+    ClientRuntime::new(
         h.server.platform(),
         ClientStore::default(),
         OrchestrationV2CreationSource::Web,
         Rc::new(|_| {}),
+    )
+}
+
+/// A consent record that exists but cannot be read fails safe: the load reports the error,
+/// audio is off rather than never chosen, and the web or mobile app's grants never apply.
+#[test]
+fn an_unreadable_consent_record_fails_safe_and_never_falls_back_to_imports() {
+    let cloud =
+        serde_json::to_value(fixed_cloud_destination(Harness::env(), Fixed::Openai)).unwrap();
+    let mut h = Harness::unloaded(OPERATE);
+    h.import(
+        read_web_storage(
+            "t3code:voice-audio-grant:v1",
+            &serde_json::to_vec(&grant_json("web-cloud", cloud.clone())).unwrap(),
+            false,
+        )
+        .unwrap(),
     );
+    h.import(
+        read_web_storage(
+            "t3code:voice-cleanup-grant:v1",
+            &serde_json::to_vec(&json!("web-clean")).unwrap(),
+            false,
+        )
+        .unwrap(),
+    );
+    h.import(
+        read_mobile_secure(
+            "t3code.voice.audio-grant.v1",
+            &serde_json::to_vec(&grant_json("mobile-cloud", cloud)).unwrap(),
+        )
+        .unwrap(),
+    );
+    h.import(read_mobile_document("voice-audio-grant-id", b"mobile-cloud").unwrap());
+    let voice = h.runtime.voice_settings();
+    h.run(voice.load_consent()).unwrap();
+    h.run(voice.choose_audio_destination(None)).unwrap();
+    h.run(voice.choose_transcript_cleanup(false)).unwrap();
+    let audio = h.server.host_platform().clone();
+
+    let again = fresh_runtime(&h);
+    let reread = again.voice_settings();
+    audio.fail_next_read("t3code:voice-audio-grant:v1");
+    assert!(
+        h.run(reread.load_consent()).is_err(),
+        "the failure is surfaced"
+    );
+    assert!(reread.consent().hydrated);
+    assert_eq!(reread.consent().audio, AudioChoice::Off);
+    assert_eq!(reread.consent().cleanup, None);
+    // A later choice still applies.
+    h.run(reread.choose_audio_destination(Some(environment_destination(Harness::env()))))
+        .unwrap();
+    assert_eq!(
+        grant_destination(&reread.consent().audio),
+        Some(json!({"kind":"environment","environmentId":"env"}))
+    );
+
+    let again = fresh_runtime(&h);
     let reread = again.voice_settings();
     audio.fail_next_read("t3code:voice-cleanup-grant:v1");
-    h.run(reread.load_consent()).unwrap();
+    assert!(
+        h.run(reread.load_consent()).is_err(),
+        "the failure is surfaced"
+    );
     assert!(reread.consent().hydrated);
-    assert_eq!(reread.consent().cleanup, None);
-    assert_eq!(reread.consent().audio, voice.consent().audio);
+    assert_eq!(
+        reread.consent().cleanup,
+        None,
+        "never the imported cleanup grant"
+    );
+    assert_eq!(
+        grant_destination(&reread.consent().audio),
+        Some(json!({"kind":"environment","environmentId":"env"}))
+    );
+}
+
+#[test]
+fn an_unreadable_mobile_marker_fails_safe_without_reading_the_grant() {
+    let cloud =
+        serde_json::to_value(fixed_cloud_destination(Harness::env(), Fixed::Openai)).unwrap();
+    let mut h = Harness::unloaded(OPERATE);
+    h.import(
+        read_mobile_secure(
+            "t3code.voice.audio-grant.v1",
+            &serde_json::to_vec(&grant_json("mobile-cloud", cloud)).unwrap(),
+        )
+        .unwrap(),
+    );
+    h.import(read_mobile_document("voice-audio-grant-id", b"mobile-cloud").unwrap());
+    let platform = h.server.host_platform().clone();
+    // Nothing was chosen here or on the web; the mobile app's marker cannot be read.
+    platform.fail_next_read("mobile");
+    let before = platform.secure_reads();
+    let voice = h.runtime.voice_settings();
+    assert!(h.run(voice.load_consent()).is_err());
+    assert!(voice.consent().hydrated);
+    assert_eq!(voice.consent().audio, AudioChoice::Off);
+    assert_eq!(platform.secure_reads(), before, "the grant is never read");
+}
+
+/// `readLocalStorageValue` decodes an unreadable value to `null`: corrupt local bytes count as
+/// never chosen here too, and since the local record exists, no import applies.
+#[test]
+fn corrupt_local_consent_counts_as_never_chosen_and_ignores_imports() {
+    let cloud =
+        serde_json::to_value(fixed_cloud_destination(Harness::env(), Fixed::Openai)).unwrap();
+    let mut h = Harness::unloaded(OPERATE);
+    h.import(
+        read_web_storage(
+            "t3code:voice-audio-grant:v1",
+            &serde_json::to_vec(&grant_json("web-cloud", cloud)).unwrap(),
+            false,
+        )
+        .unwrap(),
+    );
+    let write = StorageWrite {
+        key: StorageKey::new("voice-consent", None, "t3code:voice-audio-grant:v1"),
+        value: Some(b"{corrupt".to_vec()),
+    };
+    let platform = h.server.host_platform().clone();
+    h.run(platform.write(StorageArea::Ordinary, vec![write]))
+        .unwrap();
+    let voice = h.runtime.voice_settings();
+    h.run(voice.load_consent()).unwrap();
+    assert_eq!(voice.consent().audio, AudioChoice::Unset);
+}
+
+/// `activeChoice` for a choice made on this device: the pending cloud choice applies only with
+/// a `true` save marker, the previous one applies without a marker, and anything else is off.
+#[test]
+fn a_native_pending_choice_applies_only_with_a_true_save_marker() {
+    let cloud =
+        serde_json::to_value(fixed_cloud_destination(Harness::env(), Fixed::Openai)).unwrap();
+    let marker_record = "t3code:voice-audio-grant:v1:saved:native-1";
+    let record = |value: serde_json::Value| {
+        serde_json::to_vec(&Record::new("voice-consent", None, marker_record, 1, value)).unwrap()
+    };
+    for (label, marker, expected) in [
+        ("true", Some(record(json!(true))), Some("native-1")),
+        ("missing", None, Some("local-0")),
+        ("false", Some(record(json!(false))), None),
+        ("string", Some(record(json!("true"))), None),
+        ("corrupt", Some(b"{not json".to_vec()), None),
+        (
+            "wrong version",
+            Some(
+                serde_json::to_vec(&Record::new("voice-consent", None, marker_record, 2, true))
+                    .unwrap(),
+            ),
+            None,
+        ),
+    ] {
+        let mut h = Harness::unloaded(OPERATE);
+        let platform = h.server.host_platform().clone();
+        let choice = Record::new(
+            "voice-consent",
+            None,
+            "t3code:voice-audio-grant:v1",
+            1,
+            json!({
+                "pending": grant_json("native-1", cloud.clone()),
+                "previous": grant_json("local-0", json!({"kind":"environment","environmentId":"env"})),
+            }),
+        );
+        let mut writes = vec![StorageWrite {
+            key: StorageKey::new("voice-consent", None, "t3code:voice-audio-grant:v1"),
+            value: Some(serde_json::to_vec(&choice).unwrap()),
+        }];
+        if let Some(marker) = marker {
+            writes.push(StorageWrite {
+                key: StorageKey::new("voice-consent", None, marker_record),
+                value: Some(marker),
+            });
+        }
+        h.run(platform.write(StorageArea::Ordinary, writes))
+            .unwrap();
+        let voice = h.runtime.voice_settings();
+        h.run(voice.load_consent()).unwrap();
+        match expected {
+            Some(id) => assert_eq!(voice.consent().grant().unwrap().id, id, "{label}"),
+            None => assert_eq!(voice.consent().audio, AudioChoice::Off, "{label}"),
+        }
+    }
 }
 
 #[test]
@@ -861,4 +1125,21 @@ fn consent_imported_from_the_mobile_app_needs_both_of_its_records() {
             assert_eq!(voice.consent().audio, AudioChoice::Unset);
         }
     }
+
+    // A cleared (empty) marker names no grant, so the secure store is never read.
+    let mut h = Harness::unloaded(OPERATE);
+    h.import(
+        read_mobile_secure(
+            "t3code.voice.audio-grant.v1",
+            &serde_json::to_vec(&grant_json("", local)).unwrap(),
+        )
+        .unwrap(),
+    );
+    h.import(read_mobile_document("voice-audio-grant-id", b"").unwrap());
+    let platform = h.server.host_platform().clone();
+    let before = platform.secure_reads();
+    let voice = h.runtime.voice_settings();
+    h.run(voice.load_consent()).unwrap();
+    assert_eq!(voice.consent().audio, AudioChoice::Unset);
+    assert_eq!(platform.secure_reads(), before, "no secure-store lookup");
 }

@@ -70,6 +70,8 @@ impl t3_platform::SecretKeyStore for SharedSecrets {
 #[derive(Clone, Copy, Debug)]
 enum KeyAnswer {
     NoContent,
+    /// `200` with a JSON `null` body: not the declared `204`.
+    JsonNull,
     Redirect,
     Drop,
 }
@@ -260,6 +262,7 @@ async fn key_saves_accept_no_content_and_are_never_redirected_or_resent() {
                                     .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
                                     .await
                                     .unwrap(),
+                                KeyAnswer::JsonNull => write_json(&mut stream, Value::Null).await,
                                 KeyAnswer::Redirect => stream
                                     .write_all(format!(
                                         "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{elsewhere_address}/key\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -337,6 +340,14 @@ async fn key_saves_accept_no_content_and_are_never_redirected_or_resent() {
                 voice.consent().grant().map(|grant| &grant.destination),
                 Some(&cloud)
             );
+
+            // TS rejects any status but the declared one, even a `200`.
+            *answer.lock().unwrap() = KeyAnswer::JsonNull;
+            assert!(matches!(
+                save(false).await,
+                Err(ClientError::DeliveryUnknown)
+            ));
+            assert_eq!(saves.swap(0, Ordering::SeqCst), 1, "sent once");
 
             *answer.lock().unwrap() = KeyAnswer::Redirect;
             assert!(save(false).await.is_err(), "a redirect is refused");
