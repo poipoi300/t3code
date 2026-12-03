@@ -6,6 +6,7 @@ pub mod guest_share;
 pub mod header;
 pub mod menu;
 pub mod metadata;
+pub mod now;
 pub mod plans;
 pub mod projects;
 pub mod recall;
@@ -40,6 +41,7 @@ pub struct ThreadOpsState {
     undo: undo::UndoState,
     confirmation: RefCell<Option<actions::ConfirmationPort>>,
     unsupported: RefCell<BTreeMap<(EnvironmentId, &'static str), u64>>,
+    now_memory: RefCell<crate::view_logic::chat_view::ChatSessionMemory>,
     answering: RefCell<BTreeSet<(ThreadKey, String)>>,
 }
 impl ThreadOpsState {

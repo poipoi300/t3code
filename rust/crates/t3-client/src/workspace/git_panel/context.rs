@@ -16,6 +16,41 @@ pub struct WorkspaceContext {
     pub manual: bool,
 }
 impl<P: Platform + Clone + 'static> GitPanel<P> {
+    pub(crate) async fn lock_checkout(
+        &self,
+        target: &CheckoutKey,
+    ) -> (Rc<Checkout>, crate::workspace::vcs::CommandLease) {
+        let checkout = self.checkout(target);
+        let lease = self.state.source.scheduler.acquire(target.clone()).await;
+        (checkout, lease)
+    }
+
+    pub(crate) fn local_checkout_branch(&self, key: &ThreadKey) -> Option<String> {
+        let context = self.workspace_context(key, None)?;
+        if context.env_mode != super::super::branch::EnvMode::Local
+            || context.worktree_path.is_some()
+        {
+            return None;
+        }
+        let checkout = self
+            .state
+            .checkouts
+            .borrow()
+            .get(&CheckoutKey {
+                environment: key.environment.clone(),
+                cwd: context.project.workspace_root.0.clone(),
+            })?
+            .upgrade()?;
+        checkout
+            .status
+            .settled_snapshot_for_session(self.runtime.automation_session(&key.environment))
+            .value
+            .as_ref()?
+            .ref_name
+            .as_ref()
+            .map(|name| name.0.clone())
+    }
+
     pub fn clear_workspace_context_override(
         &self,
         key: &ThreadKey,

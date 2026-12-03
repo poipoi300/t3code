@@ -21,6 +21,7 @@ pub struct BranchSelectorState {
     pub worktree_path: Option<String>,
     pub branch: Option<String>,
     pub current_git_branch: Option<String>,
+    pub has_working_tree_changes: bool,
     pub checkout_root: Option<String>,
     pub refs: Vec<VcsRef>,
     pub filtered: Vec<BranchItem>,
@@ -332,6 +333,7 @@ fn recompute<P: Platform + Clone + 'static>(
         c.env_mode == EnvMode::Worktree && !state.env_locked && c.worktree_path.is_none();
     let status = checkout.and_then(|c| c.status.snapshot().value);
     state.is_repo = status.as_ref().map(|s| s.is_repo);
+    state.has_working_tree_changes = status.as_ref().is_some_and(|s| s.has_working_tree_changes);
     state.offers_git = service.offers_git(key);
     state.current_git_branch = status
         .as_ref()

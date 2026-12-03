@@ -78,6 +78,11 @@ fn saved_action_status(key: &StorageKey, bytes: &[u8]) -> Option<CommandStatus> 
             Some(record.status)
         }
         (SavedChange::Control(()), SavedChange::Control(()))
+            if key.namespace == THREAD_OUTBOX_NAMESPACE =>
+        {
+            Some(record.status)
+        }
+        (SavedChange::Control(()), SavedChange::Control(()))
             if record.method == WsOrchestrationV2DispatchCommandRpc::TAG =>
         {
             // Old Stop and Resume stored unit changes, which also decode as empty send overlays.
@@ -1473,7 +1478,7 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
         self.perform(key, Action::MarkUnread)
     }
 }
-fn operation_error(error: crate::operations::OperationError) -> ClientError {
+pub(super) fn operation_error(error: crate::operations::OperationError) -> ClientError {
     match error {
         crate::operations::OperationError::Client(error) => error,
         error => ClientError::InvalidPayload(error.to_string()),

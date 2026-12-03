@@ -463,7 +463,7 @@ pub fn present_run_stop(p: &OrchestrationV2ThreadProjection) -> Option<RunStopPr
 }
 
 pub const BACKGROUND_WORK_STOP_RETRY_AFTER_MS: u64 = 10_000;
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackgroundWorkStopRequest {
     pub thread: ThreadKey,
     pub task_ids: Vec<String>,

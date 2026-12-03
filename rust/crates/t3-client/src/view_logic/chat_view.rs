@@ -745,10 +745,27 @@ pub fn should_show_branch_mismatch_banner(
 #[derive(Debug, Default)]
 pub struct ChatSessionMemory {
     dismissed_branch_mismatch_keys: BTreeSet<String>,
+    dismissed_thread_errors: BTreeSet<(ThreadKey, String)>,
+    local_thread_errors: BTreeMap<ThreadKey, String>,
     checkout_is_repo: BTreeMap<(EnvironmentId, String), bool>,
 }
 
 impl ChatSessionMemory {
+    pub fn dismiss_thread_error(&mut self, thread: ThreadKey, error: String) {
+        self.local_thread_errors.remove(&thread);
+        self.dismissed_thread_errors.insert((thread, error));
+    }
+    pub fn local_thread_error(&self, thread: &ThreadKey) -> Option<&str> {
+        self.local_thread_errors.get(thread).map(String::as_str)
+    }
+    pub fn set_local_thread_error(&mut self, thread: ThreadKey, error: String) {
+        self.local_thread_errors.insert(thread, error);
+    }
+    pub fn is_thread_error_dismissed(&self, thread: &ThreadKey, error: &str) -> bool {
+        self.dismissed_thread_errors
+            .contains(&(thread.clone(), error.into()))
+    }
+
     pub fn dismiss_branch_mismatch(&mut self, key: String) {
         self.dismissed_branch_mismatch_keys.insert(key);
     }

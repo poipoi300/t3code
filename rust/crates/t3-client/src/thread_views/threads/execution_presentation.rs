@@ -504,3 +504,130 @@ pub fn runtime_can_archive(runtime: Option<&RuntimeSummary>) -> bool {
         }
     })
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackgroundTaskDetails {
+    pub title: String,
+    pub command: Option<String>,
+    pub waiting: bool,
+    pub output: Option<(ThreadId, t3_contracts::base_schemas::TurnItemId)>,
+    pub child: Option<ThreadId>,
+    pub activity: Option<String>,
+    pub started_ms: Option<i64>,
+    pub updated_ms: i64,
+}
+
+pub fn background_task_details(
+    task: &OrchestrationV2PendingBackgroundTask,
+    items: &[OrchestrationV2TurnItem],
+    thread: &ThreadId,
+    kind: &str,
+) -> BackgroundTaskDetails {
+    let (description, command, awaited, item_id, native_id, source, child) = match task {
+        OrchestrationV2PendingBackgroundTask::Command(t)
+        | OrchestrationV2PendingBackgroundTask::Monitor(t)
+        | OrchestrationV2PendingBackgroundTask::BackgroundTask(t) => (
+            &t.description,
+            &t.command,
+            &t.awaited,
+            &t.item_id,
+            &t.native_item_id,
+            &t.source_thread_id,
+            None,
+        ),
+        OrchestrationV2PendingBackgroundTask::Subagent(t) => (
+            &t.description,
+            &t.command,
+            &t.awaited,
+            &t.item_id,
+            &t.native_item_id,
+            &t.source_thread_id,
+            t.child_thread_id.clone().flatten(),
+        ),
+    };
+    let item = items.iter().rfind(|item| {
+        if let Some(id) = item_id.as_ref().and_then(Option::as_ref) {
+            item_field!(item, id) == &IdOrIndex::Id(id.clone())
+        } else {
+            let native = item_field!(item, native_item_ref)
+                .as_ref()
+                .and_then(|r| r.native_id.as_ref().map(|id| id.0.as_str()));
+            let expected = native_id
+                .as_ref()
+                .and_then(Option::as_ref)
+                .map_or_else(|| task_id(task), |id| &id.0);
+            native.map_or_else(
+                || super::execution::id_text(item_field!(item, id)) == expected,
+                |id| id == expected,
+            )
+        }
+    });
+    let execution = match item {
+        Some(OrchestrationV2TurnItem::CommandExecution(command)) => Some(command),
+        _ => None,
+    };
+    let command = command
+        .as_ref()
+        .and_then(Option::as_ref)
+        .cloned()
+        .or_else(|| execution.map(|item| item.input.clone()));
+    let title = description
+        .as_ref()
+        .and_then(Option::as_ref)
+        .map(|description| description.0.trim())
+        .filter(|description| {
+            !description.is_empty() && Some(*description) != command.as_deref().map(str::trim)
+        })
+        .map_or_else(
+            || {
+                if command.is_some() {
+                    "Command".into()
+                } else {
+                    kind.into()
+                }
+            },
+            str::to_owned,
+        );
+    let output = execution
+        .filter(|item| item.status == OrchestrationV2TurnItemStatus::Running)
+        .and_then(|item| {
+            let id = item_id.clone().flatten().or_else(|| match &item.id {
+                IdOrIndex::Id(id) => Some(id.clone()),
+                IdOrIndex::Index(_) => None,
+            })?;
+            let source = source
+                .clone()
+                .flatten()
+                .or_else(|| match &item.thread_id {
+                    IdOrIndex::Id(id) => Some(id.clone()),
+                    IdOrIndex::Index(_) => None,
+                })
+                .unwrap_or_else(|| thread.clone());
+            Some((source, id))
+        });
+    let subagent = match item {
+        Some(OrchestrationV2TurnItem::Subagent(item)) => Some(item),
+        _ => None,
+    };
+    BackgroundTaskDetails {
+        title,
+        command,
+        waiting: awaited.as_ref().is_some_and(Option::is_some),
+        output,
+        child: child.or_else(|| {
+            let IdOrIndex::Id(id) = subagent?.child_thread_id.as_ref()? else {
+                return None;
+            };
+            Some(id.clone())
+        }),
+        activity: subagent
+            .and_then(|item| item.progress.as_ref()?.as_ref())
+            .map(|progress| progress.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|progress| !progress.is_empty()),
+        started_ms: item
+            .and_then(|item| crate::time::epoch_ms(&item_field!(item, started_at).as_ref()?.0)),
+        updated_ms: subagent
+            .and_then(|item| crate::time::epoch_ms(&item.updated_at.0))
+            .unwrap_or_default(),
+    }
+}

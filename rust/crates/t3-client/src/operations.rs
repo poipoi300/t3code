@@ -20,7 +20,10 @@ use std::{
 };
 use t3_contracts::{
     orchestration_v2::*,
-    rpc::{RpcMethod, WsOrchestrationV2DispatchCommandRpc},
+    rpc::{
+        RpcMethod, WsOrchestrationV2DispatchCommandRpc, WsOrchestrationV2ForceStopThreadRpc,
+        WsVcsSwitchRefRpc,
+    },
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,11 +284,37 @@ impl<I: Clone + Serialize + DeserializeOwned> OperationQueue<I> {
         generation: u64,
         change: ViewChange<I>,
     ) -> Result<CommandId, OperationError> {
-        if M::STREAMS || projection.environment != self.environment {
+        if M::STREAMS {
             return Err(OperationError::Identity);
         }
         let input = serde_json::to_value(input).map_err(ClientError::from)?;
         let command = command_identity(&input)?;
+        self.enqueue_record(
+            storage,
+            M::TAG,
+            command,
+            input,
+            projection,
+            generation,
+            change,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn enqueue_record(
+        &self,
+        storage: &impl Storage,
+        method: &'static str,
+        command: CommandId,
+        input: Value,
+        projection: ProjectionKey,
+        generation: u64,
+        change: ViewChange<I>,
+    ) -> Result<CommandId, OperationError> {
+        if projection.environment != self.environment {
+            return Err(OperationError::Identity);
+        }
         let ordinal = {
             let mut inner = self.inner.borrow_mut();
             if inner.records.contains_key(&command) || !inner.busy.insert(command.clone()) {
@@ -304,7 +333,7 @@ impl<I: Clone + Serialize + DeserializeOwned> OperationQueue<I> {
             command: command.clone(),
             projection: projection.clone(),
             generation,
-            method: M::TAG.into(),
+            method: method.into(),
             input,
             change: change.clone(),
             status: CommandStatus::Pending,
@@ -1017,11 +1046,53 @@ pub(crate) fn decode_stored_operation<I: DeserializeOwned>(
         || envelope.record_id != key.record
         || record.command.0 != key.record
         || Some(&record.projection.environment) != key.environment.as_ref()
-        || command_identity(&record.input)? != record.command
+        || if key.namespace == THREAD_OUTBOX_NAMESPACE && thread_action_has_local_id(&record.method)
+        {
+            record.input.get("commandId").is_some()
+        } else {
+            command_identity(&record.input)? != record.command
+        }
     {
         return Err(OperationError::Identity);
     }
     Ok(record)
+}
+
+fn thread_action_has_local_id(method: &str) -> bool {
+    matches!(
+        method,
+        WsOrchestrationV2ForceStopThreadRpc::TAG | WsVcsSwitchRefRpc::TAG
+    )
+}
+
+impl OperationQueue<()> {
+    /// These served mutations carry no command ID. The ID is used only for the local attempt fence.
+    pub(crate) async fn enqueue_thread_rpc<M: RpcMethod>(
+        &self,
+        platform: &impl Platform,
+        input: &M::Payload,
+        projection: ProjectionKey,
+        generation: u64,
+    ) -> Result<CommandId, OperationError> {
+        if !self.thread_actions || !thread_action_has_local_id(M::TAG) {
+            return Err(OperationError::Identity);
+        }
+        let command = allocate_command_id(platform, None)?;
+        let input = serde_json::to_value(input).map_err(ClientError::from)?;
+        self.enqueue_record(
+            platform,
+            M::TAG,
+            command,
+            input,
+            projection,
+            generation,
+            ViewChange {
+                apply: (),
+                revert: (),
+            },
+        )
+        .await
+    }
 }
 
 struct BusyGuard<I> {

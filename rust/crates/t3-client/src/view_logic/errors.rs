@@ -86,10 +86,44 @@ pub fn sanitize_thread_error_message(message: Option<&str>) -> Option<&str> {
     }
 }
 
+pub fn thread_error_banner_message(error: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(error)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")?
+                .get("message")?
+                .as_str()
+                .filter(|message| !message.js_trim().is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| error.into())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    #[test]
+    fn thread_banner_extracts_only_nonempty_nested_messages() {
+        for (error, expected) in [
+            (
+                r#"{"error":{"message":"  Provider failed  "}}"#,
+                "  Provider failed  ",
+            ),
+            ("Provider failed", "Provider failed"),
+            (
+                r#"{"error":{"message":" "}}"#,
+                r#"{"error":{"message":" "}}"#,
+            ),
+            (
+                r#"{"error":{"message":123}}"#,
+                r#"{"error":{"message":123}}"#,
+            ),
+        ] {
+            assert_eq!(thread_error_banner_message(error), expected);
+        }
+    }
     #[test]
     fn native_disconnected_socket_errors_are_transport_errors() {
         assert!(is_transport_connection_error_message(Some(
