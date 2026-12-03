@@ -467,6 +467,7 @@ pub struct ProjectScopeProps {
 
 /// Port of Sidebar.tsx's projectScope slot using UI-MENU until UI-COMBOBOX lands.
 pub fn sidebar_project_scope(props: ProjectScopeProps) -> impl IntoElement {
+    let badges = use_context::<super::ProjectBadges>();
     let open = signal(false);
     let query = signal(String::new());
     let menu_state = signal(ScopeMenuState::default());
@@ -655,6 +656,9 @@ pub fn sidebar_project_scope(props: ProjectScopeProps) -> impl IntoElement {
                                         .into_element()
                                     },
                                 );
+                            let badge = badges.zip(key.as_ref()).and_then(|(badges, key)| {
+                                badges.0.with(|badges| badges.get(key).cloned())
+                            });
                             view()
                                 .element_ref(&row)
                                 .child(menu::menu_item(
@@ -675,6 +679,7 @@ pub fn sidebar_project_scope(props: ProjectScopeProps) -> impl IntoElement {
                                             text(label.clone())
                                                 .app_class(tw("min-w-0 truncate text-sm")),
                                         )
+                                        .child(badge.map(super::machine::badge))
                                         .child(
                                             view()
                                                 .app_class(tw("ml-auto size-7 shrink-0 sm:size-6")),

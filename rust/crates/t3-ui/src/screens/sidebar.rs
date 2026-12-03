@@ -2,7 +2,10 @@
 
 pub mod actions;
 pub mod chrome;
+mod drafts;
 pub mod drag;
+mod folder_drop;
+mod machine;
 pub mod projects;
 pub mod row;
 pub mod selection;
@@ -605,6 +608,16 @@ fn shelf_marker(
     }
 }
 
+#[derive(Clone, Copy)]
+struct ProjectBadges(
+    Memo<
+        BTreeMap<
+            LogicalProjectKey,
+            t3_client::view_logic::shell::sidebar::chrome::ProjectEnvironmentBadge,
+        >,
+    >,
+);
+
 pub fn sidebar() -> impl IntoElement {
     let runtime = rt();
     let nav = navigator();
@@ -855,6 +868,14 @@ pub fn sidebar() -> impl IntoElement {
         tasks: crate::runtime::tasks::TaskOwner::here(),
     };
     provide_context(interactions);
+    let drops = folder_drop::DropZone::new(client.clone(), interactions.tasks);
+    provide_context(drops);
+    let draft_block = client.clone().map(|client| {
+        when(
+            move || !searching.get(),
+            move || drafts::rows(client.clone(), model, nav, selection_store),
+        )
+    });
     let count = computed(move || {
         if searching.get() {
             results.with(|rows| rows.len())
@@ -895,6 +916,50 @@ pub fn sidebar() -> impl IntoElement {
     let show_environments = computed(move || {
         model.with(|model| t3_client::workspace::sidebar::groups_span_environments(&model.groups))
     });
+    let badges = computed(move || {
+        if !show_environments.get() {
+            return BTreeMap::new();
+        }
+        runtime.store.track_environments();
+        let snapshot = runtime.store.store().snapshot();
+        let primary = environments.with(|entries| {
+            entries
+                .iter()
+                .find(|entry| {
+                    entry
+                        .routes
+                        .iter()
+                        .any(|route| route.mode == t3_client::connection::ConnectionMode::Local)
+                })
+                .map(|entry| entry.id.clone())
+        });
+        model.with(|model| {
+            model
+                .groups
+                .iter()
+                .filter_map(|project| {
+                    let badge =
+                        t3_client::view_logic::shell::sidebar::chrome::project_environment_badge(
+                            &project.group,
+                            primary.as_ref(),
+                            |id| environment_labels.with(|labels| labels.get(id).cloned()),
+                            |id| {
+                                snapshot
+                                    .environments
+                                    .get(id)
+                                    .and_then(|env| env.config.as_ref())
+                                    .and_then(|config| config.environment.platform.machine.clone())
+                                    .unwrap_or(
+                                        t3_contracts::environment::EnvironmentMachineKind::Server,
+                                    )
+                            },
+                        )?;
+                    Some((project.group.key.clone(), badge))
+                })
+                .collect()
+        })
+    });
+    provide_context(ProjectBadges(badges));
     let client = stored(client);
     let drag_enabled = computed(move || !grouped.get() && !searching.get());
     let make_drop = move |source: &str, destination: &str| {
@@ -1174,7 +1239,11 @@ pub fn sidebar() -> impl IntoElement {
     .flex_1()
     .min_h(px(0.0))
     .test_id("sidebar-threads");
-    let list = drag.listen(list);
+    let list = drag.listen(if let Some(drafts) = draft_block {
+        list.header(drafts)
+    } else {
+        list
+    });
     let reveal = stored(RouteReveal::default());
     // History/deep links are external navigation: the client widens scope and reveals once.
     effect(move || {
@@ -1322,7 +1391,7 @@ pub fn sidebar() -> impl IntoElement {
                 })
             }
     });
-    view().w_full().h_full()
+    let content = view().w_full().h_full()
         .app_class(tw_with(Scope::Sidebar, "bg-sidebar text-foreground", &[]))
         .child(chrome::sidebar_chrome_header(Default::default()))
         .child(view().app_class(tw("relative z-[1] flex w-full min-w-0 flex-col p-[var(--sidebar-content-inset)]"))
@@ -1351,7 +1420,8 @@ pub fn sidebar() -> impl IntoElement {
             undo_notice,
             provider_update: client.get().map(chrome::sidebar_provider_update),
             ..Default::default()
-        }))
+        }));
+    drops.area(content, nav)
 }
 
 #[cfg(test)]

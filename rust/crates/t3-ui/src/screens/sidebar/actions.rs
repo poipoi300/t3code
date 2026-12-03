@@ -570,7 +570,7 @@ pub fn sidebar_thread_undo_notice(
             announce_for_accessibility(tr(
                 "{summary}, {undo}",
                 &[
-                    ("summary", Value::Text(undo_summary(&notice))),
+                    ("summary", Value::Text(undo_announcement(&notice))),
                     ("undo", Value::Text(undo_label(notice.shortcut))),
                 ],
             ));
@@ -602,6 +602,20 @@ pub fn sidebar_thread_undo_notice(
                     .child(text(tr("{summary},", &[("summary", Value::Text(summary))]))))
         }))
     })
+}
+
+fn undo_announcement(notice: &ThreadUndoNotice) -> String {
+    if notice.action != "Discarded" {
+        return undo_summary(notice);
+    }
+    if notice.count == 1 {
+        t("Discarded 1 draft")
+    } else {
+        tr(
+            "Discarded {count} drafts",
+            &[("count", Value::from(notice.count))],
+        )
+    }
 }
 
 fn undo_summary(notice: &ThreadUndoNotice) -> String {
@@ -806,6 +820,11 @@ pub(super) fn footer_undo(client: Rc<dyn super::row::RowThreadActions>) -> AnyEl
     let nav = crate::state::nav::navigator();
     let archive_return = global::<super::selection::ArchiveReturn>();
     let undo = Rc::new(move || {
+        let discarding = current.with_untracked(|notice| {
+            notice
+                .as_ref()
+                .is_some_and(|notice| notice.action == "Discarded")
+        });
         let undo = undo_client.undo();
         tasks.spawn(async move {
             let report = undo.await;
@@ -816,7 +835,11 @@ pub(super) fn footer_undo(client: Rc<dyn super::row::RowThreadActions>) -> AnyEl
                 nav.open(crate::state::nav::Route::Thread(key));
             }
             if let Some(error) = report.failures.into_iter().next() {
-                action_failed("undo", error);
+                if discarding {
+                    failed("Failed to restore draft", error);
+                } else {
+                    action_failed("undo", error);
+                }
             }
         });
     });

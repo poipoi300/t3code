@@ -63,6 +63,43 @@ type Thread = Memo<Option<Shared<OrchestrationV2ThreadShell>>>;
 pub trait RowThreadActions {
     fn menu(&self, key: &ThreadKey) -> ThreadActionMenu;
 
+    fn sidebar_drafts(
+        &self,
+    ) -> LocalBoxStream<'static, t3_client::view_logic::shell::sidebar::chrome::SidebarDrafts> {
+        Box::pin(futures::stream::empty())
+    }
+
+    fn discard_sidebar_draft(&self, _: &str) -> Result<bool, ClientError> {
+        Ok(false)
+    }
+
+    fn desktop_drop_environment(
+        &self,
+    ) -> LocalBoxFuture<'static, Option<t3_client::types::EnvironmentId>> {
+        Box::pin(async { None })
+    }
+
+    fn desktop_drop_ready(&self, _: &t3_client::types::EnvironmentId) -> bool {
+        false
+    }
+
+    fn add_dropped_folder(
+        &self,
+        _: t3_client::types::EnvironmentId,
+        _: String,
+        _: t3_contracts::environment::ExecutionEnvironmentPlatformOs,
+    ) -> LocalBoxFuture<'static, Result<Route, ClientError>> {
+        Box::pin(async { Err(ClientError::Disconnected) })
+    }
+
+    fn stage_sidebar_files(
+        &self,
+        _: ThreadKey,
+        _: Vec<t3_client::platform::HostResource>,
+    ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
+        Box::pin(async { Err(ClientError::Unsupported("sidebar file drops")) })
+    }
+
     fn can_operate_thread(&self, _: &ThreadKey) -> bool {
         false
     }
@@ -209,6 +246,86 @@ pub trait RowThreadActions {
 impl<P: t3_client::platform::Platform + Clone + 'static> RowThreadActions
     for t3_client::composition::ClientRuntime<P>
 {
+    fn sidebar_drafts(
+        &self,
+    ) -> LocalBoxStream<'static, t3_client::view_logic::shell::sidebar::chrome::SidebarDrafts> {
+        use t3_client::view_logic::shell::sidebar::chrome::sidebar_drafts;
+        let drafts = self.composer_drafts();
+        let live = drafts.clone();
+        let updates = drafts
+            .changes()
+            .map(move |()| sidebar_drafts(&live.document().borrow()));
+        Box::pin(
+            futures::stream::once(async move {
+                let _ = drafts.load().await;
+                sidebar_drafts(&drafts.document().borrow())
+            })
+            .chain(updates),
+        )
+    }
+
+    fn discard_sidebar_draft(&self, id: &str) -> Result<bool, ClientError> {
+        self.thread_actions().discard_sidebar_draft(id)
+    }
+
+    fn desktop_drop_environment(
+        &self,
+    ) -> LocalBoxFuture<'static, Option<t3_client::types::EnvironmentId>> {
+        Box::pin(crate::runtime::client::read_desktop_environment())
+    }
+
+    fn desktop_drop_ready(&self, environment: &t3_client::types::EnvironmentId) -> bool {
+        self.add_project().desktop_drop_ready(environment)
+    }
+
+    fn add_dropped_folder(
+        &self,
+        environment: t3_client::types::EnvironmentId,
+        path: String,
+        os: t3_contracts::environment::ExecutionEnvironmentPlatformOs,
+    ) -> LocalBoxFuture<'static, Result<Route, ClientError>> {
+        use t3_client::navigation::new_thread::Destination;
+        let service = self.add_project();
+        Box::pin(async move {
+            Ok(
+                match service.open_dropped_folder(&environment, path, os).await? {
+                    Destination::Draft(id) => Route::Draft(id),
+                    Destination::Thread(key) => Route::Thread(key),
+                },
+            )
+        })
+    }
+
+    fn stage_sidebar_files(
+        &self,
+        key: ThreadKey,
+        files: Vec<t3_client::platform::HostResource>,
+    ) -> LocalBoxFuture<'static, Result<(), ClientError>> {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            let client = self.clone();
+            Box::pin(async move {
+                client
+                    .stage_sidebar_files(key, files, |uri, limit| {
+                        Box::pin(async move {
+                            blocking(move || {
+                                t3_platform::drop_paths::read_dropped_file(&uri, limit)
+                            })
+                            .await
+                            .map_err(|_| ClientError::Cancelled)?
+                            .map_err(ClientError::from)
+                        })
+                    })
+                    .await
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            let _ = (key, files);
+            Box::pin(async { Err(ClientError::Unsupported("sidebar file drops")) })
+        }
+    }
+
     fn menu(&self, key: &ThreadKey) -> ThreadActionMenu {
         crate::runtime::services::thread_ops::thread_action_menu(self, key)
     }
@@ -793,6 +910,9 @@ pub fn sidebar_thread_row(
         computed(move || prepared_menu.with(|menu| menu.as_ref().map(|(menu, _)| menu.clone())));
     // The rename input and the action menu go as their work starts; the row outlives both.
     let tasks = interactions.map_or_else(TaskOwner::here, |interactions| interactions.tasks);
+    let drop_zone = use_context::<super::folder_drop::DropZone>()
+        .unwrap_or_else(|| super::folder_drop::DropZone::new(client.clone(), tasks));
+    let file_drag = signal(false);
     let renaming = signal(false);
     let rename_draft = signal(String::new());
     let config = environment_config(key);
@@ -867,6 +987,8 @@ pub fn sidebar_thread_row(
         } else {
             "bg-transparent text-sidebar-foreground hover:bg-sidebar-row-hover"
         }),
+        file_drag.get().then_some("ring-1 ring-inset ring-primary/70"),
+        (file_drag.get() && !active() && !is_selected.get()).then_some("bg-sidebar-row-hover"),
         presented.get().filter(|p| p.receded && matches!(p.status, Status::Preparing | Status::Working)).map(|_| "opacity-70 transition-opacity hover:opacity-100 focus-within:opacity-100 motion-reduce:transition-none"),
         (!card()).then_some("flex h-9 items-center gap-2.5 px-2.5"),
     ])))
@@ -1094,9 +1216,25 @@ pub fn sidebar_thread_row(
                 variant: crate::ui::tooltip::Variant::Glass,
                 side: Placement::Right,
                 align: Align::Start,
+                delay: Some(150.0),
                 ..Default::default()
             },
-            sidebar_thread_tooltip(model, project_name, extras, providers),
+            dynamic(move || {
+                details.is_open().then(|| {
+                    untracked(|| {
+                        sidebar_thread_tooltip(
+                            model,
+                            project,
+                            key,
+                            project_name,
+                            extras,
+                            providers,
+                            config,
+                        )
+                        .into_element()
+                    })
+                })
+            }),
         ))
         .child(super::actions::sidebar_thread_context_menu_with_open(
             view()
@@ -1143,6 +1281,17 @@ pub fn sidebar_thread_row(
                         interactions.press(key, nav, event);
                     } else {
                         nav.open(Route::Thread(key));
+                    }
+                })
+                .on_file_drag_enter(move || {
+                    drop_zone.hide();
+                    file_drag.set(true);
+                })
+                .on_file_drag_leave(move || file_drag.set(false))
+                .on_file_drop(move |event: &nsh_core::element::FileDropEvent| {
+                    file_drag.set(false);
+                    if let Some(key) = key.get_untracked() {
+                        drop_zone.accept(&event.uris, Some(key), nav);
                     }
                 })
                 .app_class(surface)
@@ -1303,21 +1452,35 @@ fn project_favicon(project: Project, key: Memo<Option<ThreadKey>>) -> impl IntoE
 
 fn sidebar_thread_tooltip(
     model: ReadSignal<Option<EnvironmentThreadShell>>,
-    project: impl Fn() -> String + 'static,
+    project: Project,
+    key: Memo<Option<ThreadKey>>,
+    project_name: impl Fn() -> String + Copy + 'static,
     extras: Memo<RowExtras>,
     providers: Memo<Vec<RowProvider>>,
+    config: Memo<Option<Shared<ServerConfig>>>,
 ) -> impl IntoElement {
-    view().app_class(class("flex min-w-0 max-w-80 flex-col gap-2 px-1 py-2"))
+    view().test_id("sidebar-thread-hover-card").app_class(class("flex min-w-0 max-w-80 flex-col gap-2 px-1 py-2"))
         .child(text(move || SharedString::from(model.with(|model| model.as_ref().map(|model| model.title.clone()).unwrap_or_default()))).app_class(class("min-w-0 truncate text-xs leading-tight font-medium text-foreground")))
         // Flex column replaces CSS grid, preserving sibling order and spacing.
         .child(view().app_class(class("flex flex-col gap-1.5 pl-0.5 text-xs text-muted-foreground"))
-            .child(text(move || SharedString::from(project())).app_class(class("min-w-0 truncate text-foreground/75")))
+            .child(when(move || !project_name().is_empty(), move || {
+                view().app_class(class("flex min-w-0 items-center gap-2"))
+                    .child(project_favicon(project, key))
+                    .child(text(move || SharedString::from(project_name())).app_class(class("min-w-0 truncate text-foreground/75")))
+            }))
+            .child(dynamic(move || {
+                let label = extras.with(|extras| extras.environment_label.clone())?;
+                let machine = config.with(|config| config.as_ref().and_then(|config| config.environment.platform.machine.clone()))
+                    .unwrap_or(t3_contracts::environment::EnvironmentMachineKind::Server);
+                Some(view().app_class(class("flex min-w-0 items-center gap-2"))
+                    .child(super::machine::icon(machine, "size-3 shrink-0 text-muted-foreground"))
+                    .child(text(label).app_class(class("min-w-0 truncate text-foreground/75"))))
+            }))
             .child(when(move || model.with(|v| v.as_ref().is_some_and(|v| v.source.branch.is_some())), move || {
                 view().app_class(class("flex min-w-0 items-center gap-2"))
                     .child(icon(Icon::GitBranch, 12.0, move || palette().muted_foreground))
                     .child(text(move || SharedString::from(model.with(|v| v.as_ref().and_then(|v| v.source.branch.as_ref().map(|b| b.0.clone())).unwrap_or_default()))))
             }))
-            .child(when(move || extras.with(|e| e.environment_label.is_some()), move || text(move || SharedString::from(extras.with(|e| e.environment_label.clone().unwrap_or_default()))).app_class(class("min-w-0 truncate text-foreground/75"))))
             .child(dynamic(move || {
                 let model = model.get()?;
                 let entries = providers.get();
@@ -1337,6 +1500,17 @@ fn sidebar_thread_tooltip(
                     .map(|id| entries.iter().find(|entry| entry.instance_id == id.0).map_or_else(|| id.0.clone(), |entry| entry.display_name.clone())).collect::<Vec<_>>();
                 (!previous.is_empty()).then(|| text(tr("Handed off from {providers}", &[("providers", Value::Text(previous.join(", ")))]))
                     .app_class(class("min-w-0 truncate text-foreground/75")))
+            }))
+            .child(dynamic(move || {
+                let count = extras.with(|extras| extras.running_terminal_ids.len());
+                (count > 0).then(|| {
+                    view().app_class(class("flex min-w-0 items-center gap-2"))
+                        .child(icon_with_class(Icon::Terminal, "size-3 shrink-0 text-muted-foreground"))
+                        .child(text(tr(
+                            if count == 1 { "{count} terminal process running" } else { "{count} terminal processes running" },
+                            &[("count", Value::from(count))],
+                        )))
+                })
             }))
             .child(when(move || model.with(|v| v.as_ref().is_some_and(|v| v.runtime.as_ref().is_some_and(|r| r.last_error.is_some()))), move || {
                 text(move || t(if model.with(|v| v.as_ref().and_then(|v| v.runtime.as_ref()).is_some_and(|r| r.last_error_class == Some(t3_contracts::orchestration_v2::OrchestrationV2ProviderFailureClass::UsageLimit))) { "Usage limit reached" } else { "Error occurred" }))

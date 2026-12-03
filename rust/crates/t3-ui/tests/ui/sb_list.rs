@@ -290,3 +290,244 @@ fn the_integrated_app_mounts_chrome_and_retains_sidebar_navigation() {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+struct SidebarDropFixture(std::path::PathBuf);
+
+#[cfg(target_os = "linux")]
+impl SidebarDropFixture {
+    fn new(case: &str) -> Self {
+        let temp = std::env::temp_dir().join(format!("t3-sidebar-{case}-{}", std::process::id()));
+        std::fs::create_dir(&temp).expect("temporary drop root");
+        Self(temp)
+    }
+
+    fn uri(&self) -> String {
+        format!("file://{}", self.0.display())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SidebarDropFixture {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).expect("remove temporary drop root");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn lane_33_sidebar_drop_shows_typescript_notices() {
+    let _lock = LANE33_MOUNT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp = SidebarDropFixture::new("area-drop");
+    let file = temp.0.join("note.txt");
+    std::fs::write(&file, b"dropped note").expect("temporary drop file");
+    let mut app = start(DESKTOP);
+    pair(&mut app);
+    let target = app
+        .screen()
+        .id("id:sidebar-folder-drop")
+        .expect("sidebar drop area");
+    app.engine().control().dispatch_event(
+        target,
+        nsh_core::EventKind::FileDragEnter,
+        nsh_core::EventPayload::FileDrop(vec![temp.uri()]),
+    );
+    app.wait_for("Drop folders to add projects")
+        .expect("native drop overlay");
+    app.engine().control().dispatch_event(
+        target,
+        nsh_core::EventKind::FileDragLeave,
+        nsh_core::EventPayload::None,
+    );
+    app.wait_for_gone("Drop folders to add projects", nsh_testing::WAIT)
+        .expect("leave clears overlay");
+    app.drop_files(
+        "id:sidebar-folder-drop",
+        vec![format!("file://{}", file.display())],
+    )
+    .expect("sidebar drop target");
+    app.wait_for("Only folders can be added as projects")
+        .expect("file notice");
+    app.wait_for("Drop files on a thread to attach them.")
+        .expect("file guidance");
+    app.drop_files("id:sidebar-folder-drop", vec![temp.uri()])
+        .expect("sidebar folder drop");
+    app.wait_for("This computer's server is not connected yet")
+        .expect("local server notice");
+    app.wait_for("Try again when it connects.")
+        .expect("local server guidance");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn lane_33_web_drop_notice_at_the_nsh_boundary() {
+    let _lock = LANE33_MOUNT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp = SidebarDropFixture::new("web-drop");
+    let mut app = crate::support::start_on_web(DESKTOP, "http://localhost:5181/?backend=demo");
+    pair(&mut app);
+    let target = app
+        .screen()
+        .id("id:sidebar-folder-drop")
+        .expect("sidebar drop area");
+    // This exercises the mounted adapter. NSH's web backend does not produce this event yet.
+    app.engine().control().dispatch_event(
+        target,
+        nsh_core::EventKind::FileDrop,
+        nsh_core::EventPayload::FileDrop(vec![temp.uri()]),
+    );
+    app.wait_for("Dropping folders needs the desktop app")
+        .expect("desktop-only notice");
+    app.wait_for("Browsers do not share folder paths. Use Add project to choose a folder.")
+        .expect("Add project guidance");
+}
+
+static LANE33_MOUNT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[component]
+fn DraftAndBadgeFixture() -> impl IntoElement {
+    use t3_client::{
+        composition::{ClientRuntime, Spawner},
+        testing::environment::FakeEnvironment,
+        thread_views::composer::web_sessions,
+    };
+    use t3_ui::screens::sidebar::row::RowThreadActionsRuntime;
+
+    t3_ui::theme::install(&Default::default());
+    let store = ClientStore::default();
+    let entries = ["local", "remote"].map(|id| {
+        let environment = EnvironmentId(id.into());
+        let generation = store.begin_session(environment.clone());
+        let mut project = project("T3");
+        project["repositoryIdentity"] = json!({"canonicalKey":"github.com/t3/code",
+            "locator":{"source":"git-remote","remoteName":"origin","remoteUrl":"https://github.com/t3/code.git"}});
+        store.apply_shell(&environment, generation, vec![serde_json::from_value(json!({
+            "kind":"snapshot","snapshot":{"schemaVersion":1,"snapshotSequence":1,"threads":[],
+            "projects":[project],"archivedThreads":[]}
+        })).expect("shell")]);
+        let mut config: Value = serde_json::from_str(
+            include_str!("../../../../fixtures/samples/ServerConfig.jsonl").lines().next().expect("sample")
+        ).expect("configuration");
+        config["environment"]["environmentId"] = json!(id);
+        config["environment"]["platform"]["machine"] = json!("cloud");
+        store.set_config(&environment, generation, serde_json::from_value(config).expect("configuration"));
+        let routes = if id == "local" { vec![t3_client::connection::Route {
+            id: id.into(),
+            environment: environment.clone(),
+            mode: t3_client::connection::ConnectionMode::Local,
+            http_base: "http://localhost:5573".into(),
+            ws_base: "ws://localhost:5573".into(),
+        }] } else { vec![] };
+        EnvironmentEntry {
+            id: environment,
+            label: if id == "remote" { "Build VM" } else { "This computer" }.into(),
+            routes,
+            damaged: false,
+            state: ConnectionState { phase: Phase::Connected, ..Default::default() },
+        }
+    }).to_vec();
+    let backend = Rc::new(FixtureBackend {
+        entries: Rc::new(RefCell::new(entries)),
+        receiver: RefCell::new(Some(futures::stream::pending().boxed_local())),
+    });
+    provide_context(Rt::new(store.clone(), backend, Choice::Demo));
+    let nav = Navigator::new(Route::Home);
+    provide_context(nav);
+    provide_context(Panels::new());
+    let owner = Owner::current();
+    let spawner: Spawner = Rc::new(move |future| {
+        owner.run(|| {
+            spawn(future);
+        });
+    });
+    let server = FakeEnvironment::at_origin("local", "http://localhost:5173", spawner.clone());
+    let client = ClientRuntime::new(
+        server.platform(),
+        store,
+        t3_contracts::orchestration_v2::OrchestrationV2CreationSource::Web,
+        spawner.clone(),
+    );
+    let drafts = client.composer_drafts();
+    provide_context(RowThreadActionsRuntime(Rc::new(client)));
+    spawner(
+        async move {
+            drafts.load().await.expect("load draft document");
+            drafts
+                .update(|document| {
+                    web_sessions::set_logical_project(
+                        document,
+                        "draft-project",
+                        &t3_contracts::environment::ScopedProjectRef {
+                            environment_id: EnvironmentId("local".into()),
+                            project_id: t3_client::types::ProjectId("T3".into()),
+                        },
+                        "draft-one",
+                        &json!({}),
+                        "2026-11-13T10:00:00.000Z",
+                        &Default::default(),
+                    );
+                    Ok(())
+                })
+                .expect("seed draft session");
+            drafts
+                .set_prompt_key("draft-one", "Draft prompt\nSecond line".into(), 0)
+                .expect("seed draft content");
+        }
+        .boxed_local(),
+    );
+    view()
+        .w_full()
+        .h_full()
+        .child(view().flex_1().min_h(px(0.0)).child(sidebar()))
+        .child(text(move || format!("route:{}", nav.top().path())))
+}
+
+fn mount_draft_and_badge() -> Headless {
+    let mut config = EngineConfig {
+        ui_sets: t3_ui::registries(),
+        viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
+        ..EngineConfig::new(Root::of::<DraftAndBadgeFixture>())
+    };
+    config.environment.os = nsh_core::platform::Os::Linux;
+    config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    Headless::start(config).expect("sidebar chrome fixture")
+}
+
+#[test]
+fn lane_33_draft_block_discards_with_undo() {
+    let _lock = LANE33_MOUNT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut app = mount_draft_and_badge();
+    app.wait_for("id:sidebar-draft-row").expect("draft block");
+    assert!(app.screen().shows("Draft prompt"));
+    assert!(!app.screen().shows("Second line"));
+    app.press("id:sidebar-draft-row").expect("open the draft");
+    app.wait_for("text:route:/draft/draft-one")
+        .expect("draft route");
+    app.hover("id:sidebar-draft-row")
+        .expect("show discard action");
+    app.press("role:button[Discard draft]").expect("discard");
+    app.wait_for_gone("id:sidebar-draft-row", nsh_testing::WAIT)
+        .expect("removed row");
+    app.wait_for("Discarded,").expect("TS compact confirmation");
+    app.press("role:button[Undo]").expect("undo discard");
+    app.wait_for("id:sidebar-draft-row").expect("restored row");
+}
+
+#[test]
+fn lane_33_project_picker_shows_also_on_badge() {
+    let _lock = LANE33_MOUNT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut app = mount_draft_and_badge();
+    app.wait_for("role:button[Filter threads by project]")
+        .expect("project picker");
+    app.press("role:button[Filter threads by project]")
+        .expect("open project picker");
+    app.wait_for("role:image[Also on Build VM]")
+        .expect("merged project environment badge");
+}

@@ -49,6 +49,7 @@ fn config() -> t3_contracts::server::ServerConfig {
     )
     .expect("provider JSON");
     config["environment"]["environmentId"] = json!("host");
+    config["environment"]["platform"]["machine"] = json!("linux");
     provider["instanceId"] = json!("codex");
     provider["driver"] = json!("codex");
     config["providers"] = json!([provider]);
@@ -70,7 +71,10 @@ fn RowFixture() -> impl IntoElement {
     let nav = Navigator::new(Route::NewThread);
     let row = computed(move || Some(Shared(Rc::new(source.get()))));
     let variant = signal(RowVariant::Card);
-    let extras = signal(RowExtras::default());
+    let extras = signal(RowExtras {
+        environment_label: Some("Linux host".into()),
+        ..Default::default()
+    });
     let project = computed(|| {
         Some(Shared(Rc::new(serde_json::from_value(json!({
         "id":"project","title":"t3code","workspaceRoot":"/workspace/t3code","defaultModelSelection":null,
@@ -161,12 +165,16 @@ fn RowFixture() -> impl IntoElement {
 }
 
 fn fixture(window: (f32, f32)) -> Headless {
-    Headless::start(EngineConfig {
+    let mut config = EngineConfig {
         ui_sets: t3_ui::registries(),
         viewport: size(px(window.0), px(window.1)),
         ..EngineConfig::new(Root::of::<RowFixture>())
-    })
-    .expect("row fixture starts")
+    };
+    if window == DESKTOP {
+        config.environment.os = nsh_core::platform::Os::Linux;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    }
+    Headless::start(config).expect("row fixture starts")
 }
 
 #[test]
@@ -349,8 +357,11 @@ fn row_fixture_body(held: bool) -> impl IntoElement {
             spawn(future);
         });
     });
-    let server = FakeEnvironment::new("env", spawner.clone());
+    let server = FakeEnvironment::at_origin("env", "http://localhost:5173", spawner.clone());
     server.set_shell(environment::shell(&[("thread-a", "Port the row")]));
+    server.edit_config(|config| {
+        config["environment"]["capabilities"]["fileAttachments"] = json!({"maxUploadBytes": 1024});
+    });
     let client = ClientRuntime::new(
         server.platform(),
         store.clone(),
@@ -394,6 +405,26 @@ fn row_fixture_body(held: bool) -> impl IntoElement {
     }
     let dispatches = signal(Vec::<serde_json::Value>::new());
     let nav = Navigator::new(Route::NewThread);
+    let attached = signal(String::new());
+    let drafts = client.composer_drafts();
+    let mut draft_changes = drafts.changes();
+    let target = key.clone();
+    spawner(
+        async move {
+            while draft_changes.next().await.is_some() {
+                let key = drafts.thread_draft_key(&target);
+                let document = drafts.document();
+                let document = document.borrow();
+                attached.set(
+                    document["draftsByThreadKey"][key]["files"][0]["name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .into(),
+                );
+            }
+        }
+        .boxed_local(),
+    );
     let content = view()
         .w_full()
         .h_full()
@@ -407,6 +438,9 @@ fn row_fixture_body(held: bool) -> impl IntoElement {
                 })
                 .child(text("Release replies")),
         )
+        .child(text(move || {
+            format!("route:{} file:{}", nav.top().path(), attached.get())
+        }))
         .child(
             nsh_base::button()
                 .test_id("read-server")
@@ -531,4 +565,60 @@ fn a_row_menu_action_refused_after_the_menu_closed_still_reports_the_failure() {
         "the refusal never reached the failure toast: {:?}",
         app.screen().texts()
     );
+}
+
+#[test]
+fn lane_33_thread_hover_card_shows_the_environment_mark() {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _lock = LOCK.lock().expect("mount lock");
+    let mut app = fixture(DESKTOP);
+    app.wait_for("id:sidebar-row-card").expect("row mounted");
+    assert!(
+        !app.screen()
+            .matches("id:sidebar-thread-hover-card")
+            .expect("selector")
+    );
+    app.press("role:button[Publish provider catalog]")
+        .expect("machine configuration");
+    app.hover("id:sidebar-row-card").expect("hover row");
+    app.wait_for("id:sidebar-thread-hover-card")
+        .expect("sidebar hover card");
+    app.wait_for("role:image[Linux/WSL]").expect("Linux mark");
+    assert!(app.screen().shows("Linux host"));
+    app.press_key("escape").expect("dismiss detail");
+    app.wait_for_gone("id:sidebar-thread-hover-card", nsh_testing::WAIT)
+        .expect("detail closed");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn lane_33_file_drop_opens_the_target_thread() {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _lock = LOCK.lock().expect("mount lock");
+    let temp = std::env::temp_dir().join(format!("t3-sidebar-row-drop-{}", std::process::id()));
+    std::fs::create_dir(&temp).expect("temporary drop root");
+    struct Remove(std::path::PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).expect("remove temporary drop root");
+        }
+    }
+    let _remove = Remove(temp.clone());
+    let file = temp.join("note.txt");
+    std::fs::write(&file, b"dropped note").expect("temporary drop file");
+    let oversized = temp.join("oversized.txt");
+    std::fs::write(&oversized, [b'x'; 1025]).expect("oversized dropped file");
+    let mut app = connected_row();
+    app.drop_files(
+        "id:sidebar-row-card",
+        vec![
+            format!("file://{}", file.display()),
+            format!("file://{}", oversized.display()),
+        ],
+    )
+    .expect("the row accepts a file drop");
+    app.wait_for("text:route:/env/thread-a file:note.txt")
+        .expect("staged the dropped file in the target draft and opened the row");
+    app.wait_for("Failed to attach files")
+        .expect("oversized sibling was rejected");
 }
