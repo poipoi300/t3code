@@ -247,6 +247,21 @@ impl QuestionHistoryProjector {
         result
     }
 }
+/// TS ChatView's `awaitingUser`: a pending approval, a pending question with its card, or a
+/// question only the thread's shell reports (a secret request has no runtime request; the shell
+/// carries it). Neither an auth refresh nor a tool the app runs itself waits for the reader.
+pub fn awaiting_user(
+    requests: &[OrchestrationV2RuntimeRequest],
+    items: &[OrchestrationV2TurnItem],
+    shell: Option<&OrchestrationV2PendingRuntimeRequestSummary>,
+) -> bool {
+    let pending = derive_pending(requests, items);
+    !pending.approvals.is_empty()
+        || !pending.user_inputs.is_empty()
+        || shell.is_some_and(|request| {
+            matches!(&request.kind, RuntimeRequestKind::Member2(kind) if **kind == RuntimeRequestKindMember2::UserInput)
+        })
+}
 pub fn derive_pending<'a>(
     requests: &'a [OrchestrationV2RuntimeRequest],
     items: &'a [OrchestrationV2TurnItem],
@@ -507,6 +522,45 @@ mod tests {
         assert_eq!(pending.approvals.len(), 1);
         assert!(pending.approvals[0].supports_feedback);
         assert!(pending.user_inputs.is_empty());
+    }
+    fn question(request: &str) -> OrchestrationV2TurnItem {
+        serde_json::from_value(json!({"type":"user_input_request","id":"item","threadId":"t","runId":null,
+            "nodeId":"n","providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,"parentItemId":null,"ordinal":0,"status":"running","title":null,
+            "startedAt":null,"completedAt":null,"updatedAt":"2026-01-01T00:00:00.000Z","requestId":request,"questions":[{"id":"scope","header":"Scope","question":"Which scope?","options":[]}]})).unwrap()
+    }
+    fn shell_request(kind: &str) -> OrchestrationV2PendingRuntimeRequestSummary {
+        serde_json::from_value(json!({"id":"s","kind":kind,"createdAt":"2026-01-01T00:00:00.000Z"}))
+            .unwrap()
+    }
+    #[test]
+    fn the_reader_is_awaited_for_an_approval_a_question_or_a_question_only_the_shell_knows() {
+        // TS ChatView `awaitingUser`.
+        assert!(!awaiting_user(&[], &[], None));
+        assert!(awaiting_user(
+            &[request("a", "pending", "command")],
+            &[],
+            None
+        ));
+        // A pending question counts once its card is there, as TS shows it.
+        let asked = [request("q", "pending", "user_input")];
+        assert!(!awaiting_user(&asked, &[], None));
+        assert!(awaiting_user(&asked, &[question("q")], None));
+        assert!(!awaiting_user(
+            &[request("q", "resolved", "user_input")],
+            &[question("q")],
+            None
+        ));
+        // A secret request has no runtime request; the shell carries it.
+        assert!(awaiting_user(&[], &[], Some(&shell_request("user_input"))));
+        // TS waits on neither an auth refresh nor a tool the app runs itself.
+        assert!(!awaiting_user(
+            &[
+                request("auth", "pending", "auth_refresh"),
+                request("tool", "pending", "dynamic_tool_call")
+            ],
+            &[],
+            Some(&shell_request("auth_refresh"))
+        ));
     }
     #[test]
     fn announcer_first_and_resolution_only() {

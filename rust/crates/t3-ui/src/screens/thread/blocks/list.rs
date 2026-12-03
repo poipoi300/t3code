@@ -35,7 +35,7 @@ use crate::screens::thread::rows::assistant::{
 use crate::screens::thread::rows::compaction::context_compaction_timeline_row;
 use crate::screens::thread::rows::embed::{
     GuestAvailability, html_render_dialog_host, html_render_frame, mcp_app_frame,
-    provide_guest_availability,
+    provide_guest_availability, reader_awaited,
 };
 use crate::screens::thread::rows::events::{EventRowContext, v2_event_timeline_row};
 use crate::screens::thread::rows::groups::{WorkGroupsContext, work_group_timeline_row};
@@ -1360,8 +1360,17 @@ fn standalone_row(
         RowKind::McpApp => options.thread.map_or_else(
             || view().into_element(),
             |context| {
-                let pending = context.approvals.pending;
-                let awaiting = computed(move || pending.with(|pending| !pending.is_empty()));
+                let thread = context.key.thread.clone();
+                let shell = rt()
+                    .store
+                    .shell_state(context.key.environment.clone(), move |shell| {
+                        shell
+                            .and_then(|shell| {
+                                t3_client::state::selectors::thread_shell(shell, &thread)
+                            })
+                            .and_then(|thread| thread.pending_runtime_request.clone())
+                    });
+                let awaiting = reader_awaited(context.approvals.projection, shell);
                 mcp_app_timeline_row(mcp_app_frame(row, context.key, awaiting)).into_element()
             },
         ),

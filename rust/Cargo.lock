@@ -5875,6 +5875,7 @@ dependencies = [
  "log",
  "p256",
  "percent-encoding",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",

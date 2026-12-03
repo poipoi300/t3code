@@ -434,8 +434,10 @@ where
             live() && ask(prompt).await && live()
         })
         .await?;
+    let mut total = t3_client::mcp_apps::downloads::DownloadTotal::default();
     for file in files {
         let file = requests.download_bytes(file).await?;
+        total.add(&file)?;
         if !live() {
             return Err(AppFailure::Refused("The app document is closed.".into()));
         }
@@ -447,13 +449,36 @@ where
 /// Asks where to save `file` (suggesting its safe name) and writes it there. Never opened.
 #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 async fn save(file: DownloadBytes) -> Result<(), AppFailure> {
+    save_with(file, t3_client::mcp_apps::downloads::write_new_file).await
+}
+
+/// [`save`] with its writer: the write (up to 25 MiB, then a sync) runs on a blocking worker,
+/// never the UI thread. A failed write is told to the app and, as a browser's download list
+/// would, to the reader.
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+async fn save_with(
+    file: DownloadBytes,
+    write: impl FnOnce(&std::path::Path, &[u8]) -> std::io::Result<()> + Send + 'static,
+) -> Result<(), AppFailure> {
     let dialog = nsh_core::file_dialog::SaveDialog::new().file_name(file.name.clone());
-    match nsh_core::element::pick_save_path(dialog).await {
-        Ok(Some(path)) => t3_client::mcp_apps::downloads::write_new_file(&path, &file.bytes)
-            .map_err(|error| AppFailure::Failed(error.to_string())),
-        Ok(None) => Err(AppFailure::Refused("Declined by the user.".into())),
-        Err(error) => Err(AppFailure::Failed(error)),
-    }
+    let path = match nsh_core::element::pick_save_path(dialog).await {
+        Ok(Some(path)) => path,
+        Ok(None) => return Err(AppFailure::Refused("Declined by the user.".into())),
+        Err(error) => return Err(AppFailure::Failed(error)),
+    };
+    let DownloadBytes { name, bytes, .. } = file;
+    let written = match nsh_core::prelude::blocking(move || write(&path, &bytes)).await {
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => "The save did not finish.".to_owned(),
+    };
+    crate::ui::toast::toast_manager().add(crate::ui::toast::ToastOptions {
+        variant: crate::ui::toast::Variant::Error,
+        title: crate::i18n::Text::content(format!("Could not save {name}.")),
+        description: Some(crate::i18n::Text::content(written.clone())),
+        ..Default::default()
+    });
+    Err(AppFailure::Failed(written))
 }
 
 #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
@@ -638,14 +663,41 @@ fn mcp_document<P: Platform + Clone + 'static>(
         .into_element()
 }
 
-/// TS: the app steps aside whenever the conversation starts waiting for the reader.
+/// TS: the app steps aside whenever the conversation starts waiting for the reader, and a
+/// full-screen app is never over a confirmation (TS's popover sits under the modal dialog).
 fn step_aside<P: Platform + Clone + 'static>(frame: &AppFrame<P>) {
     let frame = frame.clone();
+    let confirming = crate::ui::confirm::confirm_dialog_activity();
     effect(move || {
-        if frame.awaiting.get() {
+        if frame.awaiting.get() || confirming.get() {
             untracked(|| frame.show(DisplayMode::Inline));
         }
     });
+}
+
+/// TS ChatView's `awaitingUser` for a row's conversation: its projection's pending approvals and
+/// questions, and a question only the thread's shell reports (a secret request).
+pub(crate) fn reader_awaited(
+    projection: Memo<
+        Option<crate::runtime::Shared<t3_client::state::sharing::SharedThreadProjection>>,
+    >,
+    shell: Memo<
+        Option<t3_contracts::orchestration_v2::OrchestrationV2PendingRuntimeRequestSummary>,
+    >,
+) -> Memo<bool> {
+    computed(move || {
+        let source =
+            projection.with(|projection| projection.as_ref().map(|shared| shared.0.source()));
+        shell.with(|shell| {
+            t3_client::thread_views::requests::awaiting_user(
+                source
+                    .as_ref()
+                    .map_or(&[][..], |source| &source.runtime_requests),
+                source.as_ref().map_or(&[][..], |source| &source.turn_items),
+                shell.as_ref(),
+            )
+        })
+    })
 }
 
 /// The `h-10` bar above a full-screen app: drawn by the app, above the guest's own area, so a page
@@ -922,6 +974,188 @@ mod tests {
     }
 
     #[component]
+    fn QuestionOverFullScreen() -> impl IntoElement {
+        let app = frame();
+        step_aside(&app);
+        let mode = app.display;
+        let enter = app.clone();
+        view()
+            .child(crate::ui::confirm::confirm_dialog_host())
+            .child(button(
+                ButtonContent::Label("Enter".into()),
+                ButtonVariant::Ghost,
+                ButtonSize::Xs,
+                || false,
+                move || enter.show(DisplayMode::Fullscreen),
+            ))
+            .child(button(
+                ButtonContent::Label("Ask".into()),
+                ButtonVariant::Ghost,
+                ButtonSize::Xs,
+                || false,
+                || {
+                    let _ = crate::ui::confirm::request_confirm_dialog("Delete the thread?", None);
+                },
+            ))
+            .child(text(move || format!("mode {:?}", mode.get())))
+    }
+
+    #[test]
+    fn a_confirmation_asked_over_a_full_screen_app_sends_it_inline() {
+        let mut app = start::<QuestionOverFullScreen>();
+        app.wait_for("mode Inline").expect("inline");
+        app.press("role:button[Enter]").expect("enter");
+        app.wait_for("mode Fullscreen").expect("full screen");
+        app.press("role:button[Ask]").expect("ask");
+        app.wait_for("Delete the thread?").expect("the question");
+        app.wait_for("mode Inline").expect("stepped aside");
+    }
+
+    #[component]
+    fn AwaitedReader() -> impl IntoElement {
+        let mut source: t3_contracts::orchestration_v2::OrchestrationV2ThreadProjection =
+            serde_json::from_str(
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../fixtures/samples/OrchestrationV2ThreadProjection.jsonl"
+                ))
+                .lines()
+                .next()
+                .expect("canonical projection"),
+            )
+            .expect("projection");
+        source.runtime_requests = vec![serde_json::from_value(json!({
+            "id":"question","nodeId":"node","providerTurnId":null,"nativeRequestRef":null,
+            "kind":"user_input","status":"pending","responseCapability":{"type":"live","providerSessionId":"session"},
+            "createdAt":"2026-11-14T12:00:00Z","resolvedAt":null
+        }))
+        .expect("request")];
+        source.turn_items = serde_json::from_value(json!([{"type":"user_input_request","id":"item","threadId":"t","runId":null,
+            "nodeId":"node","providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,"parentItemId":null,"ordinal":0,"status":"running","title":null,
+            "startedAt":null,"completedAt":null,"updatedAt":"2026-11-14T12:00:00Z","requestId":"question","questions":[{"id":"scope","header":"Scope","question":"Which scope?","options":[]}]}]))
+        .expect("question");
+        let shared = |source: &t3_contracts::orchestration_v2::OrchestrationV2ThreadProjection| {
+            Some(crate::runtime::Shared(Rc::new(
+                t3_client::state::sharing::SharedThreadProjection::update(
+                    Rc::new(source.clone()),
+                    None,
+                ),
+            )))
+        };
+        let input = signal(shared(&source));
+        let shell = signal(None);
+        let awaited = reader_awaited(computed(move || input.get()), computed(move || shell.get()));
+        let mut seen = vec![awaited.get_untracked()];
+        source.runtime_requests.clear();
+        input.set(shared(&source));
+        seen.push(awaited.get_untracked());
+        // A secret request: only the thread's shell knows of it.
+        shell.set(Some(
+            serde_json::from_value(
+                json!({"id":"secret","kind":"user_input","createdAt":"2026-11-14T12:00:00Z"}),
+            )
+            .expect("summary"),
+        ));
+        seen.push(awaited.get_untracked());
+        text(SharedString::from(format!("awaited {seen:?}")))
+    }
+
+    #[test]
+    fn a_question_for_the_reader_keeps_apps_inline_as_an_approval_does() {
+        let mut app = start::<AwaitedReader>();
+        app.wait_for("text:awaited [true, false, true]")
+            .expect("a question and a secret request wait for the reader");
+    }
+
+    static OFF_UI_THREAD: std::sync::Mutex<Vec<bool>> = std::sync::Mutex::new(Vec::new());
+
+    #[component]
+    fn SaveFile() -> impl IntoElement {
+        let ui = std::thread::current().id();
+        let outcome = signal(String::new());
+        let owner = TaskOwner::here();
+        crate::ui::toast::toast_provider(
+            view()
+                .w_full()
+                .h_full()
+                .child(button(
+                    ButtonContent::Label("Save".into()),
+                    ButtonVariant::Ghost,
+                    ButtonSize::Xs,
+                    || false,
+                    move || {
+                        owner.spawn(async move {
+                            let file = DownloadBytes {
+                                name: "a.txt".into(),
+                                mime_type: "text/plain".into(),
+                                bytes: b"saved".to_vec(),
+                            };
+                            let result = save_with(file, move |path, bytes| {
+                                OFF_UI_THREAD
+                                    .lock()
+                                    .expect("log")
+                                    .push(std::thread::current().id() != ui);
+                                t3_client::mcp_apps::downloads::write_new_file(path, bytes)
+                            })
+                            .await;
+                            outcome.set(match result {
+                                Ok(()) => "saved".into(),
+                                Err(AppFailure::Refused(message)) => format!("refused: {message}"),
+                                Err(AppFailure::Failed(_)) => "failed".into(),
+                            });
+                        });
+                    },
+                ))
+                .child(text(move || outcome.get())),
+            crate::ui::toast::Position::TopRight,
+        )
+    }
+
+    fn save_folder(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("t3-mcp-save-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("folder");
+        dir
+    }
+
+    #[test]
+    fn a_chosen_file_is_written_off_the_ui_thread() {
+        let dir = save_folder("ok");
+        let mut app = start::<SaveFile>();
+        app.wait_for("role:button[Save]").expect("mounted");
+        app.on_pick_save_path(Some(dir.join("a.txt")))
+            .expect("fake dialog");
+        app.press("role:button[Save]").expect("save");
+        app.wait_for("text:saved").expect("saved");
+        assert_eq!(std::fs::read(dir.join("a.txt")).expect("file"), b"saved");
+        // The failing save's test writes here too: every write was off the UI thread.
+        let log = OFF_UI_THREAD.lock().expect("log").clone();
+        assert!(!log.is_empty() && log.iter().all(|off| *off), "{log:?}");
+        app.on_pick_save_path(None).expect("fake dialog");
+        app.press("role:button[Save]").expect("save");
+        app.wait_for("text:refused: Declined by the user.")
+            .expect("cancelled");
+        std::fs::remove_dir_all(dir).expect("clean");
+    }
+
+    #[test]
+    fn a_failed_save_says_so_in_a_toast() {
+        let dir = save_folder("fail");
+        // A folder with something in it where the file would go: the rename fails.
+        std::fs::create_dir(dir.join("a.txt")).expect("taken");
+        std::fs::write(dir.join("a.txt").join("x"), b"x").expect("not empty");
+        let mut app = start::<SaveFile>();
+        app.wait_for("role:button[Save]").expect("mounted");
+        app.on_pick_save_path(Some(dir.join("a.txt")))
+            .expect("fake dialog");
+        app.press("role:button[Save]").expect("save");
+        app.wait_for("text:failed").expect("the app hears it");
+        app.wait_for("text:Could not save a.txt.")
+            .expect("the reader hears it");
+        std::fs::remove_dir_all(dir).expect("clean");
+    }
+
+    #[component]
     fn FullScreenChrome() -> impl IntoElement {
         let waiting = signal(false);
         let app = AppFrame {
@@ -1027,6 +1261,42 @@ mod tests {
             mime_type: "text/plain".into(),
             bytes: bytes.to_vec(),
         }
+    }
+
+    #[component]
+    fn DownloadTotalCap() -> impl IntoElement {
+        let app = frame();
+        let outcome = signal(String::new());
+        TaskOwner::here().spawn(async move {
+            let whole = vec![0_u8; t3_client::thread_views::embedded_content::MAX_DOWNLOAD_BYTES];
+            let files = (0..5)
+                .map(|n| embedded(&format!("part{n}.bin"), &whole))
+                .collect::<Vec<_>>();
+            drop(whole);
+            let saved = Rc::new(Cell::new(0));
+            let count = saved.clone();
+            let result = download_files(
+                &app.requests,
+                "weather",
+                &files,
+                || true,
+                |_| futures::future::ready(true),
+                move |_: DownloadBytes| {
+                    count.set(count.get() + 1);
+                    futures::future::ready(Ok(()))
+                },
+            )
+            .await;
+            outcome.set(format!("saved {}, then {result:?}", saved.get()));
+        });
+        text(move || outcome.get())
+    }
+
+    #[test]
+    fn one_request_saves_four_whole_files_at_most() {
+        let mut app = start::<DownloadTotalCap>();
+        app.wait_for("text:saved 4, then Err(Refused(\"Too much to save at once.\"))")
+            .expect("the fifth is refused");
     }
 
     #[component]

@@ -132,20 +132,18 @@ fn download_name(uri: Option<&str>, name: Option<&str>) -> String {
         .filter(|s| !s.trim().is_empty())
         .or_else(|| uri.and_then(|uri| uri.split(['/', '?', '#']).rfind(|s| !s.is_empty())))
         .unwrap_or("download");
-    let mut safe = String::new();
-    let mut length = 0;
-    for c in raw.chars() {
-        let c = if c < ' ' || "\\/:*?\"<>|".contains(c) {
-            '-'
-        } else {
-            c
-        };
-        if length + c.len_utf16() > 200 {
-            break;
-        }
-        safe.push(c);
-        length += c.len_utf16();
-    }
+    // TS also cuts the name at 200 UTF-16 units here, which drops a long name's extension; the
+    // save's own name ([`downloads::safe_file_name`]) bounds it instead and keeps the extension.
+    let safe: String = raw
+        .chars()
+        .map(|c| {
+            if c < ' ' || "\\/:*?\"<>|".contains(c) {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
     if safe.is_empty() {
         "download".into()
     } else {

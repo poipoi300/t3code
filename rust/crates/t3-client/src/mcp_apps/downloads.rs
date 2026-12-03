@@ -12,6 +12,10 @@ use crate::thread_views::embedded_content::MAX_DOWNLOAD_BYTES;
 /// Rust only. TS bounds a request's files only by its 256 KiB message; a native save asks where
 /// to put each file, so one request asks at most this many times.
 pub const MAX_DOWNLOAD_FILES: usize = 16;
+/// Rust only: the most one request saves in all, four whole files. TS hands each file to the
+/// browser's download list; here each is held in memory and written in turn, so a request of
+/// sixteen 25 MiB files is refused part-way rather than costing 400 MiB.
+pub const MAX_DOWNLOAD_TOTAL_BYTES: usize = 4 * MAX_DOWNLOAD_BYTES;
 /// The longest file name most Linux file systems take (`NAME_MAX`), in UTF-8 bytes.
 pub const MAX_SAVED_NAME_BYTES: usize = 255;
 
@@ -25,8 +29,11 @@ pub struct DownloadBytes {
 
 /// The name a save suggests for a name an app chose (TS: the browser's own download naming).
 pub fn safe_file_name(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    // Composed first, as most file systems and every save dialog show names: a cut then never
+    // separates a letter from its accent where one character can hold both.
     let mapped: String = name
-        .chars()
+        .nfc()
         .filter(|&c| !invisible(c))
         .map(|c| {
             if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') || "/\\:*?\"<>|".contains(c) {
@@ -41,7 +48,12 @@ pub fn safe_file_name(name: &str) -> String {
     if trimmed.is_empty() {
         return "download".into();
     }
-    let stem = trimmed.split('.').next().unwrap_or_default();
+    // Windows reads `com1 .txt` as the device too: trailing spaces and dots leave the stem.
+    let stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ');
     let reserved = matches!(
         stem.to_ascii_uppercase().as_str(),
         "CON" | "PRN" | "AUX" | "NUL"
@@ -68,7 +80,7 @@ fn invisible(c: char) -> bool {
     )
 }
 
-/// `name` cut to [`MAX_SAVED_NAME_BYTES`] at a character boundary, keeping a short extension.
+/// `name` cut to [`MAX_SAVED_NAME_BYTES`] at a grapheme boundary, keeping a short extension.
 fn fit(name: &str) -> String {
     if name.len() <= MAX_SAVED_NAME_BYTES {
         return name.to_owned();
@@ -78,14 +90,23 @@ fn fit(name: &str) -> String {
         .map(|at| &name[at..])
         .filter(|extension| extension.len() <= 16 && extension.len() < name.len());
     let extension = extension.unwrap_or("");
-    let mut stem = &name[..name.len() - extension.len()];
+    let stem = &name[..name.len() - extension.len()];
     let room = MAX_SAVED_NAME_BYTES - extension.len();
-    let mut end = room.min(stem.len());
-    while !stem.is_char_boundary(end) {
-        end -= 1;
-    }
-    stem = &stem[..end];
-    format!("{stem}{extension}")
+    // At a grapheme boundary: a letter and the marks drawn on it stay together.
+    let end = unicode_segmentation::UnicodeSegmentation::grapheme_indices(stem, true)
+        .map(|(at, grapheme)| at + grapheme.len())
+        .take_while(|end| *end <= room)
+        .last()
+        // One grapheme longer than the room (a letter under hundreds of marks) is cut at a
+        // character instead, so the name never becomes a bare, hidden extension.
+        .unwrap_or_else(|| {
+            let mut end = room.min(stem.len());
+            while !stem.is_char_boundary(end) {
+                end -= 1;
+            }
+            end
+        });
+    format!("{}{extension}", &stem[..end])
 }
 
 /// TS: `Save ${names} from ${app.server}?`, naming each file as it will be suggested.
@@ -115,6 +136,22 @@ pub fn check_download_count(files: &[AppDownload]) -> Result<(), AppFailure> {
         ));
     }
     Ok(())
+}
+
+/// The bytes one request has saved so far, against [`MAX_DOWNLOAD_TOTAL_BYTES`].
+#[derive(Debug, Default)]
+pub struct DownloadTotal(usize);
+
+impl DownloadTotal {
+    /// Counts `file`, or refuses it (counting nothing) when it would pass the total.
+    pub fn add(&mut self, file: &DownloadBytes) -> Result<(), AppFailure> {
+        let next = self.0.saturating_add(file.bytes.len());
+        if next > MAX_DOWNLOAD_TOTAL_BYTES {
+            return Err(AppFailure::Refused("Too much to save at once.".into()));
+        }
+        self.0 = next;
+        Ok(())
+    }
 }
 
 /// TS `downloadFile`'s per-file checks: an embedded file's bytes, or the first content of the
@@ -158,28 +195,116 @@ pub fn download_bytes(
 /// replacing a file there). The bytes go to a new file beside it first, so a failed write leaves
 /// any file at `path` as it was; the new file is then renamed over `path`, which replaces a
 /// symbolic link there rather than writing through it. Nothing is made executable or opened.
+///
+/// On Unix the chosen folder is opened once and every step works in it, so swapping that folder
+/// (or one above it) for a link during the save cannot move the file elsewhere, and only the
+/// file written is renamed: a partial name swapped for another file or a link is refused. Another
+/// process of the same user can still delete or replace files in the folder it can write.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_new_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
+    write_new_file_with(path, bytes, || {})
+}
+
+/// A name for the partial file, never derived from the chosen name, which can already be as long
+/// as a name may be.
+#[cfg(not(target_arch = "wasm32"))]
+fn partial_name() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        ".t3-save-{}-{}.part",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// How many partial names are tried before the save gives up.
+#[cfg(not(target_arch = "wasm32"))]
+const PARTIAL_TRIES: usize = 16;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn split_target(path: &std::path::Path) -> std::io::Result<(&std::path::Path, &std::ffi::OsStr)> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?;
     let folder = path
         .parent()
         .filter(|folder| !folder.as_os_str().is_empty())
         .unwrap_or(std::path::Path::new("."));
-    if path.file_name().is_none() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "no file name",
-        ));
+    Ok((folder, name))
+}
+
+/// [`write_new_file`], running `written` once the bytes are synced and before the rename: where a
+/// test stands in for another process racing the save.
+#[cfg(unix)]
+fn write_new_file_with(
+    path: &std::path::Path,
+    bytes: &[u8],
+    written: impl FnOnce(),
+) -> std::io::Result<()> {
+    use rustix::fs::{AtFlags, Mode, OFlags};
+    use std::io::Write;
+    let (folder, name) = split_target(path)?;
+    let dir = rustix::fs::open(
+        folder,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let mut written = Some(written);
+    for _ in 0..PARTIAL_TRIES {
+        let partial = partial_name();
+        // CREATE with EXCL fails on any name already there, a link included: never followed.
+        let file = match rustix::fs::openat(
+            &dir,
+            partial.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o666),
+        ) {
+            Ok(file) => file,
+            Err(rustix::io::Errno::EXIST) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let mut file = std::fs::File::from(file);
+        let saved = file
+            .write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| {
+                if let Some(written) = written.take() {
+                    written();
+                }
+                let ours = rustix::fs::fstat(&file)?;
+                let there = rustix::fs::statat(&dir, partial.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+                if (ours.st_dev, ours.st_ino) != (there.st_dev, there.st_ino) {
+                    return Err(std::io::Error::other("the file being saved was replaced"));
+                }
+                rustix::fs::renameat(&dir, partial.as_str(), &dir, name)?;
+                // The rename itself outlives a crash.
+                rustix::fs::fsync(&dir)?;
+                Ok(())
+            });
+        if saved.is_err() {
+            let _ = rustix::fs::unlinkat(&dir, partial.as_str(), AtFlags::empty());
+        }
+        return saved;
     }
-    for _ in 0..16 {
-        // Not derived from the chosen name, which can already be as long as a name may be.
-        let partial = folder.join(format!(
-            ".t3-save-{}-{}.part",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free name for the partial file",
+    ))
+}
+
+/// [`write_new_file`] where the folder cannot be held open (Windows): by path.
+#[cfg(not(any(unix, target_arch = "wasm32")))]
+fn write_new_file_with(
+    path: &std::path::Path,
+    bytes: &[u8],
+    written: impl FnOnce(),
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let (folder, _) = split_target(path)?;
+    let mut written = Some(written);
+    for _ in 0..PARTIAL_TRIES {
+        let partial = folder.join(partial_name());
         // `create_new` never opens an existing file or follows a link at the partial's name.
         let mut file = match std::fs::OpenOptions::new()
             .write(true)
@@ -190,14 +315,19 @@ pub fn write_new_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         };
-        let written = file
+        let saved = file
             .write_all(bytes)
             .and_then(|()| file.sync_all())
-            .and_then(|()| std::fs::rename(&partial, path));
-        if written.is_err() {
+            .and_then(|()| {
+                if let Some(written) = written.take() {
+                    written();
+                }
+                std::fs::rename(&partial, path)
+            });
+        if saved.is_err() {
             let _ = std::fs::remove_file(&partial);
         }
-        return written;
+        return saved;
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::AlreadyExists,

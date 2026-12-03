@@ -1,6 +1,7 @@
 mod html;
 mod image;
 mod mcp;
+pub(crate) use mcp::reader_awaited;
 
 use std::collections::BTreeMap;
 

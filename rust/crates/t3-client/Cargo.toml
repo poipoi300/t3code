@@ -26,6 +26,10 @@ unicode-normalization = "0.1"
 unicode-segmentation = "1"
 unicode-general-category = "1"
 
+[target.'cfg(unix)'.dependencies]
+# The save of an app's download works in the folder it opened (`mcp_apps::downloads`).
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 p256 = { version = "0.13", features = ["ecdsa"] }
 

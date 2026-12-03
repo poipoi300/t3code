@@ -120,6 +120,8 @@ struct CoordinatorState {
     active: Option<PendingConfirmation>,
     queued: VecDeque<PendingConfirmation>,
     listeners: BTreeMap<usize, Rc<dyn Fn()>>,
+    /// Hear every change without hosting the dialog: a request with no host is still refused.
+    observers: BTreeMap<usize, Rc<dyn Fn()>>,
     next_listener: usize,
     next_request: usize,
 }
@@ -267,10 +269,41 @@ impl ConfirmDialogCoordinator {
     }
 
     fn publish(&self) {
-        let listeners: Vec<_> = self.0.borrow().listeners.values().cloned().collect();
+        let inner = self.0.borrow();
+        let listeners: Vec<_> = inner
+            .listeners
+            .values()
+            .chain(inner.observers.values())
+            .cloned()
+            .collect();
+        drop(inner);
         for listener in listeners {
             listener();
         }
+    }
+
+    /// Whether a confirmation is up or waiting, as a signal that lives as long as the caller's
+    /// owner: for a surface that must step aside for one.
+    pub fn activity(&self) -> ReadSignal<bool> {
+        let active = signal(self.is_confirm_dialog_active());
+        let id = {
+            let mut inner = self.0.borrow_mut();
+            let id = inner.next_listener;
+            inner.next_listener += 1;
+            let reading = self.clone();
+            inner.observers.insert(
+                id,
+                Rc::new(move || {
+                    let _ = active.try_set(reading.is_confirm_dialog_active());
+                }),
+            );
+            id
+        };
+        let coordinator = self.clone();
+        cleanup(move || {
+            coordinator.0.borrow_mut().observers.remove(&id);
+        });
+        active.read_only()
     }
 }
 
@@ -355,6 +388,11 @@ pub fn request_revert_dialog(
 
 pub fn is_confirm_dialog_active() -> bool {
     COORDINATOR.with(ConfirmDialogCoordinator::is_confirm_dialog_active)
+}
+
+/// [`is_confirm_dialog_active`] as a signal of the app-wide coordinator.
+pub fn confirm_dialog_activity() -> ReadSignal<bool> {
+    COORDINATOR.with(ConfirmDialogCoordinator::activity)
 }
 
 #[derive(Debug, PartialEq, Eq)]

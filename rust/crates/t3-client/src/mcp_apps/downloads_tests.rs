@@ -65,6 +65,53 @@ fn a_saved_name_fits_the_file_system_and_keeps_its_extension() {
 }
 
 #[test]
+fn a_long_name_from_the_app_keeps_its_extension_once_saved() {
+    // The app's own name is not cut before the save names it (TS cuts at 200 units first).
+    let long = format!("{}.pdf", "a".repeat(258));
+    let files = super::super::read_downloads(&json!([
+        {"type":"resource","resource":{"uri":"file://x","name":long,"text":"hello"}},
+        {"type":"resource_link","uri":"https://test/a.pdf","name":long}
+    ]))
+    .expect("downloads");
+    for file in &files {
+        let saved = safe_file_name(file.name());
+        assert!(saved.ends_with(".pdf"), "{saved}");
+        assert_eq!(saved.len(), MAX_SAVED_NAME_BYTES);
+    }
+}
+
+#[test]
+fn a_saved_name_is_composed_before_it_is_cut_and_never_splits_a_character() {
+    // Decomposed: e + combining acute, which composes to one character.
+    let decomposed = format!("{}e\u{0301}.pdf", "a".repeat(249));
+    assert_eq!(decomposed.len(), 256);
+    assert_eq!(
+        safe_file_name(&decomposed),
+        format!("{}\u{e9}.pdf", "a".repeat(249))
+    );
+    // g + combining tilde has no composed form: a cut keeps the pair together.
+    let clusters = format!("{}.txt", "g\u{0303}".repeat(100));
+    let saved = safe_file_name(&clusters);
+    assert!(saved.len() <= MAX_SAVED_NAME_BYTES, "{}", saved.len());
+    assert!(saved.ends_with("g\u{0303}.txt"), "{saved:?}");
+    let stem = saved.trim_end_matches(".txt");
+    assert_eq!(stem.matches('g').count(), stem.matches('\u{0303}').count());
+    // One grapheme longer than a name may be: cut inside it rather than lose the stem.
+    let saved = safe_file_name(&format!("e{}.txt", "\u{0301}".repeat(200)));
+    assert!(
+        saved.starts_with('\u{e9}') && saved.ends_with(".txt"),
+        "{saved:?}"
+    );
+    assert!(saved.len() <= MAX_SAVED_NAME_BYTES);
+}
+
+#[test]
+fn a_device_name_with_trailing_spaces_is_still_a_device_name() {
+    assert_eq!(safe_file_name("com1 .txt"), "_com1 .txt");
+    assert_eq!(safe_file_name("nul. .txt"), "_nul. .txt");
+}
+
+#[test]
 fn the_prompt_names_each_file_as_it_will_be_saved_and_the_server_on_one_line() {
     assert_eq!(
         download_prompt(
@@ -86,6 +133,35 @@ fn one_request_saves_at_most_sixteen_files() {
             "Too many files to save at once.".into()
         ))
     );
+}
+
+#[test]
+fn one_request_saves_at_most_a_hundred_mebibytes_in_all() {
+    let file = |len: usize| DownloadBytes {
+        name: "part.bin".into(),
+        mime_type: "application/octet-stream".into(),
+        bytes: vec![0; len],
+    };
+    let mut total = DownloadTotal::default();
+    for _ in 0..4 {
+        total
+            .add(&file(MAX_DOWNLOAD_BYTES))
+            .expect("within the total");
+    }
+    assert_eq!(MAX_DOWNLOAD_TOTAL_BYTES, 4 * MAX_DOWNLOAD_BYTES);
+    assert_eq!(
+        total.add(&file(1)),
+        Err(AppFailure::Refused("Too much to save at once.".into()))
+    );
+    // A refused file does not count.
+    assert_eq!(
+        total.add(&file(1)),
+        Err(AppFailure::Refused("Too much to save at once.".into()))
+    );
+    let mut fresh = DownloadTotal::default();
+    fresh
+        .add(&file(MAX_DOWNLOAD_TOTAL_BYTES))
+        .expect("exactly the total");
 }
 
 #[test]
@@ -240,6 +316,50 @@ mod files {
         assert!(write_new_file(&dir.join("a.txt"), b"saved").is_err());
         assert_eq!(std::fs::read(&victim).expect("victim"), b"keep");
         assert!(!dir.join("a.txt").exists());
+        std::fs::remove_dir_all(dir).expect("clean");
+    }
+
+    #[test]
+    fn a_folder_swapped_during_the_save_does_not_redirect_it() {
+        let dir = folder("swap-folder");
+        let chosen = dir.join("chosen");
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir(&chosen).expect("chosen");
+        std::fs::create_dir(&elsewhere).expect("elsewhere");
+        let moved = dir.join("moved");
+        let written = write_new_file_with(&chosen.join("a.txt"), b"saved", || {
+            // Another process of the same user swaps the chosen folder for a link elsewhere.
+            std::fs::rename(&chosen, &moved).expect("move");
+            std::os::unix::fs::symlink(&elsewhere, &chosen).expect("link");
+        });
+        assert!(written.is_ok(), "{written:?}");
+        assert!(entries(&elsewhere).is_empty(), "{:?}", entries(&elsewhere));
+        assert_eq!(entries(&moved), ["a.txt"]);
+        assert_eq!(std::fs::read(moved.join("a.txt")).expect("saved"), b"saved");
+        std::fs::remove_dir_all(dir).expect("clean");
+    }
+
+    #[test]
+    fn a_partial_file_swapped_for_a_link_is_never_renamed_into_place() {
+        let dir = folder("swap-partial");
+        let target = dir.join("target.txt");
+        std::fs::write(&target, b"keep").expect("target");
+        let path = dir.join("a.txt");
+        let written = write_new_file_with(&path, b"saved", || {
+            for entry in std::fs::read_dir(&dir).expect("list") {
+                let entry = entry.expect("entry").path();
+                if entry
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(".t3-save-"))
+                {
+                    std::fs::remove_file(&entry).expect("unlink");
+                    std::os::unix::fs::symlink(&target, &entry).expect("link");
+                }
+            }
+        });
+        assert!(written.is_err());
+        assert!(!path.exists() && std::fs::symlink_metadata(&path).is_err());
+        assert_eq!(std::fs::read(&target).expect("target"), b"keep");
         std::fs::remove_dir_all(dir).expect("clean");
     }
 }
