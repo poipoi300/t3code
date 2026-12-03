@@ -4,7 +4,7 @@
 //! Everything is read below the source's known roots through [`Root`]; names that the browser's
 //! own metadata supplies are only ever *looked up* there, never trusted as paths.
 use super::{
-    confine::{self, Refusal, Root},
+    confine::{Pinned, Refusal, Root},
     cookies::count_cookies,
     lock,
     sources::{
@@ -82,6 +82,15 @@ pub fn is_safe_profile_directory(directory: &str) -> bool {
         && !directory.contains(['/', '\\', '\0'])
 }
 
+/// A relative directory as listed: the root itself is ".", never the empty string.
+fn dot_if_empty(path: PathBuf) -> String {
+    if path.as_os_str().is_empty() {
+        ".".to_owned()
+    } else {
+        path.to_string_lossy().into_owned()
+    }
+}
+
 /// A directory for the Firefox profile at `candidate`. `IsRelative=0` profiles are accepted only
 /// inside a known root: an absolute path in `profiles.ini` is not enough to be read.
 fn firefox_directory(
@@ -102,7 +111,8 @@ fn firefox_directory(
         resolved.strip_prefix(root.configured()).ok()?;
         // An alternate install keeps absolute paths so reads and locks use that installation.
         return Some(if root.is_primary() {
-            lexical_normalize(path).to_string_lossy().into_owned()
+            // `path.normalize(".")` is ".": the profile is the root itself.
+            dot_if_empty(lexical_normalize(path))
         } else {
             resolved.to_string_lossy().into_owned()
         });
@@ -117,7 +127,7 @@ fn firefox_directory(
         .map(|(known, relative)| {
             // Profiles under the primary root stay relative, as TypeScript lists them.
             if known.is_primary() && known.configured() == root.configured() {
-                relative.to_string_lossy().into_owned()
+                dot_if_empty(relative)
             } else {
                 normal.to_string_lossy().into_owned()
             }
@@ -219,7 +229,7 @@ pub fn resolve_cookie_database(
     definition: &SourceDefinition,
     roots: &[Root],
     directory: &str,
-) -> Result<Option<PathBuf>, Refusal> {
+) -> Result<Option<Pinned>, Refusal> {
     for root in roots {
         let Some((relative, _)) = relative_in(root, directory) else {
             continue;
@@ -233,7 +243,7 @@ pub fn resolve_cookie_database(
         for candidate in cookie_database_candidates(definition.engine) {
             let mut path = relative.clone();
             path.extend(candidate.iter());
-            match root.file(&path) {
+            match root.pin(&path) {
                 Ok(found) => return Ok(Some(found)),
                 Err(Refusal::Missing) => {}
                 Err(other) => return Err(other),
@@ -271,9 +281,9 @@ fn list_chromium(definition: &SourceDefinition, roots: &[Root]) -> Vec<Profile> 
         return Vec::new();
     };
     let declared: Vec<Profile> = root
-        .file(Path::new("Local State"))
+        .pin(Path::new("Local State"))
         .ok()
-        .and_then(|path| confine::read_bounded(&path, MAX_METADATA_BYTES).ok())
+        .and_then(|file| file.read_bounded(MAX_METADATA_BYTES).ok())
         .and_then(|bytes| serde_json::from_slice::<LocalState>(&bytes).ok())
         .and_then(|state| state.profile?.info_cache)
         .map(|entries| {
@@ -339,9 +349,9 @@ fn read_dir_names(directory: &Path) -> Vec<String> {
 
 fn list_firefox_in(definition: &SourceDefinition, roots: &[Root], root: &Root) -> Vec<Profile> {
     let declared = root
-        .file(Path::new("profiles.ini"))
+        .pin(Path::new("profiles.ini"))
         .ok()
-        .and_then(|path| confine::read_bounded(&path, MAX_METADATA_BYTES).ok())
+        .and_then(|file| file.read_bounded(MAX_METADATA_BYTES).ok())
         .map(|bytes| parse_firefox_profiles(&String::from_utf8_lossy(&bytes), roots, root))
         .unwrap_or_default();
     // Declared profiles may be stale or never launched; scan for unlisted stores if none has a

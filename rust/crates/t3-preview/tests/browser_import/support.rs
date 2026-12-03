@@ -13,7 +13,7 @@ use std::{
 use t3_preview::browser_import::{
     cookies::ImportedCookie,
     decrypt::{KeyFailure, derive_key},
-    importer::{AllowAll, BrowserImporter, CookieSink, ImportPolicy, Keyring, SinkFailure},
+    importer::{AllowAll, BrowserImporter, CookieSink, ImportPolicy, Keyring, SinkFailure, Target},
     sources::{HostPlatform, PathContext},
 };
 
@@ -45,6 +45,11 @@ impl Home {
             (name == "HOME").then(|| home.clone())
         })
     }
+}
+
+/// A fixture database, pinned as the importer pins one it resolved.
+pub fn at(path: &Path) -> t3_preview::browser_import::confine::Pinned {
+    t3_preview::browser_import::confine::Pinned::at(path).expect("pinned")
 }
 
 pub fn mkdir(path: &Path) {
@@ -252,6 +257,7 @@ pub struct SinkLog {
     pub flushed: Vec<String>,
     pub reject_names: BTreeSet<String>,
     pub existence_checks: usize,
+    pub abandoned: Vec<String>,
 }
 
 #[derive(Clone, Default)]
@@ -277,7 +283,9 @@ impl FakeSink {
 
 #[async_trait]
 impl CookieSink for FakeSink {
-    async fn profile_exists(&self, profile_id: &str) -> Result<bool, SinkFailure> {
+    /// A new profile is claimed under the lock, as a directory is created; an existing one is
+    /// accepted whether or not it was opened before.
+    async fn prepare(&self, target: Target<'_>) -> Result<(), SinkFailure> {
         let first = !self.gated.swap(true, std::sync::atomic::Ordering::SeqCst);
         if first && let Some(entered) = &self.entered {
             entered.notify_one();
@@ -287,7 +295,15 @@ impl CookieSink for FakeSink {
         }
         let mut log = self.log.lock().unwrap();
         log.existence_checks += 1;
-        Ok(log.existing.contains(profile_id))
+        match target {
+            Target::New(id) if !log.existing.insert(id.to_owned()) => Err(SinkFailure),
+            _ => Ok(()),
+        }
+    }
+    async fn abandon(&self, profile_id: &str) {
+        let mut log = self.log.lock().unwrap();
+        log.existing.remove(profile_id);
+        log.abandoned.push(profile_id.to_owned());
     }
     async fn set(&self, profile_id: &str, cookie: &ImportedCookie) -> Result<(), SinkFailure> {
         let mut log = self.log.lock().unwrap();
@@ -364,4 +380,72 @@ pub fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut out = BTreeMap::new();
     walk(root, &mut out);
     out
+}
+
+/// A keyring that runs `hook` while it is asked, as a slow keyring prompt would let the user or
+/// another process change files in the meantime.
+pub struct HookKeyring(pub Box<dyn Fn() + Send + Sync>);
+impl Keyring for HookKeyring {
+    fn secret(&self, _application: &str) -> Result<Option<String>, KeyFailure> {
+        (self.0)();
+        Ok(None)
+    }
+}
+
+/// A keyring whose first answer waits until the test releases it.
+#[derive(Clone)]
+pub struct GatedKeyring {
+    pub entered: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    pub released: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    pub finished: Arc<std::sync::atomic::AtomicBool>,
+    first: Arc<std::sync::atomic::AtomicBool>,
+}
+impl GatedKeyring {
+    pub fn new() -> Self {
+        Self {
+            entered: Arc::default(),
+            released: Arc::default(),
+            finished: Arc::default(),
+            first: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }
+    }
+    pub fn wait_entered(&self) {
+        let (lock, condvar) = &*self.entered;
+        let mut entered = lock.lock().unwrap();
+        while !*entered {
+            entered = condvar.wait(entered).unwrap();
+        }
+    }
+    pub fn release(&self) {
+        let (lock, condvar) = &*self.released;
+        *lock.lock().unwrap() = true;
+        condvar.notify_all();
+    }
+}
+impl Keyring for GatedKeyring {
+    fn secret(&self, _application: &str) -> Result<Option<String>, KeyFailure> {
+        if self.first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            {
+                let (lock, condvar) = &*self.entered;
+                *lock.lock().unwrap() = true;
+                condvar.notify_all();
+            }
+            let (lock, condvar) = &*self.released;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = condvar.wait(released).unwrap();
+            }
+            self.finished
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(None)
+    }
+}
+
+pub fn importer_with(
+    home: &Home,
+    sink: Arc<dyn CookieSink>,
+    keyring: Arc<dyn Keyring>,
+) -> BrowserImporter {
+    BrowserImporter::new(home.context(), sink, keyring, Arc::new(AllowAll))
 }

@@ -5,7 +5,7 @@
 //! into a private directory and read there, so the browser's files are never written, locked or
 //! replayed, and a corrupt or hostile database can only fail the copy.
 use super::{
-    confine::{self, Refusal},
+    confine::{self, Pinned, Refusal},
     decrypt::{KeyFailure, KeyMaterial, decrypt_value},
 };
 use rusqlite::{Connection, OpenFlags, limits::Limit};
@@ -15,7 +15,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Largest cookie database (or write-ahead log) that is read. A real one is a few megabytes.
+/// Largest cookie database, with its write-ahead log, that is read. A real one is a few
+/// megabytes.
 pub const MAX_DATABASE_BYTES: u64 = 128 * 1024 * 1024;
 /// Most cookie rows read from one database. Chromium itself keeps about 3,300.
 pub const MAX_COOKIE_ROWS: usize = 100_000;
@@ -23,6 +24,8 @@ pub const MAX_COOKIE_ROWS: usize = 100_000;
 const MAX_COLUMN_BYTES: i32 = 64 * 1024;
 /// Bound on SQL program size, so a hostile schema cannot make a statement expensive to compile.
 const MAX_VDBE_OPS: i32 = 25_000;
+/// Bound on the text of any statement, including the schema SQLite parses.
+const MAX_SQL_BYTES: i32 = 64 * 1024;
 const READ_DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,9 +125,10 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// `database` has been resolved inside a confined root. Its `-wal` sibling comes along so
-    /// writes the browser had not yet checkpointed are not lost; a missing one is fine.
-    pub fn copy(database: &Path) -> Result<Self, ReadFailure> {
+    /// `database` has been resolved inside a confined root. Its `-wal` sibling, opened from the
+    /// same directory, comes along so writes the browser had not yet checkpointed are not lost;
+    /// a missing one is fine. Together they stay within [`MAX_DATABASE_BYTES`].
+    pub fn copy(database: &Pinned) -> Result<Self, ReadFailure> {
         let directory = tempfile::Builder::new()
             .prefix("t3code-cookie-import-")
             .tempdir()
@@ -135,18 +139,27 @@ impl Snapshot {
             std::os::unix::fs::PermissionsExt::from_mode(0o700),
         )
         .map_err(|_| ReadFailure::ReadFailed)?;
-        let name = database
-            .file_name()
-            .ok_or(ReadFailure::ReadFailed)?
-            .to_owned();
-        let path = directory.path().join(&name);
-        confine::copy_bounded(database, &path, MAX_DATABASE_BYTES)?;
-        let mut wal_name = name;
-        wal_name.push("-wal");
-        let wal = database.with_file_name(&wal_name);
-        match confine::copy_bounded(&wal, &directory.path().join(&wal_name), MAX_DATABASE_BYTES) {
-            Ok(()) | Err(Refusal::Missing) => {}
+        // Both files are opened before either is copied, so their sizes are checked together.
+        let main = database.open(MAX_DATABASE_BYTES)?;
+        let wal_source = database.sibling("-wal");
+        let wal = match wal_source.open(MAX_DATABASE_BYTES) {
+            Ok(file) => Some(file),
+            Err(Refusal::Missing) => None,
             Err(refusal) => return Err(refusal.into()),
+        };
+        let main_size = confine::size(&main)?;
+        let wal_size = wal.as_ref().map(confine::size).transpose()?.unwrap_or(0);
+        if main_size.saturating_add(wal_size) > MAX_DATABASE_BYTES {
+            return Err(ReadFailure::ReadFailed);
+        }
+        let path = directory.path().join(database.name());
+        confine::copy_open(main, &path, MAX_DATABASE_BYTES - wal_size)?;
+        if let Some(wal) = wal {
+            confine::copy_open(
+                wal,
+                &directory.path().join(wal_source.name()),
+                MAX_DATABASE_BYTES - main_size,
+            )?;
         }
         Ok(Self {
             _directory: directory,
@@ -165,7 +178,10 @@ impl Snapshot {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         connection.pragma_update(None, "query_only", true)?;
+        // Functions named in the schema (views, triggers, defaults) are not run on its say-so.
+        connection.pragma_update(None, "trusted_schema", false)?;
         connection.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_COLUMN_BYTES)?;
+        connection.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, MAX_SQL_BYTES)?;
         connection.set_limit(Limit::SQLITE_LIMIT_VDBE_OP, MAX_VDBE_OPS)?;
         let deadline = Instant::now() + READ_DEADLINE;
         connection.progress_handler(1000, Some(move || Instant::now() > deadline))?;
@@ -173,18 +189,74 @@ impl Snapshot {
     }
 }
 
-/// Only a real table is read: a view named `cookies` could hide an arbitrarily expensive query.
+/// Only an ordinary table is read: a view named `cookies` could hide an arbitrarily expensive
+/// query, a virtual table would load its module, and a generated column computes an expression
+/// the file chose for every row. As in the file viewer (`file_formats/sqlite.rs`), a table whose
+/// schema text declares it virtual is refused even when its row claims a b-tree.
 fn is_table(connection: &Connection, name: &str) -> Result<bool, ReadFailure> {
-    Ok(connection.query_row(
-        "select count(*) from sqlite_master where type = 'table' and name = ?1",
+    let Some((has_btree, sql)) = connection
+        .query_row(
+            "select rootpage != 0, sql from sqlite_master where type = 'table' and name = ?1",
+            [name],
+            |row| Ok((row.get::<_, bool>(0)?, row.get::<_, String>(1)?)),
+        )
+        .map(Some)
+        .or_else(|error| match error {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })?
+    else {
+        return Ok(false);
+    };
+    if !has_btree || declares_virtual(&sql) {
+        return Ok(false);
+    }
+    // `hidden` is 2 or 3 for a generated column (`table_xinfo`).
+    let generated: i64 = connection.query_row(
+        "select count(*) from pragma_table_xinfo(?1) where hidden in (2, 3)",
         [name],
-        |row| row.get::<_, i64>(0),
-    )? == 1)
+        |row| row.get(0),
+    )?;
+    Ok(generated == 0)
+}
+
+/// The words of schema text, skipping comments and punctuation (as `file_formats/sqlite.rs`).
+fn words(sql: &str) -> impl Iterator<Item = &str> {
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut rest = sql;
+    std::iter::from_fn(move || {
+        loop {
+            if let Some(after) = rest.strip_prefix("--") {
+                rest = after.split_once('\n').map_or("", |(_, next)| next);
+            } else if let Some(after) = rest.strip_prefix("/*") {
+                rest = after.split_once("*/").map_or("", |(_, next)| next);
+            } else {
+                let mut characters = rest.chars();
+                let first = characters.next()?;
+                if !is_word(first) {
+                    rest = characters.as_str();
+                    continue;
+                }
+                let end = rest.find(|c| !is_word(c)).unwrap_or(rest.len());
+                let (word, after) = rest.split_at(end);
+                rest = after;
+                return Some(word);
+            }
+        }
+    })
+}
+
+/// Whether SQLite reads this schema text as `CREATE VIRTUAL TABLE`, however it is spaced or
+/// commented.
+fn declares_virtual(sql: &str) -> bool {
+    words(sql)
+        .nth(1)
+        .is_some_and(|word| word.eq_ignore_ascii_case("virtual"))
 }
 
 /// How many cookies a profile holds, as shown in the wizard. Firefox counts default-container
 /// cookies only because containers cannot be represented in the destination.
-pub fn count_cookies(database: &Path, firefox: bool) -> Option<i64> {
+pub fn count_cookies(database: &Pinned, firefox: bool) -> Option<i64> {
     let snapshot = Snapshot::copy(database).ok()?;
     let connection = snapshot.connection().ok()?;
     let (table, sql) = if firefox {
@@ -216,7 +288,7 @@ fn webkit_to_unix(seconds: i64) -> Option<i64> {
     (seconds > 0).then(|| seconds - WEBKIT_EPOCH_OFFSET_SECONDS)
 }
 
-pub fn read_chromium(database: &Path, keys: &KeyMaterial) -> Result<CookieRead, ReadFailure> {
+pub fn read_chromium(database: &Pinned, keys: &KeyMaterial) -> Result<CookieRead, ReadFailure> {
     let snapshot = Snapshot::copy(database)?;
     let connection = snapshot.connection()?;
     if !is_table(&connection, "cookies")? || !is_table(&connection, "meta")? {
@@ -327,7 +399,7 @@ fn same_site_firefox(value: Option<i64>, raw: Option<i64>) -> SameSite {
     }
 }
 
-pub fn read_firefox(database: &Path) -> Result<CookieRead, ReadFailure> {
+pub fn read_firefox(database: &Pinned) -> Result<CookieRead, ReadFailure> {
     let snapshot = Snapshot::copy(database)?;
     let connection = snapshot.connection()?;
     if !is_table(&connection, "moz_cookies")? {

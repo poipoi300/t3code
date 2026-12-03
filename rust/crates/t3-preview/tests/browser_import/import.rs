@@ -87,17 +87,13 @@ async fn a_destination_that_already_exists_is_refused_before_any_secret_is_read(
 }
 
 #[tokio::test]
-async fn an_existing_target_must_exist_and_may_be_merged_into() {
+async fn an_existing_target_may_be_merged_into() {
     let home = Home::new();
     chrome(&home, &[ChromiumRow::plain("a.com", "one", "1")]);
     let sink = FakeSink::with_existing(&["work"]);
     let importer = importer(&home, &sink, &FakeKeyring::none());
-    let missing = importer
-        .import(&input(Id::Chrome, "Default"), Target::Existing("gone"))
-        .await
-        .expect_err("missing");
-    assert_eq!(missing.reason(), Reason::SessionUnavailable);
-    assert!(sink.written().is_empty());
+    // Whether a saved profile still exists is the client's check against its settings
+    // (`preview/settings/import.rs`); the host takes any profile that is not new.
     let merged = importer
         .import(&input(Id::Chrome, "Default"), Target::Existing("work"))
         .await
@@ -422,4 +418,168 @@ async fn errors_and_results_never_contain_a_cookie_value_or_a_path() {
         "profileLimitReached"
     );
     let _ = AllowAll;
+}
+
+fn sink_without_browser(
+    profiles: &std::path::Path,
+) -> Arc<t3_preview::browser_import::profile_sink::ChromiumProfileSink> {
+    Arc::new(
+        t3_preview::browser_import::profile_sink::ChromiumProfileSink::new(
+            "/nonexistent/chromium".into(),
+            profiles.to_path_buf(),
+        ),
+    )
+}
+
+#[tokio::test]
+async fn an_existing_profile_that_was_never_launched_is_a_valid_destination() {
+    // `resolvePartitionScope` maps "default" (or any saved profile) to its partition whether or
+    // not the browser ever ran it; the directory appears when it first does.
+    let home = Home::new();
+    chrome(&home, &[ChromiumRow::plain("a.com", "one", "1")]);
+    let profiles = home.outside().join("profiles");
+    let importer = importer_with(
+        &home,
+        sink_without_browser(&profiles),
+        Arc::new(FakeKeyring::none()),
+    );
+    let result = importer
+        .import(&input(Id::Chrome, "Default"), Target::Existing("default"))
+        .await;
+    // The destination is accepted; this sink has no browser, so the cookie itself is skipped.
+    let result = result.expect("an unlaunched profile is a destination");
+    assert_eq!((result.imported, result.skipped), (0, 1));
+}
+
+#[tokio::test]
+async fn a_new_profile_is_claimed_on_disk_before_any_secret_is_read() {
+    let home = Home::new();
+    chrome(&home, &[ChromiumRow::plain("a.com", "one", "1")]);
+    let profiles = home.outside().join("profiles");
+    let claimed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let keyring = {
+        let claimed = claimed.clone();
+        let directory = profiles.join("racer");
+        HookKeyring(Box::new(move || {
+            // Another writer creating the same profile now must find it taken.
+            let taken = std::fs::create_dir(&directory)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists);
+            claimed.store(taken, std::sync::atomic::Ordering::SeqCst);
+        }))
+    };
+    let importer = importer_with(&home, sink_without_browser(&profiles), Arc::new(keyring));
+    let _ = importer
+        .import(&input(Id::Chrome, "Default"), Target::New("racer"))
+        .await;
+    assert!(
+        claimed.load(std::sync::atomic::Ordering::SeqCst),
+        "the new profile's directory was claimed before the keyring was asked"
+    );
+}
+
+#[tokio::test]
+async fn a_new_profile_whose_directory_appeared_is_refused_and_left_alone() {
+    let home = Home::new();
+    chrome(&home, &[ChromiumRow::plain("a.com", "one", "1")]);
+    let profiles = home.outside().join("profiles");
+    write(&profiles.join("taken/marker"), "someone else's");
+    let keyring = FakeKeyring::none();
+    let importer = importer_with(
+        &home,
+        sink_without_browser(&profiles),
+        Arc::new(keyring.clone()),
+    );
+    let error = importer
+        .import(&input(Id::Chrome, "Default"), Target::New("taken"))
+        .await
+        .expect_err("taken");
+    assert_eq!(error.reason(), Reason::SessionUnavailable);
+    assert!(keyring.calls().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(profiles.join("taken/marker")).expect("kept"),
+        "someone else's"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_import_into_a_new_profile_gives_its_empty_directory_back() {
+    let home = Home::new();
+    let root = chrome_tree(&home, &[("Default", "One", 1)]);
+    std::fs::write(root.join("Default/Network/Cookies"), b"not a database").expect("corrupt");
+    let profiles = home.outside().join("profiles");
+    let importer = importer_with(
+        &home,
+        sink_without_browser(&profiles),
+        Arc::new(FakeKeyring::none()),
+    );
+    let error = importer
+        .import(&input(Id::Chrome, "Default"), Target::New("fresh"))
+        .await
+        .expect_err("unreadable");
+    assert_eq!(error.reason(), Reason::ReadFailed);
+    assert!(!profiles.join("fresh").exists());
+}
+
+#[test]
+fn a_cancelled_import_holds_the_slot_until_its_blocking_work_ends() {
+    let home = Home::new();
+    chrome(&home, &[ChromiumRow::plain("a.com", "one", "1")]);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let keyring = GatedKeyring::new();
+    // Declared after the runtime so it drops first: a failed assertion must not leave the
+    // runtime waiting forever on the gated keyring thread.
+    struct ReleaseOnDrop(GatedKeyring);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    let _release = ReleaseOnDrop(keyring.clone());
+    let sink = FakeSink::default();
+    let importer = Arc::new(importer_with(
+        &home,
+        Arc::new(sink.clone()),
+        Arc::new(keyring.clone()),
+    ));
+    let first = {
+        let importer = importer.clone();
+        runtime.spawn(async move {
+            importer
+                .import(&input(Id::Chrome, "Default"), Target::New("profile-a"))
+                .await
+        })
+    };
+    keyring.wait_entered();
+    first.abort();
+    let _ = runtime.block_on(first);
+    // The first import's blocking read is still inside the keyring.
+    let second =
+        runtime.block_on(importer.import(&input(Id::Chrome, "Default"), Target::New("profile-b")));
+    assert_eq!(
+        second.expect_err("still busy").reason(),
+        Reason::ReadFailed,
+        "a cancelled import's detached work still holds the slot"
+    );
+    keyring.release();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let third = loop {
+        let attempt = runtime
+            .block_on(importer.import(&input(Id::Chrome, "Default"), Target::New("profile-c")));
+        if attempt.is_ok() || std::time::Instant::now() > deadline {
+            break attempt;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(keyring.finished.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(third.expect("free once the work ended").imported, 1);
+    assert!(
+        sink.written()
+            .iter()
+            .all(|(profile, _)| profile == "profile-c"),
+        "the cancelled import wrote nothing"
+    );
 }

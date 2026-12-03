@@ -2,6 +2,7 @@
 //!
 //! Ports `BrowserImport.make` (`importCookies`, `listSources`, `writeCookies`).
 use super::{
+    confine::Pinned,
     cookies::{CookieRead, ImportedCookie, ReadFailure, read_chromium, read_firefox},
     decrypt::{KeyFailure, KeyMaterial},
     discovery::{list_source_profiles, open_roots, resolve_cookie_database, unavailable_reason},
@@ -10,7 +11,6 @@ use super::{
 use async_trait::async_trait;
 use std::{
     collections::BTreeSet,
-    path::PathBuf,
     sync::{Arc, Mutex},
 };
 use t3_contracts::{
@@ -29,8 +29,14 @@ pub const MAX_SKIPPED_DOMAINS: usize = 20;
 /// profile and from the browser they came from.
 #[async_trait]
 pub trait CookieSink: Send + Sync {
-    /// Whether the destination already holds data for `profile_id`.
-    async fn profile_exists(&self, profile_id: &str) -> Result<bool, SinkFailure>;
+    /// Readies the destination before any secret is read. A new profile is claimed at once, so
+    /// another writer cannot create it in the meantime, and one that is already there is
+    /// refused. An existing profile need not have been opened yet (`resolvePartitionScope` maps
+    /// any saved profile, "default" among them, to its partition whether or not it ever ran).
+    async fn prepare(&self, target: Target<'_>) -> Result<(), SinkFailure>;
+    /// Gives back a new profile [`CookieSink::prepare`] claimed, when the import ended without
+    /// writing to it.
+    async fn abandon(&self, _profile_id: &str) {}
     async fn set(&self, profile_id: &str, cookie: &ImportedCookie) -> Result<(), SinkFailure>;
     /// Makes written cookies durable. Called once, after the last write, when any was written.
     async fn flush(&self, profile_id: &str) -> Result<(), SinkFailure>;
@@ -187,7 +193,8 @@ pub struct BrowserImporter {
     running: Arc<Mutex<bool>>,
 }
 
-/// Held for the length of one import; released on drop, including a cancelled await.
+/// Held for the length of one import. A clone travels into every blocking task, so a cancelled
+/// import keeps the slot until the work it started has ended.
 struct Flight(Arc<Mutex<bool>>);
 impl Flight {
     fn enter(running: &Arc<Mutex<bool>>) -> Option<Self> {
@@ -262,11 +269,14 @@ impl BrowserImporter {
         self.policy.check().map_err(ImportError::Policy)?;
         let definition = definition(source).ok_or_else(|| fail(Reason::UnknownSource))?;
         // One import at a time: two would race the keyring prompt and the destination.
-        let _flight = Flight::enter(&self.running).ok_or_else(|| fail(Reason::ReadFailed))?;
+        let flight =
+            Arc::new(Flight::enter(&self.running).ok_or_else(|| fail(Reason::ReadFailed))?);
 
         let context = self.context.clone();
         let directory = input.source_profile_directory.0.clone();
+        let blocking = flight.clone();
         let prepared = tokio::task::spawn_blocking(move || {
+            let _flight = blocking;
             if let Some(reason) = unavailable_reason(definition, &context) {
                 return Err(unavailable_to_failure(reason));
             }
@@ -294,54 +304,41 @@ impl BrowserImporter {
         {
             return Err(fail(Reason::SessionUnavailable));
         }
-        let exists = self
-            .sink
-            .profile_exists(profile_id)
+        self.sink
+            .prepare(target)
             .await
             .map_err(|_| fail(Reason::SessionUnavailable))?;
-        match (target, exists) {
-            (Target::New(_), true) | (Target::Existing(_), false) => {
-                return Err(fail(Reason::SessionUnavailable));
-            }
-            _ => {}
-        }
 
         let read = self
             .read(
                 definition.engine,
                 definition.linux_secret_application,
                 prepared,
+                flight.clone(),
             )
-            .await
-            .map_err(fail)?;
-        self.write(profile_id, read).await
+            .await;
+        match read {
+            Ok(read) => self.write(profile_id, read).await,
+            Err(reason) => {
+                if let Target::New(id) = target {
+                    self.sink.abandon(id).await;
+                }
+                Err(fail(reason))
+            }
+        }
     }
 
     async fn read(
         &self,
         engine: Engine,
         secret_application: Option<&'static str>,
-        database: PathBuf,
+        database: Pinned,
+        flight: Arc<Flight>,
     ) -> Result<CookieRead, Reason> {
         let keyring = self.keyring.clone();
-        tokio::task::spawn_blocking(move || match engine {
-            Engine::Firefox => read_firefox(&database).map_err(read_reason),
-            Engine::Chromium => {
-                let secret = match secret_application {
-                    Some(application) => match keyring.secret(application) {
-                        Ok(secret) => Ok(secret),
-                        // A missing or broken keyring must not block `v10`; an explicit denial,
-                        // lock or cancellation stays a consent failure.
-                        Err(KeyFailure::NeedsKeychainApproval) => {
-                            return Err(Reason::NeedsKeychainApproval);
-                        }
-                        Err(other) => Err(other),
-                    },
-                    None => Ok(None),
-                };
-                read_chromium(&database, &KeyMaterial::linux(secret)).map_err(read_reason)
-            }
-            Engine::Safari => Err(Reason::UnsupportedPlatform),
+        tokio::task::spawn_blocking(move || {
+            let _flight = flight;
+            read_blocking(engine, secret_application, &database, keyring.as_ref())
         })
         .await
         .map_err(|_| Reason::ReadFailed)?
@@ -379,6 +376,33 @@ impl BrowserImporter {
             skipped,
             skipped_domains: ordered,
         })
+    }
+}
+
+fn read_blocking(
+    engine: Engine,
+    secret_application: Option<&'static str>,
+    database: &Pinned,
+    keyring: &dyn Keyring,
+) -> Result<CookieRead, Reason> {
+    match engine {
+        Engine::Firefox => read_firefox(database).map_err(read_reason),
+        Engine::Chromium => {
+            let secret = match secret_application {
+                Some(application) => match keyring.secret(application) {
+                    Ok(secret) => Ok(secret),
+                    // A missing or broken keyring must not block `v10`; an explicit denial,
+                    // lock or cancellation stays a consent failure.
+                    Err(KeyFailure::NeedsKeychainApproval) => {
+                        return Err(Reason::NeedsKeychainApproval);
+                    }
+                    Err(other) => Err(other),
+                },
+                None => Ok(None),
+            };
+            read_chromium(database, &KeyMaterial::linux(secret)).map_err(read_reason)
+        }
+        Engine::Safari => Err(Reason::UnsupportedPlatform),
     }
 }
 

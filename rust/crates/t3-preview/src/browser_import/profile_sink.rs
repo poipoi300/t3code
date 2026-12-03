@@ -9,7 +9,7 @@
 //! and is refused while another browser holds the profile.
 use super::{
     cookies::{ImportedCookie, SameSite},
-    importer::{CookieSink, SinkFailure},
+    importer::{CookieSink, SinkFailure, Target},
     lock,
 };
 use async_trait::async_trait;
@@ -228,15 +228,33 @@ fn cdp_cookie(cookie: &ImportedCookie) -> Value {
 
 #[async_trait]
 impl CookieSink for ChromiumProfileSink {
-    async fn profile_exists(&self, profile_id: &str) -> Result<bool, SinkFailure> {
-        let directory = self.directory(profile_id);
-        match tokio::fs::symlink_metadata(&directory).await {
-            Ok(metadata) if metadata.is_dir() => Ok(true),
-            // A symlink or a file in the profile's place is not a profile this can write to.
-            Ok(_) => Err(SinkFailure),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(_) => Err(SinkFailure),
+    async fn prepare(&self, target: Target<'_>) -> Result<(), SinkFailure> {
+        let directory = self.directory(target.profile_id());
+        match target {
+            Target::New(_) => {
+                tokio::fs::create_dir_all(&self.profiles)
+                    .await
+                    .map_err(|_| SinkFailure)?;
+                // `create_dir` fails when anything (a directory, a file, a symlink) is already
+                // there, so the profile is new at the moment it is claimed.
+                let mut builder = tokio::fs::DirBuilder::new();
+                builder.mode(0o700);
+                builder.create(&directory).await.map_err(|_| SinkFailure)
+            }
+            Target::Existing(_) => match tokio::fs::symlink_metadata(&directory).await {
+                Ok(metadata) if metadata.is_dir() => Ok(()),
+                // A symlink or a file in the profile's place is not a profile this can write to.
+                Ok(_) => Err(SinkFailure),
+                // Never opened yet: the browser creates the directory when it first runs.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(_) => Err(SinkFailure),
+            },
         }
+    }
+
+    async fn abandon(&self, profile_id: &str) {
+        // Only an empty directory is removed: anything inside is not this import's to delete.
+        let _ = tokio::fs::remove_dir(self.directory(profile_id)).await;
     }
 
     async fn set(&self, profile_id: &str, cookie: &ImportedCookie) -> Result<(), SinkFailure> {

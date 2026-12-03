@@ -91,9 +91,8 @@ pub fn decrypt_value(
     if encrypted.is_empty() {
         return Some(String::new());
     }
-    let prefix = encrypted.get(..3)?;
-    let payload = &encrypted[3..];
     let attempt = |primary: &Option<Key>| {
+        let payload = &encrypted[3..];
         let primary = primary.as_ref()?;
         decrypt_cbc(payload, primary, host_key, schema_version).or_else(|| {
             keys.cbc_empty
@@ -101,13 +100,14 @@ pub fn decrypt_value(
                 .and_then(|empty| decrypt_cbc(payload, empty, host_key, schema_version))
         })
     };
-    match prefix {
-        b"v10" => attempt(&keys.cbc_v10),
-        b"v11" => attempt(&keys.cbc_v11),
+    // A value shorter than a prefix is plaintext, as `decryptChromiumValue` reads it.
+    if encrypted.starts_with(b"v10") {
+        attempt(&keys.cbc_v10)
+    } else if encrypted.starts_with(b"v11") {
+        attempt(&keys.cbc_v11)
+    } else {
         // No version prefix: stored in the clear.
-        _ => {
-            let stripped = strip_domain_binding(encrypted, host_key, schema_version)?;
-            Some(String::from_utf8_lossy(&stripped).into_owned())
-        }
+        let stripped = strip_domain_binding(encrypted, host_key, schema_version)?;
+        Some(String::from_utf8_lossy(&stripped).into_owned())
     }
 }

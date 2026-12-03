@@ -81,19 +81,6 @@ fn a_symlinked_local_state_is_not_read() {
 }
 
 #[test]
-fn a_symlinked_root_the_user_chose_is_resolved_once_and_still_confined() {
-    let home = Home::new();
-    let real = home.outside().join("moved-chrome");
-    simple_chromium_database(&real.join("Default/Network/Cookies"), 2);
-    mkdir(&home.config());
-    symlink(&real, home.config().join("google-chrome")).expect("link");
-    assert_eq!(listed(&home, Id::Chrome), vec!["Default"]);
-    // A link inside the moved root still does not lead out of it.
-    symlink(home.outside(), real.join("Profile 3")).expect("link");
-    assert_eq!(listed(&home, Id::Chrome), vec!["Default"]);
-}
-
-#[test]
 fn root_refuses_dot_dot_absolute_and_symlink_components() {
     let home = Home::new();
     let root_path = home.path().join("root");
@@ -141,7 +128,9 @@ fn a_database_that_is_replaced_by_a_symlink_after_listing_is_refused_at_open() {
     let database =
         resolve_cookie_database(definition(Id::Chrome).expect("source"), &roots, "Default")
             .expect("resolve")
-            .expect("database");
+            .expect("database")
+            .path()
+            .to_path_buf();
     simple_chromium_database(&home.outside().join("evil"), 9);
     std::fs::remove_file(&database).expect("remove");
     symlink(home.outside().join("evil"), &database).expect("swap");
@@ -255,4 +244,126 @@ fn an_oversized_file_is_refused_at_open_before_any_byte_is_read() {
         Err(t3_preview::browser_import::confine::Refusal::TooLarge)
     );
     assert!(t3_preview::browser_import::confine::open_regular(&path, 11).is_ok());
+}
+
+fn import_now(
+    importer: &t3_preview::browser_import::importer::BrowserImporter,
+    directory: &str,
+) -> Result<
+    t3_contracts::browser_import::BrowserImportResult,
+    t3_preview::browser_import::importer::ImportError,
+> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt")
+        .block_on(importer.import(
+            &input(Id::Chrome, directory),
+            t3_preview::browser_import::importer::Target::New("profile-new"),
+        ))
+}
+
+#[test]
+fn a_database_hard_linked_to_a_file_outside_the_root_is_refused() {
+    let home = Home::new();
+    let root = chrome_tree(&home, &[("Default", "One", 1)]);
+    let outside = home.outside().join("Cookies");
+    simple_chromium_database(&outside, 9);
+    let database = root.join("Default/Network/Cookies");
+    std::fs::remove_file(&database).expect("remove");
+    std::fs::hard_link(&outside, &database).expect("hard link");
+    let sink = FakeSink::default();
+    let outcome = import_now(&importer(&home, &sink, &FakeKeyring::none()), "Default");
+    assert_eq!(
+        outcome.expect_err("a hard link is refused").reason(),
+        t3_contracts::browser_import::BrowserImportFailureReason::ReadFailed
+    );
+    assert!(sink.written().is_empty());
+}
+
+#[test]
+fn a_write_ahead_log_hard_linked_elsewhere_is_refused() {
+    let home = Home::new();
+    let root = chrome_tree(&home, &[("Default", "One", 1)]);
+    let outside = home.outside().join("secret");
+    std::fs::write(&outside, b"not yours").expect("outside");
+    std::fs::hard_link(&outside, root.join("Default/Network/Cookies-wal")).expect("hard link");
+    let sink = FakeSink::default();
+    let outcome = import_now(&importer(&home, &sink, &FakeKeyring::none()), "Default");
+    assert_eq!(
+        outcome.expect_err("a hard-linked log is refused").reason(),
+        t3_contracts::browser_import::BrowserImportFailureReason::ReadFailed
+    );
+}
+
+/// The log is opened in the database's own held directory, with the same refusals: a symlink in
+/// its place is not followed to a file outside the root.
+#[test]
+fn a_write_ahead_log_that_is_a_symlink_is_not_followed() {
+    let home = Home::new();
+    let root = chrome_tree(&home, &[("Default", "One", 1)]);
+    let outside = home.outside().join("secret");
+    std::fs::write(&outside, b"not yours").expect("outside");
+    std::os::unix::fs::symlink(&outside, root.join("Default/Network/Cookies-wal"))
+        .expect("symlink");
+    let sink = FakeSink::default();
+    let outcome = import_now(&importer(&home, &sink, &FakeKeyring::none()), "Default");
+    assert_eq!(
+        outcome.expect_err("a symlinked log is refused").reason(),
+        t3_contracts::browser_import::BrowserImportFailureReason::ReadFailed
+    );
+    assert!(sink.written().is_empty());
+}
+
+#[test]
+fn swapping_a_directory_for_a_symlink_while_the_keyring_answers_cannot_redirect_the_read() {
+    let home = Home::new();
+    let root = chrome_tree(&home, &[("Default", "One", 1)]);
+    let evil = home.outside().join("evil-network");
+    simple_chromium_database(&evil.join("Cookies"), 9);
+    let network = root.join("Default/Network");
+    let swap = {
+        let network = network.clone();
+        let evil = evil.clone();
+        move || {
+            std::fs::rename(&network, network.with_file_name("Network.moved")).expect("move");
+            symlink(&evil, &network).expect("link");
+        }
+    };
+    let sink = FakeSink::default();
+    let importer = importer_with(
+        &home,
+        std::sync::Arc::new(sink.clone()),
+        std::sync::Arc::new(HookKeyring(Box::new(swap))),
+    );
+    let outcome = import_now(&importer, "Default");
+    assert!(
+        std::fs::symlink_metadata(&network)
+            .expect("swapped")
+            .file_type()
+            .is_symlink(),
+        "the swap happened during the import"
+    );
+    // The import reads the directory it resolved (now moved aside), never the one swapped in.
+    let written = sink.written().len();
+    assert!(
+        outcome.is_err() || written == 1,
+        "read through the swapped-in symlink: {outcome:?}, {written} written"
+    );
+    assert_ne!(written, 9);
+}
+
+#[test]
+fn a_browser_root_that_is_itself_a_symlink_is_not_opened() {
+    let home = Home::new();
+    let elsewhere = home.outside().join("chrome-elsewhere");
+    simple_chromium_database(&elsewhere.join("Default/Network/Cookies"), 1);
+    write(
+        &elsewhere.join("Local State"),
+        r#"{"profile":{"info_cache":{"Default":{"name":"One"}}}}"#,
+    );
+    mkdir(&home.config());
+    symlink(&elsewhere, home.config().join("google-chrome")).expect("link root");
+    assert!(Root::open(&home.config().join("google-chrome"), true).is_none());
+    assert!(listed(&home, Id::Chrome).is_empty());
 }

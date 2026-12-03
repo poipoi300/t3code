@@ -51,7 +51,6 @@ fn a_wrong_key_or_missing_keyring_secret_is_undecryptable_not_garbage() {
     let v11_ok = encrypt_value("v11", "keyring-secret", "a.com", "two", false);
     assert_eq!(decrypt_value(&v11_ok, &no_ring, "a.com", 20), None);
     assert_eq!(decrypt_value(b"v10short", &keys(), "a.com", 20), None);
-    assert_eq!(decrypt_value(b"v1", &keys(), "a.com", 20), None);
 }
 
 #[test]
@@ -81,7 +80,7 @@ fn read(
     let dir = tempfile::tempdir().expect("dir");
     let path = dir.path().join("Cookies");
     create_chromium_database(&path, version, rows);
-    read_chromium(&path, keys)
+    read_chromium(&at(&path), keys)
 }
 
 #[test]
@@ -183,10 +182,13 @@ fn a_database_that_is_not_sqlite_or_lacks_the_tables_is_read_failed() {
     )
     .expect("write");
     assert_eq!(
-        read_chromium(&garbage, &keys()).err(),
+        read_chromium(&at(&garbage), &keys()).err(),
         Some(ReadFailure::ReadFailed)
     );
-    assert_eq!(read_firefox(&garbage).err(), Some(ReadFailure::ReadFailed));
+    assert_eq!(
+        read_firefox(&at(&garbage)).err(),
+        Some(ReadFailure::ReadFailed)
+    );
 
     let empty = dir.path().join("empty.db");
     rusqlite::Connection::open(&empty)
@@ -194,18 +196,21 @@ fn a_database_that_is_not_sqlite_or_lacks_the_tables_is_read_failed() {
         .execute_batch("create table other(x)")
         .expect("schema");
     assert_eq!(
-        read_chromium(&empty, &keys()).err(),
+        read_chromium(&at(&empty), &keys()).err(),
         Some(ReadFailure::ReadFailed)
     );
-    assert_eq!(read_firefox(&empty).err(), Some(ReadFailure::ReadFailed));
+    assert_eq!(
+        read_firefox(&at(&empty)).err(),
+        Some(ReadFailure::ReadFailed)
+    );
 
     let truncated = dir.path().join("truncated.db");
     create_chromium_database(&truncated, 24, &[ChromiumRow::plain("a.com", "k", "v")]);
     let bytes = std::fs::read(&truncated).expect("read");
     std::fs::write(&truncated, &bytes[..bytes.len() / 2]).expect("truncate");
-    assert!(read_chromium(&truncated, &keys()).is_err());
+    assert!(read_chromium(&at(&truncated), &keys()).is_err());
     assert_eq!(
-        read_chromium(&dir.path().join("missing"), &keys()).err(),
+        read_chromium(&at(&dir.path().join("missing")), &keys()).err(),
         Some(ReadFailure::ReadFailed)
     );
 }
@@ -225,7 +230,7 @@ fn a_view_named_cookies_is_not_a_cookie_table() {
         .expect("schema");
     drop(connection);
     assert_eq!(
-        read_chromium(&path, &keys()).err(),
+        read_chromium(&at(&path), &keys()).err(),
         Some(ReadFailure::ReadFailed)
     );
 }
@@ -243,7 +248,7 @@ fn a_hostile_meta_version_is_read_failed() {
         )
         .expect("update");
     assert_eq!(
-        read_chromium(&path, &keys()).err(),
+        read_chromium(&at(&path), &keys()).err(),
         Some(ReadFailure::ReadFailed)
     );
 }
@@ -265,7 +270,7 @@ fn writes_the_browser_had_not_checkpointed_are_read_and_the_source_is_untouched(
     .expect("insert");
     assert!(dir.path().join("Cookies-wal").exists());
     let before = snapshot_tree(dir.path());
-    let result = read_chromium(&path, &keys()).expect("read");
+    let result = read_chromium(&at(&path), &keys()).expect("read");
     let mut names: Vec<_> = result.cookies.iter().map(|c| c.name.clone()).collect();
     names.sort();
     assert_eq!(names, ["new", "old"]);
@@ -284,7 +289,7 @@ fn the_private_copy_is_owner_only_and_removed_on_drop() {
     let scratch = tempfile::tempdir().expect("scratch");
     let path = scratch.path().join("Cookies");
     create_chromium_database(&path, 24, &[ChromiumRow::plain("a.com", "k", "v")]);
-    let snapshot = Snapshot::copy(&path).expect("copy");
+    let snapshot = Snapshot::copy(&at(&path)).expect("copy");
     let copy = snapshot.path().to_path_buf();
     assert!(copy.exists());
     assert_ne!(copy, path);
@@ -312,7 +317,7 @@ fn firefox(
     let dir = tempfile::tempdir().expect("dir");
     let path = dir.path().join("cookies.sqlite");
     create_firefox_database(&path, version, rows);
-    read_firefox(&path).expect("read").cookies
+    read_firefox(&at(&path)).expect("read").cookies
 }
 
 #[test]
@@ -388,4 +393,143 @@ fn imported_cookie_debug_and_secret_hide_the_value() {
     let debug = format!("{cookie:?} {:?}", cookie.value);
     assert!(!debug.contains("super-secret-value"), "{debug}");
     assert!(debug.contains("redacted"));
+}
+
+#[test]
+fn one_and_two_byte_values_before_schema_24_are_plaintext_as_in_typescript() {
+    // `decryptChromiumValue` reads a 3-byte prefix; shorter values are neither `v10` nor `v11`.
+    let k = keys();
+    assert_eq!(decrypt_value(b"x", &k, "a.com", 20).as_deref(), Some("x"));
+    assert_eq!(decrypt_value(b"ab", &k, "a.com", 23).as_deref(), Some("ab"));
+    assert_eq!(decrypt_value(b"v1", &k, "a.com", 20).as_deref(), Some("v1"));
+    // Schema 24 binds every value to its host, so a short value cannot carry the binding.
+    assert_eq!(decrypt_value(b"ab", &k, "a.com", 24), None);
+}
+
+fn many_rows(path: &std::path::Path, count: usize) {
+    create_chromium_database(path, 24, &[]);
+    let connection = rusqlite::Connection::open(path).expect("db");
+    connection
+        .execute(
+            "with recursive n(i) as (select 1 union all select i + 1 from n where i < ?1)
+             insert into cookies(creation_utc, host_key, top_frame_site_key, name, value,
+               encrypted_value, path, expires_utc, is_secure, is_httponly, samesite)
+             select i, 'example.com', '', 'c' || i, 'v', x'', '/', 0, 0, 0, -1 from n",
+            [count as i64],
+        )
+        .expect("rows");
+}
+
+#[test]
+fn a_database_with_more_than_the_row_limit_is_not_read_at_all() {
+    use t3_preview::browser_import::cookies::MAX_COOKIE_ROWS;
+    let scratch = tempfile::tempdir().expect("scratch");
+    let at_limit = scratch.path().join("at/Cookies");
+    many_rows(&at_limit, MAX_COOKIE_ROWS);
+    assert_eq!(
+        read_chromium(&at(&at_limit), &keys())
+            .expect("at the limit")
+            .cookies
+            .len(),
+        MAX_COOKIE_ROWS
+    );
+    let over = scratch.path().join("over/Cookies");
+    many_rows(&over, MAX_COOKIE_ROWS + 1);
+    assert_eq!(
+        read_chromium(&at(&over), &keys()).map(|read| read.cookies.len()),
+        Err(ReadFailure::ReadFailed)
+    );
+}
+
+#[test]
+fn the_database_and_its_log_share_one_size_limit() {
+    use t3_preview::browser_import::cookies::{MAX_DATABASE_BYTES, Snapshot};
+    let scratch = tempfile::tempdir().expect("scratch");
+    let path = scratch.path().join("Cookies");
+    create_chromium_database(&path, 24, &[ChromiumRow::plain("a.com", "k", "v")]);
+    let half = MAX_DATABASE_BYTES / 2 + 1;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("db")
+        .set_len(half)
+        .expect("grow db");
+    std::fs::File::create(scratch.path().join("Cookies-wal"))
+        .expect("wal")
+        .set_len(half)
+        .expect("grow wal");
+    assert!(
+        Snapshot::copy(&at(&path)).is_err(),
+        "together they exceed the limit"
+    );
+}
+
+#[test]
+fn a_cookie_table_that_is_virtual_is_not_read() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let path = scratch.path().join("Cookies");
+    let connection = rusqlite::Connection::open(&path).expect("db");
+    connection
+        .execute_batch(
+            "create table meta(key text unique not null, value text);
+             insert into meta values('version', '20');
+             create virtual table cookies using fts5(host_key, name, value, encrypted_value,
+               path, expires_utc, is_secure, is_httponly, samesite, top_frame_site_key);
+             insert into cookies values('a.com', 'k', 'v', x'', '/', 0, 0, 0, -1, '');",
+        )
+        .expect("virtual table");
+    drop(connection);
+    assert_eq!(
+        read_chromium(&at(&path), &keys()).map(|read| read.cookies.len()),
+        Err(ReadFailure::ReadFailed)
+    );
+}
+
+/// SQLite loads a virtual table from its schema text even when a forged row claims a b-tree for
+/// it (`file_formats/sqlite.rs`): the words decide, not only the root page.
+#[test]
+fn a_virtual_cookie_table_whose_row_claims_a_btree_is_not_read() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let path = scratch.path().join("Cookies");
+    let connection = rusqlite::Connection::open(&path).expect("db");
+    connection
+        .execute_batch(
+            "create table meta(key text unique not null, value text);
+             insert into meta values('version', '20');
+             create virtual table cookies using fts5(host_key, name, value, encrypted_value,
+               path, expires_utc, is_secure, is_httponly, samesite, top_frame_site_key);
+             insert into cookies values('a.com', 'k', 'v', x'', '/', 0, 0, 0, -1, '');
+             pragma writable_schema = on;
+             update sqlite_master set rootpage = 4 where name = 'cookies';",
+        )
+        .expect("forged schema row");
+    drop(connection);
+    let check = rusqlite::Connection::open(&path).expect("reopen");
+    let forged: (i64, String) = check
+        .query_row(
+            "select rootpage, (select host_key from cookies) from sqlite_master where name = 'cookies'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("SQLite still reads the virtual table");
+    assert_eq!(forged, (4, "a.com".to_owned()));
+    drop(check);
+    assert_eq!(
+        read_chromium(&at(&path), &keys()).map(|read| read.cookies.len()),
+        Err(ReadFailure::ReadFailed)
+    );
+}
+
+#[test]
+fn the_private_copy_does_not_trust_its_schema() {
+    use t3_preview::browser_import::cookies::Snapshot;
+    let scratch = tempfile::tempdir().expect("scratch");
+    let path = scratch.path().join("Cookies");
+    create_chromium_database(&path, 24, &[ChromiumRow::plain("a.com", "k", "v")]);
+    let snapshot = Snapshot::copy(&at(&path)).expect("copy");
+    let connection = snapshot.connection().expect("connection");
+    let trusted: i64 = connection
+        .query_row("pragma trusted_schema", [], |row| row.get(0))
+        .expect("pragma");
+    assert_eq!(trusted, 0);
 }

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use t3_preview::browser_import::{
     cookies::{ImportedCookie, SameSite, Secret, read_chromium},
     decrypt::KeyMaterial,
-    importer::CookieSink,
+    importer::{CookieSink, Target},
     profile_sink::{ChromiumProfileSink, profile_directory_name},
 };
 
@@ -79,10 +79,22 @@ async fn a_symlink_or_file_in_the_profile_place_is_not_a_profile() {
     mkdir(&profiles);
     std::os::unix::fs::symlink(dir.path(), profiles.join("linked")).expect("link");
     write(&profiles.join("file"), "x");
-    let sink = ChromiumProfileSink::new("/nonexistent".into(), profiles);
-    assert!(sink.profile_exists("linked").await.is_err());
-    assert!(sink.profile_exists("file").await.is_err());
-    assert_eq!(sink.profile_exists("absent").await, Ok(false));
+    let sink = ChromiumProfileSink::new("/nonexistent".into(), profiles.clone());
+    for taken in ["linked", "file"] {
+        assert!(sink.prepare(Target::Existing(taken)).await.is_err());
+        assert!(sink.prepare(Target::New(taken)).await.is_err());
+    }
+    // Never opened yet is still a profile the user has; a new one is claimed on disk.
+    assert_eq!(sink.prepare(Target::Existing("absent")).await, Ok(()));
+    assert!(!profiles.join("absent").exists());
+    assert_eq!(sink.prepare(Target::New("fresh")).await, Ok(()));
+    assert!(profiles.join("fresh").is_dir());
+    assert!(
+        sink.prepare(Target::New("fresh")).await.is_err(),
+        "claimed once"
+    );
+    sink.abandon("fresh").await;
+    assert!(!profiles.join("fresh").exists());
 }
 
 #[tokio::test]
@@ -100,7 +112,7 @@ async fn cookies_land_in_the_destination_profile_and_nowhere_else() {
     let dir = tempfile::tempdir().expect("dir");
     let profiles = dir.path().join("profiles");
     let sink = ChromiumProfileSink::new(executable, profiles.clone()).without_sandbox();
-    assert_eq!(sink.profile_exists("profile-new").await, Ok(false));
+    assert_eq!(sink.prepare(Target::New("profile-new")).await, Ok(()));
     sink.set("profile-new", &cookie("session", "value-1"))
         .await
         .expect("set");
@@ -115,7 +127,8 @@ async fn cookies_land_in_the_destination_profile_and_nowhere_else() {
         .expect("set domain cookie");
     sink.flush("profile-new").await.expect("flush");
     sink.finish("profile-new").await;
-    assert_eq!(sink.profile_exists("profile-new").await, Ok(true));
+    assert!(sink.prepare(Target::New("profile-new")).await.is_err());
+    assert_eq!(sink.prepare(Target::Existing("profile-new")).await, Ok(()));
 
     // The only directory created is the destination profile.
     let created: Vec<_> = std::fs::read_dir(&profiles)
@@ -132,12 +145,13 @@ async fn cookies_land_in_the_destination_profile_and_nowhere_else() {
         .map(|name| profiles.join("profile-new").join(name))
         .find(|path| path.is_file())
         .expect("a cookie database");
-    let read = read_chromium(&database, &KeyMaterial::linux(Ok(None))).unwrap_or_else(|error| {
-        panic!(
-            "read back {error:?}: {:?}",
-            snapshot_tree(&profiles).keys().collect::<Vec<_>>()
-        )
-    });
+    let read =
+        read_chromium(&at(&database), &KeyMaterial::linux(Ok(None))).unwrap_or_else(|error| {
+            panic!(
+                "read back {error:?}: {:?}",
+                snapshot_tree(&profiles).keys().collect::<Vec<_>>()
+            )
+        });
     let mut found: Vec<_> = read
         .cookies
         .iter()

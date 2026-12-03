@@ -256,3 +256,38 @@ fn xdg_config_home_and_chrome_config_home_must_be_absolute() {
     });
     assert_eq!(custom.linux_chrome_config_home, chrome);
 }
+
+#[test]
+fn a_firefox_profile_at_the_root_itself_is_listed_as_dot_and_can_be_imported() {
+    let home = Home::new();
+    let root = home.path().join(".mozilla/firefox");
+    create_firefox_database(
+        &root.join("cookies.sqlite"),
+        16,
+        &[FirefoxRow::new("x.com", "k", "v")],
+    );
+    write(
+        &root.join("profiles.ini"),
+        "[Profile0]\nName=RootSelf\nIsRelative=1\nPath=.\n",
+    );
+    // `Sources.ts` keeps `path.normalize(".")`, which is ".".
+    assert_eq!(
+        dirs(&home, Id::Firefox),
+        vec![(".".into(), "RootSelf".into(), Some(1))]
+    );
+    let input: t3_contracts::browser_import::BrowserImportInput = serde_json::from_value(
+        serde_json::json!({"sourceId":"firefox","sourceProfileDirectory":".","targetProfileId":"p"}),
+    )
+    .expect("the listed directory is a valid request");
+    let sink = FakeSink::default();
+    let result = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt")
+        .block_on(importer(&home, &sink, &FakeKeyring::none()).import(
+            &input,
+            t3_preview::browser_import::importer::Target::New("p"),
+        ))
+        .expect("imported");
+    assert_eq!(result.imported, 1);
+}
