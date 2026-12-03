@@ -975,12 +975,15 @@ pub fn messages_timeline(rows: TimelineRows, options: BlockListOptions) -> impl 
         .and_then(|context| context.pending.as_ref().map(|(messages, _)| *messages));
     let header = thread.as_ref().and_then(|context| context.header.clone());
     let footer = thread.map(|context| {
+        let now = crate::screens::thread::ActivitySurfaces::get()
+            .map(|surfaces| (surfaces.now)(context.key.clone()));
         view().app_class(tw("w-full px-3 sm:px-12")).child(
             view()
                 .app_class(tw(
                     "mx-auto w-full min-w-0 max-w-(--chat-content-max-width)",
                 ))
                 .child(unmatched_pending_approval_rows(rows, context.approvals))
+                .child(now)
                 .child(
                     crate::screens::thread::guest_pending::guest_pending_messages(
                         context.key.clone(),

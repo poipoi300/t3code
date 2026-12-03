@@ -242,7 +242,9 @@ impl Output {
     }
 }
 
-fn command_output_panel(lease: CommandOutputLease) -> impl IntoElement {
+pub(in crate::screens::thread) fn command_output_panel(
+    lease: CommandOutputLease,
+) -> impl IntoElement {
     let mut changes = lease.changes();
     let read = move || {
         let state = lease

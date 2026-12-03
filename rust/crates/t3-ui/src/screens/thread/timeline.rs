@@ -400,8 +400,10 @@ pub(crate) fn thread_timeline(key: ThreadKey, embedded: bool) -> impl IntoElemen
             parent_thread_divider(key.clone(), embedded)
         }));
     }
+    let banner_lane = super::ActivitySurfaces::get().map(|surfaces| (surfaces.banners)(key));
     let error = services.rewind.error;
     view()
+        .app_class(crate::theme::tw("relative"))
         .flex_1()
         .min_h(px(0.0))
         .child(dynamic(move || {
@@ -412,6 +414,13 @@ pub(crate) fn thread_timeline(key: ThreadKey, embedded: bool) -> impl IntoElemen
             })
         }))
         .child(messages_timeline(rows, options))
+        .child(banner_lane.map(|lane| {
+            view()
+                .app_class(crate::theme::tw(
+                    "absolute inset-x-0 top-0 z-30 pointer-events-none",
+                ))
+                .child(lane)
+        }))
 }
 
 fn cited_entry<'a>(

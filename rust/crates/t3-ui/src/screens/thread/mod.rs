@@ -1,5 +1,6 @@
 //! `/$environmentId/$threadId`: one thread, in PNL-HOST's workspace.
 
+mod banner_lane;
 pub mod blocks;
 pub(in crate::screens) mod citation_editor;
 mod citations;
@@ -9,6 +10,7 @@ pub mod guest_pending;
 pub mod header;
 pub mod markdown;
 pub mod minimap;
+mod now;
 pub mod rewind;
 pub mod rows;
 pub mod selection;
@@ -32,3 +34,31 @@ pub fn screen(key: ThreadKey) -> AnyElement {
     citations::provide_thread_citations(key.clone());
     crate::screens::panel::thread_workspace(key).into_element()
 }
+
+/// The timeline footer and pinned banner both use the thread client's live bindings.
+#[derive(Clone)]
+struct ActivitySurfaces {
+    now: std::rc::Rc<dyn Fn(ThreadKey) -> AnyElement>,
+    banners: std::rc::Rc<dyn Fn(ThreadKey) -> AnyElement>,
+}
+
+impl ActivitySurfaces {
+    fn new<P: t3_client::platform::Platform + Clone + 'static>(
+        client: t3_client::composition::ClientRuntime<P>,
+    ) -> Self {
+        let banners = client.clone();
+        Self {
+            now: std::rc::Rc::new(move |key| now::thread_now_with_client(client.clone(), key)),
+            banners: std::rc::Rc::new(move |key| {
+                banner_lane::chat_banner_lane(banners.clone(), key)
+            }),
+        }
+    }
+
+    fn get() -> Option<Self> {
+        use_context::<Self>().or_else(|| crate::runtime::rt().backend().client().map(Self::new))
+    }
+}
+
+#[cfg(test)]
+mod activity_tests;

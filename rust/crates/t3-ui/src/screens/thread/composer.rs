@@ -96,7 +96,7 @@ fn register_mounted(key: ThreadKey, editor: ComposerEditor) {
     cleanup(move || MOUNTED.with(|mounted| mounted.borrow_mut().retain(|entry| entry.0 != id)));
 }
 
-fn focus_mounted(key: &ThreadKey) {
+pub(super) fn focus_mounted(key: &ThreadKey) {
     let editor = MOUNTED.with(|mounted| {
         mounted
             .borrow()
@@ -156,6 +156,32 @@ pub fn reply_to_response<P: Platform + Clone + 'static>(
     }
     focus_mounted(key);
     Ok(())
+}
+
+pub(super) fn copy_admin_request<P: Platform + Clone + 'static>(
+    client: &ClientRuntime<P>,
+    tasks: TaskOwner,
+) {
+    let copy = client
+        .thread_actions()
+        .copy_now_text(CHATGPT_WORKSPACE_ADMIN_REQUEST.into());
+    tasks.spawn(async move {
+        let options = if copy.await.is_ok() {
+            ToastOptions {
+                variant: toast::Variant::Success,
+                title: "Request copied".into(),
+                description: Some("Send it to your workspace admin.".into()),
+                ..Default::default()
+            }
+        } else {
+            ToastOptions {
+                variant: toast::Variant::Error,
+                title: "Could not copy the request".into(),
+                ..Default::default()
+            }
+        };
+        toast::toast_manager().add(options);
+    });
 }
 
 /// The web's `activeEnvironmentUnavailable` branch of `useComposerSend.onSend`.
@@ -707,15 +733,10 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
                     crate::runtime::services::links::link_opener(&runtime).open(CHATGPT_USAGE_URL);
                 })
             };
-            let copy_admin = Rc::new(|| {
-                set_clipboard(CHATGPT_WORKSPACE_ADMIN_REQUEST.to_owned());
-                toast::toast_manager().add(ToastOptions {
-                    variant: toast::Variant::Success,
-                    title: Text::from("Request copied"),
-                    description: Some(Text::from("Send it to your workspace admin.")),
-                    ..Default::default()
-                });
-            });
+            let copy_admin = {
+                let runtime = runtime.clone();
+                Rc::new(move || copy_admin_request(&runtime, tasks))
+            };
             let on_redeem = {
                 let session = session.clone();
                 Rc::new(move |choice: ResetCreditChoice| {
@@ -828,6 +849,20 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
             })
         })
     };
+    let extension_status = super::banner_lane::extension_status(key.clone());
+    let has_draft = {
+        let service = client.composer_drafts();
+        computed(move || {
+            let draft = drafts.view.get();
+            let document = service.document();
+            let document = document.borrow();
+            t3_client::thread_views::drafts::web_has_user_content(
+                &document["draftsByThreadKey"][&draft.draft_key],
+            )
+        })
+    };
+    let (branch_mismatch, branch_confirmation) =
+        super::banner_lane::branch_mismatch(&client, key.clone(), has_draft);
     let shelf_items = {
         let binding = notice_binding.clone();
         computed(move || {
@@ -838,7 +873,9 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
                 .map(Shared)
                 .collect::<Vec<_>>();
             items.extend(recovery_item.get());
+            items.extend(extension_status.get());
             items.extend(reply_item.get());
+            items.extend(branch_mismatch.get());
             // An open question owns the space above the composer; only machine problems stay.
             if pending.get().is_some() {
                 items.retain(|item| {
@@ -1362,6 +1399,7 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
             "mx-auto w-full min-w-0 max-w-(--chat-content-max-width)",
         ))
         .child(dock)
+        .child(branch_confirmation)
         .child(view().app_class(tw("relative")).child(main))
         .child(reset_dialog);
     if let Some(keys) = keys {

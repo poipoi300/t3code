@@ -59,14 +59,19 @@ fn projection() -> Json {
 
 #[component]
 fn TwoTurns() -> impl IntoElement {
-    fixture(false)
+    fixture(false, false)
 }
 #[component]
 fn ReadOnly() -> impl IntoElement {
-    fixture(true)
+    fixture(true, false)
 }
 
-fn fixture(read_only: bool) -> impl IntoElement {
+#[component]
+fn ThreadNowFixture() -> impl IntoElement {
+    fixture(false, true)
+}
+
+fn fixture(read_only: bool, now: bool) -> impl IntoElement {
     crate::theme::install(&Default::default());
     let owner = crate::runtime::tasks::TaskOwner::here();
     let spawner: Spawner = Rc::new(move |future| owner.spawn(future));
@@ -74,7 +79,14 @@ fn fixture(read_only: bool) -> impl IntoElement {
     if read_only {
         server.set_permissions(&["orchestration:read"]);
     }
-    server.set_shell(environment::shell(&[("thread", "Two turns")]));
+    let mut shell = environment::shell(&[("thread", "Two turns")]);
+    if now {
+        shell["threads"][0]["goal"] =
+            json!({"objective":"Keep the timeline useful","status":"paused"});
+        shell["threads"][0]["lastError"] =
+            json!(r#"{"error":{"message":"Provider rejected the turn"}}"#);
+    }
+    server.set_shell(shell);
     server.set_thread("thread", projection());
     server.edit_config(|config| {
         let mut provider = sample(include_str!(
@@ -101,6 +113,9 @@ fn fixture(read_only: bool) -> impl IntoElement {
         Choice::Demo,
     ));
     provide_context(Navigator::new(Route::Thread(key.clone())));
+    if now {
+        provide_context(super::super::ActivitySurfaces::new(client.clone()));
+    }
     provide_context(thread_ops::timeline_rewind(&client));
     provide_context(thread_ops::approval_services(&client));
     let pair = client.pair(server.pairing());
@@ -145,6 +160,23 @@ fn start(root: Root) -> Headless {
     .expect("timeline");
     app.wait_for("second prompt").expect("second turn");
     app
+}
+
+#[test]
+fn now_strip_shows_the_paused_goal_and_its_actions() {
+    let app = start(Root::of::<ThreadNowFixture>());
+    assert!(app.screen().shows("Goal paused Keep the timeline useful"));
+    assert_eq!(app.screen().count("role:button[Resume]"), Ok(1));
+    assert_eq!(app.screen().count("role:button[Clear]"), Ok(1));
+}
+
+#[test]
+fn thread_error_shows_the_nested_message_and_can_be_dismissed() {
+    let mut app = start(Root::of::<ThreadNowFixture>());
+    assert!(app.screen().shows("Provider rejected the turn"));
+    app.press("role:button[Dismiss error]")
+        .expect("dismiss error");
+    assert!(!app.screen().shows("Provider rejected the turn"));
 }
 
 #[test]
