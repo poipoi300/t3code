@@ -126,7 +126,7 @@ impl<P: Platform + Clone + 'static> Now<P> {
             .ok_or(ClientError::SessionChanged)
             .and_then(|binding| self.service.check_now(binding, (self.current)().as_ref()))
         {
-            failure("This thread is no longer available", &error);
+            toast::report_session_refusal(&error);
             return;
         }
         if side_chat
@@ -221,9 +221,10 @@ pub(super) fn thread_now_with_client<P: Platform + Clone + 'static>(
             SyncStatus::Deleted | SyncStatus::Live => None,
         }
     });
+    let shell_present = computed(move || shell.with(Option::is_some));
     let delayed_sync = signal(None);
     effect(move || {
-        let phase = sync.get().filter(|_| shell.get().is_some());
+        let phase = sync.get().filter(|_| shell_present.get());
         delayed_sync.set(None);
         if phase.is_some() {
             set_timeout(Duration::from_millis(400), move || delayed_sync.set(phase));
@@ -375,6 +376,7 @@ pub(super) fn thread_now_with_client<P: Platform + Clone + 'static>(
                 .child(
                     delayed_sync
                         .get()
+                        .filter(|_| binding_available)
                         .map(|phase| line(Icon::RefreshCw, phase.into(), None, vec![])),
                 )
                 .child(goal)
@@ -524,19 +526,22 @@ fn goal_item<P: Platform + Clone + 'static>(
     let title = goal.usage.map_or(title.clone(), |usage| {
         Text::content(format!("{} · {usage}", title.resolve()))
     });
-    let command = |label, command, error_title| {
+    let command = |label, command| {
         let now = now.clone();
         action(
             label,
             move || !operate || busy.get(),
             move || {
+                let key = now.key.clone();
                 now.run(move |service, binding, current| {
                     busy.set(true);
                     async move {
                         let result = service.goal_now(&binding, &current, command).await;
                         let _ = busy.try_set(false);
-                        if let Err(error) = result {
-                            failure(error_title, &error);
+                        if let Err(error) = result
+                            && !toast::report_interrupted_write(&error)
+                        {
+                            service.set_local_thread_error(key, error.to_string());
                         }
                     }
                     .boxed_local()
@@ -546,18 +551,10 @@ fn goal_item<P: Platform + Clone + 'static>(
     };
     let mut actions = Vec::new();
     if goal.can_resume && !working {
-        actions.push(command(
-            "Resume",
-            GoalCommand::Resume,
-            "Failed to resume goal.",
-        ));
+        actions.push(command("Resume", GoalCommand::Resume));
         actions.push(text(Text::content("·").resolve()).into_element());
     }
-    actions.push(command(
-        "Clear",
-        GoalCommand::Clear,
-        "Failed to clear goal.",
-    ));
+    actions.push(command("Clear", GoalCommand::Clear));
     line(
         Icon::Target,
         title,

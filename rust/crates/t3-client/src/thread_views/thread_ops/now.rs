@@ -51,6 +51,14 @@ pub struct BranchMismatch {
     pub allow_dirty: bool,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum RestoreBranchError {
+    #[error(transparent)]
+    SwitchCheckout(#[from] ClientError),
+    #[error(transparent)]
+    UpdateThread(ClientError),
+}
+
 /// Captures the session that rendered these actions. The view provides a live route check
 /// for commands that wait on outbox storage or a preceding RPC.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,11 +132,26 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
     }
 
     pub fn set_local_thread_error(&self, key: ThreadKey, error: String) {
+        if crate::view_logic::errors::sanitize_thread_error_message(Some(&error)).is_none() {
+            self.clear_local_thread_error(&key);
+            return;
+        }
         self.state
             .now_memory
             .borrow_mut()
             .set_local_thread_error(key, error);
         self.state.actions.notify();
+    }
+
+    pub fn clear_local_thread_error(&self, key: &ThreadKey) {
+        if self
+            .state
+            .now_memory
+            .borrow_mut()
+            .clear_local_thread_error(key)
+        {
+            self.state.actions.notify();
+        }
     }
 
     pub fn thread_error_dismissed(&self, key: &ThreadKey, error: &str) -> bool {
@@ -343,6 +366,7 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
         }) {
             return Err(Self::refused("The selected provider is unavailable."));
         }
+        self.clear_local_thread_error(key);
         let branch = self.runtime.git_panel().local_checkout_branch(key);
         let draft_mode = {
             let drafts = self.runtime.composer_drafts();
@@ -503,7 +527,7 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
         binding: &ThreadNowBinding,
         current: &CurrentThread,
         mismatch: &BranchMismatch,
-    ) -> Result<(), ClientError> {
+    ) -> Result<(), RestoreBranchError> {
         let endpoint = binding
             .session
             .endpoint(&self.runtime, current().as_ref())?;
@@ -551,24 +575,25 @@ impl<P: Platform + Clone + 'static> ThreadOperations<P> {
             )
             .await?;
         let branch = switched.ref_name.map(|name| name.0);
-        let result = if let Some(branch) = branch.filter(|branch| branch != &mismatch.thread_branch)
-        {
-            let command = serde_json::from_value(json!({
-                "type":"thread.metadata.update",
-                "commandId":allocate_command_id(&self.platform, None)?,
-                "threadId":binding.key.thread, "branch":branch, "worktreePath":null
-            }))?;
-            self.now_command::<WsOrchestrationV2DispatchCommandRpc>(
-                binding,
-                current,
-                command,
-                || true,
-            )
-            .await
-            .map(drop)
-        } else {
+        let result = async {
+            if let Some(branch) = branch.filter(|branch| branch != &mismatch.thread_branch) {
+                let command = serde_json::from_value(json!({
+                    "type":"thread.metadata.update",
+                    "commandId":allocate_command_id(&self.platform, None)?,
+                    "threadId":binding.key.thread, "branch":branch, "worktreePath":null
+                }))?;
+                self.now_command::<WsOrchestrationV2DispatchCommandRpc>(
+                    binding,
+                    current,
+                    command,
+                    || true,
+                )
+                .await?;
+            }
             Ok(())
-        };
+        }
+        .await
+        .map_err(RestoreBranchError::UpdateThread);
         let _ = endpoint
             .call::<WsVcsRefreshStatusRpc>(WsVcsRefreshStatusPayload {
                 cwd: TrimmedNonEmptyString(mismatch.cwd.clone()),
@@ -963,6 +988,100 @@ mod tests {
         assert!(fixture.server.calls(DISPATCH).is_empty());
     }
 
+    fn change_while_goal_settings_are_saving(
+        fixture: &mut Fixture,
+        command: GoalCommand,
+        update: impl FnOnce(&Fixture, crate::types::Generation),
+    ) {
+        let store = fixture.client.store();
+        let key = &fixture.key;
+        let session = store.snapshot().environments[&key.environment].session;
+        store.update_shell(&key.environment, session, |state| {
+            let shell = Rc::make_mut(state.snapshot.as_mut().expect("live shell"));
+            shell.threads[0].interaction_mode =
+                t3_contracts::provider_policy::ProviderInteractionMode::Plan;
+            true
+        });
+
+        let reply = fixture.server.defer_reply(DISPATCH);
+        let service = fixture.service.clone();
+        let binding = fixture.binding.clone();
+        let current = fixture.current.clone();
+        let (send, receive) = futures::channel::oneshot::channel();
+        (fixture.spawn)(
+            async move {
+                send.send(service.goal_now(&binding, &current, command).await)
+                    .expect("observe result");
+            }
+            .boxed_local(),
+        );
+        fixture.pool.run_until_stalled();
+        let settings = fixture.server.calls(DISPATCH);
+        assert_eq!(settings.len(), 1);
+        assert_eq!(settings[0]["type"], "thread.interaction-mode.set");
+
+        update(fixture, session);
+        reply
+            .send(Ok(json!({"sequence":2})))
+            .expect("release saved settings");
+        let result = fixture
+            .pool
+            .run_until(receive)
+            .expect("observe goal result");
+        assert!(
+            matches!(result, Err(ClientError::SessionChanged)),
+            "{result:?}"
+        );
+        assert_eq!(fixture.server.calls(DISPATCH), settings);
+    }
+
+    #[test]
+    fn goal_resume_refuses_if_a_run_starts_while_settings_are_saving() {
+        let mut fixture = Fixture::new(
+            "completed",
+            false,
+            &["orchestration:read", "orchestration:operate"],
+        );
+        change_while_goal_settings_are_saving(
+            &mut fixture,
+            GoalCommand::Resume,
+            |fixture, session| {
+                fixture
+                    .client
+                    .store()
+                    .update_thread(&fixture.key, session, |state| {
+                        let projection =
+                            Rc::make_mut(state.projection.as_mut().expect("live projection"));
+                        projection.runs[0].status =
+                            t3_contracts::orchestration_v2::OrchestrationV2RunStatus::Running;
+                        true
+                    });
+            },
+        );
+    }
+
+    #[test]
+    fn goal_commands_refuse_if_the_objective_changes_while_settings_are_saving() {
+        for command in [GoalCommand::Resume, GoalCommand::Clear] {
+            let mut fixture = Fixture::new(
+                "completed",
+                false,
+                &["orchestration:read", "orchestration:operate"],
+            );
+            change_while_goal_settings_are_saving(&mut fixture, command, |fixture, session| {
+                fixture
+                    .client
+                    .store()
+                    .update_shell(&fixture.key.environment, session, |state| {
+                        let shell = Rc::make_mut(state.snapshot.as_mut().expect("live shell"));
+                        let goal = shell.threads[0].goal.as_mut().unwrap().as_mut().unwrap();
+                        goal.objective.0 = "Keep the new goal".into();
+                        true
+                    });
+            });
+        }
+    }
+
     #[test]
     fn restore_branch_checks_thread_checkout_and_sends_the_recorded_branch() {
         let mut fixture = Fixture::new(
@@ -997,7 +1116,9 @@ mod tests {
                 &fixture.current,
                 &mismatch
             )),
-            Err(ClientError::SessionChanged)
+            Err(RestoreBranchError::SwitchCheckout(
+                ClientError::SessionChanged
+            ))
         ));
         assert!(fixture.server.calls(SWITCH).is_empty());
         mismatch.cwd = "/workspace/project".into();
@@ -1008,7 +1129,9 @@ mod tests {
                 &fixture.current,
                 &mismatch
             )),
-            Err(ClientError::SessionChanged)
+            Err(RestoreBranchError::SwitchCheckout(
+                ClientError::SessionChanged
+            ))
         ));
         assert!(fixture.server.calls(SWITCH).is_empty());
         mismatch.allow_dirty = true;

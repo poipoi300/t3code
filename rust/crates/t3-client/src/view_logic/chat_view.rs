@@ -755,6 +755,9 @@ impl ChatSessionMemory {
         self.local_thread_errors.remove(&thread);
         self.dismissed_thread_errors.insert((thread, error));
     }
+    pub fn clear_local_thread_error(&mut self, thread: &ThreadKey) -> bool {
+        self.local_thread_errors.remove(thread).is_some()
+    }
     pub fn local_thread_error(&self, thread: &ThreadKey) -> Option<&str> {
         self.local_thread_errors.get(thread).map(String::as_str)
     }

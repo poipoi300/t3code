@@ -8,13 +8,13 @@ use t3_client::{
     platform::Platform,
     thread_views::{
         composer::banners::{CHATGPT_USAGE_LIMIT_CODE, CHATGPT_WORKSPACE_USAGE_LIMIT_CODE},
-        thread_ops::now::{BranchMismatch, ThreadNowBinding},
+        thread_ops::now::{BranchMismatch, RestoreBranchError, ThreadNowBinding},
         threads::execution::{derive_provider_extension_statuses, derive_thread_structure_runtime},
     },
     types::ThreadKey,
     view_logic::{
         chat_view::{branch_mismatch_key, should_show_branch_mismatch_banner},
-        errors::{sanitize_thread_error_message, thread_error_banner_message},
+        errors::thread_error_banner_message,
     },
     workspace::branch::local_checkout_branch_mismatch,
 };
@@ -40,6 +40,7 @@ use crate::{
             alert_dialog_footer, alert_dialog_header, alert_dialog_popup, alert_dialog_title,
         },
         icon::Icon,
+        toast::{self, ToastOptions},
         tooltip::{
             TooltipOptions, Variant, tooltip, tooltip_create_handle, tooltip_popup, tooltip_trigger,
         },
@@ -97,8 +98,6 @@ pub(super) fn chat_banner_lane<P: Platform + Clone + 'static>(
         })
     };
     let service = client.thread_actions();
-    let binding = live_binding(service.clone(), key.clone());
-    let current = selected(&key);
     let refresh = revision(service.changes(&key));
     let tasks = TaskOwner::here();
     dynamic(move || {
@@ -114,49 +113,24 @@ pub(super) fn chat_banner_lane<P: Platform + Clone + 'static>(
             .or_else(|| error.get())
             .or_else(|| shell_error.get())?;
         if error.recovery
-            || sanitize_thread_error_message(Some(&error.message)).is_none()
             || error.message.is_empty()
             || service.thread_error_dismissed(&key, &error.message)
         {
             return None;
         }
-        let valid = {
-            let service = service.clone();
-            let current = current.clone();
-            let original = binding.get();
-            move || {
-                original
-                    .as_ref()
-                    .ok_or(ClientError::SessionChanged)
-                    .and_then(|binding| service.check_now(binding, current().as_ref()))
-            }
-        };
         let dismiss = {
             let service = service.clone();
             let key = key.clone();
             let message = error.message.clone();
-            let valid = valid.clone();
-            move || match valid() {
-                Ok(()) => service.dismiss_thread_error(key.clone(), message.clone()),
-                Err(error) => failure("Dismiss error", &error),
-            }
+            move || service.dismiss_thread_error(key.clone(), message.clone())
         };
         let copy = {
             let client = client.clone();
-            let valid = valid.clone();
-            move || match valid() {
-                Ok(()) => copy_admin_request(&client, tasks),
-                Err(error) => failure("Could not copy the request", &error),
-            }
+            move || copy_admin_request(&client, tasks)
         };
         let open_usage = {
             let client = client.clone();
-            move || match valid() {
-                Ok(()) => {
-                    crate::runtime::services::links::link_opener(&client).open(CHATGPT_USAGE_URL)
-                }
-                Err(error) => failure("Open ChatGPT usage", &error),
-            }
+            move || crate::runtime::services::links::link_opener(&client).open(CHATGPT_USAGE_URL)
         };
         Some(thread_error_banner(error, dismiss, copy, open_usage))
     })
@@ -188,7 +162,7 @@ fn thread_error_banner(
             } else {
                 let collapsed = thread_error_banner_message(&error.message);
                 let expanded = signal(false);
-                let toggle = error.message != collapsed || error.message.len() > 180 || error.message.contains('\n');
+                let toggle = error.message != collapsed || error.message.encode_utf16().nth(180).is_some() || error.message.contains('\n');
                 view().flex_col()
                     .child(text(move || {
                         if expanded.get() { error.message.clone() } else { collapsed.clone() }
@@ -304,7 +278,25 @@ pub(super) fn branch_mismatch<P: Platform + Clone + 'static>(
                 match result {
                     Ok(()) if current().as_ref() == Some(&key) => focus_mounted(&key),
                     Ok(()) => {}
-                    Err(error) => failure("Failed to switch checkout", &error),
+                    Err(RestoreBranchError::SwitchCheckout(error)) => {
+                        failure("Failed to switch checkout", &error);
+                    }
+                    Err(RestoreBranchError::UpdateThread(ClientError::Cancelled)) => {}
+                    Err(RestoreBranchError::UpdateThread(error)) => {
+                        let message = error.to_string();
+                        let description = match error {
+                            ClientError::SessionChanged | ClientError::DeliveryUnknown => {
+                                Text::client_key(message)
+                            }
+                            _ => Text::content(message),
+                        };
+                        toast::toast_manager().add(toast::stacked_thread_toast(ToastOptions {
+                            variant: toast::Variant::Error,
+                            title: "Checkout switched, but the thread could not be updated".into(),
+                            description: Some(description),
+                            ..Default::default()
+                        }));
+                    }
                 }
             });
         })
@@ -382,17 +374,7 @@ pub(super) fn branch_mismatch<P: Platform + Clone + 'static>(
         let dismiss = {
             let service = service.clone();
             let id = id.clone();
-            let current = current.clone();
-            Rc::new(move || {
-                match active_binding
-                    .as_ref()
-                    .ok_or(ClientError::SessionChanged)
-                    .and_then(|binding| service.check_now(binding, current().as_ref()))
-                {
-                    Ok(()) => service.dismiss_branch_mismatch(id.clone()),
-                    Err(error) => failure("Dismiss branch change notice", &error),
-                }
-            })
+            Rc::new(move || service.dismiss_branch_mismatch(id.clone()))
         };
         let description = tr(
             "This thread last ran on {threadBranch}. Sending will continue on {currentBranch}.",

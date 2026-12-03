@@ -1,7 +1,10 @@
 use super::{banner_lane, now};
 use crate::{
     runtime::{Rt, host::Choice, tasks::TaskOwner},
-    screens::composer::banners::{StackOptions, composer_banner_stack},
+    screens::{
+        composer::banners::{StackOptions, composer_banner_stack},
+        panel::{Action, PanelHost, Surface, SurfaceContent},
+    },
     state::nav::{Navigator, Route},
 };
 use futures::FutureExt;
@@ -35,6 +38,8 @@ enum Scene {
     Force,
     ForceReadOnly,
     Question,
+    PanelQuestion,
+    PanelForce,
     Approval,
     ParentWaiting,
     GoalFailure,
@@ -45,6 +50,13 @@ enum Scene {
     Extension,
     Copy,
     CopyFailed,
+    DismissOffline,
+    StopFailureThenGoal,
+    BranchMetadataFailure,
+    BranchMetadataReplyLost,
+    ProviderDisconnected,
+    LocalTransportError,
+    UnicodeError,
 }
 
 #[derive(Clone, PartialEq, Props)]
@@ -90,8 +102,9 @@ fn ActivityFixture(props: FixtureProps) -> impl IntoElement {
         "requestedAt":AT,"startedAt":AT,"completedAt":null,"checkpointId":null,"contextHandoffId":null
     });
     let scene = props.scene;
+    let held_metadata_reply = stored(None);
     match scene {
-        Scene::Stop | Scene::Force | Scene::ForceReadOnly => {
+        Scene::Stop | Scene::Force | Scene::ForceReadOnly | Scene::PanelForce => {
             run["status"] = json!("running");
             let mut item = turn_item("run_interrupt_request", "completed");
             item["message"] = json!("Stop requested");
@@ -110,7 +123,7 @@ fn ActivityFixture(props: FixtureProps) -> impl IntoElement {
                 Ok(json!({"outcome":"released","sharedWithThreadIds":[]})),
             );
         }
-        Scene::Question | Scene::Approval | Scene::ParentWaiting => {
+        Scene::Question | Scene::PanelQuestion | Scene::Approval | Scene::ParentWaiting => {
             let kind = if scene == Scene::Approval {
                 "command"
             } else {
@@ -133,19 +146,23 @@ fn ActivityFixture(props: FixtureProps) -> impl IntoElement {
         Scene::GoalFailure => {
             shell["threads"][0]["goal"] =
                 json!({"objective":"Keep the timeline useful", "status":"paused"});
-            for _ in 0..2 {
-                server.reply(DISPATCH, Err(json!({"_tag":"EnvironmentAuthorizationError","message":"Write refused","requiredScope":"orchestration:operate"})));
+            for message in ["Resume refused", "Clear refused"] {
+                server.reply(DISPATCH, Err(json!({"_tag":"EnvironmentAuthorizationError","message":message,"requiredScope":"orchestration:operate"})));
             }
         }
-        Scene::Background | Scene::BackgroundFailure => {
+        Scene::Background | Scene::BackgroundFailure | Scene::StopFailureThenGoal => {
             let mut item = turn_item("command_execution", "running");
             item["input"] = json!("cargo check");
             projection["turnItems"] = json!([item]);
             server.edit_config(|config| {
                 config["environment"]["capabilities"]["threadStop"] = json!(true)
             });
-            if scene == Scene::BackgroundFailure {
+            if scene != Scene::Background {
                 server.reply(DISPATCH, Err(json!({"_tag":"EnvironmentAuthorizationError","message":"Stop refused","requiredScope":"orchestration:operate"})));
+            }
+            if scene == Scene::StopFailureThenGoal {
+                shell["threads"][0]["goal"] =
+                    json!({"objective":"Keep the timeline useful", "status":"paused"});
             }
         }
         Scene::BackgroundChild => {
@@ -164,7 +181,7 @@ fn ActivityFixture(props: FixtureProps) -> impl IntoElement {
             }
             projection["turnItems"] = json!([item]);
         }
-        Scene::Branch => {
+        Scene::Branch | Scene::BranchMetadataFailure | Scene::BranchMetadataReplyLost => {
             shell["threads"][0]["branch"] = json!("feature/now");
             projection["thread"]["branch"] = json!("feature/now");
             let mut status = sample(include_str!(
@@ -177,7 +194,16 @@ fn ActivityFixture(props: FixtureProps) -> impl IntoElement {
                 "orchestration:operate",
                 "source-control:write",
             ]);
-            server.reply(SWITCH, Ok(json!({"refName":"feature/now"})));
+            if scene == Scene::Branch {
+                server.reply(SWITCH, Ok(json!({"refName":"feature/now"})));
+            } else {
+                server.reply(SWITCH, Ok(json!({"refName":"feature/now-renamed"})));
+                if scene == Scene::BranchMetadataReplyLost {
+                    held_metadata_reply.replace(Some(server.defer_reply(DISPATCH)));
+                } else {
+                    server.reply(DISPATCH, Err(json!({"_tag":"EnvironmentAuthorizationError","message":"Metadata refused","requiredScope":"orchestration:operate"})));
+                }
+            }
         }
         Scene::Extension => {
             let mut session = sample(include_str!(
@@ -193,26 +219,67 @@ fn ActivityFixture(props: FixtureProps) -> impl IntoElement {
             shell["threads"][0]["lastErrorCode"] = json!("chatgpt_workspace_usage_limit");
             server.script_clipboard_write(scene == Scene::Copy);
         }
+        Scene::DismissOffline => {
+            shell["threads"][0]["lastError"] = json!("Provider crashed");
+        }
+        Scene::ProviderDisconnected => {
+            shell["threads"][0]["lastError"] = json!("Codex app server disconnected.");
+        }
+        Scene::LocalTransportError => {
+            shell["threads"][0]["lastError"] = json!("A provider failure");
+            client
+                .thread_actions()
+                .set_local_thread_error(key.clone(), "Codex app server disconnected.".into());
+        }
+        Scene::UnicodeError => {
+            shell["threads"][0]["lastError"] = json!("é".repeat(180));
+        }
     }
-    projection["runs"] = json!([run]);
+    let child = ThreadKey {
+        thread: ThreadId("child".into()),
+        ..key.clone()
+    };
+    if scene == Scene::PanelForce {
+        let mut child_projection =
+            environment::projection("child", "Child thread", json!([]), json!([]));
+        run["threadId"] = json!("child");
+        child_projection["runs"] = json!([run]);
+        child_projection["turnItems"] = std::mem::replace(&mut projection["turnItems"], json!([]));
+        child_projection["turnItems"][0]["threadId"] = json!("child");
+        server.set_thread("child", child_projection);
+    } else {
+        projection["runs"] = json!([run]);
+    }
     server.set_shell(shell);
     server.set_thread("parent", projection);
     let recorded_calls = signal(String::new());
     let nav = Navigator::new(Route::Thread(key.clone()));
     provide_context(nav);
+    let panel = matches!(scene, Scene::PanelQuestion | Scene::PanelForce).then(|| {
+        let host = PanelHost::new(Default::default(), |_| {});
+        provide_context(host);
+        host
+    });
+    let active_panel = panel.map(|host| host.panel(key.clone()));
     provide_context(Rt::new(
         client.store().clone(),
         Rc::new(client.clone()),
         Choice::Demo,
     ));
+    let correlated = now::live_binding(client.thread_actions(), key.clone());
     let connected = signal(false);
+    let hold_socket = stored(None);
     let follow = {
         let client = client.clone();
         let key = key.clone();
         let server = server.clone();
+        let child = child.clone();
         async move {
             client.pair(server.pairing()).await.expect("pair");
             client.open_thread(&key);
+            if scene == Scene::PanelForce {
+                client.open_thread(&child);
+            }
             connected.set(true);
         }
         .boxed_local()
@@ -220,7 +287,10 @@ fn ActivityFixture(props: FixtureProps) -> impl IntoElement {
     owner.spawn(follow);
     let extension = banner_lane::extension_status(key.clone());
     let content = signal(true);
-    let (branch, branch_popup) = if scene == Scene::Branch {
+    let (branch, branch_popup) = if matches!(
+        scene,
+        Scene::Branch | Scene::BranchMetadataFailure | Scene::BranchMetadataReplyLost
+    ) {
         let (branch, popup) =
             banner_lane::branch_mismatch(&client, key.clone(), computed(move || content.get()));
         (Some(branch), Some(popup))
@@ -241,16 +311,50 @@ fn ActivityFixture(props: FixtureProps) -> impl IntoElement {
         view().w_full().h_full()
             .child(text(move || nav.top().thread().map(|key| key.thread.0.clone()).unwrap_or_default()))
             .child(text(move || if connected.get() { "Ready".to_owned() } else { String::new() }))
+            .child(text(move || {
+                if connected.get() && correlated.get().is_none() { "Offline" } else { "" }
+            }))
             .child(now::thread_now_with_client(client.clone(), key.clone()))
+            .child((scene == Scene::PanelForce).then(|| now::thread_now_with_client(client.clone(), child.clone())))
+            .child(active_panel.map(|panel| text(move || {
+                panel.with(|panel| panel.active().map(|surface| surface.id.clone()).unwrap_or_default())
+            })))
+            .child(panel.filter(|_| scene == Scene::PanelForce).map(|host| {
+                let key = key.clone();
+                nsh_base::button().test_id("select-side-chat").on_press(move || {
+                    host.apply(&key, Action::OpenSurface(Surface {
+                        id: "side-chat:child".into(),
+                        content: SurfaceContent::SideChat { thread_id: child.thread.clone() },
+                    }));
+                }).child(text(crate::i18n::t("Select side chat")))
+            }))
+            .child((scene == Scene::StopFailureThenGoal).then(|| {
+                let client = client.clone();
+                let key = key.clone();
+                nsh_base::button().test_id("send-message").on_press(move || {
+                    let send = crate::screens::composer::send::send_message(
+                        &client, &key, "Continue work".into(),
+                        t3_client::operations::ComposerDispatchMode::Auto, Default::default(),
+                    );
+                    owner.spawn(async move { send.await.expect("send canned message") });
+                }).child(text(crate::i18n::t("Send message")))
+            }))
             .child(banner_lane::chat_banner_lane(client, key))
             .child(banners)
             .child(branch_popup)
-            .child(nsh_base::button().test_id("snapshot-calls").on_press(move || {
+            .child(nsh_base::button().test_id("snapshot-calls").on_press({ let server = server.clone(); move || {
                 recorded_calls.set(json!({
                     "force": server.calls(FORCE), "dispatch": server.calls(DISPATCH), "switch": server.calls(SWITCH),
                 }).to_string());
-            }).child(text(crate::i18n::t("Show calls"))))
-            .child(text(move || recorded_calls.get())),
+            }}).child(text(crate::i18n::t("Show calls"))))
+            .child(text(move || recorded_calls.get()))
+            .child({
+                let server = server.clone();
+                nsh_base::button().test_id("drop-connection").on_press(move || {
+                    hold_socket.replace(Some(server.defer_socket()));
+                    server.disconnect_sockets();
+                }).child(text(crate::i18n::t("Drop")))
+            }),
         crate::ui::toast::Position::BottomRight,
     )
 }
@@ -333,18 +437,16 @@ fn thread_now_opens_waiting_questions_and_approvals_and_defers_to_the_parent() {
 }
 
 #[test]
-fn thread_now_goal_uses_both_commands_and_reports_failure() {
+fn thread_now_goal_failures_use_the_thread_banner() {
     let _lock = LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let mut app = start(Scene::GoalFailure, 800.);
     app.wait_for("Goal paused Keep the timeline useful")
         .expect("paused goal");
-    for (label, failure) in [
-        ("Resume", "Failed to resume goal."),
-        ("Clear", "Failed to clear goal."),
-    ] {
+    for (label, reason) in [("Resume", "Resume refused"), ("Clear", "Clear refused")] {
         app.press(&format!("role:button[{label}]"))
             .expect("goal action");
-        app.wait_for(failure).expect("command failure");
+        app.wait_for(reason).expect("command failure");
+        assert_eq!(app.screen().count("role:button[Dismiss error]"), Ok(1));
     }
     let calls = calls(&mut app, "dispatch");
     assert_eq!(calls[0]["text"], "/goal resume");
@@ -461,3 +563,6 @@ fn thread_now_reveals_an_overflowed_objective() {
         .expect("open full goal details");
     assert_eq!(app.screen().count("id:notice-details-content"), Ok(1));
 }
+
+#[path = "activity_regressions.rs"]
+mod activity_regressions;

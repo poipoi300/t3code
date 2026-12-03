@@ -71,7 +71,16 @@ fn ThreadNowFixture() -> impl IntoElement {
     fixture(false, true)
 }
 
+#[component]
+fn EmptyThreadNowFixture() -> impl IntoElement {
+    timeline_fixture(false, true, true)
+}
+
 fn fixture(read_only: bool, now: bool) -> impl IntoElement {
+    timeline_fixture(read_only, now, false)
+}
+
+fn timeline_fixture(read_only: bool, now: bool, empty: bool) -> impl IntoElement {
     crate::theme::install(&Default::default());
     let owner = crate::runtime::tasks::TaskOwner::here();
     let spawner: Spawner = Rc::new(move |future| owner.spawn(future));
@@ -87,7 +96,14 @@ fn fixture(read_only: bool, now: bool) -> impl IntoElement {
             json!(r#"{"error":{"message":"Provider rejected the turn"}}"#);
     }
     server.set_shell(shell);
-    server.set_thread("thread", projection());
+    server.set_thread(
+        "thread",
+        if empty {
+            environment::projection("thread", "Empty thread", json!([]), json!([]))
+        } else {
+            projection()
+        },
+    );
     server.edit_config(|config| {
         let mut provider = sample(include_str!(
             "../../../../../fixtures/samples/ServerProvider.jsonl"
@@ -168,6 +184,18 @@ fn now_strip_shows_the_paused_goal_and_its_actions() {
     assert!(app.screen().shows("Goal paused Keep the timeline useful"));
     assert_eq!(app.screen().count("role:button[Resume]"), Ok(1));
     assert_eq!(app.screen().count("role:button[Clear]"), Ok(1));
+}
+
+#[test]
+fn empty_timeline_still_shows_the_now_footer() {
+    let mut app = Headless::start(EngineConfig {
+        ui_sets: crate::registries(),
+        viewport: size(px(1280.), px(850.)),
+        ..EngineConfig::new(Root::of::<EmptyThreadNowFixture>())
+    })
+    .expect("empty timeline");
+    app.wait_for("Goal paused Keep the timeline useful")
+        .expect("Now footer");
 }
 
 #[test]

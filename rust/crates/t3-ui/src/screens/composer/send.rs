@@ -723,6 +723,7 @@ pub fn send_message<P: Platform + Clone + 'static>(
         };
         return starter.submit_prompt(client, key, &text, prompt.to_owned());
     }
+    client.thread_actions().clear_local_thread_error(key);
     // The default text-only path is the composition root's own method.
     if mode == ComposerDispatchMode::Auto && options_is_text_only(&options) {
         return client.send_message(key, text);
