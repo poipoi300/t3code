@@ -540,8 +540,7 @@ fn bulk(w: (f32, f32)) {
             ..Default::default()
         },
     );
-    app.wait_for("role:button[Revoke others]")
-        .expect("bulk control");
+    app.wait_for("Trusted phone").expect("access snapshot");
     app.press("role:button[Revoke others]")
         .expect("bulk confirmation");
     app.wait_for("Revoke all other clients?")
