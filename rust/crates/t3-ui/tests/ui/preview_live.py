@@ -11,6 +11,7 @@ import selectors
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -50,6 +51,10 @@ chromium.launch = async (...options) => {
 };
 chromium.launchPersistentContext = async (_directory, options) =>
   (await chromium.launch(options)).newContext();
+// The worker's startup check requires it; these tests launch their browser instead.
+chromium.connectOverCDP ??= async () => {
+  throw new Error('the live preview test does not attach to a running browser');
+};
 exports.chromium = chromium;
 """
 
@@ -90,6 +95,8 @@ def run(width, args):
         )
         env = {
             "PATH": os.environ["PATH"],
+            # The server refuses to start without an account home; never the user's own.
+            "HOME": str(root),
             "XDG_RUNTIME_DIR": str(root),
             "T3_PREVIEW_PLAYWRIGHT_MODULE": str(module),
             "T3CODE_PORT_DISCOVERY": "0",
@@ -98,7 +105,7 @@ def run(width, args):
         with (root / "server.stderr").open("wb") as stderr:
             server = subprocess.Popen(
                 [args.server, "serve", "--no-browser", "--host", "127.0.0.1", "--port", "0",
-                 "--base-dir", server_dir, "--home-dir", root],
+                 "--base-dir", server_dir, "--home-dir", server_dir],
                 cwd=root, env=env, stdout=subprocess.PIPE, stderr=stderr,
             )
             try:
@@ -115,10 +122,16 @@ def run(width, args):
                 with os.fdopen(os.open(info, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as out:
                     json.dump({"clientDir": str(root / "client"), "pairingUrl": url}, out)
                 env["T3_PREVIEW_TEST_INFO"] = str(info)
-                return subprocess.run(
+                code = subprocess.run(
                     [args.tests, "--ignored", "--exact", f"prv_2::annotation_highlights_live_viewer_at_{width}_width"],
                     cwd=root, env=env, timeout=45, check=False,
                 ).returncode
+                if code != 0:
+                    # The server's log goes with the private directory: show its end first.
+                    tail = (root / "server.stderr").read_bytes()[-6000:]
+                    sys.stderr.write(f"--- server stderr (last {len(tail)} bytes) ---\n")
+                    sys.stderr.write(tail.decode(errors="replace"))
+                return code
             finally:
                 server.terminate()
                 try:

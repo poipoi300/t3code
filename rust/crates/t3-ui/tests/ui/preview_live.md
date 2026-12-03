@@ -9,14 +9,16 @@ the two tests, and stops the server.
 Build the server and the `ui` test binary, then from `rust/crates/t3-ui`:
 
 ```sh
-. /mnt/windows/t3code-rust-build/env.sh <lane>
-cargo build -p t3-server          # from rust/
+. <build root>/env.sh <lane>
+cargo build -p t3-server --features local-services --bin t3   # from rust/
 cargo test --test ui --no-run     # prints the path of the ui-<hash> binary
-bash /mnt/windows/t3code-rust-build/access/secret-service.sh \
+bash <build root>/access/secret-service.sh \
   python3 tests/ui/preview_live.py \
-    --server <target>/debug/t3-server --tests <target>/debug/deps/ui-<hash> --scratch <private tmp dir>
+    --server <target>/debug/t3 --tests <target>/debug/deps/ui-<hash> --scratch <private tmp dir>
 ```
 
+The server's home is the private directory too (`HOME` and `--home-dir`), so nothing reads the
+account's own. A failed test prints the end of the server's log, which goes with the directory.
 The exit code is the larger of the two test exit codes. The script writes one row into the server's
 `orchestration_v2_projection_threads` table, so it follows that schema; update the insert when the
 table changes.

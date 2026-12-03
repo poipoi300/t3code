@@ -233,6 +233,13 @@ fn stream_fixture_content(node_required: bool, with_palette: bool) -> impl IntoE
     let key = stored(key);
     let fixture = browser.clone();
     on_key("f8", move |_| {
+        // What the server sends for a page that loaded before the viewer attached: the worker
+        // names the page's navigation, then tags the frame with it.
+        assert!(
+            fixture
+                .text(json!({"type":"navigation","navigationId":1,"url":"https://example.test/"}))
+        );
+        assert!(fixture.text(json!({"type":"frameNavigation","navigationId":1})));
         assert!(fixture.binary(include_bytes!("prv_2.jpg").to_vec()));
     });
     let fixture = browser.clone();
@@ -329,7 +336,7 @@ fn stream_fixture_content(node_required: bool, with_palette: bool) -> impl IntoE
         let target = key.get();
         let document = drafts.document();
         let draft = &document.borrow()["draftsByThreadKey"][drafts.thread_draft_key(&target)];
-        verify_region_draft(draft);
+        verify_region_draft(draft, FIXTURE_PAGE);
         assert!(
             !annotation_wire
                 .sent()
@@ -642,7 +649,12 @@ fn phone_shows_the_node_requirement_and_retries() {
     retry_after_installing_node(PHONE);
 }
 
-fn verify_region_draft(draft: &serde_json::Value) {
+/// The CSS page size each frame source reports: the fixture's stream, and the viewport the live
+/// harness's Playwright stub gives the real worker (`preview_live.py`).
+const FIXTURE_PAGE: (f64, f64) = (800.0, 600.0);
+const LIVE_PAGE: (f64, f64) = (1280.0, 800.0);
+
+fn verify_region_draft(draft: &serde_json::Value, page: (f64, f64)) {
     let annotation = &draft["previewAnnotations"][0];
     let image = &draft["images"][0];
     assert_eq!(annotation["id"], image["id"]);
@@ -653,8 +665,10 @@ fn verify_region_draft(draft: &serde_json::Value) {
             .expect("annotation note")
             .contains("Check this region")
     );
-    // The fixture frame is 8 x 6 pixels of an 800 x 600 CSS page, so one frame pixel is 100 CSS
-    // pixels each way. The crop is the marked region of the frame.
+    // The frame is 8 x 6 pixels of the page, so one frame pixel is an eighth of its width and a
+    // sixth of its height (100 x 100 CSS pixels of the fixture's page). The crop is the marked
+    // region of the frame.
+    let (pixel_w, pixel_h) = (page.0 / 8.0, page.1 / 6.0);
     let rect = &annotation["regions"][0]["rect"];
     let screenshot = &annotation["screenshot"];
     assert_eq!(&screenshot["cropRect"], rect);
@@ -666,14 +680,14 @@ fn verify_region_draft(draft: &serde_json::Value) {
     let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
     let number = |name: &str| rect[name].as_f64().expect("rect number");
     // The drag starts at the picker's centre, which is the centre of the frame, pixel (4, 3) of
-    // 8 x 6, so the region's origin is exactly (4, 3) frame pixels = (400, 300) page px.
+    // 8 x 6, so the region's origin is exactly (4, 3) frame pixels.
     assert!(
-        close(number("x"), 400.0) && close(number("y"), 300.0),
+        close(number("x"), 4.0 * pixel_w) && close(number("y"), 3.0 * pixel_h),
         "{rect}"
     );
-    assert!(close(number("width"), crop_w * 100.0));
-    assert!(close(number("height"), crop_h * 100.0));
-    let (frame_x, frame_y) = (number("x") / 100.0, number("y") / 100.0);
+    assert!(close(number("width"), crop_w * pixel_w));
+    assert!(close(number("height"), crop_h * pixel_h));
+    let (frame_x, frame_y) = (number("x") / pixel_w, number("y") / pixel_h);
     assert!(close(frame_x, frame_x.round()) && close(frame_y, frame_y.round()));
     assert!(frame_x + crop_w <= 8.0 + 1e-9 && frame_y + crop_h <= 6.0 + 1e-9);
     assert!(
@@ -736,18 +750,21 @@ fn mark_preview_region(width: (f32, f32), live: bool, finish: Finish) {
     app.type_text("label:Search or enter URL", "https://example.test/")
         .expect("address");
     app.press_key("Enter").expect("open viewer");
-    if live {
-        app.wait_for("role:button[Take control]")
-            .expect("real viewer connected");
-        app.press("role:button[Take control]")
-            .expect("take control");
-    }
+    // The viewer that opened the page holds control from the start, live or not.
     app.wait_for("You have control").expect("viewer control");
     if !live {
         app.press_key("f8").expect("stream a JPEG");
     }
     app.wait_for("id:preview-jpeg")
         .expect("stream frame visible");
+    // A live page commits after the viewer's first frame (`about:blank`, then the address): until
+    // a frame of the page the snapshot names arrives, annotating it is refused.
+    app.wait_until(
+        "annotation offered for the current page",
+        std::time::Duration::from_secs(5),
+        |screen| screen.enabled("role:button[Annotate preview]") == Ok(true),
+    )
+    .expect("annotate the current page");
     app.press("role:button[Annotate preview]")
         .expect("open annotation controls");
     app.drag("id:preview-region-picker", point(px(40.0), px(30.0)))
@@ -867,7 +884,10 @@ fn LiveAnnotationFixture() -> impl IntoElement {
     on_key("f1", move |_| {
         let key = paired.get_untracked().expect("paired test environment");
         let document = drafts.document();
-        verify_region_draft(&document.borrow()["draftsByThreadKey"][drafts.thread_draft_key(&key)]);
+        verify_region_draft(
+            &document.borrow()["draftsByThreadKey"][drafts.thread_draft_key(&key)],
+            LIVE_PAGE,
+        );
         verified.set(true);
     });
     view()

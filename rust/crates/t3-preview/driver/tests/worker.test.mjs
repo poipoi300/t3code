@@ -122,3 +122,19 @@ test("copy and cut reply to the requesting viewer with the gesture ID, including
   ]);
  }finally{f.close();}
 });
+test("a viewer attached after the page loaded is told the page's navigation before its first frame",async t=>{
+ playwright.reset();
+ const events=[];const original=process.stdout.write.bind(process.stdout);
+ t.mock.method(process.stdout,"write",(data,...args)=>{if(typeof data!=="string"||!data.startsWith('{"event":"viewer"'))return original(data,...args);events.push(JSON.parse(data).output);args.find(arg=>typeof arg==="function")?.();return true;});
+ const snapshot={threadId:"loaded",tabId:"loaded",profileId:null,headless:true,automationOwner:"agent",viewport:{_tag:"freeform",width:1280,height:800},colorScheme:"dark",zoomFactor:1,navStatus:{_tag:"Loading",url:"https://example.com/start"}};
+ await dispatch({command:"open",snapshot,isolated:true});
+ const key={threadId:"loaded",tabId:"loaded"};const tab=tabs.get(JSON.stringify([key.threadId,key.tabId]));await tab.initialNavigation;
+ await dispatch({command:"viewerAttach",key,viewerId:"late"});
+ tab.viewers.get("late").session.emit("Page.screencastFrame",{data:"ZnJhbWU=",sessionId:7,metadata:{}});
+ await new Promise(resolve=>setTimeout(resolve,30));
+ const kinds=events.filter(event=>event.type==="navigation"||event.type==="frame").map(event=>[event.type,event.navigationId,event.url]);
+ assert.deepEqual(kinds[0],["navigation",1,"https://example.com/start"]);
+ assert(kinds.slice(1).every(([type,navigationId])=>type==="frame"&&navigationId===1),JSON.stringify(kinds));
+ assert(kinds.some(([type])=>type==="frame"));
+ await dispatch({command:"close",key});
+});

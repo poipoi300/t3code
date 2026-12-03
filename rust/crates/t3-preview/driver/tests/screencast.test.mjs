@@ -42,3 +42,17 @@ test('same-document navigation of the main frame counts, other frames do not',as
   assert.deepEqual(f.frames,[{id:1,navigation:1}]);
   f.stream.close();
 });
+test('a viewer attached to a page that already loaded learns its navigation and URL before any frame',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:1000});const sent=[],frames=[],navigations=[],listeners=new Map();let stills=0;
+  const session={send:async(method,params)=>{sent.push([method,params]);return method==='Page.getFrameTree'?{frameTree:{frame:{id:'main',url:'https://example.com/start',urlFragment:'#a'}}}:{};},on:(type,fn)=>listeners.set(type,fn)};
+  const stream=new Screencast(session,{quality:70,maxWidth:1280,maxHeight:800},(data,id,navigation)=>frames.push({id,navigation}),async()=>{stills++;},(navigation,url)=>navigations.push({navigation,url}));
+  await stream.start(1);
+  listeners.get('Page.screencastFrame')({sessionId:1,data:'frame'});
+  assert.deepEqual(navigations,[{navigation:1,url:'https://example.com/start#a'}]);
+  assert.deepEqual(frames,[{id:1,navigation:1}],'no frame is tagged with a navigation the viewer was never told about');
+  const index=method=>sent.findIndex(([name])=>name===method);
+  assert.ok(index('Page.getFrameTree')<index('Page.startScreencast'),'the page is known before frames start');
+  listeners.get('Page.frameNavigated')({frame:{id:'main',url:'https://example.com/next'}});
+  assert.deepEqual(navigations.at(-1),{navigation:2,url:'https://example.com/next'});
+  stream.close();
+});
