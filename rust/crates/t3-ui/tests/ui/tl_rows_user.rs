@@ -239,16 +239,21 @@ fn UserRowFixture() -> impl IntoElement {
     t3_ui::ui::toast::anchored_toast_provider(content)
 }
 fn fixture(window: (f32, f32)) -> Headless {
+    fixture_with(window, |_| {})
+}
+
+fn fixture_with(window: (f32, f32), configure: impl FnOnce(&mut EngineConfig)) -> Headless {
     let mut registries = t3_ui::registries();
     let mut fixtures = Registry::new();
     fixtures.register::<UserRowFixture>();
     registries.push(fixtures);
-    Headless::start(EngineConfig {
+    let mut config = EngineConfig {
         ui_sets: registries,
         viewport: size(px(window.0), px(window.1)),
         ..EngineConfig::new(Root::of::<UserRowFixture>())
-    })
-    .expect("row fixture")
+    };
+    configure(&mut config);
+    Headless::start(config).expect("row fixture")
 }
 fn body_node(app: &Headless) -> LayoutNode {
     app.screen()
@@ -420,4 +425,35 @@ fn committed_videos_resolve_through_the_signed_asset_url() {
         !app.screen().shows("clip.mov"),
         "the player, not the file-name fallback"
     );
+}
+
+/// UserVideoAttachment wraps a committed video's player in MediaActions (TimelineUserMessageRow):
+/// a sent video names no host path or URL, so its menu offers saving it, which waits for the
+/// client to save assets and is shown disabled.
+#[test]
+fn a_committed_video_has_the_media_menu() {
+    // A context menu opens with a mouse: a desktop, not the default phone idiom.
+    let mut app = fixture_with(DESKTOP, |config| {
+        config.environment.os = nsh_core::platform::Os::Linux;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    });
+    app.wait_for("Daily audit").expect("row");
+    app.press("role:button[Video example]").expect("video");
+    app.wait_for("Signed: clip video/quicktime")
+        .expect("player");
+    app.right_click("label:clip.mov")
+        .expect("open the media menu");
+    app.wait_for("role:menuitem[Save video]").expect("menu");
+    let save = app.press("role:menuitem[Save video]");
+    assert!(
+        save.as_ref().is_err_and(|error| error.contains("disabled")),
+        "{save:?}"
+    );
+    for absent in ["Copy URL", "Copy full path", "Open in file viewer"] {
+        assert_eq!(
+            app.screen().count(&format!("role:menuitem[{absent}]")),
+            Ok(0),
+            "{absent}"
+        );
+    }
 }

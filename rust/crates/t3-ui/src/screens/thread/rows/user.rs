@@ -997,10 +997,24 @@ fn default_media_block(row: &UserRow, _context: &UserRowContext) -> impl IntoEle
             let ChatAttachment::File(file) = &attachment.attachment else {
                 return None;
             };
+            // TimelineUserMessageRow gives a committed video's player MediaActions: a sent file
+            // names no host path or URL, so the menu holds only saving it.
             let player = attachment.preview_url.as_ref().map(|src| {
-                nsh_core::element::video(src.clone())
-                    .app_class(tw("block aspect-[4/3] w-full"))
-                    .into_element()
+                let video = nsh_core::element::video(src.clone())
+                    .app_class(tw("block aspect-[4/3] w-full"));
+                crate::screens::preview::media::media_actions(
+                    t3_client::preview::media_actions::MediaSource {
+                        kind: t3_client::preview::media_actions::MediaKind::Video,
+                        name: file.name.clone(),
+                        src: Some(src.clone()),
+                        reference: None,
+                        can_open_file: false,
+                    },
+                    crate::screens::preview::media::MediaHost { can_read: true },
+                    None,
+                    video,
+                )
+                .into_element()
             });
             Some(
                 user_video_attachment(
