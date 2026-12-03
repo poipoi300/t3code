@@ -24,14 +24,16 @@ use t3_ui::{
     ui::toast::{Position, toast_provider},
 };
 
-fn png(width: u32, height: u32) -> Vec<u8> {
-    let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13];
-    bytes.extend(b"IHDR");
-    bytes.extend(width.to_be_bytes());
-    bytes.extend(height.to_be_bytes());
-    bytes.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
-    bytes.extend([0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82]);
-    bytes
+// A 100 × 200 grayscale PNG filled with black pixels.
+fn png() -> Vec<u8> {
+    vec![
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0xc8, 0x01, 0x00, 0x00, 0x00, 0x00, 0x36,
+        0x47, 0x79, 0x6c, 0x00, 0x00, 0x00, 0x19, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0xed, 0xc1,
+        0x01, 0x0d, 0x00, 0x00, 0x00, 0xc2, 0xa0, 0xf7, 0x4f, 0x6d, 0x0f, 0x07, 0x14, 0x00, 0x00,
+        0xfc, 0x1a, 0x0a, 0xf0, 0x00, 0x01, 0xff, 0x88, 0x8d, 0x7c, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ]
 }
 
 static FIXTURES: Mutex<()> = Mutex::new(());
@@ -54,6 +56,9 @@ enum Scenario {
     Mirror,
     Refused,
     Tools,
+    FoldOk,
+    FoldError,
+    BadImage,
 }
 
 impl Scenario {
@@ -65,6 +70,9 @@ impl Scenario {
                 | Self::Mirror
                 | Self::Refused
                 | Self::Tools
+                | Self::FoldOk
+                | Self::FoldError
+                | Self::BadImage
         )
     }
 
@@ -136,6 +144,9 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         11 => Scenario::Mirror,
         12 => Scenario::Refused,
         13 => Scenario::Tools,
+        14 => Scenario::FoldOk,
+        15 => Scenario::FoldError,
+        16 => Scenario::BadImage,
         _ => panic!("unknown fixture"),
     };
     t3_ui::theme::install(&Default::default());
@@ -262,7 +273,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         Scenario::ReadOnlyActive => {
             host_server.stream_snapshot(STATE, vec![state(true, true, true)]);
             host_server.reply("device.detail", Ok(detail(false)));
-            host_server.hub().push_still(HubReply::Body(png(100, 200)));
+            host_server.hub().push_still(HubReply::Body(png()));
             host_server.hub().push_socket(HubSocket::default());
         }
         Scenario::Refused => {
@@ -276,7 +287,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         Scenario::Mirror => {
             host_server.stream_snapshot(STATE, vec![state(true, true, true)]);
             let hub = host_server.hub();
-            hub.push_still(HubReply::Body(png(100, 200)));
+            hub.push_still(HubReply::Body(png()));
             hub.push_socket(socket.clone());
             let fold = |posture: &str| {
                 HubReply::Body(
@@ -288,9 +299,25 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             hub.push_for("/vendor/serve-emu/api/fold", fold("opened"));
             hub.push_for("/vendor/serve-emu/api/fold", fold("closed"));
             let capture = hub.clone();
-            on_key("f7", move |_| {
-                capture.push_still(HubReply::Body(png(100, 200)))
-            });
+            on_key("f7", move |_| capture.push_still(HubReply::Body(png())));
+        }
+        Scenario::FoldOk | Scenario::FoldError | Scenario::BadImage => {
+            host_server.stream_snapshot(STATE, vec![state(true, true, true)]);
+            let hub = host_server.hub();
+            for _ in 0..12 {
+                hub.push_still(HubReply::Body(png()));
+                hub.push_for(
+                    "/vendor/serve-emu/api/fold",
+                    if scenario == Scenario::FoldError {
+                        HubReply::Status(500)
+                    } else {
+                        HubReply::Body(br#"{"ok":true,"fold":{"supported":true,"posture":"opened","hingeAngle":180}}"#.to_vec())
+                    },
+                );
+            }
+            hub.push_socket(socket.clone());
+            let platform = host_server.platform().fake;
+            on_key("f7", move |_| platform.advance(300));
         }
         Scenario::Tools => {
             host_server.stream_snapshot(STATE, vec![state(true, true, true)]);
@@ -299,7 +326,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                 host_server.reply("device.action", Ok(detail(network)));
             }
             let hub = host_server.hub();
-            hub.push_still(HubReply::Body(png(100, 200)));
+            hub.push_still(HubReply::Body(png()));
             hub.push_socket(socket.clone());
             let tree = json!({"nodes":[
                 {"id":0,"bounds":{"left":0,"top":0,"right":100,"bottom":200}},
@@ -426,6 +453,20 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                 // The first attempt and three renewals, then the panel stops asking.
                 assert_eq!(host_server.hub().screenshot_requests(), 4);
                 assert!(host_server.hub().socket_urls().is_empty());
+            }
+            Scenario::FoldOk | Scenario::FoldError => {
+                let hub = host_server.hub();
+                assert!(hub.screenshot_requests() >= 5, "still frames are arriving");
+                let reads = hub
+                    .requests()
+                    .iter()
+                    .filter(|request| request.method == "GET" && request.url.contains("/api/fold"))
+                    .count();
+                assert_eq!(reads, 1, "each frame must leave the fold read in place");
+            }
+            Scenario::BadImage => {
+                assert_eq!(host_server.hub().screenshot_requests(), 1);
+                assert!(socket.closed_by_client(), "the input socket should close");
             }
             Scenario::Tools => {
                 assert_eq!(
@@ -909,5 +950,42 @@ fn an_operator_changes_the_device_through_its_tools() {
     )
     .expect("focus the screen");
     app.press_key("ctrl+v").expect("paste");
+    verify(&mut app);
+}
+
+fn fold_during_frames(scenario: Scenario) {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = app(scenario);
+    app.wait_for("id:device-image").expect("first frame");
+    for _ in 0..6 {
+        app.press_key("f7").expect("advance the screenshot clock");
+        app.settle();
+    }
+    verify(&mut app);
+}
+
+#[test]
+fn frames_do_not_restart_the_fold_read_after_success() {
+    fold_during_frames(Scenario::FoldOk);
+}
+
+#[test]
+fn frames_do_not_interrupt_the_fold_read_backoff() {
+    fold_during_frames(Scenario::FoldError);
+}
+
+#[test]
+fn a_decode_failure_ends_the_stream_and_offers_reconnect() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = app(Scenario::BadImage);
+    app.wait_for("id:device-image")
+        .expect("frame reaches the renderer");
+    app.fail_images("data:*").expect("platform decode failure");
+    app.wait_for("Could not display the device stream. Reconnect to try again.")
+        .expect("decode failure shown");
+    app.wait_for("role:button[Reconnect]")
+        .expect("retry control");
+    app.press_key("f7")
+        .expect("advance past the screenshot interval");
     verify(&mut app);
 }

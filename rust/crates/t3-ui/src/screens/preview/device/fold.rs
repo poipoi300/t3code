@@ -33,16 +33,25 @@ pub(super) fn fold_controls<P: Platform + Clone + 'static>(
     let pending = signal(false);
     let error = signal(None::<String>);
     let can_operate = access.can_operate;
+    // Keyed by visibility, pending, streaming and screen dimensions (like `androidFoldReadAtom`)
+    // so identical video frames never cancel the read task or defeat `READ_RETRY`.
+    let read_key = computed(move || {
+        if !visible() || pending.get() || !mirror.streaming() {
+            return None;
+        }
+        mirror.state.with(|state| {
+            state
+                .as_ref()
+                .and_then(|state| state.screen.as_ref())
+                .filter(|screen| screen.width > 0. && screen.height > 0.)
+                .map(|screen| (screen.width.to_bits(), screen.height.to_bits()))
+        })
+    });
     // A change in flight owns the posture; reading meanwhile could show the old one.
     effect({
         let (access, device) = (access.clone(), device.clone());
         move || {
-            let ready = visible()
-                && mirror.streaming()
-                && !pending.get()
-                && mirror
-                    .state
-                    .with(|state| state.as_ref().is_some_and(|state| state.screen.is_some()));
+            let ready = read_key.get().is_some();
             let Some(hub) = mirror.hub.get().filter(|_| ready) else {
                 return;
             };

@@ -186,6 +186,7 @@ pub(super) fn stream_view<P: Platform + Clone + 'static>(
                                     .object_fit(ResizeMode::Contain)
                                     .pointer_events(PointerEvents::None)
                                     .test_id("device-image")
+                                    .on_error(move |_: &str| mirror.fail_decode())
                                     .w(move || {
                                         let (width, height) = frame_size.get();
                                         px(if rotation.get() % 180 != 0 { height } else { width } as f32)

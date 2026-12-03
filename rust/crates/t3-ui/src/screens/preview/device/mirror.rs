@@ -8,7 +8,9 @@ use std::time::Duration;
 use t3_client::{
     authorization::Sensitive,
     device::DeviceHubAccess,
-    device_stream::{DeviceInput, InputSender, StreamEnd, StreamState, input_channel},
+    device_stream::{
+        DecodeFailure, DeviceInput, InputSender, StreamEnd, StreamState, input_channel,
+    },
     platform::Platform,
 };
 use t3_contracts::device::DeviceSummary;
@@ -29,6 +31,7 @@ pub(super) struct Mirror {
     /// Bump to reconnect.
     pub revision: Signal<u32>,
     sender: Stored<Option<InputSender>>,
+    decode_failure: Stored<Option<DecodeFailure>>,
 }
 
 impl Mirror {
@@ -39,6 +42,7 @@ impl Mirror {
             unavailable: signal(None),
             revision: signal(0),
             sender: stored(None),
+            decode_failure: stored(None),
         }
     }
 
@@ -46,6 +50,15 @@ impl Mirror {
     pub fn send(self, input: DeviceInput) -> bool {
         self.sender
             .with(|sender| sender.as_ref().is_some_and(|sender| sender.send(input)))
+    }
+
+    /// Reports that the platform image decoder rejected a presented frame.
+    pub fn fail_decode(self) {
+        self.decode_failure.with(|failure| {
+            if let Some(failure) = failure {
+                failure.fail();
+            }
+        });
     }
 
     pub fn streaming(self) -> bool {
@@ -82,10 +95,12 @@ pub(super) fn start<P: Platform + Clone + 'static>(
             mirror.state.set(None);
             mirror.hub.set(None);
             let _ = mirror.sender.replace(None);
+            let _ = mirror.decode_failure.replace(None);
             return;
         }
         let (sender, mut receiver) = input_channel();
         let _ = mirror.sender.replace(Some(sender));
+        let _ = mirror.decode_failure.replace(None);
         mirror.state.set(None);
         mirror.unavailable.set(None);
         let access = access.clone();
@@ -107,6 +122,7 @@ pub(super) fn start<P: Platform + Clone + 'static>(
                 };
                 mirror.hub.set(Some(hub.clone()));
                 let stream = service.stream(&access, hub, &device, simlock);
+                let _ = mirror.decode_failure.replace(Some(stream.decode_failure()));
                 let streamed = stream
                     .run(&mut receiver, {
                         let renewals = renewals.clone();
@@ -119,6 +135,7 @@ pub(super) fn start<P: Platform + Clone + 'static>(
                         }
                     })
                     .await;
+                let _ = mirror.decode_failure.replace(None);
                 match streamed {
                     StreamEnd::Unauthorized => {
                         renewals.set(renewals.get() + 1);
@@ -137,6 +154,7 @@ pub(super) fn start<P: Platform + Clone + 'static>(
         cleanup(move || {
             task.cancel();
             let _ = mirror.sender.try_with(|sender| *sender = None);
+            let _ = mirror.decode_failure.try_with(|failure| *failure = None);
         });
     });
     mirror
