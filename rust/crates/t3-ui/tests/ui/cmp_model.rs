@@ -209,6 +209,20 @@ fn Harness(harness: HarnessProps) -> impl IntoElement {
                 })
                 .child(text(t("Lock provider"))),
         )
+        .child(
+            nsh_base::button()
+                .accessibility_label(t("Toggle multi-model"))
+                .on_press(move || {
+                    data.update(|d| {
+                        let d = Rc::make_mut(d);
+                        d.selected_models = Some(vec![
+                            key("codex", "original"),
+                            key("claudeAgent", "original"),
+                        ]);
+                    })
+                })
+                .child(text(t("Toggle multi-model"))),
+        )
 }
 
 fn start(window: (f32, f32), docked: bool, disabled_favorite: bool) -> Headless {
@@ -406,6 +420,27 @@ fn a_shared_chatgpt_plan_shows_its_usage_control() {
         assert!(
             !app.screen().matches("role:button[Manage usage]").unwrap(),
             "{sharing:?}"
+        );
+    }
+}
+
+/// Choosing several models hides the plan control in both layouts, as TS's `selectedModels`.
+#[test]
+fn choosing_several_models_hides_the_chatgpt_plan_control() {
+    for docked in [true, false] {
+        let mut app = start_with(DESKTOP, docked, false, Some(0));
+        open(&mut app);
+        app.wait_for("role:button[Manage usage]").unwrap();
+        assert!(app.screen().shows("Using ChatGPT plan"), "docked={docked}");
+        app.press("role:button[Toggle multi-model]").unwrap();
+        app.settle();
+        assert!(
+            !app.screen().shows("Using ChatGPT plan"),
+            "must hide when selected_models is Some (docked={docked})"
+        );
+        assert!(
+            !app.screen().matches("role:button[Manage usage]").unwrap(),
+            "must hide Manage usage when selected_models is Some (docked={docked})"
         );
     }
 }

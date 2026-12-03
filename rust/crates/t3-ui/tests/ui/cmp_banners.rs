@@ -765,11 +765,27 @@ fn feedback_uploads_and_its_notice_copies_and_dismisses() {
         std::time::Duration::from_secs(5),
     )
     .expect("the draft clears at once");
+    // A side chat waits too: onSend returns before any other command while feedback uploads.
+    app.type_text("id:composer-editor", "/side a question")
+        .expect("type");
+    app.press_key("enter")
+        .expect("start a side chat while uploading");
+    app.wait_for("Sending feedback")
+        .expect("held while it uploads");
+    assert!(
+        !app.screen()
+            .shows("Side chats are not ready yet. Try again in a moment.")
+    );
+    assert!(app.screen().shows("/side a question"), "the draft stays");
+    for _ in "/side a question".chars() {
+        app.press_key("Backspace").expect("clear");
+    }
     app.type_text("id:composer-editor", "next message")
         .expect("type");
     app.press_key("enter").expect("send while uploading");
     app.wait_for("Sending feedback")
         .expect("held while it uploads");
+    assert!(app.screen().shows("next message"), "the draft stays");
     assert_eq!(
         inspect(&mut app),
         r#"uploads=[Object {"threadId": String("thread-feedback"), "reason": String("the diff froze")}] dispatches=0 clipboard=[]"#
@@ -804,4 +820,453 @@ fn feedback_before_the_thread_starts_keeps_the_draft() {
         .expect("refused");
     assert!(app.screen().shows("/feedback slow"), "the draft stays");
     assert_eq!(inspect(&mut app), "uploads=[] dispatches=0 clipboard=[]");
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct AdvFeedbackProps {
+    driver: String,
+    can_operate: bool,
+    with_local_error: bool,
+    attach_file: bool,
+    with_reply_to: bool,
+    disconnect_mid: bool,
+}
+
+#[component]
+fn AdvFeedbackComposerFixture(props: AdvFeedbackProps) -> impl IntoElement {
+    use futures::{FutureExt, StreamExt};
+    use serde_json::json;
+    use t3_client::{
+        ClientStore,
+        composition::{ClientRuntime, Spawner},
+        testing::{CallKind, environment::FakeEnvironment},
+        types::{EnvironmentId, ThreadId, ThreadKey},
+    };
+    use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
+
+    t3_ui::theme::install(&Default::default());
+    let store = ClientStore::default();
+    provide_context(t3_ui::runtime::Rt::new(
+        store.clone(),
+        Rc::new(t3_ui::runtime::backend::Unavailable("fixture".into())),
+        t3_ui::runtime::host::Choice::Demo,
+    ));
+    provide_context(t3_ui::state::nav::Navigator::new(
+        t3_ui::state::nav::Route::Home,
+    ));
+    let owner = Owner::current();
+    let spawner: Spawner = Rc::new(move |f| {
+        owner.run(|| {
+            spawn(f);
+        })
+    });
+    let server = FakeEnvironment::new("feedback-env", spawner.clone());
+    if props.can_operate {
+        server.set_permissions(&["orchestration:read", "orchestration:operate"]);
+    } else {
+        server.set_permissions(&["orchestration:read"]);
+    }
+    server.register("provider.uploadFeedback", CallKind::Unary);
+    server.register("orchestration.dispatchCommand", CallKind::Unary);
+    let reply = stored(Some(server.defer_reply("provider.uploadFeedback")));
+    server.reply("orchestration.dispatchCommand", Ok(json!({"sequence": 1})));
+    let driver = props.driver.clone();
+    let mut shell_val = t3_client::testing::environment::shell(&[("thread-feedback", "Thread")]);
+    if let Some(threads) = shell_val["threads"].as_array_mut() {
+        for row in threads {
+            row["providerInstanceId"] = json!(driver);
+            row["modelSelection"] = json!({"instanceId": driver, "model": "model-1"});
+        }
+    }
+    let mut proj = t3_client::testing::environment::projection(
+        "thread-feedback",
+        "Thread",
+        json!([]),
+        json!([]),
+    );
+    proj["thread"]["providerInstanceId"] = json!(driver);
+    proj["thread"]["modelSelection"] = json!({"instanceId": driver, "model": "model-1"});
+    proj["thread"]["activeProviderThreadId"] = json!("provider-thread-1");
+    proj["providerThreads"] = json!([{
+        "id": "provider-thread-1",
+        "driver": driver,
+        "providerInstanceId": driver,
+        "providerSessionId": "session-1",
+        "appThreadId": "thread-feedback",
+        "ownerNodeId": null,
+        "nativeThreadRef": null,
+        "nativeConversationHeadRef": null,
+        "status": "idle",
+        "firstRunOrdinal": null,
+        "lastRunOrdinal": null,
+        "handoffIds": [],
+        "forkedFrom": null,
+        "createdAt": "2026-06-20T00:00:00Z",
+        "updatedAt": "2026-06-20T00:00:00Z"
+    }]);
+    server.set_shell(shell_val);
+    server.set_thread("thread-feedback", proj.clone());
+    server.edit_config({
+        let driver = driver.clone();
+        move |config| {
+            config["environment"]["capabilities"]["fileAttachments"] = json!({"maxUploadBytes": 1024 * 1024});
+            config["providers"] = json!([{
+                "instanceId": driver, "driver": driver, "enabled": true, "installed": true,
+                "version": "1.0.0", "status": "ready", "auth": {"status": "authenticated"},
+                "checkedAt": "2026-06-20T00:00:00Z",
+                "models": [{"slug": "model-1", "name": "Model 1", "isCustom": false, "capabilities": null}],
+                "skills": [], "slashCommands": []
+            }]);
+        }
+    });
+    let client = ClientRuntime::new(
+        server.platform(),
+        store.clone(),
+        OrchestrationV2CreationSource::Web,
+        spawner.clone(),
+    );
+    let key = ThreadKey {
+        environment: EnvironmentId("feedback-env".into()),
+        thread: ThreadId("thread-feedback".into()),
+    };
+    let pair_client = client.clone();
+    let pair_key = key.clone();
+    let pairing = client.pair(server.pairing());
+    let with_local_error = props.with_local_error;
+    let with_reply_to = props.with_reply_to;
+    let attach_file = props.attach_file;
+    let ready = signal(false);
+    spawner(
+        async move {
+            pairing.await.expect("pair feedback env");
+            pair_client.open_thread(&pair_key);
+            let mut changes = pair_client.store().subscribe();
+            loop {
+                let has_session = pair_client
+                    .client(&pair_key.environment)
+                    .and_then(|c| c.session())
+                    .is_some();
+                let has_proj = pair_client
+                    .store()
+                    .snapshot()
+                    .environments
+                    .get(&pair_key.environment)
+                    .and_then(|e| e.threads.get(&pair_key.thread))
+                    .is_some_and(|t| t.projection.is_some());
+                if has_session && has_proj {
+                    break;
+                }
+                if changes.next().await.is_none() {
+                    break;
+                }
+            }
+            if with_local_error {
+                pair_client
+                    .thread_actions()
+                    .set_local_thread_error(pair_key.clone(), "Existing thread error".into());
+            }
+            if with_reply_to {
+                let drafts = pair_client.composer_drafts();
+                let id = drafts.editor_draft_key(&pair_key);
+                let _ = drafts.update(|document| {
+                    document["draftsByThreadKey"][&id]["replyTo"] = json!({
+                        "version": 1,
+                        "kind": "response",
+                        "contextId": "response_m",
+                        "label": "Reply",
+                        "citation": {
+                            "version": 1,
+                            "environmentId": "feedback-env",
+                            "threadId": "thread-feedback",
+                            "messageId": "message",
+                            "text": "quoted",
+                            "start": 0,
+                            "end": 6,
+                            "prefix": "",
+                            "suffix": ""
+                        },
+                        "itemId": "item"
+                    });
+                    Ok(())
+                });
+            }
+            if attach_file {
+                let drafts = pair_client.composer_drafts();
+                let id = drafts.editor_draft_key(&pair_key);
+                let _ = drafts.update(|document| {
+                    document["draftsByThreadKey"][&id]["images"] = json!([{
+                        "id": "img-1",
+                        "name": "img.png",
+                        "type": "image",
+                        "mimeType": "image/png",
+                        "sizeBytes": 10,
+                        "previewUrl": "data:image/png;base64,AA==",
+                        "dataUrl": "data:image/png;base64,AA=="
+                    }]);
+                    Ok(())
+                });
+            }
+            ready.set(true);
+        }
+        .boxed_local(),
+    );
+
+    let inspect = signal(String::new());
+    let server_release = server.clone();
+    let disconnect_mid = props.disconnect_mid;
+    let release = nsh_base::button()
+        .accessibility_label("Trigger disconnect or release")
+        .on_press(move || {
+            if disconnect_mid {
+                server_release.disconnect_sockets();
+                reply.with(|_| ());
+            } else if let Some(reply) = reply.replace(None) {
+                let _ = reply.send(Ok(json!({"feedbackId": "fb-adv"})));
+            }
+        })
+        .child(text("Release or disconnect"));
+    let check_server = server.clone();
+    let check_client = client.clone();
+    let check_key = key.clone();
+    let read = nsh_base::button()
+        .accessibility_label("Inspect calls")
+        .on_press(move || {
+            let local_err = check_client
+                .thread_actions()
+                .local_thread_error(&check_key)
+                .map(|s| s.to_owned());
+            inspect.set(format!(
+                "uploads={:?} dispatches={} local_err={:?}",
+                check_server.calls("provider.uploadFeedback"),
+                check_server.calls("orchestration.dispatchCommand").len(),
+                local_err,
+            ))
+        })
+        .child(text("Inspect calls"));
+
+    t3_ui::ui::toast::toast_provider(
+        view()
+            .w_full()
+            .h_full()
+            .child(text(move || if ready.get() { "Fixture ready" } else { "" }))
+            .child(text(move || inspect.get()))
+            .child(release)
+            .child(read)
+            .child(t3_ui::screens::thread::composer::thread_composer(
+                client, key,
+            )),
+        t3_ui::ui::toast::Position::TopRight,
+    )
+}
+
+fn adv_feedback_composer(props: AdvFeedbackProps) -> Headless {
+    let mut sets = t3_ui::registries();
+    let mut fixtures = Registry::new();
+    fixtures.register::<AdvFeedbackComposerFixture>();
+    sets.push(fixtures);
+    struct OneFilePicker;
+    impl nsh_core::picker::PickerBackend for OneFilePicker {
+        fn pick_images(&self, _: nsh_core::picker::PickRequest) -> nsh_core::picker::PickFuture {
+            unreachable!()
+        }
+        fn pick_files(
+            &self,
+            _: nsh_core::picker::FilePickRequest,
+        ) -> nsh_core::picker::FilePickFuture {
+            Box::pin(std::future::ready(Ok(
+                nsh_core::picker::FilePickSelection::new(vec![nsh_core::picker::PickedFile::new(
+                    "note.txt",
+                    "text/plain",
+                    nsh_core::ImageData::new(b"hi".to_vec()),
+                )]),
+            )))
+        }
+    }
+    let attach = props.attach_file;
+    let config = EngineConfig {
+        ui_sets: sets,
+        viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
+        picker: attach.then(|| {
+            std::sync::Arc::new(OneFilePicker)
+                as std::sync::Arc<dyn nsh_core::picker::PickerBackend>
+        }),
+        ..EngineConfig::new(Root::new::<AdvFeedbackComposerFixture>(move || {
+            props.clone()
+        }))
+    };
+    let mut app = Headless::start(config).expect("start adv feedback");
+    app.wait_for("Fixture ready")
+        .expect("adversarial feedback fixture");
+    app.wait_for("role:button[Attach files]")
+        .expect("adversarial feedback fixture");
+    app
+}
+
+fn adv_inspect(app: &mut Headless) -> String {
+    app.press("role:button[Inspect calls]")
+        .expect("adversarial feedback fixture");
+    app.wait_for("text:/^uploads=/")
+        .expect("adversarial feedback fixture");
+    app.screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("uploads="))
+        .expect("adversarial feedback fixture")
+        .to_string()
+}
+
+/// The composer's `/feedback` against its edges: the thread's local error stays, a second one
+/// waits, attachments, context, another provider or no `orchestration:operate` make it no
+/// upload, and a lost upload is not replayed.
+#[test]
+fn feedback_keeps_to_its_command_and_its_thread() {
+    // 1. Local thread error preserved on /feedback + double /feedback blocked
+    let mut app = adv_feedback_composer(AdvFeedbackProps {
+        driver: "codex".into(),
+        can_operate: true,
+        with_local_error: true,
+        attach_file: false,
+        with_reply_to: false,
+        disconnect_mid: false,
+    });
+    app.type_text("id:composer-editor", "/feedback  check error ")
+        .expect("adversarial feedback fixture");
+    app.press_key("enter")
+        .expect("adversarial feedback fixture");
+    app.wait_for("Sending feedback to OpenAI...")
+        .expect("adversarial feedback fixture");
+    // Double /feedback while uploading
+    app.type_text("id:composer-editor", "/feedback second")
+        .expect("adversarial feedback fixture");
+    app.press_key("enter")
+        .expect("adversarial feedback fixture");
+    app.wait_for("Sending feedback")
+        .expect("adversarial feedback fixture");
+    assert!(
+        app.screen().shows("/feedback second"),
+        "2nd feedback stays in draft"
+    );
+    let state_during = adv_inspect(&mut app);
+    assert!(
+        state_during.contains(r#"local_err=Some("Existing thread error")"#),
+        "local error cleared prematurely: {state_during}"
+    );
+    assert!(
+        state_during.contains(r#""reason": String("check error")"#),
+        "{state_during}"
+    );
+    app.press("role:button[Trigger disconnect or release]")
+        .expect("adversarial feedback fixture");
+    app.wait_for("Feedback sent to OpenAI")
+        .expect("adversarial feedback fixture");
+    let state_after = adv_inspect(&mut app);
+    assert!(
+        state_after.contains(r#"local_err=Some("Existing thread error")"#),
+        "local error cleared after upload: {state_after}"
+    );
+
+    // 2. Attachment disables /feedback branch (sent as ordinary message, 0 uploads)
+    let mut app = adv_feedback_composer(AdvFeedbackProps {
+        driver: "codex".into(),
+        can_operate: true,
+        with_local_error: false,
+        attach_file: true,
+        with_reply_to: false,
+        disconnect_mid: false,
+    });
+    app.type_text("id:composer-editor", "/feedback with attachment")
+        .expect("adversarial feedback fixture");
+    app.press_key("enter")
+        .expect("adversarial feedback fixture");
+    app.settle();
+    let att_state = adv_inspect(&mut app);
+    assert!(
+        att_state.starts_with("uploads=[]"),
+        "attachment must not trigger feedback upload: {att_state}"
+    );
+
+    // 3. Context (replyTo) disables /feedback branch (sent as ordinary message with context, 0 uploads)
+    let mut app = adv_feedback_composer(AdvFeedbackProps {
+        driver: "codex".into(),
+        can_operate: true,
+        with_local_error: false,
+        attach_file: false,
+        with_reply_to: true,
+        disconnect_mid: false,
+    });
+    app.type_text("id:composer-editor", "/feedback with context")
+        .expect("adversarial feedback fixture");
+    app.press_key("enter")
+        .expect("adversarial feedback fixture");
+    app.settle();
+    let ctx_state = adv_inspect(&mut app);
+    assert!(
+        ctx_state.starts_with("uploads=[] dispatches=1"),
+        "replyTo context must not trigger feedback upload: {ctx_state}"
+    );
+
+    // 4. Other provider (claudeAgent) does NOT trigger feedback upload even when started
+    let mut app = adv_feedback_composer(AdvFeedbackProps {
+        driver: "claudeAgent".into(),
+        can_operate: true,
+        with_local_error: false,
+        attach_file: false,
+        with_reply_to: false,
+        disconnect_mid: false,
+    });
+    app.type_text("id:composer-editor", "/feedback claude")
+        .expect("adversarial feedback fixture");
+    app.press_key("enter")
+        .expect("adversarial feedback fixture");
+    app.settle();
+    let claude_state = adv_inspect(&mut app);
+    assert!(
+        claude_state.starts_with("uploads=[] dispatches=1"),
+        "{claude_state}"
+    );
+
+    // 5. Missing orchestration:operate does NOT upload feedback
+    let mut app = adv_feedback_composer(AdvFeedbackProps {
+        driver: "codex".into(),
+        can_operate: false,
+        with_local_error: false,
+        attach_file: false,
+        with_reply_to: false,
+        disconnect_mid: false,
+    });
+    app.type_text("id:composer-editor", "/feedback no-scope")
+        .expect("adversarial feedback fixture");
+    app.press_key("enter")
+        .expect("adversarial feedback fixture");
+    app.settle();
+    let no_scope_state = adv_inspect(&mut app);
+    assert!(no_scope_state.starts_with("uploads=[]"));
+
+    // 6. Disconnect mid-upload reports failure and never replays
+    let mut app = adv_feedback_composer(AdvFeedbackProps {
+        driver: "codex".into(),
+        can_operate: true,
+        with_local_error: false,
+        attach_file: false,
+        with_reply_to: false,
+        disconnect_mid: true,
+    });
+    app.type_text("id:composer-editor", "/feedback lost")
+        .expect("adversarial feedback fixture");
+    app.press_key("enter")
+        .expect("adversarial feedback fixture");
+    app.wait_for("Sending feedback to OpenAI...")
+        .expect("adversarial feedback fixture");
+    app.press("role:button[Trigger disconnect or release]")
+        .expect("adversarial feedback fixture");
+    app.settle();
+    let lost_state = adv_inspect(&mut app);
+    assert!(lost_state.contains("dispatches=0"));
+    app.wait_for("Connection lost. The change may not have applied.")
+        .expect("the lost upload's notice");
+    assert_eq!(
+        lost_state.matches("threadId").count(),
+        1,
+        "never replayed: {lost_state}"
+    );
 }
