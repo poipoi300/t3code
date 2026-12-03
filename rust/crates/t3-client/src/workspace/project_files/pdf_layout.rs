@@ -24,8 +24,12 @@ pub fn pdf_page_width(viewport_width: f64, page_width: f64, zoom: Option<f64>) -
     }
 }
 
-/// TS `stepPdfZoom`.
+/// TS `stepPdfZoom`, except that a non-finite scale is 100% (TS would return NaN).
 pub fn step_pdf_zoom(scale: f64, direction: i8) -> f64 {
+    // A scale that is no number is 100%, as the HTML dialog's zoom treats one.
+    if !scale.is_finite() {
+        return 1.0;
+    }
     if direction > 0 {
         (scale + PDF_ZOOM_STEP).min(PDF_MAX_ZOOM)
     } else {
@@ -162,6 +166,11 @@ mod tests {
         assert_eq!(step_pdf_zoom(0.98, -1), 0.73);
         assert_eq!(step_pdf_zoom(2.9, 1), 3.0);
         assert_eq!(step_pdf_zoom(0.3, -1), 0.25);
+        // A scale that is no number is 100% (TS would carry NaN into the layout).
+        for scale in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(step_pdf_zoom(scale, 1), 1.0);
+            assert_eq!(step_pdf_zoom(scale, -1), 1.0);
+        }
     }
 
     #[test]

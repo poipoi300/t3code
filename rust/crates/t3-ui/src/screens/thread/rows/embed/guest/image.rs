@@ -191,3 +191,39 @@ fn picture(src: &str, name: &str) -> AnyElement {
         .app_class(tw("rounded-lg border border-border/70"))
         .into_element()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP8z8DAwMDAxMDAwMDAAAANHQEDasKb6QAAAABJRU5ErkJggg==";
+
+    fn data(mime: &str, bytes: &[u8]) -> String {
+        preview_data_url(mime, bytes)
+    }
+
+    #[test]
+    fn only_a_bounded_inline_raster_is_drawn() {
+        let (url, size) = drawable_image(PNG).expect("a small inline PNG");
+        assert!(url.starts_with("data:image/png;base64,"));
+        assert_eq!(size, (2, 2));
+        // Bytes that call themselves an image but are a script-bearing SVG, or not an image.
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><script>alert(2)</script></svg>"#;
+        assert_eq!(drawable_image(&data("image/svg+xml", svg)), None);
+        assert_eq!(drawable_image(&data("image/png", svg)), None);
+        assert_eq!(drawable_image(&data("image/png", b"not an image")), None);
+        // A PNG header that claims a frame far past the bound.
+        let mut bomb = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        bomb.extend(65535_u32.to_be_bytes());
+        bomb.extend(65535_u32.to_be_bytes());
+        bomb.extend([8, 2, 0, 0, 0]);
+        assert_eq!(drawable_image(&data("image/png", &bomb)), None);
+        // Never an address: nothing is fetched.
+        for src in [
+            "http://images.example/a.png",
+            "https://images.example/a.png",
+        ] {
+            assert_eq!(drawable_image(src), None);
+        }
+    }
+}
