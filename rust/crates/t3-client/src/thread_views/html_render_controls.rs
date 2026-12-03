@@ -204,8 +204,9 @@ pub fn read_html_render_key_down(data: &Value) -> Option<HtmlRenderKeyDown> {
 }
 
 impl HtmlRenderKeyDown {
-    /// The key as the app's matcher reads one; a page reports no AltGraph state.
-    fn event(&self) -> KeyEvent {
+    /// The key as the app's matcher reads one, held or not as the page reported it (TS replays
+    /// the page's `repeat`); a page reports no AltGraph state.
+    pub fn event(&self) -> KeyEvent {
         KeyEvent {
             key: self.key.clone(),
             code: self.code.clone(),

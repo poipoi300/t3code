@@ -2,6 +2,7 @@ use std::rc::Rc;
 
 use nsh_core::prelude::*;
 use serde_json::{Value, json};
+use t3_client::view_logic::shell::shortcuts::DispatchEvent;
 use t3_client::{
     composition::ClientRuntime,
     platform::Platform,
@@ -105,7 +106,7 @@ impl PageControls {
 type EnvironmentBindings = Rc<dyn Fn() -> Vec<ResolvedKeybindingRule>>;
 
 /// The app's shortcuts a page may replay (TS: the frame re-dispatches the reader's key; here the
-/// key resolves to one command the policy allows, which runs as a palette action does).
+/// key must resolve to a command the policy allows, and then goes through the app's key dispatch).
 #[derive(Clone)]
 pub(super) struct ShortcutReplay {
     keys: Keybindings,
@@ -145,16 +146,33 @@ impl ShortcutReplay {
             .with(|rules| HtmlRenderShortcuts::new(rules, &environment, shortcut_platform()))
     }
 
-    /// Runs the command the reader's key names, if the page may run one.
+    /// Replays the reader's key if the page may run what it names (TS `isShortcut`, then the key
+    /// re-dispatched on the frame): it goes through the app's own key dispatch, so a binding being
+    /// recorded takes it and a command that ignores held keys ignores it. A confirmation holds the
+    /// focus a page's key needs (TS: the frame must be the focused element), so it runs nothing.
     fn replay(&self, key: &HtmlRenderKeyDown) -> bool {
-        let command = untracked(|| {
+        untracked(|| {
+            if crate::ui::confirm::is_confirm_dialog_active() {
+                return false;
+            }
             let policy = self.policy();
             let context = self.keys.context.read();
-            self.keys
+            let allowed = self
+                .keys
                 .rules
                 .with(|rules| policy.command(key, rules, shortcut_platform(), &context))
-        });
-        command.is_some_and(|command| self.keys.dispatch_command(&command))
+                .is_some();
+            if !allowed {
+                return false;
+            }
+            let mut event = DispatchEvent {
+                key: key.event(),
+                default_prevented: false,
+                propagation_stopped: false,
+                inside_confirmation: false,
+            };
+            self.keys.dispatch(&mut event)
+        })
     }
 }
 
@@ -756,6 +774,119 @@ mod tests {
         let mut app = start::<PageGate>();
         app.wait_for("text:Page gate finished")
             .expect("gate assertions passed");
+    }
+
+    static GATED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    static CAPTURED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+    /// The review's probe: a page's key once freely, once behind a confirmation, once while a
+    /// binding is being recorded, then held down.
+    #[component]
+    fn ReplayGate() -> impl IntoElement {
+        let keys = Keybindings::attach(ClientStore::default(), signal(vec![]), signal(None));
+        provide_context(keys);
+        keys.register(Scope::default().command("commandPalette.toggle", |event| {
+            GATED.lock().expect("log").push(if event.key.repeat {
+                "palette (held)"
+            } else {
+                "palette"
+            });
+            true
+        }));
+        let replay = ShortcutReplay::new(keys, Rc::new(Vec::new));
+        let key = move |repeat: bool| {
+            let mac = shortcut_platform() == "MacIntel";
+            HtmlRenderKeyDown {
+                key: "k".into(),
+                code: "KeyK".into(),
+                meta: mac,
+                ctrl: !mac,
+                shift: false,
+                alt: false,
+                repeat,
+            }
+        };
+        let outcome = signal(String::new());
+        let (free, modal) = (replay.clone(), replay);
+        let free_ran = signal(false);
+        set_timeout(std::time::Duration::from_millis(20), move || {
+            free_ran.set(free.replay(&key(false)));
+            let _ = crate::ui::confirm::request_confirm_dialog("Delete the thread?", None);
+        });
+        set_timeout(std::time::Duration::from_millis(160), move || {
+            let behind_modal = modal.replay(&key(false));
+            outcome.set(format!(
+                "free {}, behind a confirmation {behind_modal}",
+                free_ran.get_untracked()
+            ));
+        });
+        view()
+            .w_full()
+            .h_full()
+            .child(crate::ui::confirm::confirm_dialog_host())
+            .child(text(move || outcome.get()))
+    }
+
+    #[test]
+    fn a_page_key_runs_nothing_behind_a_confirmation() {
+        GATED.lock().expect("log").clear();
+        let mut sets = crate::registries();
+        let mut fixtures = Registry::new();
+        fixtures.register::<ReplayGate>();
+        sets.push(fixtures);
+        let mut app = Headless::start(EngineConfig {
+            ui_sets: sets,
+            viewport: size(px(640.0), px(480.0)),
+            ..EngineConfig::new(Root::of::<ReplayGate>())
+        })
+        .expect("probe starts");
+        app.wait_for("text:free true, behind a confirmation false")
+            .expect("nothing behind the confirmation");
+        assert_eq!(*GATED.lock().expect("log"), ["palette"]);
+    }
+
+    #[component]
+    fn CaptureGate() -> impl IntoElement {
+        let keys = Keybindings::attach(ClientStore::default(), signal(vec![]), signal(None));
+        provide_context(keys);
+        keys.register(Scope::default().command("commandPalette.toggle", |event| {
+            CAPTURED.lock().expect("log").push(if event.key.repeat {
+                "palette (held)"
+            } else {
+                "palette"
+            });
+            true
+        }));
+        let replay = ShortcutReplay::new(keys, Rc::new(Vec::new));
+        let mac = shortcut_platform() == "MacIntel";
+        let key = |repeat: bool| HtmlRenderKeyDown {
+            key: "k".into(),
+            code: "KeyK".into(),
+            meta: mac,
+            ctrl: !mac,
+            shift: false,
+            alt: false,
+            repeat,
+        };
+        // A binding being recorded takes every key, a page's too (TS: the capture guard).
+        let recording = keys.context.focus_claim("keybindingCapture");
+        recording(true);
+        let while_recording = replay.replay(&key(false));
+        recording(false);
+        // A held key replays as held, so a command that ignores repeats ignores it.
+        let held = replay.replay(&key(true));
+        text(SharedString::from(format!(
+            "while recording {while_recording}, held {held}"
+        )))
+    }
+
+    #[test]
+    fn a_page_key_runs_nothing_while_a_binding_is_recorded_and_stays_a_held_key() {
+        CAPTURED.lock().expect("log").clear();
+        let mut app = start::<CaptureGate>();
+        app.wait_for("text:while recording false, held true")
+            .expect("gated");
+        assert_eq!(*CAPTURED.lock().expect("log"), ["palette (held)"]);
     }
 
     static WEB_IMAGE: &str = "https://images.example/chart.png";
