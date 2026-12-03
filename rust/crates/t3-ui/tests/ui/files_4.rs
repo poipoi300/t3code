@@ -160,20 +160,134 @@ fn a_presentation_outlines_one_slide_at_a_time() {
 }
 
 #[test]
-fn a_pdf_renders_one_page_at_a_time() {
+fn a_pdf_scrolls_through_its_pages_in_one_column() {
     for viewport in [DESKTOP, PHONE] {
         let mut app = start_root(viewport, Root::of::<PdfCase>());
         app.wait_for("text:1 / 2 pages").expect("page count");
-        app.wait_for("role:image[pages.pdf, page 1]")
-            .expect("rendered first page");
+        // Both pages are near the top of the column, so both are drawn.
+        app.wait_for("role:image[Page 1]").expect("first page");
+        app.wait_for("role:image[Page 2]").expect("second page");
+        app.wait_for("label:pages.pdf")
+            .expect("the column is named for the file");
         app.press("role:button[Next page]").expect("next page");
-        app.wait_for("text:2 / 2 pages").expect("second page");
-        app.wait_for("role:image[pages.pdf, page 2]")
-            .expect("rendered second page");
+        app.wait_for("text:2 / 2 pages")
+            .expect("scrolled to the second page");
         app.press("role:button[Previous page]").expect("back");
-        app.wait_for("role:image[pages.pdf, page 1]")
-            .expect("first page again");
+        app.wait_for("text:1 / 2 pages").expect("first page again");
+        app.scroll("id:pdf-pages", px(2000.0)).expect("scroll down");
+        app.wait_for("text:2 / 2 pages")
+            .expect("scrolling moves the page count");
     }
+}
+
+/// The PDF toolbar's zoom text.
+fn zoom_label(app: &nsh_testing::Headless) -> String {
+    app.screen()
+        .texts()
+        .into_iter()
+        .find(|text| *text == "Fit width" || text.ends_with('%'))
+        .expect("zoom label")
+        .to_owned()
+}
+
+/// Presses `button` and waits for the zoom text to change, as a reader sees each step.
+fn step_zoom(app: &mut nsh_testing::Headless, button: &str) -> String {
+    let before = zoom_label(app);
+    app.press(button).expect("zoom button");
+    for _ in 0..50 {
+        let now = zoom_label(app);
+        if now != before {
+            return now;
+        }
+        app.wait(std::time::Duration::from_millis(20))
+            .expect("wait");
+    }
+    before
+}
+
+#[test]
+fn a_pdf_zooms_a_quarter_at_a_time_between_a_quarter_and_three_times() {
+    let mut app = start_root(DESKTOP, Root::of::<PdfCase>());
+    app.wait_for("role:image[Page 1]").expect("first page");
+    app.wait_for("text:Fit width")
+        .expect("fits the width at first");
+    let disabled = |app: &mut nsh_testing::Headless, button: &str| {
+        app.press(button)
+            .expect_err("a disabled button")
+            .contains("is disabled")
+    };
+    // The page is narrow, so fitting the width shows it past the largest zoom (as TS does):
+    // there is no zooming in from there, and zooming out steps down from it.
+    assert!(disabled(&mut app, "role:button[Zoom in]"));
+    let mut labels = Vec::new();
+    while labels.last().map(String::as_str) != Some("25%") && labels.len() < 30 {
+        labels.push(step_zoom(&mut app, "role:button[Zoom out]"));
+    }
+    assert_eq!(labels[..2], ["519%", "494%"], "{labels:?}");
+    assert_eq!(labels.last().map(String::as_str), Some("25%"), "{labels:?}");
+    assert!(disabled(&mut app, "role:button[Zoom out]"));
+    let mut labels = Vec::new();
+    while labels.last().map(String::as_str) != Some("300%") && labels.len() < 30 {
+        labels.push(step_zoom(&mut app, "role:button[Zoom in]"));
+    }
+    assert_eq!(
+        labels,
+        [
+            "50%", "75%", "100%", "125%", "150%", "175%", "200%", "225%", "250%", "275%", "300%"
+        ]
+    );
+    assert!(disabled(&mut app, "role:button[Zoom in]"));
+    assert_eq!(step_zoom(&mut app, "role:button[Zoom out]"), "275%");
+    assert_eq!(step_zoom(&mut app, "role:button[Fit width]"), "Fit width");
+}
+
+#[test]
+fn find_in_a_pdf_counts_matching_pages_and_goes_to_them() {
+    let mut app = start_root(DESKTOP, Root::of::<PdfCase>());
+    app.wait_for("role:image[Page 1]").expect("first page");
+    app.type_text("label:Find in PDF", "SECOND   page")
+        .expect("query");
+    app.wait_for("text:1/1").expect("one matching page");
+    app.wait_for("text:2 / 2 pages").expect("went to the match");
+    app.press("role:button[Next matching page]")
+        .expect("next match");
+    app.wait_for("text:1/1").expect("still the one match");
+    app.clear("label:Find in PDF").expect("clear");
+    app.type_text("label:Find in PDF", "page").expect("query");
+    app.wait_for("text:1/2").expect("both pages match");
+    app.press("role:button[Next matching page]")
+        .expect("next match");
+    app.wait_for("text:2/2").expect("the second match");
+    app.wait_for("text:2 / 2 pages")
+        .expect("on the second page");
+    app.press("role:button[Next matching page]").expect("wraps");
+    app.wait_for("text:1/2").expect("back to the first match");
+    app.wait_for("text:1 / 2 pages").expect("on the first page");
+    app.clear("label:Find in PDF").expect("clear");
+    app.type_text("label:Find in PDF", "absent").expect("query");
+    app.wait_for("text:0/0").expect("no match");
+}
+
+#[test]
+fn ctrl_f_in_a_pdf_goes_to_its_find_field() {
+    // Linux: the simulated backend whose keys reach the focused view.
+    let mut config = nsh_engine::EngineConfig {
+        ui_sets: t3_ui::registries(),
+        viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
+        ..nsh_engine::EngineConfig::new(Root::of::<PdfCase>())
+    };
+    config.environment.os = nsh_core::platform::Os::Linux;
+    let mut app = nsh_testing::Headless::start(config).expect("starts");
+    app.wait_for("role:image[Page 1]").expect("first page");
+    // From the find field, Tab goes on to the page column.
+    app.type_text("label:Find in PDF", "")
+        .expect("focus the field");
+    app.press_key("tab").expect("to the column");
+    app.press_keys(&["y"]).expect("type");
+    assert_eq!(app.screen().input_text("label:Find in PDF"), Ok(Some("")));
+    app.press_key("ctrl+f").expect("find");
+    app.press_keys(&["x"]).expect("type");
+    assert_eq!(app.screen().input_text("label:Find in PDF"), Ok(Some("x")));
 }
 
 #[test]
@@ -183,12 +297,7 @@ fn a_pdf_without_a_helper_is_refused() {
         .expect("refusal");
     app.wait_for("text:/PDFs can't be previewed here/")
         .expect("reason");
-    assert_eq!(
-        app.screen()
-            .count("role:image[pages.pdf, page 1]")
-            .expect("images"),
-        0
-    );
+    assert_eq!(app.screen().count("role:image[Page 1]").expect("images"), 0);
 }
 
 /// No helper at all, as in a browser or on a phone, over a file that would fail to download.
@@ -338,7 +447,7 @@ attachment_case!(
 #[test]
 fn sent_documents_preview_like_workspace_files() {
     let mut app = start_root(DESKTOP, Root::of::<PdfAttachment>());
-    app.wait_for("role:image[sent.pdf, page 1]").expect("pdf");
+    app.wait_for("role:image[Page 1]").expect("pdf");
     drop(app);
     let mut app = start_root(DESKTOP, Root::of::<DocxAttachment>());
     app.wait_for("text:Quarterly report")

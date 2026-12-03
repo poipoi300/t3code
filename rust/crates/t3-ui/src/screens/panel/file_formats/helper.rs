@@ -178,9 +178,17 @@ fn handle(held: &mut Held, request: &[u8], context: Context) -> Vec<u8> {
                 .and_then(|pdf| pdf.render(page))
                 .as_ref(),
         ),
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        Some(Request::PdfText { page }) => wire::pdf_text_reply(
+            held.pdf
+                .as_ref()
+                .ok_or(PdfError::Page)
+                .and_then(|pdf| pdf.text(page))
+                .as_ref(),
+        ),
         // No mobile host starts a helper, so none is asked for a PDF.
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-        Some(Request::PdfOpen { .. } | Request::PdfPage { .. }) => {
+        Some(Request::PdfOpen { .. } | Request::PdfPage { .. } | Request::PdfText { .. }) => {
             wire::pdf_reply(Err(&PdfError::Damaged))
         }
         #[cfg(test)]

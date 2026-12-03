@@ -30,6 +30,7 @@ use super::sqlite::DatabaseError;
 use super::{
     font::{FontSpecimen, Mode, Raw, Refusal},
     office::{Document, Limits, OfficeError, OfficeKind, Outline, Part},
+    pdf_page::{PageImage, PageWords},
     sqlite::{Database, Page, Table},
     stop::{OPEN_LIMIT, PAGE_LIMIT, guarded, limit},
 };
@@ -67,6 +68,9 @@ const PDF_NEEDS_HELPER: &str = "PDFs can't be previewed here.";
 const DOCUMENT_TOO_LONG: &str = "This document took too long to preview. Open it in another app.";
 #[cfg(not(target_arch = "wasm32"))]
 const PDF_TOO_LONG: &str = "This PDF took too long to load. Try again.";
+/// TS PdfViewer.tsx: a search that fails without its own message.
+#[cfg(not(target_arch = "wasm32"))]
+const PDF_FIND_FAILED: &str = "Could not search this PDF.";
 /// No PDF helper came free in time: nothing is known about this file.
 #[cfg(not(target_arch = "wasm32"))]
 const PDF_BUSY: &str = "Another PDF preview is still working. Try again when it finishes.";
@@ -504,8 +508,34 @@ impl PdfSession {
         &self.worker
     }
 
-    /// One page as PNG bytes, which the caller checks before they reach a decoder.
-    pub(super) async fn page(&self, page: usize) -> Result<Vec<u8>, String> {
+    /// One page's text for find (`pdf::Document::text`), which the helper reads from the page.
+    pub(super) async fn text(&self, page: usize) -> Result<PageWords, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let failed = || PDF_FIND_FAILED.to_owned();
+            let payload = Payload::from(wire::pdf_text_head(page));
+            match self
+                .worker
+                .call(payload, self.page_limit, wire::MAX_REPLY)
+                .await
+            {
+                Ok(reply) => match wire::read_pdf_text_reply(&reply) {
+                    Some(Ok(words)) => Ok(words),
+                    Some(Err(_)) | None => Err(failed()),
+                },
+                Err(CallError::Busy) => Err(PDF_BUSY.to_owned()),
+                Err(_) => Err(failed()),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = page;
+            Err(PDF_NEEDS_HELPER.to_owned())
+        }
+    }
+
+    /// One page's size and PNG bytes, which the caller checks before they reach a decoder.
+    pub(super) async fn page(&self, page: usize) -> Result<PageImage, String> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let failed = || PdfError::Page.to_string();

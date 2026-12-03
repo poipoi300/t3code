@@ -10,11 +10,20 @@
 use std::sync::Arc;
 
 use hayro::{
-    PixmapSettings, RenderCache, RenderSettings, hayro_interpret::InterpreterSettings,
-    hayro_syntax::Pdf, vello_cpu::color::palette::css::WHITE,
+    PixmapSettings, RenderCache, RenderSettings,
+    hayro_interpret::{
+        BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
+        InterpreterCache, InterpreterSettings, SoftMask, TransformExt,
+        font::{Glyph, GlyphRun},
+        hayro_cmap::BfString,
+        interpret_page,
+        kurbo::{BezPath, Rect, Shape},
+    },
+    hayro_syntax::Pdf,
+    vello_cpu::color::palette::css::WHITE,
 };
 
-use super::pdf_page::{PageImage, PdfError};
+use super::pdf_page::{MAX_PAGE_TEXT, PageImage, PageSize, PageWords, PdfError};
 
 /// TS: `MAX_PAGES`.
 const MAX_PAGES: usize = 2000;
@@ -49,6 +58,7 @@ impl Document {
     pub(super) fn render(&self, page: usize) -> Result<PageImage, PdfError> {
         let page = self.0.pages().get(page).ok_or(PdfError::Page)?;
         let (width, height) = page.render_dimensions();
+        let size = PageSize::checked(width, height).ok_or(PdfError::Page)?;
         let scale = page_scale(width, height).ok_or(PdfError::Page)?;
         let pixmap = hayro::render(
             page,
@@ -79,8 +89,98 @@ impl Document {
             .write_header()
             .and_then(|mut writer| writer.write_image_data(&rgb))
             .map_err(|_| PdfError::Page)?;
-        Ok(PageImage { png: encoded })
+        Ok(PageImage { size, png: encoded })
     }
+}
+
+impl Document {
+    /// One page's text, for find (TS: pdf.js's text content): each glyph's character in the
+    /// order drawn, a new line where the baseline moves and a space where a gap opens.
+    pub(super) fn text(&self, page: usize) -> Result<PageWords, PdfError> {
+        let page = self.0.pages().get(page).ok_or(PdfError::Page)?;
+        let (width, height) = page.render_dimensions();
+        let size = PageSize::checked(width, height).ok_or(PdfError::Page)?;
+        let cache = InterpreterCache::new();
+        let mut context = Context::new(
+            page.initial_transform(true).to_kurbo(),
+            Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
+            &cache,
+            page.xref(),
+            InterpreterSettings::default(),
+        );
+        let mut text = PageText::default();
+        interpret_page(page, &mut context, &mut text);
+        Ok(PageWords {
+            size,
+            text: text.out,
+        })
+    }
+}
+
+/// Collects a page's characters; nothing is drawn.
+#[derive(Default)]
+struct PageText {
+    out: String,
+    /// The length of `out` in UTF-16 units.
+    units: usize,
+    /// The last glyph's right edge, baseline and em, in page units.
+    last: Option<(f64, f64, f64)>,
+}
+
+impl PageText {
+    fn push(&mut self, text: &str) {
+        for c in text.chars() {
+            if self.units + c.len_utf16() > MAX_PAGE_TEXT {
+                return;
+            }
+            self.units += c.len_utf16();
+            self.out.push(c);
+        }
+    }
+}
+
+impl<'a> Device<'a> for PageText {
+    fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, _: &DrawMode) {
+        for glyph in run.glyphs() {
+            // Page units: the run's transform after the glyph's own.
+            let transform = props.transform * glyph.transform();
+            let [a, b, c, d, x, y] = transform.as_coeffs();
+            // Outlines are in units of 1/1000 em.
+            let em = ((a * d - b * c).abs().sqrt() * 1000.0).max(f64::EPSILON);
+            let right = match &**glyph {
+                Glyph::Outline(outline) => {
+                    let bounds = outline.outline().bounding_box();
+                    if bounds.area() > 0.0 {
+                        transform.transform_rect_bbox(bounds).x1
+                    } else {
+                        x
+                    }
+                }
+                Glyph::Type3(_) => x + em / 2.0,
+            };
+            if let Some((last_right, last_y, last_em)) = self.last {
+                let unit = em.max(last_em);
+                let spaced = self.out.ends_with(char::is_whitespace) || self.out.is_empty();
+                if (y - last_y).abs() > unit * 0.6 {
+                    self.push("\n");
+                } else if !spaced && x - last_right > unit * 0.2 {
+                    self.push(" ");
+                }
+            }
+            match glyph.as_unicode() {
+                Some(BfString::Char(c)) => self.push(c.encode_utf8(&mut [0; 4])),
+                Some(BfString::String(s)) => self.push(&s),
+                None => {}
+            }
+            self.last = Some((right.max(x), y, em));
+        }
+    }
+    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+    fn push_clip_path(&mut self, _: &ClipPath) {}
+    fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {}
+    fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
+    fn pop_clip(&mut self) {}
+    fn pop_transparency_group(&mut self) {}
 }
 
 /// The scale that draws a `width` × `height` point page within the pixel bounds.

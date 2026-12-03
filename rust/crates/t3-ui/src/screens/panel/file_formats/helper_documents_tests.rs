@@ -210,6 +210,7 @@ fn a_preview_that_gets_no_pdf_helper_in_time_says_busy_and_not_that_it_failed() 
     assert!(
         block_on(waiting.page(1))
             .expect("page")
+            .png
             .starts_with(b"\x89PNG")
     );
 }
@@ -247,6 +248,7 @@ fn pdf_previews_open_together_do_not_hold_a_helper_each() {
     assert!(
         block_on(first.page(1))
             .expect("page")
+            .png
             .starts_with(b"\x89PNG")
     );
     assert!(!exists(second_pid), "and the second made room in turn");
@@ -261,8 +263,25 @@ fn a_pdf_draws_in_the_helper() {
     .expect("opens");
     assert_eq!(session.pages, 2);
     let image = block_on(session.page(1)).expect("page");
-    assert!(image.starts_with(b"\x89PNG"));
+    assert!(image.png.starts_with(b"\x89PNG"));
+    assert_eq!((image.size.width, image.size.height), (300.0, 200.0));
     assert!(block_on(session.page(2)).is_err());
+}
+
+#[test]
+fn a_pdf_reads_each_pages_text_in_the_helper() {
+    let session = block_on(open_pdf(
+        Helper::provided(launcher()),
+        Arc::new(PAGES.to_vec()),
+    ))
+    .expect("opens");
+    let second = block_on(session.text(1)).expect("text");
+    assert_eq!(second.text.trim(), "Second page");
+    assert_eq!((second.size.width, second.size.height), (300.0, 200.0));
+    assert_eq!(
+        block_on(session.text(2)).err().as_deref(),
+        Some("Could not search this PDF.")
+    );
 }
 
 /// The helper's limit on what it maps, over what it starts with, is 2 GiB.
@@ -279,7 +298,7 @@ fn a_pdf_content_bomb_costs_the_helper_and_no_more_than_its_limit() {
     let seen = watch.stop();
     eprintln!(
         "PROBE pdf content bomb: {:?}, helper pid {} used {:.2} s of CPU, peak RSS {} MiB",
-        outcome.as_ref().map(Vec::len),
+        outcome.as_ref().map(|image| image.png.len()),
         seen.pid,
         seen.cpu,
         seen.rss_kib / 1024

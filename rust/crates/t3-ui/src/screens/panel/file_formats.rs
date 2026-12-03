@@ -30,7 +30,6 @@ mod office;
 mod office_view;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod pdf;
-#[cfg(not(target_arch = "wasm32"))]
 mod pdf_page;
 mod pdf_view;
 mod sqlite;

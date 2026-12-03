@@ -3,6 +3,7 @@
 //! (RightPanelSurfaceContent.tsx's `files`) and file reads (projectFilesQueryState.ts).
 pub mod assets;
 pub mod formats;
+pub mod pdf_layout;
 pub mod preview;
 pub mod read;
 pub mod tree;

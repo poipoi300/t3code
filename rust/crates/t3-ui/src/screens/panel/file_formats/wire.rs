@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use super::{
     font::{Op, Raw, RawGlyph, Refusal},
     office::{self, Block, OfficeError, OfficeKind, Outline, Part, Section},
-    pdf_page::{PageImage, PdfError},
+    pdf_page::{MAX_PAGE_TEXT, MAX_PAGE_TEXT_BYTES, PageImage, PageSize, PageWords, PdfError},
     sqlite::{DatabaseError, Page, Table},
 };
 
@@ -20,6 +20,7 @@ const OFFICE_OPEN: u8 = 4;
 const OFFICE_PART: u8 = 5;
 const PDF_OPEN: u8 = 6;
 const PDF_PAGE: u8 = 7;
+const PDF_TEXT: u8 = 8;
 /// Runs a statement and counts its rows. Only the test helper answers it.
 #[cfg(test)]
 pub(super) const SQL: u8 = 9;
@@ -149,6 +150,9 @@ pub(super) enum Request<'a> {
     PdfPage {
         page: usize,
     },
+    PdfText {
+        page: usize,
+    },
     #[cfg(test)]
     Sql {
         statement: &'a [u8],
@@ -199,6 +203,11 @@ pub(super) fn parse_request(request: &[u8]) -> Option<Request<'_>> {
             let page = reader.u32()?;
             reader.finished()?;
             Some(Request::PdfPage { page })
+        }
+        PDF_TEXT => {
+            let page = reader.u32()?;
+            reader.finished()?;
+            Some(Request::PdfText { page })
         }
         #[cfg(test)]
         SQL => Some(Request::Sql {
@@ -370,6 +379,12 @@ pub(super) fn pdf_head() -> Vec<u8> {
 pub(super) fn pdf_page_head(page: usize) -> Vec<u8> {
     let mut head = Writer::default();
     head.u8(PDF_PAGE).u32(page);
+    head.0
+}
+
+pub(super) fn pdf_text_head(page: usize) -> Vec<u8> {
+    let mut head = Writer::default();
+    head.u8(PDF_TEXT).u32(page);
     head.0
 }
 
@@ -618,23 +633,60 @@ pub(super) fn pdf_page_reply(reply: Result<&PageImage, &PdfError>) -> Vec<u8> {
             writer.u8(0).u8(*error as u8);
         }
         Ok(image) => {
-            writer.u8(1);
+            writer.u8(1).f32(image.size.width).f32(image.size.height);
             writer.0.extend_from_slice(&image.png);
         }
     }
     writer.0
 }
 
-/// The PNG bytes, which are checked as an image before anything decodes them.
-pub(super) fn read_pdf_page_reply(reply: &[u8]) -> Option<Result<Vec<u8>, PdfError>> {
-    let (&ok, rest) = reply.split_first()?;
-    if ok == 1 {
-        return Some(Ok(rest.to_vec()));
+/// The page's size and its PNG bytes, which are checked as an image before anything decodes
+/// them.
+pub(super) fn read_pdf_page_reply(reply: &[u8]) -> Option<Result<PageImage, PdfError>> {
+    let mut reader = Reader::new(reply);
+    if reader.u8()? == 0 {
+        let error = PdfError::from_code(reader.u8()?)?;
+        reader.finished()?;
+        return Some(Err(error));
     }
-    match rest {
-        [code] => PdfError::from_code(*code).map(Err),
-        _ => None,
+    let size = PageSize::checked(reader.f32()?, reader.f32()?)?;
+    Some(Ok(PageImage {
+        size,
+        png: reply[reader.at..].to_vec(),
+    }))
+}
+
+pub(super) fn pdf_text_reply(reply: Result<&PageWords, &PdfError>) -> Vec<u8> {
+    let mut writer = Writer::default();
+    match reply {
+        Err(error) => {
+            writer.u8(0).u8(*error as u8);
+        }
+        Ok(words) => {
+            writer
+                .u8(1)
+                .f32(words.size.width)
+                .f32(words.size.height)
+                .text(&words.text);
+        }
     }
+    writer.0
+}
+
+/// A page's size and text: UTF-8 of at most [`MAX_PAGE_TEXT`] UTF-16 units.
+pub(super) fn read_pdf_text_reply(reply: &[u8]) -> Option<Result<PageWords, PdfError>> {
+    let mut reader = Reader::new(reply);
+    let result = if reader.u8()? == 0 {
+        Err(PdfError::from_code(reader.u8()?)?)
+    } else {
+        let size = PageSize::checked(reader.f32()?, reader.f32()?)?;
+        let text = reader
+            .text_within(MAX_PAGE_TEXT_BYTES)
+            .filter(|text| text.encode_utf16().count() <= MAX_PAGE_TEXT)?;
+        Ok(PageWords { size, text })
+    };
+    reader.finished()?;
+    Some(result)
 }
 
 pub(super) fn page_reply(reply: &Result<Page, DatabaseError>) -> Vec<u8> {
@@ -917,5 +969,102 @@ mod tests {
         assert!(parse_request(&[]).is_none());
         assert!(parse_request(&[200]).is_none());
         assert!(parse_request(&[PAGE, 1]).is_none());
+    }
+
+    #[test]
+    fn a_pdf_text_request_names_one_page() {
+        assert!(matches!(
+            parse_request(&pdf_text_head(3)),
+            Some(Request::PdfText { page: 3 })
+        ));
+        let mut padded = pdf_text_head(3);
+        padded.push(0);
+        assert!(parse_request(&padded).is_none());
+        assert!(parse_request(&pdf_text_head(3)[..3]).is_none());
+    }
+
+    const LETTER: PageSize = PageSize {
+        width: 612.0,
+        height: 792.0,
+    };
+
+    fn words(text: &str) -> PageWords {
+        PageWords {
+            size: LETTER,
+            text: text.to_owned(),
+        }
+    }
+
+    fn read_text(reply: &[u8]) -> Option<Result<(PageSize, String), PdfError>> {
+        read_pdf_text_reply(reply).map(|reply| reply.map(|words| (words.size, words.text)))
+    }
+
+    #[test]
+    fn a_pdf_text_reply_round_trips_and_is_bounded() {
+        let text = "First page\nnext — line";
+        let bytes = pdf_text_reply(Ok(&words(text)));
+        assert_eq!(read_text(&bytes), Some(Ok((LETTER, text.to_owned()))));
+        assert_eq!(
+            read_text(&pdf_text_reply(Err(&PdfError::Page))),
+            Some(Err(PdfError::Page))
+        );
+        for cut in 0..bytes.len() {
+            assert_eq!(read_text(&bytes[..cut]), None, "cut at {cut}");
+        }
+        let mut padded = bytes;
+        padded.push(0);
+        assert_eq!(read_text(&padded), None);
+        // Counted as TS counts it: a whole page of two-byte characters reads, one unit past
+        // what a page may answer does not.
+        let wide = "é".repeat(MAX_PAGE_TEXT);
+        assert_eq!(
+            read_text(&pdf_text_reply(Ok(&words(&wide)))),
+            Some(Ok((LETTER, wide)))
+        );
+        let long = "a".repeat(MAX_PAGE_TEXT + 1);
+        assert_eq!(read_text(&pdf_text_reply(Ok(&words(&long)))), None);
+        // A length past the byte bound is refused before anything is read.
+        let mut writer = Writer::default();
+        writer
+            .u8(1)
+            .f32(612.0)
+            .f32(792.0)
+            .u32(MAX_PAGE_TEXT_BYTES + 1);
+        assert_eq!(read_text(&writer.0), None);
+        // Bytes that are not text.
+        let mut writer = Writer::default();
+        writer.u8(1).f32(612.0).f32(792.0).u32(2).u8(0xC3).u8(0x28);
+        assert_eq!(read_text(&writer.0), None);
+    }
+
+    #[test]
+    fn a_pdf_page_reply_carries_a_size_a_page_can_have() {
+        let image = PageImage {
+            size: LETTER,
+            png: b"\x89PNG".to_vec(),
+        };
+        let read = read_pdf_page_reply(&pdf_page_reply(Ok(&image)))
+            .expect("reads")
+            .expect("a page");
+        assert_eq!((read.size, read.png), (LETTER, image.png));
+        assert!(matches!(
+            read_pdf_page_reply(&pdf_page_reply(Err(&PdfError::Page))),
+            Some(Err(PdfError::Page))
+        ));
+        for (width, height) in [
+            (0.0, 792.0),
+            (-612.0, 792.0),
+            (f32::NAN, 792.0),
+            (f32::INFINITY, 792.0),
+            (1.0, 4097.0),
+        ] {
+            let mut writer = Writer::default();
+            writer.u8(1).f32(width).f32(height);
+            assert!(read_pdf_page_reply(&writer.0).is_none(), "{width}x{height}");
+            let mut writer = Writer::default();
+            writer.u8(1).f32(width).f32(height).u32(0);
+            assert!(read_pdf_text_reply(&writer.0).is_none(), "{width}x{height}");
+        }
+        assert!(read_pdf_page_reply(&[1, 0, 0]).is_none());
     }
 }
