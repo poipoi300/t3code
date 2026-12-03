@@ -51,6 +51,19 @@ async fn each_secret_feature_is_advertised_only_with_its_service() {
     local.advertise_secret_features(&domains, &handlers);
     assert_eq!(advertised(&local).await, [None; 5], "no service started");
 
+    // An answer handler with no resolver to read references through.
+    let mut handlers = crate::registry::HandlerRegistry::default();
+    handlers
+        .register::<t3_contracts::rpc::WsSecretsAnswerRequestRpc, _, _>(|_, _| async { Ok(()) })
+        .unwrap();
+    assert_eq!(handlers.disposition("secrets.answerRequest"), Some(true));
+    local.advertise_secret_features(&domains, &handlers);
+    assert_eq!(
+        advertised(&local).await,
+        [None; 5],
+        "secrets.answerRequest served without a resolver"
+    );
+
     let mut domains = Domains::default();
     domains
         .insert(Arc::new(SecretResolver::new(OnePassword::new(

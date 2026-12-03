@@ -284,6 +284,41 @@ async fn unreadable_fresh_secret_does_not_replace_a_good_cached_value_and_config
     assert_eq!(fixture.calls().len(), 4);
 }
 
+/// `OnePasswordAccount`: the account goes to `op --account`, so one that is not a plain id
+/// never starts the CLI, whatever the caller checked before.
+#[tokio::test]
+async fn one_password_never_runs_for_an_option_like_account() {
+    let fixture = Fixture::new(json!({"secrets":{"op://v/i/a":"one"}}));
+    let driver = OnePassword::with_executable(fixture.binary(), fixture.environment.clone());
+    for account in ["--evil", "-o", "bad account", ""] {
+        assert!(
+            driver.read(account, &["op://v/i/a".into()]).await.is_err(),
+            "{account:?}"
+        );
+    }
+    assert!(fixture.calls().is_empty(), "{:?}", fixture.calls());
+}
+
+/// Only the 1Password definition reads references: a provider of another kind with an
+/// account-shaped config resolves nothing and starts no CLI.
+#[tokio::test]
+async fn the_resolver_reads_only_one_password_providers() {
+    let fixture = Fixture::new(json!({"secrets":{"op://vault/item/one":"one"}}));
+    let resolver = SecretResolver::new(OnePassword::with_executable(
+        fixture.binary(),
+        fixture.environment.clone(),
+    ));
+    let providers = serde_json::from_value(
+        json!({"other":{"kind":"keychain","label":"Other","config":{"account":"work"}}}),
+    )
+    .unwrap();
+    let references: Vec<SecretReference> =
+        serde_json::from_value(json!([{"provider":"other","reference":"op://vault/item/one"}]))
+            .unwrap();
+    assert_eq!(resolver.read(&providers, &references, true).await, [None]);
+    assert!(fixture.calls().is_empty(), "{:?}", fixture.calls());
+}
+
 #[tokio::test]
 async fn failed_injection_falls_back_to_single_reads() {
     let fixture =

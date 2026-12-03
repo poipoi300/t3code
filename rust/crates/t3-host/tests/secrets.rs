@@ -419,3 +419,60 @@ async fn expiry_sweep_leaves_a_symlinked_files_directory_alone() {
     assert!(unrelated.is_file());
     assert!(std::fs::symlink_metadata(files).unwrap().is_symlink());
 }
+
+/// A pending card whose agent run has ended; it records nothing.
+struct StoppedRun {
+    recorded: AtomicBool,
+}
+#[async_trait]
+impl RequestCards for StoppedRun {
+    async fn read(
+        &self,
+        thread: &ThreadId,
+        item: &TurnItemId,
+    ) -> std::result::Result<RequestCard, RequestError> {
+        Ok(RequestCard {
+            project_id: ProjectId("project".into()),
+            thread_id: thread.clone(),
+            item_id: item.clone(),
+            status: "pending".into(),
+            run_active: false,
+            file_delivery: false,
+        })
+    }
+    async fn record(&self, _: &RequestCard, _: &str) -> std::result::Result<(), RequestError> {
+        self.recorded.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// SecretRequests.ts: no one is left to receive a ref once the agent that asked has stopped.
+#[tokio::test]
+async fn an_answer_for_a_stopped_agent_is_refused_and_stores_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let cards = Arc::new(StoppedRun {
+        recorded: AtomicBool::new(false),
+    });
+    let service = SecretRequests::new(
+        temp.path().into(),
+        Arc::new(Time(AtomicI64::new(100))),
+        cards.clone(),
+        resolver(),
+    )
+    .unwrap();
+    let refused = service.answer(answer("stopped-agent-value")).await;
+    assert!(
+        matches!(
+            refused,
+            Err(RequestError(SecretRequestFailureReason::AgentStopped))
+        ),
+        "{refused:?}"
+    );
+    assert!(!cards.recorded.load(Ordering::SeqCst));
+    assert!(
+        service
+            .saved_ref(&ThreadId("thread".into()), &TurnItemId("item".into()))
+            .unwrap()
+            .is_none()
+    );
+}
