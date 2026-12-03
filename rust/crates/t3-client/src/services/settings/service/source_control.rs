@@ -4,9 +4,13 @@ use std::collections::BTreeMap;
 use futures::{FutureExt, future::LocalBoxFuture};
 use serde_json::{Map, Value, json};
 use t3_contracts::{
-    base_schemas::TrimmedNonEmptyString,
+    base_schemas::{ProjectId, TrimmedNonEmptyString},
+    model_selection::ModelSelection,
+    provider_instance::ProviderInstanceId,
     rpc::{Empty, WsSourceControlSignInStartRpc},
     secret_reference::SecretReference,
+    server::ServerProvider,
+    settings::ServerSettings,
     settings_secret_value::SettingsSecretValue,
     source_control::{
         SourceControlDiscoveryResult, SourceControlProviderAuthAccounts, SourceControlProviderKind,
@@ -166,12 +170,134 @@ pub fn credentials(view: &SettingsScopeView, provider: &str, app_host: &str) -> 
     }
 }
 
+/// A field of a host's settings form (`ProviderSettingsForm` over the definition's
+/// `settings` schema, `SourceControlHostSettings`). Only Bitbucket and GitCafe have one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostSettingsField {
+    pub key: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub placeholder: Option<&'static str>,
+    /// `SettingsSecretValue` (a password control that also takes a secret reference), else a
+    /// `TrimmedString`.
+    pub secret: bool,
+}
+
+const BITBUCKET_FIELDS: &[HostSettingsField] = &[
+    HostSettingsField {
+        key: "accessToken",
+        title: "Access token",
+        description: "Scoped to one repository, project, or workspace. Create it in that item's Bitbucket settings.",
+        placeholder: None,
+        secret: true,
+    },
+    HostSettingsField {
+        key: "email",
+        title: "Atlassian account email",
+        description: "With an API token instead of an access token.",
+        placeholder: Some("you@example.com"),
+        secret: false,
+    },
+    HostSettingsField {
+        key: "apiToken",
+        title: "API token",
+        description: "Reaches every repository your Atlassian account can. Give it read and write access to repositories and pull requests, and read:user:bitbucket.",
+        placeholder: None,
+        secret: true,
+    },
+];
+
+const GITCAFE_FIELDS: &[HostSettingsField] = &[HostSettingsField {
+    key: "token",
+    title: "Token",
+    description: "A git.cafe token, used before CAFE_TOKEN and the cafe login, so GitCafe works without the CLI signed in.",
+    placeholder: None,
+    secret: true,
+}];
+
+/// The settings form of `provider`, in the schema's `order`; empty when it has none.
+pub fn host_settings_fields(provider: &str) -> &'static [HostSettingsField] {
+    match provider {
+        "bitbucket" => BITBUCKET_FIELDS,
+        "gitcafe" => GITCAFE_FIELDS,
+        _ => &[],
+    }
+}
+
+/// What a host settings field holds. A stored secret is only ever its presence.
+#[derive(Clone, PartialEq)]
+pub enum HostFieldValue {
+    Empty,
+    Stored,
+    Reference(SecretReference),
+    Text(String),
+}
+
+impl HostFieldValue {
+    /// `value !== ""`: anything saved, including a reference.
+    pub fn is_set(&self) -> bool {
+        !matches!(self, Self::Empty)
+    }
+}
+
+/// The saved form of `provider` on the representative environment, field by field.
+pub fn host_settings(
+    view: &SettingsScopeView,
+    provider: &str,
+) -> BTreeMap<&'static str, HostFieldValue> {
+    view.selected
+        .representative
+        .as_ref()
+        .and_then(|environment| environment.config.as_ref())
+        .map_or_else(
+            || host_form_values(&ServerSettings::default(), provider),
+            |config| host_form_values(&config.settings, provider),
+        )
+}
+
+/// The saved form of `provider` in `settings`, field by field.
+pub fn host_form_values(
+    settings: &ServerSettings,
+    provider: &str,
+) -> BTreeMap<&'static str, HostFieldValue> {
+    let saved = settings.source_control_hosts.get(provider);
+    host_settings_fields(provider)
+        .iter()
+        .map(|field| {
+            let value = saved.and_then(|saved| saved.get(field.key));
+            (field.key, host_field_value(field, value))
+        })
+        .collect()
+}
+
+fn host_field_value(field: &HostSettingsField, value: Option<&Value>) -> HostFieldValue {
+    match value {
+        Some(Value::String(text)) if text.is_empty() => HostFieldValue::Empty,
+        Some(Value::String(_)) if field.secret => HostFieldValue::Stored,
+        Some(Value::String(text)) => HostFieldValue::Text(text.clone()),
+        Some(value @ Value::Object(_)) if field.secret => {
+            serde_json::from_value::<SecretReference>(value.clone())
+                .map_or(HostFieldValue::Empty, HostFieldValue::Reference)
+        }
+        _ => HostFieldValue::Empty,
+    }
+}
+
+/// One field of a host settings save: a secret (a value, a reference, or `""` to clear) or text.
+#[derive(Clone)]
+pub enum HostFieldEdit {
+    Secret(SettingsSecretValue),
+    Text(String),
+}
+
 #[derive(Clone)]
 pub enum ForgeCredentialEdit {
     Token {
         host: String,
         value: SettingsSecretValue,
     },
+    /// Fields of the host's settings form; every key must be one of its fields.
+    Fields(Vec<(String, HostFieldEdit)>),
     Account {
         host: String,
         enabled: Option<bool>,
@@ -189,6 +315,30 @@ pub enum SignInAction {
 }
 
 pub type ForgeResult<T> = Result<T, ()>;
+
+/// Why a forge sign-in did not finish. `detail` is the server's `SourceControlSignInError`
+/// detail (its fixed sign-in wording, what the web shows); any other failure has none.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SignInFailure {
+    pub detail: Option<String>,
+}
+
+impl SignInFailure {
+    fn from_call(error: crate::rpc::RpcCallError) -> Self {
+        let detail = match error {
+            crate::rpc::RpcCallError::Rejected(errors) => errors.into_iter().find_map(|error| {
+                serde_json::from_value::<t3_contracts::source_control::SourceControlSignInError>(
+                    error,
+                )
+                .ok()
+                .map(|error| error.detail)
+                .filter(|detail| !trim_js(detail).is_empty())
+            }),
+            _ => None,
+        };
+        Self { detail }
+    }
+}
 
 /// Why a credential edit did not complete. No server message crosses this boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,13 +410,17 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
         &self,
         environment: EnvironmentId,
         input: SourceControlSignInInput,
-    ) -> LocalBoxFuture<'static, ForgeResult<SourceControlSignInPrompt>> {
+    ) -> LocalBoxFuture<'static, Result<SourceControlSignInPrompt, SignInFailure>> {
         let session = self.session(&environment);
         async move {
             SourceControl::default()
-                .start_sign_in(&environment, &session.ok_or(())?, input)
+                .start_sign_in(
+                    &environment,
+                    &session.ok_or_else(SignInFailure::default)?,
+                    input,
+                )
                 .await
-                .map_err(|_| ())
+                .map_err(SignInFailure::from_call)
         }
         .boxed_local()
     }
@@ -276,10 +430,10 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
         environment: EnvironmentId,
         input: SourceControlSignInInput,
         action: SignInAction,
-    ) -> LocalBoxFuture<'static, ForgeResult<()>> {
+    ) -> LocalBoxFuture<'static, Result<(), SignInFailure>> {
         let session = self.session(&environment);
         async move {
-            let session = session.ok_or(())?;
+            let session = session.ok_or_else(SignInFailure::default)?;
             let source = SourceControl::default();
             match action {
                 SignInAction::Wait => source
@@ -288,7 +442,7 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
                     .map(|_| ()),
                 SignInAction::Cancel => source.cancel_sign_in(&environment, &session, input).await,
             }
-            .map_err(|_| ())
+            .map_err(SignInFailure::from_call)
         }
         .boxed_local()
     }
@@ -326,6 +480,26 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
                     let mut tokens = preserve_secrets(field("tokens"));
                     tokens.insert(host, serde_json::to_value(value).map_err(|_| Failed)?);
                     json!({"tokens":tokens})
+                }
+                ForgeCredentialEdit::Fields(fields) => {
+                    let form = host_settings_fields(&provider.0);
+                    let mut patch = Map::new();
+                    for (key, edit) in fields {
+                        // Only the definition's own fields, each with its own kind of value.
+                        let field = form.iter().find(|field| field.key == key).ok_or(Failed)?;
+                        let value = match (field.secret, edit) {
+                            (true, HostFieldEdit::Secret(value)) => {
+                                serde_json::to_value(value).map_err(|_| Failed)?
+                            }
+                            (false, HostFieldEdit::Text(text)) => json!(trim_js(&text)),
+                            _ => return Err(Failed),
+                        };
+                        patch.insert(key, value);
+                    }
+                    if patch.is_empty() {
+                        return Err(Failed);
+                    }
+                    Value::Object(patch)
                 }
                 ForgeCredentialEdit::SignOut { host } => {
                     let mut sign_ins = preserve_secrets(field("signIns"));
@@ -390,10 +564,184 @@ fn preserve_secrets(values: Option<&Map<String, Value>>) -> Map<String, Value> {
         .collect()
 }
 
+/// The hosts the GitHub app signs in to (`APP_SIGN_IN.hosts`).
+pub const APP_SIGN_IN_HOSTS: &[&str] = &["github.com"];
+/// `APP_SIGN_IN.installUrl`.
+pub const APP_INSTALL_URL: &str = "https://github.com/apps/t3-code-for-github/installations/new";
+/// `APP_SIGN_IN.revokeUrl`.
+pub const APP_REVOKE_URL: &str = "https://github.com/settings/apps/authorizations";
+
+/// Whether the server holds an app sign-in for `host` (`signIns[host] !== ""`).
+pub fn app_signed_in(settings: &ServerSettings, provider: &str, host: &str) -> bool {
+    settings
+        .source_control_hosts
+        .get(provider)
+        .and_then(|saved| saved.get("signIns"))
+        .and_then(|sign_ins| sign_ins.get(host))
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.is_empty())
+}
+
 pub fn sign_in_target(provider: SourceControlProviderKind, host: &str) -> SourceControlSignInInput {
     SourceControlSignInInput {
         provider,
         host: TrimmedNonEmptyString(host.to_owned()),
+    }
+}
+
+/// What the source-control writer and review-guide model rows offer
+/// (`SourceControlWritingSettingsSection`), for one scope's settings and providers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WritingModels {
+    /// The writer picker's providers: the text generation targets, generators included.
+    pub writer_providers: Vec<ServerProvider>,
+    /// `defaultModelSelection`: what turning the writer model on starts from.
+    pub default: ModelSelection,
+    /// `activeSelection`: the writer model in effect.
+    pub active: ModelSelection,
+    /// `canEnableDedicatedModel`.
+    pub can_enable_writer: bool,
+    /// The review guide picker's providers: coding agents only, never text generators.
+    pub guide_providers: Vec<ServerProvider>,
+    /// `reviewGuideSelection`: the review guide model in effect.
+    pub guide: ModelSelection,
+    /// `canEnableReviewGuideModel`.
+    pub can_enable_guide: bool,
+    /// Turning the review guide model on seeds it from `guide` when the writer is a text
+    /// generator (it cannot investigate a checkout), else from `active`.
+    pub guide_seed: ModelSelection,
+}
+
+fn text_generation_target_usable(
+    settings: &ServerSettings,
+    providers: &[ServerProvider],
+    instance: &ProviderInstanceId,
+) -> bool {
+    settings.text_generators.contains_key(instance)
+        || providers.iter().any(|provider| {
+            &provider.instance_id == instance
+                && provider.enabled
+                && crate::view_logic::provider_readiness::is_provider_available(provider)
+                && provider.supports_text_generation != Some(Some(false))
+        })
+}
+
+/// `resolveSourceControlWriterModelSelection`.
+pub fn writer_model_selection(
+    settings: &ServerSettings,
+    providers: &[ServerProvider],
+    project: Option<&ProjectId>,
+) -> ModelSelection {
+    let json = serde_json::to_value(settings).unwrap_or_default();
+    match &settings.source_control_writer_model_selection {
+        Some(selection)
+            if t3_shared::project_settings::text_generation_selection_enabled(
+                &json,
+                project.map(|id| id.0.as_str()),
+                &selection.instance_id.0,
+            ) && text_generation_target_usable(settings, providers, &selection.instance_id) =>
+        {
+            selection.clone()
+        }
+        _ => settings.text_generation_model_selection.clone(),
+    }
+}
+
+/// `resolveReviewGuideModelSelection`: text generators never write review guides.
+pub fn review_guide_model_selection(
+    settings: &ServerSettings,
+    providers: &[ServerProvider],
+    project: Option<&ProjectId>,
+) -> ModelSelection {
+    let json = serde_json::to_value(settings).unwrap_or_default();
+    match &settings.review_guide_model_selection {
+        Some(selection)
+            if !settings
+                .text_generators
+                .contains_key(&selection.instance_id)
+                && t3_shared::project_settings::project_provider_instance_enabled(
+                    &json,
+                    project.map(|id| id.0.as_str()),
+                    &selection.instance_id.0,
+                )
+                && text_generation_target_usable(settings, providers, &selection.instance_id) =>
+        {
+            selection.clone()
+        }
+        _ => writer_model_selection(settings, providers, project),
+    }
+}
+
+/// The instances of `providers` this project can run (`entry.enabled && entry.isAvailable`).
+fn runnable(
+    providers: &[ServerProvider],
+    settings: &ServerSettings,
+    project: Option<&ProjectId>,
+) -> Vec<ServerProvider> {
+    let entries = crate::view_logic::shell::models::entries_for(providers, settings, project);
+    providers
+        .iter()
+        .filter(|provider| {
+            entries.iter().any(|entry| {
+                entry.snapshot.instance_id == provider.instance_id
+                    && entry.enabled
+                    && entry.is_available
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// The writer and review-guide model rows for `settings` (already scope-resolved), the
+/// environment's `server_providers`, and its text generation `targets`.
+pub fn writing_models(
+    settings: &ServerSettings,
+    server_providers: &[ServerProvider],
+    targets: &[ServerProvider],
+    project: Option<&ProjectId>,
+) -> WritingModels {
+    use crate::services::settings::models::text_generation_selection;
+    let with_text_generation = |selection: ModelSelection| {
+        let mut next = settings.clone();
+        next.text_generation_model_selection = selection;
+        next
+    };
+    let effective = runnable(targets, settings, project);
+    let default = text_generation_selection(settings, &effective);
+    let active = text_generation_selection(
+        &with_text_generation(writer_model_selection(settings, &effective, project)),
+        &effective,
+    );
+    let can_enable_writer = effective
+        .iter()
+        .any(|provider| provider.instance_id == default.instance_id);
+    let guide_providers: Vec<ServerProvider> = server_providers
+        .iter()
+        .filter(|provider| provider.supports_text_generation != Some(Some(false)))
+        .cloned()
+        .collect();
+    let agents = runnable(&guide_providers, settings, project);
+    let guide = text_generation_selection(
+        &with_text_generation(review_guide_model_selection(settings, &agents, project)),
+        &agents,
+    );
+    let can_enable_guide = agents
+        .iter()
+        .any(|provider| provider.instance_id == guide.instance_id);
+    let guide_seed = if settings.text_generators.contains_key(&active.instance_id) {
+        guide.clone()
+    } else {
+        active.clone()
+    };
+    WritingModels {
+        writer_providers: targets.to_vec(),
+        default,
+        active,
+        can_enable_writer,
+        guide_providers,
+        guide,
+        can_enable_guide,
+        guide_seed,
     }
 }
 
@@ -487,6 +835,9 @@ fn route_registration(
         enabled: entry.state.desired,
     }
 }
+
+#[cfg(test)]
+mod forge_tests;
 
 #[cfg(test)]
 mod tests {

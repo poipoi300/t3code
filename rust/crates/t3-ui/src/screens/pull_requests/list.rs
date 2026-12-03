@@ -46,13 +46,25 @@ pub struct ListClient {
     list: Rc<ListRead>,
     filter_options: Rc<FilterOptionsRead>,
     stack: super::stack::StackRead,
+    breakdown: super::breakdown::BreakdownRead,
 }
 
 pub fn bind<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> ListClient {
     let list_client = client.clone();
     let filter_client = client.clone();
     let stack_client = client.clone();
+    let breakdown_client = client.clone();
     ListClient {
+        breakdown: Rc::new(move |environment, reference| {
+            let client = breakdown_client.clone();
+            async move {
+                client
+                    .pull_request_change_breakdown(&environment, reference)
+                    .await
+                    .map_err(|_| ())
+            }
+            .boxed_local()
+        }),
         list: Rc::new(move |environment, input| {
             let client = list_client.clone();
             async move {
@@ -1208,7 +1220,8 @@ pub fn screen() -> AnyElement {
                         filters,
                         refresh,
                         more,
-                        stack: client.stack,
+                        stack: client.stack.clone(),
+                        breakdown: client.breakdown.clone(),
                     },
                 )
             })
@@ -1285,6 +1298,7 @@ struct ListActions {
     refresh: Signal<u64>,
     more: Signal<u64>,
     stack: super::stack::StackRead,
+    breakdown: super::breakdown::BreakdownRead,
 }
 
 fn list_body(
@@ -1452,11 +1466,31 @@ fn list_body(
                     }),
                 )
             });
+            // `PullRequestChangeBreakdownStat` in the row's status, read on first hover or focus.
+            let breakdown = super::breakdown::change_breakdown_stat(
+                super::breakdown::BreakdownState::new(
+                    actions.breakdown.clone(),
+                    row.environment.clone(),
+                    PullRequestRef {
+                        project_id: proj_id.clone(),
+                        host: Some(Some(e.host.clone())),
+                        repository: e.repository.clone(),
+                        number: e.number,
+                        expected_account_id: None,
+                        allow_stale: None,
+                    },
+                    false,
+                ),
+                e.additions,
+                e.deletions,
+                "font-mono text-2xs",
+            );
             body = body.child(
                 view()
                     .app_class(tw("flex w-full flex-row items-center gap-1"))
                     .child(open_btn)
-                    .child(stack_badge),
+                    .child(stack_badge)
+                    .child(breakdown),
             );
         }
     }

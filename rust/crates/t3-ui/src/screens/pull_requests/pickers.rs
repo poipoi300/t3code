@@ -24,6 +24,48 @@ use crate::{
     },
 };
 
+/// `CheckIcon aria-label`: the mark on a candidate already asked or applied.
+fn checked_mark(label: &'static str) -> AnyElement {
+    view()
+        .accessible(true)
+        .label(t(label))
+        .child(icon_with_class(Icon::Check, "size-3.5 shrink-0"))
+        .into_element()
+}
+
+/// `PullRequestCandidatePicker`'s `allowed`: without the permission the trigger stays inert
+/// and its tooltip says why; with it, the picker.
+fn permitted_picker(
+    allowed: impl Fn() -> bool + 'static,
+    label: &'static str,
+    reason: &'static str,
+    glyph: Icon,
+    picker: impl Fn() -> AnyElement + 'static,
+) -> AnyElement {
+    crate::screens::settings::shell::region(allowed, move |allowed| {
+        if allowed {
+            return picker();
+        }
+        let handle = crate::ui::tooltip::tooltip_create_handle();
+        crate::ui::tooltip::tooltip_trigger(
+            handle,
+            label,
+            || true,
+            crate::ui::tooltip::tooltip(
+                handle,
+                crate::ui::tooltip::TooltipOptions {
+                    side: Placement::Bottom,
+                    ..Default::default()
+                },
+                text(t(reason)),
+            ),
+            icon_with_class(glyph, "size-3.5"),
+        )
+        .into_element()
+    })
+    .into_element()
+}
+
 fn truncation_message(kind: ReviewerTruncation, error: Option<&str>) -> String {
     match kind {
         ReviewerTruncation::Unsearchable => t(
@@ -490,7 +532,7 @@ fn reviewer_picker(
                             .child(
                                 candidate
                                     .is_requested
-                                    .then(|| icon_with_class(Icon::Check, "size-3.5 shrink-0")),
+                                    .then(|| checked_mark("Already asked")),
                             ),
                     );
                 }
@@ -705,7 +747,7 @@ fn label_picker(
                                     .child(
                                         candidate
                                             .is_applied
-                                            .then(|| icon_with_class(Icon::Check, "size-3.5 shrink-0")),
+                                            .then(|| checked_mark("Applied")),
                                     ),
                             );
                         }
@@ -818,13 +860,28 @@ pub(super) fn summary_metadata(
     if initial_pr.capabilities.reviewers.request
         && initial_pr.capabilities.reviewers.list_candidates
     {
-        reviewer_chips = reviewer_chips.child(reviewer_picker(
-            &initial_pr,
-            pr_detail,
-            session.clone(),
-            writable,
-            refresh,
-            owner,
+        let picker_pr = initial_pr.clone();
+        let picker_session = session.clone();
+        reviewer_chips = reviewer_chips.child(permitted_picker(
+            move || {
+                pr_detail.with(|d| {
+                    d.as_ref()
+                        .is_some_and(|p| p.viewer_permissions.request_reviewers)
+                })
+            },
+            "Request a review",
+            "Asking someone to review needs write access on this repository",
+            Icon::UserPlus,
+            move || {
+                reviewer_picker(
+                    &picker_pr,
+                    pr_detail,
+                    picker_session.clone(),
+                    writable,
+                    refresh,
+                    owner,
+                )
+            },
         ));
     }
 
@@ -865,8 +922,18 @@ pub(super) fn summary_metadata(
             .app_class(tw("flex min-w-0 flex-wrap items-center gap-1"))
             .child(label_chip_list);
         if initial_pr.capabilities.labels == Some(Some(true)) {
-            label_chips =
-                label_chips.child(label_picker(pr_detail, session, writable, refresh, owner));
+            label_chips = label_chips.child(permitted_picker(
+                move || {
+                    pr_detail.with(|d| {
+                        d.as_ref()
+                            .is_some_and(|p| p.viewer_permissions.labels != Some(Some(false)))
+                    })
+                },
+                "Change labels",
+                "Changing labels needs triage access on this repository",
+                Icon::Tag,
+                move || label_picker(pr_detail, session.clone(), writable, refresh, owner),
+            ));
         }
         rows = rows.child(
             view()

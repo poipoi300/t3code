@@ -1,5 +1,7 @@
 //! Port of SourceControlSettings.tsx and its environment discovery and credential panels.
 mod credentials;
+mod host_form;
+mod models;
 mod routing;
 mod writing;
 
@@ -16,6 +18,7 @@ use t3_client::{
             SettingsService,
             source_control::{
                 ForgeCredentialEdit, ForgeEditFailure, ForgeResult, RoutingChoice, SignInAction,
+                SignInFailure, host_settings_fields,
             },
         },
         sessions::{BoundSettingsSession, SettingsSessions},
@@ -67,13 +70,13 @@ trait ForgeClient {
         &self,
         environment: EnvironmentId,
         input: SourceControlSignInInput,
-    ) -> LocalBoxFuture<'static, ForgeResult<SourceControlSignInPrompt>>;
+    ) -> LocalBoxFuture<'static, Result<SourceControlSignInPrompt, SignInFailure>>;
     fn finish(
         &self,
         environment: EnvironmentId,
         input: SourceControlSignInInput,
         action: SignInAction,
-    ) -> LocalBoxFuture<'static, ForgeResult<()>>;
+    ) -> LocalBoxFuture<'static, Result<(), SignInFailure>>;
     fn routing(&self) -> LocalBoxFuture<'static, Vec<RoutingChoice>>;
     fn set_routing(
         &self,
@@ -122,7 +125,7 @@ impl<P: Platform + Clone + 'static> ForgeClient for Client<P> {
         &self,
         environment: EnvironmentId,
         input: SourceControlSignInInput,
-    ) -> LocalBoxFuture<'static, ForgeResult<SourceControlSignInPrompt>> {
+    ) -> LocalBoxFuture<'static, Result<SourceControlSignInPrompt, SignInFailure>> {
         self.settings.start_forge_sign_in(environment, input)
     }
     fn finish(
@@ -130,7 +133,7 @@ impl<P: Platform + Clone + 'static> ForgeClient for Client<P> {
         environment: EnvironmentId,
         input: SourceControlSignInInput,
         action: SignInAction,
-    ) -> LocalBoxFuture<'static, ForgeResult<()>> {
+    ) -> LocalBoxFuture<'static, Result<(), SignInFailure>> {
         self.settings
             .finish_forge_sign_in(environment, input, action)
     }
@@ -353,7 +356,11 @@ fn discovery_item_row(
             &[("provider", t3_i18n::Value::Text(item.label.0.clone()))],
         )
     });
-    let supported = item.with(|item| credentials::definition(&item.kind.0).is_some());
+    // `definition.settings`: GitHub's credentials, or a host's own settings form.
+    let supported = item.with(|item| {
+        credentials::definition(&item.kind.0).is_some()
+            || !host_settings_fields(&item.kind.0).is_empty()
+    });
     settings_row(
         SettingsRowProps::titled("", Text::content(item.with(|item| item.label.0.clone())))
             .description(move || {
@@ -426,7 +433,12 @@ fn discovery_item_row(
                     move || open.get(),
                     move |open| {
                         open.then(|| {
-                            credentials::host_settings(page, environment.get(), item.get())
+                            let item = item.get();
+                            if credentials::definition(&item.kind.0).is_some() {
+                                credentials::host_settings(page, environment.get(), item)
+                            } else {
+                                host_form::host_settings_form(page, environment.get(), item)
+                            }
                         })
                     },
                 )

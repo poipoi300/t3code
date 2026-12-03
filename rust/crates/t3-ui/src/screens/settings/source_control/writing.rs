@@ -120,6 +120,7 @@ pub(super) fn source_control_writing_settings_section(
             .to_owned()
     };
     let custom_mixed = move || style_field_mixed(context, "customInstructions");
+    let writing_style_mixed = move || custom_mixed() || style_field_mixed(context, "mode");
     let guides_enabled = move || {
         context
             .setting("reviewGuidesEnabled")
@@ -158,40 +159,66 @@ pub(super) fn source_control_writing_settings_section(
                         context.update(json!({STYLE:{"mode":mode}}));
                     }
                 }))
-            .children(move || region(move || (custom(), custom_mixed(), edit_all.get(), custom_instructions()),
+            .children(move || region(move || (custom(), writing_style_mixed(), edit_all.get(), custom_instructions()),
                 move |(show, mixed, editing, initial)| {
-                    show.then(|| {
-                        if mixed && !editing {
-                            return view().app_class(tw("flex flex-col items-start gap-2"))
-                                .child(text(t("Different instructions across the selected environments.")).app_class(tw("text-xs text-muted-foreground")))
-                                .child(button(ButtonContent::Label(t("Edit all")), ButtonVariant::Outline, ButtonSize::Sm,
-                                    || false, move || edit_all.set(true))).into_element();
+                    if mixed {
+                        // `writingStyleMixed`: one set of instructions for every selected target.
+                        if !editing {
+                            return Some(view().app_class(tw("mt-3 flex flex-col items-start gap-2 pb-3.5"))
+                                .child(button(ButtonContent::Label(t("Write custom instructions for all")), ButtonVariant::Outline, ButtonSize::Sm,
+                                    || false, move || edit_all.set(true))).into_element());
                         }
-                        let input = if mixed { String::new() } else { initial };
                         let save = move |value| {
-                            context.update(json!({STYLE:{"customInstructions":value}}));
+                            context.update(json!({STYLE:{"mode":"custom","customInstructions":value}}));
                             edit_all.set(false);
                         };
-                        writing_instructions("Custom writing instructions", input, mixed, save).into_element()
+                        return Some(writing_instructions(
+                            "Custom commit and pull request instructions for all selected environments",
+                            "Write the instructions each selected environment should use.",
+                            String::new(), true, save,
+                        ).into_element());
+                    }
+                    show.then(|| {
+                        let save = move |value: Value| {
+                            if value.as_str() != Some(custom_instructions().as_str()) {
+                                context.update(json!({STYLE:{"customInstructions":value}}));
+                            }
+                        };
+                        writing_instructions(
+                            "Custom commit and pull request instructions",
+                            "Keep commit subjects under 60 characters. Keep pull request descriptions short and plain.",
+                            initial, false, save,
+                        ).into_element()
                     })
                 }
             ))))
         .child(bool_row(context, "review-guides", &["reviewGuidesEnabled"], "Review guides",
-            || Text::from("Generate a review guide for pull requests.")))
-        .child(region(guides_enabled, move |enabled| {
-            enabled.then(|| settings_row(SettingsRowProps::searchable("review-guide-instructions")
+            || Text::from("Add a Guide tab to pull requests. An agent explains the changes and points out decisions that need review.")))
+        .child(region(move || guides_enabled() || context.mixed(&["reviewGuidesEnabled"]), move |enabled| {
+            enabled.then(|| view()
+                .child(super::models::review_guide_model_row(context))
+                .child(settings_row(SettingsRowProps::searchable("review-guide-instructions")
                 .server(&["reviewGuideInstructions"])
-                .description(|| Text::from("Give the review guide agent additional instructions."))
+                .description(|| Text::from("Your preferences for review guides: what to show first, dwell on, or skip. The guide's format and coverage stay the same."))
                 .reset(RowReset::new("review guide instructions", move || context.mixed(&["reviewGuideInstructions"])
                     || context.setting("reviewGuideInstructions") != "",
                     move || context.update(json!({"reviewGuideInstructions":""}))))
-                .control(move || region(move || (context.mixed(&["reviewGuideInstructions"]), context.setting("reviewGuideInstructions")),
+                .children(move || region(move || (context.mixed(&["reviewGuideInstructions"]), context.setting("reviewGuideInstructions")),
                     move |(mixed, value)| writing_instructions("Review guide instructions",
+                        if mixed {
+                            "Mixed. Enter instructions to apply to all selected targets."
+                        } else {
+                            "Show service interfaces before implementations. Skip test files unless they change behavior. Keep summaries to two sentences."
+                        },
                         if mixed { String::new() } else { value.as_str().unwrap_or_default().to_owned() },
-                        false, move |value| context.update(json!({"reviewGuideInstructions":value}))),
-                ))))
+                        false, move |next: Value| {
+                            if mixed || next != value {
+                                context.update(json!({"reviewGuideInstructions":next}));
+                            }
+                        }),
+                )))))
         }))
-        .child(advanced_settings(&["follow-change-request-templates"], settings_row(
+        .child(advanced_settings(&["follow-change-request-templates", "source-control-writer-model"], view().child(settings_row(
             SettingsRowProps::searchable("follow-change-request-templates")
                 .server(&[STYLE])
                 .description(|| Text::from("Use the repository's pull request template when it has one."))
@@ -207,11 +234,12 @@ pub(super) fn source_control_writing_settings_section(
                         ..Default::default()
                     }, Size::Default, move |checked| context.update(json!({STYLE:{"followChangeRequestTemplates":checked}})))
                 }),
-        ))))
+        )).child(super::models::writer_model_row(context)))))
 }
 
 fn writing_instructions(
     label: &'static str,
+    placeholder: &'static str,
     initial: String,
     explicit: bool,
     save: impl Fn(Value) + 'static,
@@ -234,6 +262,7 @@ fn writing_instructions(
         .child(crate::ui::input::editable_input()
             .element_ref(&input)
             .label(Text::client_key(label).resolve())
+            .placeholder(Text::client_key(placeholder).resolve().to_string())
             .multiline(true)
             .value(move || value.get())
             .on_change(move |next: &str| {
@@ -241,6 +270,6 @@ fn writing_instructions(
                 edited.set(true);
             })
             .app_class(tw("min-h-20 w-full rounded-md border border-input bg-background px-3 py-2 text-sm")))
-        .child(explicit.then(|| button(ButtonContent::Label(t("Save")), ButtonVariant::Default, ButtonSize::Sm,
+        .child(explicit.then(|| button(ButtonContent::Label(t("Apply instructions to all")), ButtonVariant::Outline, ButtonSize::Sm,
             move || !edited.get(), move || commit())))
 }

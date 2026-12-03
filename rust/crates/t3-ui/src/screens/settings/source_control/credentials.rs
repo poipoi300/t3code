@@ -5,9 +5,9 @@ use nsh_core::prelude::*;
 use t3_client::{
     services::settings::{
         service::source_control::{
-            ForgeCredentialEdit, ForgeEditFailure, HostCredentials, SavedToken, SignInAction,
-            credentials, group_host_accounts, normalize_forge_host, sign_in_target,
-            token_management_url,
+            APP_INSTALL_URL, APP_REVOKE_URL, ForgeCredentialEdit, ForgeEditFailure,
+            HostCredentials, SavedToken, SignInAction, SignInFailure, credentials,
+            group_host_accounts, normalize_forge_host, sign_in_target, token_management_url,
         },
         sessions::{BoundSettingsSession, SettingsSessions},
     },
@@ -78,8 +78,34 @@ struct HostPanel {
     bound: Stored<Option<BoundSettingsSession>>,
 }
 
-impl HostPanel {
-    fn commit(self, edit: ForgeCredentialEdit, complete: impl FnOnce() + 'static) {
+/// Sends one credential edit at a time to the session a panel was built on.
+#[derive(Clone, Copy)]
+pub(super) struct Writer {
+    pub(super) page: Page,
+    pub(super) id: Stored<EnvironmentId>,
+    pub(super) provider: Stored<SourceControlProviderKind>,
+    pub(super) saving: Signal<bool>,
+    pub(super) failure: Signal<bool>,
+    pub(super) bound: Stored<Option<BoundSettingsSession>>,
+}
+
+impl Writer {
+    /// A writer for `id`, bound now: every write goes to the session this panel was built on.
+    pub(super) fn new(page: Page, id: EnvironmentId, provider: SourceControlProviderKind) -> Self {
+        Self {
+            page,
+            bound: stored(
+                use_context::<SettingsSessions>().and_then(|sessions| sessions.bind(&id).ok()),
+            ),
+            id: stored(id),
+            provider: stored(provider),
+            saving: signal(false),
+            failure: signal(false),
+        }
+    }
+
+    pub(super) fn commit(self, edit: ForgeCredentialEdit, complete: impl FnOnce() + 'static) {
+        // One write at a time: a second press while one is pending sends nothing.
         if self.saving.get_untracked() || !self.id.with(|id| self.page.environment_writable(id)) {
             return;
         }
@@ -109,8 +135,27 @@ impl HostPanel {
             }
         });
     }
-    fn disabled(self) -> bool {
+    pub(super) fn disabled(self) -> bool {
         self.saving.get() || !self.id.with(|id| self.page.environment_writable(id))
+    }
+}
+
+impl HostPanel {
+    fn writer(self) -> Writer {
+        Writer {
+            page: self.page,
+            id: self.id,
+            provider: self.provider,
+            saving: self.saving,
+            failure: self.failure,
+            bound: self.bound,
+        }
+    }
+    fn commit(self, edit: ForgeCredentialEdit, complete: impl FnOnce() + 'static) {
+        self.writer().commit(edit, complete);
+    }
+    fn disabled(self) -> bool {
+        self.writer().disabled()
     }
 }
 
@@ -130,19 +175,17 @@ pub(super) fn host_settings(
                 provider.with(|provider| credentials(&view, &provider.0, definition.public_host))
             })
     });
-    // Every credential write goes to the session this panel was built on.
-    let bound =
-        stored(use_context::<SettingsSessions>().and_then(|sessions| sessions.bind(&id).ok()));
+    let writer = Writer::new(page, id, item.kind.clone());
     let panel = HostPanel {
         page,
-        id: stored(id),
+        id: writer.id,
         provider,
         label: stored(item.label.0.clone()),
         definition,
         saved,
-        saving: signal(false),
-        failure: signal(false),
-        bound,
+        saving: writer.saving,
+        failure: writer.failure,
+        bound: writer.bound,
     };
     let app_sign_in = item.kind.0 == "github" && item.app_sign_in == Some(true);
     view()
@@ -541,13 +584,89 @@ enum SignInState {
     Idle,
     Starting,
     Waiting(SourceControlSignInPrompt),
-    Failed,
+    /// The server's sign-in detail, or the client's when it sent none.
+    Failed(String),
+}
+
+fn sign_in_failure(failure: SignInFailure) -> String {
+    failure
+        .detail
+        .unwrap_or_else(|| t("The source control sign-in could not be completed."))
+}
+
+/// `expiryTime`: the code's expiry as a time of day, in the locale's clock.
+fn expiry_time(prompt: &SourceControlSignInPrompt) -> String {
+    let Some(epoch) = prompt.expires_at_ms() else {
+        return String::new();
+    };
+    let settings = locale_settings();
+    let zone = match settings.time_zone.as_str() {
+        "UTC" | "Etc/UTC" | "GMT" => t3_i18n::TimeZone::Utc,
+        name => t3_i18n::TimeZone::Iana(name.into()),
+    };
+    crate::i18n::formats().date(t3_i18n::DateFormat::TimeHm, epoch, &zone, None)
+}
+
+trait PromptExpiry {
+    fn expires_at_ms(&self) -> Option<i64>;
+}
+
+impl PromptExpiry for SourceControlSignInPrompt {
+    fn expires_at_ms(&self) -> Option<i64> {
+        match &self.expires_at {
+            t3_contracts::vcs::EncodedNumber::Finite(number) => number
+                .as_f64()
+                .filter(|value| value.is_finite())
+                .map(|value| value as i64),
+            t3_contracts::vcs::EncodedNumber::NonFinite(_) => None,
+        }
+    }
+}
+
+/// `DeviceCode`: one cell per character, as GitHub prints it; read as the whole code.
+fn device_code(code: String) -> impl IntoElement {
+    let mut cells = view()
+        .app_class(tw(
+            "flex flex-row items-center gap-1 font-mono text-lg font-medium",
+        ))
+        .accessible(true)
+        .label(code.clone());
+    for char in code.chars() {
+        cells = cells.child(if char == '-' {
+            text(String::from('–'))
+                .app_class(tw("px-0.5 text-muted-foreground"))
+                .accessible(false)
+                .into_element()
+        } else {
+            view()
+                .app_class(tw("flex h-10 w-8 items-center justify-center rounded-md border border-border bg-background"))
+                .accessible(false)
+                .child(text(char.to_string()))
+                .into_element()
+        });
+    }
+    cells
+}
+
+fn external_link(label: String, url: &'static str) -> impl IntoElement {
+    let opener = link_opener_here();
+    button(
+        ButtonContent::IconLabel {
+            icon: Icon::ExternalLink,
+            label,
+        },
+        ButtonVariant::Link,
+        ButtonSize::Xs,
+        || false,
+        move || opener.open(url),
+    )
 }
 
 fn app_sign_in_settings(panel: HostPanel, account: Option<String>) -> impl IntoElement {
     let opener = link_opener_here();
     let current = signal(SignInState::Idle);
     let attempt = signal(0u64);
+    let copied = signal(false);
     let target = stored(sign_in_target(
         panel.provider.get(),
         panel.definition.public_host,
@@ -577,20 +696,22 @@ fn app_sign_in_settings(panel: HostPanel, account: Option<String>) -> impl IntoE
                 Ok(prompt) => {
                     let _ = current.try_set(SignInState::Waiting(prompt));
                     let result = services.0.finish(id, input, SignInAction::Wait).await;
+                    // A newer attempt, a cancel, or a sign-out owns the state by now.
                     if attempt.try_get() != Some(next) {
                         return;
                     }
-                    let _ = current.try_set(if result.is_ok() {
-                        SignInState::Idle
-                    } else {
-                        SignInState::Failed
-                    });
-                    if result.is_ok() {
-                        panel.page.rescan();
+                    match result {
+                        Ok(()) => {
+                            let _ = current.try_set(SignInState::Idle);
+                            panel.page.rescan();
+                        }
+                        Err(failure) => {
+                            let _ = current.try_set(SignInState::Failed(sign_in_failure(failure)));
+                        }
                     }
                 }
-                Err(()) => {
-                    let _ = current.try_set(SignInState::Failed);
+                Err(failure) => {
+                    let _ = current.try_set(SignInState::Failed(sign_in_failure(failure)));
                 }
             }
         });
@@ -607,55 +728,122 @@ fn app_sign_in_settings(panel: HostPanel, account: Option<String>) -> impl IntoE
             });
         }
     };
+    // `useCopyToClipboard({ timeout: 1500 })`: the device code is printed on screen for the
+    // user to type on GitHub; it is not a credential.
+    let copy = move |code: String| {
+        set_clipboard(code);
+        copied.set(true);
+        set_timeout(std::time::Duration::from_millis(1500), move || {
+            let _ = copied.try_set(false);
+        });
+    };
     let revealed = signal(false);
-    view().app_class(tw("flex flex-col overflow-hidden rounded-xl border border-border bg-card"))
-        .child(region(move || (current.get(), panel.saved.with(|saved| saved.signed_in), revealed.get()), move |(status, signed_in, revealed_value)| {
-            let (subtitle, label) = if signed_in {
-                if panel.saved.with(|saved| saved.tokens.contains_key(panel.definition.public_host)) {
-                    (t("Signed in, but the token saved below is used while it can be read."), t("Sign out"))
-                } else if let Some(account) = &account {
-                    (tr("Signed in as {account}", &[("account", t3_i18n::Value::Text(
-                        if revealed_value { account.clone() } else { t("Hidden account") }
-                    ))]), t("Sign out"))
-                } else {
-                    (t("Signed in"), t("Sign out"))
-                }
-            } else { match status {
-                SignInState::Waiting(_) => (t("Approve the app on GitHub to finish signing in."), t("Cancel")),
-                SignInState::Failed => (t("Could not finish signing in."), t("Try again")),
-                _ => (t("A far higher GitHub API rate limit than a personal token or gh login."), t("Sign in with GitHub")),
-            }};
-            let waiting = matches!(status, SignInState::Waiting(_));
+    let signed_in = move || panel.saved.with(|saved| saved.signed_in);
+    let failed = move || !signed_in() && matches!(current.get(), SignInState::Failed(_));
+    view()
+        .app_class(move || {
+            tw(if failed() {
+                "flex flex-col overflow-hidden rounded-xl border border-destructive/40 bg-card"
+            } else {
+                "flex flex-col overflow-hidden rounded-xl border border-border bg-card"
+            })
+        })
+        .child(region(move || (current.get(), signed_in(), revealed.get()), move |(status, signed_in, revealed_value)| {
+            let token_overrides = panel.saved.with(|saved| saved.tokens.contains_key(panel.definition.public_host));
+            let waiting = !signed_in && matches!(status, SignInState::Waiting(_));
             let starting = matches!(status, SignInState::Starting);
+            let subtitle: AnyElement = if signed_in {
+                match &account {
+                    Some(account) if !token_overrides => {
+                        let shown = if revealed_value { account.clone() } else { t("Hidden account") };
+                        view().app_class(tw("flex min-w-0 flex-row items-center gap-1"))
+                            .child(text(t("Signed in as")).app_class(tw("text-xs text-muted-foreground")))
+                            .child(nsh_base::button()
+                                .accessibility_label(t("Signed-in GitHub account"))
+                                .on_press(move || revealed.update(|shown| *shown = !*shown))
+                                .child(text(shown).app_class(tw("text-xs text-muted-foreground"))))
+                            .into_element()
+                    }
+                    _ => text(if token_overrides {
+                        t("Signed in, but the token saved below is used while it can be read.")
+                    } else {
+                        t("Signed in")
+                    }).app_class(tw("text-xs text-muted-foreground")).into_element(),
+                }
+            } else {
+                text(if waiting {
+                    t("Approve the app on GitHub to finish signing in.")
+                } else {
+                    t("A far higher GitHub API rate limit than a personal token or gh login.")
+                }).app_class(tw("text-xs text-muted-foreground")).into_element()
+            };
+            let action = if signed_in {
+                button(ButtonContent::Label(t("Sign out")), ButtonVariant::Outline, ButtonSize::Xs,
+                    move || panel.disabled(),
+                    move || {
+                        attempt.update(|value| *value += 1);
+                        current.set(SignInState::Idle);
+                        panel.commit(ForgeCredentialEdit::SignOut { host: panel.definition.public_host.into() }, || {});
+                    }).into_element()
+            } else if waiting {
+                button(ButtonContent::Label(t("Cancel")), ButtonVariant::Ghost, ButtonSize::Xs,
+                    || false, cancel).into_element()
+            } else {
+                let failed = matches!(status, SignInState::Failed(_));
+                button(ButtonContent::Label(if failed { t("Try again") } else { t("Sign in with GitHub") }),
+                    ButtonVariant::Default, ButtonSize::Xs,
+                    move || starting || panel.saving.get() || !can_sign_in(),
+                    sign_in).into_element()
+            };
             view().app_class(tw("flex flex-row items-center gap-3 p-3"))
                 .child(view().app_class(tw("flex min-w-0 flex-1 flex-col gap-0.5"))
                     .child(text(t("T3 Code for GitHub")).app_class(tw("text-sm font-medium")))
-                    .child(text(subtitle).app_class(tw("text-xs text-muted-foreground"))))
-                .child(button(ButtonContent::Label(label),
-                    if signed_in { ButtonVariant::Outline } else if waiting { ButtonVariant::Ghost } else { ButtonVariant::Default },
-                    ButtonSize::Xs, move || {
-                        if signed_in {
-                            panel.disabled()
-                        } else {
-                            !waiting && (starting || panel.saving.get() || !can_sign_in())
-                        }
-                    }, move || {
-                        if signed_in {
-                            panel.commit(ForgeCredentialEdit::SignOut { host: panel.definition.public_host.into() }, || {});
-                        } else if waiting { cancel(); } else { sign_in(); }
-                    }))
+                    .child(subtitle))
+                .child(action)
         }))
-        .child(region(move || current.get(), move |status| {
+        .child(region(move || (current.get(), signed_in()), move |(status, signed_in)| {
             match status {
-                SignInState::Waiting(prompt) => {
-                    let code = prompt.user_code.0;
-                    let uri = prompt.verification_uri.0;
+                SignInState::Waiting(prompt) if !signed_in => {
+                    let code = prompt.user_code.0.clone();
+                    let uri = prompt.verification_uri.0.clone();
+                    let expires = expiry_time(&prompt);
                     let opener = opener.clone();
-                    view().app_class(tw("flex flex-col gap-3 border-t border-border bg-muted/40 px-3 py-4 sm:flex-row"))
-                        .child(text(code).app_class(tw("font-mono text-lg font-medium")))
-                        .child(button(ButtonContent::IconLabel { icon: Icon::ExternalLink, label: t("Open GitHub") },
-                            ButtonVariant::Link, ButtonSize::Xs, || false, move || opener.open(uri.clone()))).into_element()
+                    let copy_code = code.clone();
+                    let open_code = code.clone();
+                    view().app_class(tw("flex flex-col gap-4 border-t border-border bg-muted/40 px-3 py-4 sm:flex-row sm:items-center"))
+                        .child(view().app_class(tw("flex flex-row items-center gap-2"))
+                            .child(device_code(code))
+                            .child(region(move || copied.get(), move |copied| {
+                                let copy_code = copy_code.clone();
+                                button(ButtonContent::Icon {
+                                    icon: if copied { Icon::Check } else { Icon::Copy },
+                                    label: t("Copy code"),
+                                }, ButtonVariant::Ghost, ButtonSize::IconXs, || false, move || copy(copy_code.clone()))
+                            })))
+                        .child(view().app_class(tw("flex flex-col gap-2 sm:items-end"))
+                            .child(button(ButtonContent::IconLabel {
+                                icon: Icon::ExternalLink, label: t("Copy code & open GitHub"),
+                            }, ButtonVariant::Default, ButtonSize::Sm, || false, move || {
+                                copy(open_code.clone());
+                                opener.open(uri.clone());
+                            }))
+                            .child(text(tr("Waiting for approval · code expires at {time}",
+                                &[("time", t3_i18n::Value::Text(expires))]))
+                                .app_class(tw("text-xs text-muted-foreground"))))
+                        .into_element()
                 }
+                SignInState::Failed(message) if !signed_in => view()
+                    .role(AccessibilityRole::Alert)
+                    .app_class(tw("border-t border-destructive/20 bg-destructive/5 px-3 py-2"))
+                    .child(text(message).app_class(tw("text-xs text-destructive")))
+                    .into_element(),
+                _ if signed_in => view()
+                    .app_class(tw("flex flex-row flex-wrap items-center gap-x-3 gap-y-1 border-t border-border bg-muted/40 px-3 py-2"))
+                    .child(text(t("Reaches repositories in accounts and organizations that installed the app."))
+                        .app_class(tw("min-w-0 flex-1 text-xs text-muted-foreground")))
+                    .child(external_link(t("Install on an organization"), APP_INSTALL_URL))
+                    .child(external_link(t("Manage on GitHub"), APP_REVOKE_URL))
+                    .into_element(),
                 _ => view().into_element(),
             }
         }))

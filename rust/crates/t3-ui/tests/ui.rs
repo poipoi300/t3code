@@ -122,6 +122,8 @@ mod pr_3;
 mod pr_4;
 #[path = "ui/pr_5.rs"]
 mod pr_5;
+#[path = "ui/pr_6.rs"]
+mod pr_6;
 #[path = "ui/prv_1.rs"]
 mod prv_1;
 #[path = "ui/prv_2.rs"]

@@ -37,11 +37,44 @@ struct SourceControlFixtureProps {
     hold_save: bool,
     /// The environment reads secret references and has a 1Password provider.
     sources: bool,
+    /// Lane 24: Bitbucket and GitCafe hosts, review guides, app sign-in outcomes
+    /// ([`Extra::bits`]).
+    extra: u16,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Extra {
+    /// Discovery also reports Bitbucket (an access token is stored) and GitCafe.
+    forges: bool,
+    /// Review guides are on.
+    guides: bool,
+    /// The app sign-in wait fails with the server's sign-in detail.
+    sign_in_fails: bool,
+    /// The server already holds a GitHub app sign-in.
+    signed_in: bool,
+}
+
+impl Extra {
+    fn bits(self) -> u16 {
+        u16::from(self.forges)
+            | (u16::from(self.guides) << 1)
+            | (u16::from(self.sign_in_fails) << 2)
+            | (u16::from(self.signed_in) << 3)
+    }
+    fn from_bits(bits: u16) -> Self {
+        Self {
+            forges: bits & 1 != 0,
+            guides: bits & 2 != 0,
+            sign_in_fails: bits & 4 != 0,
+            signed_in: bits & 8 != 0,
+        }
+    }
 }
 
 #[component]
 fn SourceControlFixture(props: SourceControlFixtureProps) -> impl IntoElement {
     theme::install(&theme::ThemeChoice::default());
+    let extra = Extra::from_bits(props.extra);
     provide_context(Navigator::new(Route::Settings(SettingsPage::SourceControl)));
     let owner = Owner::current();
     let spawner: Spawner = Rc::new(move |future| {
@@ -68,9 +101,33 @@ fn SourceControlFixture(props: SourceControlFixtureProps) -> impl IntoElement {
         Ok(json!({"status":"not-covered"})),
     );
     server.edit_config(|config| {
+        // One coding agent that writes text; no dedicated writer or review guide model yet.
+        config["providers"] = json!([{
+            "instanceId": "codex", "driver": "codex", "displayName": "Codex",
+            "supportsTextGeneration": true, "enabled": true, "installed": true,
+            "version": null, "status": "ready", "auth": {"status": "unknown"},
+            "checkedAt": "1970-01-01T00:00:00.000Z",
+            "models": [{"slug": "gpt-fixture", "name": "GPT Fixture", "isCustom": false, "capabilities": null}],
+            "slashCommands": [], "skills": [],
+        }]);
+        config["settings"]["textGenerationModelSelection"] =
+            json!({"instanceId": "codex", "model": "gpt-fixture"});
+        config["settings"]["sourceControlWriterModelSelection"] = json!(null);
+        config["settings"]["reviewGuideModelSelection"] = json!(null);
         config["settings"]["sourceControlHosts"]["github"] = json!({
             "tokens": {"github.com":"••••••","code.example.test":"••••••"}
         });
+        if extra.forges {
+            config["settings"]["sourceControlHosts"]["bitbucket"] =
+                json!({"accessToken": "••••••", "email": "me@example.test", "apiToken": ""});
+        }
+        if extra.guides {
+            config["settings"]["reviewGuidesEnabled"] = json!(true);
+        }
+        if extra.signed_in {
+            config["settings"]["sourceControlHosts"]["github"]["signIns"] =
+                json!({"github.com": "••••••"});
+        }
         if props.sources {
             config["secretReferences"] = json!(true);
             config["settings"]["secretProviders"] = json!({
@@ -99,6 +156,19 @@ fn SourceControlFixture(props: SourceControlFixtureProps) -> impl IntoElement {
             "auth":{"status":"unauthenticated","account":empty,"host":empty,"detail":empty}
         }]
     });
+    let mut discovery = discovery;
+    if extra.forges {
+        let providers = discovery["sourceControlProviders"]
+            .as_array_mut()
+            .expect("providers");
+        for (kind, label) in [("bitbucket", "Bitbucket"), ("gitcafe", "GitCafe")] {
+            providers.push(json!({
+                "kind":kind, "label":label, "status":"available",
+                "version":empty, "installHint":"Use a token.", "detail":empty,
+                "auth":{"status":"unauthenticated","account":empty,"host":empty,"detail":empty}
+            }));
+        }
+    }
     for _ in 0..3 {
         server.reply("server.discoverSourceControl", Ok(discovery.clone()));
     }
@@ -118,12 +188,25 @@ fn SourceControlFixture(props: SourceControlFixtureProps) -> impl IntoElement {
     server.reply("sourceControl.signInStart", Ok(json!({
         "userCode":"ABCD-EFGH","verificationUri":"https://github.com/login/device","expiresAt":1800000000000_u64
     })));
-    let pending = server.defer_reply("sourceControl.signInWait");
+    let pending = if extra.sign_in_fails {
+        server.reply(
+            "sourceControl.signInWait",
+            Err(json!({
+                "_tag":"SourceControlSignInError", "provider":"github", "host":"github.com",
+                "reason":"expired", "detail":"The sign-in code expired. Start again.",
+            })),
+        );
+        None
+    } else {
+        Some(server.defer_reply("sourceControl.signInWait"))
+    };
     server.reply("sourceControl.signInCancel", Ok(json!(null)));
 
     let store = ClientStore::default();
+    let platform = server.platform();
+    let host = platform.fake.clone();
     let client = ClientRuntime::new(
-        server.platform().with_environment(&other),
+        platform.with_environment(&other),
         store.clone(),
         OrchestrationV2CreationSource::Web,
         spawner.clone(),
@@ -149,6 +232,17 @@ fn SourceControlFixture(props: SourceControlFixtureProps) -> impl IntoElement {
         .boxed_local(),
     );
     let result = signal("");
+    let observed = signal(String::new());
+    let observer = server.clone();
+    on_key("ctrl+shift+j", move |_| {
+        observed.set(format!(
+            "observed: {}",
+            json!({
+                "updates": observer.calls("server.updateSettings"),
+                "opened": host.opened_urls(),
+            })
+        ));
+    });
     let dropped = server.clone();
     on_key("ctrl+shift+d", move |_| dropped.disconnect_sockets());
     on_key("ctrl+shift+u", move |_| {
@@ -205,7 +299,9 @@ fn SourceControlFixture(props: SourceControlFixtureProps) -> impl IntoElement {
         .flex_1()
         .child(when(move || ready.get(), || text("Fixture paired")))
         .child(text(move || result.get()))
+        .child(text(move || observed.get()))
         .child(untracked(|| {
+            t3_ui::app::provide_client_services(&client);
             shell::screen_for(SettingsPage::SourceControl, &client)
         }));
     t3_ui::ui::toast::toast_provider(page, t3_ui::ui::toast::Position::BottomRight)
@@ -226,6 +322,7 @@ fn start_fixture(window: (f32, f32), read_only: bool, multiple: bool) -> Headles
             missing_cli: false,
             hold_save: false,
             sources: false,
+            extra: Extra::default().bits(),
         },
     )
 }
@@ -299,6 +396,7 @@ fn the_token_field_is_cleared_at_submit_before_the_save_answers() {
             missing_cli: false,
             hold_save: true,
             sources: false,
+            extra: Extra::default().bits(),
         },
     );
     expand_github(&mut app);
@@ -336,6 +434,7 @@ fn a_lost_token_save_says_it_may_not_have_applied() {
             missing_cli: false,
             hold_save: true,
             sources: false,
+            extra: Extra::default().bits(),
         },
     );
     expand_github(&mut app);
@@ -463,6 +562,7 @@ fn missing_cli_still_allows_tokens_but_hides_cli_accounts() {
             missing_cli: true,
             hold_save: false,
             sources: false,
+            extra: Extra::default().bits(),
         },
     );
     expand_github(&mut app);
@@ -482,6 +582,7 @@ fn start_with_sources() -> Headless {
             missing_cli: false,
             hold_save: false,
             sources: true,
+            extra: Extra::default().bits(),
         },
     );
     expand_github(&mut app);
@@ -543,5 +644,395 @@ fn switching_the_token_source_drops_the_typed_secret() {
     assert!(
         !app.screen().enabled("role:button[Save]").expect("save"),
         "nothing to save"
+    );
+}
+
+// ---- Lane 24: host forms, sign-in, model rows --------------------------------------------
+
+fn start_extra(window: (f32, f32), extra: Extra, sources: bool, hold_save: bool) -> Headless {
+    start_configured_fixture(
+        window,
+        SourceControlFixtureProps {
+            read_only: false,
+            multiple: false,
+            missing_cli: false,
+            hold_save,
+            sources,
+            extra: extra.bits(),
+        },
+    )
+}
+
+fn forges() -> Extra {
+    Extra {
+        forges: true,
+        ..Extra::default()
+    }
+}
+
+fn observed(app: &mut Headless) -> serde_json::Value {
+    app.settle();
+    app.press_key("ctrl+shift+j").expect("read the fixture");
+    let line = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|text| text.starts_with("observed: "))
+        .map(str::to_owned)
+        .expect("observed line");
+    serde_json::from_str(line.trim_start_matches("observed: ")).expect("observed json")
+}
+
+fn host_patches(app: &mut Headless, host: &str) -> Vec<serde_json::Value> {
+    observed(app)["updates"]
+        .as_array()
+        .expect("updates")
+        .iter()
+        .map(|call| call["patch"]["sourceControlHosts"][host].clone())
+        .collect()
+}
+
+fn expand(app: &mut Headless, label: &str) {
+    let toggle = format!("role:button[Toggle {label} details]");
+    app.wait_for(&toggle).expect("the discovered host");
+    app.press(&toggle).expect("expand the host");
+}
+
+/// SourceControlHostSettings: Bitbucket's form in the schema's order and wording; the email
+/// is saved on Return and only it is sent.
+#[test]
+fn a_bitbucket_email_is_saved_alone_on_return() {
+    let mut app = start_extra(DESKTOP, forges(), false, false);
+    expand(&mut app, "Bitbucket");
+    app.wait_for("label:Atlassian account email")
+        .expect("the email field");
+    for line in [
+        "Access token",
+        "Scoped to one repository, project, or workspace. Create it in that item's Bitbucket settings.",
+        "With an API token instead of an access token.",
+        "API token",
+        "Reaches every repository your Atlassian account can. Give it read and write access to repositories and pull requests, and read:user:bitbucket.",
+    ] {
+        assert!(app.screen().shows(line), "{line}");
+    }
+    assert_eq!(
+        app.screen()
+            .input_text("label:Atlassian account email")
+            .expect("one field"),
+        Some("me@example.test")
+    );
+    let field = "label:Atlassian account email";
+    app.clear(field).expect("clear the email");
+    app.type_text(field, " you@example.com ")
+        .expect("type an email");
+    app.press_key("enter").expect("commit the email");
+    assert_eq!(
+        host_patches(&mut app, "bitbucket"),
+        [json!({"email": "you@example.com"})]
+    );
+}
+
+/// A secret field is masked, holds only the replacement, and is sent once even when Return is
+/// pressed again while the save is pending.
+#[test]
+fn a_bitbucket_api_token_is_masked_and_sent_once() {
+    use nsh_core::MountItem;
+    let mut app = start_extra(DESKTOP, forges(), false, true);
+    let secure = Arc::new(Mutex::new(BTreeMap::new()));
+    let observed_inputs = secure.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::Input { id, config } = item {
+                observed_inputs
+                    .lock()
+                    .expect("input configs")
+                    .insert(*id, config.secure);
+            }
+        }
+    });
+    expand(&mut app, "Bitbucket");
+    app.wait_for("label:API token")
+        .expect("the API token field");
+    let id = app.screen().id("label:API token").expect("token input");
+    assert_eq!(secure.lock().expect("input configs").get(&id), Some(&true));
+    // Stored: the access token says so and never shows a value.
+    assert_eq!(
+        app.screen()
+            .input_text("label:Access token")
+            .expect("one field"),
+        Some("")
+    );
+    app.type_text("label:API token", FIXTURE_TOKEN)
+        .expect("type a token");
+    app.press_keys(&["enter", "enter"]).expect("commit twice");
+    assert!(!app.screen().texts().contains(&FIXTURE_TOKEN));
+    assert_eq!(
+        app.screen()
+            .input_text("label:API token")
+            .expect("one field"),
+        Some("")
+    );
+    assert_eq!(
+        host_patches(&mut app, "bitbucket"),
+        [json!({"apiToken": FIXTURE_TOKEN})]
+    );
+}
+
+/// GitCafe's token through the shared SecretSourceInput: an invalid reference shows the
+/// definition's message and is not sent; a valid one is sent as a reference.
+#[test]
+fn a_gitcafe_token_reference_is_checked_and_sent_as_a_reference() {
+    let mut app = start_extra(DESKTOP, forges(), true, false);
+    expand(&mut app, "GitCafe");
+    app.wait_for("role:combobox[Token source]")
+        .expect("the token's source select");
+    assert!(app.screen().shows(
+        "A git.cafe token, used before CAFE_TOKEN and the cafe login, so GitCafe works without the CLI signed in."
+    ));
+    app.press("role:combobox[Token source]")
+        .expect("open sources");
+    app.press("role:option[Personal vault]").expect("vault");
+    app.type_text("label:Token reference", "op://Private/GitCafe")
+        .expect("an incomplete reference");
+    app.press_key("enter").expect("try to commit");
+    app.wait_for("Use a 1Password reference like op://vault/item/field.")
+        .expect("the definition's message");
+    app.type_text("label:Token reference", "/token")
+        .expect("complete the reference");
+    app.press_key("enter").expect("commit the reference");
+    assert_eq!(
+        host_patches(&mut app, "gitcafe"),
+        [json!({"token": {"provider": "vault", "reference": "op://Private/GitCafe/token"}})]
+    );
+}
+
+/// "Clear {label}" clears one stored field; "Remove" clears every saved field.
+#[test]
+fn a_bitbucket_field_is_cleared_and_the_form_removed() {
+    let mut app = start_extra(PHONE, forges(), false, false);
+    expand(&mut app, "Bitbucket");
+    app.wait_for("role:button[Clear Access token]")
+        .expect("a stored access token can be cleared");
+    assert!(
+        !app.screen()
+            .matches("role:button[Clear API token]")
+            .expect("selector"),
+        "nothing stored there"
+    );
+    assert!(
+        app.screen()
+            .matches("role:button[Clear Access token]")
+            .expect("selector")
+    );
+    app.press("role:button[Clear Access token]").expect("clear");
+    app.settle();
+    app.press("role:button[Remove]").expect("remove");
+    assert_eq!(
+        host_patches(&mut app, "bitbucket"),
+        [
+            json!({"accessToken": ""}),
+            json!({"accessToken": "", "email": "", "apiToken": ""})
+        ]
+    );
+}
+
+/// Without `settings:write`, the host form's fields and buttons are inert.
+#[test]
+fn a_read_only_host_form_sends_nothing() {
+    let mut app = start_configured_fixture(
+        DESKTOP,
+        SourceControlFixtureProps {
+            read_only: true,
+            multiple: false,
+            missing_cli: false,
+            hold_save: false,
+            sources: false,
+            extra: forges().bits(),
+        },
+    );
+    expand(&mut app, "Bitbucket");
+    app.wait_for("label:API token").expect("the form");
+    for control in [
+        "label:API token",
+        "label:Atlassian account email",
+        "role:button[Clear Access token]",
+        "role:button[Remove]",
+    ] {
+        assert!(
+            !app.screen().enabled(control).expect("mounted"),
+            "{control} is enabled"
+        );
+        let _ = app.press(control);
+    }
+    let _ = app.type_text("label:API token", FIXTURE_TOKEN);
+    let _ = app.press_key("enter");
+    assert_eq!(observed(&mut app)["updates"], json!([]));
+}
+
+/// SourceControlAppSignInSettings: the device code with its copy button, "Copy code & open
+/// GitHub" (copies and opens the server's address), and when the code expires.
+#[test]
+fn the_device_code_is_copied_and_github_opened() {
+    let mut app = start(DESKTOP);
+    app.press("role:button[Sign in with GitHub]")
+        .expect("start sign-in");
+    app.wait_for("label:ABCD-EFGH").expect("the device code");
+    assert!(
+        app.screen()
+            .shows("Approve the app on GitHub to finish signing in.")
+    );
+    assert!(
+        app.screen().texts().iter().any(|text| text
+            .starts_with("Waiting for approval · code expires at ")
+            && text.len() > "Waiting for approval · code expires at ".len()),
+        "the expiry time"
+    );
+    app.press("role:button[Copy code]").expect("copy");
+    assert_eq!(app.screen().clipboard(), Some("ABCD-EFGH"));
+    app.set_clipboard(None);
+    app.press("role:button[Copy code & open GitHub]")
+        .expect("copy and open");
+    assert_eq!(app.screen().clipboard(), Some("ABCD-EFGH"));
+    assert_eq!(
+        observed(&mut app)["opened"],
+        json!(["https://github.com/login/device"])
+    );
+}
+
+/// A failed sign-in shows the server's sign-in detail and offers to try again.
+#[test]
+fn a_failed_sign_in_shows_the_servers_detail() {
+    let mut app = start_extra(
+        DESKTOP,
+        Extra {
+            sign_in_fails: true,
+            ..Extra::default()
+        },
+        false,
+        false,
+    );
+    expand_github(&mut app);
+    app.press("role:button[Sign in with GitHub]")
+        .expect("start sign-in");
+    app.wait_for("The sign-in code expired. Start again.")
+        .expect("the server's detail");
+    assert!(
+        app.screen()
+            .enabled("role:button[Try again]")
+            .expect("retry")
+    );
+}
+
+/// Signed in with the app: the install and management links open GitHub's fixed pages.
+#[test]
+fn a_signed_in_app_links_to_its_installation_and_management() {
+    let mut app = start_extra(
+        DESKTOP,
+        Extra {
+            signed_in: true,
+            ..Extra::default()
+        },
+        false,
+        false,
+    );
+    expand_github(&mut app);
+    app.wait_for("Reaches repositories in accounts and organizations that installed the app.")
+        .expect("the signed-in footer");
+    app.press("role:button[Install on an organization]")
+        .expect("install");
+    app.press("role:button[Manage on GitHub]").expect("manage");
+    assert_eq!(
+        observed(&mut app)["opened"],
+        json!([
+            "https://github.com/apps/t3-code-for-github/installations/new",
+            "https://github.com/settings/apps/authorizations"
+        ])
+    );
+}
+
+fn writes_of(app: &mut Headless, key: &str) -> Vec<serde_json::Value> {
+    observed(app)["updates"]
+        .as_array()
+        .expect("updates")
+        .iter()
+        .filter_map(|call| call["patch"].get(key).cloned())
+        .collect()
+}
+
+/// The writer model row under Advanced: on seeds it from the text generation model; off
+/// clears it.
+#[test]
+fn the_writer_model_switch_seeds_a_dedicated_model() {
+    let mut app = start(DESKTOP);
+    app.scroll("id:settings-page-content", px(1600.0))
+        .expect("reach writing settings");
+    if !app
+        .screen()
+        .matches("role:switch[Use a separate source control writer model]")
+        .expect("selector")
+    {
+        app.press("role:button[/Advanced/]")
+            .expect("show advanced settings");
+    }
+    app.wait_for("role:switch[Use a separate source control writer model]")
+        .expect("the writer model row");
+    assert!(app.screen().shows(
+        "Model for commit messages, pull request text, and branch or bookmark names. When disabled, use the text generation model configured for this environment."
+    ));
+    app.press("role:switch[Use a separate source control writer model]")
+        .expect("turn on");
+    let writes = writes_of(&mut app, "sourceControlWriterModelSelection");
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert!(writes[0]["instanceId"].is_string(), "{writes:?}");
+}
+
+/// Review guides on: the guide model row, TS wording, and the switch's write.
+#[test]
+fn the_review_guide_model_switch_writes_a_coding_agent() {
+    let mut app = start_extra(
+        DESKTOP,
+        Extra {
+            guides: true,
+            ..Extra::default()
+        },
+        false,
+        false,
+    );
+    app.scroll("id:settings-page-content", px(1600.0))
+        .expect("reach writing settings");
+    app.wait_for("role:switch[Use a separate review guide model]")
+        .expect("the review guide model row");
+    for line in [
+        "Add a Guide tab to pull requests. An agent explains the changes and points out decisions that need review.",
+        "Must be a coding agent: it reads the pull request over many steps. Off uses the writer model, or Codex or Claude if that model is a text generator.",
+        "Your preferences for review guides: what to show first, dwell on, or skip. The guide's format and coverage stay the same.",
+    ] {
+        assert!(app.screen().shows(line), "{line}");
+    }
+    app.press("role:switch[Use a separate review guide model]")
+        .expect("turn on");
+    let writes = writes_of(&mut app, "reviewGuideModelSelection");
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert!(writes[0]["instanceId"].is_string(), "{writes:?}");
+}
+
+/// One save at a time: Return twice, then leaving the field, while the save is pending sends
+/// the email once.
+#[test]
+fn a_bitbucket_email_is_sent_once_while_its_save_is_pending() {
+    let mut app = start_extra(DESKTOP, forges(), false, true);
+    expand(&mut app, "Bitbucket");
+    let field = "label:Atlassian account email";
+    app.wait_for(field).expect("the email field");
+    app.clear(field).expect("clear the email");
+    app.type_text(field, "you@example.com")
+        .expect("type an email");
+    app.press_keys(&["enter", "enter"]).expect("commit twice");
+    // Leaving the field commits too; the pending save refuses it.
+    app.type_text("label:API token", "")
+        .expect("move focus away");
+    assert_eq!(
+        host_patches(&mut app, "bitbucket"),
+        [json!({"email": "you@example.com"})]
     );
 }

@@ -46,7 +46,19 @@ struct Reads {
     read_merge_method: MergeMethodRead,
     save_merge_method: MergeMethodSave,
     legacy_default_merge_method: LegacyDefaultMergeFn,
+    breakdown: super::breakdown::BreakdownRead,
+    app_access: AppAccessRead,
 }
+
+/// `SourceControlAppAccessNotice`'s read: the owner to offer the app's installation to.
+type AppAccessRead = Rc<
+    dyn Fn(
+        EnvironmentId,
+        String,
+        Option<String>,
+        String,
+    ) -> LocalBoxFuture<'static, Option<String>>,
+>;
 
 pub fn registration<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) -> PanelRegistration {
     let detail_client = client.clone();
@@ -55,7 +67,33 @@ pub fn registration<P: Platform + Clone + 'static>(client: &ClientRuntime<P>) ->
     let read_client = client.clone();
     let save_client = client.clone();
     let legacy_client = client.clone();
+    let breakdown_client = client.clone();
+    let access_client = client.clone();
     let reads = Reads {
+        breakdown: Rc::new(move |env, reference| {
+            let client = breakdown_client.clone();
+            async move {
+                client
+                    .pull_request_change_breakdown(&env, reference)
+                    .await
+                    .map_err(|_| ())
+            }
+            .boxed_local()
+        }),
+        app_access: Rc::new(move |env, provider, host, repository| {
+            let client = access_client.clone();
+            async move {
+                client
+                    .source_control_app_access_owner(
+                        &env,
+                        Some(&provider),
+                        host.as_deref(),
+                        &repository,
+                    )
+                    .await
+            }
+            .boxed_local()
+        }),
         media: super::markdown::Media::new(client),
         review: Rc::new(move |env, reference| {
             review_client.pull_request_review_session(env, reference)
@@ -216,6 +254,7 @@ fn load(
     let conversation = super::review::Conversation::new(session.clone());
     let links_env = env.clone();
     let links_ref = reference.clone();
+    let breakdown_ref = reference.clone();
     let runtime = crate::runtime::rt();
     let config = runtime.store.environment_config(env.clone());
     let shell = runtime.store.shell(env.clone());
@@ -374,6 +413,15 @@ fn load(
                                 remembered_touched,
                                 save_merge_method: reads.save_merge_method.clone(),
                                 on_select_layer: on_select_layer.clone(),
+                                breakdown: super::breakdown::BreakdownState::new(
+                                    reads.breakdown.clone(),
+                                    review_env.clone(),
+                                    breakdown_ref.clone(),
+                                    true,
+                                ),
+                                app_access: reads.app_access.clone(),
+                                environment: review_env.clone(),
+                                reference: breakdown_ref.clone(),
                             },
                         )
                     }
@@ -439,6 +487,10 @@ struct PanelOptions {
     remembered_touched: Signal<bool>,
     save_merge_method: MergeMethodSave,
     on_select_layer: Rc<dyn Fn(u64)>,
+    breakdown: super::breakdown::BreakdownState,
+    app_access: AppAccessRead,
+    environment: EnvironmentId,
+    reference: PullRequestRef,
 }
 fn detail_tabs(
     pr_detail: Signal<Option<Rc<PullRequestDetail>>>,
@@ -495,7 +547,13 @@ fn detail_tabs(
             options.revision,
             owner,
         );
-        header(&pr, base_branch)
+        let stat = super::breakdown::change_breakdown_stat(
+            options.breakdown,
+            pr.additions,
+            pr.deletions,
+            "shrink-0 font-mono text-xs",
+        );
+        header(&pr, base_branch, stat)
     });
     let controls_session = session.clone();
     let controls_host = host_label.clone();
@@ -521,9 +579,16 @@ fn detail_tabs(
         })
     });
     let composer = super::review::panel_composer(session.clone(), conversation, &initial_pr);
+    let notice = app_access_notice(
+        options.app_access.clone(),
+        options.environment.clone(),
+        initial_pr.provider.0.clone(),
+        &options.reference,
+    );
     view()
         .app_class(tw("flex min-w-0 flex-col gap-2"))
         .child(header_view)
+        .child(notice)
         .child(controls)
         .child(tabs)
         .child(dynamic(move || {
@@ -578,7 +643,7 @@ fn detail_tabs(
         .into_element()
 }
 
-fn header(pr: &PullRequestDetail, base_branch: AnyElement) -> AnyElement {
+fn header(pr: &PullRequestDetail, base_branch: AnyElement, stat: Option<AnyElement>) -> AnyElement {
     let state = match pr.state {
         PullRequestState::Merged => "Merged",
         PullRequestState::Closed => "Closed",
@@ -651,7 +716,7 @@ fn header(pr: &PullRequestDetail, base_branch: AnyElement) -> AnyElement {
                         .child(text(t("→")))
                         .child(base_branch),
                 )
-                .child(text(format!("+{} −{}", pr.additions, pr.deletions)))
+                .child(stat)
                 .child(text(tr(
                     if pr.changed_files == 1 {
                         "{count} file"
@@ -694,4 +759,62 @@ fn description(pr: &PullRequestDetail, markdown: &super::markdown::PrMarkdown) -
         .child(text(t("Description")).app_class(tw("text-sm font-semibold")))
         .child(markdown.render(&body))
         .into_element()
+}
+
+/// `SourceControlAppAccessNotice`: says when the server's GitHub app sign-in cannot reach this
+/// repository, so requests here fall back to the user's own login. Nothing otherwise.
+fn app_access_notice(
+    read: AppAccessRead,
+    environment: EnvironmentId,
+    provider: String,
+    reference: &PullRequestRef,
+) -> AnyElement {
+    let owner = signal(None::<String>);
+    let request = read(
+        environment,
+        provider,
+        reference.host.clone().flatten().map(|host| host.0),
+        reference.repository.0.clone(),
+    );
+    watch(async move {
+        if let Some(found) = request.await {
+            let _ = owner.try_set(Some(found));
+        }
+    });
+    let opener = crate::runtime::services::links::link_opener_here();
+    dynamic(move || {
+        let owner = owner.get()?;
+        let opener = opener.clone();
+        Some(
+            view()
+                .app_class(tw(
+                    "flex flex-row items-center gap-2.5 border-b border-border/60 bg-muted/40 px-4 py-2",
+                ))
+                .child(
+                    text(tr(
+                        "{app} isn't installed on {owner}, so requests here use your own GitHub login and its lower rate limit.",
+                        &[
+                            ("app", t("T3 Code for GitHub").into()),
+                            ("owner", owner.clone().into()),
+                        ],
+                    ))
+                    .app_class(tw("min-w-0 flex-1 text-xs text-muted-foreground")),
+                )
+                .child(crate::ui::button::button(
+                    crate::ui::button::ButtonContent::IconLabel {
+                        icon: crate::ui::icon::Icon::ExternalLink,
+                        label: tr("Install on {owner}", &[("owner", owner.into())]),
+                    },
+                    crate::ui::button::ButtonVariant::Link,
+                    crate::ui::button::ButtonSize::Xs,
+                    || false,
+                    move || {
+                        opener.open(
+                            t3_client::services::settings::service::source_control::APP_INSTALL_URL,
+                        )
+                    },
+                )),
+        )
+    })
+    .into_element()
 }

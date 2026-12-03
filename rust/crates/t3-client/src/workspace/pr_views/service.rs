@@ -443,6 +443,72 @@ impl<P: Platform + Clone + 'static> crate::composition::ClientRuntime<P> {
             .command::<WsPullRequestsLinkedThreadsRpc>(reference)
             .await
     }
+
+    /// `pullRequests.changeBreakdown`: the diff split into code, tests, mocks, generated
+    /// files and docs (`PullRequestChangeBreakdownStat`). `None` when the host cannot split it.
+    pub async fn pull_request_change_breakdown(
+        &self,
+        env: &EnvironmentId,
+        reference: PullRequestRef,
+    ) -> Result<PullRequestChangeBreakdown, RpcCallError> {
+        use crate::rpc::RpcEndpoint;
+        self.pr_session(env)?
+            .command::<t3_contracts::rpc::WsPullRequestsChangeBreakdownRpc>(reference)
+            .await
+    }
+
+    /// `SourceControlAppAccessNotice`: the owner to offer the app's installation to when the
+    /// server's GitHub app sign-in cannot reach `repository` there. Asks only a server signed in
+    /// with the app on that host, as the web does; `None` otherwise or on any failure.
+    pub async fn source_control_app_access_owner(
+        &self,
+        env: &EnvironmentId,
+        provider: Option<&str>,
+        host: Option<&str>,
+        repository: &str,
+    ) -> Option<String> {
+        use crate::services::settings::service::source_control::{
+            APP_SIGN_IN_HOSTS, app_signed_in,
+        };
+        use t3_contracts::source_control::{
+            SourceControlAppAccessInput, SourceControlAppAccessStatus,
+        };
+        let provider = provider?;
+        if provider != "github" {
+            return None;
+        }
+        let host = host.unwrap_or("github.com").to_lowercase();
+        if !APP_SIGN_IN_HOSTS.contains(&host.as_str()) {
+            return None;
+        }
+        let config = self
+            .store()
+            .snapshot()
+            .environments
+            .get(env)
+            .and_then(|state| state.config.clone())?;
+        if !app_signed_in(&config.settings, provider, &host) {
+            return None;
+        }
+        let input = SourceControlAppAccessInput {
+            provider: t3_contracts::source_control::SourceControlProviderKind(provider.into()),
+            host: t3_contracts::base_schemas::TrimmedNonEmptyString(host),
+            repository: t3_contracts::base_schemas::TrimmedNonEmptyString(repository.into()),
+        };
+        let session = self.pr_session(env).ok()?;
+        let access = crate::workspace::project_ops::source_control::SourceControl::default()
+            .app_access(env, &session, input)
+            .await
+            .ok()?;
+        (access.status == SourceControlAppAccessStatus::NotCovered).then(|| {
+            repository
+                .split('/')
+                .next()
+                .filter(|owner| !owner.is_empty())
+                .unwrap_or(repository)
+                .to_owned()
+        })
+    }
 }
 
 /// Parameters for `PullRequestReviewSession::run_action_with`, supporting stack and branch updates.
