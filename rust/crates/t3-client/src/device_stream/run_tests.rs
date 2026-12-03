@@ -556,16 +556,15 @@ fn inputs_queued_before_the_socket_opens_are_discarded() {
 #[test]
 fn the_input_queue_is_bounded_and_keeps_room_to_release() {
     let (sender, _receiver) = input_channel();
-    let mut accepted = 0;
-    while sender.send(touch(TouchPhase::Move, 0.5, 0.5)) {
-        accepted += 1;
-    }
+    // Offer far more than fits, so an unbounded queue fails the count instead of looping.
+    let accepted = (0..10_000)
+        .filter(|_| sender.send(touch(TouchPhase::Move, 0.5, 0.5)))
+        .count();
     assert_eq!(accepted, 256 - 32);
     // A drag that filled the queue can still let go.
-    let mut releases = 0;
-    while sender.send(touch(TouchPhase::End, 0.5, 0.5)) {
-        releases += 1;
-    }
+    let releases = (0..10_000)
+        .filter(|_| sender.send(touch(TouchPhase::End, 0.5, 0.5)))
+        .count();
     assert_eq!(releases, 32);
     assert!(!sender.send(DeviceInput::Key {
         key: "a".into(),

@@ -160,3 +160,69 @@ fn png_chunks_must_start_with_a_legal_header_and_end_with_iend() {
     assert!(overlapping.len() < 8 + 25 + PNG_IEND.len());
     assert_eq!(validate_image(overlapping), Err(FrameError::Truncated));
 }
+
+/// The CPU time this thread has run, from the scheduler: unlike the wall clock, other work on a
+/// busy machine does not move it.
+#[cfg(target_os = "linux")]
+fn thread_cpu_ns() -> u64 {
+    std::fs::read_to_string("/proc/thread-self/schedstat")
+        .expect("schedstat")
+        .split_whitespace()
+        .next()
+        .and_then(|ns| ns.parse().ok())
+        .expect("run time")
+}
+
+/// A JPEG of `len` bytes that is all empty APP0 segments before its frame header: the most
+/// segments a frame of that size can make the validator walk.
+fn segment_bomb(len: usize) -> Vec<u8> {
+    const HEADER: [u8; 13] = [
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x10, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00,
+    ];
+    let mut bytes = vec![0xFF, 0xD8];
+    while bytes.len() + 4 + HEADER.len() + 2 <= len {
+        bytes.extend([0xFF, 0xE0, 0x00, 0x02]);
+    }
+    bytes.extend(HEADER);
+    bytes.extend([0xFF, 0xD9]);
+    bytes
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn validation_cost_grows_linearly_with_the_frame() {
+    // Every measurement validates 4 MiB in all, so the scheduler's accounting tick is noise. A
+    // run past `budget` stops early: a super-linear scan fails at once instead of running on.
+    const TOTAL: usize = 4 * 1024 * 1024;
+    let cost = |len: usize, budget: u64| {
+        let frame = segment_bomb(len);
+        (0..3)
+            .map(|_| {
+                let start = thread_cpu_ns();
+                for _ in 0..TOTAL.div_ceil(len) {
+                    assert!(validate_image(frame.clone()).is_ok());
+                    if thread_cpu_ns() - start > budget {
+                        break;
+                    }
+                }
+                thread_cpu_ns() - start
+            })
+            .min()
+            .expect("three runs")
+            .max(1)
+    };
+    // Frames sixteen times larger cost the same per byte. A scan that rescans what it passed
+    // costs sixteen times as much per byte; the small pair comes first so it fails in seconds.
+    let small = cost(4 * 1024, u64::MAX);
+    let medium = cost(64 * 1024, small * 3);
+    assert!(
+        medium <= small * 3,
+        "4 MiB in 64 KiB frames took {medium} ns of CPU, in 4 KiB frames {small} ns"
+    );
+    // Up to the largest frame the hub may send.
+    let large = cost(MAX_FRAME_BYTES, medium * 4 * 3);
+    assert!(
+        large <= medium * 4 * 3,
+        "16 MiB took {large} ns of CPU, 4 MiB in 64 KiB frames {medium} ns"
+    );
+}

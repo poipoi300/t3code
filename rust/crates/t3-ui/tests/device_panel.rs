@@ -890,7 +890,11 @@ fn an_operator_changes_the_device_through_its_tools() {
     app.press("role:menuitem[Tokyo]").expect("preset");
     // The permission goes to the foreground app when no app id is typed.
     press_when_enabled(&mut app, "role:button[Grant]");
-    // The overlay draws the hub's accessibility frames over the mirror.
+    // The overlay draws the hub's accessibility frames over the mirror, once it is on.
+    assert!(
+        !app.screen().shows("Sign in"),
+        "the overlay drew before it was on"
+    );
     press_when_enabled(&mut app, "role:switch[Overlay element frames]");
     app.wait_for("Sign in").expect("overlay label");
     // A paste chord sends the clipboard's text to the emulator.

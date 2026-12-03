@@ -389,3 +389,27 @@ fn a_hostile_tree_is_capped_in_elements_and_label_length() {
             .all(|e| e.label.chars().count() == MAX_AX_LABEL_CHARS)
     );
 }
+
+#[test]
+fn a_hostile_ios_tree_is_capped_in_elements() {
+    let platform = HubPlatform::default();
+    let children: Vec<_> = (0..2_000)
+        .map(|index| {
+            json!({"AXUniqueId": format!("e{index}"), "AXLabel": "z".repeat(600),
+            "frame": {"x": 1, "y": 1, "width": 2, "height": 2}})
+        })
+        .collect();
+    let payload = json!([{ "frame": {"x": 0, "y": 0, "width": 400, "height": 800},
+        "children": children }]);
+    platform
+        .hub
+        .push_still(HubReply::Body(payload.to_string().into_bytes()));
+    let tree = ax(&platform, &ios_target());
+    assert_eq!(tree.elements.len(), AX_ELEMENT_LIMIT);
+    assert_eq!(tree.elements.last().map(|e| e.id.as_str()), Some("e499"));
+    assert!(
+        tree.elements
+            .iter()
+            .all(|e| e.label.chars().count() == MAX_AX_LABEL_CHARS)
+    );
+}
