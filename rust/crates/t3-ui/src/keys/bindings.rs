@@ -441,7 +441,7 @@ impl Keybindings {
 }
 
 /// The platform service knows the browser host's keyboard convention as well as native hosts'.
-fn shortcut_platform() -> &'static str {
+pub(crate) fn shortcut_platform() -> &'static str {
     if apple_keys() { "MacIntel" } else { "Linux" }
 }
 

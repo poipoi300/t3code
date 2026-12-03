@@ -22,6 +22,7 @@ mod helper_tests;
 #[cfg(test)]
 mod hostile;
 mod image;
+pub(crate) use image::raster_info;
 mod isolate;
 mod media;
 mod notebook;

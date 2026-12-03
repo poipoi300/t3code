@@ -1,16 +1,29 @@
+use std::rc::Rc;
+
 use nsh_core::prelude::*;
 use serde_json::{Value, json};
 use t3_client::{
     composition::ClientRuntime,
     platform::Platform,
-    thread_views::embedded_content::{
-        HTML_RENDER_COLUMN_WIDTH, HtmlRenderReference, LoadedHtmlRender, html_render_frame_height,
-        read_html_render_content_height,
+    thread_views::{
+        embedded_content::{
+            HTML_RENDER_COLUMN_WIDTH, HtmlRenderReference, LoadedHtmlRender,
+            read_html_render_content_height,
+        },
+        html_render_controls::{
+            HTML_RENDER_MAX_ZOOM, HTML_RENDER_MIN_ZOOM, HtmlRenderImageRequest, HtmlRenderKeyDown,
+            HtmlRenderShortcuts, html_render_zoom_label, html_render_zoom_message,
+            read_html_render_image_request, read_html_render_key_down, step_html_render_zoom,
+            zoomed_html_render_frame_height,
+        },
     },
+    types::EnvironmentId,
 };
+use t3_contracts::keybindings::ResolvedKeybindingRule;
 
 use crate::{
-    i18n::Text,
+    i18n::{Text, t},
+    keys::bindings::{Keybindings, shortcut_platform},
     runtime::tasks::{TaskOwner, watch},
     theme::tw,
     ui::{
@@ -26,8 +39,8 @@ use crate::{
 
 use super::super::HtmlRenderRow;
 use super::{
-    GuestChannelKind, GuestEvent, GuestSession, appearance, ask, guest_view, theme_variables,
-    unavailable, using_frame,
+    GuestChannelKind, GuestEvent, GuestGeneration, GuestSession, appearance, ask, guest_view,
+    image::page_image_dialog, theme_variables, unavailable, using_frame,
 };
 
 type LinkCheck = std::rc::Rc<dyn Fn(&str) -> Option<String>>;
@@ -63,6 +76,85 @@ impl PageLinks {
                 Box::pin(async { true })
             }),
         }
+    }
+}
+
+/// What the frame of a page in a thread can do besides showing it: TS `HtmlRenderDocument` replays
+/// the reader's app shortcuts and opens the page's images, and `HtmlRenderDialog` zooms. A shared
+/// guest page (`GuestHtmlRender`) has none of these.
+#[derive(Clone, Default)]
+pub(crate) struct PageControls {
+    zoom: Option<Signal<f64>>,
+    shortcuts: Option<ShortcutReplay>,
+    images: bool,
+}
+
+impl PageControls {
+    fn thread<P: Platform + Clone + 'static>(
+        client: &ClientRuntime<P>,
+        environment: &EnvironmentId,
+    ) -> Self {
+        Self {
+            zoom: None,
+            shortcuts: ShortcutReplay::of(client, environment.clone()),
+            images: true,
+        }
+    }
+}
+
+type EnvironmentBindings = Rc<dyn Fn() -> Vec<ResolvedKeybindingRule>>;
+
+/// The app's shortcuts a page may replay (TS: the frame re-dispatches the reader's key; here the
+/// key resolves to one command the policy allows, which runs as a palette action does).
+#[derive(Clone)]
+pub(super) struct ShortcutReplay {
+    keys: Keybindings,
+    environment: EnvironmentBindings,
+}
+
+impl ShortcutReplay {
+    fn of<P: Platform + Clone + 'static>(
+        client: &ClientRuntime<P>,
+        environment: EnvironmentId,
+    ) -> Option<Self> {
+        let keys = use_context::<Keybindings>()?;
+        let store = client.store().clone();
+        Some(Self::new(
+            keys,
+            Rc::new(move || {
+                store
+                    .snapshot()
+                    .environments
+                    .get(&environment)
+                    .and_then(|state| state.config.as_ref())
+                    .map(|config| config.keybindings.0.clone())
+                    .unwrap_or_default()
+            }),
+        ))
+    }
+
+    pub(super) fn new(keys: Keybindings, environment: EnvironmentBindings) -> Self {
+        Self { keys, environment }
+    }
+
+    /// The page's list: tracked, so a change of the app's bindings tells the page again.
+    fn policy(&self) -> HtmlRenderShortcuts {
+        let environment = (self.environment)();
+        self.keys
+            .rules
+            .with(|rules| HtmlRenderShortcuts::new(rules, &environment, shortcut_platform()))
+    }
+
+    /// Runs the command the reader's key names, if the page may run one.
+    fn replay(&self, key: &HtmlRenderKeyDown) -> bool {
+        let command = untracked(|| {
+            let policy = self.policy();
+            let context = self.keys.context.read();
+            self.keys
+                .rules
+                .with(|rules| policy.command(key, rules, shortcut_platform(), &context))
+        });
+        command.is_some_and(|command| self.keys.dispatch_command(&command))
     }
 }
 
@@ -114,7 +206,12 @@ pub(crate) fn html_render<P: Platform + Clone + 'static>(
             let Ok(load) = load else {
                 return unavailable(page.title.clone()).into_element();
             };
-            let inline = html_document(&load.src, page.clone(), PageLinks::of(&client));
+            let inline = html_document_with(
+                &load.src,
+                page.clone(),
+                PageLinks::of(&client),
+                PageControls::thread(&client, &environment),
+            );
             let stretch = controller.map(|controller| {
                 let (assets, environment, resource, page) = (
                     assets.clone(),
@@ -151,6 +248,7 @@ pub(crate) fn html_render<P: Platform + Clone + 'static>(
                                     .map(|load| load.src)
                             };
                             if let Some(src) = src {
+                                controller.environment.set(Some(environment.clone()));
                                 controller.page.set(Some((src, page)));
                                 controller.dialog.show();
                             } else {
@@ -185,6 +283,8 @@ pub(crate) fn html_render<P: Platform + Clone + 'static>(
 struct ExpandedPage {
     dialog: DialogState,
     page: Signal<Option<(String, HtmlRenderReference)>>,
+    /// The environment of the row that opened the page.
+    environment: Signal<Option<EnvironmentId>>,
 }
 
 pub(crate) fn html_dialog_host<P: Platform + Clone + 'static>(
@@ -192,8 +292,13 @@ pub(crate) fn html_dialog_host<P: Platform + Clone + 'static>(
 ) -> AnyElement {
     dialog(signal(false), move |dialog| {
         let page = signal(None::<(String, HtmlRenderReference)>);
+        let environment = signal(None::<EnvironmentId>);
         let close_ref = element_ref();
-        provide_context(ExpandedPage { dialog, page });
+        provide_context(ExpandedPage {
+            dialog,
+            page,
+            environment,
+        });
         dialog.on_open_change_complete(move |open| {
             if !open {
                 page.set(None);
@@ -230,6 +335,13 @@ fn html_dialog<P: Platform + Clone + 'static>(
     client: ClientRuntime<P>,
 ) -> impl IntoElement {
     let title = page.title.clone();
+    let caption = page.title.clone();
+    // TS HtmlRenderDialog: each opening starts at 100%.
+    let zoom = signal(1.0_f64);
+    let controls = PageControls {
+        zoom: Some(zoom),
+        ..PageControls::thread(&client, &page_environment())
+    };
     view()
         .app_class(tw("gap-2"))
         .w(move || px((window().width.0 * 0.92).min(1176.0)))
@@ -258,20 +370,176 @@ fn html_dialog<P: Platform + Clone + 'static>(
                     let height = window().height.0;
                     px((height * 0.86).min(height - 160.0).max(80.0))
                 })
-                .child(html_document(&src, page, PageLinks::of(&client))),
+                .child(html_document_with(
+                    &src,
+                    page,
+                    PageLinks::of(&client),
+                    controls,
+                )),
+        )
+        .child(zoom_controls(caption, zoom))
+}
+
+/// The environment whose bindings a page in the dialog must not reach. The dialog is opened from a
+/// row of the visible thread, whose environment the controller carries.
+fn page_environment() -> EnvironmentId {
+    use_context::<ExpandedPage>()
+        .and_then(|expanded| expanded.environment.get_untracked())
+        .unwrap_or_else(|| EnvironmentId(String::new()))
+}
+
+/// TS `HtmlRenderDialog`'s footer: the page's title, then zoom out, the level (which resets to
+/// 100%) and zoom in, a quarter at a time between 50% and 200%.
+fn zoom_controls(title: String, zoom: Signal<f64>) -> impl IntoElement {
+    let reset_label = t("Reset zoom");
+    view()
+        .app_class(tw(
+            "min-w-0 flex-row items-center justify-center gap-3 text-xs text-muted-foreground",
+        ))
+        .child(text(SharedString::from(title)).app_class(tw("truncate")))
+        .child(
+            view()
+                .app_class(tw("shrink-0 flex-row items-center gap-1"))
+                .child(icon_button(
+                    Icon::Minus,
+                    &t("Zoom out"),
+                    move || zoom.get() <= HTML_RENDER_MIN_ZOOM,
+                    move || zoom.update(|value| *value = step_html_render_zoom(*value, -1)),
+                ))
+                .child(
+                    nsh_base::button()
+                        .accessibility_label(Some(SharedString::from(reset_label)))
+                        .on_press(move || zoom.set(1.0))
+                        .app_class(tw("rounded-md px-2 py-1 tabular-nums"))
+                        .child(text(move || html_render_zoom_label(zoom.get()))),
+                )
+                .child(icon_button(
+                    Icon::Plus,
+                    &t("Zoom in"),
+                    move || zoom.get() >= HTML_RENDER_MAX_ZOOM,
+                    move || zoom.update(|value| *value = step_html_render_zoom(*value, 1)),
+                )),
         )
 }
 
+/// A page as it shows in a shared guest transcript: no app shortcuts, images or zoom.
 pub(crate) fn html_document(
     src: &str,
     page: HtmlRenderReference,
     links: PageLinks,
 ) -> impl IntoElement + use<> {
+    html_document_with(src, page, links, PageControls::default())
+}
+
+/// Port of BrowserDocumentFrame.tsx `HtmlRenderDocument`'s message handling for one page.
+#[derive(Clone)]
+pub(super) struct PageFrame {
+    session: GuestSession,
+    content: Signal<Option<f64>>,
+    asking: Signal<bool>,
+    owner: TaskOwner,
+    links: PageLinks,
+    images: Option<Signal<Option<HtmlRenderImageRequest>>>,
+    shortcuts: Option<ShortcutReplay>,
+}
+
+impl PageFrame {
+    fn receive(&self, event: &GuestEvent) {
+        if !self.session.event(event) {
+            return;
+        }
+        let GuestEvent::Message(message) = event else {
+            return;
+        };
+        if message.channel != GuestChannelKind::Port || !self.session.live(message.generation) {
+            return;
+        }
+        let Ok(data) = serde_json::from_str::<Value>(&message.data) else {
+            return;
+        };
+        self.handle(
+            message.generation,
+            &data,
+            message.activated,
+            message.focused,
+        );
+    }
+
+    /// One message of the live document `generation`.
+    pub(super) fn handle(
+        &self,
+        generation: GuestGeneration,
+        data: &Value,
+        activated: Option<bool>,
+        focused: bool,
+    ) {
+        if let Some(height) = read_html_render_content_height(data) {
+            self.content.set(Some(height));
+            return;
+        }
+        // TS: links, keys and images need the frame's focus and the reader's recent input, so a
+        // page cannot act for the reader on load. Here the engine attests the guest's own
+        // activation; where it cannot (the web), the frame's focus stands in, as for links.
+        if !using_frame(activated, focused) {
+            return;
+        }
+        if let Some(key) = read_html_render_key_down(data) {
+            if let Some(shortcuts) = &self.shortcuts {
+                shortcuts.replay(&key);
+            }
+            return;
+        }
+        if let Some(request) = read_html_render_image_request(data) {
+            if let Some(images) = self.images {
+                images.set(Some(request));
+            }
+            return;
+        }
+        if !self.asking.get_untracked()
+            && data["jsonrpc"] == "2.0"
+            && data["method"] == "ui/open-link"
+            && let Some(url) = data["params"]["url"].as_str()
+            && let Some(url) = (self.links.check)(url)
+            && (url.starts_with("https://") || url.starts_with("http://"))
+        {
+            self.asking.set(true);
+            let (links, session, asking) = (self.links.clone(), self.session.clone(), self.asking);
+            let id = data["id"].clone();
+            self.owner.spawn(async move {
+                if ask(format!("Open {url}?")).await
+                    && session.live(generation)
+                    && (links.open)(url).await
+                {
+                    session.post(generation, &json!({"jsonrpc":"2.0","id":id,"result":{}}));
+                }
+                let _ = asking.try_set(false);
+            });
+        }
+    }
+}
+
+pub(crate) fn html_document_with(
+    src: &str,
+    page: HtmlRenderReference,
+    links: PageLinks,
+    controls: PageControls,
+) -> impl IntoElement + use<> {
     let session = GuestSession::new();
     let width = signal(HTML_RENDER_COLUMN_WIDTH);
-    let content = signal(None);
-    let asking = signal(false);
-    let owner = TaskOwner::here();
+    let images = controls
+        .images
+        .then(|| signal(None::<HtmlRenderImageRequest>));
+    let frame = PageFrame {
+        session: session.clone(),
+        content: signal(None),
+        asking: signal(false),
+        owner: TaskOwner::here(),
+        links,
+        images,
+        shortcuts: controls.shortcuts.clone(),
+    };
+    let content = frame.content;
+    let zoom = controls.zoom;
     let initial = json!({"appearance":appearance(),"variables":theme_variables()}).to_string();
     let initial =
         percent_encoding::utf8_percent_encode(&initial, percent_encoding::NON_ALPHANUMERIC);
@@ -286,9 +554,28 @@ pub(crate) fn html_document(
             }
         }
     });
+    // TS posts the shortcut lists once the page loaded and again whenever they change.
+    if let Some(shortcuts) = controls.shortcuts {
+        let session = session.clone();
+        effect(move || {
+            let message = shortcuts.policy().message();
+            if let Some(generation) = session.document.get() {
+                session.post(generation, &message);
+            }
+        });
+    }
+    if let Some(zoom) = zoom {
+        let session = session.clone();
+        effect(move || {
+            let message = html_render_zoom_message(zoom.get());
+            if let Some(generation) = session.document.get() {
+                session.post(generation, &message);
+            }
+        });
+    }
     let title = page.title.clone();
     let stopped = session.stopped;
-    dynamic(move || {
+    let document = dynamic(move || {
         if stopped.get() {
             return unavailable(title.clone()).into_element();
         }
@@ -299,59 +586,228 @@ pub(crate) fn html_document(
         }
         untracked(|| {
             let page = page.clone();
-            let session = session.clone();
-            let links = links.clone();
+            let frame = frame.clone();
             guest_view(&session, &source, &title, "fullscreen")
-                .h(move || px(html_render_frame_height(&page, width.get(), content.get()) as f32))
+                .h(move || {
+                    let zoom = zoom.map_or(1.0, |zoom| zoom.get());
+                    px(
+                        zoomed_html_render_frame_height(&page, width.get(), content.get(), zoom)
+                            as f32,
+                    )
+                })
                 .on_layout(move |bounds: &Bounds<Points>| {
                     if bounds.size.width.0 > 0.0 {
                         width.set(f64::from(bounds.size.width.0));
                     }
                 })
-                .on_event(move |event: &GuestEvent| {
-                    if !session.event(event) {
-                        return;
-                    }
-                    let GuestEvent::Message(message) = event else {
-                        return;
-                    };
-                    if message.channel != GuestChannelKind::Port
-                        || !session.live(message.generation)
-                    {
-                        return;
-                    }
-                    let Ok(data) = serde_json::from_str::<Value>(&message.data) else {
-                        return;
-                    };
-                    if let Some(height) = read_html_render_content_height(&data) {
-                        content.set(Some(height));
-                    } else if using_frame(message.activated, message.focused)
-                        && !asking.get_untracked()
-                        && data["jsonrpc"] == "2.0"
-                        && data["method"] == "ui/open-link"
-                        && let Some(url) = data["params"]["url"].as_str()
-                        && let Some(url) = (links.check)(url)
-                        && (url.starts_with("https://") || url.starts_with("http://"))
-                    {
-                        asking.set(true);
-                        let (links, session) = (links.clone(), session.clone());
-                        let generation = message.generation;
-                        let id = data["id"].clone();
-                        owner.spawn(async move {
-                            if ask(format!("Open {url}?")).await
-                                && session.live(generation)
-                                && (links.open)(url).await
-                            {
-                                session.post(
-                                    generation,
-                                    &json!({"jsonrpc":"2.0","id":id,"result":{}}),
-                                );
-                            }
-                            let _ = asking.try_set(false);
-                        });
-                    }
-                })
+                .on_event(move |event: &GuestEvent| frame.receive(event))
                 .into_element()
         })
-    })
+    });
+    view()
+        .app_class(tw("w-full"))
+        .child(document)
+        .child(images.map(page_image_dialog))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::bindings::Scope;
+    use nsh_engine::{EngineConfig, Root};
+    use nsh_testing::Headless;
+    use std::rc::Rc;
+    use t3_client::ClientStore;
+
+    const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP8z8DAwMDAxMDAwMDAAAANHQEDasKb6QAAAABJRU5ErkJggg==";
+
+    fn start<C: Component<Props: Default> + 'static>() -> Headless {
+        let mut registry = Registry::new();
+        registry.register::<C>();
+        Headless::start(EngineConfig {
+            ui_sets: vec![registry],
+            ..EngineConfig::new(Root::of::<C>())
+        })
+        .expect("probe starts")
+    }
+
+    #[component]
+    fn ZoomFooter() -> impl IntoElement {
+        let zoom = signal(1.0_f64);
+        zoom_controls("Quarterly chart".into(), zoom)
+    }
+
+    #[test]
+    fn the_dialog_zooms_a_quarter_at_a_time_between_half_and_double_and_resets() {
+        let mut app = start::<ZoomFooter>();
+        app.wait_for("Quarterly chart").expect("the title");
+        app.wait_for("100%").expect("starts at 100%");
+        for label in ["125%", "150%", "175%", "200%"] {
+            app.press("role:button[Zoom in]").expect("zoom in");
+            app.wait_for(label).expect(label);
+        }
+        // Disabled at 200%: a press changes nothing.
+        let _ = app.press("role:button[Zoom in]");
+        app.wait(std::time::Duration::from_millis(100))
+            .expect("settle");
+        assert!(app.screen().shows("200%") && !app.screen().shows("225%"));
+        app.press("role:button[Reset zoom]").expect("reset");
+        app.wait_for("100%").expect("back to 100%");
+        for label in ["75%", "50%"] {
+            app.press("role:button[Zoom out]").expect("zoom out");
+            app.wait_for(label).expect(label);
+        }
+        let _ = app.press("role:button[Zoom out]");
+        app.wait(std::time::Duration::from_millis(100))
+            .expect("settle");
+        assert!(app.screen().shows("50%") && !app.screen().shows("25%"));
+    }
+
+    static REPLAYED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+    fn message(method: &str, params: Value) -> Value {
+        json!({"jsonrpc":"2.0","method":method,"params":params})
+    }
+
+    #[component]
+    fn PageGate() -> impl IntoElement {
+        let keys = Keybindings::attach(ClientStore::default(), signal(vec![]), signal(None));
+        provide_context(keys);
+        keys.register(
+            Scope::default()
+                .command("commandPalette.toggle", |_| {
+                    REPLAYED.lock().expect("log").push("commandPalette.toggle");
+                    true
+                })
+                .command("chat.new", |_| {
+                    REPLAYED.lock().expect("log").push("chat.new");
+                    true
+                }),
+        );
+        let images = signal(None::<HtmlRenderImageRequest>);
+        let frame = PageFrame {
+            session: GuestSession::new(),
+            content: signal(None),
+            asking: signal(false),
+            owner: TaskOwner::here(),
+            links: PageLinks::web(crate::runtime::services::links::link_opener_here()),
+            images: Some(images),
+            shortcuts: Some(ShortcutReplay::new(keys, Rc::new(Vec::new))),
+        };
+        let first = GuestGeneration::from_raw(1);
+        // `mod`: Cmd where the engine reports Apple keys, Ctrl elsewhere.
+        let modifier = if shortcut_platform() == "MacIntel" {
+            "metaKey"
+        } else {
+            "ctrlKey"
+        };
+        let ctrl = |key: &str, code: &str| {
+            message(
+                "t3/notifications/keydown",
+                json!({"key":key,"code":code,modifier:true}),
+            )
+        };
+        let replayed = || REPLAYED.lock().expect("log").clone();
+        // Heights need no reader: the page measures itself on load.
+        frame.handle(
+            first,
+            &message("ui/notifications/size-changed", json!({"height":512})),
+            Some(false),
+            false,
+        );
+        assert_eq!(frame.content.get_untracked(), Some(512.0));
+        // The engine attests the reader's own key in the page: an allowed command runs.
+        frame.handle(first, &ctrl("k", "KeyK"), Some(true), true);
+        assert_eq!(replayed(), ["commandPalette.toggle"]);
+        // Ctrl+N starts a thread, which no page key may do.
+        frame.handle(first, &ctrl("n", "KeyN"), Some(true), true);
+        assert_eq!(replayed(), ["commandPalette.toggle"]);
+        // The engine says the reader did not press it: nothing, even with the frame focused.
+        frame.handle(first, &ctrl("k", "KeyK"), Some(false), true);
+        // The web cannot attest activation: the frame's focus stands in.
+        frame.handle(first, &ctrl("k", "KeyK"), None, false);
+        assert_eq!(replayed(), ["commandPalette.toggle"]);
+        frame.handle(first, &ctrl("k", "KeyK"), None, true);
+        assert_eq!(
+            replayed(),
+            ["commandPalette.toggle", "commandPalette.toggle"]
+        );
+
+        let open = message(
+            "t3/notifications/open-image",
+            json!({"src":PNG,"name":"Chart","images":[{"src":PNG,"name":"Chart"}],"index":0}),
+        );
+        frame.handle(first, &open, Some(false), true);
+        frame.handle(first, &open, None, false);
+        assert_eq!(images.get_untracked(), None, "opened without the reader");
+        frame.handle(first, &open, Some(true), true);
+        assert_eq!(
+            images
+                .get_untracked()
+                .map(|request| request.images[0].name.clone()),
+            Some("Chart".into())
+        );
+        text(SharedString::from("Page gate finished"))
+    }
+
+    #[test]
+    fn page_keys_and_images_act_only_for_the_reader_and_only_on_allowed_commands() {
+        REPLAYED.lock().expect("log").clear();
+        let mut app = start::<PageGate>();
+        app.wait_for("text:Page gate finished")
+            .expect("gate assertions passed");
+    }
+
+    static WEB_IMAGE: &str = "https://images.example/chart.png";
+
+    #[component]
+    fn ImageDialog() -> impl IntoElement {
+        let request = signal(None::<HtmlRenderImageRequest>);
+        let open = move |src: &'static str, index: usize| {
+            let images = vec![
+                t3_client::thread_views::html_render_controls::HtmlRenderImage {
+                    src: PNG.into(),
+                    name: "Chart one".into(),
+                },
+                t3_client::thread_views::html_render_controls::HtmlRenderImage {
+                    src: src.into(),
+                    name: "Chart two".into(),
+                },
+            ];
+            request.set(Some(HtmlRenderImageRequest { images, index }));
+        };
+        view()
+            .child(
+                nsh_base::button()
+                    .accessibility_label(Some(SharedString::from("Open gallery")))
+                    .on_press(move || open(WEB_IMAGE, 0))
+                    .child(text("Open gallery")),
+            )
+            .child(super::super::image::page_image_dialog(request))
+    }
+
+    #[test]
+    fn a_page_gallery_steps_through_its_images_and_never_fetches_a_web_address() {
+        let mut app = start::<ImageDialog>();
+        app.wait_for("Open gallery").expect("the page");
+        app.press("role:button[Open gallery]").expect("open");
+        app.wait_for("Chart one (1/2)").expect("the first image");
+        app.wait_for("role:image[Chart one]")
+            .expect("drawn from its bytes");
+        app.press("role:button[Next media]").expect("next");
+        app.wait_for("Chart two (2/2)").expect("the second image");
+        // A web address the page chose is not fetched: TS's failure state.
+        app.wait_for("Image unavailable. The file may have been moved or deleted.")
+            .expect("refused");
+        assert_eq!(app.screen().matches("role:image[Chart two]"), Ok(false));
+        app.press("role:button[Next media]").expect("wraps");
+        app.wait_for("Chart one (1/2)").expect("back to the first");
+        app.press("role:button[Previous media]")
+            .expect("previous wraps");
+        app.wait_for("Chart two (2/2)").expect("the last");
+        app.press("role:button[Close image preview]")
+            .expect("close");
+        app.wait_for_gone("Chart two (2/2)", std::time::Duration::from_secs(5))
+            .expect("closed");
+    }
 }

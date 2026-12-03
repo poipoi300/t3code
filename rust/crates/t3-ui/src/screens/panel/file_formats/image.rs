@@ -24,7 +24,7 @@ const MIN_SCALE: f32 = 0.05;
 const MAX_SCALE: f32 = 8.0;
 
 /// Validate the actual raster and bound the dimensions before handing bytes to the platform.
-pub(super) fn raster_info(bytes: &[u8]) -> Option<(&'static str, u32, u32)> {
+pub(crate) fn raster_info(bytes: &[u8]) -> Option<(&'static str, u32, u32)> {
     let mime = image_mime(bytes)?;
     let static_raster = match mime {
         "image/png" => static_png(bytes),

@@ -90,7 +90,7 @@ pub fn mcp_resource_bytes(content: &Value) -> Option<Vec<u8>> {
     }
     decode_base64(content.get("blob")?.as_str()?)
 }
-fn decode_base64(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_base64(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(4) {
         return None;
     }

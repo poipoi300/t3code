@@ -5,6 +5,7 @@ pub mod document;
 pub mod drafts;
 pub mod embedded_content;
 pub mod entities;
+pub mod html_render_controls;
 pub mod languages;
 pub mod link_request;
 pub mod lists;

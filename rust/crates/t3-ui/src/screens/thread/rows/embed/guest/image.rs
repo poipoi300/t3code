@@ -1,0 +1,193 @@
+//! Port of apps/web/src/components/chat/ExpandedImageDialog.tsx as `HtmlRenderDocument` opens it
+//! for a page's `t3/notifications/open-image` (BrowserDocumentFrame.tsx).
+//!
+//! The page chose every address it sends. TS hands each to an `<img>` in the app's own page; here
+//! the app draws the image itself, so it draws only an inline image's own bytes, and only a
+//! bounded still raster (the file viewer's check). It never fetches an address a page chose: a
+//! web image shows the dialog's failure state, as an image TS could not load does. Zoom and pan
+//! (`ZoomableImage`) and the media actions are not ported here.
+
+use nsh_core::prelude::*;
+use t3_client::{
+    thread_views::html_render_controls::{HtmlRenderImageRequest, inline_image_bytes},
+    workspace::project_files::assets::preview_data_url,
+};
+
+use crate::{
+    i18n::{Text, t},
+    screens::panel::file_formats::raster_info,
+    theme::tw,
+    ui::{
+        button::{ButtonContent, ButtonSize, ButtonVariant, button},
+        dialog::{
+            DialogState, PopupOptions, Variant, dialog, dialog_close_with_ref, dialog_popup,
+            dialog_title,
+        },
+        icon::Icon,
+    },
+};
+
+/// An image the app can draw: a data URL it made from bytes it checked, and the image's size.
+pub(super) fn drawable_image(src: &str) -> Option<(String, (u32, u32))> {
+    let bytes = inline_image_bytes(src)?;
+    let (mime, width, height) = raster_info(&bytes)?;
+    Some((preview_data_url(mime, &bytes), (width, height)))
+}
+
+/// The position `offset` steps from `index` in a gallery of `count`, wrapping (TS: arrow keys and
+/// the buttons step through the page's images in a loop).
+pub(super) fn gallery_position(index: usize, offset: i64, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let count = count as i64;
+    ((index as i64 + offset) % count + count) as usize % count as usize
+}
+
+/// The dialog that shows the image a page asked for; it opens when `request` is set and clears it
+/// once closed.
+pub(super) fn page_image_dialog(request: Signal<Option<HtmlRenderImageRequest>>) -> AnyElement {
+    dialog(signal(false), move |dialog| {
+        let offset = signal(0_i64);
+        let close_ref = element_ref();
+        effect(move || {
+            if request.with(Option::is_some) {
+                offset.set(0);
+                dialog.show();
+            }
+        });
+        dialog.on_open_change_complete(move |open| {
+            if !open {
+                request.set(None);
+            }
+        });
+        dialog_popup(
+            dialog,
+            PopupOptions {
+                variant: Variant::Media,
+                show_close_button: false,
+                bottom_stick_on_mobile: false,
+                initial_focus: Some(close_ref),
+                ..Default::default()
+            },
+            move || {
+                dynamic(move || {
+                    let request = request.get()?;
+                    Some(untracked(|| gallery(dialog, close_ref, request, offset)))
+                })
+            },
+        )
+    })
+    .into_element()
+}
+
+fn gallery(
+    dialog: DialogState,
+    close_ref: ElementRef,
+    request: HtmlRenderImageRequest,
+    offset: Signal<i64>,
+) -> impl IntoElement {
+    let count = request.images.len();
+    let images = std::rc::Rc::new(request.images);
+    let start = request.index;
+    let position = computed(move || gallery_position(start, offset.get(), count));
+    let step = move |by: i64| offset.update(|offset| *offset += by);
+    let navigation = |icon: Icon, label: &'static str, by: i64| {
+        (count > 1).then(|| {
+            button(
+                ButtonContent::Icon {
+                    icon,
+                    label: t(label),
+                },
+                ButtonVariant::Secondary,
+                ButtonSize::IconSm,
+                || false,
+                move || step(by),
+            )
+        })
+    };
+    let shown = images.clone();
+    let captioned = images.clone();
+    view()
+        .app_class(tw("relative items-center gap-2"))
+        .on_key_down(move |event: &nsh_core::KeyEvent| {
+            if count <= 1 {
+                return;
+            }
+            match event.key.as_ref() {
+                "ArrowLeft" => step(-1),
+                "ArrowRight" => step(1),
+                _ => {}
+            }
+        })
+        .child(dialog_title(dialog, || {
+            Text::content("Expanded image preview".to_owned())
+        }))
+        .child(
+            view()
+                .app_class(tw("w-full flex-row justify-end"))
+                .child(dialog_close_with_ref(
+                    dialog,
+                    ButtonContent::Icon {
+                        icon: Icon::X,
+                        label: t("Close image preview"),
+                    },
+                    ButtonVariant::Secondary,
+                    ButtonSize::IconSm,
+                    || false,
+                    close_ref,
+                )),
+        )
+        .child(
+            view()
+                .app_class(tw("flex-row items-center gap-2"))
+                .child(navigation(Icon::ChevronLeft, "Previous media", -1))
+                .child(dynamic(move || {
+                    let image = shown[position.get()].clone();
+                    Some(untracked(|| picture(&image.src, &image.name)))
+                }))
+                .child(navigation(Icon::ChevronRight, "Next media", 1)),
+        )
+        .child(
+            text(move || {
+                let image = &captioned[position.get()];
+                if count > 1 {
+                    format!("{} ({}/{count})", image.name, position.get() + 1)
+                } else {
+                    image.name.clone()
+                }
+            })
+            .app_class(tw("truncate text-xs text-white/80")),
+        )
+}
+
+fn picture(src: &str, name: &str) -> AnyElement {
+    let Some((data, (width, height))) = drawable_image(src) else {
+        // TS: `w-[min(var(--media-width),32rem)]`, `h-48`.
+        return view()
+            .role(AccessibilityRole::Alert)
+            .w(|| px((window().width.0 * 0.6).min(512.0)))
+            .h(px(192.0))
+            .app_class(tw(
+                "items-center justify-center rounded-lg border border-border/70 bg-black p-6 text-center text-sm text-white",
+            ))
+            .child(text(t(
+                "Image unavailable. The file may have been moved or deleted.",
+            )))
+            .into_element();
+    };
+    let (width, height) = (width as f32, height as f32);
+    let fit = move || {
+        let window = window();
+        1.0_f32
+            .min(window.width.0 * 0.92 / width)
+            .min(window.height.0 * 0.86 / height)
+    };
+    image(nsh_core::element::ImageSrc::from(data))
+        .role(AccessibilityRole::Image)
+        .label(SharedString::from(name.to_owned()))
+        .w(move || px(width * fit()))
+        .h(move || px(height * fit()))
+        .app_class(tw("rounded-lg border border-border/70"))
+        .into_element()
+}

@@ -32,6 +32,17 @@
     return depth === 0;
   }
   // theme-value:end
+  // The full-screen dialog's zoom (TS sets `zoom` on the frame's container, HtmlRenderDialog.tsx).
+  // A native guest view cannot be scaled from outside, so the document zooms its own root: it lays
+  // out at its width / zoom and is drawn zoom times larger, and reports its height zoomed. Published
+  // snapshots take it too, so this is not behind their own bootstrap below.
+  window.addEventListener("message", (event) => {
+    const data = event.data;
+    if (event.source !== parent || data?.jsonrpc !== "2.0" || data.method !== "t3/notifications/zoom") return;
+    const zoom = data.params?.zoom;
+    if (typeof zoom !== "number" || !(zoom >= 0.5 && zoom <= 2)) return;
+    document.documentElement.style.zoom = zoom === 1 ? "" : String(zoom);
+  });
   document.addEventListener("DOMContentLoaded", () => {
     // Published snapshots already implement these messages through the port-backed parent.
     if (document.getElementById("t3-theme")) return;

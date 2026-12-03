@@ -1,4 +1,5 @@
 mod html;
+mod image;
 mod mcp;
 
 use std::collections::BTreeMap;
