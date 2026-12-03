@@ -139,7 +139,7 @@ impl Snapshot {
             std::os::unix::fs::PermissionsExt::from_mode(0o700),
         )
         .map_err(|_| ReadFailure::ReadFailed)?;
-        // Both files are opened before either is copied, so their sizes are checked together.
+        // Both are opened (each checked on its descriptor) before either is copied.
         let main = database.open(MAX_DATABASE_BYTES)?;
         let wal_source = database.sibling("-wal");
         let wal = match wal_source.open(MAX_DATABASE_BYTES) {
@@ -147,20 +147,12 @@ impl Snapshot {
             Err(Refusal::Missing) => None,
             Err(refusal) => return Err(refusal.into()),
         };
-        let main_size = confine::size(&main)?;
-        let wal_size = wal.as_ref().map(confine::size).transpose()?.unwrap_or(0);
-        if main_size.saturating_add(wal_size) > MAX_DATABASE_BYTES {
-            return Err(ReadFailure::ReadFailed);
-        }
         let path = directory.path().join(database.name());
-        confine::copy_open(main, &path, MAX_DATABASE_BYTES - wal_size)?;
+        let mut files = vec![(main, path.clone())];
         if let Some(wal) = wal {
-            confine::copy_open(
-                wal,
-                &directory.path().join(wal_source.name()),
-                MAX_DATABASE_BYTES - main_size,
-            )?;
+            files.push((wal, directory.path().join(wal_source.name())));
         }
+        confine::copy_together(files, MAX_DATABASE_BYTES)?;
         Ok(Self {
             _directory: directory,
             path,

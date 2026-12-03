@@ -313,14 +313,9 @@ pub fn read_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Refusal> {
     Pinned::at(path)?.read_bounded(max_bytes)
 }
 
-/// The size of an open file, for limits that span several files.
-pub fn size(file: &File) -> Result<u64, Refusal> {
-    checked(file, u64::MAX)
-}
-
 /// Copies `input` (already opened and checked) into `destination`, created owner-only, within
-/// `max_bytes`.
-pub fn copy_open(input: File, destination: &Path, max_bytes: u64) -> Result<(), Refusal> {
+/// `max_bytes`, and says how many bytes it copied.
+pub fn copy_open(input: File, destination: &Path, max_bytes: u64) -> Result<u64, Refusal> {
     let mut input = input.take(max_bytes + 1);
     let mut output = OpenOptions::new()
         .write(true)
@@ -335,10 +330,21 @@ pub fn copy_open(input: File, destination: &Path, max_bytes: u64) -> Result<(), 
     let mut permissions = output.metadata()?.permissions();
     permissions.set_mode(0o600);
     output.set_permissions(permissions)?;
+    Ok(copied)
+}
+
+/// Copies each opened file into its destination, all of them within `max_bytes` together. The
+/// limit is spent as bytes are copied, not as sizes were measured: files that kept growing after
+/// they were opened (a browser still writing its database and log) stop at it together.
+pub fn copy_together(files: Vec<(File, PathBuf)>, max_bytes: u64) -> Result<(), Refusal> {
+    let mut left = max_bytes;
+    for (file, destination) in files {
+        left -= copy_open(file, &destination, left)?;
+    }
     Ok(())
 }
 
 /// Copies a regular file into `destination` (created owner-only), within `max_bytes`.
 pub fn copy_bounded(source: &Path, destination: &Path, max_bytes: u64) -> Result<(), Refusal> {
-    copy_open(open_regular(source, max_bytes)?, destination, max_bytes)
+    copy_open(open_regular(source, max_bytes)?, destination, max_bytes).map(drop)
 }

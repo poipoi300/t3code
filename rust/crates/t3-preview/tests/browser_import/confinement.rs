@@ -4,7 +4,7 @@ use std::os::unix::fs::symlink;
 use t3_contracts::base_schemas::TrimmedNonEmptyString as Text;
 use t3_contracts::browser_import::{BrowserImportInput, BrowserImportSourceId as Id};
 use t3_preview::browser_import::{
-    confine::{Refusal, Root, copy_bounded, read_bounded},
+    confine::{Refusal, Root, copy_bounded, copy_together, read_bounded},
     discovery::{list_source_profiles, open_roots, resolve_cookie_database},
     sources::definition,
 };
@@ -366,4 +366,37 @@ fn a_browser_root_that_is_itself_a_symlink_is_not_opened() {
     symlink(&elsewhere, home.config().join("google-chrome")).expect("link root");
     assert!(Root::open(&home.config().join("google-chrome"), true).is_none());
     assert!(listed(&home, Id::Chrome).is_empty());
+}
+
+/// A database and its log can both hold more than they measured (the browser kept writing
+/// after the size check): the shared limit is spent as bytes are copied, so together they
+/// still stop at it. `/proc/self/cmdline` is such a file every time: regular, size 0 when
+/// measured, and longer when read.
+#[test]
+fn files_longer_than_they_measured_still_share_one_limit() {
+    let length = std::fs::read("/proc/self/cmdline").expect("cmdline").len() as u64;
+    assert!(length > 0);
+    let dir = tempfile::tempdir().expect("dir");
+    let open = || std::fs::File::open("/proc/self/cmdline").expect("open");
+    // Each copy fits alone; the two together do not.
+    let limit = length + length / 2;
+    let files = vec![
+        (open(), dir.path().join("Cookies")),
+        (open(), dir.path().join("Cookies-wal")),
+    ];
+    assert_eq!(copy_together(files, limit), Err(Refusal::TooLarge));
+    // Within the limit together, both are copied whole.
+    let files = vec![
+        (open(), dir.path().join("a")),
+        (open(), dir.path().join("b")),
+    ];
+    assert_eq!(copy_together(files, 2 * length), Ok(()));
+    for name in ["a", "b"] {
+        assert_eq!(
+            std::fs::metadata(dir.path().join(name))
+                .expect("copy")
+                .len(),
+            length
+        );
+    }
 }
