@@ -357,6 +357,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     );
     let settings = client.settings();
     let history = Rc::new(History::new(props.paths, props.index, props.keyed));
+    let previews = server.clone();
     let git_refs = server.clone();
     let ready_file = server.clone();
     let lazy_test = server.clone();
@@ -397,6 +398,9 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         Rc::new(client)
     };
     let runtime = Rt::new(store.clone(), backend, Choice::Client);
+    // The Git preview is read under the thread's workspace mutation, which its projection
+    // carries: a panel opened before the projection arrives reads it again once it does.
+    let projection = runtime.store.thread(comment_thread());
     let tool_server = server.clone();
     let before_tool_server = server.clone();
     let before_tool_reads = reads.clone();
@@ -563,6 +567,11 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                 owner.spawn(async move { write.await.expect("updated Diffs and Appearance settings"); }.boxed_local());
             }))
             .child(text(move || entries.with(|(paths, index)| format!("{index} {}", paths.join(" "))))))
+        .child(control("p03-check-one-preview", move || {
+            let calls = previews.calls(PREVIEW);
+            assert_eq!(calls.len(), 1, "one Git preview read once the projection is loaded: {calls:?}");
+        }))
+        .child(text(move || format!("Projection {}", if projection.with(Option::is_some) { "loaded" } else { "pending" })))
         .child(t3_app(runtime, route, services, url, location, history))
 }
 
@@ -1219,6 +1228,10 @@ fn p03_git_status_error_explains_an_unavailable_git_executable() {
     let mut app = start(BASE, true);
     app.wait_for("text:Diff history thread")
         .expect("thread is available");
+    // Only one preview reply is scripted: open the panel once the thread's projection (and so
+    // the workspace mutation the preview is read under) is in.
+    app.wait_for("text:Projection loaded")
+        .expect("the thread's projection loaded");
     app.press_key("mod+d")
         .expect("open Changes from the thread");
     app.wait_for("Loading changes...")
@@ -1229,6 +1242,8 @@ fn p03_git_status_error_explains_an_unavailable_git_executable() {
         .expect("Git failure explains the empty patch");
     app.wait_for("No patch available for this selection.")
         .expect("failed preview is not an empty diff");
+    app.press("id:p03-check-one-preview")
+        .expect("the panel read the preview once");
 }
 
 fn comment_thread() -> ThreadKey {
