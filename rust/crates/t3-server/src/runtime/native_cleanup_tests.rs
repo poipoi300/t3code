@@ -232,6 +232,11 @@ async fn cloud_receives_the_descriptor_after_handlers_advertise_their_capabiliti
     finalize_environment_descriptor(&mut local, &domains, &handlers).unwrap();
     let completed = cloud.service.link.descriptor();
     assert_eq!(completed.capabilities.storage_cleanup, Some(true));
+    assert_eq!(
+        handlers.disposition("orchestration.forceStopThread"),
+        Some(true)
+    );
+    assert_eq!(completed.capabilities.thread_force_stop, Some(true));
     assert_eq!(completed.capabilities.otlp_endpoint_check, Some(true));
     assert_eq!(completed, local.environment);
 

@@ -363,6 +363,9 @@ fn finalize_environment_descriptor(
             .disposition("server.runStorageCleanup")
             .filter(|served| *served);
     }
+    local.environment.capabilities.thread_force_stop = handlers
+        .disposition("orchestration.forceStopThread")
+        .filter(|served| *served);
     local.advertise_secret_features(domains, handlers);
     #[cfg(feature = "cloud")]
     if let Some(cloud) = domains.get::<crate::adapters::cloud::CloudAdapter>() {
