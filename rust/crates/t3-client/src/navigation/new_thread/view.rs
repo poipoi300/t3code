@@ -34,7 +34,7 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
             ),
         };
         let projects = self.projects();
-        let project = projects.iter().find(|p| p.key() == project_key);
+        let project = self.project(&project_key).ok();
         let environments = self.runtime.environments();
         let environment = environments.iter().find(|e| e.id == key.environment);
         let unavailable = environment.is_none_or(|e| e.state.phase != Phase::Connected);
@@ -71,6 +71,7 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
             revision: authority.revision,
             project: project_key,
             project_title: project
+                .as_ref()
                 .map(|p| p.project.title.0.clone())
                 .unwrap_or_default(),
             projects: projects

@@ -5,6 +5,17 @@ use crate::thread_views::composer::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use t3_contracts::server::ServerConfig;
+
+fn attachment_capabilities(config: Option<&ServerConfig>) -> Capabilities {
+    Capabilities {
+        known: config.is_some(),
+        uploads: config.is_some(),
+        max_file_bytes: config
+            .and_then(|config| config.environment.capabilities.file_attachments.as_ref())
+            .and_then(|capabilities| u64::try_from(capabilities.max_upload_bytes).ok()),
+    }
+}
 
 pub(super) struct RewindIntake<P: Platform + Clone + 'static>(pub(super) std::rc::Weak<Inner<P>>);
 
@@ -342,7 +353,11 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         files: Vec<crate::platform::HostResource>,
         read_drop: impl Fn(String, u64) -> LocalBoxFuture<'static, Result<Vec<u8>, ClientError>>,
     ) -> Result<(), ClientError> {
-        use crate::thread_views::composer::attachment_intake::{FileKind, IncomingFile, classify};
+        use crate::{
+            platform::PlatformError,
+            services::assets::file_attachment_too_large_message,
+            thread_views::composer::attachment_intake::{FileKind, IncomingFile, classify},
+        };
         use t3_contracts::chat_attachment::{
             PROVIDER_SEND_TURN_MAX_ATTACHMENTS, PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
         };
@@ -355,7 +370,9 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         {
             return Err(ClientError::Cancelled);
         }
-        let session = self.composer_attachments(&ComposerTarget::Thread(key))?;
+        let session = self.composer_attachments(&ComposerTarget::Thread(key.clone()))?;
+        let actions = self.thread_actions();
+        actions.clear_local_thread_error(&key);
         let mut failure = None;
         for file in files {
             if session.remaining_slots() == 0
@@ -364,9 +381,9 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                     .iter()
                     .any(|item| item.needs_reattach && item.name == file.name)
             {
-                failure = Some(ClientError::InvalidPayload(format!(
+                failure = Some(format!(
                     "You can attach up to {PROVIDER_SEND_TURN_MAX_ATTACHMENTS} files per message."
-                )));
+                ));
                 continue;
             }
             let limit = match classify(&file.name, &file.mime) {
@@ -380,8 +397,14 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
             } else {
                 match read_drop(file.handle, limit).await {
                     Ok(bytes) => bytes,
+                    Err(ClientError::Cancelled) => return Err(ClientError::Cancelled),
                     Err(error) => {
-                        failure = Some(error);
+                        failure = Some(match error {
+                            ClientError::Platform(PlatformError::TooLarge) => {
+                                file_attachment_too_large_message(&file.name, limit)
+                            }
+                            _ => format!("'{}' is empty or could not be read.", file.name),
+                        });
                         continue;
                     }
                 }
@@ -396,11 +419,23 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                 }])
                 .await
             {
-                failure = Some(error);
+                failure = Some(match error {
+                    ClientError::Cancelled => return Err(ClientError::Cancelled),
+                    ClientError::InvalidPayload(message) => message,
+                    error => error.to_string(),
+                });
             }
         }
         session.save_images().await;
-        failure.map_or(Ok(()), Err)
+        if let Some(message) = failure {
+            actions.set_local_thread_error(key, message.clone());
+            Err(ClientError::Rejected {
+                message,
+                detail: None,
+            })
+        } else {
+            Ok(())
+        }
     }
 
     pub fn composer_attachments(
@@ -465,6 +500,12 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
             key.clone(),
             environment.clone(),
         );
+        let snapshot = self.inner.store.snapshot();
+        let config = snapshot
+            .environments
+            .get(&environment)
+            .and_then(|entry| entry.config.as_deref());
+        session.set_connection(attachment_capabilities(config), None);
         let (handle, registration) = AbortHandle::new_pair();
         let active = Rc::new(std::cell::Cell::new(true));
         session.bind_draft_owner(
@@ -514,21 +555,12 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                             break;
                         };
                         let snapshot = store.snapshot();
-                        let config = snapshot
-                            .environments
-                            .get(&environment)
-                            .and_then(|entry| entry.config.as_ref());
-                        let capabilities = Capabilities {
-                            known: config.is_some(),
-                            uploads: config.is_some(),
-                            max_file_bytes: config
-                                .and_then(|config| {
-                                    config.environment.capabilities.file_attachments.as_ref()
-                                })
-                                .and_then(|capabilities| {
-                                    u64::try_from(capabilities.max_upload_bytes).ok()
-                                }),
-                        };
+                        let capabilities = attachment_capabilities(
+                            snapshot
+                                .environments
+                                .get(&environment)
+                                .and_then(|entry| entry.config.as_deref()),
+                        );
                         let connection = inner
                             .environments
                             .borrow()

@@ -595,3 +595,156 @@ fn thread_now_reveals_an_overflowed_objective() {
 
 #[path = "activity_regressions.rs"]
 mod activity_regressions;
+
+#[cfg(target_os = "linux")]
+#[component]
+fn SidebarDropBannerFixture() -> impl IntoElement {
+    use crate::runtime::Shared;
+    use crate::screens::sidebar::{
+        RowVariant, SidebarItem,
+        row::{RowExtras, RowThreadActionsRuntime, sidebar_thread_row},
+    };
+
+    crate::theme::install(&Default::default());
+    let tasks = TaskOwner::here();
+    let spawner: Spawner = Rc::new(move |future| tasks.spawn(future));
+    let server = FakeEnvironment::at_origin("drop", "http://localhost:5184", spawner.clone());
+    server.set_shell(environment::shell(&[("thread", "Drop target")]));
+    server.edit_config(|config| {
+        config["environment"]["capabilities"]["fileAttachments"] = json!({"maxUploadBytes": 1024});
+    });
+    let store = ClientStore::default();
+    let runtime = Rt::new(
+        store.clone(),
+        Rc::new(crate::runtime::backend::Unavailable(
+            "sidebar drop fixture".into(),
+        )),
+        Choice::Demo,
+    );
+    provide_context(runtime);
+    let client = ClientRuntime::new(
+        server.platform(),
+        store,
+        OrchestrationV2CreationSource::Web,
+        spawner,
+    );
+    provide_context(RowThreadActionsRuntime(Rc::new(client.clone())));
+    let nav = Navigator::new(Route::Home);
+    let key = ThreadKey {
+        environment: EnvironmentId("drop".into()),
+        thread: ThreadId("thread".into()),
+    };
+    let pair = client.pair(server.pairing());
+    tasks.spawn(async move {
+        pair.await.expect("connect fake");
+    });
+    let shell = runtime.store.shell(key.environment.clone());
+    let thread = computed(move || {
+        shell.with(|shell| {
+            shell
+                .as_ref()
+                .and_then(|shell| shell.threads.first().cloned().map(Shared))
+        })
+    });
+    let item_key = key.clone();
+    let row = computed(move || {
+        thread.with(|thread| {
+            thread.as_ref().map(|thread| SidebarItem {
+                key: item_key.clone(),
+                title: thread.title.clone(),
+                project: "Drop project".into(),
+                activity_at: None,
+                active: nav.top().thread() == Some(&item_key),
+                variant: RowVariant::Card,
+            })
+        })
+    });
+    crate::ui::toast::toast_provider(
+        view()
+            .w_full()
+            .h_full()
+            .child(when(
+                move || thread.get().is_some(),
+                move || {
+                    sidebar_thread_row(
+                        row,
+                        thread,
+                        computed(|| None),
+                        computed(RowExtras::default),
+                        nav,
+                    )
+                },
+            ))
+            .child(when(
+                move || nav.top().thread().is_some(),
+                move || banner_lane::chat_banner_lane(client.clone(), key.clone()),
+            )),
+        crate::ui::toast::Position::BottomRight,
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn lane_33_row_drop_renders_exact_copy_in_the_thread_error_banner() {
+    let _lock = LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = std::env::temp_dir().join(format!("t3-drop-banner-{}", std::process::id()));
+    std::fs::create_dir(&root).expect("temporary files");
+    struct RemoveTemp(std::path::PathBuf);
+    impl Drop for RemoveTemp {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).expect("remove files");
+        }
+    }
+    let _cleanup = RemoveTemp(root.clone());
+    let oversized = root.join("huge.log");
+    let empty = root.join("empty.txt");
+    let vanished = root.join("vanished.txt");
+    let good = root.join("good.txt");
+    std::fs::write(&oversized, [b'x'; 1025]).expect("oversized fixture");
+    std::fs::write(&empty, b"").expect("empty fixture");
+    std::fs::write(&vanished, b"exists before drop").expect("vanishing fixture");
+    std::fs::remove_file(&vanished).expect("vanish before read");
+    std::fs::write(&good, b"valid").expect("valid fixture");
+
+    let mut config = EngineConfig {
+        ui_sets: crate::registries(),
+        viewport: size(px(1280.0), px(800.0)),
+        ..EngineConfig::new(Root::of::<SidebarDropBannerFixture>())
+    };
+    config.environment.os = nsh_core::platform::Os::Linux;
+    config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    let mut app = Headless::start(config).expect("mount row and banner");
+    app.wait_for("id:sidebar-row-card").expect("thread row");
+    for (paths, message) in [
+        (
+            vec![&oversized],
+            "'huge.log' exceeds the 1 KB attachment limit.",
+        ),
+        (vec![&empty], "'empty.txt' is empty or could not be read."),
+        (
+            vec![&vanished],
+            "'vanished.txt' is empty or could not be read.",
+        ),
+        (
+            vec![&good, &oversized],
+            "'huge.log' exceeds the 1 KB attachment limit.",
+        ),
+    ] {
+        app.drop_files(
+            "id:sidebar-row-card",
+            paths
+                .iter()
+                .map(|path| format!("file://{}", path.display()))
+                .collect(),
+        )
+        .expect("drop on row");
+        app.wait_for(message).expect("TS attachment error copy");
+        app.press("role:button[Dismiss error]")
+            .expect("dismiss real thread banner");
+        app.wait_for_gone(&format!("text:{message}"), nsh_testing::WAIT)
+            .expect("banner dismissal");
+        assert!(!app.screen().shows("Failed to attach files"));
+    }
+}

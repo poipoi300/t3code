@@ -425,6 +425,18 @@ fn row_fixture_body(held: bool) -> impl IntoElement {
         }
         .boxed_local(),
     );
+    let errors = client.thread_actions();
+    let mut changes = errors.changes(&key);
+    let error_key = key.clone();
+    let error = signal(String::new());
+    spawner(
+        async move {
+            while changes.next().await.is_some() {
+                error.set(errors.local_thread_error(&error_key).unwrap_or_default());
+            }
+        }
+        .boxed_local(),
+    );
     let content = view()
         .w_full()
         .h_full()
@@ -441,6 +453,7 @@ fn row_fixture_body(held: bool) -> impl IntoElement {
         .child(text(move || {
             format!("route:{} file:{}", nav.top().path(), attached.get())
         }))
+        .child(text(move || error.get()))
         .child(
             nsh_base::button()
                 .test_id("read-server")
@@ -619,6 +632,7 @@ fn lane_33_file_drop_opens_the_target_thread() {
     .expect("the row accepts a file drop");
     app.wait_for("text:route:/env/thread-a file:note.txt")
         .expect("staged the dropped file in the target draft and opened the row");
-    app.wait_for("Failed to attach files")
-        .expect("oversized sibling was rejected");
+    app.wait_for("'oversized.txt' exceeds the 1 KB attachment limit.")
+        .expect("oversized sibling appeared as a thread error");
+    assert!(!app.screen().shows("Failed to attach files"));
 }

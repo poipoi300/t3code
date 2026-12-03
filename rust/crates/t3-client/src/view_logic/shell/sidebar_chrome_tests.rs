@@ -21,10 +21,21 @@ fn lane_fixture() -> (
     FakeEnvironment,
     ClientRuntime<EnvironmentPlatform>,
 ) {
+    lane_fixture_at("http://localhost:5181")
+}
+
+fn lane_fixture_at(
+    origin: &str,
+) -> (
+    LocalPool,
+    Spawner,
+    FakeEnvironment,
+    ClientRuntime<EnvironmentPlatform>,
+) {
     let mut pool = LocalPool::new();
     let spawner = pool.spawner();
     let spawn: Spawner = Rc::new(move |future| spawner.spawn_local(future).expect("spawn fixture"));
-    let server = FakeEnvironment::at_origin("local", "http://localhost:5181", spawn.clone());
+    let server = FakeEnvironment::at_origin("local", origin, spawn.clone());
     server.set_shell(environment::shell(&[("same-id", "Local thread")]));
     server.set_permissions(&[
         "orchestration:read",
@@ -425,4 +436,380 @@ fn lane_33_a_frozen_active_preview_can_be_discarded_after_clearing_its_prompt() 
     let document = document.borrow();
     assert!(document["draftThreadsByThreadKey"]["draft-a"].is_object());
     assert!(document["draftsByThreadKey"]["draft-a"].is_null());
+}
+
+fn local_thread() -> ThreadKey {
+    ThreadKey {
+        environment: EnvironmentId("local".into()),
+        thread: ThreadId("same-id".into()),
+    }
+}
+
+fn drop_resource(path: &std::path::Path) -> crate::platform::HostResource {
+    resource_from_uri(
+        url::Url::from_file_path(path)
+            .expect("fixture URI")
+            .as_str(),
+    )
+    .expect("drop resource")
+}
+
+fn assert_drop_rejection(names: &[&str], expected: &str, staged_names: &[&str]) {
+    use crate::platform::PlatformError;
+    let (mut pool, _, _, client) = lane_fixture();
+    let key = local_thread();
+    let temp = DropFixture::new();
+    std::fs::write(temp.0.join("good.txt"), b"ok").expect("valid file");
+    std::fs::write(temp.0.join("huge.log"), [b'x'; 1025]).expect("oversized file");
+    std::fs::write(temp.0.join("empty.txt"), b"").expect("empty file");
+    std::fs::write(temp.0.join("vanished.txt"), b"gone by read").expect("file before staging");
+    let files = names
+        .iter()
+        .map(|name| drop_resource(&temp.0.join(name)))
+        .collect();
+    let result = pool.run_until(
+        client.stage_sidebar_files(key.clone(), files, |uri, limit| {
+            async move {
+                let path = url::Url::parse(&uri)
+                    .expect("URI")
+                    .to_file_path()
+                    .expect("path");
+                if path.ends_with("vanished.txt") {
+                    std::fs::remove_file(&path).expect("remove after classification");
+                }
+                let bytes = std::fs::read(path)
+                    .map_err(|_| PlatformError::InvalidData("fixture read failed".into()))?;
+                if bytes.len() as u64 > limit {
+                    return Err(PlatformError::TooLarge.into());
+                }
+                Ok(bytes)
+            }
+            .boxed_local()
+        }),
+    );
+    assert_eq!(result.expect_err("rejection").to_string(), expected);
+    assert_eq!(
+        client.thread_actions().local_thread_error(&key).as_deref(),
+        Some(expected)
+    );
+    let drafts = client.composer_drafts();
+    let document = drafts.document();
+    let document = document.borrow();
+    let draft = &document["draftsByThreadKey"][drafts.thread_draft_key(&key)];
+    let actual_names: Vec<_> = draft["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|file| file["name"].as_str().expect("attachment name"))
+        .collect();
+    assert_eq!(actual_names, staged_names);
+}
+
+#[test]
+fn lane_33_drop_reports_oversize_with_the_picker_copy() {
+    assert_drop_rejection(
+        &["huge.log"],
+        "'huge.log' exceeds the 1 KB attachment limit.",
+        &[],
+    );
+}
+
+#[test]
+fn lane_33_drop_reports_empty_with_the_picker_copy() {
+    assert_drop_rejection(
+        &["empty.txt"],
+        "'empty.txt' is empty or could not be read.",
+        &[],
+    );
+}
+
+#[test]
+fn lane_33_drop_reports_a_file_that_vanishes_after_classification() {
+    assert_drop_rejection(
+        &["vanished.txt"],
+        "'vanished.txt' is empty or could not be read.",
+        &[],
+    );
+}
+
+#[test]
+fn lane_33_mixed_drop_keeps_valid_files_and_reports_the_last_rejection() {
+    assert_drop_rejection(
+        &["good.txt", "huge.log", "vanished.txt"],
+        "'vanished.txt' is empty or could not be read.",
+        &["good.txt"],
+    );
+}
+
+#[test]
+fn lane_33_successful_drop_keeps_an_error_presented_during_the_read() {
+    let (mut pool, _, _, client) = lane_fixture();
+    let key = local_thread();
+    let temp = DropFixture::new();
+    let file = temp.0.join("good.txt");
+    std::fs::write(&file, b"valid").expect("drop fixture");
+    let actions = client.thread_actions();
+    actions.set_local_thread_error(key.clone(), "Previous error".into());
+    let result = pool.run_until(client.stage_sidebar_files(
+        key.clone(),
+        vec![drop_resource(&file)],
+        |_, _| {
+            let (actions, key, file) = (actions.clone(), key.clone(), file.clone());
+            async move {
+                assert!(actions.local_thread_error(&key).is_none());
+                actions.set_local_thread_error(key, "Could not stop the turn".into());
+                Ok(std::fs::read(file).expect("read fixture"))
+            }
+            .boxed_local()
+        },
+    ));
+    result.expect("valid drop");
+    assert_eq!(
+        actions.local_thread_error(&key).as_deref(),
+        Some("Could not stop the turn")
+    );
+}
+
+#[test]
+fn lane_33_drop_does_not_read_beyond_one_hundred_attachments() {
+    let (mut pool, _, _, client) = lane_fixture();
+    let key = local_thread();
+    let drafts = client.composer_drafts();
+    pool.run_until(drafts.load()).expect("draft storage");
+    let draft_key = drafts.thread_draft_key(&key);
+    let files: Vec<_> = (0..99).map(|index| json!({
+        "type":"file","id":format!("existing-{index}"),"name":format!("existing-{index}.txt"),
+        "mimeType":"text/plain","sizeBytes":1,"dataUrl":"data:text/plain;base64,eA=="
+    })).collect();
+    drafts
+        .update(|document| {
+            document["draftsByThreadKey"][&draft_key]["files"] = json!(files);
+            Ok(())
+        })
+        .expect("seed 99 unique attachments");
+    let temp = DropFixture::new();
+    let reads = std::cell::Cell::new(0);
+    let result = pool.run_until(client.stage_sidebar_files(
+        key,
+        vec![
+            drop_resource(&temp.0.join("hundredth.txt")),
+            drop_resource(&temp.0.join("overflow.txt")),
+        ],
+        |_, _| {
+            reads.set(reads.get() + 1);
+            async { Ok(b"x".to_vec()) }.boxed_local()
+        },
+    ));
+    assert_eq!(reads.get(), 1, "the overflowing file must never be read");
+    assert_eq!(
+        drafts.document().borrow()["draftsByThreadKey"][draft_key]["files"]
+            .as_array()
+            .expect("file list")
+            .len(),
+        100
+    );
+    assert_eq!(
+        result.expect_err("attachment cap").to_string(),
+        "You can attach up to 100 files per message."
+    );
+}
+
+#[test]
+fn lane_33_draft_projection_orders_dates_and_counts_file_only_previews() {
+    let document = json!({
+        "draftThreadsByThreadKey": {
+            "a-older": {"environmentId":"local","projectId":"project","createdAt":"2026-06-20T00:00:00Z"},
+            "z-newer": {"environmentId":"local","projectId":"project","createdAt":"2026-06-21T00:00:00Z"}
+        },
+        "draftsByThreadKey": {
+            "a-older": {"prompt":"Earlier"},
+            "z-newer": {"files":[{"id":"file-1"},{"id":"file-2"}]}
+        }
+    });
+    let live = sidebar_drafts(&document);
+    assert_eq!(
+        live.rows
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
+        ["z-newer", "a-older"]
+    );
+    assert_eq!(live.rows[0].preview, DraftPreview::Attachments(2));
+    let visible = DraftBlock::default().rows(&live, Some("z-newer".into()), None);
+    assert_eq!(
+        visible
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
+        ["z-newer", "a-older"],
+        "freezing the active draft must preserve its place in the date order"
+    );
+}
+
+#[test]
+fn lane_33_undo_preserves_a_replacement_project_mapping() {
+    let (mut pool, _, _, client) = lane_fixture();
+    let drafts = client.composer_drafts();
+    pool.run_until(drafts.load()).expect("draft storage");
+    seed_draft(&client, "draft-a", "Old", environment::NOW);
+    seed_draft(&client, "draft-b", "New", environment::NOW);
+    let actions = client.thread_actions();
+    assert!(actions.discard_sidebar_draft("draft-a").expect("discard"));
+    drafts
+        .update(|document| {
+            document["logicalProjectDraftThreadKeyByLogicalProjectKey"]["draft-a"] =
+                json!("draft-b");
+            Ok(())
+        })
+        .expect("replace mapping while Undo is available");
+    assert_eq!(
+        pool.run_until(actions.undo_latest_thread_action())
+            .expect("undo"),
+        1
+    );
+    assert_eq!(drafts.view_key("draft-a").prompt.as_ref(), "Old");
+    assert_eq!(
+        drafts.document().borrow()["logicalProjectDraftThreadKeyByLogicalProjectKey"]["draft-a"],
+        "draft-b"
+    );
+}
+
+#[test]
+fn lane_33_folder_drop_refuses_a_connected_non_loopback_route() {
+    let (mut pool, _, server, client) = lane_fixture_at("https://remote.localhost:5181");
+    let local = EnvironmentId("local".into());
+    let connection = client.client(&local).expect("live route");
+    assert!(
+        connection.session().is_some(),
+        "the fake transport is connected"
+    );
+    assert!(client.store().shared_shell(&local).is_some());
+    let add = client.add_project();
+    assert!(!add.desktop_drop_ready(&local));
+    let temp = DropFixture::new();
+    let result = pool.run_until(add.open_dropped_folder(
+        &local,
+        temp.0.to_str().expect("fixture path").into(),
+        Os::Linux,
+    ));
+    assert!(matches!(result, Err(ClientError::Disconnected)));
+    assert!(server.calls("projects.mutate").is_empty());
+}
+
+fn archived_folder(client: &ClientRuntime<EnvironmentPlatform>, path: &str) -> Value {
+    let mut snapshot = environment::shell(&[]);
+    snapshot["snapshotSequence"] = json!(2);
+    snapshot["projects"][0]["workspaceRoot"] = json!(path);
+    snapshot["projects"][0]["archivedAt"] = json!(environment::NOW);
+    let store = client.store();
+    let local = EnvironmentId("local".into());
+    let generation = store.snapshot().environments[&local].session;
+    store.apply_shell(
+        &local,
+        generation,
+        vec![
+            serde_json::from_value(json!({"kind":"snapshot","snapshot":snapshot}))
+                .expect("archived project"),
+        ],
+    );
+    snapshot
+}
+
+#[test]
+fn lane_33_folder_drop_reports_failed_unarchive_and_still_opens_project() {
+    let (mut pool, _, server, client) = lane_fixture();
+    let temp = DropFixture::new();
+    let path = temp.0.to_str().expect("fixture path");
+    archived_folder(&client, path);
+    server.reply(
+        "projects.mutate",
+        Err(json!({"_tag":"ProjectMutationError","commandId":"failed-unarchive","message":"disk is read-only"})),
+    );
+    let add = client.add_project();
+    let result = pool.run_until(add.open_dropped_folder(
+        &EnvironmentId("local".into()),
+        path.into(),
+        Os::Linux,
+    ));
+    let calls = server.calls("projects.mutate");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["type"], "project.update");
+    assert_eq!(calls[0]["archived"], false);
+    let Destination::Draft(id) = result.expect("open even when unarchive fails") else {
+        panic!("expected a draft");
+    };
+    assert_eq!(
+        client
+            .draft_project_key(&id)
+            .expect("opened project")
+            .project,
+        ProjectId("project".into())
+    );
+    let notices = add.notices();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].title, "Failed to unarchive project");
+    assert_eq!(notices[0].description, "disk is read-only");
+    use crate::navigation::new_thread::{NewThreadView, Target};
+    let view = pool.run_until(client.new_threads().resolve(&Target::Draft(id)));
+    let NewThreadView::Draft(view) = view.expect("resolve opened draft") else {
+        panic!("expected the draft composer");
+    };
+    assert_eq!(view.project_title, "Project");
+    assert_eq!(view.disabled_reason, None);
+    assert!(
+        view.projects
+            .iter()
+            .all(|project| project.title != "Project")
+    );
+}
+
+#[test]
+fn lane_33_folder_drop_rechecks_session_after_unarchive() {
+    let (mut pool, spawn, server, client) = lane_fixture();
+    let temp = DropFixture::new();
+    let path = temp.0.to_str().expect("fixture path").to_owned();
+    let snapshot = archived_folder(&client, &path);
+    let local = EnvironmentId("local".into());
+    let release = server.defer_reply("projects.mutate");
+    let (send, result) = futures::channel::oneshot::channel();
+    let add = client.add_project();
+    let opening = add.clone();
+    let target = local.clone();
+    spawn(
+        async move {
+            let _ = send.send(opening.open_dropped_folder(&target, path, Os::Linux).await);
+        }
+        .boxed_local(),
+    );
+    pool.run_until_stalled();
+    assert_eq!(server.calls("projects.mutate").len(), 1);
+    let store = client.store();
+    let generation = store.begin_session(local.clone());
+    store.apply_shell(
+        &local,
+        generation,
+        vec![
+            serde_json::from_value(json!({"kind":"snapshot","snapshot":snapshot}))
+                .expect("replacement shell"),
+        ],
+    );
+    assert!(
+        add.desktop_drop_ready(&local),
+        "the replacement still has the same connected route, shell, and config"
+    );
+    let mut project = snapshot["projects"][0].clone();
+    project["archivedAt"] = Value::Null;
+    project["deletedAt"] = Value::Null;
+    release
+        .send(Ok(project))
+        .expect("old unarchive acknowledgement");
+    let result = pool.run_until(result).expect("drop result");
+    assert!(
+        matches!(result, Err(ClientError::SessionChanged)),
+        "{result:?}"
+    );
+    assert!(
+        add.notices().is_empty(),
+        "the stale unarchive does not report an error in the replacement session"
+    );
 }

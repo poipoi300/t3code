@@ -765,8 +765,10 @@ impl ChatSessionMemory {
         self.local_thread_errors.insert(thread, error);
     }
     pub fn is_thread_error_dismissed(&self, thread: &ThreadKey, error: &str) -> bool {
-        self.dismissed_thread_errors
-            .contains(&(thread.clone(), error.into()))
+        self.local_thread_error(thread) != Some(error)
+            && self
+                .dismissed_thread_errors
+                .contains(&(thread.clone(), error.into()))
     }
 
     pub fn dismiss_branch_mismatch(&mut self, key: String) {

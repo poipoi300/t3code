@@ -1702,15 +1702,19 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
             .is_some_and(Option::is_some)
         {
             let endpoint = self.endpoint(&existing.environment)?;
-            if let Err(error) = self.unarchive_project(&existing, &endpoint).await {
-                self.state.notices.borrow_mut().push(Notice {
-                    title: "Failed to unarchive project".into(),
-                    description: error.to_string(),
-                    warning: true,
-                });
-            }
+            let unarchive = self.unarchive_project(&existing, &endpoint).await;
+            self.report_unarchive_result(unarchive);
         }
         self.open_existing(existing.key()).await
+    }
+    fn report_unarchive_result(&self, unarchive: Result<(), ClientError>) {
+        if let Err(error) = unarchive {
+            self.state.notices.borrow_mut().push(Notice {
+                title: "Failed to unarchive project".into(),
+                description: error.to_string(),
+                warning: true,
+            });
+        }
     }
     async fn unarchive_project(
         &self,
@@ -1870,20 +1874,22 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
         }
         let endpoint = self.endpoint(environment)?;
         let generation = self.generation(environment);
-        let key = if let Some(existing) = operations::find_existing_add_project(
+        let (key, unarchive) = if let Some(existing) = operations::find_existing_add_project(
             &self.all_projects(),
             environment,
             &workspace_root,
         ) {
-            if existing
+            let unarchive = if existing
                 .project
                 .archived_at
                 .as_ref()
                 .is_some_and(Option::is_some)
             {
-                self.unarchive_project(existing, &endpoint).await?;
-            }
-            existing.key()
+                self.unarchive_project(existing, &endpoint).await
+            } else {
+                Ok(())
+            };
+            (existing.key(), unarchive)
         } else {
             let project_id = ProjectId(operations::allocate_command_id(&self.platform, None)?.0);
             let command = operations::build_project_create_command(
@@ -1905,11 +1911,12 @@ impl<P: Platform + Clone + 'static> AddProjectSession<P> {
                 project: project_id,
             };
             self.wait_project(&key, generation, changes, 10_000).await?;
-            key
+            (key, Ok(()))
         };
         if self.generation(environment) != generation || !self.desktop_drop_ready(environment) {
             return Err(ClientError::SessionChanged);
         }
+        self.report_unarchive_result(unarchive);
         self.open_draft(key).await
     }
 

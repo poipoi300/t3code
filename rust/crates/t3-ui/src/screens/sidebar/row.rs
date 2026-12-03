@@ -59,6 +59,11 @@ pub(super) fn local_clipboard_write(
 
 type Thread = Memo<Option<Shared<OrchestrationV2ThreadShell>>>;
 
+pub type FolderDropOutcome = (
+    Result<Route, ClientError>,
+    Vec<t3_client::navigation::project_flow::Notice>,
+);
+
 /// The client's thread operations a row uses: its action menu, its actions and rename.
 pub trait RowThreadActions {
     fn menu(&self, key: &ThreadKey) -> ThreadActionMenu;
@@ -88,8 +93,8 @@ pub trait RowThreadActions {
         _: t3_client::types::EnvironmentId,
         _: String,
         _: t3_contracts::environment::ExecutionEnvironmentPlatformOs,
-    ) -> LocalBoxFuture<'static, Result<Route, ClientError>> {
-        Box::pin(async { Err(ClientError::Disconnected) })
+    ) -> LocalBoxFuture<'static, FolderDropOutcome> {
+        Box::pin(async { (Err(ClientError::Disconnected), Vec::new()) })
     }
 
     fn stage_sidebar_files(
@@ -283,16 +288,18 @@ impl<P: t3_client::platform::Platform + Clone + 'static> RowThreadActions
         environment: t3_client::types::EnvironmentId,
         path: String,
         os: t3_contracts::environment::ExecutionEnvironmentPlatformOs,
-    ) -> LocalBoxFuture<'static, Result<Route, ClientError>> {
+    ) -> LocalBoxFuture<'static, FolderDropOutcome> {
         use t3_client::navigation::new_thread::Destination;
         let service = self.add_project();
         Box::pin(async move {
-            Ok(
-                match service.open_dropped_folder(&environment, path, os).await? {
+            let route = service
+                .open_dropped_folder(&environment, path, os)
+                .await
+                .map(|destination| match destination {
                     Destination::Draft(id) => Route::Draft(id),
                     Destination::Thread(key) => Route::Thread(key),
-                },
-            )
+                });
+            (route, service.notices())
         })
     }
 

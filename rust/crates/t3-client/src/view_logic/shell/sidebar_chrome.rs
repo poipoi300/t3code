@@ -193,7 +193,7 @@ impl DraftBlock {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DroppedFolder {
-    pub path: String,
+    pub path: Option<String>,
     pub name: String,
 }
 

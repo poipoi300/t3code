@@ -254,9 +254,10 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
         *self.state.last_used.borrow_mut() = last_used;
         self.state.changed.invalidate();
     }
-    pub fn projects(&self) -> Vec<EnvironmentProject> {
-        let snapshot = self.runtime.store().snapshot();
-        let mut projects = snapshot
+    fn shell_projects(
+        snapshot: &crate::store::StoreSnapshot,
+    ) -> impl Iterator<Item = EnvironmentProject> + '_ {
+        snapshot
             .environments
             .iter()
             .flat_map(|(environment, state)| {
@@ -280,6 +281,11 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
                         })
                 })
             })
+    }
+
+    pub fn projects(&self) -> Vec<EnvironmentProject> {
+        let snapshot = self.runtime.store().snapshot();
+        let mut projects = Self::shell_projects(&snapshot)
             .filter(|p| p.project.archived_at.as_ref().is_none_or(Option::is_none))
             .collect::<Vec<_>>();
         let activity = |project: &EnvironmentProject| {
@@ -309,8 +315,8 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
         projects
     }
     fn project(&self, key: &ProjectKey) -> Result<EnvironmentProject, ClientError> {
-        self.projects()
-            .into_iter()
+        let snapshot = self.runtime.store().snapshot();
+        Self::shell_projects(&snapshot)
             .find(|p| p.key() == *key)
             .ok_or_else(|| {
                 ClientError::InvalidPayload("The project is no longer available.".into())

@@ -401,12 +401,16 @@ fn DraftAndBadgeFixture() -> impl IntoElement {
     let entries = ["local", "remote"].map(|id| {
         let environment = EnvironmentId(id.into());
         let generation = store.begin_session(environment.clone());
-        let mut project = project("T3");
-        project["repositoryIdentity"] = json!({"canonicalKey":"github.com/t3/code",
+        let mut shared = project("T3");
+        shared["repositoryIdentity"] = json!({"canonicalKey":"github.com/t3/code",
             "locator":{"source":"git-remote","remoteName":"origin","remoteUrl":"https://github.com/t3/code.git"}});
+        let mut projects = vec![shared];
+        if id == "local" {
+            projects.push(project("Other project"));
+        }
         store.apply_shell(&environment, generation, vec![serde_json::from_value(json!({
             "kind":"snapshot","snapshot":{"schemaVersion":1,"snapshotSequence":1,"threads":[],
-            "projects":[project],"archivedThreads":[]}
+            "projects":projects,"archivedThreads":[]}
         })).expect("shell")]);
         let mut config: Value = serde_json::from_str(
             include_str!("../../../../fixtures/samples/ServerConfig.jsonl").lines().next().expect("sample")
@@ -451,6 +455,7 @@ fn DraftAndBadgeFixture() -> impl IntoElement {
         spawner.clone(),
     );
     let drafts = client.composer_drafts();
+    let other_drafts = drafts.clone();
     provide_context(RowThreadActionsRuntime(Rc::new(client)));
     spawner(
         async move {
@@ -482,6 +487,33 @@ fn DraftAndBadgeFixture() -> impl IntoElement {
         .w_full()
         .h_full()
         .child(view().flex_1().min_h(px(0.0)).child(sidebar()))
+        .child(
+            nsh_base::button()
+                .test_id("seed-other-draft")
+                .on_press(move || {
+                    other_drafts
+                        .update(|document| {
+                            web_sessions::set_logical_project(
+                                document,
+                                "other-project",
+                                &t3_contracts::environment::ScopedProjectRef {
+                                    environment_id: EnvironmentId("local".into()),
+                                    project_id: t3_client::types::ProjectId("Other project".into()),
+                                },
+                                "draft-other",
+                                &json!({}),
+                                "2026-11-14T10:00:00.000Z",
+                                &Default::default(),
+                            );
+                            Ok(())
+                        })
+                        .expect("seed out-of-scope session");
+                    other_drafts
+                        .set_prompt_key("draft-other", "Out-of-scope draft".into(), 0)
+                        .expect("seed other prompt");
+                })
+                .child(text("Seed other draft")),
+        )
         .child(text(move || format!("route:{}", nav.top().path())))
 }
 
@@ -530,4 +562,72 @@ fn lane_33_project_picker_shows_also_on_badge() {
         .expect("open project picker");
     app.wait_for("role:image[Also on Build VM]")
         .expect("merged project environment badge");
+}
+
+#[test]
+fn lane_33_draft_block_follows_the_mounted_project_filter() {
+    let _lock = LANE33_MOUNT.lock().expect("mount lock");
+    let mut app = mount_draft_and_badge();
+    app.wait_for("Draft prompt").expect("initial draft");
+    app.press("id:seed-other-draft")
+        .expect("seed another project");
+    app.wait_for("Out-of-scope draft")
+        .expect("all-projects draft");
+    app.press("role:button[Filter threads by project]")
+        .expect("open project selector");
+    app.press("role:menuitem[Other project]")
+        .expect("scope to the other project");
+    app.wait_for_gone("text:Draft prompt", nsh_testing::WAIT)
+        .expect("excluded draft is removed by the mounted project filter");
+    assert!(app.screen().shows("Out-of-scope draft"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn lane_33_special_paths_report_the_typescript_folder_notices() {
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+    let _lock = LANE33_MOUNT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp = SidebarDropFixture::new("special-drop");
+    let fifo = temp.0.join("pipe");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    let broken = temp.0.join("broken");
+    let looping = temp.0.join("looping");
+    let device = temp.0.join("device");
+    symlink(temp.0.join("missing"), &broken).expect("broken link");
+    symlink(&looping, &looping).expect("looping link");
+    symlink("/dev/null", &device).expect("device link");
+    let non_utf8 = temp.0.join(std::ffi::OsStr::from_bytes(b"bad-\xff-folder"));
+    std::fs::create_dir(&non_utf8).expect("non-UTF-8 folder");
+
+    let mut app = start(DESKTOP);
+    pair(&mut app);
+    app.drop_files(
+        "id:sidebar-folder-drop",
+        [fifo, broken, looping, device]
+            .iter()
+            .map(|path| format!("file://{}", path.display()))
+            .collect(),
+    )
+    .expect("drop non-folders");
+    app.wait_for("Only folders can be added as projects")
+        .expect("notice for unusable files");
+    app.wait_for("Drop files on a thread to attach them.")
+        .expect("file guidance");
+    app.drop_files(
+        "id:sidebar-folder-drop",
+        vec![format!("{}/bad-%FF-folder", temp.uri())],
+    )
+    .expect("drop unrepresentable folder");
+    app.wait_for("Could not add \"bad-\u{fffd}-folder\"")
+        .expect("notice for invalid folder path");
+    app.wait_for("T3 Code could not read the folder's path.")
+        .expect("folder guidance");
 }

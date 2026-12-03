@@ -81,7 +81,6 @@ impl DropZone {
 
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         {
-            use crate::i18n::{Value, tr};
             use t3_client::ClientError;
 
             let uris = uris.to_vec();
@@ -108,14 +107,25 @@ impl DropZone {
                             }
                             nav.open(crate::state::nav::Route::Thread(key));
                         }
-                        if let Err(error) = result {
-                            super::actions::failed("Failed to attach files", error);
-                        }
                     } else {
                         show_notice(DropNotice::FilesNeedThread);
                     }
                 }
-                if dropped.folders.is_empty() {
+                let folders: Vec<_> = dropped
+                    .folders
+                    .into_iter()
+                    .filter_map(|folder| match folder.path {
+                        Some(path) => Some((path, folder.name)),
+                        None => {
+                            show_folder_failure(
+                                folder.name,
+                                Text::from("T3 Code could not read the folder's path."),
+                            );
+                            None
+                        }
+                    })
+                    .collect();
+                if folders.is_empty() {
                     return;
                 }
                 let Some(client) = client else {
@@ -127,31 +137,29 @@ impl DropZone {
                     show_notice(DropNotice::LocalDisconnected);
                     return;
                 };
-                for folder in dropped.folders {
-                    match client
+                for (path, name) in folders {
+                    let (route, notices) = client
                         .add_dropped_folder(
                             local.clone(),
-                            folder.path,
+                            path,
                             t3_platform::drop_paths::operating_system(),
                         )
-                        .await
-                    {
+                        .await;
+                    for notice in notices {
+                        toast_manager().add(stacked_thread_toast(ToastOptions {
+                            variant: Variant::Error,
+                            title: Text::client_key(notice.title),
+                            description: Some(Text::content(notice.description)),
+                            ..Default::default()
+                        }));
+                    }
+                    match route {
                         Ok(route) => nav.open(route),
                         Err(ClientError::Disconnected | ClientError::SessionChanged) => {
                             show_notice(DropNotice::LocalDisconnected);
                             break;
                         }
-                        Err(error) => {
-                            toast_manager().add(stacked_thread_toast(ToastOptions {
-                                variant: Variant::Error,
-                                title: Text::content(tr(
-                                    "Could not add \"{folder}\"",
-                                    &[("folder", Value::Text(folder.name))],
-                                )),
-                                description: Some(Text::content(error.to_string())),
-                                ..Default::default()
-                            }));
-                        }
+                        Err(error) => show_folder_failure(name, Text::content(error.to_string())),
                     }
                 }
             });
@@ -159,6 +167,21 @@ impl DropZone {
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         let _ = (self.client, self.tasks, self.queue, target, nav);
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn show_folder_failure(name: String, description: Text) {
+    use crate::i18n::{Value, tr};
+
+    toast_manager().add(stacked_thread_toast(ToastOptions {
+        variant: Variant::Error,
+        title: Text::content(tr(
+            "Could not add \"{folder}\"",
+            &[("folder", Value::Text(name))],
+        )),
+        description: Some(description),
+        ..Default::default()
+    }));
 }
 
 fn show_notice(notice: DropNotice) {
