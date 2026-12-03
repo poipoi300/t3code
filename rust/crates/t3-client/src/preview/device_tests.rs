@@ -1263,3 +1263,32 @@ fn settings_device_commands_refuse_an_old_session_before_sending() {
     }
     f.assert_no_commands();
 }
+
+#[test]
+fn settings_configure_requires_only_settings_write() {
+    let mut write_only = Fixture::new(&["settings:write"], true);
+    write_only.server.reply(CONFIGURE, Ok(state_value()));
+    let session = settings_session(&write_only);
+    assert!(session.writable());
+    write_only
+        .pool
+        .run_until(session.configure(Some(true), None))
+        .expect("settings:write alone configures device support");
+    assert_eq!(
+        write_only.server.calls(CONFIGURE),
+        [json!({"enabled": true, "onboardingCompleted": true})]
+    );
+
+    let mut read_only = Fixture::new(&["orchestration:read"], true);
+    let session = settings_session(&read_only);
+    assert!(!session.writable());
+    let err = read_only
+        .pool
+        .run_until(session.configure(Some(true), None))
+        .expect_err("orchestration:read without settings:write refuses configure");
+    assert!(
+        matches!(err, ClientError::PermissionDenied { .. }),
+        "{err:?}"
+    );
+    read_only.assert_no_commands();
+}

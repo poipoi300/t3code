@@ -160,7 +160,7 @@ impl DeviceSession {
             &self.scheduler,
             self.environment.clone(),
             || self.session(),
-            AuthEnvironmentScope::SettingsWrite,
+            &[AuthEnvironmentScope::SettingsWrite],
             DeviceConfigureInput {
                 enabled: hub.map(Some),
                 agent_access_enabled: agent.map(Some),
@@ -189,7 +189,7 @@ impl DeviceSession {
             &self.scheduler,
             self.environment.clone(),
             || self.session(),
-            scope,
+            &[AuthEnvironmentScope::OrchestrationRead, scope],
             input,
         )
         .await

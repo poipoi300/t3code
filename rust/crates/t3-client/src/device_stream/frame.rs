@@ -44,30 +44,6 @@ pub struct DeviceImage {
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 const PNG_IEND: [u8; 12] = [0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82];
 
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0_u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
-            bit += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-};
-
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = !0_u32;
-    for &byte in bytes {
-        crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize];
-    }
-    !crc
-}
-
 /// Accepts a complete PNG or JPEG whose declared dimensions are within the caps.
 pub fn validate_image(bytes: Vec<u8>) -> Result<DeviceImage, FrameError> {
     if bytes.is_empty() {
@@ -129,7 +105,7 @@ fn png_size(bytes: &[u8]) -> Result<(u32, u32), FrameError> {
         return Err(FrameError::Malformed);
     }
     let header_crc = u32::from_be_bytes([header[21], header[22], header[23], header[24]]);
-    if crc32(&header[4..21]) != header_crc {
+    if crc32fast::hash(&header[4..21]) != header_crc {
         return Err(FrameError::Malformed);
     }
     let mut at = 8 + 25;
@@ -158,7 +134,7 @@ fn png_size(bytes: &[u8]) -> Result<(u32, u32), FrameError> {
             bytes[end - 2],
             bytes[end - 1],
         ]);
-        if crc32(&bytes[at + 4..end - 4]) != crc {
+        if crc32fast::hash(&bytes[at + 4..end - 4]) != crc {
             return Err(FrameError::Malformed);
         }
         match &chunk_header[4..8] {

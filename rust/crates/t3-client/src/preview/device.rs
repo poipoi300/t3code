@@ -488,7 +488,7 @@ impl<P: Platform + Clone + 'static> DevicePreview<P> {
                     selected.filter(|thread| *thread == &self.thread),
                 )
             },
-            scope,
+            &[AuthEnvironmentScope::OrchestrationRead, scope],
             input,
         )
         .await
@@ -501,16 +501,14 @@ pub(crate) async fn execute_device_command<
     scheduler: &crate::services::scheduling::CommandScheduler,
     environment: crate::types::EnvironmentId,
     resolve: impl Fn() -> Result<SessionEndpoint, ClientError>,
-    scope: AuthEnvironmentScope,
+    required_scopes: &[AuthEnvironmentScope],
     input: M::Payload,
 ) -> Result<M::Success, ClientError> {
     let check = || -> Result<SessionEndpoint, ClientError> {
         let endpoint = resolve()?;
-        require_scope::<WsSubscribeDeviceStateRpc>(
-            &endpoint,
-            AuthEnvironmentScope::OrchestrationRead,
-        )?;
-        require_scope::<M>(&endpoint, scope)?;
+        for &scope in required_scopes {
+            require_scope::<M>(&endpoint, scope)?;
+        }
         Ok(endpoint)
     };
     check()?;

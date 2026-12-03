@@ -26,15 +26,16 @@ pub(crate) fn jpeg(width: u16, height: u16) -> Vec<u8> {
     bytes
 }
 
+fn png_chunk(tag: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut out = (data.len() as u32).to_be_bytes().to_vec();
+    out.extend(tag);
+    out.extend(data);
+    out.extend(crc32_for_fixture(&out[4..]).to_be_bytes());
+    out
+}
+
 fn crc32_for_fixture(bytes: &[u8]) -> u32 {
-    let mut crc = !0_u32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
-        }
-    }
-    !crc
+    crc32fast::hash(bytes)
 }
 
 fn xorshift(state: &mut u64) -> u64 {
@@ -199,43 +200,88 @@ fn segment_bomb(len: usize) -> Vec<u8> {
     bytes
 }
 
+fn jpeg_entropy_bomb(len: usize, pair: [u8; 2]) -> Vec<u8> {
+    let mut bytes = jpeg(16, 16);
+    bytes.truncate(bytes.len() - 2);
+    while bytes.len() + 4 <= len {
+        bytes.extend(pair);
+    }
+    bytes.extend([0xFF, 0xD9]);
+    bytes
+}
+
+fn png_chunks_bomb(len: usize) -> Vec<u8> {
+    let mut bytes = png(16, 16);
+    bytes.truncate(bytes.len() - PNG_IEND.len());
+    let chunk = png_chunk(b"tEXt", &[]);
+    while bytes.len() + chunk.len() + PNG_IEND.len() <= len {
+        bytes.extend(&chunk);
+    }
+    bytes.extend(PNG_IEND);
+    bytes
+}
+
+fn png_idat_bomb(len: usize) -> Vec<u8> {
+    let mut bytes = png(16, 16)[..33].to_vec();
+    let payload_len = len.saturating_sub(33 + 12 + PNG_IEND.len());
+    bytes.extend(png_chunk(b"IDAT", &vec![0xAB; payload_len]));
+    bytes.extend(PNG_IEND);
+    bytes
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn validation_cost_grows_linearly_with_the_frame() {
-    // Every measurement validates 4 MiB in all, so the scheduler's accounting tick is noise. A
-    // run past `budget` stops early: a super-linear scan fails at once instead of running on.
+    // Hardware-accelerated CRC32 finishes 4 MiB in under one kernel schedstat tick (~1 ms); floor
+    // fast runs at one tick so sub-tick runs compare against real CPU work rather than `1 ns`.
     const TOTAL: usize = 4 * 1024 * 1024;
-    let cost = |len: usize, budget: u64| {
-        let frame = segment_bomb(len);
-        (0..3)
-            .map(|_| {
-                let start = thread_cpu_ns();
-                for _ in 0..TOTAL.div_ceil(len) {
-                    assert!(validate_image(frame.clone()).is_ok());
-                    if thread_cpu_ns() - start > budget {
-                        break;
+    const NOISE_FLOOR_NS: u64 = 5_000_000;
+    type ShapeBuilder = (&'static str, fn(usize) -> Vec<u8>);
+    let shapes: [ShapeBuilder; 5] = [
+        ("jpeg_segments", segment_bomb),
+        ("jpeg_entropy_ff00", |len| {
+            jpeg_entropy_bomb(len, [0xFF, 0x00])
+        }),
+        ("jpeg_entropy_rst", |len| {
+            jpeg_entropy_bomb(len, [0xFF, 0xD0])
+        }),
+        ("png_chunks", png_chunks_bomb),
+        ("png_idat", png_idat_bomb),
+    ];
+    for (name, build) in shapes {
+        let cost = |len: usize, budget: u64| {
+            let frame = build(len);
+            (0..3)
+                .map(|_| {
+                    let start = thread_cpu_ns();
+                    for _ in 0..TOTAL.div_ceil(len) {
+                        assert!(validate_image(frame.clone()).is_ok(), "{name} {len}");
+                        if thread_cpu_ns() - start > budget {
+                            break;
+                        }
                     }
-                }
-                thread_cpu_ns() - start
-            })
-            .min()
-            .expect("three runs")
-            .max(1)
-    };
-    // Frames sixteen times larger cost the same per byte. A scan that rescans what it passed
-    // costs sixteen times as much per byte; the small pair comes first so it fails in seconds.
-    let small = cost(4 * 1024, u64::MAX);
-    let medium = cost(64 * 1024, small * 3);
-    assert!(
-        medium <= small * 3,
-        "4 MiB in 64 KiB frames took {medium} ns of CPU, in 4 KiB frames {small} ns"
-    );
-    // Up to the largest frame the hub may send.
-    let large = cost(MAX_FRAME_BYTES, medium * 4 * 3);
-    assert!(
-        large <= medium * 4 * 3,
-        "16 MiB took {large} ns of CPU, 4 MiB in 64 KiB frames {medium} ns"
-    );
+                    thread_cpu_ns() - start
+                })
+                .min()
+                .expect("three runs")
+                .max(1)
+        };
+        // Frames sixteen times larger cost the same per byte. A scan that rescans what it passed
+        // costs sixteen times as much per byte; the small pair comes first so it fails in seconds.
+        let small = cost(4 * 1024, u64::MAX).max(NOISE_FLOOR_NS);
+        let medium = cost(64 * 1024, small * 3);
+        assert!(
+            medium <= small * 3,
+            "{name}: 4 MiB in 64 KiB frames took {medium} ns of CPU, in 4 KiB frames {small} ns"
+        );
+        // Up to the largest frame the hub may send.
+        let medium_floor = medium.max(NOISE_FLOOR_NS);
+        let large = cost(MAX_FRAME_BYTES, medium_floor * 4 * 3);
+        assert!(
+            large <= medium_floor * 4 * 3,
+            "{name}: 16 MiB took {large} ns of CPU, 4 MiB in 64 KiB frames {medium_floor} ns"
+        );
+    }
 }
 
 #[test]
@@ -250,6 +296,19 @@ fn png_rejects_an_early_iend() {
     let mut bytes = png(100, 100);
     bytes.splice(33..33, PNG_IEND);
     assert!(validate_image(bytes).is_err());
+}
+
+#[test]
+fn png_rejects_chunks_after_iend() {
+    let mut bytes = png(100, 100);
+    bytes.extend(png_chunk(b"tEXt", b"a\0b"));
+    bytes.extend(PNG_IEND);
+    assert_eq!(validate_image(bytes), Err(FrameError::Malformed));
+
+    let mut sized_iend = png(100, 100);
+    let insert_at = sized_iend.len() - PNG_IEND.len();
+    sized_iend.splice(insert_at..insert_at, png_chunk(b"IEND", b"x"));
+    assert_eq!(validate_image(sized_iend), Err(FrameError::Malformed));
 }
 
 #[test]
@@ -301,5 +360,23 @@ fn jpeg_rejects_a_second_frame_header_with_lying_dimensions() {
         second[9] = 0xc2;
         bytes.splice(27..27, second[8..27].iter().copied());
         assert!(validate_image(bytes).is_err(), "{w}x{h}");
+    }
+}
+
+#[test]
+fn jpeg_rejects_eoi_soi_and_tem_inside_entropy() {
+    for (name, marker) in [
+        ("EOI", [0xFF, 0xD9]),
+        ("SOI", [0xFF, 0xD8]),
+        ("TEM", [0xFF, 0x01]),
+    ] {
+        let mut bytes = jpeg(16, 16);
+        let insert_at = bytes.len() - 2;
+        bytes.splice(insert_at..insert_at, marker);
+        assert_eq!(
+            validate_image(bytes),
+            Err(FrameError::Malformed),
+            "{name} inside entropy data must be rejected"
+        );
     }
 }

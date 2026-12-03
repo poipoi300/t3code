@@ -872,17 +872,23 @@ fn a_watch_only_stream_never_opens_the_input_socket() {
     assert!(h.ended().is_none());
 }
 
-#[test]
-fn a_decode_failure_closes_the_socket_and_ends_the_stream() {
-    let mut pool = LocalPool::new();
-    let platform = HubPlatform::default();
-    let socket = HubSocket::default();
-    platform.hub.push_socket(socket.clone());
-    platform.hub.push_still(HubReply::Body(png(100, 200)));
+struct DecodeFailureFixture {
+    pool: LocalPool,
+    decode_failure: DecodeFailure,
+    end: Rc<RefCell<Option<StreamEnd>>>,
+    states: Rc<RefCell<Vec<StreamState>>>,
+    _inputs: InputSender,
+}
+
+fn spawn_decode_failure_stream(
+    platform: &HubPlatform,
+    target: DeviceTarget,
+) -> DecodeFailureFixture {
+    let pool = LocalPool::new();
     let states = Rc::new(RefCell::new(Vec::new()));
     let end = Rc::new(RefCell::new(None));
-    let (_inputs, receiver) = input_channel();
-    let stream = DeviceStream::new(platform.clone(), target(DevicePlatform::Android));
+    let (inputs, receiver) = input_channel();
+    let stream = DeviceStream::new(platform.clone(), target);
     let decode_failure = stream.decode_failure();
     let seen = states.clone();
     let end_out = end.clone();
@@ -894,25 +900,71 @@ fn a_decode_failure_closes_the_socket_and_ends_the_stream() {
             *end_out.borrow_mut() = Some(result);
         })
         .expect("spawn");
-    pool.run_until_stalled();
+    DecodeFailureFixture {
+        pool,
+        decode_failure,
+        end,
+        states,
+        _inputs: inputs,
+    }
+}
+
+#[test]
+fn a_decode_failure_closes_the_socket_and_ends_the_stream() {
+    let platform = HubPlatform::default();
+    let socket = HubSocket::default();
+    platform.hub.push_socket(socket.clone());
+    platform.hub.push_still(HubReply::Body(png(100, 200)));
+    let mut fx = spawn_decode_failure_stream(&platform, target(DevicePlatform::Android));
+    fx.pool.run_until_stalled();
     assert_eq!(
-        states.borrow().last().expect("state").status,
+        fx.states.borrow().last().expect("state").status,
         StreamStatus::Streaming
     );
-    decode_failure.fail();
-    pool.run_until_stalled();
+    fx.decode_failure.fail();
+    fx.pool.run_until_stalled();
     assert!(socket.closed_by_client());
     assert_eq!(
-        *end.borrow(),
+        *fx.end.borrow(),
         Some(StreamEnd::Failed(
             "Could not display the device stream. Reconnect to try again.".into()
         ))
     );
     assert!(matches!(
-        states.borrow().last().expect("final state").status,
+        fx.states.borrow().last().expect("final state").status,
         StreamStatus::Failed(_)
     ));
     platform.base.advance(1_000);
-    pool.run_until_stalled();
+    fx.pool.run_until_stalled();
     assert_eq!(platform.hub.screenshot_requests(), 1);
+}
+
+#[test]
+fn a_decode_failure_ends_a_watch_only_stream() {
+    let mut watch = target(DevicePlatform::Android);
+    watch.video_only = true;
+    let platform = HubPlatform::default();
+    for _ in 0..5 {
+        platform.hub.push_still(HubReply::Body(png(100, 200)));
+    }
+    let mut fx = spawn_decode_failure_stream(&platform, watch);
+    fx.pool.run_until_stalled();
+    assert_eq!(
+        fx.states.borrow().last().expect("state").status,
+        StreamStatus::Streaming
+    );
+    let shots_before = platform.hub.screenshot_requests();
+    assert_eq!(shots_before, 1);
+    assert!(platform.hub.socket_urls().is_empty());
+    fx.decode_failure.fail();
+    fx.pool.run_until_stalled();
+    assert_eq!(
+        *fx.end.borrow(),
+        Some(StreamEnd::Failed(
+            "Could not display the device stream. Reconnect to try again.".into()
+        ))
+    );
+    platform.base.advance(2_000);
+    fx.pool.run_until_stalled();
+    assert_eq!(platform.hub.screenshot_requests(), shots_before);
 }

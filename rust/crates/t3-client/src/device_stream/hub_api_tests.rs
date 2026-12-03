@@ -442,3 +442,24 @@ fn ax_bounds_cannot_overflow_or_go_negative_in_layout() {
         }
     }
 }
+
+#[test]
+fn ios_bounds_clamp_width_and_height_to_remaining_screen() {
+    let platform = HubPlatform::default();
+    platform.hub.push_still(HubReply::Body(
+        serde_json::to_vec(&json!([
+            {"frame": {"width": 100, "height": 200}, "children": [
+                {"AXUniqueId": "edge", "AXLabel": "Edge", "type": "Button",
+                 "frame": {"x": 80, "y": 150, "width": 50, "height": 100}}
+            ]}
+        ]))
+        .expect("iOS edge fixture"),
+    ));
+    let tree = ax(&platform, &ios_target());
+    assert_eq!(tree.elements.len(), 1);
+    let element = &tree.elements[0];
+    assert!((element.x - 0.8).abs() < 1e-9, "{element:?}");
+    assert!((element.y - 0.75).abs() < 1e-9, "{element:?}");
+    assert!(element.x + element.width <= 1.0 + 1e-9, "{element:?}");
+    assert!(element.y + element.height <= 1.0 + 1e-9, "{element:?}");
+}

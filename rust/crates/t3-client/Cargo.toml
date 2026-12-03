@@ -21,6 +21,7 @@ imara-diff.workspace = true
 url = "2"
 sha2 = "0.10"
 base64 = "0.22"
+crc32fast = "1"
 unicode-normalization = "0.1"
 unicode-segmentation = "1"
 unicode-general-category = "1"
