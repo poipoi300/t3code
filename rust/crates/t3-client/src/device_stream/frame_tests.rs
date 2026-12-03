@@ -149,4 +149,14 @@ fn png_chunks_must_start_with_a_legal_header_and_end_with_iend() {
     let mut no_end = png(10, 10);
     no_end.truncate(no_end.len() - 1);
     assert_eq!(validate_image(no_end), Err(FrameError::Truncated));
+    // The right length with a wrong trailer is cut off just the same.
+    let mut wrong_end = png(10, 10);
+    let last = wrong_end.len() - 1;
+    wrong_end[last] ^= 0xFF;
+    assert_eq!(validate_image(wrong_end), Err(FrameError::Truncated));
+    // An IEND trailer that overlaps the header is not a complete image.
+    let mut overlapping = png(10, 10)[..29].to_vec();
+    overlapping.extend(PNG_IEND);
+    assert!(overlapping.len() < 8 + 25 + PNG_IEND.len());
+    assert_eq!(validate_image(overlapping), Err(FrameError::Truncated));
 }
