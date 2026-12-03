@@ -51,6 +51,10 @@ impl Fixture {
         server.edit_config(|config| {
             config["settings"]["sourceControlHosts"]["bitbucket"] =
                 json!({"accessToken": "••••••", "email": "me@example.test", "apiToken": ""});
+            config["secretReferences"] = json!(true);
+            config["settings"]["secretProviders"] = json!({
+                "vault": {"kind":"one_password","label":"Personal vault","config":{"account":"my.1password.com"}}
+            });
         });
         let runtime = ClientRuntime::new(
             server.platform(),
@@ -66,6 +70,26 @@ impl Fixture {
             runtime,
             id,
         }
+    }
+
+    fn token(&mut self, value: SettingsSecretValue) -> Result<(), ForgeEditFailure> {
+        self.server.reply(
+            UPDATE,
+            Ok(serde_json::to_value(ServerSettings::default()).unwrap()),
+        );
+        let bound = self.runtime.settings_sessions().bind(&self.id).unwrap();
+        let edit = self.runtime.settings().edit_forge_credentials(
+            self.id.clone(),
+            bound,
+            SourceControlProviderKind("github".into()),
+            ForgeCredentialEdit::Token {
+                host: "github.com".into(),
+                value,
+            },
+        );
+        let outcome = self.pool.run_until(edit);
+        self.pool.run_until_stalled();
+        outcome
     }
 
     fn edit(
@@ -255,6 +279,100 @@ fn a_host_form_refuses_fields_its_schema_does_not_have() {
     assert!(fx.server.calls(UPDATE).is_empty());
 }
 
+fn text(value: &str) -> HostFieldEdit {
+    HostFieldEdit::Text(value.into())
+}
+
+fn reference_to(provider: &str, path: &str) -> HostFieldEdit {
+    HostFieldEdit::Secret(SettingsSecretValue::Reference(SecretReference {
+        provider: SecretProviderId(provider.into()),
+        reference: path.into(),
+    }))
+}
+
+/// What the server's schema would not store, or would read as something else, never leaves.
+#[test]
+fn a_host_form_refuses_values_its_schema_would_not_store() {
+    let mut fx = Fixture::new(WRITE);
+    let long_secret = "x".repeat(SECRET_MAX_BYTES + 1);
+    let huge_secret = "x".repeat(1 << 20);
+    let long_email = format!("{}@example.test", "a".repeat(EMAIL_MAX_CHARS));
+    let cases: Vec<(&str, &str, HostFieldEdit)> = vec![
+        // A reference to a provider the server doesn't have, or outside its syntax.
+        (
+            "unknown provider",
+            "token",
+            reference_to("missing-provider", "op://Private/Bitbucket/token"),
+        ),
+        (
+            "bad slug",
+            "token",
+            reference_to("-vault", "op://Private/Bitbucket/token"),
+        ),
+        (
+            "bad syntax",
+            "token",
+            reference_to("vault", "not-op://invalid/ref"),
+        ),
+        (
+            "line break",
+            "token",
+            reference_to("vault", "op://Private/Bitbucket/token\r\nx"),
+        ),
+        // The masked marker reads as "keep the stored secret".
+        ("marker", "token", secret(REDACTED)),
+        ("padded marker", "token", secret(&format!("  {REDACTED} "))),
+        // Oversized, or with a line break.
+        ("long", "token", secret(&long_secret)),
+        ("huge", "token", secret(&huge_secret)),
+        ("crlf", "token", secret("abc\r\ndef")),
+    ];
+    for (case, key, edit) in cases {
+        let outcome = fx.edit("gitcafe", vec![(key, edit)]);
+        assert!(matches!(outcome, Err(ForgeEditFailure::Failed)), "{case}");
+    }
+    for (case, email) in [
+        ("crlf", "me@example.test\r\nBcc: x@example.test"),
+        // A control character that is not whitespace.
+        ("bell", "me\u{7}@example.test"),
+        ("no address", "not an email"),
+        ("two @", "me@x@example.test"),
+        ("no domain", "me@"),
+        ("marker", REDACTED),
+        ("long", long_email.as_str()),
+    ] {
+        let outcome = fx.edit("bitbucket", vec![("email", text(email))]);
+        assert!(matches!(outcome, Err(ForgeEditFailure::Failed)), "{case}");
+    }
+    for (case, value) in [
+        ("marker", SettingsSecretValue::Literal(REDACTED.into())),
+        ("huge", SettingsSecretValue::Literal(huge_secret.clone())),
+        (
+            "unknown provider",
+            SettingsSecretValue::Reference(SecretReference {
+                provider: SecretProviderId("missing-provider".into()),
+                reference: "op://Private/GitHub/token".into(),
+            }),
+        ),
+    ] {
+        assert!(
+            matches!(fx.token(value), Err(ForgeEditFailure::Failed)),
+            "github {case}"
+        );
+    }
+    assert!(fx.server.calls(UPDATE).is_empty());
+    // The bounds themselves still pass, and a cleared email is allowed.
+    fx.edit(
+        "gitcafe",
+        vec![("token", secret(&"x".repeat(SECRET_MAX_BYTES)))],
+    )
+    .unwrap();
+    fx.edit("bitbucket", vec![("email", text(""))]).unwrap();
+    fx.token(SettingsSecretValue::Literal(FIXTURE_SECRET.into()))
+        .unwrap();
+    assert_eq!(fx.server.calls(UPDATE).len(), 3);
+}
+
 #[test]
 fn a_host_form_needs_settings_write() {
     let mut fx = Fixture::new(&["orchestration:read"]);
@@ -330,10 +448,26 @@ fn a_sign_in_failure_carries_only_the_servers_sign_in_detail() {
             detail: Some("The sign-in code expired. Start again.".into())
         })
     );
-    // Any other refusal says nothing of its own.
+    // The method's other refusal decodes, but says nothing of its own.
     fx.server.reply(
         "sourceControl.signInStart",
-        Err(json!({"_tag": "SomethingElse", "message": FIXTURE_SECRET})),
+        Err(json!({
+            "_tag": "EnvironmentAuthorizationError", "message": FIXTURE_SECRET,
+            "requiredScope": "settings:write",
+        })),
+    );
+    let start = fx
+        .runtime
+        .settings()
+        .start_forge_sign_in(fx.id.clone(), input.clone());
+    assert_eq!(fx.pool.run_until(start), Err(SignInFailure::default()));
+    // A detail too long to be a sentence for the reader falls back to the generic failure.
+    fx.server.reply(
+        "sourceControl.signInStart",
+        Err(json!({
+            "_tag": "SourceControlSignInError", "provider": "github", "host": "github.com",
+            "reason": "expired", "detail": "x".repeat(SIGN_IN_DETAIL_MAX_CHARS + 1),
+        })),
     );
     let start = fx
         .runtime

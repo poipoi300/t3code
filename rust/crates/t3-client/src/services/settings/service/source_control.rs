@@ -26,6 +26,12 @@ use crate::{
 };
 
 const REDACTED: &str = "••••••";
+/// The longest credential literal a form sends; tokens are far shorter.
+const SECRET_MAX_BYTES: usize = 16 * 1024;
+/// RFC 5321's longest address.
+const EMAIL_MAX_CHARS: usize = 254;
+/// The longest sign-in detail shown; a longer one is not a sentence for the reader.
+const SIGN_IN_DETAIL_MAX_CHARS: usize = 500;
 
 #[derive(Clone, PartialEq)]
 pub enum SavedToken {
@@ -332,12 +338,60 @@ impl SignInFailure {
                 )
                 .ok()
                 .map(|error| error.detail)
-                .filter(|detail| !trim_js(detail).is_empty())
+                .filter(|detail| {
+                    !trim_js(detail).is_empty()
+                        && detail.chars().count() <= SIGN_IN_DETAIL_MAX_CHARS
+                })
             }),
             _ => None,
         };
         Self { detail }
     }
+}
+
+/// A credential the server's `SettingsSecretValue` stores as meant: a literal that is not the
+/// masked marker (which reads as "keep the stored secret") and fits on one line, or a reference
+/// in its provider's syntax to a provider this environment reads.
+fn storable_secret(
+    config: &t3_contracts::server::ServerConfig,
+    value: &SettingsSecretValue,
+) -> bool {
+    match value {
+        SettingsSecretValue::Literal(literal) => {
+            let literal = trim_js(literal);
+            literal != REDACTED
+                && literal.len() <= SECRET_MAX_BYTES
+                && !literal.chars().any(char::is_control)
+        }
+        SettingsSecretValue::Reference(reference) => {
+            crate::services::settings::secret_sources::secret_sources(Some(config))
+                .iter()
+                .any(|source| source.id == reference.provider)
+                && crate::services::settings::secret_sources::secret_reference(
+                    &reference.provider,
+                    &reference.reference,
+                )
+                .as_ref()
+                    == Some(reference)
+        }
+    }
+}
+
+/// A text field's value on one line; an email, when set, is one address.
+fn storable_text(field: &HostSettingsField, text: &str) -> bool {
+    let text = trim_js(text);
+    if text.chars().any(char::is_control) {
+        return false;
+    }
+    if field.key != "email" || text.is_empty() {
+        return true;
+    }
+    let mut parts = text.split('@');
+    let shaped = matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(local), Some(domain), None) if !local.is_empty() && !domain.is_empty()
+    );
+    shaped && text.chars().count() <= EMAIL_MAX_CHARS && !text.chars().any(char::is_whitespace)
 }
 
 /// Why a credential edit did not complete. No server message crosses this boundary.
@@ -477,6 +531,9 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
             };
             let patch = match edit {
                 ForgeCredentialEdit::Token { host, value } => {
+                    if !storable_secret(&config, &value) {
+                        return Err(Failed);
+                    }
                     let mut tokens = preserve_secrets(field("tokens"));
                     tokens.insert(host, serde_json::to_value(value).map_err(|_| Failed)?);
                     json!({"tokens":tokens})
@@ -488,10 +545,14 @@ impl<P: Platform + Clone + 'static> SettingsService<P> {
                         // Only the definition's own fields, each with its own kind of value.
                         let field = form.iter().find(|field| field.key == key).ok_or(Failed)?;
                         let value = match (field.secret, edit) {
-                            (true, HostFieldEdit::Secret(value)) => {
+                            (true, HostFieldEdit::Secret(value))
+                                if storable_secret(&config, &value) =>
+                            {
                                 serde_json::to_value(value).map_err(|_| Failed)?
                             }
-                            (false, HostFieldEdit::Text(text)) => json!(trim_js(&text)),
+                            (false, HostFieldEdit::Text(text)) if storable_text(field, &text) => {
+                                json!(trim_js(&text))
+                            }
                             _ => return Err(Failed),
                         };
                         patch.insert(key, value);
