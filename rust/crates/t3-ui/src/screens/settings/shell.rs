@@ -575,22 +575,26 @@ pub(super) fn show_outcome(outcome: &SettingsUpdateOutcome) {
     let Some(toast) = &outcome.toast else {
         return;
     };
-    if !toast.error
-        && toast.title.key == crate::ui::toast::SESSION_REFUSAL_NOTICE
-        && toast.description.is_empty()
-    {
+    let session_refused = toast.title.key == crate::ui::toast::SESSION_REFUSAL_NOTICE;
+    if !toast.error && session_refused && toast.description.is_empty() {
         crate::ui::toast::show_session_refusal();
         return;
     }
-    // Translated here with their arguments: content to the toast.
+    let partial_refusal = session_refused && !outcome.saved_environments.is_empty();
+    let description = toast
+        .description
+        .iter()
+        .map(settings_text)
+        .collect::<Vec<_>>()
+        .join(" ");
     toast_manager().add(ToastOptions {
-        variant: if toast.error {
+        variant: if toast.error || partial_refusal {
             ToastVariant::Error
         } else {
             ToastVariant::Warning
         },
         title: Text::content(settings_text(&toast.title)),
-        description: settings_description(&toast.description),
+        description: (!description.is_empty()).then(|| Text::content(description)),
         ..Default::default()
     });
 }
@@ -2705,6 +2709,17 @@ mod outcome_tests {
             r"text:/^Connection changed on Office\. Review and try again\.\s+Saved on Laptop\.$/",
         )
         .expect("the toast identifies both outcomes");
+        assert_eq!(
+            app.screen().matches("role:button[Copy error]"),
+            Ok(true),
+            "a partly saved batch uses an error toast"
+        );
+        assert!(
+            app.screen().texts().iter().any(|text| {
+                *text == "Connection changed on Office. Review and try again. Saved on Laptop."
+            }),
+            "the destination lines collapse to a space"
+        );
     }
 
     #[test]
