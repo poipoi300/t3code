@@ -1019,4 +1019,286 @@ mod terminal_drawer_tests {
             "/workspace/changed-worktree"
         );
     }
+
+    // Pending script launches: the open is held until the test releases it.
+
+    type HeldOpen = oneshot::Sender<Result<serde_json::Value, serde_json::Value>>;
+
+    struct PendingScript {
+        pool: LocalPool,
+        server: FakeEnvironment,
+        store: ClientStore,
+        client: ClientRuntime<EnvironmentPlatform>,
+        key: ThreadKey,
+    }
+
+    fn pending_script_setup() -> PendingScript {
+        let pool = LocalPool::new();
+        let tasks = pool.spawner();
+        let spawn: Spawner = Rc::new(move |future| tasks.spawn_local(future).expect("local tasks"));
+        let server = FakeEnvironment::new("env", spawn.clone());
+        let mut workspace = shell(&[("thread", "Terminal thread"), ("other", "Other thread")]);
+        workspace["threads"][0]["worktreePath"] = json!("/workspace/script-worktree");
+        server.set_shell(workspace);
+        server.set_permissions(&["orchestration:read", "terminal:read", "terminal:operate"]);
+        server.edit_config(|config| {
+            config["settings"]["defaultProjectScripts"] = json!([{
+                "id":"run-project","name":"Run","command":"printf fake","icon":"play",
+                "runOnWorktreeCreate":false
+            }]);
+            config["settings"]["projectSettingsFolded"] = json!(true);
+        });
+        let store = ClientStore::default();
+        let client = ClientRuntime::new(
+            server.platform(),
+            store.clone(),
+            OrchestrationV2CreationSource::Web,
+            spawn,
+        );
+        let mut fx = PendingScript {
+            pool,
+            server,
+            store,
+            client,
+            key: ThreadKey {
+                environment: EnvironmentId("env".into()),
+                thread: ThreadId("thread".into()),
+            },
+        };
+        fx.pool
+            .run_until(fx.client.pair(fx.server.pairing()))
+            .expect("fake pair");
+        fx.pool.run_until_stalled();
+        fx
+    }
+
+    impl PendingScript {
+        /// Starts the script with its open held; returns the release, the completion and the id.
+        fn start_script(
+            &mut self,
+        ) -> (
+            HeldOpen,
+            oneshot::Receiver<Result<String, ClientError>>,
+            String,
+        ) {
+            let scripts = self.client.git_panel().project_scripts(&self.key);
+            let before = self.server.calls("terminal.open").len();
+            let release = self.server.defer_reply("terminal.open");
+            let snapshot_preference = self.server.defer_read(preferred_key());
+            let (completed, completion) = oneshot::channel();
+            self.pool
+                .spawner()
+                .spawn_local(async move {
+                    let _ = completed.send(scripts.run("run-project".into()).await);
+                })
+                .expect("script task");
+            self.pool.run_until_stalled();
+            // The thread's checkout moves before the launch is
+            // staged, so the script's location differs from the default and is an override.
+            let preference = self.server.defer_read(preferred_key());
+            snapshot_preference.send(None).expect("snapshot preference");
+            self.pool.run_until_stalled();
+            self.change_worktree();
+            preference.send(None).expect("preference");
+            self.pool.run_until_stalled();
+            let opens = self.server.calls("terminal.open");
+            assert_eq!(opens.len(), before + 1, "the script open is in flight");
+            let id = opens[before]["terminalId"].as_str().expect("id").to_owned();
+            (release, completion, id)
+        }
+
+        fn change_worktree(&self) {
+            let generation = self.store.snapshot().environments[&self.key.environment].session;
+            self.store
+                .update_shell(&self.key.environment, generation, |state| {
+                    Rc::make_mut(state.snapshot.as_mut().expect("live shell")).threads[0]
+                        .worktree_path =
+                        Some(TrimmedNonEmptyString("/workspace/changed-worktree".into()));
+                    true
+                });
+        }
+
+        fn ack(&self, id: &str) -> Result<serde_json::Value, serde_json::Value> {
+            Ok(json!({
+                "threadId":"thread","terminalId":id,
+                "cwd":"/workspace/script-worktree","worktreePath":"/workspace/script-worktree",
+                "status":"running","pid":1,"history":"","exitCode":null,"exitSignal":null,
+                "label":"","updatedAt":"2026-06-20T00:00:00.000Z"
+            }))
+        }
+
+        fn next_new_terminal_cwd(&mut self) -> String {
+            let terminals = self.client.terminals();
+            let (_, opened) = terminals
+                .launch_drawer_terminal(&self.key, Placement::New, None)
+                .expect("new drawer terminal");
+            self.pool.run_until(opened).expect("fake terminal opens");
+            let calls = self.server.calls("terminal.open");
+            calls.last().expect("open")["cwd"]
+                .as_str()
+                .expect("cwd")
+                .to_owned()
+        }
+    }
+
+    /// The common case: the drawer is closed when the user runs a script. While the open is
+    /// in flight the UI's drawer watcher reads the view (closed drawer). TS opens the drawer
+    /// at click time and keeps the context, so after the ack new terminals start in the
+    /// script's checkout.
+    #[test]
+    fn pending_script_closed_drawer_keeps_pending_override() {
+        let mut fx = pending_script_setup();
+        let terminals = fx.client.terminals();
+        let drawer = terminals.drawer(&fx.key, None);
+        let (release, completion, id) = fx.start_script();
+        // The UI's watcher recomputes the view on every ui_changes notification.
+        let _ = drawer.view();
+        fx.pool.run_until_stalled();
+        release.send(fx.ack(&id)).expect("ack");
+        fx.pool
+            .run_until(completion)
+            .expect("script task")
+            .expect("fake script");
+        let ui = terminals.ui_state(&fx.key);
+        assert!(ui.terminal_open);
+        assert_eq!(ui.terminal_ids, [id.as_str()]);
+        assert_eq!(
+            drawer.view().cwd.as_deref(),
+            Some("/workspace/script-worktree")
+        );
+        assert_eq!(fx.next_new_terminal_cwd(), "/workspace/script-worktree");
+    }
+
+    /// A rejected open leaves no override behind.
+    #[test]
+    fn pending_script_rejected_open_leaves_no_override() {
+        let mut fx = pending_script_setup();
+        let terminals = fx.client.terminals();
+        let drawer = terminals.drawer(&fx.key, None);
+        terminals.set_open(&fx.key, true);
+        let (release, completion, _) = fx.start_script();
+        assert_eq!(
+            drawer.view().cwd.as_deref(),
+            Some("/workspace/script-worktree")
+        );
+        release
+            .send(Err(json!({"message":"fixture refused the open"})))
+            .expect("reject");
+        assert!(fx.pool.run_until(completion).expect("script task").is_err());
+        assert_eq!(
+            drawer.view().cwd.as_deref(),
+            Some("/workspace/changed-worktree"),
+            "a rejected script open left its override"
+        );
+        assert_eq!(fx.next_new_terminal_cwd(), "/workspace/changed-worktree");
+    }
+
+    /// An older pending launch that fails must not clear a newer launch's override.
+    #[test]
+    fn pending_script_failed_older_launch_keeps_newer_override() {
+        let mut fx = pending_script_setup();
+        let terminals = fx.client.terminals();
+        let drawer = terminals.drawer(&fx.key, None);
+        terminals.set_open(&fx.key, true);
+        let (release, completion, _) = fx.start_script();
+        terminals.place_script_terminal(
+            &fx.key,
+            "term-1",
+            crate::services::terminal_sessions::LaunchLocation {
+                cwd: "/workspace/newer".into(),
+                worktree_path: Some("/workspace/newer".into()),
+            },
+        );
+        release
+            .send(Err(json!({"message":"fixture refused the open"})))
+            .expect("reject");
+        assert!(fx.pool.run_until(completion).expect("script task").is_err());
+        assert_eq!(
+            drawer.view().cwd.as_deref(),
+            Some("/workspace/newer"),
+            "the older launch's failure cleared the newer override"
+        );
+    }
+
+    /// Double open while the first is pending: the script's terminal and a user-launched one
+    /// each end with exactly one open and at most one attach, before and after placement.
+    #[test]
+    fn pending_script_double_open_one_attach_each() {
+        let mut fx = pending_script_setup();
+        let terminals = fx.client.terminals();
+        let drawer = terminals.drawer(&fx.key, None);
+        terminals.set_open(&fx.key, true);
+        let (release, completion, id) = fx.start_script();
+        let (second, opened) = terminals
+            .launch_drawer_terminal(&fx.key, Placement::New, None)
+            .expect("second launch");
+        fx.pool.run_until(opened).expect("second opened");
+        let lease_all = |fx: &mut PendingScript| {
+            let view = drawer.view();
+            let leases: Vec<_> = view
+                .terminal_ids
+                .iter()
+                .map(|terminal| {
+                    let launch = view.launch(terminal).expect("launch");
+                    terminals.session(
+                        &fx.key.environment,
+                        TerminalSessions::<EnvironmentPlatform>::attach_input(
+                            &fx.key, terminal, &launch,
+                        ),
+                    )
+                })
+                .collect();
+            fx.pool.run_until_stalled();
+            leases
+        };
+        let first = lease_all(&mut fx);
+        release.send(fx.ack(&id)).expect("ack");
+        fx.pool
+            .run_until(completion)
+            .expect("script task")
+            .expect("fake script");
+        let after = lease_all(&mut fx);
+        let count = |method: &str, terminal: &str| {
+            fx.server
+                .calls(method)
+                .iter()
+                .filter(|call| call["terminalId"] == terminal)
+                .count()
+        };
+        assert_eq!(count("terminal.open", &id), 1);
+        assert_eq!(
+            count("terminal.attach", &id),
+            1,
+            "script shell attached twice"
+        );
+        assert_eq!(count("terminal.open", &second), 1);
+        assert!(count("terminal.attach", &second) <= 1);
+        drop((first, after));
+    }
+
+    /// After the ack, closing the script's last tab closes the drawer (no `set_open`); TS
+    /// then drops the context (`!terminalUiState.terminalOpen`), so the next drawer
+    /// terminal starts at the thread's default location.
+    #[test]
+    fn pending_script_closing_last_tab_after_ack_drops_override() {
+        let mut fx = pending_script_setup();
+        let terminals = fx.client.terminals();
+        let drawer = terminals.drawer(&fx.key, None);
+        let (release, completion, id) = fx.start_script();
+        release.send(fx.ack(&id)).expect("ack");
+        fx.pool
+            .run_until(completion)
+            .expect("script task")
+            .expect("fake script");
+        assert_eq!(
+            drawer.view().cwd.as_deref(),
+            Some("/workspace/script-worktree")
+        );
+        terminals.close_tab(&fx.key, &id);
+        let ui = terminals.ui_state(&fx.key);
+        assert!(!ui.terminal_open, "closing the last tab closes the drawer");
+        // The UI's watcher reads the view on the change.
+        let _ = drawer.view();
+        assert_eq!(fx.next_new_terminal_cwd(), "/workspace/changed-worktree");
+    }
 }
