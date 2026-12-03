@@ -1974,6 +1974,45 @@ fn local_codex_setup_installs_before_sign_in_and_ignores_other_flows() {
     );
 }
 
+/// A managed sign-in is bound to the session it was asked on: once that session is replaced it
+/// is refused before anything is sent.
+#[test]
+fn a_managed_sign_in_asked_before_a_reconnect_sends_nothing() {
+    use futures::FutureExt;
+    use std::{cell::RefCell, rc::Rc};
+    use t3_contracts::provider_instance::ProviderInstanceId;
+    let mut harness = Harness::new(ENV);
+    let calls = Rc::new(RefCell::new(Vec::<String>::new()));
+    let seen = calls.clone();
+    harness.server().state.borrow_mut().extra_rpc = Some(Rc::new(move |request| {
+        seen.borrow_mut().push(request.tag.clone());
+        None
+    }));
+    let client = runtime(&harness);
+    let id = harness
+        .run(client.pair(PairingInput {
+            pairing_url: Some("http://127.0.0.1/pair#token=pairing-token".into()),
+            ..PairingInput::default()
+        }))
+        .unwrap();
+    harness.settle();
+    let page = client
+        .first_run()
+        .sign_in_page(&id, ProviderInstanceId("codex".into()), None);
+    harness.run(client.reconnect(&id)).unwrap();
+    harness.settle();
+    let result = harness.run(page.map(|result| result.map(drop)));
+    assert!(
+        matches!(result, Err(t3_client::ClientError::SessionChanged)),
+        "{result:?}"
+    );
+    let sent = calls.borrow();
+    assert!(
+        !sent.iter().any(|tag| tag.starts_with("provider.")),
+        "{sent:?}"
+    );
+}
+
 #[test]
 fn settings_route_removal_disconnects_only_the_saved_ssh_target_after_commit() {
     use t3_client::services::settings::SavedRouteEdit;

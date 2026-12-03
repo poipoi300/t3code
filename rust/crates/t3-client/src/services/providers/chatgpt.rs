@@ -60,7 +60,7 @@ pub enum ChatGptHandoffStep {
     Auth(Box<ProviderAuthState>),
 }
 
-/// The sessions a sign-in was started on. Empty for a sign-in that is not bound to any.
+/// The sessions a sign-in was started on.
 pub(crate) struct SignInSessions<P: Platform + Clone + 'static> {
     client: ClientRuntime<P>,
     bound: Vec<(EnvironmentId, SessionBoundAction<ProviderInstanceId>)>,
@@ -68,12 +68,20 @@ pub(crate) struct SignInSessions<P: Platform + Clone + 'static> {
 }
 
 impl<P: Platform + Clone + 'static> SignInSessions<P> {
-    pub(crate) fn unbound(client: &ClientRuntime<P>, instance: &ProviderInstanceId) -> Self {
-        Self {
+    /// Bound to `environment`'s live session as the sign-in is asked for.
+    pub(crate) fn bound(
+        client: &ClientRuntime<P>,
+        environment: &EnvironmentId,
+        instance: &ProviderInstanceId,
+    ) -> Result<Self, ClientError> {
+        Ok(Self {
             client: client.clone(),
-            bound: Vec::new(),
+            bound: vec![(
+                environment.clone(),
+                client.bind_action(environment, instance.clone())?,
+            )],
             instance: instance.clone(),
-        }
+        })
     }
 
     pub(crate) fn check(&self) -> Result<(), ClientError> {

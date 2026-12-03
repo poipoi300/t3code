@@ -284,9 +284,9 @@ impl Services {
             chatgpt_handoff: Rc::new(move |env, instance| {
                 Ok(Rc::new(chatgpt_handoff.chatgpt_handoff(env, instance)?) as Rc<dyn Handoff>)
             }),
+            // Bound as the sign-in is asked for, not when its task first runs.
             managed_sign_in: Rc::new(move |env, (instance, method)| {
-                let managed = managed_auth.clone();
-                async move { managed.sign_in_page(&env, instance, method).await }.boxed_local()
+                managed_auth.sign_in_page(&env, instance, method)
             }),
             list_sessions: Rc::new(move |environment, input| {
                 let service = list_sessions.clone();
@@ -1593,6 +1593,8 @@ struct Account {
     error: Signal<Option<String>>,
     query_error: Signal<Option<String>>,
     method: Signal<Option<t3_contracts::base_schemas::TrimmedNonEmptyString>>,
+    /// Advanced by Cancel: a sign-in terminal opened before it sends nothing more.
+    terminal_epoch: Cell<u64>,
 }
 
 impl Account {
@@ -1603,6 +1605,7 @@ impl Account {
             error: signal(None),
             query_error: signal(None),
             method: signal(None),
+            terminal_epoch: Cell::new(0),
             page,
             env,
             target,
@@ -1655,6 +1658,10 @@ impl Account {
         }
         self.pending.set(true);
         self.error.set(None);
+        if matches!(command, AuthCommand::Cancel(_)) {
+            // What was typed into the sign-in terminal and not yet sent is dropped.
+            self.terminal_epoch.set(self.terminal_epoch.get() + 1);
+        }
         let account = self.clone();
         let confirmed = confirmation.map(|answer| {
             let binding = (self.page.services.confirmation)(
@@ -1973,12 +1980,17 @@ fn direct_sign_in(
         ),
     );
     let (start, opener) = (account.clone(), opener.clone());
-    account.page.tasks.spawn(async move {
+    // On the settings screen, as every write: a lost reply is reported after a reconnect
+    // remounts the page.
+    account.page.context.spawn(async move {
         match future.await {
             Ok(url) if start.pending.try_set(false) => opener.open(url),
             Ok(_) => {}
             Err(error) => {
-                let _ = start.error.try_set(Some(error.to_string()));
+                // A refused or lost start is said where the user is, as every other write.
+                if !crate::ui::toast::report_interrupted_write(&error) {
+                    let _ = start.error.try_set(Some(error.to_string()));
+                }
             }
         }
         let _ = start.pending.try_set(false);
@@ -2018,7 +2030,7 @@ fn managed_actions(
             // The saved accounts as the sign-in lists them now, and their removal on the
             // session this dialog opened on.
             let listed = account.state;
-            let bound = RefCell::new((account.page.services.bind)(&account.env).ok());
+            let bound = (account.page.services.bind)(&account.env).ok();
             let remover = account.clone();
             let removal = AccountRemoval {
                 accounts: Rc::new(move || {
@@ -2039,10 +2051,10 @@ fn managed_actions(
                 busy: account.pending,
                 error: account.error,
                 remove: Rc::new(move |method: String| {
-                    // A removal sent on a replaced session is refused; the next binds anew.
-                    let session = bound.borrow_mut().take();
+                    // Each removal goes on the session the picker opened on; once that session
+                    // is replaced, every removal from this picker is refused.
                     remover.run_on(
-                        session,
+                        bound.clone(),
                         AuthCommand::RemoveMethod(ProviderAuthRemoveMethodInput {
                             instance_id: remover.target.instance_id.clone(),
                             method_id: TrimmedNonEmptyString(method),
@@ -2402,6 +2414,18 @@ fn auth_terminal(
     let sending = Rc::new(Cell::new(false));
     let session = Draft::new(account.page.clone(), account.env.clone());
     session.start();
+    // Open until the terminal goes away or the flow is cancelled; after that nothing typed into
+    // it is sent, including what is already queued.
+    let closed = Rc::new(Cell::new(false));
+    {
+        let closed = closed.clone();
+        cleanup(move || closed.set(true));
+    }
+    let epoch = account.terminal_epoch.get();
+    let open = {
+        let account = account.clone();
+        Rc::new(move || !closed.get() && account.terminal_epoch.get() == epoch)
+    };
     let respond = Rc::new(
         move |data: String, size: Option<ProviderAuthTerminalSize>| {
             {
@@ -2429,14 +2453,19 @@ fn auth_terminal(
             if sending.replace(true) {
                 return;
             }
-            let (account, queue, sending, session) = (
+            let (account, queue, sending, session, open) = (
                 account.clone(),
                 queue.clone(),
                 sending.clone(),
                 session.clone(),
+                open.clone(),
             );
             account.page.context.spawn(async move {
                 loop {
+                    if !open() {
+                        queue.borrow_mut().clear();
+                        break;
+                    }
                     let Some(input) = queue.borrow_mut().pop_front() else {
                         break;
                     };
@@ -2449,16 +2478,18 @@ fn auth_terminal(
                         None => Err(ClientError::SessionChanged),
                     };
                     match result {
-                        Ok(state) => {
+                        // A reply for a closed terminal must not bring back its flow.
+                        Ok(state) if open() => {
                             let _ = account.state.try_set(Some(state));
                         }
+                        Ok(_) => {}
                         Err(error) => {
                             // What was typed after a failure is dropped, never sent later.
                             queue.borrow_mut().clear();
                             if matches!(error, ClientError::SessionChanged) {
                                 session.bound.take();
                             }
-                            if !crate::ui::toast::report_interrupted_write(&error) {
+                            if !crate::ui::toast::report_interrupted_write(&error) && open() {
                                 let _ = account.error.try_set(Some(t(
                                     "The provider sign-in terminal is no longer available.",
                                 )));

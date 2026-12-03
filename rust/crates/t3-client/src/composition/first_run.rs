@@ -508,68 +508,82 @@ impl<P: Platform + Clone + 'static> FirstRun<P> {
         }
     }
 
-    /// `method` is the chosen auth method; ChatGPT's own when none was.
-    pub async fn sign_in_page(
+    /// `method` is the chosen auth method; ChatGPT's own when none was. The sign-in is bound to
+    /// the session live when this is called: a replacement refuses it, and a start whose reply
+    /// was lost may have applied (`DeliveryUnknown`) and is not sent again.
+    pub fn sign_in_page(
         &self,
         environment: &EnvironmentId,
         id: t3_contracts::provider_instance::ProviderInstanceId,
         method: Option<t3_contracts::base_schemas::TrimmedNonEmptyString>,
-    ) -> Result<String, ClientError> {
+    ) -> futures::future::LocalBoxFuture<'static, Result<String, ClientError>> {
         use t3_contracts::{
             base_schemas::TrimmedNonEmptyString,
             provider_setup::*,
             rpc::{WsProviderAuthStartRpc, WsProviderAuthSubscribeRpc},
         };
         if !self.local_sign_in(environment) {
-            return Err(ClientError::Unsupported("remote ChatGPT sign-in handoff"));
-        }
-        let unbound = SignInSessions::unbound(&self.0, &id);
-        let endpoint = self
-            .prepare_managed_codex(environment, &id, &unbound, &mut |_| {})
-            .await?;
-        let started = endpoint
-            .call::<WsProviderAuthStartRpc>(ProviderAuthStartInput {
-                instance_id: id.clone(),
-                method_id: Some(method.unwrap_or_else(|| TrimmedNonEmptyString("chatgpt".into()))),
-                return_url: None,
-                callback_mode: Some(ProviderAuthCallbackMode::Server),
-            })
-            .await?;
-        let flow = started.flow_id.clone().ok_or(ClientError::Cancelled)?;
-        let mut updates = stream::once(async { Ok(started) })
-            .chain(
-                endpoint.subscribe::<WsProviderAuthSubscribeRpc>(ProviderSetupInput {
-                    instance_id: id,
-                }),
-            )
+            return futures::future::ready(Err(ClientError::Unsupported(
+                "remote ChatGPT sign-in handoff",
+            )))
             .boxed_local();
-        while let Some(state) = updates.next().await {
-            let state = state?;
-            if state.flow_id.as_ref() != Some(&flow) {
-                continue;
-            }
-            if state.phase == ProviderAuthPhase::Waiting {
-                if let Some(Some(ProviderAuthInteraction::Browser { url, .. })) = state.interaction
-                {
-                    return Ok(url.0);
-                }
-                if let Some(url) = state.authorization_url {
-                    return Ok(url);
-                }
-            }
-            if matches!(
-                state.phase,
-                ProviderAuthPhase::Failed
-                    | ProviderAuthPhase::Cancelled
-                    | ProviderAuthPhase::Succeeded
-            ) {
-                return Err(ClientError::Rejected {
-                    message: state.message.unwrap_or_else(|| "Sign-in ended.".into()),
-                    detail: None,
-                });
-            }
         }
-        Err(ClientError::Disconnected)
+        let sessions = SignInSessions::bound(&self.0, environment, &id);
+        let (this, environment) = (self.clone(), environment.clone());
+        async move {
+            let sessions = sessions?;
+            let endpoint = this
+                .prepare_managed_codex(&environment, &id, &sessions, &mut |_| {})
+                .await?;
+            let started = endpoint
+                .command::<WsProviderAuthStartRpc>(ProviderAuthStartInput {
+                    instance_id: id.clone(),
+                    method_id: Some(
+                        method.unwrap_or_else(|| TrimmedNonEmptyString("chatgpt".into())),
+                    ),
+                    return_url: None,
+                    callback_mode: Some(ProviderAuthCallbackMode::Server),
+                })
+                .await
+                .map_err(command_error)?;
+            let flow = started.flow_id.clone().ok_or(ClientError::Cancelled)?;
+            let mut updates = stream::once(async { Ok(started) })
+                .chain(
+                    endpoint.subscribe::<WsProviderAuthSubscribeRpc>(ProviderSetupInput {
+                        instance_id: id,
+                    }),
+                )
+                .boxed_local();
+            while let Some(state) = sessions.during(updates.next()).await? {
+                let state = state?;
+                if state.flow_id.as_ref() != Some(&flow) {
+                    continue;
+                }
+                if state.phase == ProviderAuthPhase::Waiting {
+                    if let Some(Some(ProviderAuthInteraction::Browser { url, .. })) =
+                        state.interaction
+                    {
+                        return Ok(url.0);
+                    }
+                    if let Some(url) = state.authorization_url {
+                        return Ok(url);
+                    }
+                }
+                if matches!(
+                    state.phase,
+                    ProviderAuthPhase::Failed
+                        | ProviderAuthPhase::Cancelled
+                        | ProviderAuthPhase::Succeeded
+                ) {
+                    return Err(ClientError::Rejected {
+                        message: state.message.unwrap_or_else(|| "Sign-in ended.".into()),
+                        detail: None,
+                    });
+                }
+            }
+            Err(ClientError::Disconnected)
+        }
+        .boxed_local()
     }
 
     pub async fn refresh_providers(

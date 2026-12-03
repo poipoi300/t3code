@@ -620,6 +620,10 @@ pub(crate) fn account_picker(sign_in: Rc<SignIn>) -> AnyElement {
                             .collect(),
                     })
                 };
+                // ChatGptAccountPicker's `disabled`: while a removal or sign-in request is on
+                // its way, neither the accounts nor Continue take a choice.
+                let busy = picker.removal.as_ref().map(|removal| removal.busy);
+                let disabled = move || busy.is_some_and(|busy| busy.get());
                 let chosen = signal(None::<String>);
                 // ChatGptAccountPicker's selectedMethodId: the choice while it is listed, else
                 // the first account, else a different account.
@@ -654,6 +658,7 @@ pub(crate) fn account_picker(sign_in: Rc<SignIn>) -> AnyElement {
                                             checked: Prop::bind(move || {
                                                 selected.with(|id| *id == checked)
                                             }),
+                                            disabled: Prop::bind(disabled),
                                             ..Default::default()
                                         },
                                         move |_| chosen.set(Some(select.clone())),
@@ -710,10 +715,11 @@ pub(crate) fn account_picker(sign_in: Rc<SignIn>) -> AnyElement {
                     }))
                     .child(radio_group("ChatGPT account to connect", rows))
                     .child(removal)
-                    .child(press(
-                        "Continue with ChatGPT",
+                    .child(button(
+                        ButtonContent::Label(t("Continue with ChatGPT")),
                         ButtonVariant::Default,
-                        false,
+                        ButtonSize::Xs,
+                        disabled,
                         move || {
                             open.set(false);
                             select(selected.get_untracked());
