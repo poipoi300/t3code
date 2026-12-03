@@ -52,6 +52,12 @@ struct Extra {
     sign_in_fails: bool,
     /// The server already holds a GitHub app sign-in.
     signed_in: bool,
+    /// A dedicated writer model is saved, and Codex also offers a model that can't write text.
+    writer_model: bool,
+    /// A dedicated review guide model is saved, with the same extra model.
+    guide_model: bool,
+    /// Bitbucket is discovered with only its email saved.
+    email_only: bool,
 }
 
 impl Extra {
@@ -60,6 +66,9 @@ impl Extra {
             | (u16::from(self.guides) << 1)
             | (u16::from(self.sign_in_fails) << 2)
             | (u16::from(self.signed_in) << 3)
+            | (u16::from(self.writer_model) << 4)
+            | (u16::from(self.guide_model) << 5)
+            | (u16::from(self.email_only) << 6)
     }
     fn from_bits(bits: u16) -> Self {
         Self {
@@ -67,6 +76,9 @@ impl Extra {
             guides: bits & 2 != 0,
             sign_in_fails: bits & 4 != 0,
             signed_in: bits & 8 != 0,
+            writer_model: bits & 16 != 0,
+            guide_model: bits & 32 != 0,
+            email_only: bits & 64 != 0,
         }
     }
 }
@@ -121,8 +133,30 @@ fn SourceControlFixture(props: SourceControlFixtureProps) -> impl IntoElement {
             config["settings"]["sourceControlHosts"]["bitbucket"] =
                 json!({"accessToken": "••••••", "email": "me@example.test", "apiToken": ""});
         }
+        if extra.email_only {
+            config["settings"]["sourceControlHosts"]["bitbucket"] =
+                json!({"email": "me@example.test"});
+        }
         if extra.guides {
             config["settings"]["reviewGuidesEnabled"] = json!(true);
+        }
+        if extra.writer_model || extra.guide_model {
+            config["providers"][0]["models"]
+                .as_array_mut()
+                .expect("models")
+                .push(json!({
+                    "slug": "image-fixture", "name": "Image Fixture", "isCustom": false,
+                    "capabilities": null, "supportsTextGeneration": false,
+                }));
+        }
+        if extra.writer_model {
+            config["settings"]["sourceControlWriterModelSelection"] =
+                json!({"instanceId": "codex", "model": "gpt-fixture"});
+        }
+        if extra.guide_model {
+            config["settings"]["reviewGuidesEnabled"] = json!(true);
+            config["settings"]["reviewGuideModelSelection"] =
+                json!({"instanceId": "codex", "model": "gpt-fixture"});
         }
         if extra.signed_in {
             config["settings"]["sourceControlHosts"]["github"]["signIns"] =
@@ -827,13 +861,32 @@ fn a_bitbucket_field_is_cleared_and_the_form_removed() {
     app.press("role:button[Clear Access token]").expect("clear");
     app.settle();
     app.press("role:button[Remove]").expect("remove");
-    assert_eq!(
-        host_patches(&mut app, "bitbucket"),
-        [
-            json!({"accessToken": ""}),
-            json!({"accessToken": "", "email": "", "apiToken": ""})
-        ]
+    // The API token was never set, so Remove leaves it out.
+    let patches = host_patches(&mut app, "bitbucket");
+    assert_eq!(patches[0], json!({"accessToken": ""}));
+    assert_eq!(patches.len(), 2, "{patches:?}");
+    assert!(patches[1].get("apiToken").is_none(), "{patches:?}");
+    assert_eq!(patches[1]["email"], json!(""), "{patches:?}");
+}
+
+/// With only the email saved, Remove clears only the email.
+#[test]
+fn removing_a_form_with_only_an_email_clears_only_the_email() {
+    let mut app = start_extra(
+        DESKTOP,
+        Extra {
+            forges: true,
+            email_only: true,
+            ..Extra::default()
+        },
+        false,
+        false,
     );
+    expand(&mut app, "Bitbucket");
+    app.wait_for("role:button[Remove]")
+        .expect("something is saved");
+    app.press("role:button[Remove]").expect("remove");
+    assert_eq!(host_patches(&mut app, "bitbucket"), [json!({"email": ""})]);
 }
 
 /// Without `settings:write`, the host form's fields and buttons are inert.
@@ -1014,6 +1067,65 @@ fn the_review_guide_model_switch_writes_a_coding_agent() {
     let writes = writes_of(&mut app, "reviewGuideModelSelection");
     assert_eq!(writes.len(), 1, "{writes:?}");
     assert!(writes[0]["instanceId"].is_string(), "{writes:?}");
+}
+
+/// Opens the only model picker on the page and checks it offers just the model that writes text.
+fn picker_offers_only_text_models(app: &mut Headless) {
+    app.wait_for("role:button[GPT Fixture]")
+        .expect("the picker trigger");
+    app.press("role:button[GPT Fixture]")
+        .expect("open the picker");
+    app.wait_for("role:button[GPT Fixture, Codex]")
+        .expect("the text model");
+    assert!(
+        !app.screen()
+            .matches("role:button[/Image Fixture/]")
+            .expect("selector"),
+        "a model that can't write text is offered"
+    );
+    assert!(!app.screen().shows("Image Fixture"));
+}
+
+/// The writer picker lists text generation models only, as `getTextGenerationModelOptionsByInstance`.
+#[test]
+fn the_writer_picker_offers_only_text_generation_models() {
+    let mut app = start_extra(
+        DESKTOP,
+        Extra {
+            writer_model: true,
+            ..Extra::default()
+        },
+        false,
+        false,
+    );
+    app.scroll("id:settings-page-content", px(1600.0))
+        .expect("reach writing settings");
+    if !app
+        .screen()
+        .matches("role:switch[Use a separate source control writer model]")
+        .expect("selector")
+    {
+        app.press("role:button[/Advanced/]")
+            .expect("show advanced settings");
+    }
+    picker_offers_only_text_models(&mut app);
+}
+
+/// The review guide picker lists text generation models only.
+#[test]
+fn the_review_guide_picker_offers_only_text_generation_models() {
+    let mut app = start_extra(
+        DESKTOP,
+        Extra {
+            guide_model: true,
+            ..Extra::default()
+        },
+        false,
+        false,
+    );
+    app.scroll("id:settings-page-content", px(1600.0))
+        .expect("reach writing settings");
+    picker_offers_only_text_models(&mut app);
 }
 
 /// One save at a time: Return twice, then leaving the field, while the save is pending sends

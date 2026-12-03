@@ -100,7 +100,7 @@ fn picker(
         let project = context
             .view()
             .and_then(|view| view.target().and_then(|target| target.project_id.clone()));
-        Rc::new(PickerData::from_catalog(
+        Rc::new(PickerData::from_text_generation_catalog(
             &providers(),
             &settings,
             project.as_ref(),

@@ -106,7 +106,10 @@ pub(super) fn host_settings_form(
                         let cleared = form.saved.with_untracked(|saved| {
                             fields
                                 .iter()
-                                .filter(|field| saved.contains_key(field.key))
+                                // Only what is saved; an unset field has nothing to clear.
+                                .filter(|field| {
+                                    saved.get(field.key).is_some_and(HostFieldValue::is_set)
+                                })
                                 .map(|field| (field.key.to_owned(), cleared(field)))
                                 .collect::<Vec<_>>()
                         });
@@ -264,8 +267,11 @@ fn text_field(form: Form, field: &'static HostSettingsField) -> AnyElement {
     });
     let draft = signal(saved_text.get_untracked());
     effect(move || draft.set(saved_text.get()));
-    // `Writer::commit` refuses while a save is pending or the environment is read-only.
+    // `Writer::commit` also refuses while a save is pending or the environment is read-only.
     let commit = move || {
+        if form.writer.disabled() {
+            return;
+        }
         let next = draft.with_untracked(|draft| t3_contracts::wire::trim_js(draft).to_owned());
         if next == saved_text.get_untracked() {
             return;

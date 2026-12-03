@@ -73,6 +73,27 @@ impl PickerData {
         project: Option<&ProjectId>,
         selection: &ModelSelection,
     ) -> Self {
+        Self::catalog(providers, settings, project, selection, false)
+    }
+
+    /// [`Self::from_catalog`] without the models that can't generate text, as the web's
+    /// `getTextGenerationModelOptionsByInstance`.
+    pub fn from_text_generation_catalog(
+        providers: &[ServerProvider],
+        settings: &ServerSettings,
+        project: Option<&ProjectId>,
+        selection: &ModelSelection,
+    ) -> Self {
+        Self::catalog(providers, settings, project, selection, true)
+    }
+
+    fn catalog(
+        providers: &[ServerProvider],
+        settings: &ServerSettings,
+        project: Option<&ProjectId>,
+        selection: &ModelSelection,
+        text_generation: bool,
+    ) -> Self {
         let options = models::options_by_instance(
             &models::Settings {
                 server: settings,
@@ -80,7 +101,7 @@ impl PickerData {
             },
             providers,
             Some(selection),
-            false,
+            text_generation,
         );
         Self {
             providers: models::entries_for(providers, settings, project)
