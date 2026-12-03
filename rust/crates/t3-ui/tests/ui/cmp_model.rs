@@ -90,6 +90,8 @@ fn traits(model: ModelKey) -> TraitsView {
 struct HarnessProps {
     docked: bool,
     disabled_favorite: bool,
+    /// The provider whose ChatGPT plan is shared.
+    sharing: Option<usize>,
 }
 
 #[component]
@@ -103,6 +105,9 @@ fn Harness(harness: HarnessProps) -> impl IntoElement {
     provide_context(keys);
     let shortcuts = super::sh_keys::register_editable_focus_probe(keys);
     let mut initial = data();
+    if let Some(index) = harness.sharing {
+        initial.providers[index].snapshot.auth.subscription_sharing = Some(Some(true));
+    }
     if harness.disabled_favorite {
         initial.favorites.insert(key("claudeAgent", "original"));
         initial.providers[1].enabled = false;
@@ -207,12 +212,22 @@ fn Harness(harness: HarnessProps) -> impl IntoElement {
 }
 
 fn start(window: (f32, f32), docked: bool, disabled_favorite: bool) -> Headless {
+    start_with(window, docked, disabled_favorite, None)
+}
+
+fn start_with(
+    window: (f32, f32),
+    docked: bool,
+    disabled_favorite: bool,
+    sharing: Option<usize>,
+) -> Headless {
     let mut config = EngineConfig {
         ui_sets: t3_ui::registries(),
         viewport: size(px(window.0), px(window.1)),
         ..EngineConfig::new(Root::new::<Harness>(move || HarnessProps {
             docked,
             disabled_favorite,
+            sharing,
         }))
     };
     config.environment.os = if window == PHONE {
@@ -363,4 +378,34 @@ fn editable_focus_model_search() {
     app.wait_for(search).expect("search input");
     super::sh_keys::expect_editable_focus_text(&mut app, search);
     assert!(app.shows("Shortcut presses 1"));
+}
+
+/// ChatGptSharingControl.tsx under both picker layouts: only while the active instance uses a
+/// shared ChatGPT plan, and "Manage usage" opens ChatGPT's usage page and nothing else.
+#[test]
+fn a_shared_chatgpt_plan_shows_its_usage_control() {
+    for docked in [true, false] {
+        let mut app = start_with(DESKTOP, docked, false, Some(0));
+        open(&mut app);
+        app.wait_for("role:button[Manage usage]")
+            .expect("the plan's usage control");
+        assert!(app.screen().shows("Using ChatGPT plan"), "docked={docked}");
+        app.press("role:button[Manage usage]")
+            .expect("manage usage");
+        assert_eq!(
+            app.screen().opened_urls(),
+            ["https://chatgpt.com/#settings/Usage"],
+            "docked={docked}"
+        );
+    }
+    // Neither another instance's plan nor no plan at all shows it.
+    for sharing in [Some(1), None] {
+        let mut app = start_with(DESKTOP, true, false, sharing);
+        open(&mut app);
+        assert!(!app.screen().shows("Using ChatGPT plan"), "{sharing:?}");
+        assert!(
+            !app.screen().matches("role:button[Manage usage]").unwrap(),
+            "{sharing:?}"
+        );
+    }
 }

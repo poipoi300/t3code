@@ -702,6 +702,61 @@ pub fn usage_limit_recovery_banner_item(
     }
 }
 
+/// ChatGptSharingControl.tsx `speedNotice`.
+pub const CHATGPT_SPEED_NOTICE: &str = "Fast and Ultrafast are unavailable with this ChatGPT connection. Use an existing Codex CLI login for speed options your account supports.";
+
+/// Port of ChatGptSharingControl.tsx: shown under the model picker while the active instance
+/// signs in through a shared ChatGPT plan. The OpenAI mark is not in the Rust icon set, so the
+/// label stands alone. "Manage usage" is ChatGptUsageButton.tsx and opens only the fixed URL.
+pub fn chatgpt_sharing_control(
+    provider: Option<&t3_contracts::server::ServerProvider>,
+    open: Rc<dyn Fn(&str)>,
+) -> Option<AnyElement> {
+    use crate::ui::icon::icon_with_class;
+    use crate::ui::tooltip::{TooltipOptions, tooltip, tooltip_create_handle, tooltip_popup};
+    if !t3_client::services::providers::chatgpt::uses_chatgpt_sharing(provider) {
+        return None;
+    }
+    let plan = view()
+        .app_class(tw("flex items-center gap-2 rounded-sm text-xs text-muted-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"))
+        .focusable(true)
+        .label(t("Using ChatGPT plan"))
+        .accessibility_description(t(CHATGPT_SPEED_NOTICE))
+        .tooltip(tooltip(
+            tooltip_create_handle(),
+            TooltipOptions {
+                side: Placement::Top,
+                ..Default::default()
+            },
+            tooltip_popup(Default::default(), text(t(CHATGPT_SPEED_NOTICE))),
+        ))
+        .child(text(t("Using ChatGPT plan")));
+    let manage = button(
+        ButtonContent::Custom {
+            label: t("Manage usage"),
+            child: view()
+                .app_class(tw("flex flex-row items-center gap-1.5"))
+                .child(text(t("Manage usage")))
+                .child(icon_with_class(Icon::ExternalLink, "size-3.5"))
+                .into_element(),
+        },
+        ButtonVariant::GhostMuted,
+        ButtonSize::Xs,
+        || false,
+        move || open(CHATGPT_USAGE_URL),
+    );
+    Some(
+        view()
+            .test_id("chatgpt-sharing-control")
+            .app_class(tw(
+                "flex items-center justify-between gap-4 border-t px-3 py-2",
+            ))
+            .child(plan)
+            .child(manage)
+            .into_element(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

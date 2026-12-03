@@ -233,6 +233,7 @@ struct Inner<P: Platform + Clone + 'static> {
     composer_resumes: crate::thread_views::composer::resume::Resumes,
     composer_updates: crate::services::updates::ServerUpdateService,
     composer_update_dismissals: crate::thread_views::composer::banners::UpdateDismissals,
+    composer_feedback: crate::thread_views::composer::banners::FeedbackStore,
     composer_stash: Rc<crate::thread_views::composer::stash_service::PromptStashState>,
     composer_questions: Rc<crate::thread_views::composer::questions_service::PendingUserInputState>,
     composer_attachments:
@@ -463,6 +464,7 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                 composer_resumes: Default::default(),
                 composer_updates: Default::default(),
                 composer_update_dismissals: Rc::default(),
+                composer_feedback: Rc::default(),
                 composer_stash: Rc::default(),
                 composer_questions: Rc::default(),
                 composer_attachments: RefCell::default(),

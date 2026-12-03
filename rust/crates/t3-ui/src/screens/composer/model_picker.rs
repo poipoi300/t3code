@@ -687,6 +687,24 @@ fn model_picker_content(props: Rc<PickerProps>, state: PickerState) -> impl Into
                 .child(model_picker_list(props.clone(), state)))
             .when(props.docked, |row| row.child(view().app_class(tw("flex min-h-0 w-48 flex-col sm:shrink-0 border-l border-border/70 bg-muted/40 max-sm:h-64 max-sm:w-full max-sm:border-t max-sm:border-l-0")).child(composer_effort_column(props.clone())))))
         .when(props.docked, |root| root.child(composer_picker_footer(props.clone())))
+        .when(!props.docked, |root| {
+            let props = props.clone();
+            root.child(dynamic(move || sharing_control(&props.data.get())))
+        })
+}
+
+/// ProviderModelPicker.tsx's ChatGptSharingControl for the active instance, unless several
+/// models are being chosen.
+fn sharing_control(data: &PickerData) -> Option<AnyElement> {
+    if data.selected_models.is_some() {
+        return None;
+    }
+    let opener = crate::runtime::services::links::link_opener_here();
+    super::banners::chatgpt_sharing_control(
+        data.provider(&data.selection.instance_id)
+            .map(|provider| &provider.snapshot),
+        Rc::new(move |url: &str| opener.open(url)),
+    )
 }
 
 /// Port of ModelPickerSidebar.tsx ModelPickerSidebar.
@@ -789,7 +807,10 @@ fn model_picker_list(props: Rc<PickerProps>, state: PickerState) -> impl IntoEle
                     .on_press(move || state.expanded.update(|set| { if !set.remove(&tab) { set.insert(tab.clone()); } }))
                     .app_class(tw("h-8 w-full cursor-pointer px-2 text-sm text-muted-foreground hover:text-foreground")).child(text(t(if expanded { "Show less" } else { "Show more" }))));
             }
-            column.child(model_picker_provider_notices(props.clone(), state, count == 0)).into_element()
+            column = column.child(model_picker_provider_notices(props.clone(), state, count == 0));
+            // Docked, inside the fixed height, so switching to or from a ChatGPT plan never resizes it.
+            if props.docked && let Some(control) = sharing_control(&data) { column = column.child(control); }
+            column.into_element()
         }}))
 }
 

@@ -694,6 +694,11 @@ pub fn send_message<P: Platform + Clone + 'static>(
     mode: ComposerDispatchMode,
     mut options: SendOptions,
 ) -> LocalBoxFuture<'static, Result<(), SendError>> {
+    use t3_client::thread_views::composer::banners::{FeedbackSend, feedback_uploading};
+    // `feedbackUploadsInFlightRef`: the thread takes nothing else while its feedback uploads.
+    if feedback_uploading(client, key) {
+        return feedback_refused("Sending feedback", None);
+    }
     match get_composer_prompt_length_validation_message(&text) {
         Ok(Some(validation)) => {
             return Box::pin(async move {
@@ -723,6 +728,17 @@ pub fn send_message<P: Platform + Clone + 'static>(
         };
         return starter.submit_prompt(client, key, &text, prompt.to_owned());
     }
+    let text_only = options.attachments.is_empty() && options.context.is_none();
+    match t3_client::thread_views::composer::banners::send_codex_feedback(
+        client, key, &text, text_only,
+    ) {
+        FeedbackSend::Message => {}
+        // The upload outlives this send; the composer clears its draft as useComposerSend does.
+        FeedbackSend::Started => return Box::pin(async { Ok(()) }),
+        FeedbackSend::Refused { title, description } => {
+            return feedback_refused(&title, description.as_deref());
+        }
+    }
     client.thread_actions().clear_local_thread_error(key);
     // The default text-only path is the composition root's own method.
     if mode == ComposerDispatchMode::Auto && options_is_text_only(&options) {
@@ -751,6 +767,23 @@ pub fn send_message<P: Platform + Clone + 'static>(
                 }
             })
     })
+}
+
+/// A refused `/feedback`: TS toasts its title and description; the composer's submit reports
+/// refusals on its validation line, so both sentences go there and the draft stays.
+fn feedback_refused(
+    title: &str,
+    description: Option<&str>,
+) -> LocalBoxFuture<'static, Result<(), SendError>> {
+    let title = Text::client_key(title.to_owned()).resolve().to_string();
+    let message = match description {
+        Some(description) => format!(
+            "{title}. {}",
+            Text::client_key(description.to_owned()).resolve()
+        ),
+        None => title,
+    };
+    Box::pin(async move { Err(SendError::Rejected(message)) })
 }
 
 pub fn composer_submission_validation_message(validation: PromptLengthValidation) -> String {

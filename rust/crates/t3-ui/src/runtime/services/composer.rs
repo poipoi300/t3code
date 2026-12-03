@@ -372,7 +372,7 @@ pub fn composer_banner_items(
         icon::Icon,
     };
     use nsh_core::prelude::*;
-    use t3_client::thread_views::composer::banners::BannerVariant;
+    use t3_client::thread_views::composer::banners::{BannerGroup, BannerVariant};
     notices
         .iter()
         .map(|notice| {
@@ -385,10 +385,15 @@ pub fn composer_banner_items(
                 id: notice.id.clone(),
                 variant: match notice.variant {
                     BannerVariant::Default => Variant::Default,
+                    BannerVariant::Info => Variant::Info,
+                    BannerVariant::Success => Variant::Success,
                     BannerVariant::Warning => Variant::Warning,
                     BannerVariant::Error => Variant::Error,
                 },
-                group: ComposerBannerGroup::Environment,
+                group: match notice.group {
+                    BannerGroup::Environment => ComposerBannerGroup::Environment,
+                    BannerGroup::Attention => ComposerBannerGroup::Attention,
+                },
                 icon: match notice.icon {
                     t3_client::thread_views::composer::banners::BannerIcon::Disconnected => {
                         Icon::WifiOff
@@ -398,6 +403,9 @@ pub fn composer_banner_items(
                     }
                     t3_client::thread_views::composer::banners::BannerIcon::UpdateFailed => {
                         Icon::CircleAlert
+                    }
+                    t3_client::thread_views::composer::banners::BannerIcon::Feedback => {
+                        Icon::MessageSquare
                     }
                 },
                 custom_icon: None,

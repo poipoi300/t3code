@@ -1,4 +1,9 @@
-//! Machine notices from useSystemComposerBanners; delivery failures stay in the timeline.
+//! Machine notices from useSystemComposerBanners and ComposerFeedback; delivery failures stay
+//! in the timeline.
+mod feedback;
+pub(crate) use feedback::FeedbackStore;
+pub use feedback::{FeedbackSend, feedback_uploading, send_codex_feedback};
+
 use super::{send::Changes, target::ComposerTarget};
 use crate::{
     ClientError,
@@ -62,8 +67,16 @@ pub struct UsageLimitRecoveryState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BannerVariant {
     Default,
+    Info,
+    Success,
     Warning,
     Error,
+}
+/// ComposerBannerStack.tsx `group`: machine problems first, then what needs attention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BannerGroup {
+    Environment,
+    Attention,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BannerAction {
@@ -75,11 +88,13 @@ pub enum BannerIcon {
     Disconnected,
     UpdateRunning,
     UpdateFailed,
+    Feedback,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComposerNotice {
     pub id: String,
     pub variant: BannerVariant,
+    pub group: BannerGroup,
     pub title: String,
     pub title_template: &'static str,
     pub title_arguments: BTreeMap<String, String>,
@@ -180,7 +195,12 @@ impl<P: Platform + Clone + 'static> ComposerBannersSession<P> {
         } else {
             state.unavailable_since = None;
         }
-        let mut next = vec![];
+        let mut next = match &self.target {
+            ComposerTarget::Thread(key) => {
+                feedback::notices(&self.runtime.composer_feedback(), key)
+            }
+            _ => vec![],
+        };
         let can_disconnect = unavailable
             && state
                 .unavailable_since
@@ -218,6 +238,7 @@ impl<P: Platform + Clone + 'static> ComposerBannersSession<P> {
             }
             next.push(ComposerNotice {
                 id: format!("environment-unavailable:{}", id.0),
+                group: BannerGroup::Environment,
                 variant: if presentation.phase == PresentationPhase::Error {
                     BannerVariant::Error
                 } else {
@@ -293,6 +314,7 @@ impl<P: Platform + Clone + 'static> ComposerBannersSession<P> {
                 });
             next.push(ComposerNotice {
                 id: format!("server-version:{}", id.0),
+                group: BannerGroup::Environment,
                 variant: if failed {
                     BannerVariant::Error
                 } else {
@@ -353,6 +375,7 @@ impl<P: Platform + Clone + 'static> ComposerBannersSession<P> {
         let mut sources = vec![
             self.runtime.changes(),
             self.state.borrow().changes.subscribe(),
+            self.runtime.composer_feedback().changes(),
         ];
         if let Some(environment) = self.target.environment() {
             sources.push(
@@ -606,6 +629,12 @@ impl<P: Platform + Clone + 'static> ComposerBannersSession<P> {
         let notice_id = notice_id.to_owned();
         let action_id = action_id.to_owned();
         async move {
+            if let ComposerTarget::Thread(key) = &this.target
+                && let Some(result) =
+                    feedback::invoke(&this.runtime, key, &notice_id, &action_id).await
+            {
+                return result.map(|()| BannerOutcome::Unchanged);
+            }
             if !this.snapshot().iter().any(|notice| {
                 notice.id == notice_id
                     && (notice.actions.iter().any(|action| action.id == action_id)

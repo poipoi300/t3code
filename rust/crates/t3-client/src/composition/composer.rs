@@ -111,6 +111,11 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
     ) -> crate::thread_views::composer::banners::UpdateDismissals {
         self.inner.composer_update_dismissals.clone()
     }
+    pub(crate) fn composer_feedback(
+        &self,
+    ) -> crate::thread_views::composer::banners::FeedbackStore {
+        self.inner.composer_feedback.clone()
+    }
     pub fn update_composer_server(
         &self,
         environment: &EnvironmentId,
