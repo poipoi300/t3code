@@ -657,3 +657,33 @@ async fn a_page_over_the_publish_ceiling_is_refused_without_being_read() {
     assert_eq!(response.headers()["cache-control"], "no-store");
     h.finish().await;
 }
+
+/// Turning guest sharing off for the whole server stops a grant that is still in date, and turning
+/// it on again lets the same grant through: the grant is not what decides, the live state is.
+#[tokio::test]
+async fn a_grant_stops_while_guest_sharing_is_turned_off() {
+    let h = harness(Arc::new(t3_cloud::SystemClock)).await;
+    let cookie = redeem(&h).await;
+    let id = page(&h, SEGMENT, UUID, PAGE);
+    commit(&h, vec![html_item(SHARED, "item-page", &id)]).await;
+    let token = minted(&h, &cookie, "item-page").await;
+    assert_eq!(frame(&h, &h.id, "item-page", &token).await.status(), 200);
+    let set = |enabled: bool| {
+        let settings = serde_json::from_value(json!({"guestSharingEnabled": enabled})).unwrap();
+        let threads = h.threads.clone();
+        async move { threads.settings.update(&settings).await.unwrap() }
+    };
+    set(false).await;
+    assert_eq!(
+        frame(&h, &h.id, "item-page", &token).await.status(),
+        403,
+        "sharing off"
+    );
+    set(true).await;
+    assert_eq!(
+        frame(&h, &h.id, "item-page", &token).await.status(),
+        200,
+        "sharing on again"
+    );
+    h.finish().await;
+}

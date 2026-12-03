@@ -101,9 +101,18 @@ mod cleanup {
             Self { base, delivery }
         }
 
-        fn remove(&self, ids: &[String]) {
+        /// Only ids of `thread`'s own files: an id carries its thread's name, and a release that
+        /// names another thread's file is not one of this thread's to make.
+        fn remove(&self, thread: &ThreadId, ids: &[String]) {
+            use t3_workspace::attachments::{parse_id, resolve_by_id, safe_thread_segment};
+            let Some(segment) = safe_thread_segment(&thread.0) else {
+                return;
+            };
             for id in ids {
-                let Some(path) = t3_workspace::attachments::resolve_by_id(&self.base, id) else {
+                if parse_id(id).is_none_or(|parsed| parsed.thread_segment != segment) {
+                    continue;
+                }
+                let Some(path) = resolve_by_id(&self.base, id) else {
                     continue;
                 };
                 let mut sidecar = path.clone().into_os_string();
@@ -116,10 +125,10 @@ mod cleanup {
 
     #[async_trait]
     impl ResourceCleanup for AttachmentCleanup {
-        async fn cleanup(&self, _thread_id: ThreadId, kind: ResourceKind) -> Result<()> {
+        async fn cleanup(&self, thread_id: ThreadId, kind: ResourceKind) -> Result<()> {
             match kind {
                 ResourceKind::Attachments(ids) => {
-                    self.remove(&ids);
+                    self.remove(&thread_id, &ids);
                     Ok(())
                 }
                 _ => Err(Error::Unsupported("ResourceCleanup.cleanup")),
@@ -138,9 +147,12 @@ mod cleanup {
             AttachmentCleanup::new(base.into(), Arc::new(AttachmentDelivery::new(base.into())))
         }
         async fn release(cleanup: &AttachmentCleanup, ids: &[&str]) {
+            release_for(cleanup, "thread:shared", ids).await;
+        }
+        async fn release_for(cleanup: &AttachmentCleanup, thread: &str, ids: &[&str]) {
             let ids = ids.iter().map(|id| (*id).to_owned()).collect();
             cleanup
-                .cleanup(ThreadId("t".into()), ResourceKind::Attachments(ids))
+                .cleanup(ThreadId(thread.into()), ResourceKind::Attachments(ids))
                 .await
                 .unwrap();
         }
@@ -179,6 +191,24 @@ mod cleanup {
             assert!(!base.join(format!("{ID}.txt.txt")).exists(), "its text");
             assert!(other.exists(), "a file that was not released");
             assert!(outside.exists(), "a file outside the attachments");
+        }
+
+        #[tokio::test]
+        async fn a_thread_releases_only_files_that_carry_its_own_name() {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().join("attachments");
+            std::fs::create_dir(&base).unwrap();
+            let file = base.join(format!("{ID}.txt"));
+            std::fs::write(&file, b"x").unwrap();
+            let cleanup = cleanup(&base);
+            // Another thread, a thread whose name has no usable segment, and a prefix of this one.
+            for thread in ["thread:other", "", "thread:shared-more", "thread"] {
+                release_for(&cleanup, thread, &[ID]).await;
+                assert!(file.exists(), "released by {thread:?}");
+            }
+            // The thread's own name, spelled as the id's segment is made from it.
+            release_for(&cleanup, " Thread:Shared ", &[ID]).await;
+            assert!(!file.exists(), "released by its own thread");
         }
 
         #[tokio::test]

@@ -1287,6 +1287,230 @@ mod reset_credit_admission_tests {
     }
 }
 
+/// The production composition binds the cleanup of guest message files: the test harness of the
+/// guest adapter builds its own, so only this one drives the runtime's `start_domains`.
+#[cfg(all(
+    test,
+    feature = "workspace",
+    feature = "orchestration",
+    feature = "cloud"
+))]
+mod guest_attachment_cleanup_tests {
+    use super::*;
+    use crate::adapters::config::{ConfigInputs, ServerFlags};
+    use serde_json::json;
+    use std::time::Duration;
+
+    type Runtime = t3_orchestration::composition::OrchestrationRuntime;
+
+    async fn dispatch(runtime: &Runtime, value: serde_json::Value) {
+        let shown = value.to_string();
+        runtime
+            .dispatch_command(
+                serde_json::from_value(value).unwrap_or_else(|error| panic!("{error}: {shown}")),
+            )
+            .await
+            .expect("command");
+    }
+
+    async fn internal(runtime: &Runtime, value: serde_json::Value) {
+        use t3_contracts::orchestration_v2::{
+            OrchestrationV2InternalCommand, OrchestrationV2ServerCommand,
+        };
+        let shown = value.to_string();
+        let command: OrchestrationV2InternalCommand =
+            serde_json::from_value(value).unwrap_or_else(|error| panic!("{error}: {shown}"));
+        runtime
+            .dispatch_command(OrchestrationV2ServerCommand::Internal(Box::new(command)))
+            .await
+            .expect("internal command");
+    }
+
+    /// Whether every path is gone within a few seconds (the effect runs after the command).
+    async fn gone(paths: &[&std::path::Path]) -> bool {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while paths.iter().any(|path| path.symlink_metadata().is_ok()) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    #[tokio::test]
+    async fn the_composed_server_deletes_the_files_of_dismissed_and_closed_guest_messages() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path();
+        std::fs::create_dir_all(home.join("userdata")).expect("userdata");
+        std::fs::write(
+            home.join("userdata/settings.json"),
+            json!({"enableProviderUpdateChecks": false, "guestSharingEnabled": true}).to_string(),
+        )
+        .expect("settings");
+        let env: std::collections::BTreeMap<String, String> = std::iter::once((
+            "T3CODE_DEV_MANAGED_POLICY_PATH".into(),
+            home.join("no-policy.json").to_string_lossy().into_owned(),
+        ))
+        .collect();
+        let inputs = ConfigInputs {
+            flags: ServerFlags {
+                base_dir: Some(home.to_string_lossy().into_owned()),
+                host: Some("127.0.0.1".into()),
+                port: Some(0),
+                ..Default::default()
+            },
+            env: env.clone(),
+            home: home.into(),
+            process_cwd: home.into(),
+            bootstrap: None,
+            headless: true,
+            force_auto_bootstrap: Some(false),
+            service_managed: false,
+            cli_log_level: None,
+            automatic_port: None,
+            persisted_observability: Default::default(),
+            static_dir: None,
+        };
+        let config = resolve(&inputs).expect("config");
+        let dir = config.paths.attachments();
+        let mut local = LocalServices::open(config, 3773, None)
+            .await
+            .expect("local");
+        let shutdown = CancellationToken::new();
+        let mut domains = Domains::default();
+        let options = StartOptions::default();
+        local
+            .start_server_updates(&mut domains, &options)
+            .await
+            .expect("updates");
+        start_domains(
+            &mut local,
+            &shutdown,
+            &mut domains,
+            home.into(),
+            env,
+            &options,
+            false,
+        )
+        .await
+        .expect("domains");
+        let runtime = domains
+            .get::<crate::adapters::orchestration::OrchestrationAdapter>()
+            .expect("orchestration")
+            .composed()
+            .expect("composed")
+            .clone();
+        runtime
+            .project_command(
+                serde_json::from_value(
+                    json!({"type":"project.create","commandId":"c:p","projectId":"c:p",
+                    "title":"P","workspaceRoot": home}),
+                )
+                .expect("project"),
+            )
+            .await
+            .expect("project");
+        for thread in ["thread:c-shared", "thread:c-other"] {
+            dispatch(
+                &runtime,
+                json!({"type":"thread.create","commandId":format!("c:create:{thread}"),
+                "threadId":thread,"projectId":"c:p","title":thread,
+                "modelSelection":{"instanceId":"devReplay","model":"minimal"},
+                "runtimeMode":"full-access","interactionMode":"default","branch":null,
+                "worktreePath":null,"createdBy":"user","creationSource":"web"}),
+            )
+            .await;
+        }
+        let expires = (chrono::Utc::now() + chrono::Duration::hours(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        internal(
+            &runtime,
+            json!({"type":"thread.guest-share.open","commandId":"c:open",
+            "threadId":"thread:c-shared","shareId":"share-c","host":"fixture.example",
+            "expiresAt":expires}),
+        )
+        .await;
+        internal(
+            &runtime,
+            json!({"type":"thread.guest-share.redeem","commandId":"c:redeem",
+            "threadId":"thread:c-shared","shareId":"share-c","guestName":"G"}),
+        )
+        .await;
+        std::fs::create_dir_all(&dir).expect("attachments");
+        let outside = home.join("outside-target.txt");
+        std::fs::write(&outside, b"must survive").expect("outside");
+        let id = |n: u32| format!("thread-c-shared-{n:08}-1111-4111-8111-111111111111-txt");
+        let (first, second, linked) = (id(1), id(2), id(3));
+        let first_path = dir.join(format!("{first}.txt"));
+        let first_text = dir.join(format!("{first}.txt.txt"));
+        let second_path = dir.join(format!("{second}.txt"));
+        let linked_path = dir.join(format!("{linked}.txt"));
+        let bystander = dir.join("thread-c-other-99999999-9999-4999-8999-999999999999-txt.txt");
+        for path in [&first_path, &first_text, &second_path, &bystander] {
+            std::fs::write(path, b"x").expect("file");
+        }
+        // A link where a guest file should be: removing it must not touch what it points at.
+        std::os::unix::fs::symlink(&outside, &linked_path).expect("link");
+        for (message, ids) in [
+            ("gm-a", vec![first.clone()]),
+            ("gm-b", vec![second.clone(), linked.clone()]),
+        ] {
+            let attachments: Vec<_> = ids
+                .iter()
+                .map(|id| json!({"type":"file","id":id,"name":"n.txt","mimeType":"text/plain","sizeBytes":1}))
+                .collect();
+            internal(
+                &runtime,
+                json!({"type":"thread.guest-message.submit",
+                "commandId":format!("c:submit:{message}"),"threadId":"thread:c-shared",
+                "shareId":"share-c","guestMessageId":message,"text":"t","attachments":attachments}),
+            )
+            .await;
+        }
+        dispatch(
+            &runtime,
+            json!({"type":"thread.guest-message.dismiss","commandId":"c:dismiss",
+            "threadId":"thread:c-shared","guestMessageId":"gm-a"}),
+        )
+        .await;
+        assert!(
+            gone(&[&first_path, &first_text]).await,
+            "the dismissed file and its text"
+        );
+        assert!(
+            second_path.exists(),
+            "the other waiting file stays until the share closes"
+        );
+        assert!(
+            linked_path.symlink_metadata().is_ok(),
+            "the other waiting link stays"
+        );
+        dispatch(
+            &runtime,
+            json!({"type":"thread.guest-share.close","commandId":"c:close",
+            "threadId":"thread:c-shared"}),
+        )
+        .await;
+        assert!(
+            gone(&[&second_path, &linked_path]).await,
+            "the rest, with the share"
+        );
+        assert!(outside.exists(), "what a removed link pointed at");
+        assert!(bystander.exists(), "another thread's file");
+        drop(runtime);
+        let services = ServiceRegistry {
+            handlers: crate::handlers::registry_with(&domains).expect("handlers"),
+            local,
+            shutdown: shutdown.clone(),
+            connections: Default::default(),
+            lifecycle: Default::default(),
+            domains,
+        };
+        shutdown.cancel();
+        let _ = close(services).await;
+    }
+}
+
 #[cfg(all(
     test,
     target_os = "linux",
