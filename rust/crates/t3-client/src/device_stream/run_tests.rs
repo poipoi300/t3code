@@ -1041,8 +1041,123 @@ fn a_failing_input_socket_leaves_the_picture_streaming() {
     );
     // One screenshot every 250 ms between requests, as with a working socket.
     assert_eq!(h.platform.hub.screenshot_requests() - before, 20);
-    assert!(
-        h.platform.hub.socket_urls().len() >= 5,
-        "the input socket is retried"
+    // Attempts at 0 s, 1 s and 3 s; the next waits four seconds more.
+    assert_eq!(
+        h.platform.hub.socket_urls().len(),
+        3,
+        "the input socket is retried, backing off"
     );
+}
+
+/// The times, from the first, of the input socket attempts made while the fake clock runs `ms`
+/// one millisecond at a time.
+fn attempt_times(h: &mut Harness, ms: u64) -> Vec<u64> {
+    let start = h.platform.base.monotonic_ms();
+    let mut seen = h.platform.hub.socket_urls().len();
+    let mut times = Vec::new();
+    for _ in 0..ms {
+        h.advance(1);
+        let now = h.platform.hub.socket_urls().len();
+        for _ in seen..now {
+            times.push(h.platform.base.monotonic_ms() - start);
+        }
+        seen = now;
+    }
+    times
+}
+
+fn gaps(times: &[u64]) -> Vec<u64> {
+    times.windows(2).map(|pair| pair[1] - pair[0]).collect()
+}
+
+/// Each gap is its nominal delay less at most a fifth, the jitter.
+fn assert_backs_off(gaps: &[u64], nominal: &[u64]) {
+    assert_eq!(gaps.len(), nominal.len(), "{gaps:?}");
+    for (gap, nominal) in gaps.iter().zip(nominal) {
+        assert!(
+            (nominal - nominal / 5..=*nominal).contains(gap),
+            "gaps {gaps:?}, nominal {nominal}"
+        );
+    }
+}
+
+#[test]
+fn the_input_backoff_doubles_to_its_cap_and_jitter_only_shortens_it() {
+    for random in [0, 1, 128, 255] {
+        let mut backoff = InputBackoff::default();
+        let delays: Vec<_> = (0..7).map(|_| backoff.next(random)).collect();
+        let nominal = [1_000, 2_000, 4_000, 8_000, 8_000, 8_000, 8_000];
+        assert_backs_off(&delays, &nominal);
+        if random == 0 {
+            assert_eq!(delays, nominal);
+        }
+        backoff.reset();
+        assert_eq!(backoff.next(0), RETRY_DELAY_MS);
+    }
+    // Many failures neither overflow nor pass the cap.
+    let mut backoff = InputBackoff {
+        failures: u32::MAX - 1,
+    };
+    assert_eq!(backoff.next(0), INPUT_RETRY_MAX_MS);
+    assert_eq!(backoff.next(0), INPUT_RETRY_MAX_MS);
+}
+
+/// The fake clock runs a millisecond at a time: the input socket that keeps failing is tried at
+/// 1, 2, 4 and then 8 seconds apart while the picture streams on.
+#[test]
+fn a_failing_input_socket_is_retried_with_a_growing_delay() {
+    let mut h = Harness::start(DevicePlatform::Android);
+    for _ in 0..200 {
+        h.platform.hub.push_still(HubReply::Body(png(100, 200)));
+    }
+    h.settle();
+    // The first attempt was made at the start; the six after it all fall within 31 seconds.
+    let mut times = vec![0];
+    times.extend(attempt_times(&mut h, 31_000));
+    assert_backs_off(&gaps(&times), &[1_000, 2_000, 4_000, 8_000, 8_000, 8_000]);
+    assert_eq!(h.last().status, StreamStatus::Streaming);
+    assert!(h.ended().is_none());
+}
+
+/// A socket that stays up starts the delays over; one the hub drops at once does not.
+#[test]
+fn only_a_lasting_input_connection_resets_the_backoff() {
+    let mut h = Harness::start(DevicePlatform::Android);
+    for _ in 0..400 {
+        h.platform.hub.push_still(HubReply::Body(png(100, 200)));
+    }
+    h.settle();
+    // Three failures (at the start, then after one and two seconds): the next wait is four.
+    let times = attempt_times(&mut h, 3_500);
+    assert_eq!(times.len(), 2);
+    // The fourth attempt opens, and the hub drops it at once: the waits go on growing.
+    let brief = HubSocket::default();
+    h.platform.hub.push_socket(brief.clone());
+    let times = attempt_times(&mut h, 4_000);
+    assert_eq!(times.len(), 1);
+    assert!(h.last().input.connected);
+    brief.close(1006, "");
+    h.settle();
+    let times = attempt_times(&mut h, 8_100);
+    assert_eq!(
+        times.len(),
+        1,
+        "the wait after a brief socket is eight seconds"
+    );
+    assert!(
+        (6_400..=8_000).contains(&times[0]),
+        "{times:?}: a socket dropped at once is not a successful connection"
+    );
+    // This one stays up past the stable time, then drops: the next wait is one second again.
+    let lasting = HubSocket::default();
+    h.platform.hub.push_socket(lasting.clone());
+    let times = attempt_times(&mut h, 8_100);
+    assert_eq!(times.len(), 1);
+    h.advance(INPUT_STABLE_MS);
+    assert!(h.last().input.connected);
+    lasting.close(1006, "");
+    h.settle();
+    let times = attempt_times(&mut h, 1_100);
+    assert_eq!(times.len(), 1, "{times:?}");
+    assert!((800..=1_000).contains(&times[0]), "{times:?}");
 }

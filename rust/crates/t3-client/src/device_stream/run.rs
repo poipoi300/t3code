@@ -28,6 +28,12 @@ use t3_contracts::device::DevicePlatform;
 use t3_rpc::Frame;
 
 const RETRY_DELAY_MS: u64 = 1_000;
+/// Input reconnects start at [`RETRY_DELAY_MS`], TypeScript's `scheduleRetry` delay (which it never
+/// grows), and double after each failure up to this.
+const INPUT_RETRY_MAX_MS: u64 = 8_000;
+/// How long an admitted input socket must stay up for its close to start the backoff over: a hub
+/// that accepts the socket and drops it at once is still failing.
+const INPUT_STABLE_MS: u64 = 5_000;
 /// `FIRST_FRAME_TIMEOUT_MS`: how long the stream may go without a frame once it is connecting,
 /// and how long one screenshot may take before the feed counts as stalled (the AVCC read timer).
 const FIRST_FRAME_TIMEOUT_MS: u64 = 15_000;
@@ -536,6 +542,7 @@ impl<P: Platform + Clone + 'static> Core<P> {
                 Either::Right(_) => self.fail(DECODE_FAILED),
             };
         }
+        let mut backoff = InputBackoff::default();
         loop {
             if !self.running() {
                 return StreamEnd::Stopped;
@@ -573,8 +580,10 @@ impl<P: Platform + Clone + 'static> Core<P> {
                     return self.fail(DECODE_FAILED);
                 }
             };
+            let mut opened_at = None;
             let (close, detail) = match opened {
                 Ok(mut socket) => {
+                    opened_at = Some(self.now());
                     drain(&mut inputs);
                     if !self.avcc() {
                         let mut shared = self.shared.borrow_mut();
@@ -628,6 +637,9 @@ impl<P: Platform + Clone + 'static> Core<P> {
             // reports a refusal by its status, and a refused upgrade whose status the platform
             // sees arrives as 1008. An abnormal close is then a down input socket: input
             // reconnects and the picture streams on.
+            let stable = opened_at
+                .is_some_and(|at| self.now().saturating_sub(at) >= INPUT_STABLE_MS)
+                && self.shared.borrow().session.can_input(self.avcc());
             let retry = self.shared.borrow_mut().session.input_closed(
                 token,
                 close.code,
@@ -651,8 +663,18 @@ impl<P: Platform + Clone + 'static> Core<P> {
                     _ => StreamEnd::Stopped,
                 };
             }
+            if stable {
+                backoff.reset();
+            }
+            // Without randomness every mirror waits the nominal delay.
+            let random = self
+                .platform
+                .random_bytes(1)
+                .ok()
+                .and_then(|bytes| bytes.first().copied())
+                .unwrap_or(0);
             // Inputs sent while the socket is down are dropped, as the browser's `send` does.
-            let wait = Box::pin(self.platform.sleep(RETRY_DELAY_MS));
+            let wait = Box::pin(self.platform.sleep(backoff.next(random)));
             match wait_discarding(&mut inputs, wait, &self.decode_failure).await {
                 WaitOutcome::Ready => {}
                 WaitOutcome::Stopped => return StreamEnd::Stopped,
@@ -1027,6 +1049,29 @@ enum WaitOutcome {
 }
 
 /// Waits for `wait`, dropping inputs meanwhile.
+/// The waits between input socket attempts.
+#[derive(Debug, Default)]
+struct InputBackoff {
+    failures: u32,
+}
+
+impl InputBackoff {
+    /// The wait before the next attempt: [`RETRY_DELAY_MS`] doubled for each failure before it, up
+    /// to [`INPUT_RETRY_MAX_MS`]. `random` takes up to a fifth off, so mirrors whose sockets
+    /// dropped together spread out; the wait never passes the nominal delay.
+    fn next(&mut self, random: u8) -> u64 {
+        let nominal = RETRY_DELAY_MS
+            .saturating_mul(1 << self.failures.min(8))
+            .min(INPUT_RETRY_MAX_MS);
+        self.failures = self.failures.saturating_add(1);
+        nominal - nominal * u64::from(random) / (5 * 256)
+    }
+
+    fn reset(&mut self) {
+        self.failures = 0;
+    }
+}
+
 async fn wait_discarding(
     inputs: &mut (impl Stream<Item = DeviceInput> + Unpin),
     mut wait: std::pin::Pin<Box<impl std::future::Future<Output = ()>>>,
