@@ -13,6 +13,14 @@ pub(crate) struct Limits {
     pub(crate) preview: bool,
 }
 
+/// Whether `path` is under the device hub's route. Its only socket is a device's input socket,
+/// which carries control messages and never a picture.
+fn device_hub_route(path: &str) -> bool {
+    let base = t3_client::permissions::DEVICE_HUB_BASE_PATH;
+    path.strip_prefix(base)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 impl Limits {
     pub(crate) fn for_url(url: &url::Url) -> Self {
         if url.path() == "/api/preview-stream/ws" {
@@ -20,6 +28,15 @@ impl Limits {
                 text: 256 * 1024,
                 binary: 12 * 1024 * 1024,
                 preview: true,
+            }
+        } else if device_hub_route(url.path()) {
+            // The device client refuses anything larger once delivered; refusing it here keeps
+            // the transport from assembling it first.
+            let control = t3_client::device_stream::frame::MAX_CONTROL_BYTES;
+            Self {
+                text: control,
+                binary: control,
+                preview: false,
             }
         } else {
             let rpc = t3_rpc::transport::MAX_INCOMING_FRAME_BYTES;
@@ -164,6 +181,35 @@ impl BufferedReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_socket_route_gets_its_own_limits() {
+        let limits = |url: &str| {
+            let limits = Limits::for_url(&url::Url::parse(url).unwrap());
+            (limits.text, limits.binary, limits.preview)
+        };
+        let control = 64 * 1024;
+        let rpc = 100 * 1024 * 1024;
+        for url in [
+            "wss://host/api/device-hub/vendor/serve-emu/ws?device=a&video=0",
+            "wss://host/api/device-hub/vendor/serve-sim/helper/ws?device=a",
+            "wss://host/api/device-hub",
+        ] {
+            assert_eq!(limits(url), (control, control, false), "{url}");
+        }
+        for url in [
+            "wss://host/ws",
+            "wss://host/api/device-hubs/ws",
+            "wss://host/api/device-hub-x",
+            "wss://host/x/api/device-hub/ws",
+        ] {
+            assert_eq!(limits(url), (rpc, rpc, false), "{url}");
+        }
+        assert_eq!(
+            limits("wss://host/api/preview-stream/ws"),
+            (256 * 1024, 12 * 1024 * 1024, true)
+        );
+    }
 
     #[test]
     fn preview_control_backlog_caps_aggregate_bytes() {

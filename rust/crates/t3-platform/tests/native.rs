@@ -2014,3 +2014,182 @@ async fn preview_socket_rejects_oversized_frames_and_fragmented_messages() {
         tokio::join!(client, server);
     }
 }
+
+/// The device hub's input socket carries only control messages (`MAX_CONTROL_BYTES`).
+const DEVICE_HUB_LIMIT: usize = 64 * 1024;
+
+fn device_hub_request(address: &str) -> SocketRequest {
+    SocketRequest {
+        url: format!(
+            "ws://{address}/api/device-hub/vendor/serve-emu/ws?device=emulator-5554&video=0&wsTicket=secret"
+        ),
+        protocols: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn device_hub_socket_accepts_control_messages_up_to_its_limit() {
+    let (platform, _dir, _) = platform().await;
+    let (listener, address) = bind().await;
+    let server = async {
+        let mut socket = accept(&listener, None).await;
+        socket
+            .send(Message::binary(vec![7; DEVICE_HUB_LIMIT]))
+            .await
+            .unwrap();
+        socket
+            .send(Message::text("é".repeat(DEVICE_HUB_LIMIT / 2)))
+            .await
+            .unwrap();
+        // A message split over frames counts as a whole, and this one fits exactly.
+        for (bytes, opcode, last) in [
+            (DEVICE_HUB_LIMIT / 2, Data::Binary, false),
+            (DEVICE_HUB_LIMIT / 2, Data::Continue, true),
+        ] {
+            socket
+                .send(Message::Frame(WireFrame::message(
+                    vec![1; bytes],
+                    OpCode::Data(opcode),
+                    last,
+                )))
+                .await
+                .unwrap();
+        }
+        socket.close(None).await.unwrap();
+    };
+    let client = async {
+        let mut socket = platform
+            .websocket(device_hub_request(&address))
+            .await
+            .unwrap();
+        assert_eq!(
+            socket.receive().await.unwrap(),
+            Some(t3_rpc::Frame::Binary(vec![7; DEVICE_HUB_LIMIT]))
+        );
+        assert_eq!(
+            socket.receive().await.unwrap(),
+            Some(t3_rpc::Frame::Text("é".repeat(DEVICE_HUB_LIMIT / 2)))
+        );
+        assert_eq!(
+            socket.receive().await.unwrap(),
+            Some(t3_rpc::Frame::Binary(vec![1; DEVICE_HUB_LIMIT]))
+        );
+        assert_eq!(socket.receive().await.unwrap(), None);
+    };
+    tokio::join!(client, server);
+}
+
+#[tokio::test]
+async fn device_hub_socket_refuses_a_message_one_byte_over_its_limit() {
+    let (platform, _dir, _) = platform().await;
+    for messages in [
+        vec![Message::binary(vec![0; DEVICE_HUB_LIMIT + 1])],
+        vec![Message::text("é".repeat(DEVICE_HUB_LIMIT / 2) + "a")],
+        vec![
+            Message::Frame(WireFrame::message(
+                vec![0; DEVICE_HUB_LIMIT / 2],
+                OpCode::Data(Data::Binary),
+                false,
+            )),
+            Message::Frame(WireFrame::message(
+                vec![0; DEVICE_HUB_LIMIT / 2 + 1],
+                OpCode::Data(Data::Continue),
+                true,
+            )),
+        ],
+    ] {
+        let (listener, address) = bind().await;
+        let server = async {
+            let mut socket = accept(&listener, None).await;
+            for message in messages {
+                if socket.send(message).await.is_err() {
+                    break;
+                }
+            }
+            let close = tokio::time::timeout(Duration::from_secs(5), socket.next())
+                .await
+                .expect("the limit close must reach the hub");
+            assert!(
+                matches!(&close, Some(Ok(Message::Close(Some(frame)))) if frame.code == CloseCode::Size),
+                "{close:?}"
+            );
+        };
+        let client = async {
+            let mut socket = platform
+                .websocket(device_hub_request(&address))
+                .await
+                .unwrap();
+            assert!(matches!(
+                socket.receive().await,
+                Err(PlatformError::TooLarge)
+            ));
+            assert_eq!(socket.receive().await.unwrap(), None);
+        };
+        tokio::join!(client, server);
+    }
+}
+
+/// The frame header alone announces the size, so the socket refuses it before the payload
+/// arrives: nothing past the limit is read or buffered.
+#[tokio::test]
+async fn device_hub_socket_refuses_an_oversized_frame_from_its_header() {
+    let (platform, _dir, _) = platform().await;
+    let (listener, address) = bind().await;
+    let (done, finished) = oneshot::channel::<()>();
+    let server = async {
+        let mut socket = accept(&listener, None).await;
+        // FIN + binary, 64-bit length = limit + 1, then no payload at all.
+        let mut header = vec![0x82, 127];
+        header.extend_from_slice(&(DEVICE_HUB_LIMIT as u64 + 1).to_be_bytes());
+        socket.get_mut().write_all(&header).await.unwrap();
+        socket.get_mut().flush().await.unwrap();
+        // Hold the connection open until the client has decided.
+        let _ = finished.await;
+    };
+    let client = async {
+        let mut socket = platform
+            .websocket(device_hub_request(&address))
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), socket.receive())
+            .await
+            .expect("an oversized header must be refused without waiting for its payload");
+        assert!(matches!(first, Err(PlatformError::TooLarge)), "{first:?}");
+        done.send(()).unwrap();
+    };
+    tokio::join!(client, server);
+}
+
+/// Only the device hub's routes get the control limit. The RPC socket and a lookalike path keep
+/// the RPC transport limit, and the preview stream keeps its own.
+#[tokio::test]
+async fn other_socket_routes_keep_their_limits() {
+    let (platform, _dir, _) = platform().await;
+    for (path, bytes) in [
+        ("/ws?wsTicket=secret", DEVICE_HUB_LIMIT + 1),
+        ("/api/device-hubs/ws", DEVICE_HUB_LIMIT + 1),
+        ("/api/preview-stream/ws", 12 * 1024 * 1024),
+    ] {
+        let (listener, address) = bind().await;
+        let server = async {
+            let mut socket = accept(&listener, None).await;
+            socket.send(Message::binary(vec![3; bytes])).await.unwrap();
+            socket.close(None).await.unwrap();
+        };
+        let client = async {
+            let mut socket = platform
+                .websocket(SocketRequest {
+                    url: format!("ws://{address}{path}"),
+                    protocols: Vec::new(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                socket.receive().await.unwrap(),
+                Some(t3_rpc::Frame::Binary(vec![3; bytes])),
+                "{path}"
+            );
+        };
+        tokio::join!(client, server);
+    }
+}
