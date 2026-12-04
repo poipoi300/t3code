@@ -83,8 +83,15 @@ pub fn thread_composer<P: Platform + Clone + 'static>(
     client: ClientRuntime<P>,
     key: ThreadKey,
 ) -> AnyElement {
-    let sender: Rc<dyn ComposerSendClient> = Rc::new(client.clone());
-    thread_composer_with_sender(client, sender, key)
+    let provider_subagent = super::subagents::provider_subagent_thread(&key);
+    when(
+        move || provider_subagent.with(Option::is_none),
+        move || {
+            let sender: Rc<dyn ComposerSendClient> = Rc::new(client.clone());
+            thread_composer_with_sender(client.clone(), sender, key.clone())
+        },
+    )
+    .into_element()
 }
 
 thread_local! {

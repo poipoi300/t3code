@@ -267,6 +267,26 @@ pub fn menu_popup_with<E: IntoElement>(children: impl Fn() -> E + 'static) -> im
     popup_content().build(move |_: &bool| children())
 }
 
+/// Focus the named enabled item once the current menu popup has mounted its rows.
+pub(crate) fn focus_menu_item_on_open(label: String) {
+    if let Some(rows) = use_context::<SearchRows>() {
+        crate::runtime::tasks::watch(async move {
+            next_frame().await;
+            let target = rows
+                .rows
+                .borrow()
+                .iter()
+                .find(|row| {
+                    row.label.get_untracked().as_ref() == label && !row.disabled.get_untracked()
+                })
+                .map(|row| row.node);
+            if let Some(target) = target {
+                target.focus();
+            }
+        });
+    }
+}
+
 #[derive(Clone, PartialEq, Props)]
 struct PopupContentProps {
     children: Prop<Children>,

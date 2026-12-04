@@ -1,4 +1,5 @@
 use super::*;
+use crate::keys::bindings::{Keybindings, Phase, Scope};
 use crate::screens::composer::{
     attachments::{
         ComposerAttachments, composer_active_attach_button, composer_attachment_strip,
@@ -402,6 +403,33 @@ fn side_conversation<P: Platform + Clone + 'static>(
                 })
             };
             let focused = signal(false);
+            let composer_focused = signal(false);
+            let composer = element_ref();
+            composer.on_focus_in(move || composer_focused.set(true));
+            composer.on_focus_out(move || composer_focused.set(false));
+            let permissions_open = signal(false);
+            let focus_permission = stored(false);
+            if let Some(keys) = use_context::<Keybindings>() {
+                keys.register(
+                    Scope {
+                        phase: Phase::Capture,
+                        ..Default::default()
+                    }
+                    .command("composer.mode", move |event| {
+                        if !composer_focused.get_untracked()
+                            || attachments_disabled.get_untracked()
+                            || modes.with_untracked(Option::is_none)
+                            || !actions.current(&c.get())
+                        {
+                            return false;
+                        }
+                        event.claim();
+                        focus_permission.replace(!permissions_open.get_untracked());
+                        permissions_open.set(true);
+                        true
+                    }),
+                );
+            }
             let shortcut = when(
                 move || focused.get() && can_operate.get(),
                 move || {
@@ -557,9 +585,15 @@ fn side_conversation<P: Platform + Clone + 'static>(
             };
             let model_mode = select_mode.clone();
             picker.footer = Some(Rc::new(move || {
-                permissions_menu(modes, attachments_disabled, model_mode.clone()).into_element()
+                permissions_menu(modes, attachments_disabled, model_mode.clone(), None)
+                    .into_element()
             }));
-            let permissions = permissions_menu(modes, attachments_disabled, select_mode);
+            let permissions = permissions_menu(
+                modes,
+                attachments_disabled,
+                select_mode,
+                Some((permissions_open, focus_permission)),
+            );
             let attach = composer_active_attach_button(attachments, move || focus());
             let strip = dynamic(move || {
                 attachments
@@ -587,6 +621,7 @@ fn side_conversation<P: Platform + Clone + 'static>(
                 .child(
                     view()
                         .test_id("side-chat-composer")
+                        .element_ref(&composer)
                         .app_class(tw("flex min-w-0 flex-col gap-1"))
                         .on_file_drop(move |event: &nsh_core::element::FileDropEvent| {
                             if let Some(state) = attachments.get_untracked() {
@@ -628,10 +663,11 @@ fn permissions_menu(
     modes: Signal<Option<SideChatModes>>,
     disabled: Signal<bool>,
     select: Rc<dyn Fn(RuntimeMode)>,
+    shortcut: Option<(Signal<bool>, Stored<bool>)>,
 ) -> impl IntoElement {
     use crate::ui::menu::{
-        ItemOptions, MenuOptions, menu, menu_horizontal_radio_group, menu_popup_with,
-        menu_radio_item,
+        ItemOptions, MenuOptions, focus_menu_item_on_open, menu, menu_horizontal_radio_group,
+        menu_popup_with, menu_radio_item,
     };
     let mode = move || {
         modes.with(|modes| {
@@ -648,8 +684,14 @@ fn permissions_menu(
         .child(text(move || SharedString::from(t(runtime_mode_label(&mode())))));
     menu(
         trigger,
-        MenuOptions::default(),
+        MenuOptions {
+            open: shortcut.map(|(open, _)| open),
+            ..Default::default()
+        },
         menu_popup_with(move || {
+            if shortcut.is_some_and(|(_, focus)| focus.with(std::mem::take)) {
+                focus_menu_item_on_open(t(runtime_mode_label(&mode())));
+            }
             let mut options = view().app_class(tw("flex gap-1 px-2 py-1"));
             for (value, denial) in modes.get().map_or_else(Vec::new, |modes| modes.options) {
                 let label = t(runtime_mode_label(&value));
@@ -678,6 +720,7 @@ fn permissions_menu(
                 );
             }
             view()
+                .test_id("side-chat-permissions-popup")
                 .app_class(tw("flex flex-col gap-1 p-2"))
                 .child(text(t("Permissions")).app_class(tw("text-xs text-muted-foreground")))
                 .child(menu_horizontal_radio_group(

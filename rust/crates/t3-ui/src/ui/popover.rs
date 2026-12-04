@@ -509,6 +509,30 @@ fn RetainedPopover(props: RetainedPopoverProps) -> impl IntoElement {
         )
 }
 
+/// A passive thread details card, mounted only while its tooltip is open.
+pub(crate) fn thread_details_hover_card(
+    trigger: impl IntoElement,
+    side: Placement,
+    content: impl Fn() -> AnyElement + 'static,
+) -> impl IntoElement {
+    use super::tooltip::{TooltipOptions, Variant, tooltip, tooltip_create_handle};
+
+    let handle = tooltip_create_handle();
+    view()
+        .app_class(tw("w-full min-w-0"))
+        .tooltip(tooltip(
+            handle,
+            TooltipOptions {
+                variant: Variant::Glass,
+                side,
+                delay: Some(200.0),
+                ..Default::default()
+            },
+            dynamic(move || handle.is_open().then(|| untracked(&content))),
+        ))
+        .child(trigger)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PreviewCardOptions {
     pub open: Option<Signal<bool>>,

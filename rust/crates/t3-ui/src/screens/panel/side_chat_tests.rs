@@ -21,6 +21,7 @@ use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
 static FIXTURE: Mutex<()> = Mutex::new(());
 const PARENT_INPUT: &str = "id:composer-editor";
 const CHILD_INPUT: &str = "label:Side chat message";
+const OUTSIDE_INPUT: &str = "label:Outside side chat";
 const TITLES: &str = "orchestration.getThreadTitles";
 const WRITE: &str = "orchestration.dispatchCommand";
 const SOURCE: &str = "Compare the lineage tooltip against a title that the row truncates";
@@ -63,6 +64,10 @@ enum Scenario {
     DelayedWorkflowStop,
     Workflow,
     WorkflowPhases,
+    PermissionShortcut,
+    ProviderSubagentBar,
+    AppSubagentComposer,
+    ProviderCreatedThread,
     HiddenRelations,
     AttachmentDraft,
     AttachmentSend,
@@ -115,6 +120,22 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
     let spawn: Spawner = Rc::new(move |future| owner.spawn(future));
     let local = FakeEnvironment::new("local", spawn.clone());
     local.edit_config(|cfg| cfg["environment"]["capabilities"]["sideChats"] = json!(true));
+    if props.case == WorkflowPhases {
+        local.edit_config(|config| {
+            let mut provider = sample(include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"), "/../../fixtures/samples/ServerProvider.jsonl"
+            )));
+            provider["instanceId"] = json!("claude-review");
+            provider["driver"] = json!("claudeAgent");
+            provider["displayName"] = json!("Review Claude");
+            provider["accentColor"] = json!("#7755ff");
+            provider["models"] = json!([
+                {"slug":"coordinator-model","name":"Coordinator model","isCustom":false,"capabilities":null},
+                {"slug":"inspector-model","name":"Inspector model","isCustom":false,"capabilities":null}
+            ]);
+            config["providers"].as_array_mut().expect("providers").push(provider);
+        });
+    }
     let remote = FakeEnvironment::at_origin("remote", "https://remote.test", spawn.clone());
     if props.case == LoadedRemoteParent {
         remote.set_shell(shell(&[("parent", "Live remote title")]));
@@ -295,9 +316,24 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
             .expect("threads")
             .push(child_row);
     }
+    if matches!(props.case, ProviderSubagentBar | AppSubagentComposer) {
+        rows["threads"][0]["lineage"] = json!({"rootThreadId":"source","parentThreadId":"source","relationshipToParent":"subagent"});
+    }
+    if matches!(props.case, ProviderSubagentBar | ProviderCreatedThread) {
+        rows["threads"][0]["creationSource"] = json!("provider");
+    }
     local.set_shell(rows);
     let mut detail = projection("fork", "Fork", json!([]), json!([]));
     detail["thread"]["lineage"] = fork;
+    if matches!(props.case, ProviderSubagentBar | AppSubagentComposer) {
+        detail["thread"]["lineage"] = json!({"rootThreadId":"source","parentThreadId":"source","relationshipToParent":"subagent"});
+    }
+    if matches!(props.case, ProviderSubagentBar | ProviderCreatedThread) {
+        detail["thread"]["creationSource"] = json!("provider");
+    }
+    if props.case == ProviderSubagentBar {
+        detail["nodes"] = json!([{"id":"root","threadId":"fork","runId":null,"parentNodeId":null,"rootNodeId":"root","kind":"root_turn","status":"running","countsForRun":false,"providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,"runtimeRequestId":null,"checkpointScopeId":null,"startedAt":NOW,"completedAt":null}]);
+    }
     detail["thread"]["delegatedFrom"] = linked;
     detail["subagents"] = json!([agent(false), agent(true)]);
     let mut run = sample(include_str!(concat!(
@@ -345,10 +381,17 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
                 active["workflow"]["phases"] = json!([
                     {"index":0,"title":"Inspect"}, {"index":1,"title":"Summarize"}, {"index":2,"title":"Unused"}
                 ]);
+                active["providerInstanceId"] = json!("claude-review");
+                active["model"] = json!("coordinator-model");
+                active["modelSelection"] = json!({
+                    "instanceId":"claude-review","model":"coordinator-model",
+                    "options":[{"id":"effort","value":"low"}]
+                });
+                active["progress"] = json!("Inspecting the changes");
                 active["workflow"]["agents"] = json!([
-                    {"index":0,"label":"Inspector","state":"running","phaseIndex":0,"childThreadId":"other","startedAt":start},
-                    {"index":1,"label":"Waiting member","state":"queued","phaseIndex":0},
-                    {"index":2,"label":"Summarizer","state":"completed","phaseIndex":1,"startedAt":start,"completedAt":start + 1000}
+                    {"index":0,"label":"Inspector","state":"running","phaseIndex":0,"childThreadId":"other","startedAt":start,"model":"inspector-model","effort":"high","prompt":"Check the API","result":"Partial findings"},
+                    {"index":1,"label":"Waiting member","state":"queued","phaseIndex":0,"model":"waiting-model","prompt":"Pending handoff"},
+                    {"index":2,"label":"Summarizer","state":"completed","phaseIndex":1,"startedAt":start,"completedAt":start + 1000,"model":"summary-model","result":"Summary delivered","prompt":"Summarize the API"}
                 ]);
             }
         }
@@ -511,6 +554,28 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
     let host = PanelHost::new(Default::default(), |_| {});
     provide_context(host);
     let panel = host.panel(origin.clone());
+    let mode_shortcut_fell_through = signal(false);
+    let keys = matches!(props.case, PermissionShortcut | AttachmentReconnect).then(|| {
+        let runtime = rt();
+        let keys = crate::keys::bindings::Keybindings::attach(
+            runtime.store.store(),
+            runtime.environments_signal(),
+            signal(Some(EnvironmentId("local".into()))),
+        );
+        provide_context(keys);
+        keys.register(
+            crate::keys::bindings::Scope {
+                phase: crate::keys::bindings::Phase::Capture,
+                ..Default::default()
+            }
+            .command("composer.mode", move |event| {
+                event.claim();
+                mode_shortcut_fell_through.set(true);
+                true
+            }),
+        );
+        keys
+    });
     if props.case == PendingForks {
         on_key("f5", move |_| {
             nav.open(Route::Thread(key("remote", "fork")))
@@ -590,6 +655,17 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
                 )
                 .await
                 .expect("send shortcut");
+        }
+        if props.case == ProviderSubagentBar {
+            let drafts = setup.composer_drafts();
+            drafts.load().await.expect("load native child draft");
+            drafts
+                .set_prompt(
+                    &key("local", "fork"),
+                    "Keep the native child draft".into(),
+                    27,
+                )
+                .expect("seed native child draft");
         }
         setup.open_thread(&key("local", "fork"));
     });
@@ -813,8 +889,16 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
         super::super::right_panel_tabs(host, origin.clone(), registry, view())
     });
     let submitted = signal(String::new());
-    let composer = matches!(props.case, RealComposer | RefusedMessage)
-        .then(|| crate::screens::thread::composer::thread_composer(client.clone(), origin.clone()));
+    let composer = matches!(
+        props.case,
+        RealComposer
+            | RefusedMessage
+            | PermissionShortcut
+            | ProviderSubagentBar
+            | AppSubagentComposer
+            | ProviderCreatedThread
+    )
+    .then(|| crate::screens::thread::composer::thread_composer(client.clone(), origin.clone()));
     let slash = matches!(
         props.case,
         UncertainSlash | SlashOk | SlashFlip | DroppedSlash | RefusedSlash | EditedSlash
@@ -884,7 +968,7 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
     } else {
         None
     };
-    toast_provider(
+    let content = toast_provider(
         view()
             .w_full()
             .h_full()
@@ -903,8 +987,26 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
             }))
             .child(text(move || history.get()))
             .child(text(move || raw_history.get()))
+            .child(when(
+                move || mode_shortcut_fell_through.get(),
+                || text(SharedString::from("Permission shortcut fell through")),
+            ))
             .child(text(move || submitted.get()))
             .child(composer)
+            .child((props.case == PermissionShortcut).then(|| {
+                text_field(
+                    signal(String::new()),
+                    t("Outside side chat"),
+                    t("Outside side chat"),
+                    InputSize::Default,
+                    || {},
+                )
+            }))
+            .child((props.case == ProviderSubagentBar).then(|| {
+                view()
+                    .h(px(360.0))
+                    .child(crate::screens::thread::timeline::timeline(origin.clone()))
+            }))
             .child(slash)
             .child(peer_view)
             .child(control(
@@ -934,7 +1036,12 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
                 },
             )),
         Position::TopRight,
-    )
+    );
+    if let Some(keys) = keys {
+        crate::keys::bindings::keyboard_events(keys, content).into_element()
+    } else {
+        content.into_element()
+    }
 }
 
 fn start(case: Scenario) -> Headless {
@@ -947,7 +1054,7 @@ fn start(case: Scenario) -> Headless {
         },
         ui_sets: crate::registries(),
         picker: (case == AttachmentDraft).then(|| std::sync::Arc::new(SideChatFilePicker) as _),
-        clock: if matches!(case, Workflow | WorkflowPhases) {
+        clock: if matches!(case, Workflow | WorkflowPhases | ProviderSubagentBar) {
             let started = t3_client::time::epoch_ms(NOW).expect("fixture start") as u64;
             nsh_core::time::Clock::manual(
                 std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(started),
@@ -2494,4 +2601,202 @@ fn elapsed_timers_end_with_the_panel_route_and_replaced_session() {
     app.press_key("shift+f8").expect("reconnect");
     app.wait_for("text:Review workflow").expect("new session");
     check(&mut app, 1);
+}
+
+#[test]
+fn lane_38_workflow_relationship_and_member_cards_release_elapsed_timers() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(WorkflowPhases);
+    app.press("role:button[Expand Review workflow]")
+        .expect("expand workflow");
+    app.wait_for("role:button[Open Inspector chat]")
+        .expect("running member");
+    assert!(
+        !app.screen()
+            .matches("id:subagent-hover-card")
+            .expect("card selector")
+    );
+    app.hover("role:button[Review workflow]")
+        .expect("hover coordinator");
+    app.wait_for("label:Inspecting the changes")
+        .expect("coordinator progress");
+    app.wait_for("text:Coordinator model · Review Claude")
+        .expect("coordinator model and provider");
+    app.wait_for("text:low")
+        .expect("coordinator keeps its own model selection");
+    for _ in 0..3 {
+        app.hover("role:button[Open Waiting member chat]")
+            .expect("hover disabled member");
+        app.hover("role:button[Open Inspector chat]")
+            .expect("hover running member");
+    }
+    app.wait_for("label:Check the API")
+        .expect("running progress wins");
+    app.wait_for("id:subagent-hover-card").expect("rich card");
+    app.wait_for("text:Inspector model · Review Claude")
+        .expect("member model and coordinator provider");
+    app.wait_for("text:high").expect("workflow member effort");
+    assert_eq!(app.screen().matches("label:Partial findings"), Ok(false));
+    app.press_key("ctrl+f6").expect("count while hovering");
+    app.wait_for("text:live elapsed timers 4")
+        .expect("only the open card adds a timer");
+    app.hover("role:button[Open Waiting member chat]")
+        .expect("hover disabled member");
+    app.wait_for("label:Pending handoff")
+        .expect("disabled member still has details");
+    app.press("role:button[Expand Summarize phase, done]")
+        .expect("expand completed phase");
+    assert_eq!(
+        app.screen()
+            .accessibility_description("role:button[Open Summarizer chat]"),
+        Ok(Some("completed".into())),
+    );
+    app.hover("role:button[Open Summarizer chat]")
+        .expect("hover completed member");
+    app.wait_for("label:Summary delivered")
+        .expect("completed result wins");
+    assert_eq!(app.screen().matches("label:Summarize the API"), Ok(false));
+    app.press("role:button[Collapse Review workflow]")
+        .expect("collapse workflow");
+    app.wait_for_gone("id:subagent-hover-card", WAIT)
+        .expect("card removed");
+    app.press_key("ctrl+f6").expect("count timers");
+    app.wait_for("text:live elapsed timers 1")
+        .expect("only coordinator row timer remains");
+}
+
+#[test]
+fn lane_38_permission_shortcut_targets_the_focused_composer() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(PermissionShortcut);
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("open side chat");
+    app.wait_for(CHILD_INPUT).expect("child projection");
+    let same_mode_buttons = app
+        .screen()
+        .count("label:Permissions: Full access")
+        .expect("permission triggers");
+    assert!(same_mode_buttons > 0);
+    app.type_text(PARENT_INPUT, "parent draft")
+        .expect("focus main composer");
+    app.press_key("ctrl+shift+a")
+        .expect("main composer shortcut");
+    app.type_text(OUTSIDE_INPUT, "outside draft")
+        .expect("focus a textbox outside the side composer");
+    app.press_key("ctrl+shift+a")
+        .expect("invoke the shared key dispatcher outside the side composer");
+    app.wait_for("text:Permission shortcut fell through")
+        .expect("the focused side scope passed on a command from outside");
+    assert!(
+        !app.screen()
+            .matches("id:side-chat-permissions-popup")
+            .expect("side menu selector")
+    );
+    app.type_text(CHILD_INPUT, "child draft")
+        .expect("focus side composer");
+    app.press_key("ctrl+shift+a")
+        .expect("side composer shortcut");
+    app.wait_for("id:side-chat-permissions-popup")
+        .expect("side picker opens");
+    app.press_key("enter").expect("select focused permission");
+    app.wait_for_gone("id:side-chat-permissions-popup", WAIT)
+        .expect("selection closes menu");
+    assert_eq!(
+        app.screen().count("label:Permissions: Full access"),
+        Ok(same_mode_buttons)
+    );
+    assert!(
+        !app.screen()
+            .matches("label:Permissions: Supervised")
+            .expect("other permission selector")
+    );
+}
+
+#[test]
+fn lane_38_native_subagent_bar_renders_in_the_timeline() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(ProviderSubagentBar);
+    assert_eq!(
+        (
+            app.screen().matches("id:provider-subagent-bar"),
+            app.screen().matches(PARENT_INPUT)
+        ),
+        (Ok(true), Ok(false)),
+        "the native subagent bar replaces the composer",
+    );
+    app.press_key("enter").expect("no composer to submit");
+    app.press_key("shift+f3").expect("inspect the draft store");
+    app.wait_for("text:parent draft [Keep the native child draft]")
+        .expect("draft preserved");
+    app.press_key("f6").expect("inspect command writes");
+    app.wait_for("text:writes [] · reads []")
+        .expect("draft was not sent");
+    app.wait_for("text:Runs on its own")
+        .expect("native subagent copy");
+    app.wait_for("text:Working 1s")
+        .expect("runless root status");
+    app.wait(std::time::Duration::from_secs(3))
+        .expect("advance the test clock");
+    app.wait_for("text:Working 3s")
+        .expect("live elapsed status updates");
+    app.press("role:button[Open parent]")
+        .expect("open parent from bar");
+    app.wait_for("text:local/source")
+        .expect("navigate to parent");
+}
+
+#[test]
+fn lane_38_app_created_subagents_and_side_chats_keep_their_composers() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    for case in [AppSubagentComposer, ProviderCreatedThread] {
+        let mut app = start(case);
+        app.wait_for(PARENT_INPUT)
+            .expect("only provider-native subagents suppress the composer");
+        assert!(
+            !app.screen()
+                .matches("id:provider-subagent-bar")
+                .expect("bar selector")
+        );
+    }
+    let mut app = start(PermissionShortcut);
+    app.wait_for(PARENT_INPUT)
+        .expect("ordinary thread can compose");
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("open side chat");
+    app.wait_for(CHILD_INPUT).expect("side chat can compose");
+}
+
+#[test]
+fn lane_38_permission_shortcut_leaves_a_disabled_picker_closed() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(AttachmentReconnect);
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("open side chat");
+    app.wait_for(CHILD_INPUT).expect("composer");
+    app.press_key("shift+f4").expect("stage attachment");
+    app.wait_for("role:button[Remove side-picture.png]")
+        .expect("attachment");
+    app.type_text(CHILD_INPUT, "in-flight draft")
+        .expect("compose");
+    app.press("role:button[Send message]")
+        .expect("hold the send on its upload");
+    app.press_key("ctrl+f3").expect("inspect upload lease");
+    app.wait_for("text:child draft []")
+        .expect("send in progress");
+    app.type_text(CHILD_INPUT, "new draft")
+        .expect("focus the editor during upload");
+    assert!(
+        app.screen()
+            .accessibility_state("label:Permissions: Full access")
+            .expect("disabled permission trigger")
+            .disabled
+    );
+    app.press_key("ctrl+shift+a")
+        .expect("try disabled permission shortcut");
+    app.wait_for("text:Permission shortcut fell through")
+        .expect("the disabled picker did not claim the command");
+    assert_eq!(
+        app.screen().matches("id:side-chat-permissions-popup"),
+        Ok(false)
+    );
 }

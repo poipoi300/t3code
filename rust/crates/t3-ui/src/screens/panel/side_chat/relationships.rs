@@ -1,4 +1,7 @@
 use super::*;
+use crate::{
+    screens::thread::subagents::relationship_subagent_card, ui::popover::thread_details_hover_card,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use t3_client::thread_views::{
     threads::{
@@ -11,7 +14,8 @@ use t3_client::thread_views::{
     timeline_events::AgentTiming,
 };
 use t3_contracts::{
-    base_schemas::NodeId, orchestration_v2::OrchestrationV2TurnItemStatus as Status,
+    base_schemas::NodeId,
+    orchestration_v2::{OrchestrationV2Subagent, OrchestrationV2TurnItemStatus as Status},
 };
 
 #[derive(Clone, Copy)]
@@ -201,10 +205,10 @@ pub(super) fn relationship_list<P: Platform + Clone + 'static>(
                 .iter()
                 .filter(|r| r.kind == Relation::DelegatedFrom)
             {
-                panel = panel.child(relation_row(c, scope, host, row.clone()));
+                panel = panel.child(relation_row(c, scope, host, row.clone(), None));
             }
             for row in related.iter().copied().take(related_limit.get()) {
-                panel = panel.child(relation_row(c, scope, host, row.clone()));
+                panel = panel.child(relation_row(c, scope, host, row.clone(), None));
                 if data.merge_target.as_ref() == Some(&row.target.thread)
                     && row.kind == Relation::Parent
                 {
@@ -333,7 +337,7 @@ pub(super) fn relationship_list<P: Platform + Clone + 'static>(
                 .collect();
             let count = chats.len();
             for row in chats.into_iter().take(side_limit.get()) {
-                panel = panel.child(relation_row(c, scope, host, row));
+                panel = panel.child(relation_row(c, scope, host, row, None));
             }
             panel = panel.child(show_more(count, side_limit));
         }
@@ -402,6 +406,7 @@ fn relation_row<P: Platform + Clone + 'static>(
     actions: Actions,
     host: PanelHost,
     row: RelatedThread,
+    agent: Option<(RuntimeSubagent, Rc<OrchestrationV2Subagent>)>,
 ) -> AnyElement {
     let glyph = match row.kind {
         Relation::SideChat => Icon::MessagesSquare,
@@ -533,10 +538,22 @@ fn relation_row<P: Platform + Clone + 'static>(
         .disabled(move || disabled || actions.busy.get())
         .app_class(tw("flex min-w-0 flex-row items-center gap-2 rounded-lg px-2 py-1 hover:bg-accent focus-visible:ring-2"))
         .child(view().app_class(tw("relative size-4 shrink-0")).child(mark).child(dot))
-        .child(text(SharedString::from(label)).app_class(tw("min-w-0 flex-1 truncate text-sm")))
+        .child(text(SharedString::from(label.clone())).app_class(tw("min-w-0 flex-1 truncate text-sm")))
         .child(trailing.map(|s|text(SharedString::from(s)).app_class(tw("max-w-1/2 truncate text-xs"))))
         .child(status.map(|s|text(SharedString::from(s)).app_class(tw("shrink-0 text-xs"))))
         .on_press(press);
+    if let Some((runtime, projected)) = agent {
+        let parent = actions.origin.with(|origin| origin.key.clone());
+        return thread_details_hover_card(button, Placement::Left, move || {
+            relationship_subagent_card(
+                parent.clone(),
+                label.clone(),
+                runtime.clone(),
+                projected.clone(),
+            )
+        })
+        .into_element();
+    }
     view()
         .tooltip(tooltip(
             tooltip_create_handle(),
@@ -556,9 +573,20 @@ fn agent_row<P: Platform + Clone + 'static>(
     workflows: &[SubagentWorkflowGroup<'_>],
     controls: RowControls,
 ) -> AnyElement {
-    let link = relation_row(c, actions, host, row.clone());
-    let Some(id) = &row.agent else { return link };
+    let Some(id) = &row.agent else {
+        return relation_row(c, actions, host, row.clone(), None);
+    };
     let agent = agents.iter().find(|agent| agent.id == id.0);
+    let projected = actions
+        .origin
+        .with(|origin| c.with(|client| origin.lineage_agent(client, id).map(Rc::new)));
+    let link = relation_row(
+        c,
+        actions,
+        host,
+        row.clone(),
+        agent.cloned().zip(projected.clone()),
+    );
     let workflow = workflows.iter().find(|group| group.workflow.id == id.0);
     let label = format_subagent_display_title(&row.title);
     let mut header = view()
@@ -659,7 +687,6 @@ fn agent_row<P: Platform + Clone + 'static>(
             }),
     );
     let environment = row.target.environment.clone();
-    let driver = row.driver.clone();
     let members = group
         .unphased_members
         .iter()
@@ -702,7 +729,7 @@ fn agent_row<P: Platform + Clone + 'static>(
                     id,
                     &environment,
                     phase.clone(),
-                    driver.clone(),
+                    projected.clone(),
                 ));
             }
             for member in &members {
@@ -711,7 +738,7 @@ fn agent_row<P: Platform + Clone + 'static>(
                     actions,
                     &environment,
                     member,
-                    driver.as_deref(),
+                    projected.clone(),
                 ));
             }
             content
@@ -815,7 +842,7 @@ fn phase_row<P: Platform + Clone + 'static>(
     workflow: Stored<NodeId>,
     environment: &t3_client::types::EnvironmentId,
     phase: PhaseRow,
-    driver: Option<String>,
+    projected: Option<Rc<OrchestrationV2Subagent>>,
 ) -> impl IntoElement {
     let phase_key = move || (workflow.get(), phase.index);
     let open = move || {
@@ -854,7 +881,7 @@ fn phase_row<P: Platform + Clone + 'static>(
                 actions,
                 &environment,
                 member,
-                driver.as_deref(),
+                projected.clone(),
             ));
         }
         list
@@ -866,19 +893,23 @@ fn member_row<P: Platform + Clone + 'static>(
     actions: Actions,
     environment: &t3_client::types::EnvironmentId,
     member: &RuntimeSubagent,
-    driver: Option<&str>,
-) -> impl IntoElement {
+    projected: Option<Rc<OrchestrationV2Subagent>>,
+) -> AnyElement {
     let target = member.child_thread_id.as_ref().map(|id| ThreadKey {
         environment: environment.clone(),
         thread: ThreadId(id.clone()),
     });
     let title = member.title.clone();
     let status = t3_client::thread_views::relationships::item_status(&member.status);
-    let icon = driver
-        .map(|driver| crate::ui::icon::provider_icon(driver, driver, "size-4").into_element())
+    let icon = projected
+        .as_ref()
+        .map(|projected| {
+            let driver = &projected.driver.0;
+            crate::ui::icon::provider_icon(driver, driver, "size-4").into_element()
+        })
         .unwrap_or_else(|| icon_with_class(Icon::Bot, "size-4").into_element());
     // The native description carries the web row's screen-reader-only status.
-    view()
+    let trigger = view()
         .role(AccessibilityRole::Button)
         .label(tr("Open {title} chat", &[("title", Value::Text(title.clone()))]))
         .accessibility_description(status)
@@ -887,7 +918,7 @@ fn member_row<P: Platform + Clone + 'static>(
         .child(view().accessible(false).app_class(tw("relative size-4 shrink-0"))
             .child(icon)
             .child(relationship_status_dot(status).test_id("workflow-member-status-dot")))
-        .child(text(SharedString::from(title)).app_class(tw("min-w-0 flex-1 truncate text-sm")))
+        .child(text(SharedString::from(title.clone())).app_class(tw("min-w-0 flex-1 truncate text-sm")))
         .child(elapsed(timing(member), environment.clone()))
         .on_press(move || {
             if actions.current(&c.get())
@@ -895,7 +926,21 @@ fn member_row<P: Platform + Clone + 'static>(
             {
                 nav.open(Route::Thread(target));
             }
-        })
+        });
+    let Some(projected) = projected else {
+        return trigger.into_element();
+    };
+    let parent = actions.origin.with(|origin| origin.key.clone());
+    let member = member.clone();
+    thread_details_hover_card(trigger, Placement::Left, move || {
+        relationship_subagent_card(
+            parent.clone(),
+            title.clone(),
+            member.clone(),
+            projected.clone(),
+        )
+    })
+    .into_element()
 }
 
 #[cfg(test)]

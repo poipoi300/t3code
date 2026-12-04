@@ -6,18 +6,30 @@ use futures::StreamExt;
 use nsh_core::prelude::*;
 use t3_client::store::Scope;
 use t3_client::thread_views::messages_timeline::MessagesTimelineRow;
-use t3_client::thread_views::subagent_inspector::{Speed, inspector_metadata, inspector_traits};
+use t3_client::thread_views::subagent_inspector::{
+    Speed, format_model_slug_name, inspector_metadata, inspector_traits,
+};
 use t3_client::thread_views::threads::subagent_display::{
     MetadataInput, format_subagent_display_title, subagent_detail_preview,
+};
+use t3_client::thread_views::threads::{
+    execution::{
+        ProviderSubagentStatus, derive_provider_subagent_status, derive_reported_model_selection,
+    },
+    execution_presentation::{format_model_selection_effort, format_provider_subagent_status},
+    subagent_runtime::{RuntimeSubagent, RuntimeSubagentKind, workflow_member_model_selection},
 };
 use t3_client::thread_views::timeline_events::{self, AgentTiming, resolved_id};
 use t3_client::types::ThreadKey;
 use t3_contracts::orchestration_v2::{
-    OrchestrationV2ProjectedTurnItem, OrchestrationV2Subagent, OrchestrationV2TurnItem,
-    OrchestrationV2TurnItemStatus as Status, SubagentOrigin,
+    AppThreadLineageRelationshipToParent, ExecutionNodeStatus, OrchestrationV2CreationSource,
+    OrchestrationV2ProjectedTurnItem, OrchestrationV2Subagent, OrchestrationV2ThreadShell,
+    OrchestrationV2TurnItem, OrchestrationV2TurnItemStatus as Status, SubagentOrigin,
 };
 use t3_contracts::server::ServerConfig;
-use t3_contracts::{model_selection::ModelSelection, wire::WireDateTime};
+use t3_contracts::{
+    model_selection::ModelSelection, provider_instance::ProviderInstanceId, wire::WireDateTime,
+};
 
 use super::rows::events::{EventRow, EventRowContext, TimelineRow, v2_event_timeline_row};
 use crate::i18n::{Text, t};
@@ -212,6 +224,68 @@ fn inspector_view(
     let Some(agent) = source.agent() else {
         return view().into_element();
     };
+    inspector_agent_view(parent, agent, None, shell, config)
+}
+
+/// ThreadRelationshipsControl and ThreadLineageWorkflowRow use the same content as the timeline
+/// inspector. Lineage has already reconciled a subagent with subsequent work in its child thread.
+pub(crate) fn relationship_subagent_card(
+    parent: ThreadKey,
+    title: String,
+    runtime: RuntimeSubagent,
+    projected: Rc<OrchestrationV2Subagent>,
+) -> AnyElement {
+    let shell = rt().store.shell(parent.environment.clone());
+    let config = environment_config(parent.clone());
+    let source = InspectorSource::Live(projected);
+    let member = runtime.kind == RuntimeSubagentKind::WorkflowAgent;
+    let member_selection = member
+        .then(|| {
+            workflow_member_model_selection(
+                &runtime,
+                ProviderInstanceId(source.agent()?.instance?.to_owned()),
+            )
+        })
+        .flatten();
+    dynamic(move || {
+        let shell = shell.get();
+        let config = config.get();
+        let mut agent = source.agent()?;
+        agent.model = runtime.model.as_deref();
+        agent.status = &runtime.status;
+        agent.result = runtime.result.as_deref().or(runtime.error.as_deref());
+        agent.progress = runtime.progress.as_deref();
+        agent.started_at = runtime.started_at.as_ref();
+        agent.completed_at = runtime.completed_at.as_ref();
+        if member {
+            // Workflow member tooltips use the coordinator's provider and the member's selection.
+            // The web passes no workspace to these tooltips.
+            agent.selection = member_selection.as_ref();
+            agent.origin = &SubagentOrigin::ProviderNative;
+            agent.child = None;
+        }
+        Some(untracked(|| {
+            view()
+                .test_id("subagent-hover-card")
+                .child(inspector_agent_view(
+                    &parent,
+                    agent,
+                    Some(&title),
+                    shell.as_deref(),
+                    config.as_deref(),
+                ))
+        }))
+    })
+    .into_element()
+}
+
+fn inspector_agent_view(
+    parent: &ThreadKey,
+    agent: InspectorAgent<'_>,
+    title: Option<&str>,
+    shell: Option<&t3_client::state::sharing::SharedShellSnapshot>,
+    config: Option<&ServerConfig>,
+) -> AnyElement {
     let parent_thread =
         shell.and_then(|shell| shell.threads.iter().find(|t| t.id.0 == parent.thread.0));
     let child_id = agent.child;
@@ -255,8 +329,9 @@ fn inspector_view(
         parent_project: parent_project.map(|p| p.as_ref()),
         child_project: child_project.map(|p| p.as_ref()),
     });
-    let title = child
-        .map(|t| Text::content(format_subagent_display_title(&t.title)))
+    let title = title
+        .map(|title| Text::content(title.to_owned()))
+        .or_else(|| child.map(|t| Text::content(format_subagent_display_title(&t.title))))
         .or_else(|| {
             agent
                 .title
@@ -398,6 +473,161 @@ fn thread_hover_card(title: Text, children: impl IntoElement) -> impl IntoElemen
         .child(children)
 }
 
+/// ChatView's ProviderSubagentBar and composer use the same thread condition.
+pub(super) fn provider_subagent_thread(
+    key: &ThreadKey,
+) -> Memo<Option<OrchestrationV2ThreadShell>> {
+    let id = key.thread.clone();
+    rt().store
+        .shell_state(key.environment.clone(), move |shell| {
+            let shell = shell?.snapshot.as_ref()?;
+            shell
+                .threads
+                .iter()
+                .chain(&shell.archived_threads)
+                .find(|thread| {
+                    thread.id == id
+                        && thread.creation_source == OrchestrationV2CreationSource::Provider
+                        && thread.lineage.relationship_to_parent
+                            == Some(AppThreadLineageRelationshipToParent::Subagent)
+                })
+                .cloned()
+        })
+}
+
+/// ProviderSubagentBar.tsx, mounted at the foot of the provider-native child's timeline.
+pub(super) fn provider_subagent_bar(key: ThreadKey) -> impl IntoElement {
+    let native = provider_subagent_thread(&key);
+    when(
+        move || native.with(Option::is_some),
+        move || native_subagent_bar_content(key.clone(), native),
+    )
+}
+
+fn native_subagent_bar_content(
+    key: ThreadKey,
+    native: Memo<Option<OrchestrationV2ThreadShell>>,
+) -> impl IntoElement {
+    let config = environment_config(key.clone());
+    let projection = rt().store.thread(key.clone());
+    let status = computed(move || derive_provider_subagent_status(&projection.get()?.source()));
+    let nav = crate::state::nav::navigator();
+    dynamic(move || {
+        let thread = native.get()?;
+        let config = config.get();
+        let key = key.clone();
+        let selection = &thread.model_selection;
+        let provider = config.as_ref().and_then(|config| {
+            config
+                .providers
+                .0
+                .iter()
+                .find(|provider| provider.instance_id == selection.instance_id)
+        });
+        let model = provider
+            .and_then(|provider| {
+                t3_client::view_logic::chat_view::resolve_selectable_model(
+                    &provider.driver.0,
+                    Some(&selection.model),
+                    &provider.models,
+                )
+                .map(|model| timeline_events::display_model_name(model, Some(&provider.driver.0)))
+            })
+            .unwrap_or_else(|| format_model_slug_name(&selection.model));
+        let reported = projection.with(|projection| {
+            derive_reported_model_selection(&projection.as_ref()?.source()).cloned()
+        });
+        let effort = format_model_selection_effort(
+            selection,
+            provider.map_or(&[], |provider| provider.models.as_slice()),
+            reported.as_ref(),
+        );
+        let visual = config
+            .as_ref()
+            .and_then(|config| timeline_events::provider_visual(config, &selection.instance_id.0));
+        let parent = thread.lineage.parent_thread_id.map(|thread| ThreadKey {
+            environment: key.environment.clone(),
+            thread,
+        });
+        Some(untracked(|| {
+            let width = signal(f32::INFINITY);
+            let model_description = effort
+                .as_ref()
+                .map_or_else(|| model.clone(), |effort| format!("{model}, {effort}"));
+            view()
+                .test_id("provider-subagent-bar")
+                .app_class(tw("flex min-h-12 shrink-0 items-center gap-3 rounded-2xl py-2 ps-5 pe-2 text-sm"))
+                .on_layout(move |bounds: &Bounds<Points>| width.set(bounds.size.width.0))
+                .child(view().app_class(move || Some(tw(if width.get() <= 560.0 {
+                    "flex min-w-0 flex-1 flex-col items-start gap-0.5"
+                } else {
+                    "flex min-w-0 flex-1 flex-row items-center gap-3"
+                })))
+                    .child(view().app_class(tw("flex min-w-0 max-w-full items-center gap-2"))
+                        .child(visual.as_ref().map(|visual| provider_instance_icon(&visual.driver, Some(visual))))
+                        .child(text(model).app_class(tw("min-w-0 truncate font-medium text-foreground")))
+                        .child(effort.map(|effort| text(effort).app_class(tw("shrink-0 text-muted-foreground")))))
+                    .child(dynamic(move || {
+                        let status = status.get();
+                        let environment = key.environment.clone();
+                        untracked(|| provider_subagent_bar_status(status, environment))
+                    })))
+                .label(move || {
+                    let without_elapsed = status.get().map(|mut status| {
+                        status.started_at = None;
+                        status
+                    });
+                    let status = provider_subagent_status_label(without_elapsed.as_ref(), 0);
+                    crate::i18n::tr("{model} subagent: {status}", &[
+                        ("model", crate::i18n::Value::Text(model_description.clone())),
+                        ("status", crate::i18n::Value::Text(status)),
+                    ])
+                })
+                .child(when(move || width.get() > 640.0, || {
+                    text(t("Runs on its own")).app_class(tw("shrink-0 text-muted-foreground"))
+                }))
+                .child(parent.map(|parent| {
+                    nsh_base::button()
+                        .accessibility_label(t("Open parent"))
+                        .app_class(tw("flex shrink-0 items-center gap-1 rounded-md px-2 py-1 hover:bg-accent focus-visible:ring-2"))
+                        .child(icon_with_class(Icon::CornerLeftUp, "size-4"))
+                        .child(when(move || width.get() > 320.0, || text(t("Open parent"))))
+                        .on_press(move || nav.open(crate::state::nav::Route::Thread(parent.clone())))
+                }))
+        }))
+    })
+}
+
+fn provider_subagent_status_label(status: Option<&ProviderSubagentStatus>, now: i64) -> String {
+    format_provider_subagent_status(
+        status,
+        now,
+        |time| t3_client::time::epoch_ms(&time.0),
+        |ms| t3_client::view_logic::session::timestamps::format_duration(ms as f64),
+    )
+}
+
+fn provider_subagent_bar_status(
+    status: Option<ProviderSubagentStatus>,
+    environment: t3_client::types::EnvironmentId,
+) -> impl IntoElement {
+    let live = status.as_ref().is_some_and(|status| {
+        status.started_at.is_some()
+            && matches!(
+                status.status,
+                ExecutionNodeStatus::Pending
+                    | ExecutionNodeStatus::Running
+                    | ExecutionNodeStatus::Waiting
+            )
+    });
+    let now = subagent_elapsed_clock(environment, live);
+    text(move || provider_subagent_status_label(status.as_ref(), now.get()))
+        .accessible(false)
+        .app_class(tw(
+            "min-w-0 max-w-full truncate text-muted-foreground tabular-nums",
+        ))
+}
+
 #[cfg(test)]
 thread_local! {
     static LIVE_ELAPSED_TIMERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -435,6 +665,21 @@ pub(crate) fn subagent_elapsed(
     compact: bool,
 ) -> impl IntoElement {
     let live = agent.started_at.is_some() && timeline_events::active(&agent.status);
+    let now = subagent_elapsed_clock(environment, live);
+    text(move || {
+        let now = now.get();
+        let label = if compact {
+            timeline_events::subagent_elapsed_seconds(&agent, now)
+                .map(format_compact_elapsed_seconds)
+        } else {
+            timeline_events::subagent_elapsed(&agent, now)
+        };
+        SharedString::from(label.unwrap_or_default())
+    })
+    .app_class(tw("tabular-nums"))
+}
+
+fn subagent_elapsed_clock(environment: t3_client::types::EnvironmentId, live: bool) -> Signal<i64> {
     let connection = rt().backend().history_connection(&environment);
     let read = move || {
         let local = nsh_core::time::unix_ms() as i64;
@@ -455,17 +700,7 @@ pub(crate) fn subagent_elapsed(
             now.set(read());
         });
     }
-    text(move || {
-        let now = now.get();
-        let label = if compact {
-            timeline_events::subagent_elapsed_seconds(&agent, now)
-                .map(format_compact_elapsed_seconds)
-        } else {
-            timeline_events::subagent_elapsed(&agent, now)
-        };
-        SharedString::from(label.unwrap_or_default())
-    })
-    .app_class(tw("tabular-nums"))
+    now
 }
 
 pub(crate) fn format_compact_elapsed_seconds(seconds: i64) -> String {

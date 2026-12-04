@@ -400,6 +400,7 @@ pub(crate) fn thread_timeline(key: ThreadKey, embedded: bool) -> impl IntoElemen
             parent_thread_divider(key.clone(), embedded)
         }));
     }
+    let provider_bar = super::subagents::provider_subagent_bar(key.clone());
     let banner_lane = super::ActivitySurfaces::get().map(|surfaces| (surfaces.banners)(key));
     let error = services.rewind.error;
     view()
@@ -414,6 +415,7 @@ pub(crate) fn thread_timeline(key: ThreadKey, embedded: bool) -> impl IntoElemen
             })
         }))
         .child(messages_timeline(rows, options))
+        .child(provider_bar)
         .child(banner_lane.map(|lane| {
             view()
                 .app_class(crate::theme::tw(
