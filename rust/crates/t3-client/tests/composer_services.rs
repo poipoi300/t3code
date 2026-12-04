@@ -22,10 +22,16 @@ fn key() -> ThreadKey {
     }
 }
 
+type HeldRead = (
+    t3_client::platform::StorageKey,
+    futures::channel::oneshot::Receiver<()>,
+);
+
 #[derive(Clone)]
 struct RefusingWrites {
     inner: fake_server::TestPlatform,
     namespace: Rc<std::cell::RefCell<Option<String>>>,
+    held_read: Rc<std::cell::RefCell<Option<HeldRead>>>,
 }
 impl Storage for RefusingWrites {
     fn get(
@@ -33,6 +39,21 @@ impl Storage for RefusingWrites {
         area: StorageArea,
         key: t3_client::platform::StorageKey,
     ) -> t3_client::platform::HostFuture<'_, Option<Vec<u8>>> {
+        let held = self
+            .held_read
+            .borrow()
+            .as_ref()
+            .is_some_and(|(expected, _)| *expected == key);
+        if held {
+            let (_, ready) = self.held_read.borrow_mut().take().unwrap();
+            return async move {
+                ready
+                    .await
+                    .map_err(|_| t3_client::platform::PlatformError::Cancelled)?;
+                self.inner.get(area, key).await
+            }
+            .boxed_local();
+        }
         self.inner.get(area, key)
     }
     fn write(
@@ -117,6 +138,7 @@ fn stash_write_failure_never_clears_and_restore_retry_does_not_duplicate_text() 
     let platform = RefusingWrites {
         inner: h.platform.clone(),
         namespace: namespace.clone(),
+        held_read: Default::default(),
     };
     let runtime = t3_client::composition::ClientRuntime::new(
         platform,
@@ -1615,4 +1637,434 @@ fn primary_actions_and_interrupt_recheck_destination_permission_and_preserve_rej
         h.run(runtime.interrupt_thread(&target)),
         Err(ClientError::PermissionDenied { .. })
     ));
+}
+
+const STASH_IMAGE_NAMESPACE: &str = "prompt-stash-images";
+const STASH_GIF: &str =
+    "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==";
+
+fn stash_runtime(h: &Harness) -> t3_client::composition::ClientRuntime<fake_server::TestPlatform> {
+    t3_client::composition::ClientRuntime::new(
+        h.platform.clone(),
+        t3_client::ClientStore::default(),
+        t3_contracts::orchestration_v2::OrchestrationV2CreationSource::Web,
+        h.spawner(),
+    )
+}
+
+fn draft_image(id: &str, name: &str, data: String) -> serde_json::Value {
+    let payload = data.split_once(',').unwrap().1;
+    let size = payload.len() / 4 * 3 - (payload.len() - payload.trim_end_matches('=').len());
+    json!({"type":"image","id":id,"name":name,"mimeType":"image/gif","sizeBytes":size,
+        "file":"memory","dataUrl":data,"previewUrl":data})
+}
+
+#[test]
+fn image_only_stash_survives_client_reload_and_restore_detaches_its_storage() {
+    use t3_client::thread_views::composer::{target::ComposerTarget, web_content};
+    let mut h = Harness::new("env");
+    let runtime = stash_runtime(&h);
+    let stash = runtime.prompt_stash(ComposerTarget::Thread(key()));
+    h.settle();
+    let drafts = runtime.composer_drafts();
+    let image = draft_image("../../image-id", "../picture.gif", STASH_GIF.into());
+    drafts
+        .update(|document| {
+            web_content::add_images(document, "env:thread", std::slice::from_ref(&image), false);
+            Ok(())
+        })
+        .unwrap();
+    h.run(stash.stash_current()).unwrap();
+    let entry = stash.snapshot().entries[0].clone();
+    assert!(entry.prompt.is_empty());
+    assert_eq!(entry.attachments.len(), 1);
+    assert_eq!(entry.attachments[0].name, "../picture.gif");
+    assert!(entry.attachments[0].data_url.is_empty());
+    assert_eq!(
+        drafts.document().borrow()["draftsByThreadKey"]["env:thread"]["images"]
+            .as_array()
+            .map_or(0, Vec::len),
+        0
+    );
+
+    let restarted = stash_runtime(&h);
+    let stash = restarted.prompt_stash(ComposerTarget::Thread(key()));
+    h.settle();
+    h.run(stash.restore(entry.id.clone()).unwrap()).unwrap();
+    assert!(stash.snapshot().entries.is_empty());
+    let drafts = restarted.composer_drafts();
+    let document = drafts.document();
+    let image = &document.borrow()["draftsByThreadKey"]["env:thread"]["images"][0];
+    assert_eq!(image["previewUrl"], STASH_GIF);
+    assert_eq!(image["dataUrl"], STASH_GIF);
+    assert!(
+        futures::executor::block_on(
+            h.platform
+                .list(StorageArea::Ordinary, STASH_IMAGE_NAMESPACE.into())
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[test]
+fn deleting_or_evicting_a_stash_removes_only_its_images() {
+    use t3_client::thread_views::composer::{target::ComposerTarget, web_content};
+    use t3_client::view_logic::shell::stash::MAX_ENTRIES;
+    let mut h = Harness::new("env");
+    let runtime = stash_runtime(&h);
+    let stash = runtime.prompt_stash(ComposerTarget::Thread(key()));
+    h.settle();
+    let drafts = runtime.composer_drafts();
+    let platform = h.platform.clone();
+    let image = draft_image("shared-id", "same.gif", STASH_GIF.into());
+    for prompt in ["Oldest", "Next"] {
+        t3_client::platform::Platform::random_bytes(&h.platform, 1).unwrap();
+        drafts.set_prompt(&key(), prompt.into(), 0).unwrap();
+        drafts
+            .update(|document| {
+                web_content::add_images(
+                    document,
+                    "env:thread",
+                    std::slice::from_ref(&image),
+                    false,
+                );
+                Ok(())
+            })
+            .unwrap();
+        h.run(stash.stash_current()).unwrap();
+    }
+    let next = stash.snapshot().entries[0].id.clone();
+    let keys = || platform.list(StorageArea::Ordinary, STASH_IMAGE_NAMESPACE.into());
+    assert_eq!(futures::executor::block_on(keys()).unwrap().len(), 2);
+    for n in 0..MAX_ENTRIES - 1 {
+        // The fake emits a repeating 256-byte sequence; vary the UUID start byte.
+        t3_client::platform::Platform::random_bytes(&h.platform, 1).unwrap();
+        drafts.set_prompt(&key(), format!("Prompt {n}"), 0).unwrap();
+        h.run(stash.stash_current()).unwrap();
+    }
+    assert_eq!(stash.snapshot().entries.len(), MAX_ENTRIES);
+    let remaining = futures::executor::block_on(keys()).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert!(remaining[0].record.contains(&next));
+    h.run(stash.delete(next)).unwrap();
+    assert!(futures::executor::block_on(keys()).unwrap().is_empty());
+}
+
+#[test]
+fn a_missing_or_corrupt_stashed_image_leaves_the_prompt_and_other_images_restorable() {
+    use t3_client::thread_views::composer::{target::ComposerTarget, web_content};
+    let mut h = Harness::new("env");
+    let runtime = stash_runtime(&h);
+    let stash = runtime.prompt_stash(ComposerTarget::Thread(key()));
+    h.settle();
+    let drafts = runtime.composer_drafts();
+    drafts
+        .set_prompt(&key(), "Keep the prompt".into(), 0)
+        .unwrap();
+    drafts
+        .update(|document| {
+            let images = ["missing", "corrupt", "survives"]
+                .map(|name| draft_image(name, &format!("{name}.gif"), STASH_GIF.into()));
+            web_content::add_images(document, "env:thread", &images, false);
+            Ok(())
+        })
+        .unwrap();
+    h.run(stash.stash_current()).unwrap();
+    let entry = stash.snapshot().entries[0].clone();
+    let platform = h.platform.clone();
+    let keys = futures::executor::block_on(
+        platform.list(StorageArea::Ordinary, STASH_IMAGE_NAMESPACE.into()),
+    )
+    .unwrap();
+    let damaged = keys
+        .into_iter()
+        .filter_map(|key| {
+            if key.record.contains("missing") {
+                Some(StorageWrite { key, value: None })
+            } else if key.record.contains("corrupt") {
+                Some(StorageWrite {
+                    key,
+                    value: Some(b"data:image/gif;base64,====".to_vec()),
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    futures::executor::block_on(platform.write(StorageArea::Ordinary, damaged)).unwrap();
+    let restored = h.run(stash.restore(entry.id.clone()).unwrap()).unwrap();
+    assert_eq!(&*drafts.view(&key()).prompt, "Keep the prompt");
+    let document = drafts.document();
+    let images = &document.borrow()["draftsByThreadKey"]["env:thread"]["images"];
+    assert_eq!(images.as_array().unwrap().len(), 1);
+    assert_eq!(images[0]["name"], "survives.gif");
+    let notice = restored.notices[0].description.as_deref().unwrap();
+    assert!(notice.contains("missing.gif"));
+    assert!(notice.contains("corrupt.gif"));
+    assert!(stash.snapshot().entries.is_empty());
+    assert!(
+        futures::executor::block_on(
+            platform.list(StorageArea::Ordinary, STASH_IMAGE_NAMESPACE.into())
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[test]
+fn restore_counts_unique_images_against_the_shared_attachment_limit() {
+    use t3_client::thread_views::composer::{target::ComposerTarget, web_content};
+    use t3_contracts::chat_attachment::PROVIDER_SEND_TURN_MAX_ATTACHMENTS;
+    let mut h = Harness::new("env");
+    let runtime = stash_runtime(&h);
+    let target = ComposerTarget::Thread(key());
+    let stash = runtime.prompt_stash(target.clone());
+    h.settle();
+    let drafts = runtime.composer_drafts();
+    let staged = ["duplicate", "first", "overflow"]
+        .map(|name| draft_image(name, &format!("{name}.gif"), STASH_GIF.into()));
+    drafts
+        .update(|document| {
+            web_content::add_images(document, "env:thread", &staged, false);
+            Ok(())
+        })
+        .unwrap();
+    h.run(stash.stash_current()).unwrap();
+    let entry = stash.snapshot().entries[0].clone();
+    let mut existing = vec![draft_image("new-id", "duplicate.gif", STASH_GIF.into())];
+    existing.extend((1..PROVIDER_SEND_TURN_MAX_ATTACHMENTS - 2).map(|n| {
+        draft_image(
+            &format!("current-{n}"),
+            &format!("current-{n}.gif"),
+            STASH_GIF.into(),
+        )
+    }));
+    drafts
+        .update(|document| {
+            web_content::add_images(document, "env:thread", &existing, false);
+            Ok(())
+        })
+        .unwrap();
+    let attachments = runtime.composer_attachments(&target).unwrap();
+    let _import = attachments.reserve_thread_import().unwrap();
+    let restored = h.run(stash.restore(entry.id.clone()).unwrap()).unwrap();
+    let document = drafts.document();
+    let images = &document.borrow()["draftsByThreadKey"]["env:thread"]["images"];
+    assert_eq!(
+        images.as_array().unwrap().len(),
+        PROVIDER_SEND_TURN_MAX_ATTACHMENTS - 1
+    );
+    assert_eq!(
+        images.as_array().unwrap().last().unwrap()["name"],
+        "first.gif"
+    );
+    let notice = restored.notices[0].description.as_deref().unwrap();
+    assert!(notice.contains("overflow.gif"));
+    assert!(!notice.contains("duplicate.gif"));
+}
+
+#[test]
+fn legacy_stash_without_image_fields_restores_its_prompt() {
+    use t3_client::thread_views::composer::{stash_service, target::ComposerTarget};
+    let mut h = Harness::new("env");
+    let platform = h.platform.clone();
+    futures::executor::block_on(platform.write(
+        StorageArea::Ordinary,
+        vec![StorageWrite {
+        key: stash_service::storage_key(),
+        value: Some(serde_json::to_vec(&json!({"version":2,"state":{"entries":[
+            {"id":"legacy","createdAt":"2026-01-01T00:00:00Z","prompt":"Older prompt"}
+        ]}})).unwrap()),
+    }],
+    ))
+    .unwrap();
+    let runtime = stash_runtime(&h);
+    let stash = runtime.prompt_stash(ComposerTarget::Thread(key()));
+    h.settle();
+    h.run(stash.restore("legacy".into()).unwrap()).unwrap();
+    assert_eq!(
+        &*runtime.composer_drafts().view(&key()).prompt,
+        "Older prompt"
+    );
+}
+
+#[test]
+fn overlapping_shortcuts_do_not_stash_the_same_image_draft_twice() {
+    use t3_client::thread_views::composer::{target::ComposerTarget, web_content};
+    let mut h = Harness::new("env");
+    let runtime = stash_runtime(&h);
+    let stash = runtime.prompt_stash(ComposerTarget::Thread(key()));
+    h.settle();
+    let drafts = runtime.composer_drafts();
+    drafts
+        .update(|document| {
+            let image = draft_image("once", "once.gif", STASH_GIF.into());
+            web_content::add_images(document, "env:thread", &[image], false);
+            Ok(())
+        })
+        .unwrap();
+    let delayed = h.platform.fake.defer_transaction();
+    let first = stash.stash_current();
+    h.spawn(async move {
+        first.await.unwrap();
+    });
+    h.settle();
+    let duplicate = stash.stash_current();
+    h.spawn(async move {
+        assert!(matches!(
+            duplicate.await,
+            Err(t3_client::ClientError::Cancelled)
+        ));
+    });
+    h.settle();
+    delayed.send(()).unwrap();
+    h.settle();
+    assert_eq!(stash.snapshot().entries.len(), 1);
+    assert_eq!(
+        futures::executor::block_on(
+            h.platform
+                .list(StorageArea::Ordinary, STASH_IMAGE_NAMESPACE.into())
+        )
+        .unwrap()
+        .len(),
+        1
+    );
+}
+
+#[test]
+fn stash_keeps_in_budget_images_in_order_and_reports_later_overflow() {
+    use t3_client::thread_views::composer::{target::ComposerTarget, web_content};
+    let mut h = Harness::new("env");
+    let runtime = stash_runtime(&h);
+    let stash = runtime.prompt_stash(ComposerTarget::Thread(key()));
+    h.settle();
+    let drafts = runtime.composer_drafts();
+    drafts
+        .update(|document| {
+            let images = ["first", "second", "overflow", "small"].map(|name| {
+                let data = if name == "small" {
+                    STASH_GIF.to_owned()
+                } else {
+                    format!("data:image/gif;base64,{}", "A".repeat(1_200_000))
+                };
+                draft_image(name, &format!("{name}.gif"), data)
+            });
+            web_content::add_images(document, "env:thread", &images, false);
+            Ok(())
+        })
+        .unwrap();
+    h.run(stash.stash_current()).unwrap();
+    let entry = stash.snapshot().entries[0].clone();
+    let names: Vec<_> = entry
+        .attachments
+        .iter()
+        .map(|image| image.name.as_str())
+        .collect();
+    assert_eq!(names, ["first.gif", "second.gif", "small.gif"]);
+    assert_eq!(entry.dropped_image_names, ["overflow.gif"]);
+    let restored = h.run(stash.restore(entry.id.clone()).unwrap()).unwrap();
+    assert!(
+        restored.notices[0]
+            .description
+            .as_deref()
+            .unwrap()
+            .contains("overflow.gif exceeded the stash size limit")
+    );
+}
+
+#[test]
+fn a_question_arriving_during_a_storage_read_fences_both_stash_and_restore() {
+    use std::cell::RefCell;
+    use t3_client::thread_views::composer::{stash_service, target::ComposerTarget, web_content};
+    let mut h = Harness::new("env");
+    let held_read = Rc::new(RefCell::new(None));
+    let platform = RefusingWrites {
+        inner: h.platform.clone(),
+        namespace: Default::default(),
+        held_read: held_read.clone(),
+    };
+    let runtime = t3_client::composition::ClientRuntime::new(
+        platform,
+        t3_client::ClientStore::default(),
+        t3_contracts::orchestration_v2::OrchestrationV2CreationSource::Web,
+        h.spawner(),
+    );
+    h.run(runtime.pair(t3_client::connection::PairingInput {
+        pairing_url: Some(format!("{}/pair#token=pairing-token", fake_server::ORIGIN)),
+        ..Default::default()
+    }))
+    .unwrap();
+    let key = ThreadKey {
+        thread: ThreadId("t1".into()),
+        ..key()
+    };
+    runtime.open_thread(&key);
+    let stash = runtime.prompt_stash(ComposerTarget::Thread(key.clone()));
+    h.settle();
+    let drafts = runtime.composer_drafts();
+    drafts.set_prompt(&key, "Parked image".into(), 0).unwrap();
+    drafts
+        .update(|document| {
+            let image = draft_image("image", "image.gif", STASH_GIF.into());
+            web_content::add_images(document, "env:t1", &[image], false);
+            Ok(())
+        })
+        .unwrap();
+    h.run(stash.stash_current()).unwrap();
+    let entry = stash.snapshot().entries[0].clone();
+    drafts.set_prompt(&key, "Current draft".into(), 0).unwrap();
+
+    let store = runtime.store();
+    let generation = store.snapshot().environments[&key.environment].session;
+    let set_pending = |pending| {
+        store.update_thread(&key, generation, |thread| {
+            let projection = Rc::make_mut(thread.projection.as_mut().unwrap());
+            projection.runtime_requests.clear();
+            projection.turn_items.clear();
+            if pending {
+                projection.runtime_requests.push(serde_json::from_value(json!({"id":"request","nodeId":"node","providerTurnId":null,"nativeRequestRef":null,"kind":"user_input","status":"pending","responseCapability":{"type":"live","providerSessionId":"session"},"createdAt":"2026-01-01T00:00:00.000Z","resolvedAt":null})).unwrap());
+                projection.turn_items.push(serde_json::from_value(json!({"type":"user_input_request","id":"input-item","threadId":"t1","runId":null,"nodeId":"node","providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,"parentItemId":null,"ordinal":0,"status":"running","title":null,"startedAt":null,"completedAt":null,"updatedAt":"2026-01-01T00:00:00.000Z","requestId":"request","questions":[{"id":"scope","header":"Scope","question":"Which scope?","options":[{"label":"Parser","description":"Parser only","value":"parser"}]}]})).unwrap());
+            }
+            true
+        });
+    };
+    for restore in [false, true] {
+        let (release, held) = futures::channel::oneshot::channel();
+        *held_read.borrow_mut() = Some((stash_service::storage_key(), held));
+        let operation = if restore {
+            stash.restore(entry.id.clone()).unwrap()
+        } else {
+            stash.stash_current()
+        };
+        let (finish, result) = futures::channel::oneshot::channel();
+        h.spawn(async move {
+            finish.send(operation.await).unwrap();
+        });
+        h.settle();
+        assert!(
+            held_read.borrow().is_none(),
+            "operation reached its storage read"
+        );
+        set_pending(true);
+        assert!(stash.snapshot().question_pending);
+        assert!(matches!(
+            h.run(stash.stash_current()),
+            Err(t3_client::ClientError::Cancelled)
+        ));
+        assert!(stash.restore(entry.id.clone()).is_err());
+        release.send(()).unwrap();
+        assert!(matches!(
+            h.run(result).unwrap(),
+            Err(t3_client::ClientError::Cancelled)
+        ));
+        assert_eq!(stash.snapshot().entries[0].id, entry.id);
+        assert_eq!(&*drafts.view_key("env:t1").prompt, "Current draft");
+        set_pending(false);
+    }
+    h.run(stash.restore(entry.id.clone()).unwrap()).unwrap();
+    assert_eq!(
+        &*drafts.view_key("env:t1").prompt,
+        "Current draft\n\nParked image"
+    );
 }

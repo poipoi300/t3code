@@ -1,5 +1,7 @@
 //! The prompt stash over the authoritative draft and transactional host storage.
-use super::{context_records, send::Changes, target::ComposerTarget, web_content, web_models};
+use super::{
+    context_records, send::Changes, stash_images, target::ComposerTarget, web_content, web_models,
+};
 use crate::{
     ClientError,
     composition::ClientRuntime,
@@ -18,6 +20,7 @@ use std::{
     cell::{Cell, RefCell},
     rc::Rc,
 };
+use t3_contracts::chat_attachment::PROVIDER_SEND_TURN_MAX_ATTACHMENTS;
 
 #[derive(Default)]
 pub struct PromptStashState {
@@ -31,6 +34,7 @@ pub struct PromptStashState {
 pub struct PromptStashSnapshot {
     pub entries: Vec<Rc<Entry>>,
     pub can_stash: bool,
+    pub question_pending: bool,
     pub stash_revision: u64,
     pub can_restore: bool,
     pub can_delete: bool,
@@ -108,6 +112,7 @@ async fn persist(
     platform: &dyn Platform,
     stored: &Stored,
     entries: &[Entry],
+    mut image_writes: Vec<StorageWrite>,
 ) -> Result<(), ClientError> {
     let mut raw = stored.raw.clone();
     let encoded: Value = serde_json::from_str(&stash::encode(entries)?)?;
@@ -120,6 +125,18 @@ async fn persist(
         2,
         raw,
     ))?;
+    // Apply the entry and its image changes together, including removal on eviction.
+    image_writes.extend(
+        stored
+            .entries
+            .iter()
+            .filter(|prior| !entries.iter().any(|entry| entry.id == prior.id))
+            .flat_map(stash_images::removals),
+    );
+    image_writes.push(StorageWrite {
+        key: storage_key(),
+        value: Some(bytes),
+    });
     if !platform
         .transaction(StorageTransaction {
             conditions: vec![StorageCondition {
@@ -127,10 +144,7 @@ async fn persist(
                 key: storage_key(),
                 expected: stored.expected.clone(),
             }],
-            ordinary: vec![StorageWrite {
-                key: storage_key(),
-                value: Some(bytes),
-            }],
+            ordinary: image_writes,
             secure: vec![],
         })
         .await?
@@ -147,10 +161,6 @@ fn plan_restore(
     expired: &std::collections::BTreeSet<String>,
     mut next: Value,
 ) -> Result<Value, ClientError> {
-    // Draft persistence can commit before stash removal fails; retries must reuse that restoration.
-    if next["draftsByThreadKey"][key]["restoredStashEntries"][&entry.id] == true {
-        return Ok(next);
-    }
     let records: Vec<t3_contracts::composer_context::ComposerContextRecord> = entry
         .metadata
         .get("records")
@@ -185,21 +195,6 @@ fn plan_restore(
         files.push(value);
     }
     web_content::add_files(&mut next, key, &files, false, true);
-    web_content::add_images(
-        &mut next,
-        key,
-        &entry
-            .attachments
-            .iter()
-            .map(|image| {
-                let mut image = serde_json::to_value(image).expect("stash image");
-                image["type"] = json!("image");
-                image["file"] = json!("memory");
-                image
-            })
-            .collect::<Vec<_>>(),
-        false,
-    );
     if !next["draftsByThreadKey"][key]["restoredStashEntries"].is_object() {
         next["draftsByThreadKey"][key]["restoredStashEntries"] = json!({});
     }
@@ -276,6 +271,7 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
         PromptStashSnapshot {
             entries: self.state.entries.borrow().clone(),
             can_stash: ready && !pending && !preparing,
+            question_pending: pending,
             stash_revision: self.state.revision.get(),
             can_restore: ready && !pending,
             can_delete: self.state.loaded.get(),
@@ -307,14 +303,8 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
             let drafts = this.runtime.composer_drafts();
             let captured = drafts.view_key(&key);
             let raw = drafts.document().borrow()["draftsByThreadKey"][&key].clone();
-            let images = raw["images"].as_array().cloned().unwrap_or_default();
-            let files = raw["files"].as_array().cloned().unwrap_or_default();
-            if !images.is_empty() {
-                return Err(ClientError::Rejected {
-                    message: "Image stashing is not available.".into(),
-                    detail: None,
-                });
-            }
+            let images = raw["images"].as_array().map_or(&[][..], Vec::as_slice);
+            let files = raw["files"].as_array().map_or(&[][..], Vec::as_slice);
             let mut prompt = captured.prompt.js_trim().to_owned();
             if crate::view_logic::context_references::collect_references(&captured.prompt)
                 .last()
@@ -322,7 +312,7 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
             {
                 prompt.push(' ');
             }
-            if prompt.is_empty() && files.is_empty() {
+            if prompt.is_empty() && files.is_empty() && images.is_empty() {
                 let entries = this.state.entries.borrow().clone();
                 if entries.len() == 1
                     && entries[0]
@@ -341,7 +331,7 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
                 .environment()
                 .ok_or(ClientError::EnvironmentMismatch)?;
             let mut saved_files = vec![];
-            for file in &files {
+            for file in files {
                 if web_content::needs_reattach(file) {
                     return Err(ClientError::Rejected {
                         message: "Attach dropped files again or remove them before stashing".into(),
@@ -368,7 +358,7 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
             if !records.is_empty() {
                 metadata.insert("records".into(), json!(records));
             }
-            let entry = Entry {
+            let mut entry = Entry {
                 id: crate::operations::allocate_command_id(&this.platform, None)?.0,
                 created_at: crate::time::iso_from_epoch_ms(this.platform.now_epoch_ms()),
                 prompt,
@@ -380,7 +370,22 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
                 metadata,
             };
             let _guard = this.state.gate.lock().await;
+            if drafts.view_key(&key).revision != captured.revision {
+                return Err(ClientError::Cancelled);
+            }
+            let image_writes = stash_images::prepare(
+                &this.platform,
+                &mut entry,
+                images,
+                raw["persistedAttachments"]
+                    .as_array()
+                    .map_or(&[][..], Vec::as_slice),
+            )
+            .await;
             let stored = read(&this.platform).await?;
+            if !this.snapshot().can_stash || this.key()? != key {
+                return Err(ClientError::Cancelled);
+            }
             let mut stash = Stash {
                 entries: stored.entries.clone(),
             };
@@ -390,6 +395,7 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
                     &this.platform,
                     &stored,
                     entries,
+                    image_writes,
                 )
                 .await
                 {
@@ -481,9 +487,6 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
                     }
                 }
             }
-            if !this.snapshot().can_restore || this.key()? != key {
-                return Err(ClientError::Cancelled);
-            }
             let _guard = this.state.gate.lock().await;
             let stored = read(&this.platform).await?;
             let current = stored
@@ -494,14 +497,27 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
             if current != entry.as_ref() {
                 return Err(ClientError::Cancelled);
             }
+            let images = stash_images::load(&this.platform, &entry).await?;
+            if !this.snapshot().can_restore || this.key()? != key {
+                return Err(ClientError::Cancelled);
+            }
             let drafts = this.runtime.composer_drafts();
             let baseline = drafts.document().borrow().clone();
-            let mut next = baseline.clone();
-            next=plan_restore(&this.platform,&this.target,&key,&entry,&expired,next)?;
-            drafts.update(|document| {
-                *document = crate::thread_views::drafts::merge_web_states(&next, document, &baseline)?;
-                Ok(())
-            })?;
+            // Draft persistence can commit before stash removal fails. Reuse that restore on retry.
+            let mut restored_images = stash_images::RestoreImages::default();
+            if baseline["draftsByThreadKey"][&key]["restoredStashEntries"][&id] != true {
+                let draft = &baseline["draftsByThreadKey"][&key];
+                let occupied: usize = ["images", "files"].into_iter()
+                    .map(|field| draft[field].as_array().map_or(0, Vec::len)).sum();
+                let reserved = this.runtime.composer_attachments(&this.target).ok()
+                    .map_or(0, |attachments| PROVIDER_SEND_TURN_MAX_ATTACHMENTS.saturating_sub(occupied + attachments.remaining_slots()));
+                let mut next = plan_restore(&this.platform, &this.target, &key, &entry, &expired, baseline.clone())?;
+                restored_images = stash_images::restore(&mut next, &key, &entry, images, reserved);
+                drafts.update(|document| {
+                    *document = crate::thread_views::drafts::merge_web_states(&next, document, &baseline)?;
+                    Ok(())
+                })?;
+            }
             drafts.flush().await?;
             let mut stash = Stash {
                 entries: stored.entries.clone(),
@@ -509,7 +525,7 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
             let mut failure = None;
             let (_, durable) = stash
                 .take(&id, Some(&stored.entries), async |entries| {
-                    match persist(&this.platform, &stored, entries).await {
+                    match persist(&this.platform, &stored, entries, vec![]).await {
                         Ok(()) => WriteOutcome {
                             written: true,
                             durable: true,
@@ -529,7 +545,15 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
             let expired_names=entry.files.as_deref().unwrap_or_default().iter().filter(|file|expired.contains(&file.attachment_id)).map(|file|file.name.clone()).collect::<Vec<_>>();
             let mut missing=vec![];
             if !expired_names.is_empty(){missing.push(format!("{}: stashed files are kept for 24 hours and this upload expired. Attach the file again.",expired_names.join(", ")));}
-            if !entry.dropped_image_names.is_empty(){missing.push(format!("{} were too large to save.",entry.dropped_image_names.join(", ")));}
+            if !entry.dropped_image_names.is_empty() {
+                missing.push(format!("{} exceeded the stash size limit when this prompt was saved.", entry.dropped_image_names.join(", ")));
+            }
+            if !restored_images.missing.is_empty() {
+                missing.push(format!("{} could not be read from the stash.", restored_images.missing.join(", ")));
+            }
+            if !restored_images.overflow.is_empty() {
+                missing.push(format!("{} could not be restored: the composer is at its {PROVIDER_SEND_TURN_MAX_ATTACHMENTS}-attachment limit.", restored_images.overflow.join(", ")));
+            }
             if let Some(names)=entry.unreadable_image_names.as_ref().filter(|names|!names.is_empty()){missing.push(format!("{} could not be read when this prompt was saved.",names.join(", ")));}
             if !missing.is_empty(){notices.push(StashNotice{warning:true,title:"Some attachments were not restored".into(),description:Some(missing.join(" "))});}
             Ok(StashCompletion {
@@ -553,7 +577,7 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
             let mut failure = None;
             stash
                 .take(&id, Some(&stored.entries), async |entries| {
-                    match persist(&this.platform, &stored, entries).await {
+                    match persist(&this.platform, &stored, entries, vec![]).await {
                         Ok(()) => WriteOutcome {
                             written: true,
                             durable: true,

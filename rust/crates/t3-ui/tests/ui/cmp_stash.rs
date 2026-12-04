@@ -327,3 +327,26 @@ fn relative_times_tick_at_the_client_boundary_without_replacing_the_menu_rows() 
         "Second prompt"
     );
 }
+
+#[test]
+fn denied_delete_is_inert_with_restore_still_available_after_reenable() {
+    let mut app = start(DESKTOP);
+    open(&mut app, 2);
+    app.press_key("mod+d").expect("revoke");
+    app.press_key("mod+backspace")
+        .expect("try deleting while denied");
+    assert!(
+        app.screen()
+            .matches("role:button[Stashed prompts: 2. Open stash.]")
+            .unwrap()
+    );
+    assert!(app.screen().shows("First prompt"));
+    assert!(app.screen().shows("Second prompt"));
+
+    app.press_key("mod+d").expect("allow");
+    app.press_key("enter").expect("restore selection");
+    app.wait_for("role:button[Stashed prompts: 1. Open stash.]")
+        .expect("first entry removed");
+    assert!(app.screen().shows("First prompt"));
+    assert!(!app.screen().shows("Second prompt"));
+}

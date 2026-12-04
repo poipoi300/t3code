@@ -26,6 +26,7 @@ use crate::runtime::tasks::watch;
 pub struct StashSnapshot {
     pub entries: Vec<Shared<Entry>>,
     pub can_stash: bool,
+    pub question_pending: bool,
     pub stash_revision: u64,
     pub can_restore: bool,
     pub can_delete: bool,
@@ -111,6 +112,10 @@ impl PromptStash {
 
     /// SH-KEYS dispatches composer.stash here after the client's shortcut guards.
     pub fn stash_current(self) {
+        if self.state.with(|state| state.question_pending) {
+            self.toggle_menu();
+            return;
+        }
         if !self.state.with(|state| state.can_stash) {
             return;
         }

@@ -269,6 +269,7 @@ impl<P: Platform + Clone + 'static> crate::screens::composer::stash::PromptStash
                 .map(crate::runtime::Shared)
                 .collect(),
             can_stash: view.can_stash,
+            question_pending: view.question_pending,
             stash_revision: view.stash_revision,
             can_restore: view.can_restore,
             can_delete: view.can_delete,

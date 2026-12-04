@@ -44,6 +44,7 @@ pub(crate) mod send_commands;
 pub(crate) mod send_policy;
 mod send_transport;
 mod send_uploads;
+mod stash_images;
 pub mod stash_presentation;
 pub mod stash_service;
 pub mod structure;

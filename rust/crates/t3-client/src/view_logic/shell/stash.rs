@@ -15,6 +15,7 @@ pub struct SavedImage {
     pub name: String,
     pub mime_type: String,
     pub size_bytes: f64,
+    /// Older entries carry bytes inline. New entries use an empty URL and a platform storage row.
     pub data_url: String,
     #[serde(flatten)]
     pub metadata: BTreeMap<String, Value>,
@@ -37,7 +38,9 @@ pub struct Entry {
     pub id: String,
     pub created_at: String,
     pub prompt: String,
+    #[serde(default)]
     pub attachments: Vec<SavedImage>,
+    #[serde(default)]
     pub dropped_image_names: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<SavedFile>>,

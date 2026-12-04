@@ -66,6 +66,17 @@ fn projection(question: bool) -> Value {
     )
 }
 
+fn publish_question_projection(
+    updates: &futures::channel::mpsc::UnboundedSender<Value>,
+    sequence: u64,
+    question: bool,
+) {
+    updates.unbounded_send(json!({"kind":"snapshot","snapshotSequence":sequence,"projection":projection(question)})).expect("publish snapshot");
+    updates
+        .unbounded_send(json!({"kind":"synchronized"}))
+        .expect("return the thread to live status");
+}
+
 /// The store as an unconnected client keeps it after an earlier session.
 fn seed(store: &ClientStore, question: bool) {
     let environment = key().environment;
@@ -150,7 +161,7 @@ fn ComposerFixture(props: FixtureProps) -> impl IntoElement {
     server.set_shell(thread_shell);
     server.set_thread("thread-a", detail);
     server.edit_config(|config| {
-        if props.attachment_mode.as_deref() == Some("images-only") {
+        if matches!(props.attachment_mode.as_deref(), Some("images-only" | "stash-probe-image")) {
             config["environment"]["capabilities"]
                 .as_object_mut()
                 .expect("environment capabilities")
@@ -171,6 +182,12 @@ fn ComposerFixture(props: FixtureProps) -> impl IntoElement {
             }]);
         }
     });
+    let question_updates =
+        (props.attachment_mode.as_deref() == Some("stash-question")).then(|| {
+            let updates = server.stream_updates("orchestration.subscribeThread");
+            publish_question_projection(&updates, 1, false);
+            updates
+        });
     let client = ClientRuntime::new(
         server.platform(),
         store.clone(),
@@ -285,6 +302,68 @@ fn ComposerFixture(props: FixtureProps) -> impl IntoElement {
             )
             .child(text(move || status.get()))
     });
+    let stash_shortcut_probe = props
+        .attachment_mode
+        .as_deref()
+        .filter(|mode| mode.starts_with("stash-"))
+        .map(|_| {
+            let focused = signal(false);
+            let handled = signal(false);
+            let target = element_ref();
+            target.on_focus_in(move || focused.set(true));
+            target.on_focus_out(move || focused.set(false));
+            effect(move || {
+                if focused.get() {
+                    on_key_with(
+                        "mod+s",
+                        KeyOptions {
+                            when: nsh_core::keymap::When::Always,
+                            for_focus: true,
+                            ..Default::default()
+                        },
+                        move |_| handled.set(keys.dispatch_command("composer.stash")),
+                    );
+                }
+            });
+            view()
+                .child(
+                    nsh_base::button()
+                        .element_ref(&target)
+                        .test_id("stash-probe-shortcut")
+                        .on_press(move || {
+                            handled.set(false);
+                            target.focus();
+                        })
+                        .child(text("Focus stash shortcut probe")),
+                )
+                .child(text(move || {
+                    if handled.get() {
+                        "Stash command routed"
+                    } else {
+                        ""
+                    }
+                }))
+        });
+    let question_controls = question_updates.map(|updates| {
+        let pending = updates.clone();
+        view()
+            .child(
+                nsh_base::button()
+                    .test_id("request-answer")
+                    .on_press(move || {
+                        publish_question_projection(&pending, 2, true);
+                    })
+                    .child(text("Request an answer")),
+            )
+            .child(
+                nsh_base::button()
+                    .test_id("resolve-answer")
+                    .on_press(move || {
+                        publish_question_projection(&updates, 3, false);
+                    })
+                    .child(text("Resolve the question")),
+            )
+    });
     let sender: Rc<dyn t3_ui::screens::composer::send::ComposerSendClient> =
         Rc::new(client.clone());
     let tail = pending_messages(
@@ -339,6 +418,8 @@ fn ComposerFixture(props: FixtureProps) -> impl IntoElement {
             format!("Timeline derivations {}", timeline_runs.get())
         }))
         .child(attachment_controls)
+        .child(stash_shortcut_probe)
+        .child(question_controls)
         .child(tail)
         .child(dynamic(move || {
             mounted.get().then(|| {
@@ -881,4 +962,171 @@ fn the_model_picker_suppresses_unsupported_refresh_errors() {
             .matches("text:/unsupported client operation/")
             .expect("selector")
     );
+}
+
+fn press_stash_shortcut(app: &mut Headless) {
+    app.press("id:stash-probe-shortcut")
+        .expect("move focus from the input to the shortcut probe");
+    app.press_key("mod+s").expect("press the stash shortcut");
+}
+
+#[test]
+fn stash_merges_into_a_later_draft_and_can_be_deleted_after_remount() {
+    let mut app = start_with_mode(DESKTOP, true, false, None, None, Some("stash-probe"));
+    app.type_text("id:composer-editor", "First parked prompt")
+        .expect("type first draft");
+    app.wait_for("Client draft \"First parked prompt\"")
+        .expect("draft saved");
+    press_stash_shortcut(&mut app);
+    app.wait_for("role:button[Stashed prompts: 1. Open stash.]")
+        .expect("first entry");
+    app.wait_for("Client draft \"\"")
+        .expect("stashing clears draft");
+
+    app.type_text("id:composer-editor", "Second parked prompt")
+        .expect("type second draft");
+    app.wait_for("Client draft \"Second parked prompt\"")
+        .expect("draft saved");
+    press_stash_shortcut(&mut app);
+    app.wait_for("role:button[Stashed prompts: 2. Open stash.]")
+        .expect("both entries");
+    app.wait_for("Client draft \"\"")
+        .expect("stashing clears draft");
+
+    app.press("id:leave").expect("unmount composer");
+    app.wait_for_gone("id:composer-editor", Duration::from_secs(5))
+        .expect("composer unmounted");
+    app.press("id:return").expect("remount composer");
+    app.wait_for("role:button[Stashed prompts: 2. Open stash.]")
+        .expect("stash survives remount");
+    app.type_text("id:composer-editor", "Keep this text   ")
+        .expect("type a new draft before restoring");
+    app.wait_for("Client draft \"Keep this text   \"")
+        .expect("new draft saved");
+    app.press("role:button[Stashed prompts: 2. Open stash.]")
+        .expect("open stash");
+    app.press("role:button[Restore stashed prompt: First parked prompt]")
+        .expect("restore the selected older entry");
+    app.wait_for(r#"Client draft "Keep this text\n\nFirst parked prompt""#)
+        .expect("restore appends to the current draft");
+    app.press("role:button[Stashed prompts: 1. Open stash.]")
+        .expect("open the remaining entry");
+    app.press("role:button[Delete stashed prompt]")
+        .expect("delete final entry");
+    app.wait_for_gone(
+        "role:button[Stashed prompts: 1. Open stash.]",
+        Duration::from_secs(5),
+    )
+    .expect("badge disappears");
+    assert!(!app.screen().matches("role:button[Close stash]").unwrap());
+    assert!(
+        app.screen()
+            .shows(r#"Client draft "Keep this text\n\nFirst parked prompt""#)
+    );
+}
+
+#[test]
+fn stash_with_an_image_parks_the_draft_and_restores_its_attachment() {
+    let image = picked_file(
+        "parked.gif",
+        "image/gif",
+        b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;".to_vec(),
+    );
+    let mut app = review_picker(Some("stash-probe-image"), vec![image]);
+    let preview = "role:button[Preview parked.gif]";
+    let badge = "role:button[Stashed prompts: 1. Open stash.]";
+    app.wait_for(preview).expect("image mounted");
+    app.type_text("id:composer-editor", "Keep this image for later")
+        .expect("type draft with image");
+    app.wait_for("Client draft \"Keep this image for later\"")
+        .expect("draft saved");
+    press_stash_shortcut(&mut app);
+    app.wait_for("Stash command routed")
+        .expect("the production composer command handled the shortcut");
+    assert!(
+        !app.screen().shows("Image stashing is not available."),
+        "web stashes an image with the prompt. Rust screen: {:?}",
+        app.screen().texts()
+    );
+    app.wait_for(badge).expect("draft and image are stashed");
+    app.wait_for_gone(preview, Duration::from_secs(5))
+        .expect("stashing clears the attachment strip");
+    app.press(badge).expect("open stash");
+    app.press("role:button[Restore stashed prompt: Keep this image for later]")
+        .expect("restore entry");
+    app.wait_for(preview).expect("image restored");
+    app.wait_for("Client draft \"Keep this image for later\"")
+        .expect("prompt restored");
+}
+
+#[test]
+fn stash_shortcut_toggles_during_questions_and_writes_resume_after_answering() {
+    const QUESTION: &str = "Which scope should change?";
+    const CLOSE: &str = "role:button[Close stash]";
+    const BADGE: &str = "role:button[Stashed prompts: 1. Open stash.]";
+    const RESTORE: &str = "role:button[Restore stashed prompt: Parked before question]";
+    let mut app = start_with_mode(DESKTOP, true, true, None, None, Some("stash-question"));
+    app.type_text("id:composer-editor", "Parked before question")
+        .expect("type first prompt");
+    app.wait_for("Client draft \"Parked before question\"")
+        .expect("save draft");
+    press_stash_shortcut(&mut app);
+    app.wait_for(BADGE).expect("stash first prompt");
+    app.type_text("id:composer-editor", "Draft beside question")
+        .expect("type another prompt");
+    app.wait_for("Client draft \"Draft beside question\"")
+        .expect("save draft");
+    app.press("id:request-answer")
+        .expect("publish a pending question");
+    app.wait_for(QUESTION).expect("pending question");
+
+    press_stash_shortcut(&mut app);
+    app.wait_for(CLOSE).expect("shortcut opens the drawer");
+    assert!(app.screen().matches(BADGE).unwrap());
+    assert!(app.screen().shows(QUESTION));
+    assert!(
+        !app.screen()
+            .enabled(RESTORE)
+            .expect("restore row is mounted")
+    );
+    assert!(app.press(RESTORE).is_err());
+    assert!(app.screen().matches(CLOSE).unwrap());
+    assert!(app.screen().matches(BADGE).unwrap());
+    app.press(CLOSE)
+        .expect("close the drawer to answer the question");
+    app.wait_for_gone(CLOSE, Duration::from_secs(5))
+        .expect("drawer closes");
+
+    app.press("role:button[Parser only]")
+        .expect("choose an answer");
+    app.wait_for(r#"Client answer ["parser"]"#)
+        .expect("answer was selected");
+    app.press("role:button[Submit]")
+        .expect("submit the selected answer");
+    wait_for_dispatch(&mut app, r#""scope":"parser""#);
+    app.press("id:resolve-answer")
+        .expect("publish the server's resolution");
+    app.wait_for_gone(QUESTION, Duration::from_secs(5))
+        .expect("question answered");
+    app.press(BADGE).expect("open stash");
+    app.press(RESTORE).expect("restore after answering");
+    app.wait_for(r#"Client draft "Draft beside question\n\nParked before question""#)
+        .expect("restore merges into the untouched draft");
+    press_stash_shortcut(&mut app);
+    app.wait_for(BADGE).expect("stashing works again");
+    app.wait_for("Client draft \"\"")
+        .expect("stashing clears the draft");
+}
+
+#[test]
+fn stash_shortcut_opens_the_empty_drawer_during_a_pending_question() {
+    let mut app = start_with_mode(DESKTOP, true, true, None, None, Some("stash-probe"));
+    app.wait_for("Which scope should change?")
+        .expect("pending question");
+    press_stash_shortcut(&mut app);
+    app.wait_for("Stash command routed")
+        .expect("the production composer handled the shortcut");
+    app.wait_for("role:button[Close stash]")
+        .expect("the empty drawer opens");
+    assert!(app.screen().shows("Which scope should change?"));
 }
