@@ -128,6 +128,8 @@ impl ThreadContextDropTarget {
                     DragEvent::Move(next) if active.get_untracked() => {
                         let route = drag.0.top();
                         let inside = contains(element, next.position).await;
+                        #[cfg(test)]
+                        route_tests::pause_after_measurement().await;
                         if drag.0.top() == route {
                             target.over.set(inside);
                             target.ghost.set(Some(next));
@@ -135,16 +137,24 @@ impl ThreadContextDropTarget {
                     }
                     DragEvent::Drop(position, payload) => {
                         target.clear();
+                        // As a move, a drop measured on one route never lands after another
+                        // opens, even for the same thread (its panel).
+                        let route = drag.0.top();
                         if active.get_untracked()
                             && let Some(keys) = parse_thread_drag_payload(&payload)
-                            && contains(element, position).await
-                            && active.get_untracked()
                         {
-                            on_drop(keys);
+                            let inside = contains(element, position).await;
+                            #[cfg(test)]
+                            route_tests::pause_after_measurement().await;
+                            if inside && active.get_untracked() && drag.0.top() == route {
+                                on_drop(keys);
+                            }
                         }
                     }
                     _ => target.clear(),
                 }
+                #[cfg(test)]
+                route_tests::acknowledge_event();
             }
         });
         target
@@ -865,6 +875,164 @@ mod tests {
         wait_for_traffic(
             &mut app,
             "Peer reads: 1, sends: 0, error: You can attach up to 100 files per message.",
+        );
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+    use crate::state::nav::ThreadPanel;
+    use futures::channel::oneshot;
+    use nsh_engine::{EngineConfig, Root};
+    use nsh_testing::{Headless, WAIT};
+    use t3_client::types::{EnvironmentId, ThreadId};
+
+    thread_local! {
+        static HOLD: RefCell<Option<(Signal<u16>, oneshot::Receiver<()>)>> = const { RefCell::new(None) };
+        static FINISH: std::cell::Cell<Option<Signal<u16>>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) async fn pause_after_measurement() {
+        let Some((stage, receiver)) = HOLD.with_borrow_mut(Option::take) else {
+            return;
+        };
+        stage.set(1);
+        receiver.await.unwrap();
+        FINISH.set(Some(stage));
+    }
+
+    pub(super) fn acknowledge_event() {
+        if let Some(stage) = FINISH.take() {
+            stage.set(2);
+        }
+    }
+
+    fn destination() -> ThreadKey {
+        ThreadKey {
+            environment: EnvironmentId("machine".into()),
+            thread: ThreadId("destination".into()),
+        }
+    }
+
+    fn control(label: &'static str, action: impl Fn() + 'static) -> impl IntoElement {
+        nsh_base::button()
+            .accessibility_label(Some(SharedString::from(label)))
+            .on_press(action)
+            .child(text(SharedString::from(label)))
+    }
+
+    /// A drag target on one thread whose measurement is held until "Release measurement", so a
+    /// route can change between the measurement and its result.
+    #[component]
+    fn RouteProbe() -> impl IntoElement {
+        crate::theme::install(&crate::theme::ThemeChoice::default());
+        let nav = Navigator::new(Route::Thread(destination()));
+        provide_context(nav);
+        let drag = ThreadContextDrag::here().unwrap();
+        let form = element_ref();
+        let drops = signal(0_u16);
+        let target = ThreadContextDropTarget::attach(form, destination(), move |_| {
+            drops.update(|count| *count += 1);
+        });
+        let stage = signal(0_u16);
+        let release = stored(None::<oneshot::Sender<()>>);
+        let run = move |is_drop| {
+            let (tx, rx) = oneshot::channel();
+            release.with(|slot| *slot = Some(tx));
+            HOLD.with_borrow_mut(|slot| *slot = Some((stage, rx)));
+            let position = point(px(120.0), px(150.0));
+            if is_drop {
+                drag.drop_at(position, thread_drag_payload(&[destination()]).unwrap());
+            } else {
+                drag.move_to(position, "Measured move".into(), 1);
+            }
+        };
+        view()
+            .app_class(tw("relative h-full w-full"))
+            .child(
+                view()
+                    .app_class(tw("flex flex-row items-start gap-4"))
+                    .child(control("Hold move", move || run(false)))
+                    .child(control("Hold drop", move || run(true)))
+                    .child(control("Go home", move || nav.open(Route::Home)))
+                    .child(control("Open panel", move || {
+                        nav.open(Route::ThreadPanel(destination(), ThreadPanel::Files));
+                    }))
+                    .child(control("Release measurement", move || {
+                        release.with(Option::take).unwrap().send(()).unwrap();
+                    }))
+                    .child(text(move || format!("Stage {}", stage.get())))
+                    .child(text(move || format!("Drops {}", drops.get()))),
+            )
+            .child(
+                view()
+                    .element_ref(&form)
+                    .app_class(tw("absolute left-8 top-16 h-48 w-64"))
+                    .child(target.highlight()),
+            )
+            .child(target.ghost())
+    }
+
+    fn run_route(action: &str, before: Option<&str>, during: Option<&str>) -> (bool, bool, bool) {
+        let mut app = Headless::start(EngineConfig {
+            ui_sets: crate::registries(),
+            viewport: size(px(900.0), px(400.0)),
+            ..EngineConfig::new(Root::of::<RouteProbe>())
+        })
+        .unwrap();
+        app.wait_for_within("Stage 0", WAIT).unwrap();
+        if let Some(before) = before {
+            app.press(&format!("role:button[{before}]")).unwrap();
+        }
+        app.press(&format!("role:button[{action}]")).unwrap();
+        app.wait_for_within("Stage 1", WAIT).unwrap();
+        if let Some(during) = during {
+            app.press(&format!("role:button[{during}]")).unwrap();
+        }
+        app.press("role:button[Release measurement]").unwrap();
+        app.wait_for_within("Stage 2", WAIT).unwrap();
+        app.settle();
+        let screen = app.screen();
+        let drop = screen.matches("Drops 1").unwrap();
+        let ghost = screen.matches("id:thread-context-drag-ghost").unwrap();
+        let hover = screen.matches("id:thread-context-drop-over").unwrap();
+        (drop, ghost, hover)
+    }
+
+    #[test]
+    fn an_unchanged_route_accepts_moves_and_drops() {
+        for route in [None, Some("Open panel")] {
+            assert_eq!(run_route("Hold move", route, None), (false, true, true));
+            assert_eq!(run_route("Hold drop", route, None), (true, false, false));
+        }
+    }
+
+    #[test]
+    fn leaving_the_active_thread_during_measurement_refuses_moves_and_drops() {
+        assert_eq!(
+            run_route("Hold move", None, Some("Go home")),
+            (false, false, false)
+        );
+        assert_eq!(
+            run_route("Hold drop", None, Some("Go home")),
+            (false, false, false)
+        );
+    }
+
+    #[test]
+    fn opening_a_panel_during_measurement_refuses_the_stale_move() {
+        assert_eq!(
+            run_route("Hold move", None, Some("Open panel")),
+            (false, false, false)
+        );
+    }
+
+    #[test]
+    fn opening_a_panel_during_measurement_refuses_the_stale_drop() {
+        assert_eq!(
+            run_route("Hold drop", None, Some("Open panel")),
+            (false, false, false)
         );
     }
 }
