@@ -137,7 +137,14 @@ pub struct FakeFiles {
     pub trees: Rc<RefCell<BTreeMap<String, Rc<FakeTree>>>>,
     pub fail: Rc<RefCell<bool>>,
     pub preferences: Rc<RefCell<BTreeMap<&'static str, serde_json::Value>>>,
+    /// Folder listings for breadcrumb menus: entries and `truncated`, or a failure.
+    pub folders: FolderListings,
 }
+pub type FolderListings = std::sync::Arc<
+    std::sync::Mutex<
+        BTreeMap<String, Result<t3_contracts::project::ProjectListEntriesResult, String>>,
+    >,
+>;
 impl FilesService for FakeFiles {
     fn tree(&self, _: &EnvironmentId, cwd: &str, _: bool) -> Rc<dyn FileTreeHandle> {
         let tree = self
@@ -172,6 +179,25 @@ impl FilesService for FakeFiles {
     }
     fn set_preference(&self, key: &'static str, value: serde_json::Value) {
         self.preferences.borrow_mut().insert(key, value);
+    }
+    fn folder_entries(
+        &self,
+        _: &EnvironmentId,
+        _: &str,
+        directory: &str,
+    ) -> LocalBoxFuture<
+        'static,
+        Result<
+            t3_contracts::project::ProjectListEntriesResult,
+            t3_client::workspace::project_files::tree::Problem,
+        >,
+    > {
+        let result = match self.folders.lock().expect("folder listings").get(directory) {
+            Some(Ok(listing)) => Ok(listing.clone()),
+            Some(Err(message)) => Err(Problem::client(message)),
+            None => Err(Problem::client("Unable to load folder.")),
+        };
+        async move { result }.boxed_local()
     }
 }
 

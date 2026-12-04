@@ -53,6 +53,8 @@ pub fn contents(path: &str, text: &str) -> FileReadView {
     }
 }
 
+pub type RangesAsked = std::sync::Arc<std::sync::Mutex<Vec<(AssetResource, u64, u64)>>>;
+
 type AssetLoader = Rc<dyn Fn(usize) -> LocalBoxFuture<'static, Result<Vec<u8>, AssetReadError>>>;
 
 #[derive(Clone, Default)]
@@ -60,6 +62,14 @@ pub struct FakeViewer {
     pub files: Rc<RefCell<BTreeMap<String, FileReadView>>>,
     pub assets: Rc<RefCell<BTreeMap<String, Vec<u8>>>>,
     pub asset_loader: Option<AssetLoader>,
+    /// Whole files served in ranges, by absolute path.
+    pub ranged: Rc<RefCell<BTreeMap<String, Rc<Vec<u8>>>>>,
+    /// Each range asked for: the resource and its first and last byte.
+    pub ranges_asked: RangesAsked,
+    /// While set, every range after the first waits until the sender is dropped or used.
+    pub hold_ranges: Option<futures::future::Shared<futures::channel::oneshot::Receiver<()>>>,
+    /// While set, every range fails as an unreachable asset does.
+    pub refuse_ranges: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 impl FileViewerService for FakeViewer {
     fn workspace(&self, _: &ThreadKey) -> Option<FilesWorkspace> {
@@ -96,6 +106,46 @@ impl FileViewerService for FakeViewer {
             None => Err(AssetReadError::Unavailable),
         };
         async { result }.boxed_local()
+    }
+    fn asset_ranges(
+        &self,
+        _: &EnvironmentId,
+        resource: AssetResource,
+        _: Option<String>,
+    ) -> t3_client::workspace::project_files::large_text::RangeFetch {
+        let viewer = self.clone();
+        Rc::new(move |start, end| {
+            viewer
+                .ranges_asked
+                .lock()
+                .expect("ranges asked")
+                .push((resource.clone(), start, end));
+            let refused = viewer
+                .refuse_ranges
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let bytes = match &resource {
+                AssetResource::MediaFile { path, .. } if !refused => {
+                    viewer.ranged.borrow().get(&path.0).cloned()
+                }
+                _ => None,
+            };
+            let hold = (start > 0).then(|| viewer.hold_ranges.clone()).flatten();
+            async move {
+                if let Some(hold) = hold {
+                    let _ = hold.await;
+                }
+                let bytes = bytes.ok_or(AssetReadError::Unavailable)?;
+                Ok(
+                    t3_client::workspace::project_files::large_text::serve_range(
+                        &bytes,
+                        "W/\"fake\"",
+                        start,
+                        end,
+                    ),
+                )
+            }
+            .boxed_local()
+        })
     }
 }
 
@@ -166,6 +216,15 @@ pub fn surface_fixture_with_attachment(
     setup: Setup,
     attachment: Option<ChatFileAttachment>,
 ) -> impl IntoElement {
+    surface_fixture_at(setup, attachment, None)
+}
+
+/// The Files surface opened at `line` of `setup.open`.
+pub fn surface_fixture_at(
+    setup: Setup,
+    attachment: Option<ChatFileAttachment>,
+    line: Option<f64>,
+) -> impl IntoElement {
     t3_ui::theme::install(&Default::default());
     provide_context(setup.files);
     provide_context(FileViewerRuntime(Rc::new(setup.viewer)));
@@ -178,7 +237,7 @@ pub fn surface_fixture_with_attachment(
         &thread,
         match (attachment, setup.open) {
             (Some(attachment), _) => Action::OpenAttachment(attachment),
-            (None, Some(path)) => Action::OpenFile { path, line: None },
+            (None, Some(path)) => Action::OpenFile { path, line },
             (None, None) => Action::Open("files".into()),
         },
     );

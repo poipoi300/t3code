@@ -2,7 +2,9 @@
 //! FileBrowserPanel.tsx's model), file access (state/filesystem.ts), the panel's workspace target
 //! (RightPanelSurfaceContent.tsx's `files`) and file reads (projectFilesQueryState.ts).
 pub mod assets;
+pub mod breadcrumb_menu;
 pub mod formats;
+pub mod large_text;
 pub mod pdf_layout;
 pub mod preview;
 pub mod read;

@@ -53,6 +53,18 @@ pub trait FilesService {
     /// A web `localStorage` preference, kept in the client's local preferences.
     fn preference(&self, key: &'static str) -> LocalBoxFuture<'static, Option<serde_json::Value>>;
     fn set_preference(&self, key: &'static str, value: serde_json::Value);
+    /// `projects.listEntries` for one folder, as FileBreadcrumbs' contents menu reads it.
+    fn folder_entries(
+        &self,
+        _environment: &EnvironmentId,
+        _cwd: &str,
+        _directory: &str,
+    ) -> LocalBoxFuture<'static, Result<t3_contracts::project::ProjectListEntriesResult, Problem>>
+    {
+        Box::pin(futures::future::ready(Err(Problem::client(
+            t3_client::workspace::project_files::NOT_CONNECTED,
+        ))))
+    }
 }
 
 #[derive(Clone)]

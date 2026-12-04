@@ -523,3 +523,72 @@ fn preview_assets_stay_on_the_minting_environment_and_obey_the_byte_cap() {
     assert_eq!(h.run(read(4)), Err(AssetReadError::Unavailable));
     assert_eq!(h.server().state.borrow().http.len(), http_before);
 }
+
+#[test]
+fn large_text_ranges_mint_one_url_per_load_and_stay_on_its_environment() {
+    use t3_client::workspace::project_files::{assets::AssetReadError, large_text::LargeText};
+    use t3_contracts::{
+        assets::{AssetResource, DownloadDisposition},
+        base_schemas::TrimmedNonEmptyString,
+    };
+
+    let mut h = Harness::new("env");
+    let runtime = setup(&mut h);
+    let relative_url = Rc::new(RefCell::new("/test-assets/rewind-note"));
+    let minted = Rc::new(std::cell::Cell::new(0));
+    {
+        let relative_url = relative_url.clone();
+        let minted = minted.clone();
+        let mut state = h.server().state.borrow_mut();
+        state.extra_rpc =
+            Some(Rc::new(move |request| {
+                assert_eq!(request.tag, "assets.createUrl");
+                assert_eq!(request.payload["resource"]["_tag"], "media-file");
+                assert_eq!(request.payload["resource"]["disposition"], "attachment");
+                minted.set(minted.get() + 1);
+                let url = *relative_url.borrow();
+                Some(HandlerOutput::Unary(
+                    async move {
+                        Exit::success(json!({"relativeUrl":url,"expiresAt":4102444800000_i64}))
+                    }
+                    .boxed_local(),
+                ))
+            }));
+    }
+    // WorkspaceLargeTextPreview's resource.
+    let resource = AssetResource::MediaFile {
+        thread_id: t3_client::types::ThreadId("thread".into()),
+        path: TrimmedNonEmptyString("/repo/big.log".into()),
+        disposition: Some(DownloadDisposition::Attachment),
+        host_only: None,
+    };
+    let ranges = |revision: Option<&str>| {
+        runtime.project_files().asset_ranges(
+            &environment("env"),
+            resource.clone(),
+            revision.map(str::to_owned),
+        )
+    };
+    let fetch = ranges(Some("rev"));
+    let http_before = h.server().state.borrow().http.len();
+    for (start, end) in [(0, 3), (4, 7)] {
+        let response = h.run(fetch(start, end)).expect("range answered");
+        assert_eq!(response.body, b"note");
+    }
+    assert_eq!(minted.get(), 1, "one URL serves every range of a load");
+    assert_eq!(h.server().state.borrow().http.len(), http_before + 2);
+    // The fake ignores Range and answers 200 with the whole file, which a load accepts.
+    let text = LargeText::new(None);
+    h.run(text.load(ranges(None)));
+    let meta = text.view().meta.expect("indexed");
+    assert_eq!((meta.count, meta.complete, meta.size_bytes), (1, true, 4));
+    assert_eq!(minted.get(), 2);
+
+    let http_before = h.server().state.borrow().http.len();
+    *relative_url.borrow_mut() = "https://unrelated.test/test-assets/rewind-note";
+    assert_eq!(
+        h.run(ranges(None)(0, 3)).err(),
+        Some(AssetReadError::Unavailable)
+    );
+    assert_eq!(h.server().state.borrow().http.len(), http_before);
+}

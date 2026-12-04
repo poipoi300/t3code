@@ -1016,3 +1016,293 @@ fn a_workspace_image_has_the_media_menu() {
         "{save:?}"
     );
 }
+
+/// `count` lines of 64 bytes: `line 0000042 xxxx…\n`.
+fn numbered(count: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(count * 64);
+    for line in 0..count {
+        let start = bytes.len();
+        bytes.extend_from_slice(format!("line {line:07} ").as_bytes());
+        bytes.resize(start + 63, b'x');
+        bytes.push(b'\n');
+    }
+    bytes
+}
+
+/// What a large-file case is built from, handed to the engine thread that builds it.
+#[derive(Default)]
+struct LargeInput {
+    path: &'static str,
+    bytes: Vec<u8>,
+    line: Option<f64>,
+    asked: crate::files_2::RangesAsked,
+    hold: Option<futures::future::Shared<futures::channel::oneshot::Receiver<()>>>,
+    refuse: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+static LARGE: std::sync::Mutex<Option<LargeInput>> = std::sync::Mutex::new(None);
+static LARGE_START: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A text file past the 1 MB read: the read holds its first megabyte, flagged truncated.
+fn large_setup(input: LargeInput) -> (Setup, Option<f64>) {
+    let LargeInput {
+        path,
+        bytes,
+        line,
+        asked,
+        hold,
+        refuse,
+    } = input;
+    let viewer = FakeViewer {
+        ranges_asked: asked,
+        hold_ranges: hold,
+        refuse_ranges: refuse,
+        ..FakeViewer::default()
+    };
+    let head = String::from_utf8(bytes[..1024 * 1024].to_vec()).expect("text fixture");
+    let mut view = contents(path, &head);
+    if let Some(data) = view.data.as_mut() {
+        let data = Rc::make_mut(data);
+        data.truncated = true;
+        data.byte_length = bytes.len() as u64;
+    }
+    viewer.files.borrow_mut().insert(path.into(), view);
+    viewer
+        .ranged
+        .borrow_mut()
+        .insert(format!("/repo/{path}"), Rc::new(bytes));
+    let setup = Setup {
+        files: FilesRuntime(Rc::new(FakeFiles::default())),
+        viewer,
+        open: Some(path.into()),
+    };
+    (setup, line)
+}
+
+#[component]
+fn LargeCase() -> impl IntoElement {
+    let input = LARGE.lock().expect("case slot").take().expect("case");
+    let (setup, line) = large_setup(input);
+    view()
+        .flex_1()
+        .child(crate::files_2::surface_fixture_at(setup, None, line))
+        .child(t3_ui::ui::toast::toast_provider(
+            view(),
+            t3_ui::ui::toast::Position::TopRight,
+        ))
+}
+
+fn start_large(viewport: (f32, f32), input: LargeInput) -> Headless {
+    let _one_at_a_time = LARGE_START.lock().unwrap_or_else(|e| e.into_inner());
+    *LARGE.lock().expect("case slot") = Some(input);
+    let app = start_root(viewport, Root::of::<LargeCase>());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while LARGE.lock().expect("case slot").is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the case was never built"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    app
+}
+
+#[test]
+fn a_text_file_past_one_megabyte_is_read_whole_in_ranges_and_reveals_its_last_lines() {
+    let bytes = numbered(40_000); // 2.56 MB
+    let size = t3_client::services::assets::format_attachment_size(bytes.len() as u64);
+    for viewport in [DESKTOP, PHONE] {
+        let asked = crate::files_2::RangesAsked::default();
+        let mut app = start_large(
+            viewport,
+            LargeInput {
+                path: "logs/big.log",
+                bytes: bytes.clone(),
+                line: Some(39_990.0),
+                asked: asked.clone(),
+                ..LargeInput::default()
+            },
+        );
+        app.wait_for("text:Full file").expect("the whole-file view");
+        app.wait_for(&format!("text:40,000 lines · {size}"))
+            .expect("every line indexed");
+        app.wait_for("text:/^line 0039989 x+$/")
+            .expect("the requested line, past the first megabyte");
+        assert!(!app.screen().shows("Loading the rest of the file…"));
+        assert!(
+            !app.screen()
+                .shows("Preview limited to the first 1 MB of a 2,560,000 byte file.")
+        );
+        let asked = asked.lock().unwrap();
+        assert_eq!(
+            (asked[0].1, asked[0].2),
+            (0, 16_383),
+            "the first screen first"
+        );
+        assert!(asked.iter().all(|(resource, ..)| matches!(
+            resource,
+            t3_contracts::assets::AssetResource::MediaFile {
+                path,
+                disposition: Some(t3_contracts::assets::DownloadDisposition::Attachment),
+                ..
+            } if path.0 == "/repo/logs/big.log"
+        )));
+    }
+}
+
+#[test]
+fn the_rest_of_the_file_loads_under_a_notice_and_copy_waits_for_it() {
+    let bytes = numbered(40_000);
+    let (release, hold) = futures::channel::oneshot::channel::<()>();
+    let mut app = start_large(
+        DESKTOP,
+        LargeInput {
+            path: "big.log",
+            bytes: bytes.clone(),
+            hold: Some(hold.shared()),
+            ..LargeInput::default()
+        },
+    );
+    app.wait_for("text:Loading the rest of the file…")
+        .expect("the notice while ranges arrive");
+    app.wait_for("text:256 lines · Indexing…")
+        .expect("the first screen is counted");
+    app.wait_for("text:/^line 0000000 x+$/")
+        .expect("first screen drawn");
+    app.press("role:button[Copy contents]").expect("copy");
+    app.wait_for("text:Wait for the file to finish loading before copying.")
+        .expect("copy waits for the whole file");
+    drop(release);
+    app.wait_for("text:/^40,000 lines · /").expect("complete");
+    assert!(!app.screen().shows("Loading the rest of the file…"));
+    app.press("role:button[Copy contents]").expect("copy");
+    app.wait_for("role:button[Copied]").expect("copied");
+    assert_eq!(
+        app.screen()
+            .clipboard()
+            .map(|text| text.as_bytes().to_vec()),
+        Some(bytes),
+        "the whole file, not its first megabyte"
+    );
+}
+
+#[test]
+fn a_large_table_hands_off_to_ranged_reads_and_a_failure_can_be_retried() {
+    let mut csv = b"name,qty\n".to_vec();
+    for row in 0..60_000 {
+        csv.extend_from_slice(format!("\"item, {row:06}\",{row}\n").as_bytes());
+    }
+    let refuse = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut app = start_large(
+        DESKTOP,
+        LargeInput {
+            path: "data.csv",
+            bytes: csv,
+            refuse: refuse.clone(),
+            ..LargeInput::default()
+        },
+    );
+    app.wait_for("text:The file could not be loaded. Close it and try again.")
+        .expect("a failed read says so");
+    refuse.store(false, std::sync::atomic::Ordering::SeqCst);
+    app.press("role:button[Try again]").expect("retry");
+    app.wait_for("text:/^60,000 rows · 2 columns · /")
+        .expect("the table counts records past the first megabyte");
+    assert!(app.screen().shows("name"), "the first record is the header");
+    app.wait_for("text:item, 000000")
+        .expect("a quoted cell keeps its comma");
+    app.press("role:button[Show source]").expect("source");
+    app.wait_for("text:/^60,001 lines · /")
+        .expect("the same file as lines");
+}
+
+static CRUMB_FOLDERS: std::sync::LazyLock<crate::files_1::FolderListings> =
+    std::sync::LazyLock::new(Default::default);
+
+#[component]
+fn CrumbMenuCase() -> impl IntoElement {
+    let viewer = FakeViewer::default();
+    viewer.files.borrow_mut().insert(
+        "src/lib/main.rs".into(),
+        contents("src/lib/main.rs", "fn main() {}\n"),
+    );
+    viewer.files.borrow_mut().insert(
+        "src/lib/util.rs".into(),
+        contents("src/lib/util.rs", "pub fn util() {}\n"),
+    );
+    let files = FakeFiles {
+        folders: CRUMB_FOLDERS.clone(),
+        ..FakeFiles::default()
+    };
+    surface_fixture(Setup {
+        files: FilesRuntime(Rc::new(files)),
+        viewer,
+        open: Some("src/lib/main.rs".into()),
+    })
+}
+
+fn listing(
+    paths: &[(&str, bool)],
+    truncated: bool,
+) -> t3_contracts::project::ProjectListEntriesResult {
+    serde_json::from_value(serde_json::json!({
+        "entries": paths
+            .iter()
+            .map(|(path, directory)| serde_json::json!({
+                "path": path,
+                "kind": if *directory { "directory" } else { "file" }
+            }))
+            .collect::<Vec<_>>(),
+        "truncated": truncated,
+    }))
+    .expect("a folder listing")
+}
+
+#[test]
+fn breadcrumb_menus_retry_a_failed_folder_and_say_when_entries_are_hidden() {
+    CRUMB_FOLDERS
+        .lock()
+        .unwrap()
+        .insert("src/lib".into(), Err("Unable to load folder.".into()));
+    let mut app = start_root(DESKTOP, Root::of::<CrumbMenuCase>());
+    app.wait_for("role:button[Browse lib]")
+        .expect("a contents menu after the folder crumb");
+    assert!(
+        !app.screen().matches("role:button[Browse main.rs]").unwrap(),
+        "the file crumb has none"
+    );
+    app.press("role:button[Browse lib]").expect("open the menu");
+    app.wait_for("text:Retry loading folder")
+        .expect("a failed first read");
+    CRUMB_FOLDERS.lock().unwrap().insert(
+        "src/lib".into(),
+        Ok(listing(
+            &[
+                ("src/lib/util.rs", false),
+                ("src/lib/main.rs", false),
+                ("src/lib/inner", true),
+            ],
+            true,
+        )),
+    );
+    CRUMB_FOLDERS
+        .lock()
+        .unwrap()
+        .insert("src/lib/inner".into(), Ok(listing(&[], false)));
+    app.press("role:menuitem[Retry loading folder]")
+        .expect("retry");
+    app.wait_for("text:Some workspace entries are not shown.")
+        .expect("a truncated index says so");
+    assert!(app.screen().shows("util.rs") && app.screen().shows("inner"));
+    app.press("role:menuitem[inner]")
+        .expect("browse a subfolder in place");
+    app.wait_for("text:This folder is empty.")
+        .expect("the subfolder");
+    app.wait_for("text:Back to lib").expect("and the way back");
+    app.press("role:menuitem[Back to lib]").expect("back");
+    app.wait_for("role:menuitem[util.rs]")
+        .expect("the folder again");
+    app.press("role:menuitem[util.rs]").expect("open a file");
+    app.wait_for("text:pub fn util() {}")
+        .expect("the file opens");
+}

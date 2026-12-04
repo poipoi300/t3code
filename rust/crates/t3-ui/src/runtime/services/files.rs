@@ -43,6 +43,20 @@ impl<P: Platform + Clone + 'static> FilesService for FilesBinding<P> {
     fn set_preference(&self, key: &'static str, value: serde_json::Value) {
         self.0.set_preference(key, value);
     }
+    fn folder_entries(
+        &self,
+        environment: &EnvironmentId,
+        cwd: &str,
+        directory: &str,
+    ) -> LocalBoxFuture<
+        'static,
+        Result<
+            t3_contracts::project::ProjectListEntriesResult,
+            t3_client::workspace::project_files::tree::Problem,
+        >,
+    > {
+        self.0.folder_entries(environment, cwd, directory)
+    }
 }
 
 struct TreeBinding(FileTree);
@@ -131,6 +145,14 @@ mod viewer {
             revision: Option<String>,
         ) -> LocalBoxFuture<'static, Result<Vec<u8>, AssetReadError>> {
             self.0.asset_bytes(environment, resource, limit, revision)
+        }
+        fn asset_ranges(
+            &self,
+            environment: &EnvironmentId,
+            resource: t3_contracts::assets::AssetResource,
+            revision: Option<String>,
+        ) -> t3_client::workspace::project_files::large_text::RangeFetch {
+            self.0.asset_ranges(environment, resource, revision)
         }
     }
 

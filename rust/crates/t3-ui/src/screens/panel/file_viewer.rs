@@ -15,6 +15,7 @@ use t3_client::{
     workspace::project_files::{
         FilesWorkspace,
         assets::{AssetReadError, AttachmentPreview, attachment_preview},
+        large_text::{self, LargeText, RangeFetch},
         preview::{self, AssetKind, CrumbKind, PathKinds, RenderedMode},
         read::FileReadView,
     },
@@ -70,6 +71,16 @@ pub trait FileViewerService {
         limit: usize,
         revision: Option<String>,
     ) -> LocalBoxFuture<'static, Result<Vec<u8>, AssetReadError>>;
+    /// Ranged reads of one minted URL (`ProjectFiles::asset_ranges`), for text past the 1 MB
+    /// read. A viewer without the route reads nothing.
+    fn asset_ranges(
+        &self,
+        _environment: &EnvironmentId,
+        _resource: AssetResource,
+        _revision: Option<String>,
+    ) -> RangeFetch {
+        large_text::unavailable_ranges()
+    }
 }
 
 pub(super) struct PreviewAsset {
@@ -110,7 +121,55 @@ pub fn files_panel_registration(host: PanelHost) -> PanelRegistration {
         ),
         _ => SharedString::from(t("Files")),
     }));
+    // The menu's popup is built outside this scope, so the viewer is found here.
+    let viewer = use_context::<FileViewerRuntime>().or_else(|| {
+        use_context::<crate::runtime::Rt>()
+            .and_then(|rt| rt.backend().client())
+            .map(|client| crate::runtime::services::files::file_viewer(&client))
+    });
+    registration.tab_menu = Some(Rc::new(move |context| {
+        file_tab_menu(context, viewer.clone()).into_element()
+    }));
     registration
+}
+
+/// RightPanelTabs' "Copy path" for a workspace file tab (not an attachment): the path relative
+/// to the workspace, with Windows separators when the workspace is a Windows path.
+fn file_tab_menu(context: SurfaceContext, viewer: Option<FileViewerRuntime>) -> impl IntoElement {
+    let relative = context
+        .surface
+        .get_untracked()
+        .and_then(|surface| match surface.content {
+            SurfaceContent::File {
+                relative_path,
+                attachment: None,
+                ..
+            } => Some(relative_path),
+            _ => None,
+        });
+    let cwd = viewer
+        .and_then(|viewer| viewer.0.workspace(&context.thread))
+        .map(|workspace| workspace.cwd)
+        .unwrap_or_default();
+    view().child(relative.map(|relative| {
+        let host = t3_client::view_logic::session::links::resolve_path_link_target(&relative, &cwd);
+        let path =
+            t3_client::preview::media_actions::format_file_path_for_clipboard(&relative, &host);
+        crate::ui::menu::menu_item(
+            t("Copy path"),
+            crate::ui::menu::ItemOptions::default(),
+            text(t("Copy path")),
+            move || {
+                set_clipboard(path.clone());
+                crate::ui::toast::toast_manager().add(crate::ui::toast::ToastOptions {
+                    variant: crate::ui::toast::Variant::Success,
+                    title: Text::from("Path copied"),
+                    description: Some(Text::content(path.clone())),
+                    ..Default::default()
+                });
+            },
+        )
+    }))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -480,7 +539,15 @@ fn file_surface(props: SurfaceProps) -> impl IntoElement {
                             &crumb_path,
                             &trail,
                             navigate,
-                            open,
+                            open.clone(),
+                            (!preview::is_host_path(&crumb_path)).then(|| CrumbMenus {
+                                files: files_for_toggle.clone(),
+                                environment: environment.clone(),
+                                cwd: workspace.cwd.clone(),
+                                project_name: workspace.project_name.clone(),
+                                current_file: crumb_path.clone(),
+                                open_file: open,
+                            }),
                         ),
                     ))
                     .child(rendered_mode.zip(rendered_pref).map(|(mode, (pref, key))| {
@@ -706,6 +773,26 @@ fn file_surface(props: SurfaceProps) -> impl IntoElement {
                 let Some(data) = data else {
                     return Some(untracked(|| file_surface_loading().into_element()));
                 };
+                // FilePreviewPanel: past the 1 MB read, text is read whole in ranges.
+                if data.truncated
+                    && !notebook
+                    && !kinds.document
+                    && !kinds.markdown
+                    && !kinds.mermaid
+                    && !kinds.html
+                {
+                    let resource = large_text_resource(&thread_id, &absolute);
+                    let preview = LargeTextPreview {
+                        viewer: viewer.clone(),
+                        environment: environment.clone(),
+                        resource,
+                        revision: mutation.get(),
+                        delimiter: kinds.delimiter.filter(|_| rendered_now),
+                        wrapped: computed(move || word_wrap.get()),
+                        reveal: reveal_line.map(|line| (line, reveal_request)),
+                    };
+                    return Some(untracked(|| workspace_large_text_preview(preview).into_element()));
+                }
                 if notebook && data.truncated {
                     let resource = preview::workspace_asset_resource(AssetKind::WorkspaceFile, &thread_id, false, &cwd, &absolute);
                     let asset = asset(resource, mutation.get());
@@ -850,6 +937,7 @@ fn file_breadcrumbs(
     trail: &str,
     navigate: Rc<dyn Fn(String)>,
     open_file: Rc<dyn Fn(String)>,
+    menus: Option<CrumbMenus>,
 ) -> impl IntoElement {
     let current = preview::breadcrumb_path_of(relative_path);
     let crumbs = preview::file_breadcrumbs(project_name, trail);
@@ -885,13 +973,240 @@ fn file_breadcrumbs(
                     .child(text(crumb.label.clone()).app_class(tw("truncate"))),
             )
             .child((index < last).then(|| {
-                icon_with_class(
-                    Icon::ChevronRight,
-                    "size-3 shrink-0 text-muted-foreground/60",
-                )
+                match &menus {
+                    Some(menus) => {
+                        folder_contents_menu(menus.clone(), crumb.label.clone(), crumb.path.clone())
+                            .into_element()
+                    }
+                    // Host paths outside the workspace have no contents menus.
+                    None => icon_with_class(
+                        Icon::ChevronRight,
+                        "mx-1 size-3.5 shrink-0 text-muted-foreground/60",
+                    )
+                    .into_element(),
+                }
             }))
             .into_element()
     }))
+}
+
+/// What a crumb's contents menu reads and opens.
+#[derive(Clone)]
+struct CrumbMenus {
+    files: FilesRuntime,
+    environment: EnvironmentId,
+    cwd: String,
+    project_name: String,
+    current_file: String,
+    open_file: Rc<dyn Fn(String)>,
+}
+
+/// FileBreadcrumbs.tsx `FolderContentsMenu`: the chevron after a crumb lists that folder,
+/// browses its subfolders in place and opens a file. Each open reads the crumb's folder anew.
+fn folder_contents_menu(menus: CrumbMenus, label: String, root: String) -> impl IntoElement {
+    use crate::ui::menu::{self, ItemOptions, MenuOptions};
+    use t3_client::workspace::project_files::breadcrumb_menu::{
+        FolderEntries, FolderMenuRow, folder_menu_rows,
+    };
+    let owner = crate::runtime::tasks::TaskOwner::here();
+    let open = signal(false);
+    let directory = signal(root.clone());
+    let entries = signal_with(FolderEntries::default(), SignalEquals::Never);
+    let generation = Rc::new(std::cell::Cell::new(0_u64));
+    // `refresh` keeps what the folder showed (TS: the query's previous data stays while it reruns).
+    let load: Rc<dyn Fn(String, bool)> = {
+        let menus = menus.clone();
+        Rc::new(move |folder: String, refresh: bool| {
+            let id = generation.get() + 1;
+            generation.set(id);
+            entries.update(|state| {
+                if !refresh {
+                    *state = FolderEntries::default();
+                }
+                state.pending = true;
+            });
+            let read = menus
+                .files
+                .0
+                .folder_entries(&menus.environment, &menus.cwd, &folder);
+            let generation = generation.clone();
+            owner.spawn(async move {
+                let result = read.await;
+                if generation.get() != id {
+                    return;
+                }
+                entries.update(|state| {
+                    state.pending = false;
+                    match result {
+                        Ok(data) => {
+                            state.data = Some(data);
+                            state.error = None;
+                        }
+                        Err(problem) => state.error = Some(problem),
+                    }
+                });
+            });
+        })
+    };
+    {
+        let load = load.clone();
+        let root = root.clone();
+        effect(move || {
+            if open.get() {
+                untracked(|| {
+                    directory.set(root.clone());
+                    load(root.clone(), false);
+                });
+            }
+        });
+    }
+    let browse = {
+        let load = load.clone();
+        Rc::new(move |folder: String| {
+            directory.set(folder.clone());
+            load(folder, false);
+        })
+    };
+    let popup = menu::menu_popup_with(move || {
+        let menus = menus.clone();
+        let root = root.clone();
+        let load = load.clone();
+        let browse = browse.clone();
+        view().child(dynamic(move || {
+            let folder = directory.get();
+            let rows = entries.with(|state| folder_menu_rows(state, &folder, &root, &menus.project_name));
+            let menus = menus.clone();
+            let load = load.clone();
+            let browse = browse.clone();
+            Some(untracked(move || {
+                let stay = ItemOptions {
+                    close_on_select: false,
+                    ..ItemOptions::default()
+                };
+                let disabled = ItemOptions {
+                    disabled: true.into(),
+                    ..ItemOptions::default()
+                };
+                let row = |icon: Icon, label: String, trailing: Option<Icon>| {
+                    view()
+                        .app_class(tw("flex min-w-0 flex-1 items-center gap-2"))
+                        .child(icon_with_class(icon, "size-3.5 shrink-0"))
+                        .child(text(label).app_class(tw("min-w-0 flex-1 truncate")))
+                        .child(trailing.map(|icon| icon_with_class(icon, "size-3.5 shrink-0")))
+                };
+                view().children(rows.into_iter().map(move |item| {
+                    let retry = {
+                        let load = load.clone();
+                        let folder = folder.clone();
+                        move || load(folder.clone(), true)
+                    };
+                    match item {
+                        FolderMenuRow::Back { parent, label } => {
+                            let browse = browse.clone();
+                            let caption = tr("Back to {label}", &[("label", Value::Text(label))]);
+                            view()
+                                .child(menu::menu_item(
+                                    caption.clone(),
+                                    stay,
+                                    row(Icon::ArrowLeft, caption, None),
+                                    move || browse(parent.clone()),
+                                ))
+                                .child(menu::menu_separator())
+                                .into_element()
+                        }
+                        FolderMenuRow::Loading => menu::menu_item(
+                            t("Loading folder…"),
+                            disabled,
+                            row(Icon::LoaderCircle, t("Loading folder…"), None),
+                            || {},
+                        )
+                        .into_element(),
+                        FolderMenuRow::Retry => menu::menu_item(
+                            t("Retry loading folder"),
+                            stay,
+                            row(Icon::RefreshCw, t("Retry loading folder"), None),
+                            retry,
+                        )
+                        .into_element(),
+                        FolderMenuRow::Unavailable => menu::menu_item(
+                            t("This folder is no longer available."),
+                            disabled,
+                            text(t("This folder is no longer available.")),
+                            || {},
+                        )
+                        .into_element(),
+                        FolderMenuRow::Empty { partial } => {
+                            let message = if partial {
+                                t("No entries from this folder are available in the partial workspace index.")
+                            } else {
+                                t("This folder is empty.")
+                            };
+                            menu::menu_item(message.clone(), disabled, text(message), || {}).into_element()
+                        }
+                        FolderMenuRow::Entry(child) if child.directory => {
+                            let browse = browse.clone();
+                            let path = child.path.clone();
+                            menu::menu_item(
+                                child.label.clone(),
+                                stay,
+                                row(Icon::Folder, child.label, Some(Icon::ChevronRight)),
+                                move || browse(path.clone()),
+                            )
+                            .into_element()
+                        }
+                        FolderMenuRow::Entry(child) => {
+                            let open_file = menus.open_file.clone();
+                            let path = child.path.clone();
+                            let current = child.path == menus.current_file;
+                            view()
+                                .app_class(tw(if current { "font-medium" } else { "" }))
+                                .child(menu::menu_item(
+                                    child.label.clone(),
+                                    ItemOptions::default(),
+                                    row(Icon::File, child.label, current.then_some(Icon::Check)),
+                                    move || open_file(path.clone()),
+                                ))
+                                .into_element()
+                        }
+                        FolderMenuRow::RefreshFailed => view()
+                            .child(menu::menu_separator())
+                            .child(menu::menu_item(
+                                t("Refresh failed. Retry"),
+                                stay,
+                                row(Icon::RefreshCw, t("Refresh failed. Retry"), None),
+                                retry,
+                            ))
+                            .into_element(),
+                        FolderMenuRow::Truncated => view()
+                            .child(menu::menu_separator())
+                            .child(menu::menu_item(
+                                t("Some workspace entries are not shown."),
+                                disabled,
+                                text(t("Some workspace entries are not shown.")),
+                                || {},
+                            ))
+                            .into_element(),
+                    }
+                }))
+            }))
+        }))
+    });
+    menu::menu(
+        menu::menu_trigger(
+            tr("Browse {label}", &[("label", Value::Text(label))]),
+            || false,
+            view()
+                .app_class(tw("relative mx-0.5 flex h-5 w-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground/60 hover:bg-accent hover:text-foreground"))
+                .child(icon_with_class(Icon::ChevronRight, "size-3.5")),
+        ),
+        MenuOptions {
+            open: Some(open),
+            side: Placement::Bottom,
+            align: Align::Start,
+            ..MenuOptions::default()
+        },
+        popup,
+    )
 }
 
 /// Lines per code chunk, as TL-BLOCKS-1 splits fences.
@@ -959,6 +1274,489 @@ pub(super) fn read_only_source_preview(
     });
     rows.element_ref(&list)
         .app_class(tw("min-h-0 flex-1 bg-(--code-background)"))
+}
+
+/// WorkspaceLargeTextPreview's resource: the file as a download, so the route never renders it.
+fn large_text_resource(thread: &t3_client::types::ThreadId, absolute: &str) -> AssetResource {
+    AssetResource::MediaFile {
+        thread_id: thread.clone(),
+        path: TrimmedNonEmptyString(absolute.to_owned()),
+        disposition: Some(t3_contracts::assets::DownloadDisposition::Attachment),
+        host_only: None,
+    }
+}
+
+struct LargeTextPreview {
+    viewer: FileViewerRuntime,
+    environment: EnvironmentId,
+    resource: AssetResource,
+    revision: Option<String>,
+    delimiter: Option<char>,
+    wrapped: Memo<bool>,
+    reveal: Option<(i64, u64)>,
+}
+
+/// FilePreviewPanel's `showError`: a failed read of the whole file.
+fn report_read_failure(message: String) {
+    crate::ui::toast::toast_manager().add(crate::ui::toast::ToastOptions {
+        variant: crate::ui::toast::Variant::Error,
+        title: Text::from("Could not read file"),
+        description: Some(Text::content(message)),
+        ..Default::default()
+    });
+}
+
+/// Port of FilePreviewPanel.tsx `WorkspaceLargeTextPreview`: "Full file" with Copy contents
+/// over LargeTextViewer. Try again mints a new URL and reads the file anew.
+fn workspace_large_text_preview(preview: LargeTextPreview) -> impl IntoElement {
+    let LargeTextPreview {
+        viewer,
+        environment,
+        resource,
+        revision,
+        delimiter,
+        wrapped,
+        reveal,
+    } = preview;
+    let owner = crate::runtime::tasks::TaskOwner::here();
+    let attempt = signal(0_u64);
+    let current: Rc<std::cell::RefCell<Option<LargeText>>> = Rc::default();
+    let copied = signal(false);
+    let copy: Rc<dyn Fn()> = {
+        let current = current.clone();
+        Rc::new(move || {
+            let Some(text) = current.borrow().clone() else {
+                report_read_failure(t(large_text::messages::UNAVAILABLE));
+                return;
+            };
+            let copy = text.copy();
+            owner.spawn(async move {
+                match copy.await {
+                    Ok(contents) => {
+                        set_clipboard(contents);
+                        copied.try_set(true);
+                    }
+                    Err(message) => report_read_failure(t(&message)),
+                }
+            });
+        })
+    };
+    let copy_button = |pressed: bool| {
+        let copy = copy.clone();
+        view()
+            .app_class(move || {
+                Some(tw(if copied.get() == pressed {
+                    "inline-flex shrink-0"
+                } else {
+                    "hidden"
+                }))
+            })
+            .child(file_surface_button(
+                if pressed {
+                    t("Copied")
+                } else {
+                    t("Copy contents")
+                },
+                if pressed { Icon::Check } else { Icon::Copy },
+                || false,
+                move || copy(),
+            ))
+    };
+    view()
+        .app_class(tw("flex min-h-0 flex-1 flex-col"))
+        .child(
+            view()
+                .app_class(tw(FILE_SURFACE_SUBHEADER_CLASS))
+                .child(
+                    text(t("Full file"))
+                        .app_class(tw("min-w-0 flex-1 text-xs text-muted-foreground")),
+                )
+                .child(copy_button(false))
+                .child(copy_button(true)),
+        )
+        .child(dynamic(move || {
+            attempt.get();
+            let large = LargeText::new(delimiter);
+            *current.borrow_mut() = Some(large.clone());
+            let fetch = viewer
+                .0
+                .asset_ranges(&environment, resource.clone(), revision.clone());
+            let retry: Rc<dyn Fn()> = Rc::new(move || attempt.update(|n| *n += 1));
+            Some(untracked(|| {
+                large_text_viewer(large, fetch, delimiter, wrapped, reveal, retry).into_element()
+            }))
+        }))
+}
+
+/// Pages kept at once (LargeTextViewer keeps 12, the first always among them).
+const KEPT_PAGES: usize = 12;
+
+struct Page {
+    /// Rows indexed when the page was read; a page read mid-load is read again as rows arrive.
+    indexed: usize,
+    rows: Rc<Vec<Vec<String>>>,
+}
+
+#[derive(Default)]
+struct Pages {
+    read: std::collections::BTreeMap<usize, Page>,
+    order: Vec<usize>,
+    pending: std::collections::BTreeSet<usize>,
+}
+
+impl Pages {
+    fn current(&self, page: usize, indexed: usize) -> bool {
+        let wanted = indexed.min((page + 1) * large_text::PREVIEW_PAGE_ROWS);
+        self.read
+            .get(&page)
+            .is_some_and(|read| read.indexed.min(wanted) >= wanted)
+    }
+
+    fn keep(&mut self, page: usize, read: Page) {
+        self.read.insert(page, read);
+        self.order.retain(|kept| *kept != page);
+        self.order.push(page);
+        while self.read.len() > KEPT_PAGES {
+            let Some(at) = self.order.iter().position(|kept| *kept != 0) else {
+                break;
+            };
+            let evicted = self.order.remove(at);
+            self.read.remove(&evicted);
+        }
+    }
+
+    fn row(&self, index: usize) -> Option<Vec<String>> {
+        let page = self.read.get(&(index / large_text::PREVIEW_PAGE_ROWS))?;
+        page.rows
+            .get(index % large_text::PREVIEW_PAGE_ROWS)
+            .cloned()
+    }
+}
+
+fn count_label(count: usize, one: &str, many: &str) -> String {
+    let formatted = crate::i18n::formats().decimal(count as f64);
+    tr(
+        if count == 1 { one } else { many },
+        &[("count", Value::Text(formatted))],
+    )
+}
+
+/// FileSurfaceFailure with its Try again.
+fn file_surface_failure(message: String, retry: Rc<dyn Fn()>) -> impl IntoElement {
+    view()
+        .app_class(tw("flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-6 text-center text-xs leading-relaxed"))
+        .child(text(message).app_class(tw("text-destructive")))
+        .child(button(
+            ButtonContent::Label(t("Try again")),
+            ButtonVariant::Outline,
+            ButtonSize::Xs,
+            || false,
+            move || retry(),
+        ))
+}
+
+fn file_surface_notice(message: String) -> impl IntoElement {
+    view()
+        .app_class(tw("shrink-0 border-b border-warning/20 bg-warning-surface px-3 py-1.5 text-2xs text-warning-foreground"))
+        .child(text(message))
+}
+
+/// Port of LargeTextViewer.tsx: the row count and size, "Loading the rest of the file…" while
+/// ranges arrive, and the rows a page at a time. Pages are read in a task, as the worker answers
+/// `page` messages, and at most [`KEPT_PAGES`] are kept.
+fn large_text_viewer(
+    large: LargeText,
+    fetch: RangeFetch,
+    delimiter: Option<char>,
+    wrapped: Memo<bool>,
+    reveal: Option<(i64, u64)>,
+    retry: Rc<dyn Fn()>,
+) -> impl IntoElement {
+    let owner = crate::runtime::tasks::TaskOwner::here();
+    let state = signal(large.view());
+    {
+        let mut changes = large.changes();
+        let large = large.clone();
+        watch(async move {
+            while changes.next().await.is_some() {
+                if !state.try_set(large.view()) {
+                    return;
+                }
+            }
+        });
+    }
+    // The worker's `open`, ended with the viewer.
+    watch(large.load(fetch));
+    let page_error = signal(None::<String>);
+    let pages: Rc<std::cell::RefCell<Pages>> = Rc::default();
+    let pages_read = signal(0_u64);
+    let request: Rc<dyn Fn(usize)> = {
+        let pages = pages.clone();
+        let large = large.clone();
+        Rc::new(move |page: usize| {
+            let indexed = state.with_untracked(|s| s.meta.map_or(0, |m| m.count));
+            {
+                let mut kept = pages.borrow_mut();
+                if kept.current(page, indexed) || !kept.pending.insert(page) {
+                    return;
+                }
+            }
+            let pages = pages.clone();
+            let large = large.clone();
+            owner.spawn(async move {
+                let result = large.page(page);
+                pages.borrow_mut().pending.remove(&page);
+                match result {
+                    None => {}
+                    Some(Ok(rows)) => {
+                        pages.borrow_mut().keep(
+                            page,
+                            Page {
+                                indexed,
+                                rows: Rc::new(rows),
+                            },
+                        );
+                        pages_read.update(|n| *n += 1);
+                    }
+                    Some(Err(message)) => {
+                        page_error.try_set(Some(message));
+                    }
+                }
+            });
+        })
+    };
+    let meta = computed(move || state.with(|s| s.meta));
+    // Page 0 is drawn first and holds a table's header.
+    {
+        let request = request.clone();
+        effect(move || {
+            if meta.get().is_some_and(|m| m.count > 0) {
+                untracked(|| request(0));
+            }
+        });
+    }
+    let error = computed(move || page_error.get().or_else(|| state.with(|s| s.error.clone())));
+    let first_page = {
+        let pages = pages.clone();
+        computed(move || {
+            pages_read.get();
+            pages.borrow().read.contains_key(&0)
+        })
+    };
+    let has_rows = computed(move || meta.get().map(|m| m.count > 0));
+    let ready = computed(move || match has_rows.get() {
+        None => false,
+        Some(rows) => !rows || first_page.get(),
+    });
+    view()
+        .app_class(tw("relative flex min-h-0 flex-1 flex-col"))
+        .child(dynamic(move || {
+            if let Some(message) = error.get() {
+                let retry = retry.clone();
+                return Some(untracked(|| {
+                    file_surface_failure(t(&message), retry).into_element()
+                }));
+            }
+            if !ready.get() {
+                return Some(untracked(|| file_surface_loading().into_element()));
+            }
+            let has_rows = has_rows.get()?;
+            let pages = pages.clone();
+            let request = request.clone();
+            Some(untracked(move || {
+                let status = text(move || {
+                    let Some(meta) = meta.get() else {
+                        return String::new();
+                    };
+                    let counts = if delimiter.is_some() {
+                        format!(
+                            "{} · {}",
+                            count_label(meta.count.saturating_sub(1), "{count} row", "{count} rows"),
+                            count_label(if meta.count > 0 { meta.columns } else { 0 }, "{count} column", "{count} columns")
+                        )
+                    } else {
+                        count_label(meta.count, "{count} line", "{count} lines")
+                    };
+                    let size = if !meta.complete {
+                        t("Indexing…")
+                    } else if meta.size_bytes == 0 {
+                        t("0 bytes")
+                    } else {
+                        t3_client::services::assets::format_attachment_size(meta.size_bytes)
+                    };
+                    format!("{counts} · {size}")
+                })
+                .app_class(tw("flex min-h-10 shrink-0 flex-wrap items-center gap-x-1 border-b border-border/60 px-3 py-2 text-xs text-muted-foreground tabular-nums"));
+                view()
+                    .app_class(tw("relative flex min-h-0 flex-1 flex-col"))
+                    .child(status)
+                    .child(when(
+                        move || meta.get().is_some_and(|m| m.columns >= large_text::LARGE_TEXT_MAX_COLUMNS),
+                        || file_surface_notice(t("Showing the first 1,024 columns. Source and Save retain every column.")),
+                    ))
+                    .child((has_rows && delimiter.is_some()).then(|| large_text_header(meta, pages.clone(), pages_read)))
+                    .child(if has_rows {
+                        let list = element_ref();
+                        // LargeTextViewer reveals once indexing is complete.
+                        let reveal_at = move |meta: large_text::Meta| {
+                            let line = reveal.map_or(1, |(line, _)| line.max(1) as usize);
+                            let row = (line - 1).min(meta.count - 1);
+                            (if delimiter.is_some() { row.saturating_sub(1) } else { row }) as u32
+                        };
+                        let complete = meta
+                            .get_untracked()
+                            .filter(|m| m.complete && m.count > 0);
+                        let mut rows =
+                            large_text_rows(meta, pages, pages_read, request, delimiter, wrapped);
+                        match (reveal, complete) {
+                            (Some(_), Some(complete)) => {
+                                rows = rows.initial_scroll_index(reveal_at(complete) as usize);
+                            }
+                            (Some(_), None) => {
+                                let shown = Rc::new(std::cell::Cell::new(false));
+                                effect(move || {
+                                    let Some(meta) = meta.get().filter(|m| m.complete && m.count > 0) else {
+                                        return;
+                                    };
+                                    pages_read.get();
+                                    if shown.get() || list.node().is_none() {
+                                        return;
+                                    }
+                                    shown.set(true);
+                                    list.scroll_to_index(reveal_at(meta), Percentage(0.5), px(0.0), false);
+                                });
+                            }
+                            (None, _) => {}
+                        }
+                        rows.element_ref(&list)
+                            .test_id("large-text-rows")
+                            .app_class(tw("min-h-0 flex-1 bg-(--code-background) text-xs"))
+                            .into_element()
+                    } else {
+                        view()
+                            .app_class(tw("flex flex-1 items-center justify-center p-6 text-xs text-muted-foreground"))
+                            .child(text(t("This file is empty.")))
+                            .into_element()
+                    })
+                    .child(when(
+                        move || meta.get().is_some_and(|m| !m.complete),
+                        || {
+                            view()
+                                .app_class(tw("pointer-events-none absolute inset-x-0 bottom-0 z-20"))
+                                .child(file_surface_notice(t("Loading the rest of the file…")))
+                        },
+                    ))
+                    .into_element()
+            }))
+        }))
+}
+
+/// VirtualTablePreview's sticky header: the table's first record.
+fn large_text_header(
+    meta: Memo<Option<large_text::Meta>>,
+    pages: Rc<std::cell::RefCell<Pages>>,
+    pages_read: Signal<u64>,
+) -> impl IntoElement {
+    let header = computed(move || {
+        pages_read.get();
+        pages.borrow().row(0).unwrap_or_default()
+    });
+    view()
+        .app_class(tw("relative z-10 flex min-h-[29px] shrink-0 border-b border-border bg-muted/60 text-xs font-medium"))
+        .child(view().app_class(tw("w-14 shrink-0 border-r border-border bg-background")))
+        .child(dynamic(move || {
+            let header = header.get();
+            let columns = meta.get().map_or(0, |m| m.columns);
+            Some(untracked(|| {
+                view()
+                    .app_class(tw("flex min-w-0"))
+                    .children((0..columns).map(|column| {
+                        text(header.get(column).cloned().unwrap_or_default())
+                            .w(px(160.0))
+                            .app_class(tw("shrink-0 truncate border-r border-border/40 px-3 py-1.5"))
+                            .into_element()
+                    }))
+                    .into_element()
+            }))
+        }))
+}
+
+/// VirtualTablePreview's rows: numbered source lines, or a table under its first record. All
+/// columns are drawn; VirtualTablePreview's column virtualisation is not ported yet.
+fn large_text_rows(
+    meta: Memo<Option<large_text::Meta>>,
+    pages: Rc<std::cell::RefCell<Pages>>,
+    pages_read: Signal<u64>,
+    request: Rc<dyn Fn(usize)>,
+    delimiter: Option<char>,
+    wrapped: Memo<bool>,
+) -> VirtualList {
+    let table = delimiter.is_some();
+    let count = computed(move || {
+        let count = meta.get().map_or(0, |m| m.count);
+        if table {
+            count.saturating_sub(1)
+        } else {
+            count
+        }
+    });
+    let columns = computed(move || meta.get().map_or(1, |m| m.columns.max(1)));
+    virtual_list(count, move |at| {
+        let index = at.index() + usize::from(table);
+        let page = index / large_text::PREVIEW_PAGE_ROWS;
+        {
+            let request = request.clone();
+            effect(move || {
+                let _ = (meta.get(), pages_read.get());
+                untracked(|| request(page));
+            });
+        }
+        let row = {
+            let pages = pages.clone();
+            computed(move || {
+                pages_read.get();
+                pages.borrow().row(index)
+            })
+        };
+        let number = text(crate::i18n::formats().decimal(index as f64 + f64::from(u8::from(!table))))
+            .app_class(tw("w-14 shrink-0 select-none border-r border-border bg-background px-2 py-0.5 text-right text-muted-foreground tabular-nums"));
+        let cells = dynamic(move || {
+            let cells = row.get().unwrap_or_default();
+            Some(untracked(|| {
+                if table {
+                    view()
+                        .app_class(tw("flex min-w-0"))
+                        .children((0..columns.get_untracked()).map(|column| {
+                            text(cells.get(column).cloned().unwrap_or_default())
+                                .w(px(160.0))
+                                .app_class(tw(
+                                    "shrink-0 truncate border-r border-border/40 px-3 py-0.5",
+                                ))
+                                .into_element()
+                        }))
+                        .into_element()
+                } else {
+                    let line = cells.into_iter().next().unwrap_or_default();
+                    text(line)
+                        .select_text()
+                        // NSH preserves spaces by default; only its normal/nowrap classes
+                        // control wrapping, as in the highlighted code lines.
+                        .app_class(move || {
+                            Some(tw(if wrapped.get() {
+                                "min-w-0 flex-1 whitespace-normal px-3 py-0.5 font-mono"
+                            } else {
+                                "min-w-0 flex-1 overflow-hidden whitespace-nowrap px-3 py-0.5 font-mono"
+                            }))
+                        })
+                        .into_element()
+                }
+            }))
+        });
+        view()
+            .app_class(tw("flex min-h-6 border-b border-border/30"))
+            .child(number)
+            .child(cells)
+    })
 }
 
 /// Port of WorkspaceImagePreview and PreviewImageContent: the signed workspace URL, re-minted
@@ -1161,6 +1959,151 @@ mod tests {
             1,
             "an empty file still shows one row"
         );
+    }
+}
+
+#[cfg(test)]
+mod large_text_page_tests {
+    use super::*;
+
+    /// A page of `rows` read while `indexed` rows of the file were indexed.
+    fn page(rows: usize, indexed: usize) -> Page {
+        Page {
+            indexed,
+            rows: Rc::new(vec![vec![String::new()]; rows]),
+        }
+    }
+
+    #[test]
+    fn at_most_twelve_pages_are_kept_and_the_first_stays() {
+        let mut pages = Pages::default();
+        for at in 0..40 {
+            pages.keep(
+                at,
+                page(
+                    large_text::PREVIEW_PAGE_ROWS,
+                    40 * large_text::PREVIEW_PAGE_ROWS,
+                ),
+            );
+        }
+        assert_eq!(pages.read.len(), KEPT_PAGES);
+        assert!(pages.read.contains_key(&0), "the header page stays");
+        assert!(pages.read.contains_key(&39) && !pages.read.contains_key(&1));
+    }
+
+    #[test]
+    fn a_page_read_mid_load_is_read_again_once_more_rows_are_indexed() {
+        let mut pages = Pages::default();
+        pages.keep(0, page(10, 10));
+        assert!(pages.current(0, 10));
+        assert!(!pages.current(0, 40), "rows 10 to 31 arrived since");
+        pages.keep(1, page(32, 64));
+        assert!(pages.current(1, 5_000), "a whole page needs no second read");
+    }
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::*;
+    use nsh_engine::{EngineConfig, Root};
+
+    struct Workspace;
+    impl FileViewerService for Workspace {
+        fn workspace(&self, _: &ThreadKey) -> Option<FilesWorkspace> {
+            Some(FilesWorkspace {
+                cwd: "/repo".into(),
+                project_name: "Proj".into(),
+            })
+        }
+        fn workspace_mutation(&self, _: &ThreadKey) -> Option<String> {
+            None
+        }
+        fn can_write(&self, _: &EnvironmentId) -> bool {
+            false
+        }
+        fn read(&self, _: &EnvironmentId, _: &str, _: &str) -> Rc<dyn FileReadHandle> {
+            Rc::new(MissingWorkspaceFile)
+        }
+        fn asset_bytes(
+            &self,
+            _: &EnvironmentId,
+            _: AssetResource,
+            _: usize,
+            _: Option<String>,
+        ) -> LocalBoxFuture<'static, Result<Vec<u8>, AssetReadError>> {
+            futures::future::ready(Err(AssetReadError::Unavailable)).boxed_local()
+        }
+    }
+
+    /// Files the connection may not read: the surface draws its access notice and no tree.
+    struct NoAccess;
+    impl super::super::files_tree::FilesService for NoAccess {
+        fn tree(
+            &self,
+            _: &EnvironmentId,
+            _: &str,
+            _: bool,
+        ) -> Rc<dyn super::super::files_tree::FileTreeHandle> {
+            unreachable!("a surface without file access builds no tree")
+        }
+        fn read_access(&self, _: &EnvironmentId) -> t3_client::services::filesystem::ReadAccess {
+            t3_client::services::filesystem::ReadAccess {
+                allowed: false,
+                pending: false,
+                error: None,
+            }
+        }
+        fn access_changes(&self, _: &EnvironmentId) -> LocalBoxStream<'static, ()> {
+            futures::stream::pending().boxed_local()
+        }
+        fn preference(
+            &self,
+            _: &'static str,
+        ) -> LocalBoxFuture<'static, Option<serde_json::Value>> {
+            futures::future::ready(None).boxed_local()
+        }
+        fn set_preference(&self, _: &'static str, _: serde_json::Value) {}
+    }
+
+    #[component]
+    fn FileTabs() -> impl IntoElement {
+        provide_context(FileViewerRuntime(Rc::new(Workspace)));
+        provide_context(FilesRuntime(Rc::new(NoAccess)));
+        let host = PanelHost::new(super::super::PanelStore::default(), |_| {});
+        let thread = ThreadKey {
+            environment: EnvironmentId("env".into()),
+            thread: t3_client::types::ThreadId("thread".into()),
+        };
+        host.apply(
+            &thread,
+            Action::OpenFile {
+                path: "src/lib/main.rs".into(),
+                line: None,
+            },
+        );
+        let registry = super::super::PanelRegistry::new(vec![files_panel_registration(host)]);
+        super::super::right_panel_tabs(host, thread, registry, view())
+    }
+
+    #[test]
+    fn a_file_tab_is_named_by_its_file_and_copies_its_workspace_path() {
+        let mut ui_sets = crate::registries();
+        let mut fixtures = Registry::new();
+        fixtures.register::<FileTabs>();
+        ui_sets.push(fixtures);
+        let mut app = nsh_testing::Headless::start(EngineConfig {
+            ui_sets,
+            viewport: size(px(900.0), px(600.0)),
+            ..EngineConfig::new(Root::of::<FileTabs>())
+        })
+        .unwrap();
+        app.first_render().unwrap();
+        assert!(app.screen().shows("main.rs"), "the tab shows the file name");
+        assert!(!app.screen().shows("src/lib/main.rs"));
+        app.long_press("text:main.rs").unwrap();
+        app.wait_for("role:menuitem[Copy path]").unwrap();
+        app.press("role:menuitem[Copy path]").unwrap();
+        assert_eq!(app.screen().clipboard(), Some("src/lib/main.rs"));
     }
 }
 

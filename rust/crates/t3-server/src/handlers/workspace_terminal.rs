@@ -544,10 +544,8 @@ mod http_transport {
                 let (mut offset, mut length) = (0, size);
                 if method == Method::GET
                     && !request_headers.contains_key("if-range")
-                    && let Some(range) = request_headers
-                        .get("range")
-                        .and_then(|value| value.to_str().ok())
-                        .and_then(|value| byte_range(value, size))
+                    && let Some(range) = single_header(request_headers, "range")
+                        .and_then(|value| byte_range(value.as_bytes(), size))
                 {
                     match range {
                         ByteRange::Unsatisfiable => {
@@ -667,36 +665,61 @@ mod http_transport {
         }
         value
     }
+    /// Node joins a repeated request header with ", " (`IncomingMessage` for any header outside
+    /// its fixed list), and no joined `Range` matches `assetByteRange`: two lines mean none.
+    fn single_header<'a>(headers: &'a HeaderMap, name: &'static str) -> Option<&'a HeaderValue> {
+        let mut values = headers.get_all(name).iter();
+        let value = values.next()?;
+        values.next().is_none().then_some(value)
+    }
+    #[derive(Debug, PartialEq)]
     enum ByteRange {
         Unsatisfiable,
         Range { start: u64, end: u64 },
     }
-    fn byte_range(header: &str, size: u64) -> Option<ByteRange> {
-        let (unit, range) = header.trim().split_once('=')?;
-        if !unit.eq_ignore_ascii_case("bytes") {
+    /// Number.MAX_SAFE_INTEGER: `assetByteRange` refuses a start or end past it.
+    const MAX_SAFE_INTEGER: u128 = 9_007_199_254_740_991;
+    /// Port of `assetByteRange` (apps/server/src/http.ts): `/^bytes=(\d*)-(\d*)$/i` on the
+    /// trimmed header. `None` serves the whole file, as TypeScript does for a header it cannot
+    /// read. The header's bytes are latin1 to Node, so `String#trim` also drops U+00A0.
+    fn byte_range(header: &[u8], size: u64) -> Option<ByteRange> {
+        let js_space =
+            |byte: &u8| matches!(byte, b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | b' ' | 0xa0);
+        let start = header.iter().position(|byte| !js_space(byte))?;
+        let end = header.iter().rposition(|byte| !js_space(byte))? + 1;
+        let header = &header[start..end];
+        let (unit, range) = header.split_at_checked(6)?;
+        if !unit.eq_ignore_ascii_case(b"bytes=") {
             return None;
         }
-        let (first, last) = range.split_once('-')?;
-        if first.is_empty() && last.is_empty()
-            || !first
-                .bytes()
-                .chain(last.bytes())
-                .all(|ch| ch.is_ascii_digit())
+        let dash = range.iter().position(|&byte| byte == b'-')?;
+        let (first, last) = (&range[..dash], &range[dash + 1..]);
+        if first.is_empty() && last.is_empty() || !first.iter().chain(last).all(u8::is_ascii_digit)
         {
             return None;
         }
+        // Compare as BigInt does: the digits without leading zeros, by length, then by value.
+        let significant = |digits: &[u8]| {
+            let zeros = digits.iter().take_while(|&&digit| digit == b'0').count();
+            digits[zeros..].to_vec()
+        };
         if !first.is_empty() && !last.is_empty() {
-            let (first, last) = (first.trim_start_matches('0'), last.trim_start_matches('0'));
-            if (last.len(), last) < (first.len(), first) {
+            let (first, last) = (significant(first), significant(last));
+            if (last.len(), &last) < (first.len(), &first) {
                 return None;
             }
         }
-        let number = |value: &str| value.parse::<u128>().unwrap_or(u128::MAX);
+        // Every value past u128 is past any file size; saturating keeps it there.
+        let number = |digits: &[u8]| {
+            digits
+                .iter()
+                .try_fold(0_u128, |total, &digit| {
+                    total.checked_mul(10)?.checked_add(u128::from(digit - b'0'))
+                })
+                .unwrap_or(u128::MAX)
+        };
         let first = (!first.is_empty()).then(|| number(first));
         let last = (!last.is_empty()).then(|| number(last));
-        if first.zip(last).is_some_and(|(first, last)| last < first) {
-            return None;
-        }
         let size = u128::from(size);
         if size == 0
             || first.is_some_and(|first| first >= size)
@@ -704,20 +727,25 @@ mod http_transport {
         {
             return Some(ByteRange::Unsatisfiable);
         }
-        let start = first.unwrap_or_else(|| size.saturating_sub(last.unwrap_or(0)));
-        let end = if first.is_none() {
-            size - 1
-        } else {
-            last.unwrap_or(size - 1).min(size - 1)
+        let start = match (first, last) {
+            (Some(first), _) => first,
+            (None, Some(suffix)) => size.saturating_sub(suffix),
+            (None, None) => return None,
         };
-        if start > 9_007_199_254_740_991 || end > 9_007_199_254_740_991 {
+        let end = match (first, last) {
+            (Some(_), Some(last)) => last.min(size - 1),
+            _ => size - 1,
+        };
+        if start > MAX_SAFE_INTEGER || end > MAX_SAFE_INTEGER {
             return Some(ByteRange::Unsatisfiable);
         }
         Some(ByteRange::Range {
-            start: start as u64,
-            end: end as u64,
+            start: u64::try_from(start).ok()?,
+            end: u64::try_from(end).ok()?,
         })
     }
+    #[cfg(test)]
+    mod range_tests;
 }
 #[cfg(feature = "workspace")]
 pub use http_transport::{asset_response, download_disposition, routes as http_routes};
