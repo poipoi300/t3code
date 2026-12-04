@@ -279,7 +279,20 @@ impl From<RpcCallError> for ThreadPrWriteError {
             | RpcCallError::Interrupted
             | RpcCallError::InvalidResponse
             | RpcCallError::Overflow => Self::DeliveryUnknown,
-            error => Self::Failed(error.into_client_error()),
+            RpcCallError::Rejected(errors) => {
+                let mut rejected = crate::rpc::rejection(&errors);
+                if let ClientError::Rejected {
+                    detail: Some(detail),
+                    ..
+                } = &mut rejected
+                    && let Some(cause) = errors.first()
+                    && cause["_tag"] == "GitCommandError"
+                    && let Some(reason) = cause["reason"].as_str()
+                {
+                    *detail = format!("{detail} ({reason})");
+                }
+                Self::Failed(rejected)
+            }
         }
     }
 }
@@ -310,6 +323,16 @@ pub struct CheckoutRequest {
 }
 
 impl<P: Platform + Clone + 'static> ClientRuntime<P> {
+    /// Poll a submitted PR write under the client runtime, including after its view leaves.
+    /// The completion runs once with the original command's result.
+    pub fn finish_thread_pr_write<T: 'static>(
+        &self,
+        write: Write<T>,
+        finish: impl FnOnce(Result<T, ThreadPrWriteError>) + 'static,
+    ) {
+        self.spawn(async move { finish(write.await) }.boxed_local());
+    }
+
     pub async fn thread_pr_checks(
         &self,
         environment: &EnvironmentId,
@@ -508,6 +531,27 @@ mod thread_panel_parity {
                 .collect::<Vec<_>>(),
             [1, 2, 3]
         );
+    }
+
+    #[test]
+    fn probe_r2_open_links_rank_by_linked_at_not_updated_at() {
+        let thread = thread_with(json!([
+            link(
+                1,
+                "2026-01-01T00:00:00.000Z",
+                snap("open", "2026-06-01T00:00:00.000Z")
+            ),
+            link(
+                2,
+                "2026-02-01T00:00:00.000Z",
+                snap("open", "2026-02-01T00:00:00.000Z")
+            ),
+        ]));
+        let order: Vec<_> = thread_rows(&thread)
+            .iter()
+            .map(|r| r.reference.number)
+            .collect();
+        assert_eq!(order[0], 2);
     }
 
     #[test]

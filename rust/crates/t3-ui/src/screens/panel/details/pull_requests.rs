@@ -3,14 +3,18 @@
 #[path = "checkout.rs"]
 mod checkout;
 
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, hash_map::Entry},
+    rc::Rc,
+};
 
 use nsh_core::prelude::*;
 use t3_client::{
     ClientError,
     composition::ClientRuntime,
     platform::Platform,
-    types::ThreadKey,
+    types::{EnvironmentId, ThreadKey},
     workspace::{
         ProjectKey,
         pr_views::detail::{
@@ -28,7 +32,7 @@ use t3_contracts::{
     git::GitPreparePullRequestThreadMode,
     pull_request::{
         PullRequestAction, PullRequestDetail, PullRequestMergeMethod, PullRequestMergeability,
-        PullRequestState,
+        PullRequestState, PullRequestSummary,
     },
 };
 
@@ -37,10 +41,10 @@ use crate::{
     runtime::{
         rt,
         services::links::{in_app_link, link_opener_here, prefers_system_browser},
-        tasks::{TaskOwner, watch},
+        tasks::watch,
     },
     screens::panel::{Action, Surface, SurfaceContent, workspace_panel_host},
-    state::nav::{Route, navigator},
+    state::nav::{Navigator, Route, navigator},
     theme::tw,
     ui::{
         button::{ButtonContent, ButtonSize, ButtonVariant, button},
@@ -54,7 +58,7 @@ use crate::{
 fn row_controls(
     detail: &PullRequestDetail,
     in_thread: bool,
-    pending: Signal<bool>,
+    pending: impl Fn() -> bool + Copy + 'static,
     writable: bool,
     merge_method: PullRequestMergeMethod,
     activate: impl Fn() + 'static,
@@ -126,7 +130,7 @@ fn row_controls(
                     t(label)
                 },
                 child: text(move || {
-                    t(if pending.get() {
+                    t(if pending() {
                         match action {
                             Some("resolve") => "Preparing...",
                             Some("ready") => "Marking...",
@@ -153,7 +157,7 @@ fn row_controls(
                         ButtonVariant::Ghost
                     },
                     ButtonSize::Xs,
-                    move || pending.get() || (needs_write && !writable),
+                    move || pending() || (needs_write && !writable),
                     activate,
                 ))
         }))
@@ -228,73 +232,137 @@ fn render_rows<P: Platform + Clone + 'static>(
     let expanded = signal(false);
     let thread = stored(thread);
     let client = stored(client);
-    dynamic(move || {
-        let targets = targets.get();
-        let count = targets.len().saturating_sub(1);
-        let more = expanded.get();
-        untracked(|| {
-            view()
-                .app_class(tw("flex flex-col"))
-                .child(
-                    targets
-                        .into_iter()
-                        .take(if more { count + 1 } else { 1 })
-                        .map(|target| {
-                            row(client.get(), thread.get(), target, in_thread).into_element()
-                        })
-                        .collect::<Vec<_>>(),
+    let count = computed(move || targets.with(|rows| rows.len().saturating_sub(1)));
+    view()
+        .app_class(tw("flex flex-col"))
+        .child(each(
+            move || {
+                let more = expanded.get();
+                targets.with(|rows| {
+                    rows.iter()
+                        .take(if more { rows.len() } else { 1 })
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+            },
+            pull_request_identity,
+            move |target, _| row(client.get(), thread.get(), target, in_thread),
+        ))
+        .child(dynamic(move || {
+            let count = count.get();
+            let more = expanded.get();
+            (count > 0).then(|| {
+                let label = if more {
+                    t("Show less")
+                } else {
+                    tr("Show {count} more", &[("count", Value::Int(count as i64))])
+                };
+                button(
+                    ButtonContent::Label(label),
+                    ButtonVariant::Ghost,
+                    ButtonSize::Xs,
+                    || false,
+                    move || expanded.update(|open| *open = !*open),
                 )
-                .child((count > 0).then(|| {
-                    let label = if more {
-                        t("Show less")
-                    } else {
-                        tr("Show {count} more", &[("count", Value::Int(count as i64))])
-                    };
-                    button(
-                        ButtonContent::Label(label),
-                        ButtonVariant::Ghost,
-                        ButtonSize::Xs,
-                        || false,
-                        move || expanded.update(|open| *open = !*open),
-                    )
-                }))
                 .into_element()
-        })
+            })
+        }))
+        .into_element()
+}
+
+type PullRequestIdentity = (Option<String>, String, u64);
+type WriteKey = (EnvironmentId, PullRequestIdentity);
+
+fn pull_request_identity(target: &PanelPullRequest) -> PullRequestIdentity {
+    let reference = &target.reference;
+    (
+        reference
+            .host
+            .as_ref()
+            .and_then(Option::as_ref)
+            .map(|host| host.0.clone()),
+        reference.repository.0.clone(),
+        reference.number,
+    )
+}
+
+#[derive(Clone, Default)]
+struct PendingWrites(HashMap<WriteKey, Rc<PendingWrite>>);
+
+#[derive(Default, PartialEq)]
+struct PendingWrite {
+    // An action can succeed without returning a summary. A checkout does not refresh the row.
+    action_reply: RefCell<Option<Option<PullRequestSummary>>>,
+}
+
+fn start_write(writes: Signal<PendingWrites>, key: &WriteKey) -> Option<Rc<PendingWrite>> {
+    let mut started = None;
+    writes.update(|writes| {
+        if let Entry::Vacant(slot) = writes.0.entry(key.clone()) {
+            let write = Rc::new(PendingWrite::default());
+            slot.insert(write.clone());
+            started = Some(write);
+        }
+    });
+    started
+}
+
+fn thread_selected(nav: Navigator, thread: &ThreadKey) -> bool {
+    nav.stack.try_get().is_some_and(|stack| {
+        stack
+            .iter()
+            .any(|route| matches!(route, Route::Thread(key) if key == thread))
     })
-    .into_element()
 }
 
 fn row<P: Platform + Clone + 'static>(
     client: ClientRuntime<P>,
     thread: ThreadKey,
-    target: PanelPullRequest,
+    target: ReadSignal<PanelPullRequest>,
     in_thread: bool,
 ) -> impl IntoElement {
     let host = workspace_panel_host();
     let nav = navigator();
-    let owner = TaskOwner::here();
-    let manager = toast_manager();
-    let preparing = Rc::new(Cell::new(None));
-    cleanup({
-        let manager = manager.clone();
-        let preparing = preparing.clone();
-        move || {
-            if let Some(id) = preparing.take() {
-                manager.close(id);
-            }
-        }
-    });
-    let toasts = stored(manager);
-    let preparing = stored(preparing);
+    let toasts = stored(toast_manager());
     let config = rt().store.environment_config(thread.environment.clone());
     let detail = signal(None::<Rc<PullRequestDetail>>);
     let remembered = signal(PullRequestMergeMethod::Merge);
     let refresh = signal(0_u64);
-    let pending = signal(false);
     let confirming = signal(false);
-    let target = stored(target);
+    let writes = global::<PendingWrites>();
+    let write_key = stored((
+        thread.environment.clone(),
+        target.with_untracked(pull_request_identity),
+    ));
+    let active_write =
+        computed(move || write_key.with(|key| writes.with(|writes| writes.0.get(key).cloned())));
+    let pending = move || active_write.with(Option::is_some);
     let thread = stored(thread);
     let client = stored(client);
+
+    // A row mounted during a write observes the same receipt as the original row.
+    let observed = RefCell::new(None::<Rc<PendingWrite>>);
+    effect(move || {
+        let Some(finished) = observed.replace(active_write.get()) else {
+            return;
+        };
+        let acted = finished.action_reply.borrow();
+        let Some(summary) = acted.as_ref() else {
+            return;
+        };
+        if let Some(summary) = summary {
+            detail.update(|current| {
+                if let Some(current) = current {
+                    let current = Rc::make_mut(current);
+                    current.state = summary.state.clone();
+                    if let Some(is_draft) = summary.is_draft.flatten() {
+                        current.is_draft = is_draft;
+                    }
+                }
+            });
+        }
+        refresh.update(|value| *value += 1);
+    });
     effect(move || {
         refresh.get();
         let Some((true, checks)) = config.with(|config| {
@@ -360,20 +428,17 @@ fn row<P: Platform + Clone + 'static>(
             &remembered.get(),
         ))
     });
-    let selected = move || {
-        nav.stack.try_get().is_some_and(|stack| {
-            stack
-                .iter()
-                .rev()
-                .any(|route| matches!(route, Route::Thread(key) if *key == thread.get()))
-        })
-    };
+    let selected = move || thread_selected(nav, &thread.get());
     let write = move |action: PullRequestAction| {
-        if pending.get_untracked() || !selected() {
+        if !selected() {
             return;
         }
+        let key = write_key.get();
+        let Some(progress) = start_write(writes, &key) else {
+            return;
+        };
         let thread = thread.get();
-        let reference = target.with(|target| target.reference.clone());
+        let reference = target.with_untracked(|target| target.reference.clone());
         let is_merge = action == PullRequestAction::Merge;
         let merge_method = is_merge.then(|| method.get_untracked()).flatten();
         let term = detail.with_untracked(|detail| {
@@ -381,32 +446,18 @@ fn row<P: Platform + Clone + 'static>(
                 .as_ref()
                 .map_or("pull request", |detail| terminology(&detail.provider.0).0)
         });
-        let write = client.with(|client| {
-            client.thread_pr_action(&thread.environment, reference, action, merge_method)
-        });
-        pending.set(true);
-        owner.spawn(async move {
-            let result = write.await;
-            pending.set(false);
+        let client = client.get();
+        let write = client.thread_pr_action(&thread.environment, reference, action, merge_method);
+        let toasts = toasts.get();
+        client.finish_thread_pr_write(write, move |result| {
             match result {
                 Ok(summary) => {
-                    if let Some(summary) = summary {
-                        detail.update(|current| {
-                            if let Some(current) = current {
-                                let current = Rc::make_mut(current);
-                                current.state = summary.state;
-                                if let Some(is_draft) = summary.is_draft.flatten() {
-                                    current.is_draft = is_draft;
-                                }
-                            }
-                        });
-                    }
-                    toasts.get().add(ToastOptions {
+                    *progress.action_reply.borrow_mut() = Some(summary);
+                    toasts.add(ToastOptions {
                         title: if is_merge { "Merge requested" } else { "Marked ready for review" }.into(),
                         variant: Variant::Success,
                         ..Default::default()
                     });
-                    refresh.update(|value| *value += 1);
                 }
                 Err(error) => {
                     let (title, hint) = if is_merge {
@@ -420,9 +471,10 @@ fn row<P: Platform + Clone + 'static>(
                             "The host refused it. Check that you have write access to this repository.",
                         )
                     };
-                    toasts.get().add(failure_toast(title, &error, hint));
+                    toasts.add(failure_toast(title, &error, hint));
                 }
             }
+            writes.update(|writes| { writes.0.remove(&key); });
         });
     };
     #[cfg(test)]
@@ -436,7 +488,7 @@ fn row<P: Platform + Clone + 'static>(
         );
     }
     let handoff = move |conflicts: bool| {
-        if pending.get_untracked() || !selected() {
+        if !selected() {
             return;
         }
         let Some(detail) = detail.get_untracked() else {
@@ -446,6 +498,9 @@ fn row<P: Platform + Clone + 'static>(
         let thread = thread.get();
         let task = row_handoff(&detail, conflicts, in_thread);
         if in_thread {
+            if untracked(pending) {
+                return;
+            }
             if let Err(error) = insert_handoff(&client.composer_drafts(), &thread, &task) {
                 write_toast(
                     toasts.get(),
@@ -457,6 +512,12 @@ fn row<P: Platform + Clone + 'static>(
             }
             return;
         }
+        let key = write_key.get();
+        if start_write(writes, &key).is_none() {
+            return;
+        }
+        let checkout_thread = thread.clone();
+        let selected = move || thread_selected(nav, &checkout_thread);
         let checkout = client.checkout_pull_request_draft(
             CheckoutRequest {
                 project: ProjectKey {
@@ -468,11 +529,11 @@ fn row<P: Platform + Clone + 'static>(
                 mode: GitPreparePullRequestThreadMode::Worktree,
                 task: Some(task),
             },
-            selected,
+            selected.clone(),
         );
-        pending.set(true);
         let term = terminology(&detail.provider.0).0;
-        let toast_id = toasts.get().add(ToastOptions {
+        let toasts = toasts.get();
+        let toast_id = toasts.add(ToastOptions {
             title: Text::content(tr(
                 "Preparing the {term} checkout...",
                 &[("term", Value::Text(t(term)))],
@@ -481,11 +542,8 @@ fn row<P: Platform + Clone + 'static>(
             timeout: None,
             ..Default::default()
         });
-        preparing.with(|preparing| preparing.set(Some(toast_id)));
-        owner.spawn(async move {
-            let result = checkout.await;
-            preparing.with(|preparing| preparing.set(None));
-            pending.set(false);
+        client.finish_thread_pr_write(checkout, move |result| {
+            writes.update(|writes| { writes.0.remove(&key); });
             let (outcome, destination) = match result {
                 Ok(prepared) => {
                     let outcome = if prepared.checkout.is_on_pull_request_head {
@@ -509,7 +567,7 @@ fn row<P: Platform + Clone + 'static>(
                     None,
                 ),
             };
-            toasts.get().update(toast_id, outcome);
+            toasts.update(toast_id, outcome);
             if let Some(destination) = destination
                 && selected()
             {
@@ -525,7 +583,7 @@ fn row<P: Platform + Clone + 'static>(
             Some("fix") => handoff(false),
             Some("resolve") => handoff(true),
             Some("ready") => write(PullRequestAction::Ready),
-            Some("merge") if !pending.get_untracked() => confirming.set(true),
+            Some("merge") if !untracked(pending) => confirming.set(true),
             _ => {}
         }
     };
@@ -702,7 +760,7 @@ fn row<P: Platform + Clone + 'static>(
                                 ActionVariant::Default,
                                 ButtonSize::Sm,
                                 move || {
-                                    pending.get()
+                                    pending()
                                         || !detail.with(|detail| {
                                             detail.as_ref().is_some_and(|d| {
                                                 thread_panel_action(d) == Some("merge")
@@ -848,7 +906,7 @@ mod thread_panel_parity {
         row_controls(
             &detail,
             props.case == 2,
-            pending,
+            move || pending.get(),
             true,
             PullRequestMergeMethod::Merge,
             move || {
@@ -981,6 +1039,13 @@ mod thread_panel_parity {
         duplicate: bool,
         placement: usize,
         refresh_on_f7: bool,
+        probe_two_links: bool,
+        probe_shell_sync: bool,
+        squash: bool,
+        checkout_rejection: bool,
+        checkout_reason: bool,
+        remount: bool,
+        reduce_motion: bool,
     }
 
     fn mount_live(props: LiveProps) -> Headless {
@@ -989,6 +1054,7 @@ mod thread_panel_parity {
             environment: nsh_core::platform::Environment {
                 os: nsh_core::platform::Os::Linux,
                 idiom: nsh_core::platform::Idiom::Desktop,
+                reduce_motion: props.reduce_motion,
                 ..Default::default()
             },
             ui_sets: crate::registries(),
@@ -1014,7 +1080,7 @@ mod thread_panel_parity {
         use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
 
         crate::theme::install(&Default::default());
-        let owner = TaskOwner::here();
+        let owner = crate::runtime::tasks::TaskOwner::here();
         let spawn: Spawner = Rc::new(move |task| owner.spawn(task));
         let peer = FakeEnvironment::at_origin("local", "http://127.0.0.1:8776", spawn.clone());
         peer.set_permissions(&[
@@ -1028,9 +1094,22 @@ mod thread_panel_parity {
             "url":"https://github.com/org/widget/pull/17", "source":"manual",
             "linkedAt":"2026-01-01T00:00:00Z", "snapshot":null, "stack":null
         }]);
+        if props.probe_two_links {
+            snapshot["threads"][0]["pullRequests"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "host":"github.com", "repository":"org/widget", "number":18,
+                    "url":"https://github.com/org/widget/pull/18", "source":"manual",
+                    "linkedAt":"2025-12-01T00:00:00Z", "snapshot":null, "stack":null
+                }));
+        }
         peer.set_shell(snapshot);
         peer.edit_config(|config| {
             config["settings"]["defaultThreadEnvMode"] = json!("local");
+            if props.squash {
+                config["settings"]["pullRequestMergeMethod"] = json!("squash");
+            }
             config["environment"]["capabilities"]["pullRequests"] = json!(true);
             config["environment"]["capabilities"]["pullRequestChecks"] = json!(true);
         });
@@ -1046,8 +1125,45 @@ mod thread_panel_parity {
             spawn.clone(),
         );
         provide_context(Rt::new(store, Rc::new(client.clone()), Choice::Demo));
-        provide_context(Navigator::new(Route::Thread(key.clone())));
+        let nav = Navigator::new(Route::Thread(key.clone()));
+        provide_context(nav);
         provide_context(PullRequestMount::new(client.clone()));
+        let recorded_numbers = signal(String::new());
+        let probe_peer = peer.clone();
+        on_key("f12", move |_| {
+            let numbers: Vec<_> = probe_peer
+                .calls("pullRequests.runAction")
+                .iter()
+                .map(|call| call["number"].as_u64().unwrap())
+                .collect();
+            let details: Vec<_> = probe_peer
+                .calls("pullRequests.detail")
+                .iter()
+                .map(|call| call["number"].as_u64().unwrap())
+                .collect();
+            recorded_numbers.set(format!(
+                "Ready requests: {numbers:?}, detail requests: {details:?}"
+            ));
+        });
+        if props.probe_shell_sync {
+            let store = client.store().clone();
+            let environment = key.environment.clone();
+            on_key("f3", move |_| {
+                let session = store.snapshot().environments[&environment].session;
+                let action = store.update_shell(&environment, session, |shell| {
+                    let current = shell.snapshot.as_ref().expect("shell");
+                    let mut value = serde_json::to_value(&**current).unwrap();
+                    value["threads"][0]["pullRequests"][0]["snapshot"] = json!({
+                        "state":"open","title":"Fix formatting","headBranch":"feature",
+                        "baseBranch":"main","isDraft":true,
+                        "updatedAt":"2026-01-02T00:00:00.000Z","syncedAt":"2026-01-02T00:00:00.000Z"
+                    });
+                    shell.snapshot = Some(Rc::new(serde_json::from_value(value).unwrap()));
+                    true
+                });
+                assert_eq!(action, t3_client::types::SyncAction::Applied);
+            });
+        }
         if props.refresh_on_f7 {
             let store = client.store().clone();
             let environment = key.environment.clone();
@@ -1083,6 +1199,12 @@ mod thread_panel_parity {
         } else {
             0
         });
+        if props.squash {
+            pr.merge_capabilities.squash = true;
+            pr.capabilities
+                .merge_methods
+                .push(PullRequestMergeMethod::Squash);
+        }
         if props.handoff && props.failure {
             pr.provider.0 = "gitlab".into();
         }
@@ -1105,16 +1227,42 @@ mod thread_panel_parity {
         } else {
             "pullRequests.runAction"
         };
+        if props.remount {
+            peer.reply(
+                "pullRequests.detail",
+                Ok(serde_json::to_value(&pr).unwrap()),
+            );
+        }
         if props.refresh_on_f7 {
             ready.state = PullRequestState::Closed;
             ready.title.0 = "Closed while waiting".into();
         }
-        if props.placement == PICKER || (!props.current_thread && !props.handoff && !props.failure)
+        if !props.probe_two_links
+            && !props.probe_shell_sync
+            && (props.placement == PICKER
+                || (!props.current_thread && !props.handoff && !props.failure))
         {
             peer.reply(
                 "pullRequests.detail",
                 Ok(serde_json::to_value(&ready).unwrap()),
             );
+        }
+        if props.probe_two_links {
+            let mut extra = pr.clone();
+            extra.number = 18;
+            extra.title.0 = "Second change".into();
+            peer.reply(
+                "pullRequests.detail",
+                Ok(serde_json::to_value(&extra).unwrap()),
+            );
+        }
+        if props.probe_two_links || props.probe_shell_sync || props.merge && props.failure {
+            for _ in 0..4 {
+                peer.reply(
+                    "pullRequests.detail",
+                    Ok(serde_json::to_value(&pr).unwrap()),
+                );
+            }
         }
         let deferred = (!props.current_thread).then(|| peer.defer_reply(tag));
         if props.duplicate {
@@ -1122,7 +1270,17 @@ mod thread_panel_parity {
         }
         let verify = peer.clone();
         let settle = stored(deferred);
-        let action_reply = if props.failure {
+        let action_reply = if props.checkout_rejection {
+            let mut error = json!({
+                "_tag":"GitCommandError", "operation":"checkout", "command":"git checkout",
+                "cwd":"/workspace/widget", "detail":"unknown error",
+            });
+            if props.checkout_reason {
+                error["detail"] = json!("Branch is already checked out");
+                error["reason"] = json!("branch_checked_out_in_worktree");
+            }
+            Err(error)
+        } else if props.failure {
             Err(json!({
                 "_tag":"PullRequestOperationError", "operation":"update", "detail":"unknown error"
             }))
@@ -1155,6 +1313,15 @@ mod thread_panel_parity {
         let connected = signal(false);
         let show_row = signal(true);
         on_key("f6", move |_| show_row.set(false));
+        on_key("f4", move |_| show_row.set(true));
+        let other_thread = ThreadKey {
+            environment: key.environment.clone(),
+            thread: ThreadId("beta".into()),
+        };
+        on_key("f2", move |_| {
+            nav.open(Route::Thread(other_thread.clone()));
+            show_row.set(false);
+        });
         let inspect = signal(false);
         let read_draft = client.composer_drafts();
         let verify_key = key.clone();
@@ -1208,7 +1375,7 @@ mod thread_panel_parity {
             }
             inspect.set(true);
         });
-        let target = stored(target);
+        let target = signal(target).read_only();
         let key = stored(key);
         let client = stored(client);
         crate::ui::toast::toast_provider(
@@ -1216,7 +1383,7 @@ mod thread_panel_parity {
                 .child(when(
                     move || connected.get() && show_row.get(),
                     move || match props.placement {
-                        ROW => row(client.get(), key.get(), target.get(), props.current_thread)
+                        ROW => row(client.get(), key.get(), target, props.current_thread)
                             .into_element(),
                         PICKER | BRANCH_WITHOUT_CHECKOUT => {
                             use crate::screens::panel::branch::{
@@ -1250,6 +1417,12 @@ mod thread_panel_parity {
                         _ => unreachable!("fixture placement"),
                     },
                 ))
+                .child(text(move || recorded_numbers.get()))
+                .child(text(move || match nav.top() {
+                    Route::Thread(key) if key.thread.0 == "beta" => t("Viewing Beta"),
+                    Route::Draft(_) => t("Viewing draft"),
+                    _ => t("Viewing Alpha"),
+                }))
                 .child(when(
                     move || queued_press_delivered.get(),
                     || text(t("Queued press delivered")),
@@ -1522,21 +1695,252 @@ mod thread_panel_parity {
         );
     }
 
+    fn probe_pending_ready(app: &mut Headless) {
+        app.wait_for("role:button[Ready]").expect("ready");
+        app.press("role:button[Ready]").expect("press ready");
+        app.wait_for("text:Marking...").expect("pending");
+    }
+
+    fn probe_expand(app: &mut Headless) {
+        app.wait_for("role:button[Show 1 more]").expect("expander");
+        app.press("role:button[Show 1 more]").expect("expand");
+        app.wait_for("role:button[Show less]").expect("expanded");
+    }
+
     #[test]
-    fn leaving_a_pending_handoff_removes_its_loading_toast() {
+    fn probe_r2_expanding_rows_keeps_a_pending_ready_single_flight() {
+        let mut app = mount_live(LiveProps {
+            placement: DETAILS,
+            probe_two_links: true,
+            ..Default::default()
+        });
+        probe_pending_ready(&mut app);
+        probe_expand(&mut app);
+        let first_ready = "role:button[Ready] >> nth=0";
+        app.wait_for(first_ready).expect("first Ready");
+        if app.screen().enabled(first_ready).unwrap() {
+            app.press(first_ready).expect("press Ready again");
+        }
+        app.press_key("f12").expect("record calls");
+        app.wait_for("text:Ready requests: [17], detail requests: [17, 18]")
+            .expect("Ready stays single flight and expansion loads only the new row");
+        assert!(app.screen().shows("Marking..."));
+        let second_ready = "role:button[Ready] >> nth=1";
+        app.wait_for(second_ready)
+            .expect("the other PR has its own action");
+        assert!(app.screen().enabled(second_ready).unwrap());
+    }
+
+    #[test]
+    fn probe_r2_expanding_rows_keeps_the_pending_ready_outcome() {
+        let mut app = mount_live(LiveProps {
+            placement: DETAILS,
+            probe_two_links: true,
+            ..Default::default()
+        });
+        probe_pending_ready(&mut app);
+        probe_expand(&mut app);
+        app.press_key("f8")
+            .expect("server replies to the Ready it received");
+        let toast = app.wait_for("text:Marked ready for review");
+
+        toast.expect("the outcome of the sent Ready is reported");
+    }
+
+    #[test]
+    fn probe_r2_a_snapshot_sync_keeps_the_pending_ready_outcome() {
+        let mut app = mount_live(LiveProps {
+            placement: DETAILS,
+            probe_shell_sync: true,
+            ..Default::default()
+        });
+        probe_pending_ready(&mut app);
+        app.press_key("f3").expect("server syncs the link snapshot");
+        assert!(
+            app.screen().shows("Marking..."),
+            "snapshot sync keeps the pending label"
+        );
+        app.press_key("f8")
+            .expect("server replies to the Ready it received");
+        let toast = app.wait_for("text:Marked ready for review");
+
+        toast.expect("the outcome of the sent Ready is reported");
+    }
+
+    #[test]
+    fn probe_r2_leaving_the_row_keeps_the_checkout_outcome() {
+        for failure in [true, false] {
+            let mut app = mount_live(LiveProps {
+                handoff: true,
+                failure,
+                ..Default::default()
+            });
+            let fix = "role:button[Fix the failing checks in a new thread]";
+            app.wait_for(fix).expect("new-thread fix");
+            app.press(fix).expect("start checkout");
+            let term = if failure {
+                "merge request"
+            } else {
+                "pull request"
+            };
+            app.wait_for(&format!("text:Preparing the {term} checkout..."))
+                .expect("loading toast");
+            app.press_key("f6").expect("leave the row");
+            app.wait_for_gone("id:thread-details-pr-row", nsh_testing::WAIT)
+                .expect("row unmounted");
+            app.press_key("f8")
+                .expect("server settles the checkout it received");
+            let outcome = if failure {
+                "text:Connection lost. The change may not have applied."
+            } else {
+                "text:Checkout ready"
+            };
+            let shown = app.wait_for(outcome);
+
+            shown.expect("TS keeps reporting the checkout after the row unmounts");
+        }
+    }
+    #[test]
+    fn merge_tooltip_uses_the_configured_squash_method() {
+        let mut app = mount_live(LiveProps {
+            merge: true,
+            squash: true,
+            ..Default::default()
+        });
+        app.wait_for("role:button[Merge]").expect("merge action");
+        app.hover("role:button[Merge]").expect("hover Merge");
+        app.wait_for("text:Merge this pull request (squash)")
+            .expect("configured method");
+    }
+
+    fn start_handoff(app: &mut Headless) {
+        let fix = "role:button[Fix the failing checks in a new thread]";
+        app.wait_for(fix).expect("new-thread fix");
+        app.press(fix).expect("start checkout");
+        app.wait_for("text:Preparing the pull request checkout...")
+            .expect("loading toast");
+    }
+
+    #[test]
+    fn checkout_outcome_toast_survives_unmount_after_settlement() {
+        let mut app = mount_live(LiveProps {
+            handoff: true,
+            reduce_motion: true,
+            ..Default::default()
+        });
+        start_handoff(&mut app);
+        app.press_key("f8").expect("finish checkout");
+        app.wait_for("text:Checkout ready")
+            .expect("completed checkout");
+        app.press_key("f6").expect("unmount completed row");
+        app.wait_for_gone("id:thread-details-pr-row", nsh_testing::WAIT)
+            .expect("row unmounted");
+        assert!(app.settle());
+        assert!(app.screen().shows("Checkout ready"));
+    }
+
+    #[test]
+    fn finishing_checkout_after_switching_threads_keeps_the_selected_thread() {
         let mut app = mount_live(LiveProps {
             handoff: true,
             ..Default::default()
         });
-        let fix = "role:button[Fix the failing checks in a new thread]";
-        app.wait_for(fix).expect("new-thread fix");
-        app.press(fix).expect("start checkout");
-        let preparing = "text:Preparing the pull request checkout...";
-        app.wait_for(preparing).expect("loading toast");
-        app.press_key("f6").expect("leave the row");
+        start_handoff(&mut app);
+        app.press_key("f2").expect("switch to Beta");
         app.wait_for_gone("id:thread-details-pr-row", nsh_testing::WAIT)
             .expect("row unmounted");
-        app.wait_for_gone(preparing, nsh_testing::WAIT)
-            .expect("loading toast cleared");
+        app.press_key("f8").expect("finish checkout");
+        app.wait_for("text:Checkout ready")
+            .expect("checkout still reported");
+        assert!(app.screen().shows("Viewing Beta"));
+    }
+
+    #[test]
+    fn checkout_rejection_with_no_readable_detail_shows_the_ts_hint() {
+        let mut app = mount_live(LiveProps {
+            handoff: true,
+            checkout_rejection: true,
+            ..Default::default()
+        });
+        start_handoff(&mut app);
+        app.press_key("f8").expect("host refuses the checkout");
+        app.wait_for("text:Could not prepare the pull request checkout")
+            .expect("checkout failed");
+        app.wait_for("text:Check that the branch still exists and is not checked out elsewhere, then try again.").expect("TS hint");
+    }
+
+    #[test]
+    fn ready_and_merge_stay_busy_when_the_panel_returns_before_the_reply() {
+        for merge in [false, true] {
+            let mut app = mount_live(LiveProps {
+                merge,
+                failure: merge,
+                remount: true,
+                ..Default::default()
+            });
+            let (button, pending, outcome) = if merge {
+                confirm_merge(&mut app);
+                (
+                    "role:button[Merge]",
+                    "text:Merging...",
+                    "text:Could not merge this pull request",
+                )
+            } else {
+                probe_pending_ready(&mut app);
+                (
+                    "role:button[Ready]",
+                    "text:Marking...",
+                    "text:Marked ready for review",
+                )
+            };
+            app.press_key("f6").expect("leave the panel");
+            app.wait_for_gone("id:thread-details-pr-row", nsh_testing::WAIT)
+                .expect("row unmounted");
+            app.press_key("f4").expect("return to the panel");
+            app.wait_for(pending)
+                .expect("the new row shares the pending write");
+            assert!(!app.screen().enabled(button).unwrap());
+            app.press_key("f8").expect("settle the original call");
+            app.wait_for(outcome).expect("outcome still reported");
+            let merge = "role:button[Merge]";
+            app.wait_for(merge)
+                .expect("actions are available after settlement");
+            assert!(app.screen().enabled(merge).unwrap());
+        }
+    }
+
+    #[test]
+    fn checkout_rejection_keeps_the_git_reason_suffix() {
+        let mut app = mount_live(LiveProps {
+            handoff: true,
+            checkout_rejection: true,
+            checkout_reason: true,
+            ..Default::default()
+        });
+        start_handoff(&mut app);
+        app.press_key("f8").expect("host refuses the checkout");
+        app.wait_for("text:Branch is already checked out (branch_checked_out_in_worktree)")
+            .expect("the TS detail includes the typed git reason");
+    }
+
+    #[test]
+    fn snapshot_sync_keeps_the_open_merge_confirmation() {
+        let mut app = mount_live(LiveProps {
+            placement: DETAILS,
+            merge: true,
+            probe_shell_sync: true,
+            ..Default::default()
+        });
+        let merge = "role:button[Merge]";
+        app.wait_for(merge).expect("merge action");
+        app.press(merge).expect("open Merge confirmation");
+        app.wait_for("text:Merge pull request?")
+            .expect("confirmation");
+        app.press_key("f3").expect("server syncs the link snapshot");
+        assert!(app.screen().shows("Merge pull request?"));
+        app.press_key("Enter").expect("confirm the same action");
+        app.wait_for("text:Merging...").expect("pending merge");
+        app.press_key("f8").expect("finish Merge");
+        app.wait_for("text:Merge requested").expect("merge outcome");
     }
 }
