@@ -1598,6 +1598,9 @@ struct Account {
     terminal_epoch: Rc<Cell<u64>>,
     /// While Cancel is on its way, the sign-in terminal sends nothing and drops what it queued.
     cancelling: Rc<Cell<bool>>,
+    /// Counts Cancel presses. Terminal input queued before the latest one is never sent, even
+    /// when the server refuses that Cancel.
+    cancel_starts: Rc<Cell<u64>>,
 }
 
 impl Account {
@@ -1610,6 +1613,7 @@ impl Account {
             method: signal(None),
             terminal_epoch: Rc::default(),
             cancelling: Rc::default(),
+            cancel_starts: Rc::default(),
             page,
             env,
             target,
@@ -1666,6 +1670,7 @@ impl Account {
         // on its way, what was typed and not yet sent is dropped.
         let cancel = matches!(command, AuthCommand::Cancel(_));
         if cancel {
+            self.cancel_starts.set(self.cancel_starts.get() + 1);
             self.cancelling.set(true);
         }
         let account = self.clone();
@@ -2425,7 +2430,9 @@ fn auth_terminal(
             written = offset;
         }
     });
-    let queue: Rc<RefCell<std::collections::VecDeque<ProviderAuthRespondInput>>> = Rc::default();
+    // Each input carries the Cancel count it was typed under.
+    let queue: Rc<RefCell<std::collections::VecDeque<(u64, ProviderAuthRespondInput)>>> =
+        Rc::default();
     let sending = Rc::new(Cell::new(false));
     let session = Draft::new(account.page.clone(), account.env.clone());
     session.start();
@@ -2445,18 +2452,26 @@ fn auth_terminal(
     };
     let respond = Rc::new(
         move |data: String, size: Option<ProviderAuthTerminalSize>| {
+            // Typed while Cancel is on its way, or after the terminal ended: never sent.
+            if !open() {
+                return;
+            }
+            let stamp = account.cancel_starts.get();
             {
                 let mut queued = queue.borrow_mut();
                 let mut chunk = String::new();
                 let mut units = 0;
                 for character in data.chars() {
                     if units + character.len_utf16() > MAX_TERMINAL_INPUT_LENGTH {
-                        queued.push_back(terminal_input(
-                            &account,
-                            &flow,
-                            &id,
-                            std::mem::take(&mut chunk),
-                            size.clone(),
+                        queued.push_back((
+                            stamp,
+                            terminal_input(
+                                &account,
+                                &flow,
+                                &id,
+                                std::mem::take(&mut chunk),
+                                size.clone(),
+                            ),
                         ));
                         units = 0;
                     }
@@ -2464,7 +2479,7 @@ fn auth_terminal(
                     chunk.push(character);
                 }
                 if !chunk.is_empty() || data.is_empty() {
-                    queued.push_back(terminal_input(&account, &flow, &id, chunk, size));
+                    queued.push_back((stamp, terminal_input(&account, &flow, &id, chunk, size)));
                 }
             }
             if sending.replace(true) {
@@ -2483,9 +2498,13 @@ fn auth_terminal(
                         queue.borrow_mut().clear();
                         break;
                     }
-                    let Some(input) = queue.borrow_mut().pop_front() else {
+                    let Some((stamp, input)) = queue.borrow_mut().pop_front() else {
                         break;
                     };
+                    // Queued before a later Cancel: dropped, whatever that Cancel's answer was.
+                    if stamp != account.cancel_starts.get() {
+                        continue;
+                    }
                     if session.bound.borrow().is_none() {
                         session.start();
                     }

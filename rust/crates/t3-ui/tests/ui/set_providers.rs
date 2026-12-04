@@ -180,7 +180,11 @@ fn Providers(props: ProvidersFixture) -> impl IntoElement {
         .expect("settings reply");
     if matches!(
         props.scenario.as_str(),
-        "terminal-refused" | "terminal-deferred" | "terminal-done" | "terminal-cancelling"
+        "terminal-refused"
+            | "terminal-deferred"
+            | "terminal-done"
+            | "terminal-cancelling"
+            | "terminal-cancel-refused-held"
     ) {
         // The first send's reply is held until ctrl+shift+e: refused, still waiting, or with
         // the sign-in finished (which closes the terminal).
@@ -189,7 +193,7 @@ fn Providers(props: ProvidersFixture) -> impl IntoElement {
         on_key("ctrl+shift+e", move |_| {
             if let Some(reply) = reply.replace(None) {
                 let _ = reply.send(match scenario.as_str() {
-                    "terminal-deferred" | "terminal-cancelling" => Ok(auth(
+                    "terminal-deferred" | "terminal-cancelling" | "terminal-cancel-refused-held" => Ok(auth(
                         "waiting",
                         json!({"type":"terminal","id":"auth-interaction","output":"Private prompt"}),
                     )),
@@ -222,7 +226,7 @@ fn Providers(props: ProvidersFixture) -> impl IntoElement {
                 return;
             };
             match answer.as_str() {
-                "refused" => {
+                "refused" | "refused-held" => {
                     let _ = reply.send(Err(json!({
                         "_tag":"ProviderSetupError","instanceId":"codex","operation":"cancel",
                         "detail":"Temporary cancel glitch"
@@ -315,6 +319,7 @@ fn Providers(props: ProvidersFixture) -> impl IntoElement {
         | "terminal-done"
         | "terminal-cancelling"
         | "terminal-cancel-refused"
+        | "terminal-cancel-refused-held"
         | "terminal-cancel-kept"
         | "terminal-cancel-lost" => auth(
             "waiting",
@@ -406,6 +411,7 @@ fn Providers(props: ProvidersFixture) -> impl IntoElement {
                     | "terminal-done"
                     | "terminal-cancelling"
                     | "terminal-cancel-refused"
+                    | "terminal-cancel-refused-held"
                     | "terminal-cancel-kept"
                     | "terminal-cancel-lost"
             ) {
@@ -443,6 +449,7 @@ fn Providers(props: ProvidersFixture) -> impl IntoElement {
                     | "terminal-done"
                     | "terminal-cancelling"
                     | "terminal-cancel-refused"
+                    | "terminal-cancel-refused-held"
                     | "terminal-cancel-kept"
                     | "terminal-cancel-lost"
             )
@@ -2080,6 +2087,39 @@ fn a_refused_cancel_leaves_the_terminal_interactive() {
     assert!(typed(&mut app, &probe).is_empty(), "held while cancelling");
     app.press_key("ctrl+shift+k").expect("refuse Cancel");
     app.wait_for("Temporary cancel glitch").unwrap();
+    app.type_text("label:Provider sign-in terminal", "still-here")
+        .unwrap();
+    app.settle();
+    assert_eq!(typed(&mut app, &probe).concat(), "still-here");
+    assert_eq!(calls(&mut app, &probe, "provider.auth.cancel").len(), 1);
+}
+
+/// Input queued behind a send still on its way, and input typed while Cancel is on its way, are
+/// dropped even when the server refuses Cancel before the held send is answered. Only what is
+/// typed after the refusal is sent.
+#[test]
+fn a_refused_cancel_never_releases_input_queued_before_it() {
+    let (mut app, probe) = scenario("terminal-cancel-refused-held");
+    app.wait_for("Private prompt").unwrap();
+    app.type_text("label:Provider sign-in terminal", "QUEUED_BEFORE_CANCEL")
+        .unwrap();
+    app.settle();
+    // The terminal's first send (its size) is still on its way; what was typed waits.
+    assert!(typed(&mut app, &probe).is_empty());
+    app.press("role:button[Cancel]").unwrap();
+    app.settle();
+    app.type_text("label:Provider sign-in terminal", "WHILE_CANCELLING")
+        .unwrap();
+    app.settle();
+    app.press_key("ctrl+shift+k").expect("refuse Cancel");
+    app.wait_for("Temporary cancel glitch").unwrap();
+    app.press_key("ctrl+shift+e").expect("answer the held send");
+    app.settle();
+    assert!(
+        typed(&mut app, &probe).is_empty(),
+        "input from before the refusal was sent: {:?}",
+        typed(&mut app, &probe)
+    );
     app.type_text("label:Provider sign-in terminal", "still-here")
         .unwrap();
     app.settle();
