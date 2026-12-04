@@ -6,6 +6,7 @@ use t3_contracts::{
     auth::AuthEnvironmentScope,
     base_schemas::TrimmedNonEmptyString,
     composer_context::{PullRequestContextMetadata, PullRequestContextMetadataState},
+    environment::ExecutionEnvironmentCapabilities,
     git::{
         GitPreparePullRequestThreadInput, GitPreparePullRequestThreadMode,
         GitPreparePullRequestThreadResult,
@@ -38,6 +39,14 @@ pub fn should_open_proactively(
     current_revision: u64,
 ) -> bool {
     enabled && hydrated && !embedded && !plan_sheet && observed_revision == current_revision
+}
+
+pub fn supports_pull_request_detail(capabilities: &ExecutionEnvironmentCapabilities) -> bool {
+    // The Rust server advertises its pull-requests feature through linkedThreadRefreshes.
+    capabilities
+        .pull_requests
+        .or(capabilities.linked_thread_refreshes)
+        == Some(true)
 }
 
 pub fn should_open_pull_request_in_app(enabled: bool, modified: bool, has_target: bool) -> bool {

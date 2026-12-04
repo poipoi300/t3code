@@ -1030,6 +1030,21 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
 
     /// The launcher shares the checkout's live Git status without mounting a diff query.
     pub fn watch_repository(&self, key: ThreadKey) -> LocalBoxStream<'static, bool> {
+        let status = self.watch_repository_status(key);
+        futures::stream::unfold((status, None), |(mut status, last)| async move {
+            while let Some(value) = status.next().await {
+                let available = value.unwrap_or(true);
+                if last != Some(available) {
+                    return Some((available, (status, Some(available))));
+                }
+            }
+            None
+        })
+        .boxed_local()
+    }
+
+    /// Observe the checkout without assuming that it is a repository before Git responds.
+    pub fn watch_repository_status(&self, key: ThreadKey) -> LocalBoxStream<'static, Option<bool>> {
         let service = self.clone();
         let environment = self.runtime.store().subscribe_environment(&key.environment);
         futures::stream::unfold((key, environment, None::<WatchedCheckout>, None), move |(key, mut environment, mut checkout, mut last)| {
@@ -1044,7 +1059,7 @@ impl<P: Platform + Clone + 'static> DiffPanelService<P> {
                     service.observe_checkout(&key, &mut checkout, cwd.as_deref());
                     let session = service.session_generation(&key);
                     let available = checkout.as_ref().and_then(|c| c.lease.status.snapshot_for_session(session).value)
-                        .is_none_or(|status| status.is_repo);
+                        .map(|status| status.is_repo);
                     if last != Some(available) {
                         last = Some(available);
                         return Some((available, (key, environment, checkout, last)));
