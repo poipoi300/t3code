@@ -2298,6 +2298,147 @@ fn edits_during_compression_keep_the_draft_and_leave_the_stash_unchanged() {
 }
 
 #[test]
+fn a_committed_stash_removes_only_the_content_it_captured() {
+    use t3_client::thread_views::composer::{target::ComposerTarget, web_content};
+
+    let file = |id: &str| {
+        json!({"id":id,"type":"file","name":format!("{id}.txt"),"sizeBytes":1,
+            "mimeType":"text/plain","file":"memory","uploadedAttachmentId":format!("asset-{id}"),
+            "uploadEnvironmentId":"env"})
+    };
+    let context = |id: &str| {
+        json!({"version":1,"kind":"thread","contextId":format!("thread_{id}"),
+            "label":id,"title":id,"threadId":id,"environmentId":"env"})
+    };
+    let reply = |id: &str| {
+        json!({"version":1,"kind":"response","contextId":format!("response_{id}"),
+            "label":id,"itemId":id,"citation":{"version":1,"environmentId":"env",
+                "threadId":"a","messageId":id,"text":"quote","start":0,"end":5,
+                "prefix":"","suffix":""}})
+    };
+    let old_chip = "[Old](t3-context://v1/thread/thread_old)";
+    let new_chip = "[New](t3-context://v1/thread/thread_new)";
+    let old_file = "[old.txt](t3-context://v1/file/file_old)";
+    let new_file = "[later.txt](t3-context://v1/file/file_later)";
+    let parked = format!("{old_chip} {old_file} Window a");
+    let remaining = format!("  {new_chip} {new_file} Window a edited 📝");
+    let edited = format!("{old_chip} {old_file} {new_chip} {new_file} Window a edited 📝");
+    for (edit_prompt, add_image) in [(false, true), (true, true), (true, false)] {
+        let mut h = Harness::new("env");
+        let runtime = stash_runtime(&h);
+        let thread = window_thread("a");
+        let stash = runtime.prompt_stash(ComposerTarget::Thread(thread.clone()));
+        h.settle();
+        seed_window_draft(&runtime, "a");
+        let drafts = runtime.composer_drafts();
+        drafts.set_prompt(&thread, parked.clone(), 0).unwrap();
+        drafts
+            .update(|document| {
+                web_content::add_files(document, "env:a", &[file("old")], false, false);
+                let draft = &mut document["draftsByThreadKey"]["env:a"];
+                draft["threadContexts"] = json!([context("old")]);
+                draft["replyTo"] = reply("old");
+                Ok(())
+            })
+            .unwrap();
+        let flush = drafts.clone();
+        h.run(async move { flush.flush().await }).unwrap();
+        let release = h.platform.fake.defer_transaction();
+        let operation = stash.stash_current();
+        let (finish, mut result) = futures::channel::oneshot::channel();
+        h.spawn(async move { finish.send(operation.await).unwrap() });
+        h.settle();
+        assert!(result.try_recv().unwrap().is_none());
+        assert!(stash.snapshot().entries.is_empty());
+
+        if edit_prompt {
+            drafts
+                .set_prompt(&thread, edited.clone(), edited.encode_utf16().count())
+                .unwrap();
+        } else {
+            drafts
+                .set_prompt(&thread, parked.clone(), parked.encode_utf16().count())
+                .unwrap();
+        }
+        drafts
+            .update(|document| {
+                if add_image {
+                    let later = draft_image("later", "later.gif", STASH_GIF.into());
+                    web_content::add_images(document, "env:a", &[later], false);
+                }
+                if edit_prompt {
+                    web_content::add_files(document, "env:a", &[file("later")], false, false);
+                    let draft = &mut document["draftsByThreadKey"]["env:a"];
+                    draft["threadContexts"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(context("new"));
+                    draft["replyTo"] = reply("new");
+                }
+                Ok(())
+            })
+            .unwrap();
+        release.send(()).unwrap();
+        h.settle();
+        result
+            .try_recv()
+            .unwrap()
+            .expect("stash committed")
+            .unwrap();
+
+        let entries = stash.snapshot().entries;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].prompt, parked);
+        assert_eq!(entries[0].files.as_ref().unwrap()[0].id, "old");
+        let records = entries[0].metadata["records"].as_array().unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(
+            records
+                .iter()
+                .any(|record| record["contextId"] == "thread_old")
+        );
+        assert!(
+            records
+                .iter()
+                .any(|record| record["contextId"] == "response_old")
+        );
+        assert_eq!(entries[0].attachments.len(), 1);
+        assert_eq!(entries[0].attachments[0].id, "a");
+        assert_eq!(stash_image_keys(&h).len(), 1);
+        let reloaded = stash_runtime(&h);
+        h.settle();
+        for drafts in [drafts, reloaded.composer_drafts()] {
+            let draft = drafts.view(&thread);
+            assert_eq!(&*draft.prompt, if edit_prompt { &remaining } else { "" });
+            assert_eq!(draft.cursor, draft.prompt.encode_utf16().count());
+            let document = drafts.document();
+            let document = document.borrow();
+            let draft = &document["draftsByThreadKey"]["env:a"];
+            for field in ["images", "persistedAttachments"] {
+                let ids: Vec<_> = draft[field]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|image| image["id"].as_str().unwrap())
+                    .collect();
+                assert_eq!(ids, if add_image { &["later"][..] } else { &[] }, "{field}");
+            }
+            if edit_prompt {
+                assert_eq!(draft["threadContexts"][0]["contextId"], "thread_new");
+                assert_eq!(draft["threadContexts"].as_array().unwrap().len(), 1);
+                assert_eq!(draft["files"][0]["id"], "later");
+                assert_eq!(draft["files"].as_array().unwrap().len(), 1);
+                assert_eq!(draft["replyTo"]["contextId"], "response_new");
+            } else {
+                assert!(draft["replyTo"].is_null());
+                assert!(draft["threadContexts"].as_array().is_none_or(Vec::is_empty));
+                assert!(draft["files"].as_array().is_none_or(Vec::is_empty));
+            }
+        }
+    }
+}
+
+#[test]
 fn simultaneous_window_stashes_both_commit_with_their_images() {
     run_two_window_stash_race(false);
 }

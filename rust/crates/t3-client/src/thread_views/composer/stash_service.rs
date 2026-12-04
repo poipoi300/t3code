@@ -18,6 +18,7 @@ use futures::{FutureExt, StreamExt, future::LocalBoxFuture, lock::Mutex, stream:
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeSet,
     rc::Rc,
 };
 use t3_contracts::chat_attachment::PROVIDER_SEND_TURN_MAX_ATTACHMENTS;
@@ -39,8 +40,9 @@ pub struct PromptStashSnapshot {
     pub can_restore: bool,
     pub can_delete: bool,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StashMenu {
+    #[default]
     Keep,
     Open,
     Close,
@@ -52,7 +54,7 @@ pub struct StashNotice {
     pub title: String,
     pub description: Option<String>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct StashCompletion {
     pub notices: Vec<StashNotice>,
     pub menu: StashMenu,
@@ -153,6 +155,80 @@ async fn persist(
     }
     Ok(())
 }
+/// The transaction commits a snapshot. Consume its content while keeping edits that
+/// arrived during the write, including attachments and changes to existing context records.
+fn clear_stashed_content(document: &mut Value, key: &str, captured: &Value) {
+    use super::{web_context::Kind, web_drafts::kind_context_id};
+    use crate::view_logic::context_references::collect_references;
+
+    let mut live = web_models::draft(document, key);
+    // The prompt is edited as one value. A changed prompt stays intact apart from
+    // references to the attachments and records that moved into the stash.
+    let prompt = if live["prompt"] == captured["prompt"] {
+        ""
+    } else {
+        live["prompt"].as_str().unwrap_or_default()
+    }
+    .to_owned();
+    let mut removed_context_ids = BTreeSet::new();
+    if live["replyTo"] == captured["replyTo"] {
+        live["replyTo"] = Value::Null;
+    }
+    let captured_items = |field: &str| captured[field].as_array().into_iter().flatten();
+    for (field, kind, metadata) in [
+        (
+            "images",
+            "image",
+            &["persistedAttachments", "nonPersistedImageIds"][..],
+        ),
+        ("files", "file", &[]),
+    ] {
+        let ids: BTreeSet<_> = captured_items(field)
+            .filter_map(|attachment| attachment["id"].as_str())
+            .collect();
+        removed_context_ids.extend(ids.iter().map(|id| kind_context_id(kind, id)));
+        for field in std::iter::once(field).chain(metadata.iter().copied()) {
+            if let Some(items) = live.get_mut(field).and_then(Value::as_array_mut) {
+                items.retain(|item| {
+                    let id = item.as_str().or_else(|| item["id"].as_str());
+                    !id.is_some_and(|id| ids.contains(id))
+                });
+            }
+        }
+    }
+    for kind in [
+        Kind::Terminal,
+        Kind::Preview,
+        Kind::Review,
+        Kind::Thread,
+        Kind::Environment,
+    ] {
+        let field = kind.field();
+        if let Some(items) = live.get_mut(field).and_then(Value::as_array_mut) {
+            items.retain(|item| {
+                let removed = captured_items(field).any(|prior| prior == item);
+                if removed {
+                    removed_context_ids.insert(kind.id(item));
+                }
+                !removed
+            });
+        }
+    }
+    let mut remaining_prompt = String::new();
+    let mut start = 0;
+    for reference in collect_references(&prompt) {
+        if removed_context_ids.contains(reference.context_id) {
+            remaining_prompt.push_str(&prompt[start..reference.start]);
+            start = reference.end;
+        }
+    }
+    remaining_prompt.push_str(&prompt[start..]);
+    let cursor = live["cursor"].as_u64().unwrap_or_default();
+    live["cursor"] = json!(cursor.min(remaining_prompt.encode_utf16().count() as u64));
+    live["prompt"] = json!(remaining_prompt);
+    web_models::save(document, key, live);
+}
+
 fn plan_restore(
     platform: &dyn Platform,
     target: &ComposerTarget,
@@ -437,7 +513,10 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
             };
             this.state.publish(stash.entries);
             this.state.revision.set(this.state.revision.get() + 1);
-            drafts.clear_key_revision(&key, revision)?;
+            drafts.update(|document| {
+                clear_stashed_content(document, &key, &raw);
+                Ok(())
+            })?;
             drafts.flush().await?;
             let notices = outcome
                 .evicted
@@ -512,13 +591,10 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
             }
             let _guard = this.state.gate.lock().await;
             let stored = read(&this.platform).await?;
-            let current = stored
-                .entries
-                .iter()
-                .find(|entry| entry.id == id)
-                .ok_or(ClientError::Cancelled)?;
-            if current != entry.as_ref() {
-                return Err(ClientError::Cancelled);
+            let current = stored.entries.iter().find(|entry| entry.id == id);
+            if current != Some(entry.as_ref()) {
+                this.state.publish(stored.entries);
+                return Ok(StashCompletion::default());
             }
             let images = stash_images::load(&this.platform, &entry).await?;
             let drafts = this.runtime.composer_drafts();
