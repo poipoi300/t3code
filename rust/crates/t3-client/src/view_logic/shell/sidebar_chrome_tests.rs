@@ -21,11 +21,12 @@ fn lane_fixture() -> (
     FakeEnvironment,
     ClientRuntime<EnvironmentPlatform>,
 ) {
-    lane_fixture_at("http://localhost:5181")
+    lane_fixture_at("http://localhost:5181", &[])
 }
 
 fn lane_fixture_at(
     origin: &str,
+    extra_methods: &[&'static str],
 ) -> (
     LocalPool,
     Spawner,
@@ -43,6 +44,9 @@ fn lane_fixture_at(
         "filesystem:read",
     ]);
     server.register("projects.mutate", CallKind::Unary);
+    for &method in extra_methods {
+        server.register(method, CallKind::Unary);
+    }
     server.edit_config(|config| {
         config["environment"]["platform"]["os"] = json!("linux");
         config["environment"]["capabilities"]["fileAttachments"] = json!({"maxUploadBytes": 1024});
@@ -126,6 +130,109 @@ fn lane_33_draft_discard_backs_undo_and_preserves_new_content() {
         .expect_err("preserve newer edits");
     assert_eq!(result.to_string(), "The draft has new content.");
     assert_eq!(drafts.view_key("draft-a").prompt.as_ref(), "New content");
+}
+
+#[test]
+fn lane_33_undo_preserves_a_session_promoted_in_another_window() {
+    use crate::thread_views::composer::web_drafts::mark_promoting;
+
+    let (mut pool, _, _, client) = lane_fixture();
+    let drafts = client.composer_drafts();
+    pool.run_until(drafts.load()).expect("load drafts");
+    seed_draft(&client, "draft-a", "Original", environment::NOW);
+    let document = drafts.document();
+    let session = document.borrow()["draftThreadsByThreadKey"]["draft-a"].clone();
+    let actions = client.thread_actions();
+    assert!(actions.discard_sidebar_draft("draft-a").expect("discard"));
+
+    let promoted_to = json!({"environmentId":"local","threadId":"promoted-thread"});
+    drafts
+        .update(|document| {
+            document["draftThreadsByThreadKey"]["draft-a"] = session;
+            assert!(mark_promoting(document, "draft-a", Some(&promoted_to)));
+            Ok(())
+        })
+        .expect("store the other window's promoted session");
+    assert!(document.borrow()["draftsByThreadKey"]["draft-a"].is_null());
+    let promoted = document.borrow()["draftThreadsByThreadKey"]["draft-a"].clone();
+
+    let error = pool
+        .run_until(actions.undo_latest_thread_action())
+        .expect_err("Undo must refuse the promoted session");
+    assert_eq!(error.to_string(), "The draft has new content.");
+    assert_eq!(
+        document.borrow()["draftThreadsByThreadKey"]["draft-a"],
+        promoted
+    );
+    assert!(document.borrow()["draftsByThreadKey"]["draft-a"].is_null());
+}
+
+#[test]
+fn lane_33_discard_retires_the_attachment_driver_and_expiry_releases_the_upload() {
+    use crate::thread_views::composer::{attachment_intake::IncomingFile, target::ComposerTarget};
+
+    let mint = "attachments.createUploadUrl";
+    let delete = "attachments.delete";
+    let (mut pool, _, server, client) = lane_fixture_at("http://localhost:5181", &[mint, delete]);
+    let drafts = client.composer_drafts();
+    pool.run_until(drafts.load()).expect("load drafts");
+    seed_draft(&client, "draft-a", "Original", environment::NOW);
+    server.reply(
+        mint,
+        Ok(json!({
+            "attachmentId":"uploaded-notes",
+            "relativeUrl":"/api/upload/signed",
+            "expiresAt":10000,
+        })),
+    );
+    server.http_reply("POST", "/api/upload/signed", Ok((200, Value::Null)));
+    server.reply(delete, Ok(Value::Null));
+
+    let target = ComposerTarget::Draft {
+        draft_id: "draft-a".into(),
+        environment_id: Some(EnvironmentId("local".into())),
+    };
+    let original = client
+        .composer_attachments(&target)
+        .expect("original session");
+    pool.run_until(original.intake_bytes(vec![IncomingFile {
+        name: "notes.txt".into(),
+        mime: "text/plain".into(),
+        bytes: b"notes".to_vec(),
+        source: None,
+        insertion: None,
+    }]))
+    .expect("stage the file");
+    pool.run_until_stalled();
+    assert_eq!(
+        original.uploaded_references(),
+        [("local".to_owned(), "uploaded-notes".to_owned())]
+    );
+
+    let actions = client.thread_actions();
+    assert!(actions.discard_sidebar_draft("draft-a").expect("discard"));
+    let reopened = client
+        .composer_attachments(&target)
+        .expect("reopen the same draft id");
+    // Each attachment session owns its own cleanup queue.
+    assert!(
+        !Rc::ptr_eq(&original.cleanup(), &reopened.cleanup()),
+        "discard must retire the attachment driver"
+    );
+    assert!(actions.thread_undo_notice().is_some());
+    pool.run_until_stalled();
+    assert!(
+        server.calls(delete).is_empty(),
+        "Undo still owns the upload"
+    );
+
+    server.platform().fake.advance(5_001);
+    assert!(actions.thread_undo_notice().is_none());
+    pool.run_until_stalled();
+    assert_eq!(
+        server.calls(delete),
+        [json!({"attachmentId":"uploaded-notes"})]
+    );
 }
 
 #[test]
@@ -676,7 +783,7 @@ fn lane_33_undo_preserves_a_replacement_project_mapping() {
 
 #[test]
 fn lane_33_folder_drop_refuses_a_connected_non_loopback_route() {
-    let (mut pool, _, server, client) = lane_fixture_at("https://remote.localhost:5181");
+    let (mut pool, _, server, client) = lane_fixture_at("https://remote.localhost:5181", &[]);
     let local = EnvironmentId("local".into());
     let connection = client.client(&local).expect("live route");
     assert!(
