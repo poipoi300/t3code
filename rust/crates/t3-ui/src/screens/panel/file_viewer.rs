@@ -172,11 +172,10 @@ fn file_tab_menu(context: SurfaceContext, viewer: Option<FileViewerRuntime>) -> 
     }))
 }
 
+/// What the surface shows; a change mounts it anew. The line it reveals is [`LineReveal`].
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Target {
     relative_path: Option<String>,
-    reveal_line: Option<i64>,
-    reveal_request_id: u64,
     folder_trail: Option<String>,
     attachment: Option<ChatFileAttachment>,
 }
@@ -185,14 +184,11 @@ fn target(surface: &Option<super::Surface>) -> Target {
     match surface.as_ref().map(|s| &s.content) {
         Some(SurfaceContent::File {
             relative_path,
-            reveal_line,
-            reveal_request_id,
             attachment,
             folder_trail,
+            ..
         }) => Target {
             relative_path: Some(relative_path.clone()),
-            reveal_line: *reveal_line,
-            reveal_request_id: *reveal_request_id,
             folder_trail: folder_trail.clone(),
             attachment: attachment.clone(),
         },
@@ -202,6 +198,33 @@ fn target(surface: &Option<super::Surface>) -> Target {
         },
         _ => Target::default(),
     }
+}
+
+/// The line a File surface asks for. FilePreviewPanel passes `revealLine` and `revealRequestId`
+/// down as props, so a new reveal in an open file scrolls it without reading the file again.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct LineReveal {
+    line: Option<i64>,
+    request: u64,
+}
+
+fn line_reveal(surface: &Option<super::Surface>) -> LineReveal {
+    match surface.as_ref().map(|s| &s.content) {
+        Some(SurfaceContent::File {
+            reveal_line,
+            reveal_request_id,
+            ..
+        }) => LineReveal {
+            line: *reveal_line,
+            request: *reveal_request_id,
+        },
+        _ => LineReveal::default(),
+    }
+}
+
+/// A requested line as a 1-based index, saturating where `usize` is narrower than `i64`.
+fn line_number(line: i64) -> usize {
+    usize::try_from(line.max(1)).unwrap_or(usize::MAX)
 }
 
 /// Port of FilePreviewPanel, from the surface PNL-HOST hands its renderer.
@@ -236,6 +259,7 @@ pub fn file_preview_panel(context: SurfaceContext) -> impl IntoElement {
     }
     let surface = context.surface;
     let target = computed(move || surface.with(target));
+    let reveal = computed(move || surface.with(line_reveal));
     view()
         .app_class(tw("flex min-h-0 flex-1 flex-col"))
         .test_id("file-preview-panel")
@@ -265,6 +289,7 @@ pub fn file_preview_panel(context: SurfaceContext) -> impl IntoElement {
                     thread: thread.clone(),
                     workspace,
                     target,
+                    reveal,
                     mutation,
                     can_write,
                     visible: context.visible,
@@ -301,6 +326,7 @@ struct SurfaceProps {
     thread: ThreadKey,
     workspace: FilesWorkspace,
     target: Target,
+    reveal: Memo<LineReveal>,
     mutation: Signal<Option<String>>,
     can_write: Signal<bool>,
     visible: Memo<bool>,
@@ -396,6 +422,7 @@ fn file_surface(props: SurfaceProps) -> impl IntoElement {
         thread,
         workspace,
         target,
+        reveal,
         mutation,
         can_write,
         visible,
@@ -449,12 +476,16 @@ fn file_surface(props: SurfaceProps) -> impl IntoElement {
     let handled_reveal = signal(None::<(String, u64)>);
     let reveal_handled = {
         let path = target.relative_path.clone();
-        let request = target.reveal_request_id;
-        let line = target.reveal_line;
         computed(move || {
-            line.is_none() || handled_reveal.get() == path.clone().map(|p| (p, request))
+            let reveal = reveal.get();
+            reveal.line.is_none()
+                || handled_reveal.get() == path.clone().map(|p| (p, reveal.request))
         })
     };
+    let requested_line = computed(move || {
+        let reveal = reveal.get();
+        reveal.line.map(|line| (line, reveal.request))
+    });
     // Nothing here lays Mermaid out, so a diagram has no rendered mode to switch to.
     let rendered_mode = kinds
         .rendered_mode()
@@ -553,7 +584,6 @@ fn file_surface(props: SurfaceProps) -> impl IntoElement {
                     .child(rendered_mode.zip(rendered_pref).map(|(mode, (pref, key))| {
                         let files = files_for_toggle.clone();
                         let path = target.relative_path.clone();
-                        let request = target.reveal_request_id;
                         file_surface_toggle(
                             rendered,
                             move |on| t(mode.toggle_label(on)),
@@ -571,7 +601,7 @@ fn file_surface(props: SurfaceProps) -> impl IntoElement {
                                 pref.set(pressed);
                                 files.0.set_preference(key, serde_json::json!(pressed));
                                 handled_reveal.set(if pressed {
-                                    path.clone().map(|p| (p, request))
+                                    path.clone().map(|p| (p, reveal.get_untracked().request))
                                 } else {
                                     None
                                 });
@@ -671,8 +701,6 @@ fn file_surface(props: SurfaceProps) -> impl IntoElement {
         let environment = environment.clone();
         let cwd = cwd.clone();
         let thread_id = thread.thread.clone();
-        let reveal_line = target.reveal_line;
-        let reveal_request = target.reveal_request_id;
         view()
             .app_class(move || Some(tw(&cn([Some("min-w-0 flex-1 flex-col overflow-hidden"), Some(if preview_path.with(Option::is_some) { "flex" } else { "hidden" })]))))
             .child(dynamic(move || {
@@ -789,7 +817,7 @@ fn file_surface(props: SurfaceProps) -> impl IntoElement {
                         revision: mutation.get(),
                         delimiter: kinds.delimiter.filter(|_| rendered_now),
                         wrapped: computed(move || word_wrap.get()),
-                        reveal: reveal_line.map(|line| (line, reveal_request)),
+                        reveal: requested_line,
                     };
                     return Some(untracked(|| workspace_large_text_preview(preview).into_element()));
                 }
@@ -820,7 +848,7 @@ fn file_surface(props: SurfaceProps) -> impl IntoElement {
                         path.clone(),
                         Shared(data.clone()),
                         computed(move || word_wrap.get()),
-                        reveal_line.map(|line| (preview::clamp_file_line(&data.contents, line), reveal_request)),
+                        requested_line,
                     )
                     .into_element()
                 }))
@@ -835,7 +863,6 @@ fn file_surface(props: SurfaceProps) -> impl IntoElement {
         let relative = relative_path.clone();
         let row_width = signal(0.0_f32);
         let open = on_open_file.clone();
-        let reveal_id = target.reveal_request_id;
         view()
             .app_class(move || {
                 Some(tw(if show_explorer.get() {
@@ -856,7 +883,7 @@ fn file_surface(props: SurfaceProps) -> impl IntoElement {
                         let relative = relative.clone();
                         computed(move || relative.clone())
                     },
-                    reveal_id: computed(move || reveal_id),
+                    reveal_id: computed(move || reveal.get().request),
                     on_open_file: open.clone(),
                     host_folder: false,
                     mutation: computed(move || mutation.get()),
@@ -1249,7 +1276,7 @@ pub(super) fn read_only_source_preview(
     name: String,
     data: Shared<t3_contracts::project::ProjectReadFileResult>,
     wrapped: Memo<bool>,
-    reveal: Option<(i64, u64)>,
+    reveal: Memo<Option<(i64, u64)>>,
 ) -> impl IntoElement {
     let language = preview::file_highlight_language(&name);
     let chunks = Rc::new(file_code_chunks(&language, &data.0.contents));
@@ -1258,22 +1285,32 @@ pub(super) fn read_only_source_preview(
         state.upsert(chunk, false);
     }
     let count = chunks.len();
-    let list = element_ref();
-    if let Some((line, _)) = reveal {
-        let index = ((line.max(1) as usize - 1) / CHUNK_LINES).min(count.saturating_sub(1));
-        // The reveal scrolls once the list lays out; a cleanup-free one-shot after mount.
-        effect(move || {
-            list.scroll_to_index(index as u32, Percentage(0.5), px(0.0), false);
-        });
-    }
-    let rows = virtual_list(count, move |at| {
-        let chunks = chunks.clone();
-        let chunk = computed(move || chunks.get(at.index()).cloned());
-        let highlighted = highlighted_chunk(chunk, computed(|| false), state.clone());
-        code_chunk_row(chunk, highlighted, wrapped)
-    });
-    rows.element_ref(&list)
-        .app_class(tw("min-h-0 flex-1 bg-(--code-background)"))
+    // Each request mounts new rows that open at the line's chunk: a scroll sent to a list nothing
+    // else lays out (one made as it mounts, or one already shown) is dropped. The chunks and their
+    // colours are kept.
+    view()
+        .app_class(tw("flex min-h-0 flex-1 flex-col"))
+        .child(each(
+            move || vec![reveal.get()],
+            |reveal| *reveal,
+            move |reveal, _| {
+                let chunks = chunks.clone();
+                let state = state.clone();
+                let mut rows = virtual_list(count, move |at| {
+                    let chunks = chunks.clone();
+                    let chunk = computed(move || chunks.get(at.index()).cloned());
+                    let highlighted = highlighted_chunk(chunk, computed(|| false), state.clone());
+                    code_chunk_row(chunk, highlighted, wrapped)
+                });
+                if let Some((line, _)) = reveal.get_untracked() {
+                    let line = preview::clamp_file_line(&data.0.contents, line);
+                    rows = rows.initial_scroll_index(
+                        ((line_number(line) - 1) / CHUNK_LINES).min(count.saturating_sub(1)),
+                    );
+                }
+                rows.app_class(tw("min-h-0 flex-1 bg-(--code-background)"))
+            },
+        ))
 }
 
 /// WorkspaceLargeTextPreview's resource: the file as a download, so the route never renders it.
@@ -1293,7 +1330,7 @@ struct LargeTextPreview {
     revision: Option<String>,
     delimiter: Option<char>,
     wrapped: Memo<bool>,
-    reveal: Option<(i64, u64)>,
+    reveal: Memo<Option<(i64, u64)>>,
 }
 
 /// FilePreviewPanel's `showError`: a failed read of the whole file.
@@ -1469,7 +1506,7 @@ fn large_text_viewer(
     fetch: RangeFetch,
     delimiter: Option<char>,
     wrapped: Memo<bool>,
-    reveal: Option<(i64, u64)>,
+    reveal: Memo<Option<(i64, u64)>>,
     retry: Rc<dyn Fn()>,
 ) -> impl IntoElement {
     let owner = crate::runtime::tasks::TaskOwner::here();
@@ -1592,45 +1629,48 @@ fn large_text_viewer(
                     .child(status)
                     .child(when(
                         move || meta.get().is_some_and(|m| m.columns >= large_text::LARGE_TEXT_MAX_COLUMNS),
-                        || file_surface_notice(t("Showing the first 1,024 columns. Source and Save retain every column.")),
+                        || file_surface_notice(t("Showing the first 1,024 columns. Source retains every column.")),
                     ))
                     .child((has_rows && delimiter.is_some()).then(|| large_text_header(meta, pages.clone(), pages_read)))
                     .child(if has_rows {
-                        let list = element_ref();
-                        // LargeTextViewer reveals once indexing is complete.
-                        let reveal_at = move |meta: large_text::Meta| {
-                            let line = reveal.map_or(1, |(line, _)| line.max(1) as usize);
-                            let row = (line - 1).min(meta.count - 1);
-                            (if delimiter.is_some() { row.saturating_sub(1) } else { row }) as u32
-                        };
-                        let complete = meta
-                            .get_untracked()
-                            .filter(|m| m.complete && m.count > 0);
-                        let mut rows =
-                            large_text_rows(meta, pages, pages_read, request, delimiter, wrapped);
-                        match (reveal, complete) {
-                            (Some(_), Some(complete)) => {
-                                rows = rows.initial_scroll_index(reveal_at(complete) as usize);
-                            }
-                            (Some(_), None) => {
-                                let shown = Rc::new(std::cell::Cell::new(false));
-                                effect(move || {
-                                    let Some(meta) = meta.get().filter(|m| m.complete && m.count > 0) else {
-                                        return;
-                                    };
-                                    pages_read.get();
-                                    if shown.get() || list.node().is_none() {
-                                        return;
+                        // LargeTextViewer hands VirtualTablePreview `revealLine` only once
+                        // indexing is complete; a jump made earlier would land on the last row
+                        // indexed so far.
+                        let target = computed(move || {
+                            reveal
+                                .get()
+                                .zip(meta.get().filter(|m| m.complete && m.count > 0))
+                                .map(|((line, request), meta)| {
+                                    let row = (line_number(line) - 1).min(meta.count - 1);
+                                    let row = if delimiter.is_some() { row.saturating_sub(1) } else { row };
+                                    (row, request)
+                                })
+                        });
+                        // Each target mounts new rows scrolled to it: a scroll sent to a list
+                        // nothing else lays out is dropped, and a list kept in place by its
+                        // region ignores a new initial index. The rows read the pages already
+                        // kept, so a reveal in the open file reads no range again.
+                        view()
+                            .app_class(tw("flex min-h-0 flex-1 flex-col"))
+                            .child(each(
+                                move || vec![target.get()],
+                                |target| *target,
+                                move |target, _| {
+                                    let mut rows = large_text_rows(
+                                        meta,
+                                        pages.clone(),
+                                        pages_read,
+                                        request.clone(),
+                                        delimiter,
+                                        wrapped,
+                                    );
+                                    if let Some((row, _)) = target.get_untracked() {
+                                        rows = rows.initial_scroll_index(row);
                                     }
-                                    shown.set(true);
-                                    list.scroll_to_index(reveal_at(meta), Percentage(0.5), px(0.0), false);
-                                });
-                            }
-                            (None, _) => {}
-                        }
-                        rows.element_ref(&list)
-                            .test_id("large-text-rows")
-                            .app_class(tw("min-h-0 flex-1 bg-(--code-background) text-xs"))
+                                    rows.test_id("large-text-rows")
+                                        .app_class(tw("min-h-0 flex-1 bg-(--code-background) text-xs"))
+                                },
+                            ))
                             .into_element()
                     } else {
                         view()
@@ -1671,7 +1711,7 @@ fn large_text_header(
                 view()
                     .app_class(tw("flex min-w-0"))
                     .children((0..columns).map(|column| {
-                        text(header.get(column).cloned().unwrap_or_default())
+                        text(header.get(column).cloned().unwrap_or_else(|| file_formats::column_label(column)))
                             .w(px(160.0))
                             .app_class(tw("shrink-0 truncate border-r border-border/40 px-3 py-1.5"))
                             .into_element()
@@ -2119,5 +2159,26 @@ mod staged_workspace_tests {
         assert!(result.missing);
         assert!(!result.pending);
         assert!(result.data.is_none());
+    }
+}
+
+#[cfg(test)]
+mod line_number_tests {
+    use super::line_number;
+
+    #[test]
+    fn a_requested_line_is_one_based_and_saturates() {
+        assert_eq!(line_number(i64::MIN), 1);
+        assert_eq!(line_number(0), 1);
+        assert_eq!(line_number(7), 7);
+        // `as usize` would wrap past u32::MAX where usize is 32 bits (wasm32).
+        assert_eq!(
+            line_number(i64::MAX),
+            usize::try_from(i64::MAX).unwrap_or(usize::MAX)
+        );
+        assert_eq!(
+            line_number(i64::from(u32::MAX) + 2),
+            usize::try_from(i64::from(u32::MAX) + 2).unwrap_or(usize::MAX)
+        );
     }
 }

@@ -225,6 +225,17 @@ pub fn surface_fixture_at(
     attachment: Option<ChatFileAttachment>,
     line: Option<f64>,
 ) -> impl IntoElement {
+    surface_fixture_revealing(setup, attachment, line, None)
+}
+
+/// [`surface_fixture_at`] with a "Reveal again" button that asks the open file for `again`, as
+/// a second content-search hit in the same file does.
+pub fn surface_fixture_revealing(
+    setup: Setup,
+    attachment: Option<ChatFileAttachment>,
+    line: Option<f64>,
+    again: Option<f64>,
+) -> impl IntoElement {
     t3_ui::theme::install(&Default::default());
     provide_context(setup.files);
     provide_context(FileViewerRuntime(Rc::new(setup.viewer)));
@@ -233,6 +244,21 @@ pub fn surface_fixture_at(
         thread: ThreadId("t".into()),
     };
     let host = PanelHost::new(PanelStore::default(), |_| {});
+    let reveal_again = again.zip(setup.open.clone()).map(|(line, path)| {
+        let thread = thread.clone();
+        nsh_base::button()
+            .accessibility_label(Some("Reveal again".into()))
+            .on_press(move || {
+                host.apply(
+                    &thread,
+                    Action::OpenFile {
+                        path: path.clone(),
+                        line: Some(line),
+                    },
+                )
+            })
+            .child(text("Reveal again"))
+    });
     host.apply(
         &thread,
         match (attachment, setup.open) {
@@ -255,6 +281,7 @@ pub fn surface_fixture_at(
     view()
         .flex_1()
         .child(text(move || format!("tabs:{}", tabs.get())))
+        .child(reveal_again)
         .child(file_preview_panel(SurfaceContext {
             host,
             thread,

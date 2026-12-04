@@ -1038,13 +1038,16 @@ struct LargeInput {
     asked: crate::files_2::RangesAsked,
     hold: Option<futures::future::Shared<futures::channel::oneshot::Receiver<()>>>,
     refuse: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The line a "Reveal again" button asks the open file for.
+    again: Option<f64>,
 }
 
 static LARGE: std::sync::Mutex<Option<LargeInput>> = std::sync::Mutex::new(None);
 static LARGE_START: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// A text file past the 1 MB read: the read holds its first megabyte, flagged truncated.
-fn large_setup(input: LargeInput) -> (Setup, Option<f64>) {
+/// A text file past the 1 MB read: the read holds its first megabyte, flagged truncated. A
+/// smaller file is read whole.
+fn large_setup(input: LargeInput) -> (Setup, Option<f64>, Option<f64>) {
     let LargeInput {
         path,
         bytes,
@@ -1052,6 +1055,7 @@ fn large_setup(input: LargeInput) -> (Setup, Option<f64>) {
         asked,
         hold,
         refuse,
+        again,
     } = input;
     let viewer = FakeViewer {
         ranges_asked: asked,
@@ -1059,11 +1063,12 @@ fn large_setup(input: LargeInput) -> (Setup, Option<f64>) {
         refuse_ranges: refuse,
         ..FakeViewer::default()
     };
-    let head = String::from_utf8(bytes[..1024 * 1024].to_vec()).expect("text fixture");
+    let head = bytes.len().min(1024 * 1024);
+    let head = String::from_utf8(bytes[..head].to_vec()).expect("text fixture");
     let mut view = contents(path, &head);
     if let Some(data) = view.data.as_mut() {
         let data = Rc::make_mut(data);
-        data.truncated = true;
+        data.truncated = bytes.len() > head.len();
         data.byte_length = bytes.len() as u64;
     }
     viewer.files.borrow_mut().insert(path.into(), view);
@@ -1076,16 +1081,18 @@ fn large_setup(input: LargeInput) -> (Setup, Option<f64>) {
         viewer,
         open: Some(path.into()),
     };
-    (setup, line)
+    (setup, line, again)
 }
 
 #[component]
 fn LargeCase() -> impl IntoElement {
     let input = LARGE.lock().expect("case slot").take().expect("case");
-    let (setup, line) = large_setup(input);
+    let (setup, line, again) = large_setup(input);
     view()
         .flex_1()
-        .child(crate::files_2::surface_fixture_at(setup, None, line))
+        .child(crate::files_2::surface_fixture_revealing(
+            setup, None, line, again,
+        ))
         .child(t3_ui::ui::toast::toast_provider(
             view(),
             t3_ui::ui::toast::Position::TopRight,
@@ -1148,6 +1155,82 @@ fn a_text_file_past_one_megabyte_is_read_whole_in_ranges_and_reveals_its_last_li
             } if path.0 == "/repo/logs/big.log"
         )));
     }
+}
+
+/// FilePreviewPanel passes a new `revealLine` to the open viewer, which scrolls; LargeTextViewer
+/// reads the file again only for a new URL or delimiter.
+#[test]
+fn a_line_revealed_in_an_open_file_scrolls_without_reading_it_again() {
+    let bytes = numbered(40_000);
+    let asked = crate::files_2::RangesAsked::default();
+    let mut app = start_large(
+        DESKTOP,
+        LargeInput {
+            path: "logs/big.log",
+            bytes,
+            line: Some(1.0),
+            asked: asked.clone(),
+            again: Some(39_990.0),
+            ..LargeInput::default()
+        },
+    );
+    app.wait_for("text:/^40,000 lines · [^I]/")
+        .expect("every line indexed");
+    app.wait_for("text:/^line 0000000 x+$/")
+        .expect("the first line");
+    let read = asked.lock().unwrap().len();
+    app.press("role:button[Reveal again]").expect("reveal");
+    app.wait_for("text:/^line 0039989 x+$/")
+        .expect("the open file scrolls to the line");
+    assert!(app.screen().shows("Full file"));
+    assert_eq!(
+        asked.lock().unwrap().len(),
+        read,
+        "a reveal in the open file read it again"
+    );
+    // A file inside the 1 MB read scrolls the same way.
+    let mut app = start_large(
+        DESKTOP,
+        LargeInput {
+            path: "small.log",
+            bytes: numbered(5_000),
+            line: Some(1.0),
+            again: Some(4_990.0),
+            ..LargeInput::default()
+        },
+    );
+    app.wait_for("text:/line 0000000 x+/")
+        .expect("the first line");
+    assert!(!app.screen().shows("line 0004989"));
+    app.press("role:button[Reveal again]").expect("reveal");
+    app.wait_for("text:/line 0004989 x+/")
+        .expect("the open file scrolls to the line");
+}
+
+/// LargeTextViewer hands VirtualTablePreview its `revealLine` only once `meta.complete`; a jump
+/// made while later ranges are outstanding would land on the last row indexed so far.
+#[test]
+fn a_requested_line_waits_for_the_whole_file_to_be_indexed() {
+    let (release, hold) = futures::channel::oneshot::channel::<()>();
+    let mut app = start_large(
+        DESKTOP,
+        LargeInput {
+            path: "big.log",
+            bytes: numbered(40_000),
+            line: Some(39_990.0),
+            hold: Some(hold.shared()),
+            ..LargeInput::default()
+        },
+    );
+    app.wait_for("text:256 lines · Indexing…")
+        .expect("the first screen is counted");
+    app.wait_for("text:/^line 0000000 x+$/")
+        .expect("first screen drawn");
+    drop(release);
+    app.wait_for("text:/^40,000 lines · [^I]/")
+        .expect("complete");
+    app.wait_for("text:/^line 0039989 x+$/")
+        .expect("the requested line once every line is indexed");
 }
 
 #[test]
@@ -1214,6 +1297,38 @@ fn a_large_table_hands_off_to_ranged_reads_and_a_failure_can_be_retried() {
     app.press("role:button[Show source]").expect("source");
     app.wait_for("text:/^60,001 lines · /")
         .expect("the same file as lines");
+}
+
+/// VirtualTablePreview names a column the first record leaves out by its letter
+/// (`header?.[column] ?? columnLabel(column)`), and past 1,024 columns says the source keeps
+/// them; this client has no Save file, so the notice names Source alone.
+#[test]
+fn a_wide_table_names_unnamed_columns_by_letter_and_points_to_the_source() {
+    let mut csv = b"name\n".to_vec();
+    let row = vec!["7"; 1_025].join(",");
+    while csv.len() <= 1024 * 1024 {
+        csv.extend_from_slice(row.as_bytes());
+        csv.push(b'\n');
+    }
+    let mut app = start_large(
+        DESKTOP,
+        LargeInput {
+            path: "wide.csv",
+            bytes: csv,
+            ..LargeInput::default()
+        },
+    );
+    app.wait_for("text:/ rows · 1,024 columns · [^I]/")
+        .expect("the table, capped at 1,024 columns");
+    app.wait_for("text:Showing the first 1,024 columns. Source retains every column.")
+        .expect("the notice");
+    assert!(
+        !app.screen().shows("Save"),
+        "no Save file here to retain them"
+    );
+    app.wait_for("text:name").expect("the named column");
+    app.wait_for("text:B")
+        .expect("the next column by its letter");
 }
 
 static CRUMB_FOLDERS: std::sync::LazyLock<crate::files_1::FolderListings> =

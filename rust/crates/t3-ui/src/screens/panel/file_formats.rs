@@ -113,7 +113,7 @@ fn preview_table(header: Option<Vec<String>>, rows: Vec<Vec<String>>) -> impl In
                 .app_class(tw("flex min-h-10 shrink-0 flex-wrap items-center gap-x-1 border-b border-border/60 px-3 py-2 text-xs text-muted-foreground tabular-nums")),
         )
         .child((columns >= TABLE_LIMITS.max_columns).then(|| {
-            file_surface_notice(t("Showing the first 1,024 columns. Source and Save retain every column."))
+            file_surface_notice(t("Showing the first 1,024 columns. Source retains every column."))
         }))
         .child(grid(header, rows, 0))
 }
@@ -177,7 +177,7 @@ fn grid(header: Option<Vec<String>>, rows: Vec<Vec<String>>, first_row: usize) -
 }
 
 /// VirtualTablePreview's `columnLabel`: A, B, … Z, AA, …
-fn column_label(column: usize) -> String {
+pub(super) fn column_label(column: usize) -> String {
     let mut label = String::new();
     let mut n = column + 1;
     while n > 0 {
@@ -238,7 +238,7 @@ pub(super) fn text_attachment_preview(
                             exists: None,
                         })),
                         computed(|| false),
-                        None,
+                        computed(|| None),
                     ))
                     .into_element(),
             },

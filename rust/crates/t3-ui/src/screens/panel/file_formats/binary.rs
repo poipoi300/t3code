@@ -326,7 +326,7 @@ fn archive_entry(archive: &Archive, index: usize) -> AnyElement {
                 path.to_owned(),
                 file,
                 computed(|| false),
-                None,
+                computed(|| None),
             ))
             .into_element();
     }
