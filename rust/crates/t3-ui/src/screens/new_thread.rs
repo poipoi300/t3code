@@ -17,6 +17,7 @@ use crate::screens::composer::attachments::{
     ComposerAttachments, composer_attach_button, composer_attachment_strip, left_out_files_toast,
     left_out_text_toast,
 };
+use crate::screens::composer::controls::draft_context_permissions;
 use crate::screens::composer::editor::{
     ComposerEditor, ComposerPasteDroppedCallback, ComposerPasteFoldCallback,
     ComposerPromptEditorProps, ComposerResolvers, ComposerSubmitCallback, EditorMode,
@@ -602,6 +603,12 @@ fn draft_chat_view(
     let mut footer = view().app_class(tw(
         "flex min-w-0 flex-nowrap items-center overflow-visible px-2 pb-2",
     ));
+    let permissions_editor = editor.clone();
+    let permissions = draft_context_permissions(
+        &initial.id,
+        computed(move || disabled.get() || busy.get()),
+        move || permissions_editor.focus(),
+    );
     if let Some(attachments) = attachments {
         footer = footer.child(
             view()
@@ -612,6 +619,7 @@ fn draft_chat_view(
     if let Some(props) = client.get().model_picker(&initial.id) {
         footer = footer.child(provider_model_picker(props));
     }
+    footer = footer.child(permissions);
     let actions = PrimaryActionsProps::new(
         Prop::bind(move || {
             let mut actions = draft(current)

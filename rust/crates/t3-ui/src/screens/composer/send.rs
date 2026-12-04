@@ -740,6 +740,14 @@ pub fn send_message<P: Platform + Clone + 'static>(
         }
     }
     client.thread_actions().clear_local_thread_error(key);
+    if options.settings.is_none() {
+        match client.composer_models(key).next_turn_permissions() {
+            Ok(settings) => options.settings = settings,
+            Err(error) => {
+                return Box::pin(async move { Err(SendError::Rejected(error.to_string())) });
+            }
+        }
+    }
     // The default text-only path is the composition root's own method.
     if mode == ComposerDispatchMode::Auto && options_is_text_only(&options) {
         return client.send_message(key, text);

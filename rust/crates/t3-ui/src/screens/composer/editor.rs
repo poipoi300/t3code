@@ -33,6 +33,7 @@ use t3_client::thread_views::{
 use crate::state::layout::{Pointer, layout_class, pointer};
 use crate::theme::{self, tw};
 
+use super::language_picker::{CodeBlockDisabled, CodeBlockView};
 use crate::runtime::tasks::watch;
 
 pub type SkillResolver = Arc<dyn Fn(&str) -> Option<(String, Option<String>)> + Send + Sync>;
@@ -556,7 +557,9 @@ impl ComposerEditor {
                 ))
                 .plugins(vec![plugin]),
         )?;
-        let session = EditorSession::new(state, NodeViews::new());
+        let mut views = NodeViews::new();
+        views.insert("codeBlock", Arc::new(CodeBlockView));
+        let session = EditorSession::new(state, views);
         let shared = data.clone();
         // SourceEditor owns canonical history; source-only rewrites never enter NSH's history.
         session.set_dispatch_transaction(Some(Arc::new(move |session, tr| {
@@ -1665,7 +1668,9 @@ pub fn composer_prompt_editor_tiptap(
     on_change: impl Fn(ComposerSnapshot) + 'static,
     on_paste_files: impl Fn(&RichEditorPastedFiles) + 'static,
 ) -> impl IntoElement {
-    composer_prompt_editor_tiptap_inner(editor, props, on_change, on_paste_files)
+    crate::ui::popover::with_popup_context(CodeBlockDisabled(props.disabled), move || {
+        composer_prompt_editor_tiptap_inner(editor, props, on_change, on_paste_files).into_element()
+    })
 }
 
 fn composer_prompt_editor_tiptap_inner(
@@ -1848,6 +1853,50 @@ fn composer_editor_classes(placeholder_class_name: &str) -> RichEditorClasses {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[component]
+    fn CodeLanguageSearch() -> impl IntoElement {
+        crate::theme::install(&crate::theme::ThemeChoice::default());
+        composer_prompt_editor_tiptap(
+            ComposerEditor::new(
+                "```rust\nfn main() {}\n```",
+                10,
+                EditorMode::Rich,
+                resolvers(),
+            )
+            .expect("editor"),
+            ComposerPromptEditorProps::default(),
+            |_| {},
+            |_| {},
+        )
+    }
+
+    #[test]
+    fn code_language_picker_shows_no_matches_and_resets_on_close() {
+        use nsh_engine::{EngineConfig, Root};
+        use nsh_testing::{Headless, WAIT};
+
+        let mut app = Headless::start(EngineConfig {
+            ui_sets: crate::registries(),
+            ..EngineConfig::new(Root::of::<CodeLanguageSearch>())
+        })
+        .unwrap();
+        app.wait_for("id:composer-editor").unwrap();
+        let trigger = "role:button[Code language: Rust]";
+        app.press(trigger).unwrap();
+        app.type_text("label:Search languages", "zzzzzzz").unwrap();
+        app.wait_for("No matching languages.").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for_gone("label:Search languages", WAIT).unwrap();
+        app.press(trigger).unwrap();
+        app.wait_for("JavaScript").unwrap();
+        assert!(!app.screen().shows("No matching languages."));
+        app.clear("label:Search languages").unwrap();
+        app.type_text("label:Search languages", "python").unwrap();
+        app.wait_for("role:option[Python]").unwrap();
+        app.press("role:option[Python]").unwrap();
+        app.wait_for("role:button[Code language: Python]").unwrap();
+    }
 
     fn resolvers() -> ComposerResolvers {
         ComposerResolvers {

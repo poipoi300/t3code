@@ -1,5 +1,5 @@
 //! Current composer actions, derived from the destination and the authoritative draft.
-use crate::{composition::ClientRuntime, platform::Platform, types::ThreadKey};
+use crate::{ClientError, composition::ClientRuntime, platform::Platform, types::ThreadKey};
 use futures::{StreamExt, stream::LocalBoxStream};
 use std::{cell::RefCell, rc::Rc};
 use t3_contracts::{
@@ -111,7 +111,8 @@ impl<P: Platform + Clone + 'static> ComposerActionsSession<P> {
 
     pub fn snapshot(&self) -> Rc<PrimaryActionState> {
         let question = self.runtime.pending_user_input(&self.key).view();
-        let models = self.runtime.composer_models(&self.key).snapshot();
+        let model_session = self.runtime.composer_models(&self.key);
+        let models = model_session.snapshot();
         let target = question.as_ref().map_or_else(
             || super::target::ComposerTarget::Thread(self.key.clone()),
             |view| super::target::ComposerTarget::Draft {
@@ -202,6 +203,7 @@ impl<P: Platform + Clone + 'static> ComposerActionsSession<P> {
             &contexts,
             review_contexts,
         );
+        drop(document);
         let follow_up = if facts.pending_approval {
             Some(FollowUpBehavior::Steer)
         } else {
@@ -253,11 +255,19 @@ impl<P: Platform + Clone + 'static> ComposerActionsSession<P> {
                 .and_then(|e| e.config.as_ref())
                 .zip(projection)
                 .and_then(|(config, projection)| {
-                    let settings = super::delivery_policy::ThreadSettings {
+                    let mut settings = super::delivery_policy::ThreadSettings {
                         model_selection: models.selection.clone(),
                         runtime_mode: projection.thread.runtime_mode,
                         interaction_mode: projection.thread.interaction_mode,
                     };
+                    if question.is_none() {
+                        match model_session.next_turn_permissions() {
+                            Ok(Some(next)) => settings = next,
+                            Ok(None) => {}
+                            Err(ClientError::InvalidPayload(reason)) => return Some(reason),
+                            Err(error) => return Some(error.to_string()),
+                        }
+                    }
                     let project = match &projection.thread.project_id {
                         IdOrIndex::Id(id) => Some(id),
                         IdOrIndex::Index(_) => None,
@@ -485,6 +495,55 @@ mod tests {
             }),
         );
         (pool, store, runtime, key, session)
+    }
+
+    #[test]
+    fn choosing_a_managed_allowed_mode_reenables_the_primary_send_action() {
+        use crate::testing::environment::{self, FakeEnvironment};
+        use serde_json::json;
+        use t3_contracts::provider_policy::RuntimeMode;
+
+        let mut pool = LocalPool::new();
+        let spawner = pool.spawner();
+        let spawn: crate::composition::Spawner =
+            Rc::new(move |future| spawner.spawn_local(future).unwrap());
+        let server = FakeEnvironment::new("env", spawn.clone());
+        server.edit_config(|config| {
+            config["managedPolicy"] = json!({
+                "organization": "Acme", "lockedSettings": [],
+                "limits": { "maxRuntimeMode": "approval-required" },
+            });
+        });
+        server.set_shell(environment::shell(&[("thread", "Thread")]));
+        server.set_thread(
+            "thread",
+            environment::projection("thread", "Thread", json!([]), json!([])),
+        );
+        let runtime = ClientRuntime::new(
+            server.platform(),
+            crate::ClientStore::default(),
+            OrchestrationV2CreationSource::Web,
+            spawn,
+        );
+        let key = ThreadKey {
+            environment: crate::types::EnvironmentId("env".into()),
+            thread: crate::types::ThreadId("thread".into()),
+        };
+        pool.run_until(runtime.pair(server.pairing())).unwrap();
+        pool.run_until(runtime.composer_drafts().load()).unwrap();
+        runtime.open_thread(&key);
+        pool.run_until_stalled();
+
+        let actions = runtime.composer_primary_actions(&key);
+        assert_eq!(
+            actions.snapshot().send_disabled_reason.as_deref(),
+            Some("Acme limits threads to Supervised.")
+        );
+        runtime
+            .composer_models(&key)
+            .set_permissions(None, RuntimeMode::ApprovalRequired)
+            .unwrap();
+        assert_eq!(actions.snapshot().send_disabled_reason, None);
     }
 
     #[test]

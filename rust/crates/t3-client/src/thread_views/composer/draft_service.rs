@@ -52,6 +52,12 @@ struct ObservedDraft {
     prompt_revision: u64,
 }
 
+#[derive(Default)]
+struct EditorTarget {
+    answer: Option<String>,
+    epoch: u64,
+}
+
 pub struct ComposerDraftService<P: Platform> {
     platform: Rc<P>,
     document: Rc<RefCell<Value>>,
@@ -59,7 +65,7 @@ pub struct ComposerDraftService<P: Platform> {
     baseline_live: RefCell<Value>,
     views: RefCell<BTreeMap<String, ObservedDraft>>,
     revisions: RefCell<BTreeMap<String, u64>>,
-    editor_targets: RefCell<BTreeMap<ThreadKey, String>>,
+    editor_targets: RefCell<BTreeMap<ThreadKey, EditorTarget>>,
     loaded: Cell<bool>,
     dirty: Cell<bool>,
     deadline: Cell<Option<u64>>,
@@ -191,22 +197,24 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
         self.editor_targets
             .borrow()
             .get(key)
-            .cloned()
+            .and_then(|target| target.answer.clone())
             .unwrap_or_else(|| self.thread_draft_key(key))
     }
+    pub fn editor_target_epoch(&self, key: &ThreadKey) -> u64 {
+        self.editor_targets
+            .borrow()
+            .get(key)
+            .map_or(0, |target| target.epoch)
+    }
+
     pub(crate) fn set_editor_target(&self, key: &ThreadKey, target: Option<String>) {
         let mut targets = self.editor_targets.borrow_mut();
-        if targets.get(key) == target.as_ref() {
+        if targets.get(key).and_then(|current| current.answer.as_ref()) == target.as_ref() {
             return;
         }
-        match target {
-            Some(target) => {
-                targets.insert(key.clone(), target);
-            }
-            None => {
-                targets.remove(key);
-            }
-        }
+        let current = targets.entry(key.clone()).or_default();
+        current.answer = target;
+        current.epoch = current.epoch.wrapping_add(1);
         drop(targets);
         self.changes.notify();
     }
@@ -393,7 +401,12 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
         });
         // The editor writes elsewhere only while it answers an agent's question, and an answer
         // carries no machines.
-        if self.editor_targets.borrow().contains_key(key) {
+        if self
+            .editor_targets
+            .borrow()
+            .get(key)
+            .is_some_and(|target| target.answer.is_some())
+        {
             pasted.records.retain(|record| {
                 !matches!(
                     record,
@@ -616,5 +629,27 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
                 }
             }
         }.boxed_local()
+    }
+}
+
+#[cfg(test)]
+mod editor_target_tests {
+    use super::*;
+
+    #[test]
+    fn entering_the_same_answer_again_has_a_new_target_epoch() {
+        let service = ComposerDraftService::new(Rc::new(crate::testing::FakePlatform::default()));
+        let key = ThreadKey {
+            environment: crate::types::EnvironmentId("machine".into()),
+            thread: crate::types::ThreadId("thread".into()),
+        };
+        service.set_editor_target(&key, Some("answer-a".into()));
+        let epoch = service.editor_target_epoch(&key);
+        service.set_editor_target(&key, Some("answer-a".into()));
+        assert_eq!(service.editor_target_epoch(&key), epoch);
+        service.set_editor_target(&key, Some("answer-b".into()));
+        service.set_editor_target(&key, Some("answer-a".into()));
+        assert_eq!(service.editor_draft_key(&key), "answer-a");
+        assert_ne!(service.editor_target_epoch(&key), epoch);
     }
 }

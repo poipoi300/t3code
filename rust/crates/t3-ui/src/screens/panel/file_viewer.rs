@@ -8,7 +8,7 @@
 
 use std::rc::Rc;
 
-use futures::{StreamExt, future::LocalBoxFuture, stream::LocalBoxStream};
+use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::LocalBoxStream};
 use nsh_core::prelude::*;
 use t3_client::{
     types::{EnvironmentId, ThreadKey},
@@ -970,6 +970,68 @@ fn attachment_file_preview(
     attachment: ChatFileAttachment,
     visible: Memo<bool>,
 ) -> impl IntoElement {
+    attachment_preview_content(viewer, environment, attachment, visible, "Attachment")
+}
+
+/// Supplies the live draft's bytes when the chosen format requests them with its read limit.
+pub type StagedAssetRead = Rc<dyn Fn(usize) -> Result<Vec<u8>, AssetReadError>>;
+
+struct StagedFileViewer(StagedAssetRead);
+
+impl FileViewerService for StagedFileViewer {
+    fn workspace(&self, _: &ThreadKey) -> Option<FilesWorkspace> {
+        None
+    }
+
+    fn workspace_mutation(&self, _: &ThreadKey) -> Option<String> {
+        None
+    }
+
+    fn can_write(&self, _: &EnvironmentId) -> bool {
+        false
+    }
+
+    fn read(&self, _: &EnvironmentId, _: &str, _: &str) -> Rc<dyn FileReadHandle> {
+        unreachable!("a staged attachment has no workspace file")
+    }
+
+    fn asset_bytes(
+        &self,
+        _: &EnvironmentId,
+        _: AssetResource,
+        limit: usize,
+        _: Option<String>,
+    ) -> LocalBoxFuture<'static, Result<Vec<u8>, AssetReadError>> {
+        let read = self.0.clone();
+        async move {
+            let bytes = read(limit)?;
+            if bytes.len() > limit {
+                return Err(AssetReadError::TooLarge);
+            }
+            Ok(bytes)
+        }
+        .boxed_local()
+    }
+}
+
+/// ComposerAttachmentStrip's draft preview for bytes already in the composer.
+pub fn staged_attachment_file_preview(
+    environment: EnvironmentId,
+    attachment: ChatFileAttachment,
+    read: StagedAssetRead,
+    visible: Memo<bool>,
+) -> AnyElement {
+    let viewer = FileViewerRuntime(Rc::new(StagedFileViewer(read)));
+    attachment_preview_content(viewer, environment, attachment, visible, "Draft").into_element()
+}
+
+fn attachment_preview_content(
+    viewer: FileViewerRuntime,
+    environment: EnvironmentId,
+    attachment: ChatFileAttachment,
+    visible: Memo<bool>,
+    origin: &'static str,
+) -> impl IntoElement {
     let ChatFileAttachment {
         id,
         name,
@@ -1037,10 +1099,7 @@ fn attachment_file_preview(
             view().app_class(tw(FILE_SURFACE_SUBHEADER_CLASS)).child(
                 view()
                     .app_class(tw("flex min-w-0 flex-1 items-center text-xs"))
-                    .child(
-                        text(t("Attachment"))
-                            .app_class(tw("shrink-0 px-0.5 text-muted-foreground")),
-                    )
+                    .child(text(t(origin)).app_class(tw("shrink-0 px-0.5 text-muted-foreground")))
                     .child(icon_with_class(
                         Icon::ChevronRight,
                         "mx-1 size-3.5 shrink-0 text-muted-foreground/60",

@@ -12,6 +12,7 @@ use crate::{
     view_logic::session::questions::{
         is_question_attachment_draft_key, question_request_draft_prefix,
     },
+    workspace::project_files::assets::AssetReadError,
 };
 use base64::Engine;
 use futures::stream::LocalBoxStream;
@@ -403,7 +404,7 @@ struct Session {
     connection: RefCell<Option<AttachmentConnection>>,
     uploads: RefCell<BTreeMap<String, UploadState>>,
     preparing: RefCell<Vec<AttachmentItem>>,
-    rewind_slots: Cell<usize>,
+    reserved_slots: Cell<usize>,
     side_chat_sending: Cell<bool>,
     uploaded: RefCell<BTreeMap<String, String>>,
     generation: Cell<u64>,
@@ -438,8 +439,8 @@ pub(crate) struct RewindReservation {
 impl Drop for RewindReservation {
     fn drop(&mut self) {
         self.session
-            .rewind_slots
-            .set(self.session.rewind_slots.get() - self.count);
+            .reserved_slots
+            .set(self.session.reserved_slots.get() - self.count);
     }
 }
 
@@ -500,6 +501,28 @@ impl crate::thread_views::thread_ops::rewind::PreparedRewindAttachments for Rewi
 /// One draft's host intake. The shared draft document is owned by the client's draft binding.
 #[derive(Clone)]
 pub struct AttachmentSession(Rc<Session>);
+/// One slot stays occupied while a thread transcript is being fetched.
+pub struct ThreadImportReservation {
+    client: AttachmentSession,
+    pub limit: usize,
+}
+
+impl Drop for ThreadImportReservation {
+    fn drop(&mut self) {
+        let slots = &self.client.0.reserved_slots;
+        slots.set(slots.get() - 1);
+    }
+}
+
+impl ThreadImportReservation {
+    pub async fn attach(self, file: IncomingFile) -> Result<(), ClientError> {
+        let client = self.client.clone();
+        // Byte intake claims its preparing slot before its first await.
+        drop(self);
+        client.intake_bytes(vec![file]).await?;
+        client.upload_pending().await
+    }
+}
 
 pub(crate) struct SideChatSendLease(AttachmentSession);
 
@@ -526,7 +549,7 @@ impl AttachmentSession {
             connection: RefCell::new(None),
             uploads: RefCell::new(BTreeMap::new()),
             preparing: RefCell::new(Vec::new()),
-            rewind_slots: Cell::default(),
+            reserved_slots: Cell::default(),
             side_chat_sending: Cell::default(),
             uploaded: RefCell::new(BTreeMap::new()),
             generation: Cell::new(0),
@@ -619,10 +642,23 @@ impl AttachmentSession {
         }
     }
     fn count(&self) -> usize {
-        self.held() + self.0.preparing.borrow().len() + self.0.rewind_slots.get()
+        self.held() + self.0.preparing.borrow().len() + self.0.reserved_slots.get()
     }
     pub fn remaining_slots(&self) -> usize {
         PROVIDER_SEND_TURN_MAX_ATTACHMENTS.saturating_sub(self.count())
+    }
+
+    pub fn reserve_thread_import(&self) -> Option<ThreadImportReservation> {
+        let limit = usize::try_from(self.capabilities().staging_limit()?).ok()?;
+        if !self.0.writable() || self.remaining_slots() == 0 {
+            return None;
+        }
+        let slots = &self.0.reserved_slots;
+        slots.set(slots.get() + 1);
+        Some(ThreadImportReservation {
+            client: self.clone(),
+            limit,
+        })
     }
 
     pub(crate) fn reserve_rewind(&self, count: usize) -> Result<RewindReservation, ClientError> {
@@ -639,7 +675,9 @@ impl AttachmentSession {
                 "Make room for this message's attachments in the composer before rewinding.".into(),
             ));
         }
-        self.0.rewind_slots.set(self.0.rewind_slots.get() + count);
+        self.0
+            .reserved_slots
+            .set(self.0.reserved_slots.get() + count);
         Ok(RewindReservation {
             session: self.0.clone(),
             count,
@@ -699,6 +737,35 @@ impl AttachmentSession {
         items.extend(self.0.preparing.borrow().iter().cloned());
         items
     }
+
+    fn with_file<R>(&self, id: &str, read: impl FnOnce(&Value) -> R) -> Option<R> {
+        let drafts = self.0.drafts.borrow();
+        let files = drafts["draftsByThreadKey"][&self.0.key]["files"].as_array()?;
+        files.iter().find(|file| file["id"] == id).map(read)
+    }
+
+    pub fn has_staged_preview_bytes(&self, id: &str) -> bool {
+        self.with_file(id, |file| staged_file_data(file).is_some())
+            .unwrap_or(false)
+    }
+
+    /// Reads the live draft's inline bytes under the requested viewer limit.
+    pub fn staged_preview_reader(
+        &self,
+        id: &str,
+    ) -> Option<impl Fn(usize) -> Result<Vec<u8>, AssetReadError> + use<>> {
+        if !self.has_staged_preview_bytes(id) {
+            return None;
+        }
+        let session = self.clone();
+        let id = id.to_owned();
+        Some(move |limit| {
+            session
+                .with_file(&id, |file| read_staged_file(file, limit))
+                .ok_or(AssetReadError::Unavailable)?
+        })
+    }
+
     pub fn image_referenced(&self, id: &str) -> bool {
         let context_id = web_drafts::kind_context_id("image", id);
         crate::view_logic::context_references::collect_references(
@@ -1030,7 +1097,7 @@ impl AttachmentSession {
                         // Another answer may have taken the request's last slot during the read;
                         // the draft's own limit is `add_images`'s.
                         if answer
-                            && self.held() + self.0.rewind_slots.get()
+                            && self.held() + self.0.reserved_slots.get()
                                 >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS
                         {
                             error = Some(full());
@@ -1059,7 +1126,7 @@ impl AttachmentSession {
                     } else {
                         let current = self.draft();
                         let files = current["files"].as_array().map_or(&[][..], Vec::as_slice);
-                        if self.held() + self.0.rewind_slots.get()
+                        if self.held() + self.0.reserved_slots.get()
                             >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS
                             && !files.iter().any(|marker| {
                                 web_content::needs_reattach(marker)
@@ -1456,6 +1523,35 @@ async fn delete_upload(endpoint: &SessionEndpoint, id: &str) -> Result<(), Clien
     Ok(())
 }
 
+fn staged_file_data(file: &Value) -> Option<&str> {
+    let (header, data) = file["dataUrl"]
+        .as_str()?
+        .strip_prefix("data:")?
+        .split_once(',')?;
+    (header.ends_with(";base64") && !data.is_empty() && data.len().is_multiple_of(4))
+        .then_some(data)
+}
+
+fn read_staged_file(file: &Value, limit: usize) -> Result<Vec<u8>, AssetReadError> {
+    if file["sizeBytes"]
+        .as_u64()
+        .is_some_and(|size| size > limit as u64)
+    {
+        return Err(AssetReadError::TooLarge);
+    }
+    let data = staged_file_data(file).ok_or(AssetReadError::Unavailable)?;
+    let padding = data.len() - data.trim_end_matches('=').len();
+    if padding > 2 {
+        return Err(AssetReadError::Unavailable);
+    }
+    if data.len() / 4 * 3 - padding > limit {
+        return Err(AssetReadError::TooLarge);
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|_| AssetReadError::Unavailable)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1541,6 +1637,66 @@ mod tests {
             source: None,
             insertion: None,
         }
+    }
+
+    #[test]
+    fn only_inline_draft_files_have_preview_bytes_and_decoding_obeys_the_limit() {
+        block_on(async {
+            let (platform, client) = session();
+            platform.push_host(Ok(HostReply::Bytes(b"name,n\nalpha,4\n".to_vec())));
+            client
+                .intake(vec![resource("on-disk.csv", "text/csv")])
+                .await
+                .unwrap();
+            client
+                .intake_bytes(vec![file("inline.csv", "text/csv", b"name,n\nalpha,4\n")])
+                .await
+                .unwrap();
+            let items = client.items();
+            let host = &items
+                .iter()
+                .find(|file| file.name == "on-disk.csv")
+                .unwrap()
+                .id;
+            let inline = &items
+                .iter()
+                .find(|file| file.name == "inline.csv")
+                .unwrap()
+                .id;
+            assert!(!client.has_staged_preview_bytes(host));
+            assert!(client.staged_preview_reader(host).is_none());
+            assert!(client.has_staged_preview_bytes(inline));
+            let read = client.staged_preview_reader(inline).unwrap();
+            assert_eq!(read(15).unwrap(), b"name,n\nalpha,4\n");
+            assert_eq!(read(14), Err(AssetReadError::TooLarge));
+            // The encoded length still limits a file whose metadata understates its size.
+            let mut drafts = client.0.drafts.borrow_mut();
+            let files = drafts["draftsByThreadKey"]["env:thread"]["files"]
+                .as_array_mut()
+                .unwrap();
+            files.iter_mut().find(|file| file["id"] == *inline).unwrap()["sizeBytes"] = json!(14);
+            drop(drafts);
+            assert_eq!(read(14), Err(AssetReadError::TooLarge));
+        });
+    }
+
+    #[test]
+    fn a_pending_transcript_holds_one_slot_until_it_is_attached_or_cancelled() {
+        block_on(async {
+            let (_, client) = session();
+            let available = client.remaining_slots();
+            let cancelled = client.reserve_thread_import().unwrap();
+            assert_eq!(client.remaining_slots(), available - 1);
+            drop(cancelled);
+            assert_eq!(client.remaining_slots(), available);
+            let active = client.reserve_thread_import().unwrap();
+            active
+                .attach(file("thread.jsonl", "application/x-ndjson", b"{}\n"))
+                .await
+                .unwrap();
+            assert_eq!(client.items().len(), 1);
+            assert_eq!(client.remaining_slots(), available - 1);
+        });
     }
 
     #[test]

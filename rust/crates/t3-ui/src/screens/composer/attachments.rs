@@ -10,24 +10,137 @@ use t3_client::ClientError;
 use t3_client::platform::HostResource;
 use t3_client::services::assets::{file_attachment_too_large_message, format_attachment_size};
 use t3_client::thread_views::composer::attachment_intake::{
-    AttachmentItem, AttachmentSession, FileKind, IncomingFile, UploadState, classify,
-    resource_from_uri, should_handle_paste,
+    AttachmentItem, AttachmentSession, FileKind, IncomingFile, ThreadImportReservation,
+    UploadState, classify, resource_from_uri, should_handle_paste,
 };
 use t3_client::thread_views::composer::paste_context::plan_paste;
 use t3_contracts::chat_attachment::{
-    PROVIDER_SEND_TURN_MAX_ATTACHMENTS, PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+    ChatFileAttachment, ChatFileAttachmentType, PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+    PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
 };
 
 use crate::i18n::{Text as UiText, Value, t, tr};
+use crate::screens::panel::file_viewer::{StagedAssetRead, staged_attachment_file_preview};
 use crate::theme::{palette, tw};
 use crate::ui::button::{ButtonContent, ButtonSize, ButtonVariant, button};
 use crate::ui::confirm::{ConfirmDialogOptions, ConfirmDialogVariant, request_confirm_dialog};
-use crate::ui::dialog::{PopupOptions, dialog, dialog_popup};
+use crate::ui::dialog::{MaxWidth, PopupOptions, dialog, dialog_popup, dialog_title};
 use crate::ui::icon::{Icon, icon};
 use crate::ui::toast::{self, ToastOptions};
 use crate::ui::tooltip::{TooltipOptions, tooltip, tooltip_create_handle};
 
 use crate::runtime::tasks::{TaskOwner, watch};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_engine::{EngineConfig, Root};
+    use nsh_testing::Headless;
+    use serde_json::json;
+    use std::{cell::RefCell, sync::Arc};
+    use t3_client::{testing::FakePlatform, types::EnvironmentId};
+
+    use crate::screens::panel::file_formats::{
+        FileMediaPlatform, FileMediaRuntime, FontSpecimen, PlaybackKind,
+    };
+
+    struct PreviewMedia;
+
+    impl FileMediaPlatform for PreviewMedia {
+        fn playback(
+            &self,
+            kind: PlaybackKind,
+            name: String,
+            bytes: Arc<Vec<u8>>,
+            _visible: Memo<bool>,
+        ) -> AnyElement {
+            assert_eq!(kind, PlaybackKind::Video);
+            assert_eq!(name, "clip.mp4");
+            assert_eq!(bytes.as_slice(), b"video bytes");
+            text(String::from("Mounted video playback")).into_element()
+        }
+
+        fn font(&self, _: Arc<FontSpecimen>) -> AnyElement {
+            unreachable!("no font in this draft")
+        }
+    }
+
+    #[component]
+    fn StagedAttachments() -> impl IntoElement {
+        crate::theme::install(&crate::theme::ThemeChoice::default());
+        provide_context(FileMediaRuntime(Rc::new(PreviewMedia)));
+        let draft = json!({"draftsByThreadKey": {"env:thread": {"files": [
+            {"id":"table","type":"file","name":"data.csv","mimeType":"text/csv",
+             "sizeBytes":15,"dataUrl":"data:text/csv;base64,bmFtZSxuCkFscGhhLDQK"},
+            {"id":"video","type":"file","name":"clip.mp4","mimeType":"video/mp4",
+             "sizeBytes":11,"dataUrl":"data:video/mp4;base64,dmlkZW8gYnl0ZXM="},
+            {"id":"missing","type":"file","name":"missing.pdf","mimeType":"application/pdf",
+             "sizeBytes":43,"file":null},
+            {"id":"host","type":"file","name":"host.csv","mimeType":"text/csv",
+             "sizeBytes":15,"fileUri":"file:///example/host.csv","file":"file:///example/host.csv"},
+            {"id":"uploaded","type":"file","name":"uploaded.pdf","mimeType":"application/pdf",
+             "sizeBytes":43,"fileUri":"","file":null,"uploadedAttachmentId":"server-id","uploadEnvironmentId":"env"},
+            {"id":"large","type":"file","name":"large.csv","mimeType":"text/csv",
+             "sizeBytes":1048577,"dataUrl":"data:text/csv;base64,bmFtZSxuCkFscGhhLDQK"},
+        ]}}});
+        let client = AttachmentSession::new(
+            Rc::new(FakePlatform::default()),
+            Rc::new(RefCell::new(draft)),
+            "env:thread".into(),
+            EnvironmentId("env".into()),
+        );
+        composer_attachment_strip(ComposerAttachments::new(client, signal(false)))
+    }
+
+    fn mount_staged_attachments() -> Headless {
+        Headless::start(EngineConfig {
+            ui_sets: crate::registries(),
+            viewport: size(px(1024.0), px(768.0)),
+            ..EngineConfig::new(Root::of::<StagedAttachments>())
+        })
+        .expect("mount composer attachments")
+    }
+
+    #[test]
+    fn staged_document_opens_with_the_shared_file_preview() {
+        let mut app = mount_staged_attachments();
+        app.wait_for("data.csv").unwrap();
+        app.press("role:button[data.csv]").unwrap();
+        app.wait_for("Alpha").unwrap();
+        assert!(app.screen().matches("role:dialog[data.csv]").unwrap());
+        app.press_key("escape").unwrap();
+        app.wait_for_gone("Alpha", nsh_testing::WAIT).unwrap();
+    }
+
+    #[test]
+    fn staged_video_opens_with_the_shared_player() {
+        let mut app = mount_staged_attachments();
+        app.wait_for("role:button[Play clip.mp4]").unwrap();
+        app.press("role:button[Play clip.mp4]").unwrap();
+        app.wait_for("Mounted video playback").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for_gone("Mounted video playback", nsh_testing::WAIT)
+            .unwrap();
+    }
+
+    #[test]
+    fn staged_preview_checks_the_format_byte_limit_and_requires_a_file() {
+        let mut app = mount_staged_attachments();
+        app.wait_for("missing.pdf").unwrap();
+        for button in [
+            "role:button[missing.pdf]",
+            "role:button[host.csv]",
+            "role:button[uploaded.pdf]",
+        ] {
+            assert!(app.screen().matches(button).unwrap());
+            assert!(app.press(button).unwrap_err().contains("disabled"));
+        }
+        assert!(!app.screen().matches("role:dialog").unwrap());
+        app.press("role:button[large.csv]").unwrap();
+        app.wait_for("Preview limited to files under 1 MB.")
+            .unwrap();
+    }
+}
 
 fn left_out_toast(title: &'static str, description: &'static str) {
     toast::toast_manager().add(toast::stacked_thread_toast(ToastOptions {
@@ -90,6 +203,7 @@ pub struct ComposerAttachments {
     error: Signal<Option<UiText>>,
     preview: Signal<Option<AttachmentItem>>,
     preview_open: Signal<bool>,
+    file_preview_open: Signal<bool>,
     /// For a question's answer: whether it takes files.
     accepts: Option<Signal<bool>>,
     owner: TaskOwner,
@@ -110,7 +224,10 @@ impl ComposerAttachments {
         let source = client.clone();
         watch(async move {
             while changes.next().await.is_some() {
-                items.set(Rc::new(source.items()));
+                let next = source.items();
+                if items.with_untracked(|items| items.as_ref() != &next) {
+                    items.set(Rc::new(next));
+                }
                 revision.update(|value| *value += 1);
             }
         });
@@ -122,6 +239,7 @@ impl ComposerAttachments {
             error: signal(None),
             preview: signal(None),
             preview_open: signal(false),
+            file_preview_open: signal(false),
             accepts: None,
             owner: TaskOwner::here(),
         }
@@ -142,7 +260,6 @@ impl ComposerAttachments {
     }
 
     pub fn items(self) -> Rc<Vec<AttachmentItem>> {
-        self.revision.get();
         self.items.get()
     }
     pub fn error(self) -> Option<UiText> {
@@ -383,6 +500,23 @@ impl ComposerAttachments {
         self.intake(Vec::new(), resources);
     }
 
+    pub(super) fn reserve_thread_import(self) -> Option<ThreadImportReservation> {
+        if self.disabled.get_untracked() || self.refuses() {
+            return None;
+        }
+        self.client.with(|client| client.reserve_thread_import())
+    }
+
+    pub(super) async fn add_thread_import(
+        self,
+        reservation: ThreadImportReservation,
+        file: IncomingFile,
+    ) {
+        if !self.disabled.get_untracked() && !self.refuses() {
+            self.report(reservation.attach(file).await);
+        }
+    }
+
     fn intake(self, files: Vec<IncomingFile>, resources: Vec<HostResource>) {
         if self.refuses() {
             if !files.is_empty() || !resources.is_empty() {
@@ -436,6 +570,7 @@ impl ComposerAttachments {
                 .with(|item| item.as_ref().is_some_and(|item| item.id == id))
             {
                 self.preview_open.set(false);
+                self.file_preview_open.set(false);
             }
         });
     }
@@ -450,16 +585,32 @@ impl ComposerAttachments {
         });
     }
 
+    fn preview_available(self, item: &AttachmentItem) -> bool {
+        !item.needs_reattach
+            && item.upload != UploadState::Preparing
+            && if item.image {
+                item.preview.is_some()
+            } else {
+                self.client
+                    .with(|client| client.has_staged_preview_bytes(&item.id))
+            }
+    }
+
+    fn preview_disabled(self, item: &AttachmentItem) -> bool {
+        self.revision.get();
+        !self.preview_available(item)
+    }
+
     fn open(self, item: AttachmentItem) {
-        if item.needs_reattach || item.upload == UploadState::Preparing {
+        if !self.preview_available(&item) {
             return;
         }
-        // PRV-4 and FILES-2 own video/document viewers; do not manufacture a placeholder preview.
-        if !item.image || item.preview.is_none() {
-            return;
-        }
-        self.preview.set(Some(item));
-        self.preview_open.set(true);
+        let image = item.image;
+        batch(|| {
+            self.preview.set(Some(item));
+            self.preview_open.set(image);
+            self.file_preview_open.set(!image);
+        });
     }
 }
 
@@ -633,85 +784,110 @@ fn retry_button(
 pub fn composer_attachment_media_row(state: ComposerAttachments) -> impl IntoElement {
     dynamic(move || {
         let items = state.items();
-        let media: Vec<_> = items
-            .iter()
-            .filter(|item| item.image || item.video)
-            .collect();
-        if media.is_empty() {
-            return None;
-        }
-        let mut row = view().app_class(tw("mb-3 flex max-w-full gap-2 flex-wrap"));
-        for item in media {
-            let selected = item.clone();
-            let selected_for_open = selected.clone();
-            let preparing = item.upload == UploadState::Preparing;
-            let mut tile = view().app_class(tw("group/attachment shrink-0 bg-background relative h-16 w-16 overflow-hidden rounded-lg border border-border/80"))
-                .child(nsh_base::button()
-                    .accessibility_label(Some(SharedString::from(tr("Preview {name}", &[("name", Value::Text(item.name.clone()))]))))
-                    .disabled(preparing || !item.image || item.preview.is_none())
-                    .on_press(move || state.open(selected_for_open.clone()))
-                    .app_class(tw("h-full w-full cursor-zoom-in"))
-                    .child(composer_image_thumbnail(&selected, "h-full w-full object-cover")));
-            if preparing || item.upload == UploadState::Uploading {
-                tile = tile.child(text(if preparing { t("Preparing") } else { t("Uploading") })
-                    .app_class(tw("pointer-events-none absolute inset-x-0 bottom-0 bg-background/85 px-1 text-center text-3xs text-foreground")));
+        untracked(|| {
+            let media: Vec<_> = items
+                .iter()
+                .filter(|item| item.image || item.video)
+                .collect();
+            if media.is_empty() {
+                return None;
             }
-            if item.non_persisted {
-                tile = tile.child(view().label(t("Draft attachment may not persist"))
+            let mut row = view().app_class(tw("mb-3 flex max-w-full gap-2 flex-wrap"));
+            for item in media {
+                let selected = item.clone();
+                let selected_for_open = selected.clone();
+                let selected_for_disable = selected.clone();
+                let preparing = item.upload == UploadState::Preparing;
+                let label = if item.image {
+                    "Preview {name}"
+                } else {
+                    "Play {name}"
+                };
+                let mut tile = view().app_class(tw("group/attachment shrink-0 bg-background relative h-16 w-16 overflow-hidden rounded-lg border border-border/80"))
+                .child(nsh_base::button()
+                    .accessibility_label(Some(SharedString::from(tr(label, &[("name", Value::Text(item.name.clone()))]))))
+                    .disabled(move || state.preview_disabled(&selected_for_disable))
+                    .on_press(move || state.open(selected_for_open.clone()))
+                    .app_class(tw(if item.image { "h-full w-full cursor-zoom-in" } else {
+                        "flex h-full w-full cursor-zoom-in items-center justify-center bg-black text-white"
+                    }))
+                    .child(if item.image {
+                        composer_image_thumbnail(&selected, "h-full w-full object-cover")
+                    } else {
+                        crate::ui::icon::icon_with_class(Icon::Play, "size-5").into_element()
+                    }));
+                if preparing || item.upload == UploadState::Uploading {
+                    tile = tile.child(text(if preparing { t("Preparing") } else { t("Uploading") })
+                    .app_class(tw("pointer-events-none absolute inset-x-0 bottom-0 bg-background/85 px-1 text-center text-3xs text-foreground")));
+                }
+                if item.non_persisted {
+                    tile = tile.child(view().label(t("Draft attachment may not persist"))
                     .app_class(tw("absolute left-1 top-1 inline-flex items-center justify-center rounded bg-background/85 p-0.5 text-warning-foreground"))
                     .child(icon(Icon::CircleAlert, 12.0, move || palette().warning_foreground)));
+                }
+                row = row.child(
+                    tile.child(retry_button(state, item, true))
+                        .child(remove_button(state, item, true)),
+                );
             }
-            row = row.child(
-                tile.child(retry_button(state, item, true))
-                    .child(remove_button(state, item, true)),
-            );
-        }
-        Some(row)
+            Some(row)
+        })
     })
 }
 
 pub fn composer_attachment_file_list(state: ComposerAttachments) -> impl IntoElement {
     dynamic(move || {
         let items = state.items();
-        let files: Vec<_> = items
-            .iter()
-            .filter(|item| !item.image && !item.video)
-            .collect();
-        if files.is_empty() {
-            return None;
-        }
-        let mut list = view().app_class(tw("mb-3 flex flex-col gap-1"));
-        for item in files {
-            let status = if item.needs_reattach {
-                if state.client.with(|client| {
-                    client
-                        .capabilities()
-                        .staging_limit()
-                        .is_some_and(|limit| item.size <= limit)
-                }) {
-                    t("Attach again")
-                } else {
-                    t("Remove to send")
-                }
-            } else if item.upload == UploadState::Preparing {
-                t("Preparing")
-            } else if item.upload == UploadState::Uploading {
-                t("Uploading")
-            } else {
-                format_attachment_size(item.size)
-            };
-            list = list.child(view().app_class(tw("flex min-w-0 items-center gap-2 py-1 text-sm text-foreground"))
+        untracked(|| {
+            let files: Vec<_> = items
+                .iter()
+                .filter(|item| !item.image && !item.video)
+                .collect();
+            if files.is_empty() {
+                return None;
+            }
+            let mut list = view().app_class(tw("mb-3 flex flex-col gap-1"));
+            for item in files {
+                let selected = item.clone();
+                let selected_for_disable = selected.clone();
+                let status = {
+                    let item = item.clone();
+                    move || {
+                        if item.needs_reattach {
+                            state.revision.get();
+                            if state.client.with(|client| {
+                                client
+                                    .capabilities()
+                                    .staging_limit()
+                                    .is_some_and(|limit| item.size <= limit)
+                            }) {
+                                t("Attach again")
+                            } else {
+                                t("Remove to send")
+                            }
+                        } else if item.upload == UploadState::Preparing {
+                            t("Preparing")
+                        } else if item.upload == UploadState::Uploading {
+                            t("Uploading")
+                        } else {
+                            format_attachment_size(item.size)
+                        }
+                    }
+                };
+                list = list.child(view().app_class(tw("flex min-w-0 items-center gap-2 py-1 text-sm text-foreground"))
                 // PierreEntryIcon is not a shared primitive yet; request the file glyph seam.
                 .child(icon(Icon::File, 16.0, move || palette().muted_foreground))
                 .child(nsh_base::button()
-                    .accessibility_label(Some(SharedString::from(tr("Preview {name}", &[("name", Value::Text(item.name.clone()))]))))
-                    .disabled(true) // FILES-2 owns the document preview; no dead enabled control.
+                    .accessibility_label(Some(SharedString::from(item.name.clone())))
+                    .disabled(move || state.preview_disabled(&selected_for_disable))
+                    .on_press(move || state.open(selected.clone()))
                     .app_class(tw("min-w-0 flex-1 truncate text-left hover:underline focus-visible:outline-2"))
                     .child(text(item.name.clone())))
                 .child(text(status).app_class(tw("shrink-0 text-xs text-secondary-label")))
                 .child(retry_button(state, item, false)).child(remove_button(state, item, false)));
-        }
-        Some(list)
+            }
+            Some(list)
+        })
     })
 }
 
@@ -734,11 +910,87 @@ pub fn composer_image_preview_dialog(state: ComposerAttachments) -> impl IntoEle
     })
 }
 
+fn composer_file_preview_dialog(state: ComposerAttachments) -> impl IntoElement {
+    dialog(state.file_preview_open, move |dialog_state| {
+        dialog_popup(
+            dialog_state,
+            PopupOptions {
+                max_width: MaxWidth::FourXl,
+                show_close_button: false,
+                ..Default::default()
+            },
+            move || {
+                state.preview.get().map_or_else(
+                    || view().into_element(),
+                    |item| {
+                        let title = item.name.clone();
+                        view()
+                            .child(
+                                view()
+                                    .app_class(tw("hidden"))
+                                    .child(dialog_title(dialog_state, move || {
+                                        UiText::content(title.clone())
+                                    })),
+                            )
+                            .child(composer_file_preview(state, item))
+                            .into_element()
+                    },
+                )
+            },
+        )
+    })
+}
+
+fn composer_file_preview(state: ComposerAttachments, item: AttachmentItem) -> AnyElement {
+    let session = state.client.get();
+    let Some(read) = session.staged_preview_reader(&item.id) else {
+        return view().into_element();
+    };
+    let read: StagedAssetRead = Rc::new(read);
+    let remove = item.id.clone();
+    view()
+        .h(move || px((window().height.0 * 0.85).min(832.0)))
+        .app_class(tw("flex min-h-0 flex-col overflow-hidden"))
+        .child(
+            view()
+                .app_class(tw("flex shrink-0 justify-end gap-1"))
+                .child(
+                    nsh_base::button()
+                        .accessibility_label(Some(t("Remove from draft").into()))
+                        .app_class(tw("rounded-md p-1 hover:bg-accent"))
+                        .on_press(move || state.remove(&remove))
+                        .child(crate::ui::icon::icon_with_class(Icon::Trash2, "size-4")),
+                )
+                .child(
+                    nsh_base::button()
+                        .accessibility_label(Some(t("Close").into()))
+                        .app_class(tw("rounded-md p-1 hover:bg-accent"))
+                        .on_press(move || state.file_preview_open.set(false))
+                        .child(crate::ui::icon::icon_with_class(Icon::X, "size-4")),
+                ),
+        )
+        .child(staged_attachment_file_preview(
+            session.environment().clone(),
+            ChatFileAttachment {
+                r#type: ChatFileAttachmentType::File,
+                id: item.id,
+                name: item.name,
+                mime_type: item.mime,
+                size_bytes: item.size,
+                source: None,
+            },
+            read,
+            computed(move || state.file_preview_open.get()),
+        ))
+        .into_element()
+}
+
 pub fn composer_attachment_strip(state: ComposerAttachments) -> impl IntoElement {
     view()
         .child(composer_attachment_media_row(state))
         .child(composer_attachment_file_list(state))
         .child(composer_image_preview_dialog(state))
+        .child(composer_file_preview_dialog(state))
 }
 
 /// Already-uploaded attachments on the queued message being edited.

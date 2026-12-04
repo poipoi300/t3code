@@ -1,9 +1,8 @@
 //! Port of apps/web/src/components/chat/useComposerResume.ts `onResume`: resumes an interrupted
 //! run ("Continue where you left off.") and/or releases the turns held in the thread's queue.
 //!
-//! Not ported: `persistThreadSettingsForNextTurn` (runtime mode and branch for the next turn). The
-//! Rust composer offers no runtime-mode control yet, so the thread's own settings are the ones the
-//! web would persist; the branch-mismatch case waits on the worktree lane.
+//! Runtime mode follows the composer's draft before continuing an interrupted run.
+//! The branch-mismatch case of `persistThreadSettingsForNextTurn` is handled separately.
 use std::{cell::RefCell, collections::BTreeSet};
 use t3_contracts::orchestration_v2::{
     CommandMessageDispatch, OrchestrationV2Command, OrchestrationV2CreationSource,
@@ -126,7 +125,19 @@ pub(crate) async fn resume_thread<P: Platform + Clone + 'static>(
         return dispatch(platform, &endpoint, key, queue_resume()?).await;
     };
     // Read before the first await, as the web does: the model the composer shows now.
-    let selection = runtime.composer_models(key).snapshot().selection.clone();
+    let models = runtime.composer_models(key);
+    let selection = models.snapshot().selection.clone();
+    if let Some(settings) = models.next_turn_permissions()?
+        && settings.runtime_mode != projection.thread.runtime_mode
+    {
+        let mode = serde_json::from_value(serde_json::json!({
+            "type": "thread.runtime-mode.set",
+            "commandId": operations::allocate_command_id(platform, None)?,
+            "threadId": key.thread,
+            "runtimeMode": settings.runtime_mode,
+        }))?;
+        dispatch(platform, &endpoint, key, mode).await?;
+    }
     let mut input = serde_json::json!({
         "commandId": operations::allocate_command_id(platform, None)?,
         "threadId": key.thread,

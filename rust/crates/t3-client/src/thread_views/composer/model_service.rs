@@ -25,6 +25,7 @@ use t3_contracts::{
     orchestration_v2::*,
     orchestration_v2_id_table::IdOrIndex,
     provider_instance::ProviderInstanceId,
+    provider_policy::RuntimeMode,
     rpc::{
         WsOrchestrationV2DispatchCommandRpc, WsServerRefreshProvidersRpc, WsServerUpdateSettingsRpc,
     },
@@ -65,6 +66,79 @@ pub struct ComposerModelsView {
     pub traits: ModelTraitsView,
     pub state: ModelCatalogState,
     pub can_refresh: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposerPermissions {
+    pub requested: RuntimeMode,
+    pub selected: RuntimeMode,
+    pub default: RuntimeMode,
+    pub options: Vec<(RuntimeMode, Option<String>)>,
+    pub requested_denial: Option<String>,
+}
+
+impl ComposerPermissions {
+    fn should_pick(&self, mode: RuntimeMode) -> Result<bool, ClientError> {
+        match self.options.iter().find(|(option, _)| *option == mode) {
+            Some((_, None)) => Ok(mode != self.requested),
+            Some((_, Some(reason))) => Err(ClientError::InvalidPayload(reason.clone())),
+            None => Err(ClientError::SessionChanged),
+        }
+    }
+}
+
+const COMPOSER_MODES: [RuntimeMode; 4] = [
+    RuntimeMode::ApprovalRequired,
+    RuntimeMode::AutoAcceptEdits,
+    RuntimeMode::Auto,
+    RuntimeMode::FullAccess,
+];
+
+fn composer_permissions(
+    requested: RuntimeMode,
+    default: RuntimeMode,
+    supported: Option<&[RuntimeMode]>,
+    ceiling: Option<(&str, RuntimeMode)>,
+) -> ComposerPermissions {
+    let supported = supported
+        .filter(|modes| !modes.is_empty())
+        .unwrap_or(&COMPOSER_MODES);
+    let mut options = Vec::new();
+    let policy_limit = ceiling.and_then(|(organization, ceiling)| {
+        let rank = COMPOSER_MODES.iter().position(|mode| *mode == ceiling)?;
+        Some((
+            rank,
+            format!(
+                "{organization} limits threads to {}.",
+                crate::services::settings::models::runtime_mode_label(&ceiling)
+            ),
+        ))
+    });
+    let denial = |rank| {
+        policy_limit
+            .as_ref()
+            .filter(|(ceiling, _)| rank > *ceiling)
+            .map(|(_, message)| message.clone())
+    };
+    for (rank, mode) in COMPOSER_MODES.into_iter().enumerate() {
+        if supported.contains(&mode) {
+            options.push((mode, denial(rank)));
+        }
+    }
+    ComposerPermissions {
+        requested,
+        selected: if supported.contains(&requested) {
+            requested
+        } else {
+            options.first().map_or(requested, |(mode, _)| *mode)
+        },
+        default,
+        options,
+        requested_denial: COMPOSER_MODES
+            .iter()
+            .position(|mode| *mode == requested)
+            .and_then(denial),
+    }
 }
 #[derive(Clone)]
 struct Favorite {
@@ -246,6 +320,118 @@ impl<P: Platform + Clone + 'static> ComposerModelsSession<P> {
             .or_insert_with(|| crate::services::resources::LocalLimiter::new(1))
             .acquire()
     }
+
+    pub fn permissions(&self, draft_id: Option<&str>) -> Option<ComposerPermissions> {
+        let config = self.config()?;
+        let selected = self.snapshot().selection.instance_id.clone();
+        let supported = config
+            .providers
+            .0
+            .iter()
+            .find(|provider| provider.instance_id == selected)
+            .and_then(|provider| provider.supported_runtime_modes.as_ref()?.as_ref())
+            .map(|modes| modes.0.as_slice());
+        let ceiling = config.managed_policy.as_ref().and_then(|policy| {
+            Some((
+                policy.organization.0.as_str(),
+                policy.limits.as_ref()?.max_runtime_mode?,
+            ))
+        });
+        let drafts = self.runtime.composer_drafts();
+        let id = drafts.thread_draft_key(&self.key);
+        let document = drafts.document();
+        let document = document.borrow();
+        let (project, requested) = if let Some(draft_id) = draft_id {
+            let session = &document["draftThreadsByThreadKey"][draft_id];
+            if session["environmentId"] != self.key.environment.0
+                || session["threadId"] != self.key.thread.0
+            {
+                return None;
+            }
+            (
+                session["projectId"]
+                    .as_str()
+                    .map(|project| crate::types::ProjectId(project.into())),
+                serde_json::from_value(session["runtimeMode"].clone()).ok(),
+            )
+        } else {
+            let thread = self.runtime.thread_actions().thread_shell(&self.key)?;
+            let requested =
+                serde_json::from_value(document["draftsByThreadKey"][&id]["runtimeMode"].clone())
+                    .unwrap_or(thread.runtime_mode);
+            (Some(thread.project_id.clone()), Some(requested))
+        };
+        let default = crate::services::settings::scoped::resolve_project_settings(
+            &Rc::new(config.settings.clone()),
+            project.as_ref(),
+        )
+        .settings
+        .default_runtime_mode;
+        Some(composer_permissions(
+            requested.unwrap_or(default),
+            default,
+            supported,
+            ceiling,
+        ))
+    }
+
+    pub fn set_permissions(
+        &self,
+        draft_id: Option<&str>,
+        mode: RuntimeMode,
+    ) -> Result<(), ClientError> {
+        let permissions = self
+            .permissions(draft_id)
+            .ok_or(ClientError::SessionChanged)?;
+        if !permissions.should_pick(mode)? {
+            return Ok(());
+        }
+        let drafts = self.runtime.composer_drafts();
+        let id = drafts.thread_draft_key(&self.key);
+        drafts
+            .update(|document| {
+                if let Some(draft_id) = draft_id {
+                    let session = &mut document["draftThreadsByThreadKey"][draft_id];
+                    if session["environmentId"] != self.key.environment.0
+                        || session["threadId"] != self.key.thread.0
+                    {
+                        return Err(ClientError::SessionChanged);
+                    }
+                    session["runtimeMode"] = json!(mode);
+                }
+                web_models::set_runtime_mode(document, &id, Some(mode));
+                Ok(())
+            })
+            .map(|_| ())
+    }
+
+    /// A runtime mode chosen for this message, while the other thread settings stay current.
+    pub fn next_turn_permissions(
+        &self,
+    ) -> Result<Option<super::delivery_policy::ThreadSettings>, ClientError> {
+        let drafts = self.runtime.composer_drafts();
+        let id = drafts.thread_draft_key(&self.key);
+        let has_override =
+            drafts.document().borrow()["draftsByThreadKey"][&id]["runtimeMode"].is_string();
+        if !has_override {
+            return Ok(None);
+        }
+        let permissions = self.permissions(None).ok_or(ClientError::SessionChanged)?;
+        if let Some(reason) = permissions.requested_denial {
+            return Err(ClientError::InvalidPayload(reason));
+        }
+        let thread = self
+            .runtime
+            .thread_actions()
+            .thread_shell(&self.key)
+            .ok_or(ClientError::SessionChanged)?;
+        Ok(Some(super::delivery_policy::ThreadSettings {
+            model_selection: self.snapshot().selection.clone(),
+            runtime_mode: permissions.requested,
+            interaction_mode: thread.interaction_mode,
+        }))
+    }
+
     pub fn snapshot(&self) -> Rc<ComposerModelsView> {
         let draft_id = self.runtime.composer_drafts().thread_draft_key(&self.key);
         let config = self.config();
@@ -839,5 +1025,47 @@ mod session_binding_tests {
         );
         assert!(models.snapshot().favorites.is_empty());
         assert!(server.calls("server.updateSettings").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod composer_permissions_tests {
+    use super::*;
+
+    #[test]
+    fn provider_supported_modes_keep_web_order_and_respect_policy_ceiling() {
+        let permissions = composer_permissions(
+            RuntimeMode::FullAccess,
+            RuntimeMode::Auto,
+            Some(&[RuntimeMode::FullAccess, RuntimeMode::Auto]),
+            Some(("Example", RuntimeMode::AutoAcceptEdits)),
+        );
+        assert_eq!(permissions.selected, RuntimeMode::FullAccess);
+        assert_eq!(permissions.default, RuntimeMode::Auto);
+        assert_eq!(
+            permissions.options,
+            vec![
+                (
+                    RuntimeMode::Auto,
+                    Some("Example limits threads to Auto-accept edits.".into())
+                ),
+                (
+                    RuntimeMode::FullAccess,
+                    Some("Example limits threads to Auto-accept edits.".into())
+                ),
+            ]
+        );
+        let permissions = composer_permissions(
+            RuntimeMode::FullAccess,
+            RuntimeMode::FullAccess,
+            Some(&[RuntimeMode::ApprovalRequired, RuntimeMode::Auto]),
+            None,
+        );
+        assert_eq!(permissions.selected, RuntimeMode::ApprovalRequired);
+        assert!(
+            permissions
+                .should_pick(RuntimeMode::ApprovalRequired)
+                .unwrap()
+        );
     }
 }

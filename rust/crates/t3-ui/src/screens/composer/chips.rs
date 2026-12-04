@@ -6,6 +6,7 @@ use std::{
     sync::Arc,
 };
 
+use futures::StreamExt;
 use nsh_base::rich_editor::{
     model::Node,
     view::{EditorSession, NodeView, NodeViewCx, RichEditorPastedFiles},
@@ -20,15 +21,17 @@ use t3_client::{
         },
         user_message::Reference,
     },
-    types::ThreadKey,
+    types::{EnvironmentId, ThreadKey},
     view_logic::session::MessageAttachment,
 };
 use t3_contracts::{
     assistant_citations::AssistantCitation,
     composer_context::{
         ComposerContextRecord, ElementContextRecord, ElementContextSource,
-        PreviewAnnotationContextRecord, PullRequestContextMetadata, TerminalContextRecord,
+        EnvironmentContextRecord, PreviewAnnotationContextRecord, PullRequestContextMetadata,
+        TerminalContextRecord,
     },
+    environment::EnvironmentMachineKind,
     server::{ServerProvider, ServerProviderSkill},
     wire::trim_js,
 };
@@ -361,8 +364,12 @@ pub fn context_chip_label(label: Text) -> impl IntoElement {
 }
 
 fn glyph(which: Icon) -> AnyElement {
+    chip_glyph(which.asset())
+}
+
+fn chip_glyph(asset: nsh_core::element::ImageSrc) -> AnyElement {
     let size = chip_font_size();
-    svg(which.asset())
+    svg(asset)
         .app_class(tw("block shrink-0 self-center"))
         .w(move || px(size()))
         .h(move || px(size()))
@@ -1203,21 +1210,96 @@ fn render_context_reference(
                 action,
             )
         }
-        ComposerContextRecord::Environment(record) => shell(
-            "environment",
-            glyph(Icon::Server),
-            Text::content(record.label.clone()),
-            Text::content(tr(
-                "Machine, {label}",
-                &[("label", Value::Text(record.label.clone()))],
-            )),
-            Some(Text::from("T3 Code environment")),
-            None,
-        ),
+        ComposerContextRecord::Environment(record) => environment_context_chip(record),
         ComposerContextRecord::Response(_) if draft => unresolved_chip(label.to_owned(), true),
         ComposerContextRecord::Response(_) => view().into_element(),
         ComposerContextRecord::Unknown(_) => unresolved_chip(label.to_owned(), draft),
     }
+}
+
+fn environment_context_chip(record: &EnvironmentContextRecord) -> AnyElement {
+    let runtime = use_context::<crate::runtime::Rt>();
+    let environment = EnvironmentId(record.environment_id.0.clone());
+    let saved_label = record.label.clone();
+    let machine = signal(EnvironmentMachineKind::Server);
+    if let Some(runtime) = runtime {
+        let store = runtime.store.store();
+        let mut changes = store.subscribe_environment(&environment);
+        let environment = environment.clone();
+        let current = move || {
+            store
+                .snapshot()
+                .environments
+                .get(&environment)
+                .and_then(|state| {
+                    let config = state.config.as_ref()?;
+                    config
+                        .settings
+                        .environment_icon
+                        .clone()
+                        .or_else(|| config.environment.platform.machine.clone())
+                })
+                .unwrap_or(EnvironmentMachineKind::Server)
+        };
+        machine.set(current());
+        crate::runtime::tasks::watch(async move {
+            while changes.next().await.is_some() {
+                machine.set(current());
+            }
+        });
+    }
+    dynamic(move || {
+        let entry = runtime.and_then(|runtime| {
+            runtime.environments_signal().with(|entries| {
+                entries
+                    .iter()
+                    .find(|entry| entry.id == environment)
+                    .cloned()
+            })
+        });
+        let label = entry
+            .as_ref()
+            .map(|entry| trim_js(&entry.label))
+            .filter(|label| !label.is_empty())
+            .unwrap_or(&saved_label)
+            .to_owned();
+        let machine = machine.get();
+        let hint = if entry.is_some() {
+            "T3 Code environment"
+        } else {
+            "Machine not in this app"
+        };
+        Some(untracked(|| {
+            shell(
+                "environment",
+                machine_glyph(machine),
+                Text::content(label.clone()),
+                Text::content(tr("Machine, {label}", &[("label", Value::Text(label))])),
+                Some(Text::from(hint)),
+                None,
+            )
+        }))
+    })
+    .into_element()
+}
+
+fn machine_glyph(machine: EnvironmentMachineKind) -> AnyElement {
+    use nsh_core::element::ImageSrc;
+
+    let asset = match machine {
+        EnvironmentMachineKind::Server => Icon::Server.asset(),
+        EnvironmentMachineKind::Cloud => Icon::Cloud.asset(),
+        EnvironmentMachineKind::Desktop => Icon::Monitor.asset(),
+        EnvironmentMachineKind::Laptop => Icon::Laptop.asset(),
+        EnvironmentMachineKind::Linux => ImageSrc::svg_markup(include_str!("../sidebar/linux.svg")),
+        EnvironmentMachineKind::MacMini => ImageSrc::svg_markup(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect width="18" height="12" x="3" y="6" rx="2.5"/><circle cx="7.5" cy="12" r="1" fill="currentColor" stroke="none"/></svg>"#,
+        ),
+        EnvironmentMachineKind::MacStudio => ImageSrc::svg_markup(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><rect width="18" height="14" x="3" y="5" rx="2"/><path d="M7 15h.01M11 15h.01M15 15h.01"/></svg>"#,
+        ),
+    };
+    chip_glyph(asset)
 }
 
 fn pull_request_state(
@@ -1835,6 +1917,78 @@ fn middle_truncate_attachment_name(name: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[component]
+    fn UnknownMachine() -> impl IntoElement {
+        use crate::runtime::{
+            Rt,
+            backend::Backend,
+            demo::{DEMO_PAIRING_URL, DemoBackend},
+            host::Choice,
+            tasks::TaskOwner,
+        };
+
+        crate::theme::install(&crate::theme::ThemeChoice::default());
+        let store = t3_client::ClientStore::default();
+        let backend = DemoBackend::with_chunk_delay(store.clone(), std::time::Duration::ZERO);
+        provide_context(Rt::new(store, Rc::new(backend.clone()), Choice::Demo));
+        let tasks = TaskOwner::here();
+        let record = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "kind": "environment",
+            "contextId": "machine_1",
+            "environmentId": "demo-demo.t3.codes",
+            "label": "Stored host"
+        }))
+        .unwrap();
+        view()
+            .app_class(tw("flex items-start p-8"))
+            .child(render_context_reference(
+                "environment",
+                "machine_1",
+                "Stored host",
+                Some(&record),
+                ChipContext::new(computed(ChipData::default)),
+                true,
+            ))
+            .child(
+                nsh_base::button()
+                    .accessibility_label(Some(SharedString::from("Pair demo")))
+                    .on_press(move || {
+                        let pairing = backend.pair(t3_client::connection::PairingInput {
+                            pairing_url: Some(DEMO_PAIRING_URL.into()),
+                            ..Default::default()
+                        });
+                        tasks.spawn(async move {
+                            pairing.await.unwrap();
+                        });
+                    })
+                    .child(text(SharedString::from("Pair demo"))),
+            )
+    }
+
+    #[test]
+    fn unknown_machine_keeps_its_saved_label_and_explains_why_it_is_unavailable() {
+        use nsh_engine::{EngineConfig, Root};
+        use nsh_testing::Headless;
+
+        let mut config = EngineConfig {
+            ui_sets: crate::registries(),
+            ..EngineConfig::new(Root::of::<UnknownMachine>())
+        };
+        config.environment.os = nsh_core::platform::Os::Linux;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("Stored host").unwrap();
+        assert!(app.screen().matches("label:Machine, Stored host").unwrap());
+        app.hover("label:Machine, Stored host").unwrap();
+        app.wait_for("Machine not in this app").unwrap();
+        app.press("role:button[Pair demo]").unwrap();
+        app.wait_for("label:Machine, demo.t3.codes").unwrap();
+        app.hover("role:button[Pair demo]").unwrap();
+        app.hover("label:Machine, demo.t3.codes").unwrap();
+        app.wait_for("T3 Code environment").unwrap();
+    }
 
     #[test]
     fn attachment_truncation_keeps_unicode_scalars_and_the_filename_tail() {

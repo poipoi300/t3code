@@ -967,10 +967,17 @@ fn open_questions(app: &mut Headless) {
 fn picker_files_follow_the_next_question() {
     let (mut app, release) = delayed_picker(true);
     open_questions(&mut app);
+    let mut wide = t3_ui::theme::tokens_for(&Default::default());
+    wide.set_number("chat-content-max-width", 1152.0);
+    app.engine().control().set_tokens(Some(wide));
+    app.wait_for("role:button[Next question]")
+        .expect("wide composer shows the full next-question label");
+    app.engine().control().set_tokens(None);
+    app.wait_for("role:button[Next]")
+        .expect("compact composer shows the short next-question label");
     app.press("text:Parser only").expect("choose the option");
     app.press("role:button[Attach files]").expect("picker");
-    app.press("role:button[Next question]")
-        .expect("next question");
+    app.press("role:button[Next]").expect("next question");
     app.wait_for("text:Which follow-up should change?")
         .expect("next answer is active");
     release.send(()).expect("the picker answers");

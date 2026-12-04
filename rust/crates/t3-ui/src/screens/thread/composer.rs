@@ -38,6 +38,7 @@ use crate::screens::composer::banners::{
     reset_credit_outcome_text, usage_limit_recovery_banner_item,
 };
 use crate::screens::composer::chips::{ChipContext, ChipData, composer_prompt_editor_with_chips};
+use crate::screens::composer::controls::{ComposerPermissionsControl, compact_footer};
 use crate::screens::composer::drafts::ComposerDrafts;
 use crate::screens::composer::editor::{
     ComposerCommandKeyCallback, ComposerEditor, ComposerPasteContextCallback,
@@ -46,7 +47,9 @@ use crate::screens::composer::editor::{
     composer_prompt_editor_tiptap,
 };
 use crate::screens::composer::keys::{ComposerKeyProps, composer_key_plugin};
-use crate::screens::composer::model_picker::{model_picker_create_handle, provider_model_picker};
+use crate::screens::composer::model_picker::{
+    composer_model_control_width, model_picker_create_handle, provider_model_picker,
+};
 use crate::screens::composer::questions::{ComposerQuestions, composer_pending_user_input_panel};
 use crate::screens::composer::send::{
     ComposerSendClient, PrimaryActionState, PrimaryActionsProps, composer_primary_actions,
@@ -55,6 +58,9 @@ use crate::screens::composer::stash::{
     PromptStash, StashMenuProps, composer_stash_badge, composer_stash_menu,
 };
 use crate::screens::composer::suggestions::{ComposerSuggestions, composer_command_menu_layer};
+use crate::screens::composer::thread_drag::{
+    ComposerThreadDrop, ThreadImportWork, composer_thread_drop_target, thread_import_notice,
+};
 use crate::screens::composer::voice::{ComposerSpeechButtonProps, composer_speech_button};
 use crate::screens::thread::rows::assistant::{ReplyHandler, ReplyRequest};
 use crate::state::layout::layout_class;
@@ -278,6 +284,7 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
         watch(voice_session.changes(), move || source.snapshot())
     };
     let busy = signal(false);
+    let thread_imports = ThreadImportWork::new();
     let validation = signal(None::<Text>);
 
     // `activePendingProgress`: the question owning the composer, from the client's session.
@@ -905,6 +912,10 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
         let question_session = question_session.clone();
         Rc::new(
             move |snapshot: ComposerSnapshot, dispatch: ComposerDispatchMode| {
+                if thread_imports.blocks_submit(&client.composer_drafts().editor_draft_key(&key)) {
+                    thread_import_notice();
+                    return true;
+                }
                 if let Some(view) = question_session.view() {
                     // Enter answers the active question, as `onAdvanceActivePendingUserInput`.
                     drafts.on_change(snapshot);
@@ -1195,7 +1206,25 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
     });
 
     // `composerControls` (ComposerControlsBar): the model and traits picker.
-    let picker = provider_model_picker(bindings::thread_model_picker(&client, &key, picker_handle));
+    let permissions = {
+        let editor = editor.clone();
+        ComposerPermissionsControl::new(models, None, editor_disabled, move || editor.focus())
+    };
+    let mut picker = bindings::thread_model_picker(&client, &key, picker_handle);
+    let footer_permissions = permissions.clone();
+    picker.footer = Some(Rc::new(move || footer_permissions.clone().picker_footer()));
+    let model_width = composer_model_control_width(&picker);
+    let picker = provider_model_picker(picker);
+    let form_width = signal(0.0_f32);
+    let controls_width = signal(0.0_f32);
+    let resting = computed(move || {
+        layout_class().is_compact()
+            && !composer_focused.get()
+            && !question_shown.get()
+            && !drafts.view.with(|draft| draft.prompt.contains('\n'))
+    });
+    let (overflow, icon_only) = permissions.fit(controls_width, model_width, resting);
+    let permissions = permissions.footer(overflow, icon_only, Some(picker_handle));
 
     // CMP-SEND's action group, with CMP-VOICE in its children slot when the client offers it.
     let action_state = computed(move || {
@@ -1204,6 +1233,7 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
             voice.with(|voice| voice.state.phase != t3_client::voice::VoicePhase::Idle);
         state.is_send_busy = state.is_send_busy || busy.get();
         state.has_sendable_content = state.has_sendable_content || state.voice_input_active;
+        state.compact |= pending.get().is_some() && compact_footer(form_width.get(), true);
         state
     });
     let submit_from_action = {
@@ -1317,10 +1347,14 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
                 ))
                 .child(
                     view()
+                        .on_layout(move |bounds: &Bounds<Points>| {
+                            controls_width.set(bounds.size.width.0)
+                        })
                         .app_class(tw(
-                            "relative flex min-w-0 flex-1 items-center justify-end gap-0.5",
+                            "relative flex min-w-0 flex-1 items-center justify-end gap-1",
                         ))
-                        .child(picker),
+                        .child(picker)
+                        .child(permissions),
                 )
                 .child(composer_primary_actions(primary)),
         );
@@ -1394,21 +1428,37 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
                 ))
             })
         }));
+    let form_ref = element_ref();
+    let drop_target = composer_thread_drop_target(
+        form_ref,
+        client.clone(),
+        key.clone(),
+        ComposerThreadDrop {
+            drafts,
+            editor,
+            attachments,
+            disabled: editor_disabled,
+            imports: thread_imports,
+        },
+    );
     let form = view()
+        .element_ref(&form_ref)
+        .test_id("thread-context-drop")
+        .on_layout(move |bounds: &Bounds<Points>| form_width.set(bounds.size.width.0))
         .app_class(tw(
-            "mx-auto w-full min-w-0 max-w-(--chat-content-max-width)",
+            "relative mx-auto w-full min-w-0 max-w-(--chat-content-max-width)",
         ))
         .child(dock)
         .child(branch_confirmation)
         .child(view().app_class(tw("relative")).child(main))
-        .child(reset_dialog);
+        .child(reset_dialog)
+        .child(drop_target.highlight())
+        .child(drop_target.ghost());
     if let Some(keys) = keys {
-        let form_ref = element_ref();
         keys.context.focus_within(form_ref, "composerFocus");
         form_ref.on_focus_in(move || composer_focused.set(true));
         form_ref.on_focus_out(move || composer_focused.set(false));
         install_composer_keys(keys, questions, stash);
-        return composer_frame(form.element_ref(&form_ref), banner_attached);
     }
     composer_frame(form, banner_attached)
 }

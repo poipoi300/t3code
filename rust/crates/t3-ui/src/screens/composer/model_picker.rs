@@ -17,7 +17,7 @@ use t3_contracts::server::{ServerProvider, ServerProviderAuthStatus, ServerProvi
 use t3_contracts::settings::ServerSettings;
 
 use crate::i18n::{Value, t, tr};
-use crate::state::layout::{Pointer, pointer};
+use crate::state::layout::{Pointer, layout_class, pointer};
 use crate::theme::{cn, palette, tw};
 use crate::ui::icon::{Icon, icon};
 use crate::ui::popover::{self, Padding, PopoverHandle, PopoverOptions};
@@ -650,10 +650,13 @@ pub fn provider_model_picker(props: PickerProps) -> impl IntoElement {
 }
 
 fn trigger_label(props: &PickerProps, short: bool) -> String {
-    if let Some(label) = props.trigger_label.get() {
+    picker_trigger_label(&props.data.get(), props.trigger_label.get(), short)
+}
+
+fn picker_trigger_label(data: &PickerData, label: Option<String>, short: bool) -> String {
+    if let Some(label) = label {
         return label;
     }
-    let data = props.data.get();
     if let Some(selected) = &data.selected_models {
         if selected.is_empty() {
             return t("Choose models");
@@ -661,7 +664,7 @@ fn trigger_label(props: &PickerProps, short: bool) -> String {
         let labels = selected
             .iter()
             .take(if short { 2 } else { usize::MAX })
-            .map(|key| trigger_title(&data, key, short))
+            .map(|key| trigger_title(data, key, short))
             .collect::<Vec<_>>()
             .join(", ");
         return if short && selected.len() > 2 {
@@ -676,7 +679,42 @@ fn trigger_label(props: &PickerProps, short: bool) -> String {
             labels
         };
     }
-    trigger_title(&data, &data.selection, short)
+    trigger_title(data, &data.selection, short)
+}
+
+/// The unfitted model control's width, before the footer gives its label less space.
+pub(crate) fn composer_model_control_width(props: &PickerProps) -> Memo<f32> {
+    let data = props.data;
+    let traits = props.traits;
+    let explicit = props.trigger_label;
+    let measure = nsh_core::element::text_measurer();
+    computed(move || {
+        let data = data.get();
+        let explicit = explicit.get();
+        let icons = if explicit.is_some() {
+            0
+        } else if let Some(selected) = &data.selected_models {
+            selected
+                .iter()
+                .take(3)
+                .filter(|key| data.provider(&key.instance_id).is_some())
+                .count()
+        } else {
+            usize::from(data.provider(&data.selection.instance_id).is_some())
+        };
+        let label = picker_trigger_label(&data, explicit, true);
+        let font = if layout_class().is_compact() {
+            "500 16px Inter"
+        } else {
+            "500 14px Inter"
+        };
+        let label_width = measure(font, &label).0.min(224.0);
+        let traits_width = traits
+            .get()
+            .summary
+            .map_or(0.0, |summary| measure(font, &summary).0.min(96.0) + 4.0);
+        18.0 + 22.0 * icons as f32 + label_width + traits_width
+    })
 }
 
 /// Port of ProviderInstanceIcon.tsx; branded artwork is supplied by UI-ICONS through this slot.
