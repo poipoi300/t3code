@@ -1895,6 +1895,14 @@ fn a_chatgpt_account_is_added_once_for_a_double_return() {
     assert_eq!(calls(&mut app, &probe, "server.updateSettings").len(), 1);
 }
 
+/// The terminal sizes sent as `provider.auth.respond`, in order.
+fn sent_sizes(app: &mut Headless, probe: &Probe) -> Vec<Value> {
+    calls_opt(app, probe, "provider.auth.respond")
+        .iter()
+        .filter_map(|call| call["response"].get("size").cloned())
+        .collect()
+}
+
 /// `typed` input sent as `provider.auth.respond`, resizes left out.
 fn typed(app: &mut Headless, probe: &Probe) -> Vec<String> {
     calls_opt(app, probe, "provider.auth.respond")
@@ -2125,6 +2133,74 @@ fn a_refused_cancel_never_releases_input_queued_before_it() {
     app.settle();
     assert_eq!(typed(&mut app, &probe).concat(), "still-here");
     assert_eq!(calls(&mut app, &probe, "provider.auth.cancel").len(), 1);
+}
+
+/// The terminal is resized while Cancel is on its way and the server refuses Cancel: the
+/// program learns the current size, as TS's resize queue never drops it.
+#[test]
+fn a_refused_cancel_sends_the_size_the_terminal_has_now() {
+    let (mut app, probe) = scenario("terminal-cancel-refused");
+    app.wait_for("Private prompt").unwrap();
+    app.settle();
+    let before = sent_sizes(&mut app, &probe);
+    assert_eq!(before.len(), 1, "the size measured at mount");
+    app.press("role:button[Cancel]").unwrap();
+    app.settle();
+    app.set_viewport(size(px(640.0), px(1400.0))).unwrap();
+    app.settle();
+    assert_eq!(
+        sent_sizes(&mut app, &probe),
+        before,
+        "held while cancelling"
+    );
+    app.press_key("ctrl+shift+k").expect("refuse Cancel");
+    app.wait_for("Temporary cancel glitch").unwrap();
+    app.settle();
+    let after = sent_sizes(&mut app, &probe);
+    assert_eq!(after.len(), 2, "the new size is sent: {after:?}");
+    assert_ne!(
+        after[1], before[0],
+        "the size after the resize, not the old one"
+    );
+}
+
+/// A resize queued behind a send still on its way reaches the program once Cancel is refused.
+#[test]
+fn a_refused_cancel_sends_a_size_queued_before_it() {
+    let (mut app, probe) = scenario("terminal-cancel-refused-held");
+    app.wait_for("Private prompt").unwrap();
+    app.settle();
+    // The size measured at mount is the held first send.
+    let mounted = calls_opt(&mut app, &probe, "provider.auth.respond");
+    app.set_viewport(size(px(640.0), px(1400.0))).unwrap();
+    app.settle();
+    app.press("role:button[Cancel]").unwrap();
+    app.settle();
+    app.press_key("ctrl+shift+k").expect("refuse Cancel");
+    app.wait_for("Temporary cancel glitch").unwrap();
+    app.press_key("ctrl+shift+e").expect("answer the held send");
+    app.settle();
+    let sizes = sent_sizes(&mut app, &probe);
+    assert!(
+        sizes.len() > mounted.len() && sizes.last() != sizes.first(),
+        "the size after the resize is sent: {sizes:?}"
+    );
+}
+
+/// A Cancel that applied ends the terminal: a resize made while it was on its way is not sent.
+#[test]
+fn a_resize_during_a_cancel_that_applied_is_never_sent() {
+    let (mut app, probe) = scenario("terminal-cancel-kept");
+    app.wait_for("Private prompt").unwrap();
+    app.settle();
+    let before = sent_sizes(&mut app, &probe);
+    app.press("role:button[Cancel]").unwrap();
+    app.settle();
+    app.set_viewport(size(px(640.0), px(1400.0))).unwrap();
+    app.settle();
+    app.press_key("ctrl+shift+k").expect("answer Cancel");
+    app.settle();
+    assert_eq!(sent_sizes(&mut app, &probe), before);
 }
 
 /// A Cancel that succeeded stops the terminal, even while it is still shown.

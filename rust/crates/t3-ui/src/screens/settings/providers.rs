@@ -1601,6 +1601,9 @@ struct Account {
     /// Counts Cancel presses. Terminal input queued before the latest one is never sent, even
     /// when the server refuses that Cancel.
     cancel_starts: Rc<Cell<u64>>,
+    /// Counts Cancels the server refused. The sign-in terminal then sends its current size,
+    /// which it dropped while Cancel was on its way.
+    cancel_refusals: Signal<u64>,
 }
 
 impl Account {
@@ -1614,6 +1617,7 @@ impl Account {
             terminal_epoch: Rc::default(),
             cancelling: Rc::default(),
             cancel_starts: Rc::default(),
+            cancel_refusals: signal(0),
             page,
             env,
             target,
@@ -1702,10 +1706,15 @@ impl Account {
             if cancel {
                 // A Cancel that applied, or whose reply was lost, ends the terminal for good. One
                 // the server refused leaves it interactive.
-                if matches!(result, Some(Ok(_) | Err(ClientError::DeliveryUnknown))) {
+                let applied = matches!(result, Some(Ok(_) | Err(ClientError::DeliveryUnknown)));
+                if applied {
                     account.terminal_epoch.set(account.terminal_epoch.get() + 1);
                 }
                 account.cancelling.set(false);
+                if !applied {
+                    let refusals = account.cancel_refusals.get_untracked();
+                    let _ = account.cancel_refusals.try_set(refusals + 1);
+                }
             }
             match result {
                 Some(Ok(value)) => {
@@ -2444,6 +2453,7 @@ fn auth_terminal(
         cleanup(move || closed.set(true));
     }
     let epoch = account.terminal_epoch.get();
+    let refusals = account.cancel_refusals;
     let open = {
         let account = account.clone();
         Rc::new(move || {
@@ -2541,6 +2551,18 @@ fn auth_terminal(
     {
         let respond = respond.clone();
         surface.on_data(move |data| respond(data, None));
+    }
+    {
+        // A resize made while Cancel was on its way was dropped; once the server refuses that
+        // Cancel, the program learns the size the terminal has now (TS never drops resizes).
+        let surface = surface.clone();
+        let seen = Cell::new(refusals.get_untracked());
+        effect(move || {
+            let now = refusals.get();
+            if now != seen.replace(now) {
+                untracked(|| surface.resend_size());
+            }
+        });
     }
     surface.on_resize(move |grid| {
         if (1..=500).contains(&grid.cols) && (1..=200).contains(&grid.rows) {
