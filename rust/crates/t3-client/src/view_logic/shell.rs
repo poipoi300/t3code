@@ -30,6 +30,8 @@ pub mod palette_files;
 pub mod panels;
 #[path = "shell/preview_state.rs"]
 pub mod preview_state;
+#[path = "shell/release_notes.rs"]
+pub mod release_notes;
 #[path = "shell/request_latency.rs"]
 pub mod request_latency;
 #[path = "shell/search.rs"]
@@ -54,3 +56,5 @@ pub mod stash;
 pub mod terminal_state;
 #[path = "shell/ui_state.rs"]
 pub mod ui_state;
+#[path = "shell/update_everything.rs"]
+pub mod update_everything;
