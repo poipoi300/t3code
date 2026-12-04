@@ -11,6 +11,9 @@ use crate::{
 use std::collections::{BTreeMap, BTreeSet};
 use t3_contracts::{git::VcsRef, pull_request::*};
 
+#[path = "thread_panel.rs"]
+pub mod thread_panel;
+
 pub fn allows_single_merge(
     stack_actions: bool,
     has_stack: bool,
