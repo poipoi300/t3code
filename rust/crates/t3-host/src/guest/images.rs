@@ -819,12 +819,11 @@ mod tests {
         while trick.len() + block.len() <= MAX_REPLY_BYTES {
             trick.push_str(&block);
         }
-        let t0 = std::time::Instant::now();
-        assert!(image_paths(&trick, false).is_empty());
+        let (paths, cost) = read_with_cost(&trick);
+        assert!(paths.is_empty());
         assert!(
-            t0.elapsed() < std::time::Duration::from_secs(5),
-            "evasion multi-table reply took too long: {:?}",
-            t0.elapsed()
+            cost < std::time::Duration::from_secs(5),
+            "evasion multi-table reply took too long: {cost:?}"
         );
 
         // UI table-cap parity: an image inside a table past the UI's 2,000-cell cap is degraded
@@ -901,15 +900,24 @@ mod tests {
         }
     }
 
-    /// The CPU time of reading `reply`, on the reader thread that does it: `image_paths` only waits
-    /// on that thread, so its own caller's CPU time would be about nothing.
-    fn parse_cost(reply: &str) -> std::time::Duration {
+    /// What `image_paths` reads from `reply`, and the CPU time it took on the reader thread that
+    /// does it: `image_paths` only waits on that thread, so its own caller's CPU time would be
+    /// about nothing. CPU time, not wall-clock time: other tests and builds cannot inflate it.
+    fn read_with_cost(reply: &str) -> (Vec<String>, std::time::Duration) {
+        assert!(
+            reply.len() <= MAX_REPLY_BYTES,
+            "image_paths would not read it"
+        );
         in_reader_thread(|| {
             let t0 = thread_cpu_time();
-            let _ = shown_paths(reply, false);
-            thread_cpu_time() - t0
+            let paths = shown_paths(reply, false);
+            (paths, thread_cpu_time() - t0)
         })
         .expect("the reader runs")
+    }
+
+    fn parse_cost(reply: &str) -> std::time::Duration {
+        read_with_cost(reply).1
     }
 
     #[test]
@@ -1325,12 +1333,19 @@ mod tests {
             .current_dir(repo)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .expect("Node is required for current TypeScript parity");
         let stdin = node.stdin.take().expect("stdin");
         serde_json::to_writer(stdin, &cases).expect("corpus");
         let output = node.wait_with_output().expect("oracle");
-        assert!(output.status.success());
+        // Name the cause if the oracle fails (killed under memory pressure, a module error).
+        assert!(
+            output.status.success(),
+            "the TypeScript oracle failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
         let expected: Vec<Option<Vec<String>>> =
             serde_json::from_slice(&output.stdout).expect("oracle JSON");
         assert_eq!(expected.len(), cases.len());
