@@ -18,7 +18,7 @@ use t3_contracts::{
     browser_profile::DEFAULT_BROWSER_PROFILE_ID,
     preview::{
         DiscoveredLocalServer, DiscoveredLocalServerList, PreviewCloseInput, PreviewEvent,
-        PreviewListInput, PreviewListResult, PreviewOpenInput, PreviewRuntime,
+        PreviewListInput, PreviewListResult, PreviewNavStatus, PreviewOpenInput, PreviewRuntime,
         PreviewSessionSnapshot, PreviewStopLocalServerInput, PreviewTabId,
     },
     rpc::{
@@ -338,17 +338,44 @@ impl<P: Platform + Clone + 'static> BrowserPreview<P> {
         self.open_on(endpoint, url).await
     }
 
+    /// Recreates the session with the closed tab's address, viewport and profile.
+    pub async fn reopen(
+        &self,
+        snapshot: &PreviewSessionSnapshot,
+    ) -> Result<PreviewSessionSnapshot, BrowserCommandError> {
+        let input = reopen_input(self.thread.thread.clone(), snapshot)?;
+        let endpoint = self.endpoint().map_err(BrowserCommandError::Client)?;
+        self.open_input(endpoint, input).await
+    }
+
     async fn open_on(
         &self,
         endpoint: SessionEndpoint,
         url: String,
     ) -> Result<PreviewSessionSnapshot, BrowserCommandError> {
+        self.open_input(
+            endpoint,
+            browser_input(self.thread.thread.clone(), Some(TrimmedNonEmptyString(url))),
+        )
+        .await
+    }
+
+    async fn open_input(
+        &self,
+        endpoint: SessionEndpoint,
+        input: PreviewOpenInput,
+    ) -> Result<PreviewSessionSnapshot, BrowserCommandError> {
         let settings = self.runtime.settings().client_settings();
         let catalog = profile_catalog(&settings);
         let profile_id = default_profile(&settings, &catalog);
+        let selected = input
+            .profile_id
+            .as_ref()
+            .and_then(Option::as_ref)
+            .unwrap_or(&profile_id);
         // A device setting can outlive a server or be used on a different environment.
         // Report the custom partitions to the same socket that will open the tab.
-        if profile_id != DEFAULT_BROWSER_PROFILE_ID
+        if selected != DEFAULT_BROWSER_PROFILE_ID
             && matches!(
                 self.runtime
                     .browser_settings()
@@ -356,19 +383,10 @@ impl<P: Platform + Clone + 'static> BrowserPreview<P> {
                 BrowserCompatibility::Available(_)
             )
         {
-            let _ = report_profiles(&endpoint, &settings, catalog, profile_id.clone()).await;
+            let _ = report_profiles(&endpoint, &settings, catalog, selected.clone()).await;
         }
         let input = apply_defaults(
-            PreviewOpenInput {
-                thread_id: self.thread.thread.clone(),
-                url: Some(Some(TrimmedNonEmptyString(url))),
-                viewport: None,
-                profile_id: None,
-                runtime: Some(Some(PreviewRuntime::Server)),
-                reveal: None,
-                color_scheme: None,
-                zoom_factor: None,
-            },
+            input,
             &BrowserDefaults {
                 viewport: settings.browser_default_viewport.clone(),
                 profile_id,
@@ -393,6 +411,44 @@ impl<P: Platform + Clone + 'static> BrowserPreview<P> {
             .await
             .map_err(BrowserCommandError::from)
     }
+}
+
+fn browser_input(
+    thread_id: crate::types::ThreadId,
+    url: Option<TrimmedNonEmptyString>,
+) -> PreviewOpenInput {
+    PreviewOpenInput {
+        thread_id,
+        url: url.map(Some),
+        viewport: None,
+        profile_id: None,
+        runtime: Some(Some(PreviewRuntime::Server)),
+        reveal: None,
+        color_scheme: None,
+        zoom_factor: None,
+    }
+}
+
+fn reopen_input(
+    thread_id: crate::types::ThreadId,
+    snapshot: &PreviewSessionSnapshot,
+) -> Result<PreviewOpenInput, BrowserCommandError> {
+    let url = match &snapshot.nav_status {
+        PreviewNavStatus::Idle {} => None,
+        PreviewNavStatus::Loading { url, .. }
+        | PreviewNavStatus::Success { url, .. }
+        | PreviewNavStatus::LoadFailed { url, .. } => {
+            let address = url::Url::parse(&url.0).map_err(|_| BrowserCommandError::InvalidUrl)?;
+            if !matches!(address.scheme(), "http" | "https") || address.host().is_none() {
+                return Err(BrowserCommandError::InvalidUrl);
+            }
+            Some(url.clone())
+        }
+    };
+    let mut input = browser_input(thread_id, url);
+    input.viewport = snapshot.viewport.clone();
+    input.profile_id = snapshot.profile_id.clone();
+    Ok(input)
 }
 
 /// `url` (a [`local_server_url`]) as this client reaches it over `route`.
@@ -504,6 +560,36 @@ impl From<RpcCallError> for BrowserCommandError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reopening_a_browser_preserves_its_address_viewport_and_profile() {
+        let snapshot: PreviewSessionSnapshot = serde_json::from_value(serde_json::json!({
+            "threadId": "thread",
+            "tabId": "closed",
+            "navStatus": { "_tag": "Success", "url": "https://example.com/app#open", "title": "App" },
+            "canGoBack": false,
+            "canGoForward": false,
+            "profileId": "custom",
+            "viewport": { "_tag": "freeform", "width": 412, "height": 915 },
+            "updatedAt": "2026-12-03T00:00:00Z"
+        })).unwrap();
+        let key = crate::types::ThreadId("thread".into());
+        let input = reopen_input(key.clone(), &snapshot).unwrap();
+        assert_eq!(input.viewport, snapshot.viewport);
+        assert_eq!(input.profile_id, snapshot.profile_id);
+        assert_eq!(
+            input.url.unwrap().unwrap().0,
+            "https://example.com/app#open"
+        );
+        let mut snapshot = snapshot;
+        snapshot.nav_status = PreviewNavStatus::Success {
+            title: String::new(),
+            url: TrimmedNonEmptyString("javascript:example".into()),
+        };
+        assert!(reopen_input(key.clone(), &snapshot).is_err());
+        snapshot.nav_status = PreviewNavStatus::Idle {};
+        assert_eq!(reopen_input(key, &snapshot).unwrap().url, None);
+    }
 
     #[test]
     fn a_stop_proven_unsent_reports_session_refusal() {

@@ -5,6 +5,8 @@
 //! SH-KEYS' client-driven table and its key context (terminal, editable focus, palette open).
 
 pub mod bindings;
+mod notices;
+mod reopen;
 
 use nsh_core::prelude::*;
 
@@ -18,3 +20,6 @@ pub fn install(
 ) -> bindings::Keybindings {
     bindings::install(panels, primary)
 }
+
+#[cfg(test)]
+mod tests;

@@ -70,8 +70,14 @@ pub fn registration<P: Platform + Clone + 'static>(
         }
         let service = closer.browser_preview(thread.clone());
         tasks.spawn(async move {
-            let Err(problem) = service.close(TrimmedNonEmptyString(tab.clone())).await else {
-                return;
+            let problem = match service.close(TrimmedNonEmptyString(tab.clone())).await {
+                Ok(()) => {
+                    if let Some(snapshot) = snapshot {
+                        super::super::panel::remember_closed_browser(thread, snapshot);
+                    }
+                    return;
+                }
+                Err(problem) => problem,
             };
             if matches!(problem, BrowserCommandError::TabClosed) {
                 return;

@@ -877,6 +877,11 @@ impl<P: Platform + Clone + 'static> Runtime<P> {
                             ) {
                                 return Outcome::Ended(Err(ClientError::Cancelled));
                             }
+                            store.publish_config_event(
+                                &environment,
+                                store_session,
+                                &next.latest_event,
+                            );
                             use t3_contracts::server::ServerConfigStreamEvent;
                             if matches!(
                                 next.latest_event,

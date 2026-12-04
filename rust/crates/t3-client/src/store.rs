@@ -14,6 +14,7 @@ use std::{
 use t3_contracts::orchestration_v2::{
     OrchestrationV2ShellStreamItem, OrchestrationV2ThreadStreamItem,
 };
+use t3_contracts::server::ServerConfigStreamEvent;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EnvironmentState {
     pub shell: Rc<ShellState>,
@@ -72,6 +73,7 @@ impl Scope {
 struct Inner {
     snapshot: StoreSnapshot,
     subscribers: Vec<Weak<RefCell<Slot>>>,
+    config_listeners: BTreeMap<EnvironmentId, Vec<Weak<ConfigListener>>>,
     shell_views: BTreeMap<EnvironmentId, Rc<crate::state::sharing::SharedShellSnapshot>>,
     /// Rows the shell deltas touched since each cached shell view was built; `None` once
     /// anything else changed the snapshot, so the next view compares every row.
@@ -90,6 +92,31 @@ pub struct Subscription {
     slot: Rc<RefCell<Slot>>,
     owner: Weak<RefCell<Inner>>,
 }
+
+type ConfigListener = dyn Fn(&ServerConfigStreamEvent);
+
+/// Keeps a single environment's config event listener registered.
+pub struct ConfigEventSubscription {
+    store: Weak<RefCell<Inner>>,
+    environment: EnvironmentId,
+    listener: Rc<ConfigListener>,
+}
+
+impl Drop for ConfigEventSubscription {
+    fn drop(&mut self) {
+        if let Some(store) = self.store.upgrade() {
+            let mut store = store.borrow_mut();
+            if let Some(listeners) = store.config_listeners.get_mut(&self.environment) {
+                let listener = Rc::downgrade(&self.listener);
+                listeners.retain(|candidate| !candidate.ptr_eq(&listener));
+                if listeners.is_empty() {
+                    store.config_listeners.remove(&self.environment);
+                }
+            }
+        }
+    }
+}
+
 impl Drop for Subscription {
     fn drop(&mut self) {
         if let Some(owner) = self.owner.upgrade() {
@@ -185,6 +212,51 @@ impl ClientStore {
         }
         self.publish(BTreeSet::from([Scope::Environment(environment.clone())]));
         true
+    }
+
+    /// Observes future accepted config events, including events that leave the projection equal.
+    pub fn subscribe_config_events(
+        &self,
+        environment: EnvironmentId,
+        listener: impl Fn(&ServerConfigStreamEvent) + 'static,
+    ) -> ConfigEventSubscription {
+        let listener: Rc<ConfigListener> = Rc::new(listener);
+        self.inner
+            .borrow_mut()
+            .config_listeners
+            .entry(environment.clone())
+            .or_default()
+            .push(Rc::downgrade(&listener));
+        ConfigEventSubscription {
+            store: Rc::downgrade(&self.inner),
+            environment,
+            listener,
+        }
+    }
+
+    pub(crate) fn publish_config_event(
+        &self,
+        environment: &EnvironmentId,
+        session: Generation,
+        event: &ServerConfigStreamEvent,
+    ) {
+        if !self.session_is_current(environment, session) {
+            return;
+        }
+        // The callback can read the store or release its subscription.
+        let listeners = self
+            .inner
+            .borrow()
+            .config_listeners
+            .get(environment)
+            .cloned()
+            .unwrap_or_default();
+        for listener in listeners
+            .into_iter()
+            .filter_map(|listener| listener.upgrade())
+        {
+            listener(event);
+        }
     }
     /// Sets the environment's connection state if `owner` still holds its connection claim
     /// (`claim_sync(Scope::Environment(..))`): a replaced or removed connection cannot overwrite
@@ -694,5 +766,42 @@ impl ClientStore {
             self.publish(BTreeSet::from([Scope::Thread(key)]));
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod config_event_tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use t3_contracts::server::ServerConfigStreamEvent;
+
+    #[test]
+    fn events_reach_only_the_matching_live_environment_and_subscribers_can_drop() {
+        let store = ClientStore::default();
+        let env = EnvironmentId("primary".into());
+        let other = EnvironmentId("other".into());
+        let stale = store.begin_session(env.clone());
+        let current = store.begin_session(env.clone());
+        let other_session = store.begin_session(other.clone());
+        let event: ServerConfigStreamEvent = serde_json::from_value(serde_json::json!({
+            "version": 1, "type": "keybindingsUpdated", "payload": {"keybindings": [], "issues": []}
+        }))
+        .unwrap();
+        let count = Rc::new(Cell::new(0));
+        let calls = count.clone();
+        let subscription = store.subscribe_config_events(env.clone(), move |_| {
+            calls.set(calls.get() + 1);
+        });
+        store.publish_config_event(&env, stale, &event);
+        store.publish_config_event(&other, other_session, &event);
+        assert_eq!(count.get(), 0);
+        store.publish_config_event(&env, current, &event);
+        store.publish_config_event(&env, current, &event);
+        assert_eq!(count.get(), 2);
+        drop(subscription);
+        assert!(!store.inner.borrow().config_listeners.contains_key(&env));
+        store.publish_config_event(&env, current, &event);
+        assert_eq!(count.get(), 2);
     }
 }

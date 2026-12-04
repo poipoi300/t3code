@@ -1,8 +1,13 @@
 //! Port of apps/web/src/router.ts, threadRoutes.ts, navigationHistory.ts and sidebar/mainAppLocation.ts.
 
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 
-use futures::{StreamExt, channel::mpsc, future::LocalBoxFuture, stream::LocalBoxStream};
+use futures::{
+    FutureExt, StreamExt,
+    channel::{mpsc, oneshot},
+    future::{AbortHandle, AbortRegistration, Abortable, LocalBoxFuture},
+    stream::LocalBoxStream,
+};
 use nsh_core::prelude::*;
 
 use super::nav::{Navigator, Route};
@@ -17,6 +22,26 @@ pub use t3_client::navigation::{
     path_for,
 };
 pub use t3_client::platform::{AppUrlChange as UrlChange, AppUrlChangeKind as UrlChangeKind};
+
+pub(crate) enum AwaitedNavigationError {
+    Failed(Text),
+    Superseded,
+    Cancelled,
+}
+
+type NavigationResult = Result<(), AwaitedNavigationError>;
+type Reply = Rc<RefCell<Option<oneshot::Sender<NavigationResult>>>>;
+
+struct QueuedRequest {
+    request: UrlRequest,
+    completion: Option<(Reply, AbortRegistration)>,
+}
+
+fn settle(reply: &Reply, result: NavigationResult) {
+    if let Some(sender) = reply.borrow_mut().take() {
+        let _ = sender.send(result);
+    }
+}
 
 /// Adapter for the client/platform URL service requested in ui-sh-routes.md. Its current-first
 /// stream merges address changes and claimed native links; dropping it releases the listener.
@@ -79,7 +104,8 @@ pub struct UrlState {
     history_index: Signal<u64>,
     history_entry: Signal<Option<String>>,
     tracker: Stored<MainAppLocation>,
-    requests: Stored<mpsc::UnboundedSender<UrlRequest>>,
+    requests: Stored<mpsc::UnboundedSender<QueuedRequest>>,
+    awaited: Stored<Option<(Reply, AbortHandle)>>,
     navigator: Navigator,
     pending_diff_marker: Stored<Option<(Route, bool)>>,
     pub(crate) fresh_diff: Signal<Option<t3_client::types::ThreadKey>>,
@@ -97,7 +123,7 @@ impl UrlState {
         client: Rc<dyn UrlClient>,
         mut changes: LocalBoxStream<'static, UrlChange>,
     ) -> Self {
-        let (requests, mut receiver) = mpsc::unbounded();
+        let (requests, mut receiver) = mpsc::unbounded::<QueuedRequest>();
         let state = Self {
             location: signal(location),
             error: signal(None),
@@ -108,13 +134,33 @@ impl UrlState {
             history_entry: signal(None),
             tracker: stored(MainAppLocation::default()),
             requests: stored(requests),
+            awaited: stored(None),
             navigator,
             pending_diff_marker: stored(None),
             fresh_diff: signal(None),
         };
         let observer = client.clone();
         crate::runtime::tasks::watch(async move {
-            while let Some(request) = receiver.next().await {
+            while let Some(queued) = receiver.next().await {
+                let QueuedRequest {
+                    request,
+                    completion,
+                } = queued;
+                if let Some((reply, abort)) = completion {
+                    if reply.borrow().is_none() {
+                        continue;
+                    }
+                    let result = if state.available.get_untracked() {
+                        match Abortable::new(client.navigate(request), abort).await {
+                            Ok(result) => result.map_err(AwaitedNavigationError::Failed),
+                            Err(_) => Err(AwaitedNavigationError::Superseded),
+                        }
+                    } else {
+                        Err(AwaitedNavigationError::Cancelled)
+                    };
+                    settle(&reply, result);
+                    continue;
+                }
                 if !state.available.get_untracked() {
                     continue;
                 }
@@ -181,6 +227,10 @@ impl UrlState {
                         )));
                 }
                 state.available.set(false);
+                if let Some((reply, abort)) = state.awaited.replace(None) {
+                    settle(&reply, Err(AwaitedNavigationError::Cancelled));
+                    abort.abort();
+                }
                 state.can_go_back.set(false);
                 state.can_go_forward.set(false);
                 state
@@ -225,15 +275,64 @@ impl UrlState {
         if !self.available.get_untracked() {
             return;
         }
+        self.supersede_awaited();
         if self
             .requests
-            .with(|sender| sender.unbounded_send(request))
+            .with(|sender| {
+                sender.unbounded_send(QueuedRequest {
+                    request,
+                    completion: None,
+                })
+            })
             .is_err()
         {
             self.error.set(Some(Text::client_key(
                 t3_client::platform::PlatformError::Closed.to_string(),
             )));
         }
+    }
+
+    fn supersede_awaited(self) {
+        if let Some((reply, abort)) = self.awaited.replace(None) {
+            settle(&reply, Err(AwaitedNavigationError::Superseded));
+            abort.abort();
+        }
+    }
+
+    /// A caller that provides its own error UI awaits only its request's result.
+    pub(crate) fn request_awaitable(
+        self,
+        request: UrlRequest,
+    ) -> LocalBoxFuture<'static, NavigationResult> {
+        if !self.available.get_untracked() {
+            return futures::future::ready(Err(AwaitedNavigationError::Failed(Text::client_key(
+                t3_client::platform::PlatformError::Closed.to_string(),
+            ))))
+            .boxed_local();
+        }
+        self.supersede_awaited();
+        let (sender, receiver) = oneshot::channel();
+        let reply = Rc::new(RefCell::new(Some(sender)));
+        let (abort, registration) = AbortHandle::new_pair();
+        self.awaited.replace(Some((reply.clone(), abort)));
+        if self
+            .requests
+            .with(|sender| {
+                sender.unbounded_send(QueuedRequest {
+                    request,
+                    completion: Some((reply.clone(), registration)),
+                })
+            })
+            .is_err()
+        {
+            settle(&reply, Err(AwaitedNavigationError::Cancelled));
+        }
+        async move {
+            receiver
+                .await
+                .unwrap_or(Err(AwaitedNavigationError::Cancelled))
+        }
+        .boxed_local()
     }
 
     pub fn go(self, direction: t3_client::view_logic::shell::navigation::Direction) -> bool {
@@ -405,5 +504,66 @@ mod boot_tests {
                 .expect("unsupported history")
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod awaited_tests {
+    use super::*;
+    use nsh_engine::{EngineConfig, Root};
+
+    struct PendingNavigation;
+
+    impl UrlClient for PendingNavigation {
+        fn watch(&self) -> LocalBoxStream<'static, UrlSnapshot> {
+            futures::stream::pending().boxed_local()
+        }
+
+        fn navigate(&self, _: UrlRequest) -> LocalBoxFuture<'static, Result<(), Text>> {
+            futures::future::pending().boxed_local()
+        }
+    }
+
+    #[component]
+    fn SupersededNavigation() -> impl IntoElement {
+        let urls = UrlState::install(
+            Location::parse("/"),
+            Navigator::new(Route::Home),
+            Rc::new(PendingNavigation),
+        );
+        let result = signal(false);
+        let request = urls.request_awaitable(UrlRequest::Push("/pull-requests".into()));
+        crate::runtime::tasks::watch(async move {
+            result.set(matches!(
+                request.await,
+                Err(AwaitedNavigationError::Superseded)
+            ));
+        });
+        view()
+            .child(
+                nsh_base::button()
+                    .test_id("supersede")
+                    .on_press(move || {
+                        urls.request(UrlRequest::Push("/usage".into()));
+                    })
+                    .child(text(t("Usage"))),
+            )
+            .child(when(move || result.get(), || text(t("Superseded"))))
+    }
+
+    #[test]
+    fn a_pending_request_settles_when_superseded_by_normal_navigation() {
+        let mut ui_sets = crate::registries();
+        let mut probes = Registry::new();
+        probes.register::<SupersededNavigation>();
+        ui_sets.push(probes);
+        let mut app = nsh_testing::Headless::start(EngineConfig {
+            ui_sets,
+            ..EngineConfig::new(Root::of::<SupersededNavigation>())
+        })
+        .unwrap();
+        app.first_render().unwrap();
+        app.press("id:supersede").unwrap();
+        app.wait_for("text:Superseded").unwrap();
     }
 }

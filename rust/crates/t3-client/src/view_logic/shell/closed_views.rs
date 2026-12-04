@@ -4,6 +4,7 @@ use crate::types::ThreadKey;
 use serde::{Deserialize, Serialize};
 use t3_contracts::{environment::ScopedThreadRef, preview::PreviewSessionSnapshot};
 pub const STORAGE_KEY: &str = "t3code:closed-views:v2";
+const HISTORY_LIMIT: usize = 20;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -84,7 +85,7 @@ impl ClosedViews {
     pub fn remember(&mut self, id: String, view: ClosedView) {
         self.entries.retain(|e| !e.view.same_target(&view));
         self.entries.insert(0, Entry { id, view });
-        self.entries.truncate(20);
+        self.entries.truncate(HISTORY_LIMIT);
     }
     pub fn defer(&mut self, id: &str) {
         if let Some(i) = self.entries.iter().position(|e| e.id == id) {
@@ -94,6 +95,14 @@ impl ClosedViews {
     }
     pub fn remove(&mut self, id: &str) {
         self.entries.retain(|e| e.id != id);
+    }
+    /// Closes received during storage hydration stay ahead of the saved stack.
+    pub fn restore_older(&mut self, mut older: Self) {
+        for entry in self.entries.drain(..).rev() {
+            older.remember(entry.id, entry.view);
+        }
+        older.entries.truncate(HISTORY_LIMIT);
+        *self = older;
     }
     pub fn decode(raw: &str) -> Result<Self, serde_json::Error> {
         let v: serde_json::Value = serde_json::from_str(raw)?;
@@ -169,108 +178,102 @@ pub async fn reopen<E>(
     open_browser: impl AsyncFnOnce(&PreviewSessionSnapshot) -> Result<String, E>,
 ) -> Result<bool, E> {
     let key = view.key();
-    match view {
+    let default = Panel::default();
+    let panel = panels
+        .by_thread
+        .get(panels.host_ref(&key))
+        .unwrap_or(&default);
+    let actions = match view {
         ClosedView::Browser { snapshot, .. } => {
-            let tab = open_browser(snapshot).await?;
-            panels.apply(&key, Action::OpenBrowser(Some(tab)));
+            vec![Action::OpenBrowser(Some(open_browser(snapshot).await?))]
         }
         ClosedView::PanelTab { surface, .. } => {
-            if !workspace_available
-                && matches!(
-                    surface.content,
-                    SurfaceContent::Files { .. }
-                        | SurfaceContent::File {
-                            attachment: None,
-                            ..
-                        }
-                )
-            {
+            let Some(actions) = panel_restore_actions(surface, panel, workspace_available) else {
                 return Ok(false);
-            }
-            let action = match &surface.content {
-                SurfaceContent::Preview {
-                    resource_id: Some(_),
-                } => return Ok(false),
-                SurfaceContent::Preview { resource_id: None } => Action::OpenBrowser(None),
-                SurfaceContent::File {
-                    relative_path,
-                    reveal_line,
-                    attachment,
-                    folder_trail,
-                    ..
-                } => {
-                    if let Some(attachment) = attachment {
-                        Action::OpenAttachment(attachment.clone())
-                    } else {
-                        panels.apply(
-                            &key,
-                            Action::OpenFile {
-                                path: relative_path.clone(),
-                                line: reveal_line.map(|n| n as f64),
-                            },
-                        );
-                        if let Some(trail) = folder_trail {
-                            panels.apply(
-                                &key,
-                                Action::NavigateFolder {
-                                    surface: surface.id.clone(),
-                                    path: relative_path.clone(),
-                                    trail: trail.clone(),
-                                    keep_source: false,
-                                },
-                            );
-                        }
-                        return Ok(true);
-                    }
-                }
-                SurfaceContent::Files { folder_trail } => {
-                    let exists = panels
-                        .by_thread
-                        .get(panels.host_ref(&key))
-                        .is_some_and(|p| p.surfaces.iter().any(|s| s.kind() == "files"));
-                    panels.apply(&key, Action::Open("files".into()));
-                    if !exists && let Some(trail) = folder_trail {
-                        panels.apply(
-                            &key,
-                            Action::NavigateFolder {
-                                surface: surface.id.clone(),
-                                path: String::new(),
-                                trail: trail.clone(),
-                                keep_source: false,
-                            },
-                        );
-                    }
-                    return Ok(true);
-                }
-                SurfaceContent::Device {
-                    target: Some(target),
-                    title,
-                } => {
-                    panels.apply(
-                        &key,
-                        Action::OpenDevice {
-                            target: target.clone(),
-                            automatic: false,
-                        },
-                    );
-                    if let Some(title) = title {
-                        panels.apply(
-                            &key,
-                            Action::RenameDevice {
-                                surface: surface.id.clone(),
-                                title: title.clone(),
-                            },
-                        );
-                    }
-                    return Ok(true);
-                }
-                _ => Action::OpenSurface(surface.clone().without_reveal()),
             };
-            panels.apply(&key, action);
+            actions
         }
+    };
+    for action in actions {
+        panels.apply(&key, action);
     }
     Ok(true)
 }
+
+/// Restores through the ordinary panel actions so the host observes and persists the changes.
+pub fn panel_restore_actions(
+    surface: &Surface,
+    panel: &Panel,
+    workspace_available: bool,
+) -> Option<Vec<Action>> {
+    use SurfaceContent::*;
+    let actions = match &surface.content {
+        Preview {
+            resource_id: Some(_),
+        } => return None,
+        Preview { resource_id: None } => vec![Action::OpenBrowser(None)],
+        File {
+            attachment: Some(attachment),
+            ..
+        } => {
+            vec![Action::OpenAttachment(attachment.clone())]
+        }
+        File {
+            relative_path,
+            reveal_line,
+            folder_trail,
+            ..
+        } if workspace_available => {
+            let mut actions = vec![Action::OpenFile {
+                path: relative_path.clone(),
+                line: reveal_line.map(|n| n as f64),
+            }];
+            if let Some(trail) = folder_trail {
+                actions.push(Action::NavigateFolder {
+                    surface: surface.id.clone(),
+                    path: relative_path.clone(),
+                    trail: trail.clone(),
+                    keep_source: false,
+                });
+            }
+            actions
+        }
+        Files { folder_trail } if workspace_available => {
+            let mut actions = vec![Action::Open("files".into())];
+            if !panel.surfaces.iter().any(|s| s.kind() == "files")
+                && let Some(trail) = folder_trail
+            {
+                actions.push(Action::NavigateFolder {
+                    surface: surface.id.clone(),
+                    path: String::new(),
+                    trail: trail.clone(),
+                    keep_source: false,
+                });
+            }
+            actions
+        }
+        File { .. } | Files { .. } => return None,
+        Device {
+            target: Some(target),
+            title,
+        } => {
+            let mut actions = vec![Action::OpenDevice {
+                target: target.clone(),
+                automatic: false,
+            }];
+            if let Some(title) = title {
+                actions.push(Action::RenameDevice {
+                    surface: surface.id.clone(),
+                    title: title.clone(),
+                });
+            }
+            actions
+        }
+        _ => vec![Action::OpenSurface(surface.clone().without_reveal())],
+    };
+    Some(actions)
+}
+
 pub fn pull_requests_search_for_restore(
     mut previous: serde_json::Value,
     selected: Option<&Surface>,
@@ -316,4 +319,45 @@ pub fn pull_requests_search_for_restore(
         }
     }
     previous
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use t3_contracts::base_schemas::{EnvironmentId, ThreadId};
+
+    #[test]
+    fn persisted_entries_queue_behind_current_closes_in_the_same_capped_stack() {
+        let thread_ref = ScopedThreadRef {
+            environment_id: EnvironmentId("env".into()),
+            thread_id: ThreadId("thread".into()),
+        };
+        let mut older = ClosedViews::default();
+        for n in 0..20 {
+            older.remember(
+                n.to_string(),
+                ClosedView::PanelTab {
+                    thread_ref: thread_ref.clone(),
+                    surface: Surface::file(&format!("{n}.txt"), None, 0),
+                },
+            );
+        }
+        let snapshot = serde_json::from_value::<PreviewSessionSnapshot>(serde_json::json!({
+            "threadId": "thread", "tabId": "one", "navStatus": { "_tag": "Idle" },
+            "canGoBack": false, "canGoForward": false, "updatedAt": "2026-12-03T00:00:00Z"
+        }))
+        .unwrap();
+        let mut recent = ClosedViews::default();
+        recent.remember(
+            "browser".into(),
+            ClosedView::Browser {
+                thread_ref,
+                snapshot,
+            },
+        );
+        recent.restore_older(older);
+        assert_eq!(recent.entries.len(), 20);
+        assert_eq!(recent.entries.first().unwrap().id, "browser");
+        assert_eq!(recent.entries.last().unwrap().id, "1");
+    }
 }

@@ -616,6 +616,14 @@ pub fn install(panels: Panels, primary: Signal<Option<EnvironmentId>>) -> Keybin
     );
     provide_context(keys);
     install_shell_commands(keys, panels, nav);
+    let client = runtime.backend().client().map(|client| {
+        let platform = client.star_prompt().platform().clone();
+        (client, platform)
+    });
+    super::reopen::install(keys, nav, runtime, client.clone());
+    if let Some((client, platform)) = client {
+        super::notices::install(client, platform, primary, runtime.environments_signal());
+    }
     keys
 }
 

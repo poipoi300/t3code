@@ -56,6 +56,7 @@ struct WorkspaceSession {
     host: PanelHost,
     widths: Signal<BTreeMap<ThreadKey, f32>>,
     history: Signal<t3_client::view_logic::shell::closed_views::ClosedViews>,
+    history_sequence: Signal<u64>,
 }
 
 impl Default for WorkspaceSession {
@@ -65,30 +66,61 @@ impl Default for WorkspaceSession {
         let sequence = signal(0_u64);
         let host = PanelHost::new(PanelStore::default(), move |change| {
             for surface in change.closed.into_iter().filter(Surface::can_remember) {
-                sequence.update(|id| *id += 1);
-                history.update(|history| {
-                    history.remember(
-                        sequence.get_untracked().to_string(),
-                        ClosedView::PanelTab {
-                            thread_ref: t3_contracts::environment::ScopedThreadRef {
-                                environment_id: change.thread.environment.clone(),
-                                thread_id: change.thread.thread.clone(),
-                            },
-                            surface,
+                remember_closed(
+                    history,
+                    sequence,
+                    ClosedView::PanelTab {
+                        thread_ref: t3_contracts::environment::ScopedThreadRef {
+                            environment_id: change.thread.environment.clone(),
+                            thread_id: change.thread.thread.clone(),
                         },
-                    );
-                });
+                        surface,
+                    },
+                );
             }
         });
         Self {
             host,
             widths: signal(BTreeMap::new()),
             history,
+            history_sequence: sequence,
         }
     }
 }
 
-/// Closed-tab history for the default in-memory workspace session.
+fn remember_closed(
+    history: Signal<t3_client::view_logic::shell::closed_views::ClosedViews>,
+    sequence: Signal<u64>,
+    view: t3_client::view_logic::shell::closed_views::ClosedView,
+) {
+    sequence.update(|id| *id += 1);
+    let id = format!(
+        "rust-{}-{}",
+        nsh_core::time::unix_ms(),
+        sequence.get_untracked()
+    );
+    history.update(|history| history.remember(id, view));
+}
+
+pub(crate) fn remember_closed_browser(
+    thread: ThreadKey,
+    snapshot: t3_contracts::preview::PreviewSessionSnapshot,
+) {
+    let workspace = global::<WorkspaceSession>().get_untracked();
+    remember_closed(
+        workspace.history,
+        workspace.history_sequence,
+        t3_client::view_logic::shell::closed_views::ClosedView::Browser {
+            thread_ref: t3_contracts::environment::ScopedThreadRef {
+                environment_id: thread.environment,
+                thread_id: thread.thread,
+            },
+            snapshot,
+        },
+    );
+}
+
+/// The workspace's shared history for panel tabs and browser sessions.
 pub fn workspace_panel_history() -> Signal<t3_client::view_logic::shell::closed_views::ClosedViews>
 {
     global::<WorkspaceSession>().get_untracked().history
@@ -456,6 +488,10 @@ impl PanelHost {
         }
     }
 
+    pub(crate) fn read_store<T>(self, read: impl FnOnce(&PanelStore) -> T) -> T {
+        self.state.with_untracked(read)
+    }
+
     fn restore_diff(self, thread: &ThreadKey) {
         // An old entry can still carry the marker after the user closes Diff or selects another tab.
         let untouched = self.state.with_untracked(|store| {
@@ -705,6 +741,20 @@ impl SurfaceKind {
             Self::Device => "M",
             Self::SideChat => "S",
         }
+    }
+
+    fn menu_disabled_reason(self, reason: String) -> String {
+        let reason = match self {
+            Self::Browser => "Browser previews are only available in the T3 Code desktop app.",
+            Self::Terminal => "Terminal surfaces are only available from a project thread.",
+            Self::Files => "Files are only available when a project is open.",
+            Self::Diff => "Diff is only available for server threads in Git repositories.",
+            Self::PullRequest => "This thread's branch has no pull request yet.",
+            Self::PullRequests => "No linked pull requests are available for this thread.",
+            Self::Device => "Devices are only available from a thread.",
+            Self::SideChat => return reason,
+        };
+        t(reason).to_string()
     }
 }
 
@@ -1496,8 +1546,13 @@ fn surface_menu_item(
             .app_class(tw("flex min-w-0 flex-1 items-center gap-2"))
             .child(text(I18nText::from(kind.label()).resolve().to_string()))
             .child(
-                text(move || SharedString::from(registry.reason(kind).unwrap_or_default()))
-                    .app_class(tw("text-muted-foreground text-xs")),
+                text(move || {
+                    registry
+                        .reason(kind)
+                        .map(|reason| kind.menu_disabled_reason(reason))
+                        .unwrap_or_default()
+                })
+                .app_class(tw("text-muted-foreground text-xs")),
             )
             .child(menu::menu_shortcut(kind.shortcut().to_owned())),
         move || registry.open(kind, &thread.get()),
@@ -1667,6 +1722,53 @@ fn surface_icon(surface: ReadSignal<Surface>, registry: PanelRegistry) -> impl I
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[component]
+    fn AddSurfaceMenuProbe() -> impl IntoElement {
+        let host = PanelHost::new(PanelStore::default(), |_| {});
+        let thread = ThreadKey {
+            environment: t3_client::types::EnvironmentId("env".into()),
+            thread: t3_client::types::ThreadId("thread".into()),
+        };
+        host.apply(&thread, Action::Open("files".into()));
+        let registry = PanelRegistry::new(vec![
+            PanelRegistration::new(
+                SurfaceKind::Diff,
+                Prop::new(Some(I18nText::content("Diff unavailable"))),
+                |_| {},
+                |_| view().into_element(),
+            ),
+            PanelRegistration::new(
+                SurfaceKind::SideChat,
+                Prop::new(Some(I18nText::content("Custom side chat reason"))),
+                |_| {},
+                |_| view().into_element(),
+            ),
+        ]);
+        right_panel_tabs(host, thread, registry, view())
+    }
+
+    #[test]
+    fn add_surface_menu_uses_web_reasons_and_keeps_custom_side_chat_reason() {
+        use nsh_engine::{EngineConfig, Root};
+        let mut ui_sets = crate::registries();
+        let mut fixtures = Registry::new();
+        fixtures.register::<AddSurfaceMenuProbe>();
+        ui_sets.push(fixtures);
+        let mut app = nsh_testing::Headless::start(EngineConfig {
+            ui_sets,
+            viewport: size(px(900.0), px(600.0)),
+            ..EngineConfig::new(Root::of::<AddSurfaceMenuProbe>())
+        })
+        .unwrap();
+        app.first_render().unwrap();
+        app.press("role:button[Add panel surface]").unwrap();
+        assert!(
+            app.screen()
+                .shows("Diff is only available for server threads in Git repositories.")
+        );
+        assert!(app.screen().shows("Custom side chat reason"));
+    }
 
     #[component]
     fn BrowserTabCloseProbe() -> impl IntoElement {

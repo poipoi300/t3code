@@ -9,6 +9,7 @@ mod policy;
 mod submit;
 mod view;
 mod worktree;
+use crate::types::ProjectId;
 use crate::{
     ClientError,
     composition::ClientRuntime,
@@ -331,6 +332,21 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
             thread: ThreadId(s["threadId"].as_str()?.into()),
         })
     }
+
+    /// Returns the mounted draft route and its project for the scoped thread.
+    pub fn draft_for_thread(&self, key: &ThreadKey) -> Option<(String, ProjectId)> {
+        let document = self.drafts.document();
+        let doc = document.borrow();
+        doc["draftThreadsByThreadKey"]
+            .as_object()?
+            .iter()
+            .find_map(|(id, session)| {
+                if policy::session_key(session).as_ref() != Some(key) {
+                    return None;
+                }
+                Some((id.clone(), ProjectId(session["projectId"].as_str()?.into())))
+            })
+    }
     pub fn attachments(&self, id: &str) -> Option<AttachmentSession> {
         let key = self.draft_key(id)?;
         self.drafts
@@ -524,5 +540,39 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
             .await
             .map_err(|e| ClientError::InvalidPayload(e.to_string()))?;
         Ok(project)
+    }
+}
+
+#[cfg(test)]
+mod draft_reopen_tests {
+    use super::*;
+
+    #[test]
+    fn reverse_draft_lookup_matches_the_complete_thread_key() {
+        let runtime = ClientRuntime::new(
+            crate::testing::FakePlatform::default(),
+            crate::ClientStore::default(),
+            t3_contracts::orchestration_v2::OrchestrationV2CreationSource::Web,
+            Rc::new(|_| {}),
+        );
+        let document = runtime.composer_drafts().document();
+        document.borrow_mut()["draftThreadsByThreadKey"] = serde_json::json!({
+            "draft-route": {
+                "environmentId": "owner",
+                "threadId": "thread",
+                "projectId": "project"
+            }
+        });
+        let drafts = runtime.new_threads();
+        let key = |env: &str, thread: &str| ThreadKey {
+            environment: EnvironmentId(env.into()),
+            thread: ThreadId(thread.into()),
+        };
+        assert_eq!(
+            drafts.draft_for_thread(&key("owner", "thread")),
+            Some(("draft-route".into(), ProjectId("project".into())))
+        );
+        assert_eq!(drafts.draft_for_thread(&key("owner", "missing")), None);
+        assert_eq!(drafts.draft_for_thread(&key("other", "thread")), None);
     }
 }
