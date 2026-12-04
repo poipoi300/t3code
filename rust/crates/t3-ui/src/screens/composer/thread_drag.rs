@@ -47,7 +47,6 @@ thread_local! {
 pub struct ThreadContextDrag {
     nav: Navigator,
     ghost: Signal<Option<Ghost>>,
-    cancellation: Signal<u64>,
 }
 
 impl ThreadContextDrag {
@@ -55,7 +54,6 @@ impl ThreadContextDrag {
         let drag = Self {
             nav,
             ghost: signal(None),
-            cancellation: signal(0),
         };
         provide_context(drag);
         drag
@@ -77,10 +75,6 @@ impl ThreadContextDrag {
     pub fn drop_at(self, position: Point<Points>, payload: String) {
         self.ghost.set(None);
         self.send(DragEvent::Drop(position, payload));
-    }
-
-    pub(crate) fn cancellation(self) -> u64 {
-        self.cancellation.get()
     }
 
     pub fn end(self) {
@@ -201,8 +195,6 @@ impl ThreadContextDrag {
             move || {
                 overlay().app_class(tw("absolute inset-0"))
                 .pointer_events(PointerEvents::None)
-                // NSH gives Escape to its top dismissible overlay first.
-                .on_cancel(move || self.cancellation.update(|count| *count = count.wrapping_add(1)))
                 .child(dynamic(move || {
                     let ghost = self.ghost.get()?;
                     Some(view()
@@ -641,6 +633,7 @@ mod tests {
     struct ComposerFixture {
         case: u16,
         sidebar: bool,
+        scrollable: bool,
     }
 
     #[component]
@@ -675,11 +668,22 @@ mod tests {
             config["settings"]["linkedEnvironmentsEnabled"] = json!(true);
         });
         server.reply("peerLinks.list", Ok(json!({"links":[]})));
-        server.set_shell(environment::shell(&[
+        let mut threads = vec![
             ("destination", "Destination"),
             ("source", "Child thread"),
             ("second", "Second thread"),
-        ]));
+        ];
+        if props.scrollable {
+            threads.extend([
+                ("zz-extra-1", "Extra thread 1"),
+                ("zz-extra-2", "Extra thread 2"),
+                ("zz-extra-3", "Extra thread 3"),
+                ("zz-extra-4", "Extra thread 4"),
+                ("zz-extra-5", "Extra thread 5"),
+                ("zz-extra-6", "Extra thread 6"),
+            ]);
+        }
+        server.set_shell(environment::shell(&threads));
         let mut projection =
             environment::projection("destination", "Destination", json!([]), json!([]));
         if case == DropCase::Disabled {
@@ -843,7 +847,11 @@ mod tests {
             }))
             .child(when(has_both, || {
                 text(String::from("Second reference in draft"))
-            }));
+            }))
+            .child(when(
+                move || props.sidebar && navigator.top() == Route::Thread(thread("source")),
+                || text("Opened child thread"),
+            ));
         let layout = view()
             .h(move || window().height)
             .app_class(tw("relative flex w-full flex-row"))
@@ -860,7 +868,11 @@ mod tests {
                     .child(
                         view()
                             .test_id("sidebar-drop-overlay")
-                            .app_class(tw("h-full w-full")),
+                            .app_class(tw("h-full w-full"))
+                            .child(
+                                crate::ui::input::editable_input()
+                                    .test_id("sidebar-drop-overlay-editor"),
+                            ),
                     )
             }))
             .child(drag.window_ghost());
@@ -873,12 +885,20 @@ mod tests {
     const RECORDED: &str = "Child reference in draft";
 
     fn sidebar_composer() -> Headless {
+        mount_sidebar_composer(false)
+    }
+
+    fn mount_sidebar_composer(scrollable: bool) -> Headless {
+        let height = if scrollable { 320.0 } else { 640.0 };
         let mut app = Headless::start(EngineConfig {
             ui_sets: crate::registries(),
-            viewport: size(px(1080.0), px(640.0)),
-            ..EngineConfig::new(Root::new::<MountedThreadComposer>(|| ComposerFixture {
-                case: DropCase::Local as u16,
-                sidebar: true,
+            viewport: size(px(1080.0), px(height)),
+            ..EngineConfig::new(Root::new::<MountedThreadComposer>(move || {
+                ComposerFixture {
+                    case: DropCase::Local as u16,
+                    sidebar: true,
+                    scrollable,
+                }
             }))
         })
         .unwrap();
@@ -939,32 +959,46 @@ mod tests {
         app.wait_for_gone(HIGHLIGHT, WAIT).unwrap();
     }
 
-    #[test]
-    fn the_sidebar_row_accepts_a_mouse_drag_without_its_grip() {
-        use nsh_core::{
-            EventKind, EventPayload, PointerType, ROOT_ID, TouchEvent, TouchPhase, TouchPoint,
-        };
+    struct RowPointer {
+        row: nsh_core::NodeId,
+        list: nsh_core::NodeId,
+        bounds: Bounds<Points>,
+        pointer_type: nsh_core::PointerType,
+    }
 
-        let mut app = sidebar_composer();
-        let grip = center(bounds(&app, SOURCE_GRIP.trim_start_matches("id:")));
-        let nodes = app.screen().layout_nodes();
-        let row = nodes
-            .iter()
-            .find(|node| {
-                matches!(
-                    node.test_id.as_deref(),
-                    Some("sidebar-row-card" | "sidebar-row-slim")
-                ) && node.bounds.origin.y <= grip.y
-                    && grip.y < node.bounds.origin.y + node.bounds.size.height
-            })
-            .unwrap();
-        let list = nodes
-            .iter()
-            .find(|node| node.test_id.as_deref() == Some("sidebar-threads"))
-            .unwrap();
-        let source = center(row.bounds);
-        let destination = center(bounds(&app, "thread-context-drop"));
-        let send = |app: &Headless, phase, timestamp, at: Point<Points>, path| {
+    impl RowPointer {
+        fn child_thread(app: &Headless) -> Self {
+            let grip = center(bounds(app, SOURCE_GRIP.trim_start_matches("id:")));
+            let nodes = app.screen().layout_nodes();
+            let row = nodes
+                .iter()
+                .find(|node| {
+                    matches!(
+                        node.test_id.as_deref(),
+                        Some("sidebar-row-card" | "sidebar-row-slim")
+                    ) && node.bounds.origin.y <= grip.y
+                        && grip.y < node.bounds.origin.y + node.bounds.size.height
+                })
+                .unwrap();
+            let list = nodes
+                .iter()
+                .find(|node| node.test_id.as_deref() == Some("sidebar-threads"))
+                .unwrap();
+            Self {
+                row: row.id,
+                list: list.id,
+                bounds: row.bounds,
+                pointer_type: nsh_core::PointerType::Mouse,
+            }
+        }
+
+        fn send(&self, app: &Headless, phase: nsh_core::TouchPhase, at: Point<Points>) {
+            use nsh_core::{EventKind, EventPayload, ROOT_ID, TouchEvent, TouchPhase, TouchPoint};
+            let (timestamp, path) = match phase {
+                TouchPhase::Start => (0.0, vec![self.row, self.list]),
+                TouchPhase::Move => (16.0, Vec::new()),
+                _ => (32.0, Vec::new()),
+            };
             app.engine().control().dispatch_event(
                 ROOT_ID,
                 EventKind::Touch,
@@ -973,23 +1007,117 @@ mod tests {
                     timestamp,
                     points: vec![TouchPoint {
                         id: 1,
-                        target: row.id,
+                        target: self.row,
                         path,
                         page: at,
-                        location: point(at.x - row.bounds.origin.x, at.y - row.bounds.origin.y),
+                        location: point(at.x - self.bounds.origin.x, at.y - self.bounds.origin.y),
                         changed: true,
-                        pointer_type: PointerType::Mouse,
+                        pointer_type: self.pointer_type,
                     }],
                     activated: None,
                 })),
             );
-        };
-        send(&app, TouchPhase::Start, 0.0, source, vec![row.id, list.id]);
-        send(&app, TouchPhase::Move, 16.0, destination, vec![]);
+        }
+    }
+
+    #[test]
+    fn the_sidebar_row_accepts_a_mouse_drag_without_its_grip() {
+        use nsh_core::TouchPhase;
+
+        let mut app = sidebar_composer();
+        let row = RowPointer::child_thread(&app);
+        let destination = center(bounds(&app, "thread-context-drop"));
+        row.send(&app, TouchPhase::Start, center(row.bounds));
+        row.send(&app, TouchPhase::Move, destination);
         app.wait_for(HIGHLIGHT).unwrap();
-        send(&app, TouchPhase::End, 32.0, destination, vec![]);
+        row.send(&app, TouchPhase::End, destination);
         app.wait_for(RECORDED).unwrap();
         app.wait_for_gone(GHOST, WAIT).unwrap();
+    }
+
+    #[test]
+    fn moving_back_into_the_sidebar_ends_the_composer_preview() {
+        use nsh_core::TouchPhase;
+
+        let mut app = sidebar_composer();
+        let row = RowPointer::child_thread(&app);
+        let source = center(row.bounds);
+        let destination = center(bounds(&app, "thread-context-drop"));
+        row.send(&app, TouchPhase::Start, source);
+        row.send(&app, TouchPhase::Move, destination);
+        app.wait_for(GHOST).unwrap();
+        app.wait_for(HIGHLIGHT).unwrap();
+
+        row.send(&app, TouchPhase::Move, source);
+        app.wait_for_gone(GHOST, WAIT).unwrap();
+        app.wait_for_gone(HIGHLIGHT, WAIT).unwrap();
+
+        row.send(&app, TouchPhase::End, source);
+        app.settle();
+        assert!(!app.screen().shows(RECORDED));
+    }
+
+    #[test]
+    fn touch_on_a_sidebar_row_body_scrolls_the_list() {
+        let mut app = mount_sidebar_composer(true);
+        let row = RowPointer::child_thread(&app);
+        let row_y = row.bounds.origin.y;
+        app.drag(&format!("view:{}", row.row), point(px(0.0), px(-36.0)))
+            .unwrap();
+        app.settle();
+        let moved_y = RowPointer::child_thread(&app).bounds.origin.y;
+        assert!(moved_y < row_y, "thread row stayed at {row_y:?}");
+        assert_eq!(app.screen().matches(GHOST), Ok(false));
+    }
+
+    #[test]
+    fn a_touch_drag_on_the_row_body_does_not_start_a_composer_drag() {
+        use nsh_core::{PointerType, TouchPhase};
+
+        let mut app = sidebar_composer();
+        let touch = RowPointer {
+            pointer_type: PointerType::Touch,
+            ..RowPointer::child_thread(&app)
+        };
+        let destination = center(bounds(&app, "thread-context-drop"));
+        touch.send(&app, TouchPhase::Start, center(touch.bounds));
+        touch.send(&app, TouchPhase::Move, destination);
+        app.settle();
+        assert_eq!(app.screen().matches(GHOST), Ok(false));
+        assert_eq!(app.screen().matches(HIGHLIGHT), Ok(false));
+
+        touch.send(&app, TouchPhase::End, destination);
+        app.settle();
+        assert!(!app.screen().shows(RECORDED));
+    }
+
+    #[test]
+    fn a_short_sidebar_drag_suppresses_the_rows_pending_click() {
+        use nsh_core::{EventKind, EventPayload, TouchPhase};
+
+        let mut app = sidebar_composer();
+        let row = RowPointer::child_thread(&app);
+        let source = center(row.bounds);
+        let moved = point(source.x + px(7.0), source.y);
+        let press = |app: &Headless, kind| {
+            app.engine()
+                .control()
+                .dispatch_event(row.row, kind, EventPayload::None);
+        };
+
+        row.send(&app, TouchPhase::Start, source);
+        press(&app, EventKind::PressDown);
+        row.send(&app, TouchPhase::Move, moved);
+        app.settle();
+        row.send(&app, TouchPhase::End, moved);
+        // The short movement can still count as a click at the platform's press threshold.
+        press(&app, EventKind::PressUp);
+        press(&app, EventKind::Press);
+        app.settle();
+        assert!(!app.screen().shows("Opened child thread"));
+
+        app.press(&format!("view:{}", row.row)).unwrap();
+        app.wait_for("Opened child thread").unwrap();
     }
 
     #[test]
@@ -1076,6 +1204,144 @@ mod tests {
         assert_sidebar_drop_refused(&mut app);
     }
 
+    #[derive(Clone, PartialEq, Props)]
+    struct TranslatedCoverProps {
+        drawn_over: bool,
+    }
+
+    #[component]
+    fn TranslatedCover(props: TranslatedCoverProps) -> impl IntoElement {
+        crate::theme::install(&crate::theme::ThemeChoice::default());
+        let nav = Navigator::new(Route::Thread(thread("destination")));
+        provide_context(nav);
+        let drag = ThreadContextDrag::install(nav);
+        let dropped = signal(false);
+        let source = thread_drag_payload(&[thread("source")]).unwrap();
+        let form = element_ref();
+        let surface = ThreadContextDropTarget::attach(form, thread("destination"), move |_| {
+            dropped.set(true);
+        });
+        // Target spans x 32..288, y 64..256; the drop lands at (120, 150).
+        let cover = if props.drawn_over {
+            // Laid out at 0..80 x 0..80, drawn at 80..160 x 110..190 over the drop point.
+            overlay()
+                .app_class(tw("absolute left-0 top-0 h-20 w-20"))
+                .translate_x(px(80.0))
+                .translate_y(px(110.0))
+        } else {
+            // Laid out at 100..180 x 130..210 over the drop point, drawn 300 points right.
+            overlay()
+                .app_class(tw("absolute left-[100px] top-[130px] h-20 w-20"))
+                .translate_x(px(300.0))
+        };
+        view()
+            .app_class(tw("relative h-full w-full"))
+            .child(control("Drop on target", move || {
+                drag.drop_at(point(px(120.0), px(150.0)), source.clone());
+            }))
+            .child(
+                view()
+                    .element_ref(&form)
+                    .app_class(tw("absolute left-8 top-16 h-48 w-64"))
+                    .child(surface.highlight()),
+            )
+            .child(
+                cover.child(
+                    view()
+                        .test_id("translated-cover")
+                        .app_class(tw("h-full w-full bg-background")),
+                ),
+            )
+            .child(text(move || format!("dropped: {}", dropped.get())))
+    }
+
+    fn translated(drawn_over: bool) -> bool {
+        let mut app = Headless::start(EngineConfig {
+            ui_sets: crate::registries(),
+            viewport: size(px(800.0), px(600.0)),
+            ..EngineConfig::new(Root::new::<TranslatedCover>(move || TranslatedCoverProps {
+                drawn_over,
+            }))
+        })
+        .unwrap();
+        app.wait_for("id:translated-cover").unwrap();
+        app.press("role:button[Drop on target]").unwrap();
+        app.settle();
+        app.screen().shows("dropped: true")
+    }
+
+    #[test]
+    fn a_translated_overlay_drawn_over_the_target_refuses_the_drop() {
+        assert!(
+            !translated(true),
+            "drop landed under an overlay drawn over the point"
+        );
+    }
+
+    #[test]
+    fn an_overlay_translated_away_lets_the_drop_land() {
+        assert!(
+            translated(false),
+            "drop refused by an overlay drawn elsewhere"
+        );
+    }
+
+    #[test]
+    fn escape_inside_the_list_cancels_the_whole_drag() {
+        use nsh_core::TouchPhase;
+
+        let mut app = sidebar_composer();
+        let row = RowPointer::child_thread(&app);
+        let source = center(row.bounds);
+        let destination = center(bounds(&app, "thread-context-drop"));
+        row.send(&app, TouchPhase::Start, source);
+        row.send(&app, TouchPhase::Move, point(source.x, source.y + px(20.0)));
+        app.settle();
+        app.press_key("escape").unwrap();
+        app.settle();
+        row.send(&app, TouchPhase::Move, destination);
+        app.settle();
+        assert_eq!(app.screen().matches(GHOST), Ok(false));
+        row.send(&app, TouchPhase::End, destination);
+        app.settle();
+        assert!(!app.screen().shows(RECORDED));
+    }
+
+    #[test]
+    fn escape_cancels_the_drag_before_a_new_overlay_with_editor_focus() {
+        let mut app = sidebar_composer();
+        hold_sidebar_thread(&mut app, false);
+        app.press_key("f7").unwrap();
+        app.wait_for("id:sidebar-drop-overlay").unwrap();
+        app.type_text("id:sidebar-drop-overlay-editor", "editing")
+            .unwrap();
+
+        app.press_key("escape").unwrap();
+        app.wait_for_gone(GHOST, WAIT).unwrap();
+        app.wait_for_gone(HIGHLIGHT, WAIT).unwrap();
+        assert_eq!(app.screen().matches("id:sidebar-drop-overlay"), Ok(true));
+        assert_sidebar_drop_refused(&mut app);
+
+        app.press_key("escape").unwrap();
+        app.wait_for_gone("id:sidebar-drop-overlay", WAIT).unwrap();
+    }
+
+    #[test]
+    fn a_second_drag_works_after_escape() {
+        let mut app = sidebar_composer();
+        hold_sidebar_thread(&mut app, false);
+        app.press_key("escape").unwrap();
+        app.wait_for_gone(GHOST, WAIT).unwrap();
+        app.drop_held().unwrap();
+        app.settle();
+        assert!(!app.screen().shows(RECORDED));
+        hold_sidebar_thread(&mut app, false);
+        app.wait_for(HIGHLIGHT).unwrap();
+        app.drop_held().unwrap();
+        app.wait_for(RECORDED).unwrap();
+        app.wait_for_gone(GHOST, WAIT).unwrap();
+    }
+
     fn mount_thread_composer(case: DropCase) -> Headless {
         let mut app = Headless::start(EngineConfig {
             ui_sets: crate::registries(),
@@ -1084,6 +1350,7 @@ mod tests {
                 ComposerFixture {
                     case: case as u16,
                     sidebar: false,
+                    scrollable: false,
                 }
             }))
         })

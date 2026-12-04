@@ -245,14 +245,7 @@ impl Drag {
     }
 
     pub fn cancel_on_interrupt(self) {
-        let snapshot = move || {
-            (
-                window(),
-                lifecycle(),
-                self.nav.top(),
-                self.context_drag.map(ThreadContextDrag::cancellation),
-            )
-        };
+        let snapshot = move || (window(), lifecycle(), self.nav.top());
         let previous = stored(snapshot());
         effect(move || {
             let next = snapshot();
@@ -270,14 +263,7 @@ impl Drag {
         });
         effect(move || {
             if self.held.get() {
-                on_key_with(
-                    "escape",
-                    KeyOptions {
-                        when: nsh_core::keymap::When::Always,
-                        ..Default::default()
-                    },
-                    move |_| self.clear(),
-                );
+                on_escape_before_overlays(move || self.clear());
             }
         });
     }
@@ -441,7 +427,7 @@ fn outside_horizontally(viewport: Bounds<Points>, point: Point<Points>) -> bool 
 }
 
 fn drag_started(delta: Point<Points>) -> bool {
-    delta.x.0 * delta.x.0 + delta.y.0 * delta.y.0 >= 36.0
+    delta.x.0 * delta.x.0 + delta.y.0 * delta.y.0 > 36.0
 }
 
 fn intersect(item: Bounds<Points>, viewport: Bounds<Points>) -> Option<Bounds<Points>> {
@@ -497,9 +483,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn drag_requires_six_points_of_euclidean_motion() {
+    fn drag_requires_more_than_six_points_of_euclidean_motion() {
         assert!(!drag_started(point(px(4.0), px(4.0))));
         assert!(drag_started(point(px(-4.3), px(4.3))));
-        assert!(drag_started(point(px(6.0), px(0.0))));
+        assert!(!drag_started(point(px(6.0), px(0.0))));
+        assert!(drag_started(point(px(6.01), px(0.0))));
     }
 }
