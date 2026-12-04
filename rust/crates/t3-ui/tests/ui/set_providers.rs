@@ -212,6 +212,36 @@ fn Providers(props: ProvidersFixture) -> impl IntoElement {
         // Cancel reaches the server, which has yet to answer.
         let _held = stored(Some(server.defer_reply("provider.auth.cancel")));
     }
+    if let Some(answer) = props.scenario.strip_prefix("terminal-cancel-") {
+        // Cancel's reply is held until ctrl+shift+k: refused, lost, or answered with a state
+        // that still shows the terminal (the update that closes it has yet to come).
+        let held = stored(Some(server.defer_reply("provider.auth.cancel")));
+        let (host, answer) = (server.clone(), answer.to_owned());
+        on_key("ctrl+shift+k", move |_| {
+            let Some(reply) = held.replace(None) else {
+                return;
+            };
+            match answer.as_str() {
+                "refused" => {
+                    let _ = reply.send(Err(json!({
+                        "_tag":"ProviderSetupError","instanceId":"codex","operation":"cancel",
+                        "detail":"Temporary cancel glitch"
+                    })));
+                }
+                "kept" => {
+                    let _ = reply.send(Ok(auth(
+                        "waiting",
+                        json!({"type":"terminal","id":"auth-interaction","output":"Private prompt"}),
+                    )));
+                }
+                // The socket drops after Cancel was sent: whether it applied is unknown.
+                _ => {
+                    host.disconnect_sockets();
+                    held.replace(Some(reply));
+                }
+            }
+        });
+    }
     if props.scenario == "managed-saved-deferred" {
         let _held = stored(Some(server.defer_reply("provider.auth.removeMethod")));
     }
@@ -283,7 +313,10 @@ fn Providers(props: ProvidersFixture) -> impl IntoElement {
         | "terminal-refused"
         | "terminal-deferred"
         | "terminal-done"
-        | "terminal-cancelling" => auth(
+        | "terminal-cancelling"
+        | "terminal-cancel-refused"
+        | "terminal-cancel-kept"
+        | "terminal-cancel-lost" => auth(
             "waiting",
             json!({"type":"terminal","id":"auth-interaction","output":"Private prompt"}),
         ),
@@ -368,7 +401,13 @@ fn Providers(props: ProvidersFixture) -> impl IntoElement {
                 )
             } else if matches!(
                 props.scenario.as_str(),
-                "terminal" | "terminal-deferred" | "terminal-done" | "terminal-cancelling"
+                "terminal"
+                    | "terminal-deferred"
+                    | "terminal-done"
+                    | "terminal-cancelling"
+                    | "terminal-cancel-refused"
+                    | "terminal-cancel-kept"
+                    | "terminal-cancel-lost"
             ) {
                 // The sign-in program turns echo off: what is typed never comes back.
                 Ok(auth(
@@ -399,7 +438,13 @@ fn Providers(props: ProvidersFixture) -> impl IntoElement {
         if method == "provider.auth.respond"
             && matches!(
                 props.scenario.as_str(),
-                "terminal" | "terminal-deferred" | "terminal-done" | "terminal-cancelling"
+                "terminal"
+                    | "terminal-deferred"
+                    | "terminal-done"
+                    | "terminal-cancelling"
+                    | "terminal-cancel-refused"
+                    | "terminal-cancel-kept"
+                    | "terminal-cancel-lost"
             )
         {
             for _ in 0..64 {
@@ -416,7 +461,9 @@ fn Providers(props: ProvidersFixture) -> impl IntoElement {
             server.reply(method, Ok(after_first));
         }
         if !(method == "provider.auth.removeMethod" && props.scenario == "managed-saved-deferred")
-            && !(method == "provider.auth.cancel" && props.scenario == "terminal-cancelling")
+            && !(method == "provider.auth.cancel"
+                && (props.scenario == "terminal-cancelling"
+                    || props.scenario.starts_with("terminal-cancel-")))
             && !(method == "provider.auth.start" && props.scenario == "managed-direct-lost")
         {
             server.reply(method, response);
@@ -2017,6 +2064,89 @@ fn terminal_input_queued_while_cancel_is_on_its_way_is_never_sent() {
         typed(&mut app, &probe).is_empty(),
         "nothing typed is sent once Cancel is pressed"
     );
+}
+
+/// ProviderAuthenticationSection: a Cancel the server refuses leaves the terminal open, and what
+/// is typed next is sent. What was typed while Cancel was on its way stays dropped.
+#[test]
+fn a_refused_cancel_leaves_the_terminal_interactive() {
+    let (mut app, probe) = scenario("terminal-cancel-refused");
+    app.wait_for("Private prompt").unwrap();
+    app.press("role:button[Cancel]").unwrap();
+    app.settle();
+    app.type_text("label:Provider sign-in terminal", "WHILE_CANCELLING")
+        .unwrap();
+    app.settle();
+    assert!(typed(&mut app, &probe).is_empty(), "held while cancelling");
+    app.press_key("ctrl+shift+k").expect("refuse Cancel");
+    app.wait_for("Temporary cancel glitch").unwrap();
+    app.type_text("label:Provider sign-in terminal", "still-here")
+        .unwrap();
+    app.settle();
+    assert_eq!(typed(&mut app, &probe).concat(), "still-here");
+    assert_eq!(calls(&mut app, &probe, "provider.auth.cancel").len(), 1);
+}
+
+/// A Cancel that succeeded stops the terminal, even while it is still shown.
+#[test]
+fn input_after_a_cancel_succeeded_is_never_sent() {
+    let (mut app, probe) = scenario("terminal-cancel-kept");
+    app.wait_for("Private prompt").unwrap();
+    app.press("role:button[Cancel]").unwrap();
+    app.settle();
+    app.press_key("ctrl+shift+k").expect("answer Cancel");
+    app.settle();
+    assert!(
+        app.screen()
+            .matches("label:Provider sign-in terminal")
+            .unwrap(),
+        "the reply still shows the terminal"
+    );
+    app.type_text("label:Provider sign-in terminal", "AFTER_CANCEL")
+        .unwrap();
+    app.settle();
+    assert!(typed(&mut app, &probe).is_empty(), "nothing typed is sent");
+}
+
+/// A Cancel whose reply was lost may have applied: the terminal sends nothing more.
+#[test]
+fn input_after_a_lost_cancel_reply_is_never_sent() {
+    let (mut app, probe) = scenario("terminal-cancel-lost");
+    app.wait_for("Private prompt").unwrap();
+    app.press("role:button[Cancel]").unwrap();
+    app.settle();
+    app.press_key("ctrl+shift+k").expect("lose Cancel's reply");
+    app.wait_for("Connection lost. The change may not have applied.")
+        .unwrap();
+    // The reconnect closes the terminal with its provider's panel.
+    assert!(
+        !app.screen()
+            .matches("label:Provider sign-in terminal")
+            .unwrap()
+    );
+    assert!(typed(&mut app, &probe).is_empty(), "nothing typed is sent");
+}
+
+/// A send refused after Cancel closed its terminal says nothing about the terminal.
+#[test]
+fn a_send_refused_after_cancel_reports_nothing() {
+    let (mut app, probe) = scenario("terminal-refused");
+    app.wait_for("Private prompt").unwrap();
+    app.type_text("label:Provider sign-in terminal", "a")
+        .unwrap();
+    app.settle();
+    // The terminal's first send (its size) is still on its way.
+    assert!(typed(&mut app, &probe).is_empty());
+    app.press("role:button[Cancel]").unwrap();
+    app.settle();
+    app.press_key("ctrl+shift+e").expect("refuse the held send");
+    app.settle();
+    assert!(
+        !app.screen()
+            .shows("The provider sign-in terminal is no longer available.")
+    );
+    assert!(!app.screen().shows("The sign-in program exited."));
+    assert_eq!(calls(&mut app, &probe, "provider.auth.cancel").len(), 1);
 }
 
 /// A terminal closed by its flow finishing sends nothing that was queued in it.

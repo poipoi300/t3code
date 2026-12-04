@@ -1593,8 +1593,11 @@ struct Account {
     error: Signal<Option<String>>,
     query_error: Signal<Option<String>>,
     method: Signal<Option<t3_contracts::base_schemas::TrimmedNonEmptyString>>,
-    /// Advanced by Cancel: a sign-in terminal opened before it sends nothing more.
-    terminal_epoch: Cell<u64>,
+    /// Advanced once a Cancel may have applied: a sign-in terminal opened before it sends
+    /// nothing more.
+    terminal_epoch: Rc<Cell<u64>>,
+    /// While Cancel is on its way, the sign-in terminal sends nothing and drops what it queued.
+    cancelling: Rc<Cell<bool>>,
 }
 
 impl Account {
@@ -1605,7 +1608,8 @@ impl Account {
             error: signal(None),
             query_error: signal(None),
             method: signal(None),
-            terminal_epoch: Cell::new(0),
+            terminal_epoch: Rc::default(),
+            cancelling: Rc::default(),
             page,
             env,
             target,
@@ -1658,9 +1662,11 @@ impl Account {
         }
         self.pending.set(true);
         self.error.set(None);
-        if matches!(command, AuthCommand::Cancel(_)) {
-            // What was typed into the sign-in terminal and not yet sent is dropped.
-            self.terminal_epoch.set(self.terminal_epoch.get() + 1);
+        // As ProviderAuthenticationSection, the terminal stays until Cancel's reply: while it is
+        // on its way, what was typed and not yet sent is dropped.
+        let cancel = matches!(command, AuthCommand::Cancel(_));
+        if cancel {
+            self.cancelling.set(true);
         }
         let account = self.clone();
         let confirmed = confirmation.map(|answer| {
@@ -1671,33 +1677,42 @@ impl Account {
             (answer, binding)
         });
         self.page.context.spawn(async move {
-            if let Some((answer, binding)) = confirmed {
-                if !answer.await {
-                    let _ = account.pending.try_set(false);
-                    return;
+            // `None` when the confirmation is declined or its session was replaced.
+            let result = async {
+                if let Some((answer, binding)) = confirmed {
+                    if !answer.await {
+                        return None;
+                    }
+                    if binding.check().is_err() {
+                        crate::ui::toast::show_session_refusal();
+                        return None;
+                    }
                 }
-                if binding.check().is_err() {
-                    crate::ui::toast::show_session_refusal();
-                    let _ = account.pending.try_set(false);
-                    return;
-                }
+                Some(match bound {
+                    Some(bound) => (bound.auth)(command).await,
+                    None => Err(ClientError::SessionChanged),
+                })
             }
-            let result = match bound {
-                Some(bound) => (bound.auth)(command).await,
-                None => Err(ClientError::SessionChanged),
-            };
+            .await;
+            if cancel {
+                // A Cancel that applied, or whose reply was lost, ends the terminal for good. One
+                // the server refused leaves it interactive.
+                if matches!(result, Some(Ok(_) | Err(ClientError::DeliveryUnknown))) {
+                    account.terminal_epoch.set(account.terminal_epoch.get() + 1);
+                }
+                account.cancelling.set(false);
+            }
             match result {
-                Ok(value) => {
+                Some(Ok(value)) => {
                     if value.phase != ProviderAuthPhase::Failed {
                         success();
                     }
                     let _ = account.state.try_set(Some(value));
                 }
-                Err(error) => {
-                    if !crate::ui::toast::report_interrupted_write(&error) {
-                        let _ = account.error.try_set(Some(error.to_string()));
-                    }
+                Some(Err(error)) if !crate::ui::toast::report_interrupted_write(&error) => {
+                    let _ = account.error.try_set(Some(error.to_string()));
                 }
+                Some(Err(_)) | None => {}
             }
             let _ = account.pending.try_set(false);
         });
@@ -2424,7 +2439,9 @@ fn auth_terminal(
     let epoch = account.terminal_epoch.get();
     let open = {
         let account = account.clone();
-        Rc::new(move || !closed.get() && account.terminal_epoch.get() == epoch)
+        Rc::new(move || {
+            !closed.get() && !account.cancelling.get() && account.terminal_epoch.get() == epoch
+        })
     };
     let respond = Rc::new(
         move |data: String, size: Option<ProviderAuthTerminalSize>| {
