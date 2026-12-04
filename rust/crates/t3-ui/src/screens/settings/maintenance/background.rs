@@ -2,8 +2,8 @@ use super::super::{setting_controls::choices, shell::settings_select};
 use super::*;
 use crate::ui::{
     dialog::{
-        FooterVariant, dialog, dialog_close, dialog_description, dialog_footer, dialog_header,
-        dialog_panel, dialog_popup, dialog_title,
+        DialogState, FooterVariant, dialog, dialog_close, dialog_description, dialog_footer,
+        dialog_header, dialog_panel, dialog_popup, dialog_title,
     },
     select::{SelectItem, SelectProps, Size as SelectSize, Value as Selection, select},
 };
@@ -81,7 +81,7 @@ pub(super) fn row(c: SettingsContext) -> AnyElement {
                         dialog_popup(state, Default::default(), move || {
                             let header = dialog_header(state, view().child(dialog_title(state, || Text::from("Background Activity"))).child(dialog_description(state, || Text::from("Tune the shared power policy and the background intervals that feed it."))));
 
-                            let panel = dialog_panel(state, advanced(c));
+                            let panel = dialog_panel(state, advanced(c, state));
                             let footer = dialog_footer(
                                 state,
                                 FooterVariant::Default,
@@ -106,7 +106,7 @@ pub(super) fn row(c: SettingsContext) -> AnyElement {
     )
     .into_element()
 }
-fn advanced(c: SettingsContext) -> AnyElement {
+fn advanced(c: SettingsContext, dialog: DialogState) -> AnyElement {
     let mut panel = view()
         .app_class(tw("flex min-w-0 flex-col rounded-xl border bg-card text-card-foreground"))
         .child(settings_row(SettingsRowProps::titled("", Text::from("Shared policy")).description(|| Text::from("Controls whether background work may run after a subscribed interval fires.")).control(move || {
@@ -171,6 +171,7 @@ fn advanced(c: SettingsContext) -> AnyElement {
                 .control(move || {
                     interval(
                         c,
+                        dialog,
                         key,
                         crate::ui::input::IntegerFieldProps {
                             label,
@@ -225,6 +226,7 @@ fn write_override(
 }
 fn interval(
     c: SettingsContext,
+    dialog: DialogState,
     key: &'static str,
     props: crate::ui::input::IntegerFieldProps,
 ) -> impl IntoElement {
@@ -236,6 +238,7 @@ fn interval(
             move |seconds, failed| {
                 write_override(c, key, json!(seconds.saturating_mul(1000)), failed);
             },
+            move || dialog.close(),
         ))
         .child(text(t("seconds")).app_class(tw("text-xs text-muted-foreground")))
 }

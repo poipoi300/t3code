@@ -175,6 +175,7 @@ pub(crate) fn integer_field(
     props: IntegerFieldProps,
     value: impl Fn() -> i64 + 'static,
     on_commit: impl Fn(i64, Box<dyn Fn()>) + 'static,
+    on_escape: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     use crate::i18n::{Value, t, tr};
 
@@ -264,6 +265,20 @@ pub(crate) fn integer_field(
             repeat: true,
             ..Default::default()
         };
+        // NSH gives Escape to the native editor before modal cancellation.
+        on_key_with(
+            "escape",
+            KeyOptions {
+                repeat: false,
+                ..options
+            },
+            move |_| {
+                // Restore the last committed value before blur can submit the draft.
+                draft.set(committed.get_untracked().to_string());
+                input.blur();
+                on_escape();
+            },
+        );
         for (key, change) in [
             ("up", step as f64),
             ("down", -(step as f64)),

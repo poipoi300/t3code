@@ -759,6 +759,63 @@ fn expect_interval_write(app: &mut Headless, key: &str, millis: i64) {
 }
 
 #[test]
+fn escape_from_a_focused_interval_closes_the_dialog_and_discards_the_draft() {
+    let mut app = start(DESKTOP, true, true);
+    open_intervals(&mut app);
+    draft_interval(&mut app, GIT_INTERVAL, "45");
+    app.press_key("escape").expect("dismiss the editor");
+    app.wait_for_gone(
+        "role:dialog[Background Activity]",
+        std::time::Duration::from_secs(3),
+    )
+    .expect("one Escape closes the dialog");
+    app.press_key("ctrl+shift+p").expect("observe writes");
+    app.wait_for("No settings writes")
+        .expect("Escape discards the draft");
+    open_intervals(&mut app);
+    assert_eq!(
+        app.screen().input_text(GIT_INTERVAL).expect("number field"),
+        Some("0")
+    );
+}
+
+#[test]
+fn escape_from_another_interval_preserves_the_edit_committed_on_blur() {
+    let mut app = start_interval_replies();
+    draft_interval(&mut app, ACTIVE_INTERVAL, "65");
+    draft_interval(&mut app, IDLE_INTERVAL, "90");
+    expect_interval_write(&mut app, "hostPowerMonitorActiveInterval", 65_000);
+    app.press_key("escape")
+        .expect("dismiss from the idle interval");
+    app.wait_for_gone(
+        "role:dialog[Background Activity]",
+        std::time::Duration::from_secs(3),
+    )
+    .expect("one Escape closes the dialog");
+    app.press_key("ctrl+shift+w")
+        .expect("count settings writes");
+    app.wait_for("Observed 1 settings writes")
+        .expect("only the active interval was committed");
+    app.press_key("ctrl+shift+e").expect("acknowledge the save");
+    app.wait_for("Answered 1 settings writes")
+        .expect("answered");
+    app.press("role:button[Configure advanced background activity]")
+        .expect("reopen the editor");
+    app.wait_for("role:dialog[Background Activity]")
+        .expect("reopened editor");
+    assert_eq!(
+        app.screen()
+            .input_text(ACTIVE_INTERVAL)
+            .expect("active field"),
+        Some("65")
+    );
+    assert_eq!(
+        app.screen().input_text(IDLE_INTERVAL).expect("idle field"),
+        Some("600")
+    );
+}
+
+#[test]
 fn interval_keys_commit_native_linux_edits() {
     let mut app = start(DESKTOP, true, true);
     open_intervals(&mut app);
