@@ -22,7 +22,8 @@ use t3_client::{
             terminology,
             thread_panel::{
                 CheckoutRequest, PanelPullRequest, ThreadPrWriteError, apply_check_result,
-                insert_handoff, row_handoff, should_open_pull_request_in_app, thread_rows,
+                insert_handoff, row_handoff, should_open_pull_request_in_app,
+                supports_pull_request_detail, thread_rows,
             },
             thread_panel_action,
         },
@@ -206,7 +207,7 @@ impl PullRequestMount {
         let rows_client = client.clone();
         Self {
             rows: Rc::new(move |thread, targets, in_thread| {
-                render_rows(rows_client.clone(), thread, targets, in_thread)
+                render_rows(rows_client.clone(), thread, targets, in_thread, true)
             }),
             checkout: Rc::new(move |key, project, cwd, reference, open| {
                 checkout::checkout_dialog_for(client.clone(), key, project, cwd, reference, open)
@@ -223,13 +224,25 @@ impl PullRequestMount {
     }
 }
 
+pub(in crate::screens::panel) fn panel_rows<P: Platform + Clone + 'static>(
+    client: ClientRuntime<P>,
+    thread: ThreadKey,
+) -> AnyElement {
+    let targets = targets(thread.clone());
+    scroll()
+        .app_class(tw("min-h-0 flex-1 p-2"))
+        .child(render_rows(client, thread, targets, false, false))
+        .into_element()
+}
+
 fn render_rows<P: Platform + Clone + 'static>(
     client: ClientRuntime<P>,
     thread: ThreadKey,
     targets: Memo<Vec<PanelPullRequest>>,
     in_thread: bool,
+    collapsible: bool,
 ) -> AnyElement {
-    let expanded = signal(false);
+    let expanded = signal(!collapsible);
     let thread = stored(thread);
     let client = stored(client);
     let count = computed(move || targets.with(|rows| rows.len().saturating_sub(1)));
@@ -251,7 +264,7 @@ fn render_rows<P: Platform + Clone + 'static>(
         .child(dynamic(move || {
             let count = count.get();
             let more = expanded.get();
-            (count > 0).then(|| {
+            (collapsible && count > 0).then(|| {
                 let label = if more {
                     t("Show less")
                 } else {
@@ -369,7 +382,7 @@ fn row<P: Platform + Clone + 'static>(
             config.as_ref().map(|config| {
                 let capabilities = &config.environment.capabilities;
                 (
-                    capabilities.pull_requests == Some(true),
+                    supports_pull_request_detail(capabilities),
                     capabilities.pull_request_checks == Some(true),
                 )
             })
@@ -477,16 +490,6 @@ fn row<P: Platform + Clone + 'static>(
             writes.update(|writes| { writes.0.remove(&key); });
         });
     };
-    #[cfg(test)]
-    if let Some(probe) = use_context::<thread_panel_parity::DuplicatePress>() {
-        let action = probe.action;
-        assert!(
-            probe
-                .callback
-                .set(Box::new(move || write(action.clone())))
-                .is_ok()
-        );
-    }
     let handoff = move |conflicts: bool| {
         if !selected() {
             return;
@@ -587,6 +590,15 @@ fn row<P: Platform + Clone + 'static>(
             _ => {}
         }
     };
+    #[cfg(test)]
+    if let Some(probe) = use_context::<thread_panel_parity::QueuedPress>() {
+        let press: Box<dyn Fn()> = if probe.merge {
+            Box::new(move || write(PullRequestAction::Merge))
+        } else {
+            Box::new(activate)
+        };
+        assert!(probe.callback.set(press).is_ok());
+    }
     let label = computed(move || {
         if let Some(detail) = detail.get() {
             if !detail.checks.is_empty() || thread_panel_action(&detail).is_some() {
@@ -654,7 +666,7 @@ fn row<P: Platform + Clone + 'static>(
                         modified,
                         config.with(|config| {
                             config.as_ref().is_some_and(|config| {
-                                config.environment.capabilities.pull_requests == Some(true)
+                                supports_pull_request_detail(&config.environment.capabilities)
                             })
                         }),
                     );
@@ -971,8 +983,8 @@ mod thread_panel_parity {
     }
 
     #[derive(Clone)]
-    pub(super) struct DuplicatePress {
-        pub(super) action: PullRequestAction,
+    pub(super) struct QueuedPress {
+        pub(super) merge: bool,
         pub(super) callback: Rc<std::cell::OnceCell<Box<dyn Fn()>>>,
     }
 
@@ -1037,6 +1049,8 @@ mod thread_panel_parity {
         failure: bool,
         handoff: bool,
         duplicate: bool,
+        switch_on_queued_press: bool,
+        same_pr_on_beta: bool,
         placement: usize,
         refresh_on_f7: bool,
         probe_two_links: bool,
@@ -1104,6 +1118,9 @@ mod thread_panel_parity {
                     "linkedAt":"2025-12-01T00:00:00Z", "snapshot":null, "stack":null
                 }));
         }
+        if props.same_pr_on_beta {
+            snapshot["threads"][1]["pullRequests"] = snapshot["threads"][0]["pullRequests"].clone();
+        }
         peer.set_shell(snapshot);
         peer.edit_config(|config| {
             config["settings"]["defaultThreadEnvMode"] = json!("local");
@@ -1141,9 +1158,15 @@ mod thread_panel_parity {
                 .iter()
                 .map(|call| call["number"].as_u64().unwrap())
                 .collect();
-            recorded_numbers.set(format!(
-                "Ready requests: {numbers:?}, detail requests: {details:?}"
-            ));
+            let report = if props.handoff {
+                format!(
+                    "Checkout requests: {}, detail requests: {details:?}",
+                    probe_peer.calls("git.preparePullRequestThread").len()
+                )
+            } else {
+                format!("Ready requests: {numbers:?}, detail requests: {details:?}")
+            };
+            recorded_numbers.set(report);
         });
         if props.probe_shell_sync {
             let store = client.store().clone();
@@ -1175,20 +1198,26 @@ mod thread_panel_parity {
             });
         }
         let queued_press_delivered = signal(false);
-        if props.duplicate {
+        let other_thread = ThreadKey {
+            environment: key.environment.clone(),
+            thread: ThreadId("beta".into()),
+        };
+        if props.duplicate || props.switch_on_queued_press {
             let callback = Rc::<std::cell::OnceCell<Box<dyn Fn()>>>::default();
-            provide_context(DuplicatePress {
-                action: if props.merge {
-                    PullRequestAction::Merge
-                } else {
-                    PullRequestAction::Ready
-                },
+            provide_context(QueuedPress {
+                merge: props.merge,
                 callback: callback.clone(),
             });
-            let verify = peer.clone();
+            let other_thread = other_thread.clone();
             on_key("f10", move |_| {
-                assert_eq!(verify.calls("pullRequests.runAction").len(), 1);
-                callback.get().expect("row callback is mounted")();
+                let press = callback.get().expect("row callback is mounted");
+                if props.switch_on_queued_press && !props.handoff {
+                    nav.open(Route::Thread(other_thread.clone()));
+                }
+                press();
+                if props.switch_on_queued_press && props.handoff {
+                    nav.open(Route::Thread(other_thread.clone()));
+                }
                 queued_press_delivered.set(true);
             });
         }
@@ -1227,7 +1256,7 @@ mod thread_panel_parity {
         } else {
             "pullRequests.runAction"
         };
-        if props.remount {
+        if props.remount || props.same_pr_on_beta {
             peer.reply(
                 "pullRequests.detail",
                 Ok(serde_json::to_value(&pr).unwrap()),
@@ -1314,13 +1343,14 @@ mod thread_panel_parity {
         let show_row = signal(true);
         on_key("f6", move |_| show_row.set(false));
         on_key("f4", move |_| show_row.set(true));
-        let other_thread = ThreadKey {
-            environment: key.environment.clone(),
-            thread: ThreadId("beta".into()),
-        };
+        let selected_thread = signal(key.clone());
         on_key("f2", move |_| {
             nav.open(Route::Thread(other_thread.clone()));
-            show_row.set(false);
+            if props.same_pr_on_beta {
+                selected_thread.set(other_thread.clone());
+            } else {
+                show_row.set(false);
+            }
         });
         let inspect = signal(false);
         let read_draft = client.composer_drafts();
@@ -1383,6 +1413,13 @@ mod thread_panel_parity {
                 .child(when(
                     move || connected.get() && show_row.get(),
                     move || match props.placement {
+                        ROW if props.same_pr_on_beta => dynamic(move || {
+                            let key = selected_thread.get();
+                            untracked(|| {
+                                render_rows(client.get(), key.clone(), targets(key), false, false)
+                            })
+                        })
+                        .into_element(),
                         ROW => row(client.get(), key.get(), target, props.current_thread)
                             .into_element(),
                         PICKER | BRANCH_WITHOUT_CHECKOUT => {
@@ -1819,6 +1856,105 @@ mod thread_panel_parity {
         app.press(fix).expect("start checkout");
         app.wait_for("text:Preparing the pull request checkout...")
             .expect("loading toast");
+    }
+
+    #[test]
+    fn checkout_ignores_a_second_queued_press_after_dispatch() {
+        let mut app = mount_live(LiveProps {
+            handoff: true,
+            duplicate: true,
+            ..Default::default()
+        });
+        start_handoff(&mut app);
+        app.press_key("f10").expect("deliver queued press");
+        app.wait_for("text:Queued press delivered")
+            .expect("handler was invoked");
+        app.press_key("f12").expect("record checkout calls");
+        app.wait_for("text:Checkout requests: 1, detail requests: [17]")
+            .expect("only the first press prepares a worktree");
+    }
+
+    #[test]
+    fn checkout_releases_the_pr_after_a_failed_preparation() {
+        let mut app = mount_live(LiveProps {
+            handoff: true,
+            checkout_rejection: true,
+            ..Default::default()
+        });
+        start_handoff(&mut app);
+        app.press_key("f8").expect("reject checkout");
+        app.wait_for("text:Could not prepare the pull request checkout")
+            .expect("failure feedback");
+        assert!(
+            app.screen()
+                .enabled("role:button[Fix the failing checks in a new thread]")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn checkout_rechecks_selection_before_preparing_the_worktree() {
+        let mut app = mount_live(LiveProps {
+            handoff: true,
+            switch_on_queued_press: true,
+            ..Default::default()
+        });
+        app.wait_for("role:button[Fix the failing checks in a new thread]")
+            .expect("new-thread fix");
+        app.press_key("f10")
+            .expect("start checkout and switch before its future runs");
+        app.wait_for("text:Connection or selection changed. Review and try again.")
+            .expect("the row actually passed a selection check");
+        app.press_key("f12").expect("record checkout calls");
+        app.wait_for("text:Checkout requests: 0, detail requests: [17]")
+            .expect("no worktree request");
+    }
+
+    #[test]
+    fn checkout_pending_state_is_shared_by_threads_linking_the_same_pr() {
+        let mut app = mount_live(LiveProps {
+            handoff: true,
+            same_pr_on_beta: true,
+            ..Default::default()
+        });
+        let fix = "role:button[Fix the failing checks in a new thread]";
+        start_handoff(&mut app);
+        app.press_key("f2")
+            .expect("switch to Beta before checkout settles");
+        app.wait_for("text:Viewing Beta").expect("Beta is selected");
+        app.wait_for("id:thread-details-pr-row")
+            .expect("Beta links the same PR");
+        app.wait_for(fix).expect("Beta's Fix action");
+        assert!(!app.screen().enabled(fix).unwrap());
+        app.press_key("f12").expect("record Beta's detail request");
+        app.wait_for("text:Checkout requests: 1, detail requests: [17, 17]")
+            .expect("Beta mounted its own row and did not send a write");
+        app.press_key("f8").expect("finish Alpha's checkout");
+        app.wait_for("text:Checkout ready")
+            .expect("the checkout still finishes");
+        assert!(app.screen().enabled(fix).unwrap());
+    }
+
+    #[test]
+    fn queued_ready_and_merge_refuse_a_thread_replaced_before_dispatch() {
+        for merge in [false, true] {
+            let mut app = mount_live(LiveProps {
+                merge,
+                switch_on_queued_press: true,
+                ..Default::default()
+            });
+            let action = if merge { "Merge" } else { "Ready" };
+            app.wait_for(&format!("role:button[{action}]"))
+                .expect("PR action is mounted");
+            // Deliver the button handler from the previous frame before NSH unmounts the row.
+            app.press_key("f10")
+                .expect("switch routes and deliver the queued action");
+            app.wait_for("text:Queued press delivered")
+                .expect("old row handler was invoked");
+            app.press_key("f12").expect("record PR calls");
+            app.wait_for("text:Ready requests: [], detail requests: [17]")
+                .expect("the stale action did not dispatch");
+        }
     }
 
     #[test]

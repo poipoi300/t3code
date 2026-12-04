@@ -14,6 +14,8 @@ pub mod review_comments;
 // End of declarations.
 
 mod automations;
+mod proactive;
+pub(crate) use proactive::bind as bind_proactive_panels;
 pub mod side_chat;
 
 use std::{collections::BTreeMap, rc::Rc};
@@ -218,6 +220,10 @@ fn MountedThreadWorkspace(props: MountedThreadWorkspaceProps) -> impl IntoElemen
             host,
         ))
     });
+    let registry = proactive::pull_requests_registration(key.clone(), host)
+        .map_or(registry, |registration| {
+            registry.with_registration(registration)
+        });
     let thread_id = key.thread.clone();
     let shell = runtime.store.shell(key.environment.clone());
     let urls = use_context::<UrlState>();
@@ -398,6 +404,7 @@ fn MountedThreadWorkspace(props: MountedThreadWorkspaceProps) -> impl IntoElemen
         .child(canvas)
         .child(terminal.map(|terminal| (terminal.render)(key.clone())))
         .child(automations.map(automations::Automations::dialog));
+    proactive::observe(host, key.clone(), false);
     view()
         .flex_1()
         .min_h(px(0.0))
@@ -425,7 +432,10 @@ fn MountedThreadWorkspace(props: MountedThreadWorkspaceProps) -> impl IntoElemen
                 host,
                 key.clone(),
                 registry,
-                header::panel_layout_controls(key, has_project),
+                view()
+                    .app_class(tw("flex h-full shrink-0 items-center gap-1"))
+                    .child(header::right_panel_maximize_control(host, key.clone()))
+                    .child(header::panel_layout_controls(key, has_project)),
             )),
         )
 }
@@ -517,6 +527,10 @@ impl PanelHost {
         let mut closed = Vec::new();
         self.state
             .update(|store| closed = store.apply(thread, action));
+        self.persist_change(thread, closed);
+    }
+
+    fn persist_change(self, thread: &ThreadKey, closed: Vec<Surface>) {
         let state = self.state.get_untracked();
         let thread = state.host_ref(thread).clone();
         (self.changed.get())(PanelChange {
@@ -524,6 +538,41 @@ impl PanelHost {
             state,
             closed,
         });
+    }
+
+    fn open_proactive(
+        self,
+        thread: &ThreadKey,
+        surface: Surface,
+        turn: Option<&str>,
+        expected_revision: u64,
+        follow_selected: bool,
+    ) -> bool {
+        let before = self.diff_open(thread);
+        let records_turn = turn.is_some_and(|turn| {
+            self.read_store(|store| {
+                store
+                    .by_thread
+                    .get(thread)
+                    .and_then(|p| p.proactive_diff_turn_id.as_deref())
+                    != Some(turn)
+            })
+        });
+        let mut opened = false;
+        self.state.update(|store| {
+            opened =
+                store.open_proactive(thread, surface, turn, expected_revision, follow_selected);
+        });
+        if opened || records_turn {
+            self.persist_change(thread, vec![]);
+            let after = self.diff_open(thread);
+            if before != after
+                && let Some(url) = self.diff_url.get()
+            {
+                url.diff_panel_changed(thread, after);
+            }
+        }
+        opened
     }
 
     fn close_from_tabs(self, thread: &ThreadKey, action: Action, registry: PanelRegistry) {
@@ -600,6 +649,7 @@ impl PanelHost {
     }
 
     pub(crate) fn forget_thread(self, thread: &ThreadKey) {
+        proactive::forget(thread);
         self.state.update(|store| store.remove(thread));
         if self
             .new_surface

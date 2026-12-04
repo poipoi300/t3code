@@ -321,6 +321,7 @@ pub fn provide_client_services<P: Platform + Clone + 'static>(client: &ClientRun
     });
     // RightPanelSurfaceContent.tsx's surfaces. Browser, Terminal tabs, pull requests, devices and
     // side chats register here when their lanes land (briefs/ui-mounts-notes.md).
+    panel::bind_proactive_panels(client);
     let diff_runtime = diff::diff_panel_runtime(client);
     provide_context(diff_runtime.clone());
     provide_context(crate::screens::preview::mini_player::MiniPlayerHost::new(
