@@ -919,3 +919,63 @@ fn small_steps_round_back_and_end_has_no_configured_maximum() {
     app.wait_for("No settings writes")
         .expect("all three keys preserve the interval");
 }
+
+/// The write the fixture last observed, as the `ctrl+shift+p` observer shows it.
+fn observed_write(app: &mut Headless) -> String {
+    app.press_key("ctrl+shift+p").expect("observe writes");
+    app.screen()
+        .texts()
+        .into_iter()
+        .find(|t| {
+            t.starts_with('{') || t.starts_with("No settings") || t.starts_with("Performance")
+        })
+        .map(|t| t.to_string())
+        .unwrap_or_default()
+}
+
+/// The interval keys are bound only while the field has focus. Once focus moves to another
+/// control, Up, Down, Shift+Up and Home step nothing.
+#[test]
+fn interval_keys_stop_once_focus_leaves_the_field() {
+    let mut app = start(DESKTOP, true, true);
+    open_intervals(&mut app);
+    app.clear(ACTIVE_INTERVAL).expect("focus the interval");
+    app.type_text(ACTIVE_INTERVAL, "60").expect("type a value");
+    app.press("role:switch[Pause on battery]")
+        .expect("move focus to a switch");
+    let after_switch = observed_write(&mut app);
+    for key in ["up", "down", "shift+up", "home"] {
+        app.press_key(key).expect("press a key outside the field");
+    }
+    assert_eq!(
+        observed_write(&mut app),
+        after_switch,
+        "a key outside the field wrote"
+    );
+    assert_eq!(
+        app.screen()
+            .input_text(ACTIVE_INTERVAL)
+            .expect("number field"),
+        Some("60")
+    );
+}
+
+/// TS `IntervalSecondsField`: when the field's saved value changes, the draft follows it.
+#[test]
+fn a_broadcast_of_the_saved_value_replaces_the_draft() {
+    let mut app = start_interval_replies();
+    draft_interval(&mut app, ACTIVE_INTERVAL, "65");
+    app.press_key("enter").expect("commit 65");
+    expect_interval_write(&mut app, "hostPowerMonitorActiveInterval", 65_000);
+    draft_interval(&mut app, ACTIVE_INTERVAL, "70");
+    app.press_key("ctrl+shift+e")
+        .expect("acknowledge and broadcast 65");
+    app.wait_for("Answered 1 settings writes")
+        .expect("answered");
+    assert_eq!(
+        app.screen()
+            .input_text(ACTIVE_INTERVAL)
+            .expect("number field"),
+        Some("65")
+    );
+}

@@ -721,6 +721,35 @@ mod tests {
         assert_eq!(inherited, ["a:p1", "b:p2"]);
     }
 
+    /// With more than one chain, `row_inheritance` puts the selected representative's chain
+    /// first, as TS orders `[primary, ...rest]`.
+    #[test]
+    fn row_inheritance_puts_the_representative_chain_first() {
+        let overrides =
+            json!({"projectSettingsOverrides": {"p1": {"responseStreamingMode": "turn"}}});
+        let mut scope = view(
+            SettingsScopeSearch {
+                project: Some("app".into()),
+                ..Default::default()
+            },
+            overrides,
+            None,
+        );
+        scope.selected.representative = scope
+            .selected
+            .connected
+            .iter()
+            .find(|e| e.environment_id.0 == "b")
+            .cloned();
+        assert_eq!(
+            scope.target().map(|t| t.environment_id.0.as_str()),
+            Some("b")
+        );
+        let marker = row_inheritance(&scope, &["responseStreamingMode"]).expect("marker");
+        let heads: Vec<_> = marker.groups.iter().map(|g| g[0].id.as_str()).collect();
+        assert_eq!(heads.first(), Some(&"b:p2"), "{heads:?}");
+    }
+
     #[test]
     fn the_primary_chain_uses_the_selected_checkout_on_a_shared_environment() {
         let mut scope = view(
