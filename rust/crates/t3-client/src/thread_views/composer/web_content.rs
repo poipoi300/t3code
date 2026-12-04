@@ -144,11 +144,51 @@ pub fn add_files(
     allow_duplicates: bool,
     append_reference: bool,
 ) -> Vec<String> {
+    add_files_limited(
+        state,
+        key,
+        incoming,
+        allow_duplicates,
+        append_reference,
+        0,
+        None,
+    )
+}
+
+pub(super) fn restore_files(
+    state: &mut Value,
+    key: &str,
+    incoming: &[Value],
+    reserved_slots: usize,
+) -> Vec<String> {
+    let mut overflow = Vec::new();
+    add_files_limited(
+        state,
+        key,
+        incoming,
+        false,
+        true,
+        reserved_slots,
+        Some(&mut overflow),
+    );
+    overflow
+}
+
+fn add_files_limited(
+    state: &mut Value,
+    key: &str,
+    incoming: &[Value],
+    allow_duplicates: bool,
+    append_reference: bool,
+    reserved_slots: usize,
+    mut overflow: Option<&mut Vec<String>>,
+) -> Vec<String> {
     if key.is_empty() || incoming.is_empty() {
         return Vec::new();
     }
     let mut next = draft(state, key);
     let files = array(&next, "files");
+    let occupied = files.len() + next["images"].as_array().map_or(0, Vec::len) + reserved_slots;
     let mut ids: BTreeSet<_> = files
         .iter()
         .map(|file| string(file, "id").to_owned())
@@ -158,6 +198,7 @@ pub fn add_files(
         .map(|file| (dedup_key(file), file.clone()))
         .collect();
     let mut accepted = Vec::new();
+    let mut overflow_keys = BTreeSet::new();
     let mut replacements = BTreeMap::new();
     let mut replacement_order = Vec::new();
     for file in incoming {
@@ -186,10 +227,15 @@ pub fn add_files(
             }
             continue;
         }
-        if files.len() + array(&next, "images").len() + accepted.len()
-            >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS
-        {
-            break;
+        if occupied + accepted.len() >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS {
+            let Some(overflow) = overflow.as_deref_mut() else {
+                break;
+            };
+            ids.insert(id.to_owned());
+            if overflow_keys.insert(file_key) {
+                overflow.push(string(file, "name").to_owned());
+            }
+            continue;
         }
         accepted.push(file.clone());
         ids.insert(id.to_owned());

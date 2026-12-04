@@ -1890,7 +1890,8 @@ fn legacy_stash_without_image_fields_restores_its_prompt() {
     let runtime = stash_runtime(&h);
     let stash = runtime.prompt_stash(ComposerTarget::Thread(key()));
     h.settle();
-    h.run(stash.restore("legacy".into()).unwrap()).unwrap();
+    let restored = h.run(stash.restore("legacy".into()).unwrap()).unwrap();
+    assert!(restored.notices.is_empty());
     assert_eq!(
         &*runtime.composer_drafts().view(&key()).prompt,
         "Older prompt"
@@ -2143,22 +2144,64 @@ fn png_data_url(bytes: &[u8]) -> String {
 }
 
 #[test]
-fn restore_notice_lists_dropped_unreadable_then_overflow_images() {
+fn restore_notice_lists_dropped_unreadable_image_overflow_file_overflow_then_expired() {
     use t3_client::thread_views::composer::{target::ComposerTarget, web_content};
-    use t3_contracts::chat_attachment::PROVIDER_SEND_TURN_MAX_ATTACHMENTS;
     let mut h = Harness::new("env");
+    h.server()
+        .state
+        .borrow_mut()
+        .extra_methods
+        .push(("assets.createUrl", t3_rpc::CallKind::Unary));
     seed_stash_entries(
         &h,
         json!([{"id":"order","createdAt":"2026-01-01T00:00:00Z","prompt":"Order",
             "attachments":[{"id":"overflow","name":"overflow.gif","mimeType":"image/gif",
                 "sizeBytes":43,"dataUrl":STASH_GIF}],
+            "files":[
+                {"id":"file-0","name":"expired.txt","mimeType":"text/plain","sizeBytes":3,"attachmentId":"expired-0","environmentId":"env"},
+                {"id":"file-1","name":"notes.txt","mimeType":"text/plain","sizeBytes":4,"attachmentId":"uploaded-1","environmentId":"env"},
+                {"id":"file-2","name":"plan.txt","mimeType":"text/plain","sizeBytes":5,"attachmentId":"uploaded-2","environmentId":"env"},
+                {"id":"file-1","name":"same-id.txt","mimeType":"text/plain","sizeBytes":6,"attachmentId":"uploaded-3","environmentId":"env"},
+                {"id":"file-3","name":"notes.txt","mimeType":"text/plain","sizeBytes":4,"attachmentId":"uploaded-4","environmentId":"env"}],
             "droppedImageNames":["big.png"],"unreadableImageNames":["bad.png"]}]),
     );
     let runtime = stash_runtime(&h);
-    let stash = runtime.prompt_stash(ComposerTarget::Thread(key()));
+    let target = ComposerTarget::Thread(key());
+    let stash = runtime.prompt_stash(target.clone());
     h.settle();
+    let attachments = runtime.composer_attachments(&target).unwrap();
+    let _import = attachments.reserve_thread_import().unwrap();
+    h.run(runtime.pair(t3_client::connection::PairingInput {
+        pairing_url: Some(format!("{}/pair#token=pairing-token", fake_server::ORIGIN)),
+        ..Default::default()
+    }))
+    .unwrap();
+    h.settle();
+    let resource = |id: &str| t3_contracts::assets::AssetResource::Attachment {
+        attachment_id: t3_contracts::base_schemas::TrimmedNonEmptyString(id.into()),
+        file_name: None,
+        mime_type: None,
+        disposition: None,
+        render_intent: None,
+    };
+    {
+        let server = h.server();
+        let mut state = server.state.borrow_mut();
+        let script = state
+            .rpc_script
+            .entry("assets.createUrl".into())
+            .or_default();
+        script.push_back(Err(
+            json!({"_tag":"AssetAttachmentNotFoundError","resource":resource("expired-0")}),
+        ));
+        for _ in 0..4 {
+            script.push_back(Ok(
+                json!({"relativeUrl":"/api/assets/signed?token=abc","expiresAt":4102444800000_i64}),
+            ));
+        }
+    }
     let drafts = runtime.composer_drafts();
-    let full: Vec<_> = (0..PROVIDER_SEND_TURN_MAX_ATTACHMENTS)
+    let full: Vec<_> = (0..98)
         .map(|n| draft_image(&format!("c{n}"), &format!("c{n}.gif"), STASH_GIF.into()))
         .collect();
     drafts
@@ -2167,17 +2210,28 @@ fn restore_notice_lists_dropped_unreadable_then_overflow_images() {
             Ok(())
         })
         .unwrap();
+    assert_eq!(attachments.remaining_slots(), 1);
     let restored = h.run(stash.restore("order".into()).unwrap()).unwrap();
-    let description = restored.notices[0].description.clone().unwrap();
-    // apps/web/src/components/chat/useComposerStash.ts:391-412 builds the reasons in this order.
+    let document = drafts.document();
+    let draft = &document.borrow()["draftsByThreadKey"]["env:thread"];
+    assert_eq!(draft["images"].as_array().unwrap().len(), 98);
+    let files = draft["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["name"], "expired.txt");
+    assert!(files[0]["uploadedAttachmentId"].is_null());
+    assert_eq!(restored.notices.len(), 1);
+    assert_eq!(
+        restored.notices[0].title,
+        "Some attachments were not restored"
+    );
+    let description = restored.notices[0].description.as_deref().unwrap();
     assert_eq!(
         description,
-        format!(
-            "big.png exceeded the stash size limit when this prompt was saved. \
-             bad.png could not be read when this prompt was saved. \
-             overflow.gif could not be restored: the composer is at its \
-             {PROVIDER_SEND_TURN_MAX_ATTACHMENTS}-attachment limit."
-        )
+        "big.png exceeded the stash size limit when this prompt was saved. \
+         bad.png could not be read when this prompt was saved. \
+         overflow.gif could not be restored: the composer is at its 100-attachment limit. \
+         notes.txt, plan.txt could not be restored: the composer is at its 100-attachment limit. \
+         expired.txt: stashed files are kept for 24 hours and this upload expired. Attach the file again."
     );
 }
 
@@ -2253,31 +2307,106 @@ fn storage_conflict_does_not_retry_if_the_draft_was_edited() {
     run_two_window_stash_race(true);
 }
 
-fn run_two_window_stash_race(edit_first_window: bool) {
-    use t3_client::thread_views::composer::{target::ComposerTarget, web_content};
-    let mut h = Harness::new("env");
-    let thread = |name: &str| ThreadKey {
+fn window_thread(name: &str) -> ThreadKey {
+    ThreadKey {
         thread: ThreadId(name.into()),
         ..key()
-    };
+    }
+}
+
+fn seed_window_draft(
+    runtime: &t3_client::composition::ClientRuntime<fake_server::TestPlatform>,
+    name: &str,
+) {
+    use t3_client::thread_views::composer::web_content;
+    let drafts = runtime.composer_drafts();
+    drafts
+        .set_prompt(&window_thread(name), format!("Window {name}"), 0)
+        .unwrap();
+    drafts
+        .update(|document| {
+            let image = draft_image(name, &format!("{name}.gif"), STASH_GIF.into());
+            web_content::add_images(document, &format!("env:{name}"), &[image], false);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_second_storage_conflict_abandons_stashing_with_the_draft_intact() {
+    use t3_client::thread_views::composer::target::ComposerTarget;
+    let mut h = Harness::new("env");
     let window_a = stash_runtime(&h);
     let window_b = stash_runtime(&h);
-    let stash_a = window_a.prompt_stash(ComposerTarget::Thread(thread("a")));
-    let stash_b = window_b.prompt_stash(ComposerTarget::Thread(thread("b")));
+    let window_c = stash_runtime(&h);
+    let stash_a = window_a.prompt_stash(ComposerTarget::Thread(window_thread("a")));
+    let stash_b = window_b.prompt_stash(ComposerTarget::Thread(window_thread("b")));
+    let stash_c = window_c.prompt_stash(ComposerTarget::Thread(window_thread("c")));
     h.settle();
-    for (runtime, name) in [(&window_a, "a"), (&window_b, "b")] {
-        let drafts = runtime.composer_drafts();
-        drafts
-            .set_prompt(&thread(name), format!("Window {name}"), 0)
-            .unwrap();
-        drafts
-            .update(|document| {
-                let image = draft_image(name, &format!("{name}.gif"), STASH_GIF.into());
-                web_content::add_images(document, &format!("env:{name}"), &[image], false);
-                Ok(())
-            })
-            .unwrap();
+    for (runtime, name) in [(&window_a, "a"), (&window_b, "b"), (&window_c, "c")] {
+        seed_window_draft(runtime, name);
     }
+    let drafts = window_a.composer_drafts();
+    let original = drafts.document().borrow()["draftsByThreadKey"]["env:a"].clone();
+    let first = h.platform.fake.defer_transaction();
+    let operation = stash_a.stash_current();
+    let (finish, mut result) = futures::channel::oneshot::channel();
+    h.spawn(async move {
+        finish.send(operation.await).unwrap();
+    });
+    h.settle();
+    h.run(stash_b.stash_current()).unwrap();
+    let second = h.platform.fake.defer_transaction();
+    first.send(()).unwrap();
+    h.settle();
+    h.run(stash_c.stash_current()).unwrap();
+    let third = h.platform.fake.defer_transaction();
+    second.send(()).unwrap();
+    h.settle();
+    let outcome = result
+        .try_recv()
+        .unwrap()
+        .expect("a third attempt would be waiting on the armed transaction");
+    assert!(matches!(outcome, Err(t3_client::ClientError::Cancelled)));
+    third.send(()).unwrap();
+    assert_eq!(
+        drafts.document().borrow()["draftsByThreadKey"]["env:a"],
+        original
+    );
+
+    let reloaded = stash_runtime(&h).prompt_stash(ComposerTarget::Thread(window_thread("a")));
+    h.settle();
+    let entries = reloaded.snapshot().entries;
+    let prompts: Vec<_> = entries.iter().map(|entry| entry.prompt.as_str()).collect();
+    assert_eq!(prompts, ["Window c", "Window b"]);
+    let mut expected_keys = entries
+        .iter()
+        .flat_map(|entry| {
+            entry.attachments.iter().map(|image| {
+                t3_client::platform::StorageKey::new(
+                    STASH_IMAGE_NAMESPACE,
+                    None,
+                    json!([entry.id, image.id]).to_string(),
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut stored_keys = stash_image_keys(&h);
+    expected_keys.sort();
+    stored_keys.sort();
+    assert_eq!(stored_keys, expected_keys);
+}
+
+fn run_two_window_stash_race(edit_first_window: bool) {
+    use t3_client::thread_views::composer::target::ComposerTarget;
+    let mut h = Harness::new("env");
+    let window_a = stash_runtime(&h);
+    let window_b = stash_runtime(&h);
+    let stash_a = window_a.prompt_stash(ComposerTarget::Thread(window_thread("a")));
+    let stash_b = window_b.prompt_stash(ComposerTarget::Thread(window_thread("b")));
+    h.settle();
+    seed_window_draft(&window_a, "a");
+    seed_window_draft(&window_b, "b");
     let delayed = h.platform.fake.defer_transaction();
     let first = stash_a.stash_current();
     let (finish, result_a) = futures::channel::oneshot::channel();
@@ -2289,7 +2418,7 @@ fn run_two_window_stash_race(edit_first_window: bool) {
     let a_drafts = window_a.composer_drafts();
     if edit_first_window {
         a_drafts
-            .set_prompt(&thread("a"), "Window a, edited".into(), 0)
+            .set_prompt(&window_thread("a"), "Window a, edited".into(), 0)
             .unwrap();
     }
     delayed.send(()).unwrap();
@@ -2297,8 +2426,11 @@ fn run_two_window_stash_race(edit_first_window: bool) {
     let result = futures::executor::block_on(result_a).unwrap();
     if edit_first_window {
         assert!(matches!(result, Err(t3_client::ClientError::Cancelled)));
-        assert_eq!(&*a_drafts.view(&thread("a")).prompt, "Window a, edited");
-        let reloaded = stash_runtime(&h).prompt_stash(ComposerTarget::Thread(thread("a")));
+        assert_eq!(
+            &*a_drafts.view(&window_thread("a")).prompt,
+            "Window a, edited"
+        );
+        let reloaded = stash_runtime(&h).prompt_stash(ComposerTarget::Thread(window_thread("a")));
         h.settle();
         let entries = reloaded.snapshot().entries;
         assert_eq!(entries.len(), 1);
@@ -2310,14 +2442,14 @@ fn run_two_window_stash_race(edit_first_window: bool) {
     assert!(
         window_a
             .composer_drafts()
-            .view(&thread("a"))
+            .view(&window_thread("a"))
             .prompt
             .is_empty()
     );
     assert!(
         window_b
             .composer_drafts()
-            .view(&thread("b"))
+            .view(&window_thread("b"))
             .prompt
             .is_empty()
     );

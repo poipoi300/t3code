@@ -1109,7 +1109,8 @@ fn pending_question_drawer_allows_restore_and_delete_without_stashing_or_toastin
     app.press(RESTORE)
         .expect("restore while the question is pending");
     app.wait_for(r#"Client thread draft "Restore me""#)
-        .expect("restore the thread draft");
+        .expect("restore the thread draft without copying the answer");
+    assert!(app.screen().shows(r#"Client draft "My answer""#));
     assert!(app.screen().shows(QUESTION));
     assert!(!app.screen().matches("id:toast-close").unwrap());
 
@@ -1137,6 +1138,30 @@ fn pending_question_drawer_allows_restore_and_delete_without_stashing_or_toastin
     app.wait_for(ONE).expect("stashing works again");
     app.wait_for(r#"Client draft """#)
         .expect("stashing clears the draft");
+}
+
+#[test]
+fn restoring_during_an_unanswered_question_preserves_the_existing_thread_draft() {
+    let mut app = start_with_mode(DESKTOP, true, true, None, None, Some("stash-question"));
+    app.type_text("id:composer-editor", "Restore me").unwrap();
+    app.wait_for(r#"Client draft "Restore me""#).unwrap();
+    press_stash_shortcut(&mut app);
+    let badge = "role:button[Stashed prompts: 1. Open stash.]";
+    app.wait_for(badge).unwrap();
+    app.wait_for(r#"Client draft """#).unwrap();
+    app.type_text("id:composer-editor", "Existing").unwrap();
+    app.wait_for(r#"Client thread draft "Existing""#).unwrap();
+    app.press("id:request-answer").unwrap();
+    app.wait_for("Which scope should change?").unwrap();
+    app.wait_for(r#"Client draft """#).unwrap();
+
+    app.press(badge).unwrap();
+    app.press("role:button[Restore stashed prompt: Restore me]")
+        .unwrap();
+    app.wait_for(r#"Client thread draft "Existing\n\nRestore me""#)
+        .unwrap();
+    assert!(app.screen().shows(r#"Client draft """#));
+    assert!(!app.screen().matches("id:toast-close").unwrap());
 }
 
 #[test]

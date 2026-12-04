@@ -160,7 +160,8 @@ fn plan_restore(
     entry: &Entry,
     expired: &std::collections::BTreeSet<String>,
     mut next: Value,
-) -> Result<Value, ClientError> {
+    reserved: usize,
+) -> Result<(Value, Vec<String>), ClientError> {
     let records: Vec<t3_contracts::composer_context::ComposerContextRecord> = entry
         .metadata
         .get("records")
@@ -194,12 +195,12 @@ fn plan_restore(
         }
         files.push(value);
     }
-    web_content::add_files(&mut next, key, &files, false, true);
+    let unrestored = web_content::restore_files(&mut next, key, &files, reserved);
     if !next["draftsByThreadKey"][key]["restoredStashEntries"].is_object() {
         next["draftsByThreadKey"][key]["restoredStashEntries"] = json!({});
     }
     next["draftsByThreadKey"][key]["restoredStashEntries"][&entry.id] = json!(true);
-    Ok(next)
+    Ok((next, unrestored))
 }
 impl PromptStashState {
     fn publish(&self, entries: Vec<Entry>) {
@@ -527,13 +528,15 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
             let baseline = drafts.document().borrow().clone();
             // Draft persistence can commit before stash removal fails. Reuse that restore on retry.
             let mut restored_images = stash_images::RestoreImages::default();
+            let mut unrestored_files = Vec::new();
             if baseline["draftsByThreadKey"][&key]["restoredStashEntries"][&id] != true {
                 let draft = &baseline["draftsByThreadKey"][&key];
                 let occupied: usize = ["images", "files"].into_iter()
                     .map(|field| draft[field].as_array().map_or(0, Vec::len)).sum();
                 let reserved = this.runtime.composer_attachments(&this.target).ok()
                     .map_or(0, |attachments| PROVIDER_SEND_TURN_MAX_ATTACHMENTS.saturating_sub(occupied + attachments.remaining_slots()));
-                let mut next = plan_restore(&this.platform, &this.target, &key, &entry, &expired, baseline.clone())?;
+                let (mut next, overflow) = plan_restore(&this.platform, &this.target, &key, &entry, &expired, baseline.clone(), reserved)?;
+                unrestored_files = overflow;
                 restored_images = stash_images::restore(&mut next, &key, &entry, images, reserved);
                 drafts.update(|document| {
                     *document = crate::thread_views::drafts::merge_web_states(&next, document, &baseline)?;
@@ -576,6 +579,9 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
             }
             if !restored_images.overflow.is_empty() {
                 missing.push(format!("{} could not be restored: the composer is at its {PROVIDER_SEND_TURN_MAX_ATTACHMENTS}-attachment limit.", restored_images.overflow.join(", ")));
+            }
+            if !unrestored_files.is_empty() {
+                missing.push(format!("{} could not be restored: the composer is at its {PROVIDER_SEND_TURN_MAX_ATTACHMENTS}-attachment limit.", unrestored_files.join(", ")));
             }
             let expired_names = entry.files.as_deref().unwrap_or_default().iter()
                 .filter(|file| expired.contains(&file.attachment_id))

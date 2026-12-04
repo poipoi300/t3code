@@ -257,6 +257,18 @@ fn stash_completion(
         })
         .map_err(stash_error)
 }
+fn stash_save_completion(
+    result: Result<t3_client::thread_views::composer::stash_service::StashCompletion, ClientError>,
+) -> crate::screens::composer::stash::StashResult {
+    use crate::screens::composer::stash::{MenuRequest, StashCompletion};
+    if matches!(result, Err(ClientError::Cancelled)) {
+        return Ok(StashCompletion {
+            notices: Vec::new(),
+            menu: MenuRequest::Keep,
+        });
+    }
+    stash_completion(result)
+}
 impl<P: Platform + Clone + 'static> crate::screens::composer::stash::PromptStashClient
     for StashBinding<P>
 {
@@ -283,7 +295,10 @@ impl<P: Platform + Clone + 'static> crate::screens::composer::stash::PromptStash
     ) -> futures::future::LocalBoxFuture<'static, crate::screens::composer::stash::StashResult>
     {
         use futures::FutureExt;
-        self.0.stash_current().map(stash_completion).boxed_local()
+        self.0
+            .stash_current()
+            .map(stash_save_completion)
+            .boxed_local()
     }
     fn restore(
         &self,
@@ -773,6 +788,27 @@ pub(crate) fn model_picker_for_session<P: Platform + Clone + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_interrupted_stash_save_leaves_the_drawer_and_toasts_alone() {
+        use crate::screens::composer::stash::MenuRequest;
+
+        let Ok(completion) = stash_save_completion(Err(ClientError::Cancelled)) else {
+            panic!("a cancelled save should not show an error toast");
+        };
+        assert!(completion.notices.is_empty());
+        assert!(matches!(completion.menu, MenuRequest::Keep));
+    }
+
+    #[test]
+    fn a_stash_storage_error_still_shows_an_error_toast() {
+        let failure = t3_client::platform::PlatformError::Storage("disk full".into());
+        let Err(notice) = stash_save_completion(Err(failure.into())) else {
+            panic!("a storage error should still produce a notice");
+        };
+        assert_eq!(notice.variant, crate::ui::toast::Variant::Error);
+        assert_eq!(notice.title.resolve().to_string(), "host storage failed");
+    }
 
     #[test]
     fn an_unanswered_question_still_takes_options_and_digits() {
