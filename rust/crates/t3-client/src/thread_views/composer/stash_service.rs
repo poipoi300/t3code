@@ -273,7 +273,7 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
             can_stash: ready && !pending && !preparing,
             question_pending: pending,
             stash_revision: self.state.revision.get(),
-            can_restore: ready && !pending,
+            can_restore: ready,
             can_delete: self.state.loaded.get(),
         }
     }
@@ -382,39 +382,61 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
                     .map_or(&[][..], Vec::as_slice),
             )
             .await;
-            let stored = read(&this.platform).await?;
-            if !this.snapshot().can_stash || this.key()? != key {
-                return Err(ClientError::Cancelled);
-            }
-            let mut stash = Stash {
-                entries: stored.entries.clone(),
-            };
-            let mut failure = None;
-            let outcome = stash
-                .stash(entry, Some(&stored.entries), async |entries| match persist(
-                    &this.platform,
-                    &stored,
-                    entries,
-                    image_writes,
-                )
-                .await
-                {
-                    Ok(()) => WriteOutcome {
-                        written: true,
-                        durable: true,
-                    },
-                    Err(error) => {
-                        failure = Some(error);
-                        WriteOutcome::default()
+            let mut retry = true;
+            let mut revision = captured.revision;
+            let (stash, outcome) = loop {
+                let stored = read(&this.platform).await?;
+                if !this.snapshot().can_stash || this.key()? != key {
+                    return Err(ClientError::Cancelled);
+                }
+                // Encoding and reading storage may both yield while the user edits the draft.
+                if drafts.view_key(&key).revision != revision {
+                    return Err(ClientError::Cancelled);
+                }
+                let mut stash = Stash {
+                    entries: stored.entries.clone(),
+                };
+                let mut failure = None;
+                let outcome = stash
+                    .stash(
+                        entry.clone(),
+                        Some(&stored.entries),
+                        async |entries| match persist(
+                            &this.platform,
+                            &stored,
+                            entries,
+                            image_writes.clone(),
+                        )
+                        .await
+                        {
+                            Ok(()) => WriteOutcome {
+                                written: true,
+                                durable: true,
+                            },
+                            Err(error) => {
+                                failure = Some(error);
+                                WriteOutcome::default()
+                            }
+                        },
+                    )
+                    .await;
+                match failure {
+                    Some(ClientError::Cancelled) if retry => {
+                        // Reloading the draft store can advance its revision even when this
+                        // draft's content matches the snapshot we prepared.
+                        if drafts.document().borrow()["draftsByThreadKey"][&key] != raw {
+                            return Err(ClientError::Cancelled);
+                        }
+                        revision = drafts.view_key(&key).revision;
+                        retry = false;
                     }
-                })
-                .await;
-            if let Some(error) = failure {
-                return Err(error);
-            }
+                    Some(error) => return Err(error),
+                    None => break (stash, outcome),
+                }
+            };
             this.state.publish(stash.entries);
             this.state.revision.set(this.state.revision.get() + 1);
-            drafts.clear_key_revision(&key, captured.revision)?;
+            drafts.clear_key_revision(&key, revision)?;
             drafts.flush().await?;
             let notices = outcome
                 .evicted
@@ -498,10 +520,10 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
                 return Err(ClientError::Cancelled);
             }
             let images = stash_images::load(&this.platform, &entry).await?;
-            if !this.snapshot().can_restore || this.key()? != key {
+            let drafts = this.runtime.composer_drafts();
+            if !drafts.writable() || this.key()? != key {
                 return Err(ClientError::Cancelled);
             }
-            let drafts = this.runtime.composer_drafts();
             let baseline = drafts.document().borrow().clone();
             // Draft persistence can commit before stash removal fails. Reuse that restore on retry.
             let mut restored_images = stash_images::RestoreImages::default();
@@ -542,11 +564,12 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
                 notices.push(StashNotice{warning:true,title:"Restored prompt may reappear in the stash".into(),description:Some("Browser storage rejected the update, so this entry could still be there after a reload.".into())});
             }
             this.state.publish(stash.entries);
-            let expired_names=entry.files.as_deref().unwrap_or_default().iter().filter(|file|expired.contains(&file.attachment_id)).map(|file|file.name.clone()).collect::<Vec<_>>();
-            let mut missing=vec![];
-            if !expired_names.is_empty(){missing.push(format!("{}: stashed files are kept for 24 hours and this upload expired. Attach the file again.",expired_names.join(", ")));}
+            let mut missing = vec![];
             if !entry.dropped_image_names.is_empty() {
                 missing.push(format!("{} exceeded the stash size limit when this prompt was saved.", entry.dropped_image_names.join(", ")));
+            }
+            if let Some(names) = entry.unreadable_image_names.as_ref().filter(|names| !names.is_empty()) {
+                missing.push(format!("{} could not be read when this prompt was saved.", names.join(", ")));
             }
             if !restored_images.missing.is_empty() {
                 missing.push(format!("{} could not be read from the stash.", restored_images.missing.join(", ")));
@@ -554,8 +577,20 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
             if !restored_images.overflow.is_empty() {
                 missing.push(format!("{} could not be restored: the composer is at its {PROVIDER_SEND_TURN_MAX_ATTACHMENTS}-attachment limit.", restored_images.overflow.join(", ")));
             }
-            if let Some(names)=entry.unreadable_image_names.as_ref().filter(|names|!names.is_empty()){missing.push(format!("{} could not be read when this prompt was saved.",names.join(", ")));}
-            if !missing.is_empty(){notices.push(StashNotice{warning:true,title:"Some attachments were not restored".into(),description:Some(missing.join(" "))});}
+            let expired_names = entry.files.as_deref().unwrap_or_default().iter()
+                .filter(|file| expired.contains(&file.attachment_id))
+                .map(|file| file.name.as_str())
+                .collect::<Vec<_>>();
+            if !expired_names.is_empty() {
+                missing.push(format!("{}: stashed files are kept for 24 hours and this upload expired. Attach the file again.", expired_names.join(", ")));
+            }
+            if !missing.is_empty() {
+                notices.push(StashNotice {
+                    warning: true,
+                    title: "Some attachments were not restored".into(),
+                    description: Some(missing.join(" ")),
+                });
+            }
             Ok(StashCompletion {
                 notices,
                 menu: StashMenu::Close,

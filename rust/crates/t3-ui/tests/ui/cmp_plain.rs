@@ -230,6 +230,8 @@ fn ComposerFixture(props: FixtureProps) -> impl IntoElement {
         });
     }
     let draft = signal(String::new());
+    let thread_draft = signal(String::new());
+    let inspect_thread_draft = question_updates.is_some();
     let selected = signal(Vec::<String>::new());
     {
         let drafts = client.composer_drafts();
@@ -237,6 +239,14 @@ fn ComposerFixture(props: FixtureProps) -> impl IntoElement {
         spawn(async move {
             while changes.next().await.is_some() {
                 draft.set(drafts.view(&key()).prompt.to_string());
+                if inspect_thread_draft {
+                    thread_draft.set(
+                        drafts
+                            .view_key(&drafts.thread_draft_key(&key()))
+                            .prompt
+                            .to_string(),
+                    );
+                }
             }
         });
         let questions = client.pending_user_input(&key());
@@ -403,6 +413,10 @@ fn ComposerFixture(props: FixtureProps) -> impl IntoElement {
             }
         }))
         .child(text(move || format!("Client draft {:?}", draft.get())))
+        .child(
+            inspect_thread_draft
+                .then(|| text(move || format!("Client thread draft {:?}", thread_draft.get()))),
+        )
         .child(text(move || format!("Client answer {:?}", selected.get())))
         .child(text(move || {
             format!("Dispatches {}", dispatches.with(Vec::len))
@@ -1060,42 +1074,53 @@ fn stash_with_an_image_parks_the_draft_and_restores_its_attachment() {
 }
 
 #[test]
-fn stash_shortcut_toggles_during_questions_and_writes_resume_after_answering() {
+fn pending_question_drawer_allows_restore_and_delete_without_stashing_or_toasting() {
     const QUESTION: &str = "Which scope should change?";
     const CLOSE: &str = "role:button[Close stash]";
-    const BADGE: &str = "role:button[Stashed prompts: 1. Open stash.]";
-    const RESTORE: &str = "role:button[Restore stashed prompt: Parked before question]";
+    const ONE: &str = "role:button[Stashed prompts: 1. Open stash.]";
+    const TWO: &str = "role:button[Stashed prompts: 2. Open stash.]";
+    const RESTORE: &str = "role:button[Restore stashed prompt: Restore me]";
     let mut app = start_with_mode(DESKTOP, true, true, None, None, Some("stash-question"));
-    app.type_text("id:composer-editor", "Parked before question")
-        .expect("type first prompt");
-    app.wait_for("Client draft \"Parked before question\"")
-        .expect("save draft");
-    press_stash_shortcut(&mut app);
-    app.wait_for(BADGE).expect("stash first prompt");
-    app.type_text("id:composer-editor", "Draft beside question")
-        .expect("type another prompt");
-    app.wait_for("Client draft \"Draft beside question\"")
-        .expect("save draft");
+    for (prompt, badge) in [("Delete me", ONE), ("Restore me", TWO)] {
+        app.type_text("id:composer-editor", prompt)
+            .expect("type a prompt");
+        app.wait_for(&format!("Client draft {prompt:?}"))
+            .expect("save draft");
+        press_stash_shortcut(&mut app);
+        app.wait_for(badge).expect("stash the prompt");
+    }
     app.press("id:request-answer")
         .expect("publish a pending question");
     app.wait_for(QUESTION).expect("pending question");
+    app.type_text("id:composer-editor", "My answer")
+        .expect("type a draft answer");
+    app.wait_for(r#"Client draft "My answer""#)
+        .expect("save answer draft");
 
     press_stash_shortcut(&mut app);
     app.wait_for(CLOSE).expect("shortcut opens the drawer");
-    assert!(app.screen().matches(BADGE).unwrap());
-    assert!(app.screen().shows(QUESTION));
+    assert!(app.screen().matches(TWO).unwrap());
+    assert!(app.screen().shows(r#"Client draft "My answer""#));
     assert!(
-        !app.screen()
+        app.screen()
             .enabled(RESTORE)
             .expect("restore row is mounted")
     );
-    assert!(app.press(RESTORE).is_err());
-    assert!(app.screen().matches(CLOSE).unwrap());
-    assert!(app.screen().matches(BADGE).unwrap());
-    app.press(CLOSE)
-        .expect("close the drawer to answer the question");
-    app.wait_for_gone(CLOSE, Duration::from_secs(5))
-        .expect("drawer closes");
+    app.press(RESTORE)
+        .expect("restore while the question is pending");
+    app.wait_for(r#"Client thread draft "Restore me""#)
+        .expect("restore the thread draft");
+    assert!(app.screen().shows(QUESTION));
+    assert!(!app.screen().matches("id:toast-close").unwrap());
+
+    app.press(ONE).expect("open the remaining entry");
+    app.press("role:button[Delete stashed prompt]")
+        .expect("delete while the question is pending");
+    app.wait_for_gone(ONE, Duration::from_secs(5))
+        .expect("delete removes the last entry");
+    assert!(app.screen().shows(QUESTION));
+    assert!(app.screen().shows(r#"Client thread draft "Restore me""#));
+    assert!(!app.screen().matches("id:toast-close").unwrap());
 
     app.press("role:button[Parser only]")
         .expect("choose an answer");
@@ -1108,13 +1133,9 @@ fn stash_shortcut_toggles_during_questions_and_writes_resume_after_answering() {
         .expect("publish the server's resolution");
     app.wait_for_gone(QUESTION, Duration::from_secs(5))
         .expect("question answered");
-    app.press(BADGE).expect("open stash");
-    app.press(RESTORE).expect("restore after answering");
-    app.wait_for(r#"Client draft "Draft beside question\n\nParked before question""#)
-        .expect("restore merges into the untouched draft");
     press_stash_shortcut(&mut app);
-    app.wait_for(BADGE).expect("stashing works again");
-    app.wait_for("Client draft \"\"")
+    app.wait_for(ONE).expect("stashing works again");
+    app.wait_for(r#"Client draft """#)
         .expect("stashing clears the draft");
 }
 

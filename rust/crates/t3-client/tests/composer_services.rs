@@ -32,6 +32,7 @@ struct RefusingWrites {
     inner: fake_server::TestPlatform,
     namespace: Rc<std::cell::RefCell<Option<String>>>,
     held_read: Rc<std::cell::RefCell<Option<HeldRead>>>,
+    held_yield: Rc<std::cell::RefCell<Option<futures::channel::oneshot::Receiver<()>>>>,
 }
 impl Storage for RefusingWrites {
     fn get(
@@ -103,6 +104,12 @@ impl t3_client::platform::Platform for RefusingWrites {
         self.inner.sleep(milliseconds)
     }
     fn yield_to_host(&self) -> futures::future::LocalBoxFuture<'_, ()> {
+        if let Some(held) = self.held_yield.borrow_mut().take() {
+            return async move {
+                let _ = held.await;
+            }
+            .boxed_local();
+        }
         self.inner.yield_to_host()
     }
     fn events(
@@ -139,6 +146,7 @@ fn stash_write_failure_never_clears_and_restore_retry_does_not_duplicate_text() 
         inner: h.platform.clone(),
         namespace: namespace.clone(),
         held_read: Default::default(),
+        held_yield: Default::default(),
     };
     let runtime = t3_client::composition::ClientRuntime::new(
         platform,
@@ -1893,13 +1901,28 @@ fn legacy_stash_without_image_fields_restores_its_prompt() {
 fn overlapping_shortcuts_do_not_stash_the_same_image_draft_twice() {
     use t3_client::thread_views::composer::{target::ComposerTarget, web_content};
     let mut h = Harness::new("env");
-    let runtime = stash_runtime(&h);
+    let held_yield = Rc::new(std::cell::RefCell::new(None));
+    let platform = RefusingWrites {
+        inner: h.platform.clone(),
+        namespace: Default::default(),
+        held_read: Default::default(),
+        held_yield: held_yield.clone(),
+    };
+    let runtime = t3_client::composition::ClientRuntime::new(
+        platform,
+        t3_client::ClientStore::default(),
+        t3_contracts::orchestration_v2::OrchestrationV2CreationSource::Web,
+        h.spawner(),
+    );
     let stash = runtime.prompt_stash(ComposerTarget::Thread(key()));
     h.settle();
     let drafts = runtime.composer_drafts();
     drafts
         .update(|document| {
-            let image = draft_image("once", "once.gif", STASH_GIF.into());
+            let mut bytes = noise_png(1, 1);
+            bytes.resize(1_000_000, 0);
+            let mut image = draft_image("once", "once.png", png_data_url(&bytes));
+            image["mimeType"] = json!("image/png");
             web_content::add_images(document, "env:thread", &[image], false);
             Ok(())
         })
@@ -1918,8 +1941,16 @@ fn overlapping_shortcuts_do_not_stash_the_same_image_draft_twice() {
         ));
     });
     h.settle();
+    // The first stash has finished encoding and is waiting to commit. The queued
+    // shortcut should reject its stale capture before it tries to encode again.
+    let (_release_yield, next_yield) = futures::channel::oneshot::channel();
+    *held_yield.borrow_mut() = Some(next_yield);
     delayed.send(()).unwrap();
     h.settle();
+    assert!(
+        held_yield.borrow().is_some(),
+        "the stale image was re-encoded"
+    );
     assert_eq!(stash.snapshot().entries.len(), 1);
     assert_eq!(
         futures::executor::block_on(
@@ -1974,7 +2005,7 @@ fn stash_keeps_in_budget_images_in_order_and_reports_later_overflow() {
 }
 
 #[test]
-fn a_question_arriving_during_a_storage_read_fences_both_stash_and_restore() {
+fn a_question_arriving_during_a_storage_read_blocks_stashing_but_allows_restore() {
     use std::cell::RefCell;
     use t3_client::thread_views::composer::{stash_service, target::ComposerTarget, web_content};
     let mut h = Harness::new("env");
@@ -1983,6 +2014,7 @@ fn a_question_arriving_during_a_storage_read_fences_both_stash_and_restore() {
         inner: h.platform.clone(),
         namespace: Default::default(),
         held_read: held_read.clone(),
+        held_yield: Default::default(),
     };
     let runtime = t3_client::composition::ClientRuntime::new(
         platform,
@@ -2029,42 +2061,426 @@ fn a_question_arriving_during_a_storage_read_fences_both_stash_and_restore() {
             true
         });
     };
-    for restore in [false, true] {
-        let (release, held) = futures::channel::oneshot::channel();
-        *held_read.borrow_mut() = Some((stash_service::storage_key(), held));
-        let operation = if restore {
-            stash.restore(entry.id.clone()).unwrap()
-        } else {
-            stash.stash_current()
-        };
-        let (finish, result) = futures::channel::oneshot::channel();
-        h.spawn(async move {
-            finish.send(operation.await).unwrap();
-        });
-        h.settle();
-        assert!(
-            held_read.borrow().is_none(),
-            "operation reached its storage read"
-        );
-        set_pending(true);
-        assert!(stash.snapshot().question_pending);
-        assert!(matches!(
-            h.run(stash.stash_current()),
-            Err(t3_client::ClientError::Cancelled)
-        ));
-        assert!(stash.restore(entry.id.clone()).is_err());
-        release.send(()).unwrap();
-        assert!(matches!(
-            h.run(result).unwrap(),
-            Err(t3_client::ClientError::Cancelled)
-        ));
-        assert_eq!(stash.snapshot().entries[0].id, entry.id);
-        assert_eq!(&*drafts.view_key("env:t1").prompt, "Current draft");
-        set_pending(false);
-    }
-    h.run(stash.restore(entry.id.clone()).unwrap()).unwrap();
+    let (release, held) = futures::channel::oneshot::channel();
+    *held_read.borrow_mut() = Some((stash_service::storage_key(), held));
+    let operation = stash.stash_current();
+    let (finish, result) = futures::channel::oneshot::channel();
+    h.spawn(async move {
+        finish.send(operation.await).unwrap();
+    });
+    h.settle();
+    assert!(
+        held_read.borrow().is_none(),
+        "stash reached its storage read"
+    );
+    set_pending(true);
+    assert!(stash.snapshot().question_pending);
+    assert!(matches!(
+        h.run(stash.stash_current()),
+        Err(t3_client::ClientError::Cancelled)
+    ));
+    release.send(()).unwrap();
+    assert!(matches!(
+        h.run(result).unwrap(),
+        Err(t3_client::ClientError::Cancelled)
+    ));
+    assert_eq!(stash.snapshot().entries[0].id, entry.id);
+    assert_eq!(&*drafts.view_key("env:t1").prompt, "Current draft");
+
+    let completion = h.run(stash.restore(entry.id.clone()).unwrap()).unwrap();
+    assert!(completion.notices.is_empty());
+    assert!(stash.snapshot().question_pending);
     assert_eq!(
         &*drafts.view_key("env:t1").prompt,
         "Current draft\n\nParked image"
     );
+    set_pending(false);
+    h.run(stash.stash_current()).unwrap();
+    assert!(drafts.view_key("env:t1").prompt.is_empty());
+}
+
+fn stash_image_keys(h: &Harness) -> Vec<t3_client::platform::StorageKey> {
+    futures::executor::block_on(
+        h.platform
+            .list(StorageArea::Ordinary, STASH_IMAGE_NAMESPACE.into()),
+    )
+    .unwrap()
+}
+
+fn seed_stash_entries(h: &Harness, entries: serde_json::Value) {
+    use t3_client::thread_views::composer::stash_service;
+    futures::executor::block_on(h.platform.write(
+        StorageArea::Ordinary,
+        vec![StorageWrite {
+            key: stash_service::storage_key(),
+            value: Some(
+                serde_json::to_vec(&json!({"version":2,"state":{"entries":entries}})).unwrap(),
+            ),
+        }],
+    ))
+    .unwrap();
+}
+
+fn noise_png(width: u32, height: u32) -> Vec<u8> {
+    let mut seed = 0x1234_5678_u32;
+    let image = image::RgbaImage::from_fn(width, height, |_, _| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        image::Rgba(seed.to_le_bytes())
+    });
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    out.into_inner()
+}
+
+fn png_data_url(bytes: &[u8]) -> String {
+    use base64::Engine;
+    format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+
+#[test]
+fn restore_notice_lists_dropped_unreadable_then_overflow_images() {
+    use t3_client::thread_views::composer::{target::ComposerTarget, web_content};
+    use t3_contracts::chat_attachment::PROVIDER_SEND_TURN_MAX_ATTACHMENTS;
+    let mut h = Harness::new("env");
+    seed_stash_entries(
+        &h,
+        json!([{"id":"order","createdAt":"2026-01-01T00:00:00Z","prompt":"Order",
+            "attachments":[{"id":"overflow","name":"overflow.gif","mimeType":"image/gif",
+                "sizeBytes":43,"dataUrl":STASH_GIF}],
+            "droppedImageNames":["big.png"],"unreadableImageNames":["bad.png"]}]),
+    );
+    let runtime = stash_runtime(&h);
+    let stash = runtime.prompt_stash(ComposerTarget::Thread(key()));
+    h.settle();
+    let drafts = runtime.composer_drafts();
+    let full: Vec<_> = (0..PROVIDER_SEND_TURN_MAX_ATTACHMENTS)
+        .map(|n| draft_image(&format!("c{n}"), &format!("c{n}.gif"), STASH_GIF.into()))
+        .collect();
+    drafts
+        .update(|document| {
+            web_content::add_images(document, "env:thread", &full, false);
+            Ok(())
+        })
+        .unwrap();
+    let restored = h.run(stash.restore("order".into()).unwrap()).unwrap();
+    let description = restored.notices[0].description.clone().unwrap();
+    // apps/web/src/components/chat/useComposerStash.ts:391-412 builds the reasons in this order.
+    assert_eq!(
+        description,
+        format!(
+            "big.png exceeded the stash size limit when this prompt was saved. \
+             bad.png could not be read when this prompt was saved. \
+             overflow.gif could not be restored: the composer is at its \
+             {PROVIDER_SEND_TURN_MAX_ATTACHMENTS}-attachment limit."
+        )
+    );
+}
+
+#[test]
+fn edits_during_compression_keep_the_draft_and_leave_the_stash_unchanged() {
+    use t3_client::thread_views::composer::{target::ComposerTarget, web_content};
+    let mut h = Harness::new("env");
+    let held_yield = Rc::new(std::cell::RefCell::new(None));
+    let platform = RefusingWrites {
+        inner: h.platform.clone(),
+        namespace: Default::default(),
+        held_read: Default::default(),
+        held_yield: held_yield.clone(),
+    };
+    let runtime = t3_client::composition::ClientRuntime::new(
+        platform,
+        t3_client::ClientStore::default(),
+        t3_contracts::orchestration_v2::OrchestrationV2CreationSource::Web,
+        h.spawner(),
+    );
+    let stash = runtime.prompt_stash(ComposerTarget::Thread(key()));
+    h.settle();
+    let drafts = runtime.composer_drafts();
+    let png = png_data_url(&noise_png(700, 700));
+    assert!(png.len() > 1_300_000);
+    drafts.set_prompt(&key(), "Parked".into(), 0).unwrap();
+    drafts
+        .update(|document| {
+            let mut image = draft_image("big", "big.png", STASH_GIF.into());
+            image["dataUrl"] = json!(png);
+            image["previewUrl"] = json!(png);
+            image["mimeType"] = json!("image/png");
+            web_content::add_images(document, "env:thread", &[image], false);
+            Ok(())
+        })
+        .unwrap();
+    let (release, held) = futures::channel::oneshot::channel();
+    *held_yield.borrow_mut() = Some(held);
+    let operation = stash.stash_current();
+    let (finish, result) = futures::channel::oneshot::channel();
+    h.spawn(async move {
+        finish.send(operation.await.map(|_| ())).unwrap();
+    });
+    h.settle();
+    assert!(
+        held_yield.borrow().is_none(),
+        "compression reached its yield"
+    );
+    // The user keeps typing while the image is being re-encoded.
+    drafts
+        .set_prompt(&key(), "Parked and edited".into(), 0)
+        .unwrap();
+    release.send(()).unwrap();
+    h.settle();
+    let result = futures::executor::block_on(result).unwrap();
+    assert!(matches!(result, Err(t3_client::ClientError::Cancelled)));
+    assert!(stash.snapshot().entries.is_empty());
+    assert!(stash_image_keys(&h).is_empty());
+    assert_eq!(&*drafts.view(&key()).prompt, "Parked and edited");
+    assert_eq!(
+        drafts.document().borrow()["draftsByThreadKey"]["env:thread"]["images"][0]["id"],
+        "big"
+    );
+}
+
+#[test]
+fn simultaneous_window_stashes_both_commit_with_their_images() {
+    run_two_window_stash_race(false);
+}
+
+#[test]
+fn storage_conflict_does_not_retry_if_the_draft_was_edited() {
+    run_two_window_stash_race(true);
+}
+
+fn run_two_window_stash_race(edit_first_window: bool) {
+    use t3_client::thread_views::composer::{target::ComposerTarget, web_content};
+    let mut h = Harness::new("env");
+    let thread = |name: &str| ThreadKey {
+        thread: ThreadId(name.into()),
+        ..key()
+    };
+    let window_a = stash_runtime(&h);
+    let window_b = stash_runtime(&h);
+    let stash_a = window_a.prompt_stash(ComposerTarget::Thread(thread("a")));
+    let stash_b = window_b.prompt_stash(ComposerTarget::Thread(thread("b")));
+    h.settle();
+    for (runtime, name) in [(&window_a, "a"), (&window_b, "b")] {
+        let drafts = runtime.composer_drafts();
+        drafts
+            .set_prompt(&thread(name), format!("Window {name}"), 0)
+            .unwrap();
+        drafts
+            .update(|document| {
+                let image = draft_image(name, &format!("{name}.gif"), STASH_GIF.into());
+                web_content::add_images(document, &format!("env:{name}"), &[image], false);
+                Ok(())
+            })
+            .unwrap();
+    }
+    let delayed = h.platform.fake.defer_transaction();
+    let first = stash_a.stash_current();
+    let (finish, result_a) = futures::channel::oneshot::channel();
+    h.spawn(async move {
+        finish.send(first.await.map(|_| ())).unwrap();
+    });
+    h.settle();
+    h.run(stash_b.stash_current()).unwrap();
+    let a_drafts = window_a.composer_drafts();
+    if edit_first_window {
+        a_drafts
+            .set_prompt(&thread("a"), "Window a, edited".into(), 0)
+            .unwrap();
+    }
+    delayed.send(()).unwrap();
+    h.settle();
+    let result = futures::executor::block_on(result_a).unwrap();
+    if edit_first_window {
+        assert!(matches!(result, Err(t3_client::ClientError::Cancelled)));
+        assert_eq!(&*a_drafts.view(&thread("a")).prompt, "Window a, edited");
+        let reloaded = stash_runtime(&h).prompt_stash(ComposerTarget::Thread(thread("a")));
+        h.settle();
+        let entries = reloaded.snapshot().entries;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].prompt, "Window b");
+        assert_eq!(stash_image_keys(&h).len(), 1);
+        return;
+    }
+    result.unwrap();
+    assert!(
+        window_a
+            .composer_drafts()
+            .view(&thread("a"))
+            .prompt
+            .is_empty()
+    );
+    assert!(
+        window_b
+            .composer_drafts()
+            .view(&thread("b"))
+            .prompt
+            .is_empty()
+    );
+    let snapshot = stash_a.snapshot();
+    let prompts: Vec<_> = snapshot
+        .entries
+        .iter()
+        .map(|entry| entry.prompt.as_str())
+        .collect();
+    assert_eq!(prompts, ["Window a", "Window b"]);
+    assert!(
+        snapshot
+            .entries
+            .iter()
+            .all(|entry| entry.attachments.len() == 1)
+    );
+    assert_eq!(stash_image_keys(&h).len(), 2);
+}
+
+#[test]
+fn images_over_the_decoded_byte_budget_are_dropped_as_too_large() {
+    use t3_client::thread_views::composer::{target::ComposerTarget, web_content};
+    // A PNG header claiming 8193×8192 RGBA (over the 256 MiB decode budget), padded past the 1.3M-char budget.
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let chunk = |png: &mut Vec<u8>, kind: &[u8], data: &[u8]| {
+        png.extend((data.len() as u32).to_be_bytes());
+        let mut crc = crc32fast::Hasher::new();
+        crc.update(kind);
+        crc.update(data);
+        png.extend(kind);
+        png.extend(data);
+        png.extend(crc.finalize().to_be_bytes());
+    };
+    let mut ihdr = Vec::new();
+    ihdr.extend(8_193_u32.to_be_bytes());
+    ihdr.extend(8_192_u32.to_be_bytes());
+    ihdr.extend([8, 6, 0, 0, 0]);
+    chunk(&mut png, b"IHDR", &ihdr);
+    chunk(&mut png, b"IDAT", &[0x78, 0x9c, 0x03, 0x00]);
+    chunk(&mut png, b"IEND", &[]);
+    png.resize(1_000_000, 0);
+    let url = png_data_url(&png);
+    assert!(url.len() > 1_300_000);
+    let mut h = Harness::new("env");
+    let runtime = stash_runtime(&h);
+    let stash = runtime.prompt_stash(ComposerTarget::Thread(key()));
+    h.settle();
+    let drafts = runtime.composer_drafts();
+    drafts.set_prompt(&key(), "Bomb".into(), 0).unwrap();
+    drafts
+        .update(|document| {
+            let mut image = draft_image("bomb", "bomb.png", STASH_GIF.into());
+            image["dataUrl"] = json!(url);
+            image["previewUrl"] = json!(url);
+            image["mimeType"] = json!("image/png");
+            web_content::add_images(document, "env:thread", &[image], false);
+            Ok(())
+        })
+        .unwrap();
+    h.run(stash.stash_current()).unwrap();
+    let entry = stash.snapshot().entries[0].clone();
+    assert_eq!(entry.dropped_image_names, ["bomb.png"]);
+    assert!(entry.attachments.is_empty());
+    assert!(stash_image_keys(&h).is_empty());
+}
+
+#[test]
+fn oversized_stored_images_are_skipped_while_the_prompt_restores() {
+    use t3_client::platform::StorageKey;
+    use t3_client::thread_views::composer::target::ComposerTarget;
+    let mut h = Harness::new("env");
+    seed_stash_entries(
+        &h,
+        json!([{"id":"big","createdAt":"2026-01-01T00:00:00Z","prompt":"Big row",
+            "attachments":[{"id":"img","name":"huge.gif","mimeType":"image/gif","sizeBytes":43,"dataUrl":""}],
+            "droppedImageNames":[]}]),
+    );
+    let huge = format!("data:image/gif;base64,{}", "A".repeat(1_400_000));
+    futures::executor::block_on(h.platform.write(
+        StorageArea::Ordinary,
+        vec![StorageWrite {
+            key: StorageKey::new(
+                STASH_IMAGE_NAMESPACE,
+                None,
+                json!(["big", "img"]).to_string(),
+            ),
+            value: Some(huge.into_bytes()),
+        }],
+    ))
+    .unwrap();
+    let runtime = stash_runtime(&h);
+    let stash = runtime.prompt_stash(ComposerTarget::Thread(key()));
+    h.settle();
+    let restored = h.run(stash.restore("big".into()).unwrap()).unwrap();
+    let drafts = runtime.composer_drafts();
+    assert_eq!(&*drafts.view(&key()).prompt, "Big row");
+    assert!(
+        drafts.document().borrow()["draftsByThreadKey"]["env:thread"]["images"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    );
+    assert!(
+        restored.notices[0]
+            .description
+            .as_deref()
+            .unwrap()
+            .contains("huge.gif could not be read from the stash.")
+    );
+    assert!(stash_image_keys(&h).is_empty());
+}
+
+#[test]
+fn recompressed_jpeg_restores_pixels_in_exif_orientation() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use t3_client::thread_views::composer::{target::ComposerTarget, web_content};
+
+    let pixels = image::RgbImage::from_fn(32, 16, |x, _| {
+        image::Rgb(if x < 16 { [240, 20, 20] } else { [20, 20, 240] })
+    });
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95)
+        .encode_image(&pixels)
+        .unwrap();
+    // APP1 EXIF orientation 6 rotates the red left half to the top.
+    let exif = b"\xff\xe1\x00\x22Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+    jpeg.splice(2..2, exif.iter().copied());
+    // Padding after the JPEG makes the stash recompress the small asymmetric fixture.
+    jpeg.resize(1_000_000, 0);
+    let encoded = format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg));
+    let mut original = draft_image("rotate", "rotate.jpg", encoded);
+    original["mimeType"] = json!("image/jpeg");
+
+    let mut h = Harness::new("env");
+    let runtime = stash_runtime(&h);
+    let stash = runtime.prompt_stash(ComposerTarget::Thread(key()));
+    h.settle();
+    let drafts = runtime.composer_drafts();
+    drafts
+        .update(|document| {
+            web_content::add_images(document, "env:thread", &[original], false);
+            Ok(())
+        })
+        .unwrap();
+    h.run(stash.stash_current()).unwrap();
+    let id = stash.snapshot().entries[0].id.clone();
+    let result = h.run(stash.restore(id).unwrap()).unwrap();
+    assert!(result.notices.is_empty());
+    let document = drafts.document();
+    let raw = document.borrow();
+    let restored = &raw["draftsByThreadKey"]["env:thread"]["images"][0];
+    assert_eq!(restored["mimeType"], "image/webp");
+    let data = restored["dataUrl"]
+        .as_str()
+        .unwrap()
+        .split_once(',')
+        .unwrap()
+        .1;
+    let pixels = image::load_from_memory(&STANDARD.decode(data).unwrap())
+        .unwrap()
+        .into_rgb8();
+    assert_eq!(pixels.dimensions(), (16, 32));
+    let [red, _, blue] = pixels.get_pixel(8, 4).0;
+    assert!(red > 180 && blue < 80, "red should be on top");
+    let [red, _, blue] = pixels.get_pixel(8, 27).0;
+    assert!(blue > 180 && red < 80, "blue should be on the bottom");
 }
