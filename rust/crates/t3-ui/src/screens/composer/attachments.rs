@@ -96,20 +96,26 @@ mod tests {
         );
         let state = ComposerAttachments::new(client, signal(false));
         if props.preparing {
+            // The strip's task reads the session once when it first runs (a new subscription
+            // starts out changed) and puts back what the session holds. Marking the item before
+            // that read is lost, so the control appears only after it.
             view()
-                .child(
-                    nsh_base::button()
-                        .on_press(move || {
-                            state.items.update(|items| {
-                                let table = Rc::make_mut(items)
-                                    .iter_mut()
-                                    .find(|item| item.id == "table")
-                                    .unwrap();
-                                table.upload = UploadState::Preparing;
-                            });
-                        })
-                        .child(text(String::from("Mark preparing"))),
-                )
+                .child(when(
+                    move || state.revision.get() > 0,
+                    move || {
+                        nsh_base::button()
+                            .on_press(move || {
+                                state.items.update(|items| {
+                                    let table = Rc::make_mut(items)
+                                        .iter_mut()
+                                        .find(|item| item.id == "table")
+                                        .unwrap();
+                                    table.upload = UploadState::Preparing;
+                                });
+                            })
+                            .child(text(String::from("Mark preparing")))
+                    },
+                ))
                 .child(composer_attachment_strip(state))
                 .into_element()
         } else {
@@ -137,6 +143,7 @@ mod tests {
         let mut app = mount_staged_attachments_with_status(true);
         let preview = "role:button[data.csv]";
         app.wait_for(preview).unwrap();
+        app.wait_for("role:button[Mark preparing]").unwrap();
         app.press("role:button[Mark preparing]").unwrap();
         app.wait_for("Preparing").unwrap();
         assert!(app.press(preview).unwrap_err().contains("disabled"));
