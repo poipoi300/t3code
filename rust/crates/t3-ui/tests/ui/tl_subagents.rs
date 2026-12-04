@@ -22,6 +22,7 @@ use t3_ui::screens::thread::{
 use t3_ui::state::nav::{Navigator, Route};
 
 const AT: &str = "2026-11-13T12:34:00Z";
+const SOURCE_RESULT: &str = "Result from the original thread";
 
 fn parent() -> ThreadKey {
     ThreadKey {
@@ -58,7 +59,7 @@ fn InheritedFixture() -> impl IntoElement {
         "id":"first","threadId":"source","runId":null,"parentNodeId":"root","origin":"app_owned",
         "createdBy":"agent","driver":"codex","providerInstanceId":"codex","providerThreadId":null,
         "childThreadId":"child-first","nativeTaskRef":null,"prompt":"Review","title":"first",
-        "model":"gpt-6.1-sol","status":"completed","result":"done","startedAt":AT,"completedAt":AT,"updatedAt":AT
+        "model":"gpt-6.1-sol","status":"completed","result":SOURCE_RESULT,"startedAt":AT,"completedAt":AT,"updatedAt":AT
     }]);
     let snapshot = serde_json::from_value(
         json!({"kind":"snapshot","snapshotSequence":1,"projection":projection}),
@@ -197,4 +198,13 @@ fn inherited_member_inspects_the_original_threads_agent() {
         .expect("inspect inherited member");
     app.wait_for("GPT-6.1-Sol")
         .expect("model from the original thread");
+}
+
+#[test]
+fn expanded_inherited_member_displays_the_original_threads_result() {
+    let mut app = start(DESKTOP, Root::of::<InheritedFixture>());
+    assert!(!app.screen().shows(SOURCE_RESULT));
+    app.press("role:button[2 subagents]").expect("expand group");
+    app.wait_for(SOURCE_RESULT)
+        .expect("expanded member uses the original thread's result");
 }

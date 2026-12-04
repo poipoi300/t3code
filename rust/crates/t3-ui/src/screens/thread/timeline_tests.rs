@@ -267,6 +267,15 @@ fn worktree_snapshot(phase: &str, sequence: u64) -> Json {
 
 #[component]
 fn SetupAndCompaction() -> impl IntoElement {
+    setup_fixture(false)
+}
+
+#[component]
+fn SetupWithRecordedRow() -> impl IntoElement {
+    setup_fixture(true)
+}
+
+fn setup_fixture(show_recorded_row: bool) -> impl IntoElement {
     use crate::runtime::tasks::TaskOwner;
     use t3_client::testing::CallKind;
 
@@ -380,14 +389,56 @@ fn SetupAndCompaction() -> impl IntoElement {
             let reconnect = client.reconnect(&reconnect_environment);
             owner.spawn(async move { reconnect.await.expect("reconnected"); });
         }).child(text(t("Reconnect setup"))))
-        .child(timeline(key))
+        .child(if show_recorded_row {
+            setup_rows_with_recorded_failure(key).into_element()
+        } else {
+            timeline(key).into_element()
+        })
+}
+
+fn setup_rows_with_recorded_failure(key: ThreadKey) -> impl IntoElement {
+    use crate::screens::thread::rows::worktree_setup::worktree_setup_timeline_row;
+    use t3_client::thread_views::messages_timeline::{
+        MessagesTimelineRow, MessagesTimelineRowContent,
+    };
+
+    let mut context = WorktreeSetupContext::new(key);
+    let progress = context.follow();
+    let row = |id: &str, snapshot: Json| {
+        Shared(Rc::new(MessagesTimelineRow {
+            id: id.into(),
+            created_at: None,
+            continues_work_log: None,
+            content: MessagesTimelineRowContent::WorktreeSetup {
+                snapshot,
+                embedded: false,
+            },
+        }))
+    };
+    let recorded = row("recorded-setup", worktree_snapshot("failed", 0));
+    let recorded = computed(move || Some(recorded.clone()));
+    let live = computed(move || {
+        progress.with(|setup| {
+            setup
+                .row_input
+                .clone()
+                .map(|snapshot| row("worktree-setup-row", snapshot))
+        })
+    });
+    view()
+        .child(worktree_setup_timeline_row(recorded, context.clone()))
+        .child(worktree_setup_timeline_row(live, context))
 }
 
 fn start_setup_and_compaction() -> Headless {
+    start_setup(Root::of::<SetupAndCompaction>())
+}
+
+fn start_setup(root: Root) -> Headless {
     Headless::start(EngineConfig {
         ui_sets: crate::registries(),
         viewport: size(px(1280.), px(850.)),
-        ..EngineConfig::new(Root::of::<SetupAndCompaction>())
+        ..EngineConfig::new(root)
     })
     .expect("timeline")
 }
@@ -423,6 +474,24 @@ fn production_timeline_shows_setup_progress_and_cancels_without_confirmation() {
     app.wait_for("Worktree setup cancelled")
         .expect("settled setup header");
     assert_eq!(app.screen().count("role:button[Cancel]"), Ok(0));
+}
+
+#[test]
+fn a_recorded_setup_cannot_cancel_the_current_attempt() {
+    let mut app = start_setup(Root::of::<SetupWithRecordedRow>());
+    app.wait_for("Checkout failed").expect("recorded failure");
+    app.wait_for("role:button[Cancel]")
+        .expect("live setup can be cancelled");
+    assert_eq!(app.screen().count("role:region[Worktree setup]"), Ok(2));
+    assert_eq!(
+        app.screen().count("role:button[Cancel]"),
+        Ok(1),
+        "only the row showing the current setup can cancel it"
+    );
+    app.press("role:button[Cancel]").expect("cancel live setup");
+    app.press("id:settle-setup").expect("one cancel was sent");
+    app.wait_for("Worktree setup cancelled")
+        .expect("current setup settled");
 }
 
 #[test]
