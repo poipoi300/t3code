@@ -231,25 +231,24 @@ fn inspector_view(
 /// inspector. Lineage has already reconciled a subagent with subsequent work in its child thread.
 pub(crate) fn relationship_subagent_card(
     parent: ThreadKey,
-    title: String,
-    runtime: RuntimeSubagent,
-    projected: Rc<OrchestrationV2Subagent>,
+    read: impl Fn() -> Option<(String, RuntimeSubagent, Rc<OrchestrationV2Subagent>)> + 'static,
 ) -> AnyElement {
     let shell = rt().store.shell(parent.environment.clone());
     let config = environment_config(parent.clone());
-    let source = InspectorSource::Live(projected);
-    let member = runtime.kind == RuntimeSubagentKind::WorkflowAgent;
-    let member_selection = member
-        .then(|| {
-            workflow_member_model_selection(
-                &runtime,
-                ProviderInstanceId(source.agent()?.instance?.to_owned()),
-            )
-        })
-        .flatten();
     dynamic(move || {
+        let (title, runtime, projected) = read()?;
         let shell = shell.get();
         let config = config.get();
+        let source = InspectorSource::Live(projected);
+        let member = runtime.kind == RuntimeSubagentKind::WorkflowAgent;
+        let member_selection = member
+            .then(|| {
+                workflow_member_model_selection(
+                    &runtime,
+                    ProviderInstanceId(source.agent()?.instance?.to_owned()),
+                )
+            })
+            .flatten();
         let mut agent = source.agent()?;
         agent.model = runtime.model.as_deref();
         agent.status = &runtime.status;

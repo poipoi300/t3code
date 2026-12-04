@@ -123,6 +123,25 @@ pub fn menu(
     options: MenuOptions,
     popup: impl IntoElement,
 ) -> impl IntoElement {
+    menu_root(trigger, options, popup, None)
+}
+
+/// A controlled opening can ask menu navigation to focus an item after layout.
+pub(crate) fn menu_with_initial_focus(
+    trigger: impl IntoElement,
+    options: MenuOptions,
+    popup: impl IntoElement,
+    initial_focus: Option<Signal<Option<String>>>,
+) -> impl IntoElement {
+    menu_root(trigger, options, popup, initial_focus)
+}
+
+fn menu_root(
+    trigger: impl IntoElement,
+    options: MenuOptions,
+    popup: impl IntoElement,
+    initial_focus: Option<Signal<Option<String>>>,
+) -> impl IntoElement {
     let open = options.open.unwrap_or_else(|| signal(false));
     nsh_base::menu()
         .open(move || Some(open.get()))
@@ -140,6 +159,7 @@ pub fn menu(
         .trigger(trigger)
         .child(
             menu_content()
+                .initial_focus(initial_focus)
                 .on_close(move || open.set(false))
                 .child(popup),
         )
@@ -267,26 +287,6 @@ pub fn menu_popup_with<E: IntoElement>(children: impl Fn() -> E + 'static) -> im
     popup_content().build(move |_: &bool| children())
 }
 
-/// Focus the named enabled item once the current menu popup has mounted its rows.
-pub(crate) fn focus_menu_item_on_open(label: String) {
-    if let Some(rows) = use_context::<SearchRows>() {
-        crate::runtime::tasks::watch(async move {
-            next_frame().await;
-            let target = rows
-                .rows
-                .borrow()
-                .iter()
-                .find(|row| {
-                    row.label.get_untracked().as_ref() == label && !row.disabled.get_untracked()
-                })
-                .map(|row| row.node);
-            if let Some(target) = target {
-                target.focus();
-            }
-        });
-    }
-}
-
 #[derive(Clone, PartialEq, Props)]
 struct PopupContentProps {
     children: Prop<Children>,
@@ -382,6 +382,18 @@ impl SearchRows {
         }
     }
 
+    fn focus_initial(&self, label: &str) {
+        let rows = self.rows.borrow();
+        if let Some(row) = rows.iter().find(|row| {
+            row.label.get_untracked().as_ref() == label && !row.disabled.get_untracked()
+        }) {
+            row.node.focus();
+        } else {
+            drop(rows);
+            self.first();
+        }
+    }
+
     fn focus_adjacent(&self, offset: isize) {
         let focused = self.focused.get_untracked();
         let rows = self.rows.borrow();
@@ -454,6 +466,8 @@ struct CloseMenu(Rc<dyn Fn()>);
 #[derive(Clone, PartialEq, Props)]
 struct MenuContentProps {
     children: Prop<Children>,
+    #[prop(default, rust_only)]
+    initial_focus: Prop<Option<Signal<Option<String>>>>,
     #[prop(default)]
     inherit_close: Prop<bool>,
 }
@@ -467,6 +481,20 @@ enum MenuContentEvent {
 fn MenuContent(props: MenuContentProps, cx: Scope<MenuContentEvent>) -> impl IntoElement {
     let rows = SearchRows::default();
     provide_context(rows.clone());
+    if let Some(request) = props.initial_focus.get_untracked() {
+        let owner = crate::runtime::tasks::TaskOwner::here();
+        let rows = rows.clone();
+        effect(move || {
+            if let Some(label) = request.get() {
+                request.set(None);
+                let rows = rows.clone();
+                owner.spawn(async move {
+                    next_frame().await;
+                    rows.focus_initial(&label);
+                });
+            }
+        });
+    }
     let close = props
         .inherit_close
         .get_untracked()
@@ -1264,5 +1292,59 @@ mod tests {
         assert_eq!(typeahead_match(&rows, "unknown", Some(1)), None);
         assert_eq!(typeahead_match(&[], "a", None), None);
         assert_eq!(typeahead_match(&rows, "", None), None);
+    }
+}
+
+#[cfg(test)]
+mod initial_focus_tests {
+    use super::*;
+    use nsh_engine::{EngineConfig, Root};
+    use nsh_testing::Headless;
+
+    #[component]
+    fn MenuFocusFixture() -> impl IntoElement {
+        crate::theme::install(&Default::default());
+        let open = signal(false);
+        let request = signal(None);
+        on_key("f2", move |_| {
+            request.set(Some(t("Select")));
+            open.set(true);
+        });
+        view()
+            .child(when(
+                move || open.get() && request.with(Option::is_none),
+                || view().test_id("menu-focus-request-consumed").h(px(1.0)),
+            ))
+            .child(menu_with_initial_focus(
+                nsh_base::button()
+                    .accessibility_label(t("Options"))
+                    .child(text(t("Options"))),
+                MenuOptions {
+                    open: Some(open),
+                    ..Default::default()
+                },
+                menu_popup_with(|| {
+                    menu_item(t("Select"), Default::default(), text(t("Select")), || {})
+                }),
+                Some(request),
+            ))
+    }
+
+    #[test]
+    fn lane_38_menu_consumes_initial_focus_request_once() {
+        let mut fixtures = Registry::new();
+        fixtures.register::<MenuFocusFixture>();
+        let mut ui_sets = crate::registries();
+        ui_sets.push(fixtures);
+        let mut app = Headless::start(EngineConfig {
+            ui_sets,
+            ..EngineConfig::new(Root::new::<MenuFocusFixture>(|| ()))
+        })
+        .expect("mount menu");
+        app.wait_for("label:Options").expect("trigger mounted");
+        app.press_key("f2").expect("request an opening");
+        app.wait_for("role:menu").expect("menu opens");
+        app.wait_for("id:menu-focus-request-consumed")
+            .expect("focus request cannot leak to later opens");
     }
 }

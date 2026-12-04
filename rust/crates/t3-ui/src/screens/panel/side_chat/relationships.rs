@@ -3,11 +3,12 @@ use crate::{
     screens::thread::subagents::relationship_subagent_card, ui::popover::thread_details_hover_card,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use t3_client::composition::lineage::Lineage;
 use t3_client::thread_views::{
     threads::{
         subagent_display::format_subagent_display_title,
         subagent_runtime::{
-            RuntimeSubagent, SubagentWorkflowGroup, WorkflowPhase, WorkflowPhaseState,
+            RuntimeSubagent, RuntimeSubagentKind, WorkflowPhase, WorkflowPhaseState,
             derive_workflow_groups,
         },
     },
@@ -143,207 +144,288 @@ pub(super) fn relationship_list<P: Platform + Clone + 'static>(
     let previous_limit = signal(6usize);
     let side_limit = signal(6usize);
 
-    dynamic(move || {
-        let data = visible.get();
-        let show_lineage = lineage.get()
-            && (data.rows.iter().any(|r| r.kind != Relation::SideChat)
-                || data.can_detach && !data.rows.is_empty());
-        let scope = actions;
-        let workflows = derive_workflow_groups(&data.agents, |time| {
-            t3_client::time::epoch_ms(&time.0).unwrap_or_default()
-        });
-        let mut panel = view().app_class(tw("flex flex-col px-2"));
-        if show_lineage {
-            let running = data
-                .rows
+    let show_lineage = computed(move || {
+        lineage.get()
+            && visible.with(|data| {
+                data.rows.iter().any(|row| row.kind != Relation::SideChat)
+                    || data.can_detach && !data.rows.is_empty()
+            })
+    });
+    let track_projection = move || projection.with(|_| ());
+    let active_rows = computed(move || {
+        visible.with(|data| {
+            data.rows
                 .iter()
-                .filter(|r| {
-                    matches!(r.kind, Relation::Agent | Relation::RemoteAgent)
-                        && r.status == Some("running")
+                .filter(|row| {
+                    !row.previous && matches!(row.kind, Relation::Agent | Relation::RemoteAgent)
                 })
-                .count();
-            panel = panel.child(text(heading(
-                "Lineage",
-                "Lineage · {count} running",
-                running,
-            )));
-            if data.can_detach {
-                use crate::ui::menu::{menu, menu_item, menu_popup_with};
-                panel = panel.child(menu(
-                    nsh_base::button()
-                        .accessibility_label(t("More thread actions"))
-                        .disabled(move || scope.busy.get())
-                        .child(icon_with_class(Icon::Ellipsis, "size-4")),
-                    Default::default(),
-                    menu_popup_with(move || {
-                        menu_item(
-                            t("Disconnect agent session"),
-                            Default::default(),
-                            text(t("Disconnect agent session")),
-                            move || {
-                                scope.run(
-                                    c,
-                                    "Could not disconnect agent session",
-                                    move |client, origin| async move {
-                                        origin.detach(&client, || scope.selected()).await
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+    let previous_rows = computed(move || {
+        visible.with(|data| {
+            data.rows
+                .iter()
+                .filter(|row| row.previous)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+
+    view()
+        .app_class(tw("flex flex-col px-2"))
+        .child(when(
+            move || show_lineage.get(),
+            move || {
+                view()
+                    .child(dynamic(move || {
+                        let data = visible.get();
+                        let scope = actions;
+                        let mut panel = view();
+                        let running = data
+                            .rows
+                            .iter()
+                            .filter(|r| {
+                                matches!(r.kind, Relation::Agent | Relation::RemoteAgent)
+                                    && r.status == Some("running")
+                            })
+                            .count();
+                        panel = panel.child(text(heading(
+                            "Lineage",
+                            "Lineage · {count} running",
+                            running,
+                        )));
+                        if data.can_detach {
+                            use crate::ui::menu::{menu, menu_item, menu_popup_with};
+                            panel = panel.child(menu(
+                                nsh_base::button()
+                                    .accessibility_label(t("More thread actions"))
+                                    .disabled(move || scope.busy.get())
+                                    .child(icon_with_class(Icon::Ellipsis, "size-4")),
+                                Default::default(),
+                                menu_popup_with(move || {
+                                    menu_item(
+                                        t("Disconnect agent session"),
+                                        Default::default(),
+                                        text(t("Disconnect agent session")),
+                                        move || {
+                                            scope.run(
+                                                c,
+                                                "Could not disconnect agent session",
+                                                move |client, origin| async move {
+                                                    origin
+                                                        .detach(&client, || scope.selected())
+                                                        .await
+                                                },
+                                            );
+                                        },
+                                    )
+                                }),
+                            ));
+                        }
+                        let related = data
+                            .rows
+                            .iter()
+                            .filter(|row| {
+                                !row.previous
+                                    && !matches!(
+                                        row.kind,
+                                        Relation::SideChat
+                                            | Relation::DelegatedFrom
+                                            | Relation::Agent
+                                            | Relation::RemoteAgent
+                                    )
+                            })
+                            .collect::<Vec<_>>();
+                        for row in data
+                            .rows
+                            .iter()
+                            .filter(|r| r.kind == Relation::DelegatedFrom)
+                        {
+                            panel = panel.child(plain_relation_row(c, scope, host, row.clone()));
+                        }
+                        for row in related.iter().copied().take(related_limit.get()) {
+                            panel = panel.child(plain_relation_row(c, scope, host, row.clone()));
+                            if data.merge_target.as_ref() == Some(&row.target.thread)
+                                && row.kind == Relation::Parent
+                            {
+                                let parent = row.target.thread.clone();
+                                let run = data.merge.as_ref().map(|(_, run)| run.clone());
+                                let enabled = run.is_some();
+                                let title = (row.title != parent.0).then(|| row.title.clone());
+                                let label = title.as_ref().map_or_else(
+                                    || t("Merge back to source conversation"),
+                                    |name| {
+                                        tr(
+                                            "Merge back to {title}",
+                                            &[("title", Value::Text(name.clone()))],
+                                        )
                                     },
                                 );
-                            },
-                        )
-                    }),
-                ));
-            }
-            let (agents, related): (Vec<_>, Vec<_>) = data
-                .rows
-                .iter()
-                .filter(|r| {
-                    !r.previous && !matches!(r.kind, Relation::SideChat | Relation::DelegatedFrom)
-                })
-                .partition(|r| matches!(r.kind, Relation::Agent | Relation::RemoteAgent));
-            for row in data
-                .rows
-                .iter()
-                .filter(|r| r.kind == Relation::DelegatedFrom)
-            {
-                panel = panel.child(relation_row(c, scope, host, row.clone(), None));
-            }
-            for row in related.iter().copied().take(related_limit.get()) {
-                panel = panel.child(relation_row(c, scope, host, row.clone(), None));
-                if data.merge_target.as_ref() == Some(&row.target.thread)
-                    && row.kind == Relation::Parent
-                {
-                    let parent = row.target.thread.clone();
-                    let run = data.merge.as_ref().map(|(_, run)| run.clone());
-                    let enabled = run.is_some();
-                    let title = (row.title != parent.0).then(|| row.title.clone());
-                    let label = title.as_ref().map_or_else(
-                        || t("Merge back to source conversation"),
-                        |name| {
-                            tr(
-                                "Merge back to {title}",
-                                &[("title", Value::Text(name.clone()))],
+                                let hint = if !enabled {
+                                    t("Complete a run in this fork before merging it back")
+                                } else {
+                                    title.map_or_else(
+                                        || t("Merge this conversation back into its source"),
+                                        |name| {
+                                            tr(
+                                                "Merge this conversation back into {title}",
+                                                &[("title", Value::Text(name))],
+                                            )
+                                        },
+                                    )
+                                };
+                                let button = control(
+                                    label,
+                                    Icon::CornerLeftUp,
+                                    move || scope.busy.get() || !enabled,
+                                    move || {
+                                        let Some(run) = run.clone() else { return };
+                                        let target = parent.clone();
+                                        scope.run(
+                                            c,
+                                            "Could not merge back",
+                                            move |client, source| async move {
+                                                source
+                                                    .merge(
+                                                        &client,
+                                                        scope.selected().as_ref(),
+                                                        &source,
+                                                        &target,
+                                                        &run,
+                                                    )
+                                                    .await?;
+                                                if scope.current(&client)
+                                                    && let Some(nav) = scope.nav
+                                                {
+                                                    nav.open(Route::Thread(ThreadKey {
+                                                        environment: source.key.environment,
+                                                        thread: target,
+                                                    }));
+                                                }
+                                                Ok(())
+                                            },
+                                        );
+                                    },
+                                );
+                                panel = panel.child(
+                                    view()
+                                        .tooltip(tooltip(
+                                            tooltip_create_handle(),
+                                            TooltipOptions::default(),
+                                            text(hint),
+                                        ))
+                                        .child(button),
+                                );
+                            }
+                        }
+                        panel = panel.child(show_more(related.len(), related_limit));
+
+                        panel
+                    }))
+                    .child(each(
+                        move || {
+                            active_rows.with(|rows| {
+                                rows.iter()
+                                    .take(active_limit.get())
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                            })
+                        },
+                        |row: &RelatedThread| {
+                            (
+                                row.target.environment.0.clone(),
+                                row.target.thread.0.clone(),
+                                row.kind as u8,
                             )
                         },
-                    );
-                    let hint = if !enabled {
-                        t("Complete a run in this fork before merging it back")
-                    } else {
-                        title.map_or_else(
-                            || t("Merge this conversation back into its source"),
-                            |name| {
-                                tr(
-                                    "Merge this conversation back into {title}",
-                                    &[("title", Value::Text(name))],
-                                )
-                            },
-                        )
-                    };
-                    let button = control(
-                        label,
-                        Icon::CornerLeftUp,
-                        move || scope.busy.get() || !enabled,
-                        move || {
-                            let Some(run) = run.clone() else { return };
-                            let target = parent.clone();
-                            scope.run(
-                                c,
-                                "Could not merge back",
-                                move |client, source| async move {
-                                    source
-                                        .merge(
-                                            &client,
-                                            scope.selected().as_ref(),
-                                            &source,
-                                            &target,
-                                            &run,
-                                        )
-                                        .await?;
-                                    if scope.current(&client)
-                                        && let Some(nav) = scope.nav
-                                    {
-                                        nav.open(Route::Thread(ThreadKey {
-                                            environment: source.key.environment,
-                                            thread: target,
-                                        }));
-                                    }
-                                    Ok(())
-                                },
-                            );
+                        move |row, _| {
+                            agent_row(c, actions, host, row, visible, controls, track_projection)
                         },
-                    );
-                    panel = panel.child(
-                        view()
-                            .tooltip(tooltip(
-                                tooltip_create_handle(),
-                                TooltipOptions::default(),
-                                text(hint),
-                            ))
-                            .child(button),
-                    );
+                    ))
+                    .child(dynamic(move || {
+                        show_more(active_rows.with(Vec::len), active_limit)
+                    }))
+                    .child(when(
+                        move || previous_rows.with(|rows| !rows.is_empty()),
+                        move || {
+                            control(
+                                t("Previous agents"),
+                                Icon::ChevronDown,
+                                || false,
+                                move || expanded.update(|value| *value = !*value),
+                            )
+                        },
+                    ))
+                    .child(when(
+                        move || expanded.get(),
+                        move || {
+                            view()
+                                .child(each(
+                                    move || {
+                                        previous_rows.with(|rows| {
+                                            rows.iter()
+                                                .take(previous_limit.get())
+                                                .cloned()
+                                                .collect::<Vec<_>>()
+                                        })
+                                    },
+                                    |row: &RelatedThread| {
+                                        (
+                                            row.target.environment.0.clone(),
+                                            row.target.thread.0.clone(),
+                                            row.kind as u8,
+                                        )
+                                    },
+                                    move |row, _| {
+                                        agent_row(
+                                            c,
+                                            actions,
+                                            host,
+                                            row,
+                                            visible,
+                                            controls,
+                                            track_projection,
+                                        )
+                                    },
+                                ))
+                                .child(dynamic(move || {
+                                    show_more(previous_rows.with(Vec::len), previous_limit)
+                                }))
+                        },
+                    ))
+            },
+        ))
+        .child(dynamic(move || {
+            let data = visible.get();
+            let mut panel = view();
+            if data.rows.iter().any(|r| r.kind == Relation::SideChat) {
+                let running = data
+                    .rows
+                    .iter()
+                    .filter(|r| r.kind == Relation::SideChat && r.status == Some("running"))
+                    .count();
+                panel = panel.child(text(heading(
+                    "Side chats",
+                    "Side chats · {count} running",
+                    running,
+                )));
+                let chats: Vec<_> = data
+                    .rows
+                    .into_iter()
+                    .filter(|r| r.kind == Relation::SideChat)
+                    .collect();
+                let count = chats.len();
+                for row in chats.into_iter().take(side_limit.get()) {
+                    panel = panel.child(plain_relation_row(c, actions, host, row));
                 }
+                panel = panel.child(show_more(count, side_limit));
             }
-            panel = panel.child(show_more(related.len(), related_limit));
-            for row in agents.iter().copied().take(active_limit.get()) {
-                panel = panel.child(agent_row(
-                    c,
-                    scope,
-                    host,
-                    row,
-                    &data.agents,
-                    &workflows,
-                    controls,
-                ));
-            }
-            panel = panel.child(show_more(agents.len(), active_limit));
-            if data.rows.iter().any(|r| r.previous) {
-                panel = panel.child(control(
-                    t("Previous agents"),
-                    Icon::ChevronDown,
-                    || false,
-                    move || expanded.update(|v| *v = !*v),
-                ));
-                if expanded.get() {
-                    let previous: Vec<_> = data.rows.iter().filter(|r| r.previous).collect();
-                    for row in previous.iter().copied().take(previous_limit.get()) {
-                        panel = panel.child(agent_row(
-                            c,
-                            scope,
-                            host,
-                            row,
-                            &data.agents,
-                            &workflows,
-                            controls,
-                        ));
-                    }
-                    panel = panel.child(show_more(previous.len(), previous_limit));
-                }
-            }
-        }
-        if data.rows.iter().any(|r| r.kind == Relation::SideChat) {
-            let running = data
-                .rows
-                .iter()
-                .filter(|r| r.kind == Relation::SideChat && r.status == Some("running"))
-                .count();
-            panel = panel.child(text(heading(
-                "Side chats",
-                "Side chats · {count} running",
-                running,
-            )));
-            let chats: Vec<_> = data
-                .rows
-                .into_iter()
-                .filter(|r| r.kind == Relation::SideChat)
-                .collect();
-            let count = chats.len();
-            for row in chats.into_iter().take(side_limit.get()) {
-                panel = panel.child(relation_row(c, scope, host, row, None));
-            }
-            panel = panel.child(show_more(count, side_limit));
-        }
-        panel
-    })
-    .into_element()
+
+            panel
+        }))
+        .into_element()
 }
 
 fn show_more(count: usize, limit: Signal<usize>) -> Option<impl IntoElement> {
@@ -401,95 +483,107 @@ fn relationship_status_dot(status: &str) -> View {
     ])))
 }
 
-fn relation_row<P: Platform + Clone + 'static>(
+fn plain_relation_row<P: Platform + Clone + 'static>(
     c: Stored<ClientRuntime<P>>,
     actions: Actions,
     host: PanelHost,
     row: RelatedThread,
-    agent: Option<(RuntimeSubagent, Rc<OrchestrationV2Subagent>)>,
 ) -> AnyElement {
-    let glyph = match row.kind {
-        Relation::SideChat => Icon::MessagesSquare,
-        Relation::Parent | Relation::DelegatedFrom => Icon::CornerLeftUp,
-        Relation::Fork => Icon::GitFork,
-        Relation::Transfer => Icon::ArrowRight,
-        _ => Icon::Bot,
-    };
-    let dest = BoundThread::capture(&c.get(), row.target.clone());
-    rt().environments_signal().with(|_| ());
-    let hint = match row.kind {
-        Relation::RemoteAgent => tr(
-            if dest.is_some() {
-                "Open on {machine}"
-            } else {
-                "Runs on {machine}. Connect to it to open the thread there."
-            },
-            &[(
-                "machine",
-                Value::Text(row.machine.clone().unwrap_or_default()),
-            )],
-        ),
-        Relation::DelegatedFrom if dest.is_none() => {
-            t("Delegated from a linked environment. Connect to it to open the parent thread.")
-        }
-        Relation::DelegatedFrom => tr(
-            "Open parent agent on {machine}",
-            &[(
-                "machine",
-                Value::Text(
-                    rt().environments()
-                        .into_iter()
-                        .find(|e| e.id == row.target.environment)
-                        .map(|e| e.label)
-                        .unwrap_or_default(),
-                ),
-            )],
-        ),
-        Relation::SideChat => t("Open side chat in this chat"),
-        Relation::Parent => t("Open parent thread in this chat"),
-        Relation::Fork => t("Open fork in this chat"),
-        Relation::Transfer => t("Open context transfer in this chat"),
-        Relation::ParentAgent => t("Open parent agent in this chat"),
-        Relation::Agent => t("Open subagent in this chat"),
-    };
-    let current_title = dest
-        .as_ref()
-        .filter(|_| row.kind == Relation::DelegatedFrom)
-        .and_then(|parent| {
-            rt().store
-                .shell_state(parent.key.environment.clone(), |state| {
-                    state.map(|s| (s.session, s.status, s.generation))
-                })
-                .get();
-            parent.title(&c.get())
-        });
-    let label = current_title.unwrap_or_else(|| {
-        if matches!(
-            row.kind,
-            Relation::Agent | Relation::ParentAgent | Relation::RemoteAgent
-        ) {
-            format_subagent_display_title(&row.title)
-        } else {
-            row.title.clone()
-        }
+    relation_row(c, actions, host, computed(move || row.clone()), None)
+}
+
+type AgentCard = (
+    Memo<Option<RuntimeSubagent>>,
+    Memo<Option<Rc<OrchestrationV2Subagent>>>,
+);
+
+fn relation_row<P: Platform + Clone + 'static>(
+    c: Stored<ClientRuntime<P>>,
+    actions: Actions,
+    host: PanelHost,
+    row: Memo<RelatedThread>,
+    agent: Option<AgentCard>,
+) -> AnyElement {
+    let dest = computed(move || {
+        rt().environments_signal().with(|_| ());
+        BoundThread::capture(&c.get(), row.with(|row| row.target.clone()))
     });
-    let tooltip_text = format!("{label}\n{hint}");
-    let disabled = dest.is_none();
-    let mark = row
-        .driver
-        .as_deref()
-        .map(|driver| crate::ui::icon::provider_icon(driver, driver, "size-4").into_element())
-        .unwrap_or_else(|| icon_with_class(glyph, "size-4").into_element());
-    let dot = row.status.map(relationship_status_dot);
-    let trailing = row
-        .machine
-        .as_ref()
-        .map(|label| tr("on {machine}", &[("machine", Value::Text(label.clone()))]));
-    let status = row.status.map(|_| t(status_label(row.status)));
-    let row = stored(row);
-    let press = move || {
+    let hint = move || {
+        row.with(|row| match row.kind {
+            Relation::RemoteAgent => tr(
+                if dest.with(Option::is_some) {
+                    "Open on {machine}"
+                } else {
+                    "Runs on {machine}. Connect to it to open the thread there."
+                },
+                &[(
+                    "machine",
+                    Value::Text(row.machine.clone().unwrap_or_default()),
+                )],
+            ),
+            Relation::DelegatedFrom if dest.with(Option::is_none) => {
+                t("Delegated from a linked environment. Connect to it to open the parent thread.")
+            }
+            Relation::DelegatedFrom => tr(
+                "Open parent agent on {machine}",
+                &[(
+                    "machine",
+                    Value::Text(
+                        rt().environments()
+                            .into_iter()
+                            .find(|e| e.id == row.target.environment)
+                            .map(|e| e.label)
+                            .unwrap_or_default(),
+                    ),
+                )],
+            ),
+            Relation::SideChat => t("Open side chat in this chat"),
+            Relation::Parent => t("Open parent thread in this chat"),
+            Relation::Fork => t("Open fork in this chat"),
+            Relation::Transfer => t("Open context transfer in this chat"),
+            Relation::ParentAgent => t("Open parent agent in this chat"),
+            Relation::Agent => t("Open subagent in this chat"),
+        })
+    };
+    let label = computed(move || {
         let row = row.get();
-        let Some(destination) = dest.clone() else {
+        let current_title = dest
+            .get()
+            .filter(|_| row.kind == Relation::DelegatedFrom)
+            .and_then(|parent| {
+                rt().store
+                    .shell_state(parent.key.environment.clone(), |state| {
+                        state.map(|s| (s.session, s.status, s.generation))
+                    })
+                    .get();
+                parent.title(&c.get())
+            });
+        current_title.unwrap_or_else(|| {
+            if matches!(
+                row.kind,
+                Relation::Agent | Relation::ParentAgent | Relation::RemoteAgent
+            ) {
+                format_subagent_display_title(&row.title)
+            } else {
+                row.title
+            }
+        })
+    });
+    let driver = computed(move || row.with(|row| row.driver.clone()));
+    let glyph = computed(move || {
+        row.with(|row| match row.kind {
+            Relation::SideChat => Icon::MessagesSquare,
+            Relation::Parent | Relation::DelegatedFrom => Icon::CornerLeftUp,
+            Relation::Fork => Icon::GitFork,
+            Relation::Transfer => Icon::ArrowRight,
+            _ => Icon::Bot,
+        })
+    });
+    let status = computed(move || row.with(|row| row.status));
+    let machine = computed(move || row.with(|row| row.machine.clone()));
+    let press = move || {
+        let row = row.get_untracked();
+        let Some(destination) = dest.get_untracked() else {
             return;
         };
         actions.run(
@@ -534,23 +628,31 @@ fn relation_row<P: Platform + Clone + 'static>(
         );
     };
     let button = nsh_base::button()
-        .accessibility_label(SharedString::from(label.clone()))
-        .disabled(move || disabled || actions.busy.get())
+        .accessibility_label(move || SharedString::from(label.get()))
+        .disabled(move || dest.with(Option::is_none) || actions.busy.get())
         .app_class(tw("flex min-w-0 flex-row items-center gap-2 rounded-lg px-2 py-1 hover:bg-accent focus-visible:ring-2"))
-        .child(view().app_class(tw("relative size-4 shrink-0")).child(mark).child(dot))
-        .child(text(SharedString::from(label.clone())).app_class(tw("min-w-0 flex-1 truncate text-sm")))
-        .child(trailing.map(|s|text(SharedString::from(s)).app_class(tw("max-w-1/2 truncate text-xs"))))
-        .child(status.map(|s|text(SharedString::from(s)).app_class(tw("shrink-0 text-xs"))))
+        .child(view().app_class(tw("relative size-4 shrink-0"))
+            .child(dynamic(move || {
+                driver.get().map_or_else(
+                    || icon_with_class(glyph.get(), "size-4").into_element(),
+                    |driver| crate::ui::icon::provider_icon(&driver, &driver, "size-4").into_element(),
+                )
+            }))
+            .child(dynamic(move || status.get().map(relationship_status_dot))))
+        .child(text(move || SharedString::from(label.get())).app_class(tw("min-w-0 flex-1 truncate text-sm")))
+        .child(dynamic(move || machine.get().map(|machine| {
+            text(tr("on {machine}", &[("machine", Value::Text(machine))])).app_class(tw("max-w-1/2 truncate text-xs"))
+        })))
+        .child(dynamic(move || status.get().map(|value| {
+            text(t(status_label(Some(value)))).app_class(tw("shrink-0 text-xs"))
+        })))
         .on_press(press);
     if let Some((runtime, projected)) = agent {
         let parent = actions.origin.with(|origin| origin.key.clone());
         return thread_details_hover_card(button, Placement::Left, move || {
-            relationship_subagent_card(
-                parent.clone(),
-                label.clone(),
-                runtime.clone(),
-                projected.clone(),
-            )
+            relationship_subagent_card(parent.clone(), move || {
+                Some((label.get(), runtime.get()?, projected.get()?))
+            })
         })
         .into_element();
     }
@@ -558,7 +660,7 @@ fn relation_row<P: Platform + Clone + 'static>(
         .tooltip(tooltip(
             tooltip_create_handle(),
             TooltipOptions::default(),
-            text(SharedString::from(tooltip_text)),
+            text(move || SharedString::from(format!("{}\n{}", label.get(), hint()))),
         ))
         .child(button)
         .into_element()
@@ -568,182 +670,277 @@ fn agent_row<P: Platform + Clone + 'static>(
     c: Stored<ClientRuntime<P>>,
     actions: Actions,
     host: PanelHost,
-    row: &RelatedThread,
-    agents: &[RuntimeSubagent],
-    workflows: &[SubagentWorkflowGroup<'_>],
+    row: ReadSignal<RelatedThread>,
+    data: Memo<Lineage>,
     controls: RowControls,
+    track_projection: impl Fn() + Copy + 'static,
 ) -> AnyElement {
-    let Some(id) = &row.agent else {
-        return relation_row(c, actions, host, row.clone(), None);
-    };
-    let agent = agents.iter().find(|agent| agent.id == id.0);
-    let projected = actions
-        .origin
-        .with(|origin| c.with(|client| origin.lineage_agent(client, id).map(Rc::new)));
-    let link = relation_row(
-        c,
-        actions,
-        host,
-        row.clone(),
-        agent.cloned().zip(projected.clone()),
-    );
-    let workflow = workflows.iter().find(|group| group.workflow.id == id.0);
-    let label = format_subagent_display_title(&row.title);
-    let mut header = view()
-        .app_class(tw("flex min-w-0 items-center gap-1"))
-        .child(view().app_class(tw("min-w-0 flex-1")).child(link));
-    if let Some(agent) = agent
-        && row.status != Some("failed")
-    {
-        header = header.child(crate::screens::thread::subagents::subagent_elapsed(
-            timing(agent),
-            row.target.environment.clone(),
-            true,
-        ));
-    }
-    if let Some(stop) = row.stop.clone() {
-        let workflow = stop.is_workflow();
-        let enabled = actions
+    let row = computed(move || row.get());
+    let id = computed(move || row.with(|row| row.agent.clone()));
+    let has_agent = computed(move || id.with(Option::is_some));
+    let agent = computed(move || {
+        let id = id.get()?;
+        data.with(|data| data.agents.iter().find(|agent| agent.id == id.0).cloned())
+    });
+    let projected = computed(move || {
+        track_projection();
+        let id = id.get()?;
+        actions
             .origin
-            .with(|origin| c.with(|client| origin.can_operate(client)));
-        if enabled || !workflow {
-            let same = stop.clone();
-            let label = tr(
-                if workflow {
-                    "Stop workflow {title}"
-                } else {
-                    "Stop subagent {title}"
-                },
-                &[("title", Value::Text(label.clone()))],
-            );
-            let hint = t(if workflow {
-                "Stop entire workflow"
-            } else {
-                "Stop subagent"
-            });
-            let owner = actions;
-            let stop_button = nsh_base::button()
-                .accessibility_label(label)
-                .disabled(move || !enabled || owner.busy.get())
-                .app_class(tw("size-7 shrink-0 rounded-md text-destructive hover:bg-accent focus-visible:ring-2"))
-                .child(dynamic(move || {
-                    if controls.stopping.with(|current| current.as_ref() == Some(&same)) {
-                        crate::ui::skeleton::spinner(
-                            crate::ui::skeleton::SpinnerSize::Xs, crate::ui::skeleton::Tone::Muted
-                        ).into_element()
-                    } else {
-                        icon_with_class(Icon::Square, "size-3 fill-current").into_element()
-                    }
-                }))
-                .on_press(move || {
-                    if !enabled || owner.busy.get_untracked() { return; }
-                    let stop = stop.clone();
-                    owner.run(
-                        c,
-                        if workflow { "Could not stop workflow" } else { "Could not stop subagent" },
-                        move |client, origin| async move {
-                            controls.stopping.set(Some(stop.clone()));
-                            let result = origin.stop_lineage(&client, || owner.selected(), &stop).await;
-                            controls.stopping.try_set(None);
-                            result
-                        },
-                    );
-                });
-            header = header.child(
-                view()
-                    .tooltip(tooltip(
-                        tooltip_create_handle(),
-                        TooltipOptions::default(),
-                        text(hint),
-                    ))
-                    .child(stop_button),
-            );
+            .with(|origin| c.with(|client| origin.lineage_agent(client, &id).map(Rc::new)))
+    });
+    let projected_present = computed(move || projected.with(Option::is_some));
+    let label = computed(move || row.with(|row| format_subagent_display_title(&row.title)));
+    let environment = row.with_untracked(|row| row.target.environment.clone());
+    let clock_environment = environment.clone();
+    let member_environment = environment.clone();
+    let link = dynamic(move || {
+        let card = (has_agent.get() && projected_present.get()).then_some((agent, projected));
+        untracked(|| relation_row(c, actions, host, row, card))
+    });
+    let status = computed(move || row.with(|row| row.status));
+    let elapsed = computed(move || {
+        if status.get() == Some("failed") {
+            return None;
         }
-    }
-    let Some(group) = workflow else {
-        return header.into_element();
-    };
-    let id = stored(id.clone());
-    let open = move || controls.workflow_open.with(|rows| rows.contains(&id.get()));
-    header = header.child(
-        view()
-            .role(AccessibilityRole::Button)
-            .label(move || disclosure_label(open(), &label))
-            .accessibility_state(move || nsh_core::AccessibilityState {
-                expanded: Some(open()),
-                ..Default::default()
-            })
-            .app_class(tw(
-                "size-7 shrink-0 rounded-md hover:bg-accent focus-visible:ring-2",
-            ))
-            .child(icon_with_class(Icon::ChevronDown, "size-4"))
-            .on_press(move || {
-                controls.workflow_open.update(|rows| {
-                    let id = id.get();
-                    if !rows.remove(&id) {
-                        rows.insert(id);
-                    }
-                })
-            }),
-    );
-    let environment = row.target.environment.clone();
-    let members = group
-        .unphased_members
-        .iter()
-        .map(|agent| (*agent).clone())
-        .collect::<Vec<_>>();
-    let phases = group
-        .phases
-        .iter()
-        .filter(|phase| !phase.members.is_empty())
-        .map(|phase| PhaseRow {
-            index: phase.index,
-            title: phase.title.clone(),
-            running: phase.state == WorkflowPhaseState::Running,
-            status: phase_status(phase),
-            settled: phase.settled_count,
-            timing: phase_timing(phase),
-            members: phase
-                .members
-                .iter()
-                .map(|member| (*member).clone())
-                .collect(),
+        agent.with(|agent| agent.as_ref().map(timing))
+    });
+    let workflow = computed(move || {
+        agent.with(|agent| {
+            agent
+                .as_ref()
+                .is_some_and(|agent| agent.kind == RuntimeSubagentKind::Workflow)
         })
-        .collect::<Vec<_>>();
+    });
+    let stop = computed(move || row.with(|row| row.stop.clone()));
+    let can_stop = computed(move || {
+        rt().environments_signal().with(|_| ());
+        actions
+            .origin
+            .with(|origin| c.with(|client| origin.can_operate(client)))
+    });
+    let open = move || {
+        id.with(|id| {
+            id.as_ref()
+                .is_some_and(|id| controls.workflow_open.with(|rows| rows.contains(id)))
+        })
+    };
+    let groups = computed(move || {
+        let id = id.get()?;
+        if !workflow.get() {
+            return None;
+        }
+        data.with(|data| {
+            let groups = derive_workflow_groups(&data.agents, |time| {
+                t3_client::time::epoch_ms(&time.0).unwrap_or_default()
+            });
+            let group = groups.into_iter().find(|group| group.workflow.id == id.0)?;
+            let phases = group
+                .phases
+                .iter()
+                .filter(|phase| !phase.members.is_empty())
+                .map(|phase| PhaseRow {
+                    index: phase.index,
+                    title: phase.title.clone(),
+                    running: phase.state == WorkflowPhaseState::Running,
+                    status: phase_status(phase),
+                    settled: phase.settled_count,
+                    timing: phase_timing(phase),
+                    members: phase
+                        .members
+                        .iter()
+                        .map(|member| (*member).clone())
+                        .collect(),
+                })
+                .collect();
+            let members = group.unphased_members.into_iter().cloned().collect();
+            Some((phases, members))
+        })
+    });
     view()
         .app_class(tw("flex min-w-0 flex-col"))
-        .child(header)
+        .child(
+            view()
+                .app_class(tw("flex min-w-0 items-center gap-1"))
+                .child(view().app_class(tw("min-w-0 flex-1")).child(link))
+                .child(dynamic(move || {
+                    elapsed.get().map(|timing| {
+                        crate::screens::thread::subagents::subagent_elapsed(
+                            timing,
+                            clock_environment.clone(),
+                            true,
+                        )
+                    })
+                }))
+                .child(dynamic(move || {
+                    let stop = stop.get();
+                    let enabled = can_stop.get();
+                    untracked(|| stop_button(c, actions, controls, stop, enabled, label))
+                }))
+                .child(when(
+                    move || workflow.get(),
+                    move || {
+                        view()
+                            .role(AccessibilityRole::Button)
+                            .label(move || disclosure_label(open(), &label.get()))
+                            .accessibility_state(move || nsh_core::AccessibilityState {
+                                expanded: Some(open()),
+                                ..Default::default()
+                            })
+                            .app_class(tw(
+                                "size-7 shrink-0 rounded-md hover:bg-accent focus-visible:ring-2",
+                            ))
+                            .child(icon_with_class(Icon::ChevronDown, "size-4"))
+                            .on_press(move || {
+                                if let Some(id) = id.get_untracked() {
+                                    controls.workflow_open.update(|rows| {
+                                        if !rows.remove(&id) {
+                                            rows.insert(id);
+                                        }
+                                    });
+                                }
+                            })
+                    },
+                )),
+        )
         .child(when(open, move || {
-            let mut content = view().app_class(tw("flex flex-col ps-6"));
-            if phases.is_empty() && members.is_empty() {
-                content = content.child(
-                    text(t("No agents yet"))
-                        .app_class(tw("px-2 py-1 text-xs text-muted-foreground")),
-                );
-            }
-            for phase in &phases {
-                content = content.child(phase_row(
-                    c,
-                    actions,
-                    controls,
-                    id,
-                    &environment,
-                    phase.clone(),
-                    projected.clone(),
-                ));
-            }
-            for member in &members {
-                content = content.child(member_row(
-                    c,
-                    actions,
-                    &environment,
-                    member,
-                    projected.clone(),
-                ));
-            }
-            content
+            let project = projected;
+            let phase_environment = member_environment.clone();
+            let member_environment = member_environment.clone();
+            view()
+                .app_class(tw("flex flex-col ps-6"))
+                .child(when(
+                    move || {
+                        groups.with(|groups: &Option<(Vec<PhaseRow>, Vec<RuntimeSubagent>)>| {
+                            groups.as_ref().is_some_and(|(phases, members)| {
+                                phases.is_empty() && members.is_empty()
+                            })
+                        })
+                    },
+                    || {
+                        text(t("No agents yet"))
+                            .app_class(tw("px-2 py-1 text-xs text-muted-foreground"))
+                    },
+                ))
+                .child(each(
+                    move || {
+                        groups.with(|groups| {
+                            groups
+                                .as_ref()
+                                .map_or_else(Vec::new, |(phases, _)| phases.clone())
+                        })
+                    },
+                    |phase: &PhaseRow| phase.index,
+                    move |phase, _| {
+                        phase_row(
+                            c,
+                            actions,
+                            controls,
+                            id,
+                            phase_environment.clone(),
+                            phase,
+                            project,
+                        )
+                    },
+                ))
+                .child(each(
+                    move || {
+                        groups.with(|groups| {
+                            groups
+                                .as_ref()
+                                .map_or_else(Vec::new, |(_, members)| members.clone())
+                        })
+                    },
+                    |member: &RuntimeSubagent| member.id.clone(),
+                    move |member, _| {
+                        member_row(c, actions, member_environment.clone(), member, project)
+                    },
+                ))
         }))
         .into_element()
+}
+
+fn stop_button<P: Platform + Clone + 'static>(
+    c: Stored<ClientRuntime<P>>,
+    actions: Actions,
+    controls: RowControls,
+    row: Option<t3_client::composition::lineage::LineageStop>,
+    enabled: bool,
+    label: Memo<String>,
+) -> Option<impl IntoElement> {
+    let stop = row?;
+    let workflow = stop.is_workflow();
+    if !enabled && workflow {
+        return None;
+    }
+    let same = stop.clone();
+    let label = move || {
+        SharedString::from(tr(
+            if workflow {
+                "Stop workflow {title}"
+            } else {
+                "Stop subagent {title}"
+            },
+            &[("title", Value::Text(label.get()))],
+        ))
+    };
+    let hint = t(if workflow {
+        "Stop entire workflow"
+    } else {
+        "Stop subagent"
+    });
+    let owner = actions;
+    let stop_button = nsh_base::button()
+        .accessibility_label(label)
+        .disabled(move || !enabled || owner.busy.get())
+        .app_class(tw(
+            "size-7 shrink-0 rounded-md text-destructive hover:bg-accent focus-visible:ring-2",
+        ))
+        .child(dynamic(move || {
+            if controls
+                .stopping
+                .with(|current| current.as_ref() == Some(&same))
+            {
+                crate::ui::skeleton::spinner(
+                    crate::ui::skeleton::SpinnerSize::Xs,
+                    crate::ui::skeleton::Tone::Muted,
+                )
+                .into_element()
+            } else {
+                icon_with_class(Icon::Square, "size-3 fill-current").into_element()
+            }
+        }))
+        .on_press(move || {
+            if !enabled || owner.busy.get_untracked() {
+                return;
+            }
+            let stop = stop.clone();
+            owner.run(
+                c,
+                if workflow {
+                    "Could not stop workflow"
+                } else {
+                    "Could not stop subagent"
+                },
+                move |client, origin| async move {
+                    controls.stopping.set(Some(stop.clone()));
+                    let result = origin
+                        .stop_lineage(&client, || owner.selected(), &stop)
+                        .await;
+                    controls.stopping.try_set(None);
+                    result
+                },
+            );
+        });
+    Some(
+        view()
+            .tooltip(tooltip(
+                tooltip_create_handle(),
+                TooltipOptions::default(),
+                text(hint),
+            ))
+            .child(stop_button),
+    )
 }
 
 fn disclosure_label(open: bool, title: &str) -> SharedString {
@@ -824,7 +1021,7 @@ fn phase_timing(phase: &WorkflowPhase<'_>) -> AgentTiming {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct PhaseRow {
     index: u64,
     title: String,
@@ -839,106 +1036,113 @@ fn phase_row<P: Platform + Clone + 'static>(
     c: Stored<ClientRuntime<P>>,
     actions: Actions,
     controls: RowControls,
-    workflow: Stored<NodeId>,
-    environment: &t3_client::types::EnvironmentId,
-    phase: PhaseRow,
-    projected: Option<Rc<OrchestrationV2Subagent>>,
+    workflow: Memo<Option<NodeId>>,
+    environment: t3_client::types::EnvironmentId,
+    phase: ReadSignal<PhaseRow>,
+    projected: Memo<Option<Rc<OrchestrationV2Subagent>>>,
 ) -> impl IntoElement {
-    let phase_key = move || (workflow.get(), phase.index);
+    let index = phase.with_untracked(|phase| phase.index);
+    let phase_key = move || workflow.get().map(|id| (id, index));
     let open = move || {
-        controls
-            .phase_open
-            .with(|rows| rows.get(&phase_key()).copied().unwrap_or(phase.running))
+        let key = phase_key();
+        key.is_some_and(|key| {
+            controls.phase_open.with(|rows| {
+                rows.get(&key)
+                    .copied()
+                    .unwrap_or_else(|| phase.with(|phase| phase.running))
+            })
+        })
     };
-    let environment = environment.clone();
-    let title = phase.title.clone();
-    let count = phase.members.len() as u32;
+    let clock_environment = environment.clone();
+    let clock = computed(move || phase.with(|phase| phase.timing.clone()));
     let header = view()
         .role(AccessibilityRole::Button)
-        .label(move || SharedString::from(tr(
+        .label(move || phase.with(|phase| SharedString::from(tr(
             if open() { "Collapse {title} phase, {status}" } else { "Expand {title} phase, {status}" },
-            &[("title", Value::Text(title.clone())), ("status", Value::Text(t(phase.status)))],
-        )))
+            &[("title", Value::Text(phase.title.clone())), ("status", Value::Text(t(phase.status)))],
+        ))))
         .accessibility_state(move || nsh_core::AccessibilityState { expanded: Some(open()), ..Default::default() })
         .app_class(tw("flex w-full items-center gap-2 rounded-md px-2 py-1 hover:bg-accent focus-visible:ring-2"))
         .child(icon_with_class(Icon::ChevronDown, "size-4"))
-        .child(text(SharedString::from(phase.title)).app_class(tw("min-w-0 flex-1 truncate text-xs")))
-        .child((phase.status == "failed").then(|| text(t("Failed")).app_class(tw("text-xs text-destructive"))))
-        .child(text(tr(
-            if count == 1 { "{settled}/{count} agent" } else { "{settled}/{count} agents" },
-            &[("settled", Value::from(phase.settled as u32)), ("count", Value::from(count))],
-        )).app_class(tw("text-xs text-muted-foreground")))
-        .child(elapsed(phase.timing, environment.clone()))
+        .child(text(move || SharedString::from(phase.with(|phase| phase.title.clone())))
+            .app_class(tw("min-w-0 flex-1 truncate text-xs")))
+        .child(when(move || phase.with(|phase| phase.status == "failed"), || {
+            text(t("Failed")).app_class(tw("text-xs text-destructive"))
+        }))
+        .child(text(move || phase.with(|phase| {
+            let count = phase.members.len() as u32;
+            tr(
+                if count == 1 { "{settled}/{count} agent" } else { "{settled}/{count} agents" },
+                &[("settled", Value::from(phase.settled as u32)), ("count", Value::from(count))],
+            )
+        })).app_class(tw("text-xs text-muted-foreground")))
+        .child(dynamic(move || elapsed(clock.get(), clock_environment.clone())))
         .on_press(move || {
             let next = !open();
-            controls.phase_open.update(|rows| { rows.insert(phase_key(), next); });
+            if let Some(key) = phase_key() {
+                controls.phase_open.update(|rows| { rows.insert(key, next); });
+            }
         });
     view().child(header).child(when(open, move || {
-        let mut list = view().app_class(tw("flex flex-col"));
-        for member in &phase.members {
-            list = list.child(member_row(
-                c,
-                actions,
-                &environment,
-                member,
-                projected.clone(),
-            ));
-        }
-        list
+        let environment = environment.clone();
+        view().app_class(tw("flex flex-col")).child(each(
+            move || phase.with(|phase| phase.members.clone()),
+            |member: &RuntimeSubagent| member.id.clone(),
+            move |member, _| member_row(c, actions, environment.clone(), member, projected),
+        ))
     }))
 }
 
 fn member_row<P: Platform + Clone + 'static>(
     c: Stored<ClientRuntime<P>>,
     actions: Actions,
-    environment: &t3_client::types::EnvironmentId,
-    member: &RuntimeSubagent,
-    projected: Option<Rc<OrchestrationV2Subagent>>,
+    environment: t3_client::types::EnvironmentId,
+    member: ReadSignal<RuntimeSubagent>,
+    projected: Memo<Option<Rc<OrchestrationV2Subagent>>>,
 ) -> AnyElement {
-    let target = member.child_thread_id.as_ref().map(|id| ThreadKey {
-        environment: environment.clone(),
-        thread: ThreadId(id.clone()),
-    });
-    let title = member.title.clone();
-    let status = t3_client::thread_views::relationships::item_status(&member.status);
-    let icon = projected
-        .as_ref()
-        .map(|projected| {
-            let driver = &projected.driver.0;
-            crate::ui::icon::provider_icon(driver, driver, "size-4").into_element()
+    let clock_environment = environment.clone();
+    let target = computed(move || {
+        member.with(|member| {
+            member.child_thread_id.as_ref().map(|id| ThreadKey {
+                environment: environment.clone(),
+                thread: ThreadId(id.clone()),
+            })
         })
-        .unwrap_or_else(|| icon_with_class(Icon::Bot, "size-4").into_element());
-    // The native description carries the web row's screen-reader-only status.
+    });
+    let title = computed(move || member.with(|member| member.title.clone()));
+    let status = computed(move || {
+        member.with(|member| t3_client::thread_views::relationships::item_status(&member.status))
+    });
+    let driver = computed(move || {
+        projected.with(|projected| projected.as_ref().map(|agent| agent.driver.0.clone()))
+    });
+    let clock = computed(move || member.with(timing));
     let trigger = view()
         .role(AccessibilityRole::Button)
-        .label(tr("Open {title} chat", &[("title", Value::Text(title.clone()))]))
-        .accessibility_description(status)
-        .disabled(target.is_none())
+        .label(move || tr("Open {title} chat", &[("title", Value::Text(title.get()))]))
+        .accessibility_description(move || SharedString::from(status.get()))
+        .disabled(move || target.with(Option::is_none))
         .app_class(tw("flex w-full items-center gap-2 rounded-md px-2 py-1 hover:bg-accent focus-visible:ring-2"))
         .child(view().accessible(false).app_class(tw("relative size-4 shrink-0"))
-            .child(icon)
-            .child(relationship_status_dot(status).test_id("workflow-member-status-dot")))
-        .child(text(SharedString::from(title.clone())).app_class(tw("min-w-0 flex-1 truncate text-sm")))
-        .child(elapsed(timing(member), environment.clone()))
+            .child(dynamic(move || driver.get().map_or_else(
+                || icon_with_class(Icon::Bot, "size-4").into_element(),
+                |driver| crate::ui::icon::provider_icon(&driver, &driver, "size-4").into_element(),
+            )))
+            .child(dynamic(move || relationship_status_dot(status.get()).test_id("workflow-member-status-dot"))))
+        .child(text(move || SharedString::from(title.get())).app_class(tw("min-w-0 flex-1 truncate text-sm")))
+        .child(dynamic(move || elapsed(clock.get(), clock_environment.clone())))
         .on_press(move || {
             if actions.current(&c.get())
-                && let (Some(nav), Some(target)) = (actions.nav, target.clone())
+                && let (Some(nav), Some(target)) = (actions.nav, target.get_untracked())
             {
                 nav.open(Route::Thread(target));
             }
         });
-    let Some(projected) = projected else {
-        return trigger.into_element();
-    };
     let parent = actions.origin.with(|origin| origin.key.clone());
-    let member = member.clone();
     thread_details_hover_card(trigger, Placement::Left, move || {
-        relationship_subagent_card(
-            parent.clone(),
-            title.clone(),
-            member.clone(),
-            projected.clone(),
-        )
+        relationship_subagent_card(parent.clone(), move || {
+            Some((title.get(), member.get(), projected.get()?))
+        })
     })
     .into_element()
 }

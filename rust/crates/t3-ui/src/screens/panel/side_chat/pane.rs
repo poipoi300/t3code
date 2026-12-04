@@ -18,6 +18,27 @@ pub(super) fn pane<P: Platform + Clone + 'static>(
     c: Stored<ClientRuntime<P>>,
     context: SurfaceContext,
 ) -> AnyElement {
+    let pane_focused = signal(false);
+    let pane = element_ref();
+    pane.on_focus_in(move || pane_focused.set(true));
+    pane.on_focus_out(move || pane_focused.set(false));
+    // The inner composer handles its own command first. A focused pane never
+    // leaves the command to the outer chat, including while its child loads.
+    if let Some(keys) = use_context::<Keybindings>() {
+        keys.register(
+            Scope {
+                phase: Phase::Capture,
+                ..Default::default()
+            }
+            .command("composer.mode", move |event| {
+                if !pane_focused.get_untracked() {
+                    return false;
+                }
+                event.claim();
+                true
+            }),
+        );
+    }
     let visible = context.visible;
     let active = Prop::bind(move || visible.get());
     let parent = binding(c, context.thread.clone(), active);
@@ -32,26 +53,29 @@ pub(super) fn pane<P: Platform + Clone + 'static>(
         let child = parent.side_chat(&c.get(), &thread_id)?;
         Some((parent, child))
     });
-    dynamic(move || {
-        if let Some((parent, child)) = child.get() {
-            Some(untracked(|| {
-                side_conversation(c, parent, child, context.host, active)
-            }))
-        } else {
-            let bound = parent.get()?;
-            let tab = surface.get()?;
-            let actions = Actions::new(bound, active);
-            let close = move || close_pane(&c.get(), actions, context.host, &tab.id, || {});
-            Some(
-                view()
-                    .child(text(t("Side chat")))
-                    .child(control(t("Close side chat"), Icon::X, || false, close))
-                    .child(text(t("This side chat was deleted.")))
-                    .into_element(),
-            )
-        }
-    })
-    .into_element()
+    view()
+        .element_ref(&pane)
+        .app_class(tw("flex flex-1 min-w-0 min-h-0 flex-col"))
+        .child(dynamic(move || {
+            if let Some((parent, child)) = child.get() {
+                Some(untracked(|| {
+                    side_conversation(c, parent, child, context.host, active)
+                }))
+            } else {
+                let bound = parent.get()?;
+                let tab = surface.get()?;
+                let actions = Actions::new(bound, active);
+                let close = move || close_pane(&c.get(), actions, context.host, &tab.id, || {});
+                Some(
+                    view()
+                        .child(text(t("Side chat")))
+                        .child(control(t("Close side chat"), Icon::X, || false, close))
+                        .child(text(t("This side chat was deleted.")))
+                        .into_element(),
+                )
+            }
+        }))
+        .into_element()
 }
 
 pub(super) fn close_pane<P: Platform + Clone + 'static>(
@@ -408,7 +432,7 @@ fn side_conversation<P: Platform + Clone + 'static>(
             composer.on_focus_in(move || composer_focused.set(true));
             composer.on_focus_out(move || composer_focused.set(false));
             let permissions_open = signal(false);
-            let focus_permission = stored(false);
+            let focus_permission = signal(None);
             if let Some(keys) = use_context::<Keybindings>() {
                 keys.register(
                     Scope {
@@ -416,16 +440,21 @@ fn side_conversation<P: Platform + Clone + 'static>(
                         ..Default::default()
                     }
                     .command("composer.mode", move |event| {
-                        if !composer_focused.get_untracked()
-                            || attachments_disabled.get_untracked()
-                            || modes.with_untracked(Option::is_none)
-                            || !actions.current(&c.get())
-                        {
+                        if !composer_focused.get_untracked() {
                             return false;
                         }
                         event.claim();
-                        focus_permission.replace(!permissions_open.get_untracked());
-                        permissions_open.set(true);
+                        if !event.key.repeat {
+                            toggle_permissions(
+                                permissions_open,
+                                focus_permission,
+                                attachments_disabled.get_untracked(),
+                                modes.with_untracked(|state| {
+                                    state.as_ref().map(|state| state.selected)
+                                }),
+                                || actions.current(&c.get()),
+                            );
+                        }
                         true
                     }),
                 );
@@ -663,11 +692,11 @@ fn permissions_menu(
     modes: Signal<Option<SideChatModes>>,
     disabled: Signal<bool>,
     select: Rc<dyn Fn(RuntimeMode)>,
-    shortcut: Option<(Signal<bool>, Stored<bool>)>,
+    shortcut: Option<(Signal<bool>, Signal<Option<String>>)>,
 ) -> impl IntoElement {
     use crate::ui::menu::{
-        ItemOptions, MenuOptions, focus_menu_item_on_open, menu, menu_horizontal_radio_group,
-        menu_popup_with, menu_radio_item,
+        ItemOptions, MenuOptions, menu_horizontal_radio_group, menu_popup_with, menu_radio_item,
+        menu_with_initial_focus,
     };
     let mode = move || {
         modes.with(|modes| {
@@ -677,27 +706,24 @@ fn permissions_menu(
         })
     };
     let trigger = nsh_base::button()
+        .test_id("side-chat-permissions-trigger")
         .accessibility_label(move || Some(SharedString::from(tr("Permissions: {mode}", &[("mode", Value::Text(t(runtime_mode_label(&mode()))))]))))
         .disabled(move || disabled.get() || modes.with(Option::is_none))
         .app_class(tw("flex min-w-0 items-center gap-1 rounded-md px-2 py-1 hover:bg-accent focus-visible:ring-2"))
         .child(dynamic(move || icon_with_class(mode_icon(mode()), "size-4")))
         .child(text(move || SharedString::from(t(runtime_mode_label(&mode())))));
-    menu(
+    menu_with_initial_focus(
         trigger,
         MenuOptions {
             open: shortcut.map(|(open, _)| open),
             ..Default::default()
         },
         menu_popup_with(move || {
-            if shortcut.is_some_and(|(_, focus)| focus.with(std::mem::take)) {
-                focus_menu_item_on_open(t(runtime_mode_label(&mode())));
-            }
+            let preview = signal(None::<RuntimeMode>);
+            let shown = move || preview.get().unwrap_or_else(mode);
             let mut options = view().app_class(tw("flex gap-1 px-2 py-1"));
             for (value, denial) in modes.get().map_or_else(Vec::new, |modes| modes.options) {
                 let label = t(runtime_mode_label(&value));
-                let hint = denial
-                    .clone()
-                    .unwrap_or_else(|| t(runtime_mode_description(&value)));
                 let select = select.clone();
                 let item = menu_radio_item(
                     label.clone(),
@@ -709,13 +735,21 @@ fn permissions_menu(
                     icon_with_class(mode_icon(value), "size-4"),
                     move || select(value),
                 );
+                let row = element_ref();
+                row.on_focus_in(move || preview.set(Some(value)));
+                let clear = move || {
+                    if preview.get_untracked() == Some(value) {
+                        preview.set(None);
+                    }
+                };
+                row.on_focus_out(clear);
+                // An item hint creates an overlay above the menu and takes its
+                // Escape. The web previews the description in the menu itself.
                 options = options.child(
                     view()
-                        .tooltip(tooltip(
-                            tooltip_create_handle(),
-                            TooltipOptions::default(),
-                            text(hint),
-                        ))
+                        .element_ref(&row)
+                        .on_mouse_enter(move |_: &MouseEvent| preview.set(Some(value)))
+                        .on_mouse_leave(move |_: &MouseEvent| clear())
                         .child(item),
                 );
             }
@@ -729,14 +763,45 @@ fn permissions_menu(
                     options,
                 ))
                 .child(text(move || {
-                    SharedString::from(t(runtime_mode_label(&mode())))
+                    SharedString::from(t(runtime_mode_label(&shown())))
                 }))
                 .child(
-                    text(move || SharedString::from(t(runtime_mode_description(&mode()))))
-                        .app_class(tw("text-xs text-muted-foreground")),
+                    text(move || {
+                        let value = shown();
+                        modes
+                            .with(|state| {
+                                state.as_ref().and_then(|state| {
+                                    state
+                                        .options
+                                        .iter()
+                                        .find(|(option, _)| *option == value)
+                                        .and_then(|(_, denial)| denial.clone())
+                                })
+                            })
+                            .unwrap_or_else(|| t(runtime_mode_description(&value)))
+                    })
+                    .app_class(tw("text-xs text-muted-foreground")),
                 )
         }),
+        shortcut.map(|(_, focus)| focus),
     )
+}
+
+fn toggle_permissions(
+    open: Signal<bool>,
+    initial_focus: Signal<Option<String>>,
+    disabled: bool,
+    mode: Option<RuntimeMode>,
+    current: impl FnOnce() -> bool,
+) {
+    if open.get_untracked() {
+        initial_focus.set(None);
+        open.set(false);
+    } else if !disabled && current() {
+        let Some(mode) = mode else { return };
+        initial_focus.set(Some(t(runtime_mode_label(&mode))));
+        open.set(true);
+    }
 }
 
 fn mode_icon(mode: RuntimeMode) -> Icon {
@@ -745,5 +810,50 @@ fn mode_icon(mode: RuntimeMode) -> Icon {
         RuntimeMode::AutoAcceptEdits => Icon::PenLine,
         RuntimeMode::Auto => Icon::ShieldCheck,
         RuntimeMode::FullAccess => Icon::ShieldOff,
+    }
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+    use nsh_engine::{EngineConfig, Root};
+    use nsh_testing::Headless;
+
+    #[component]
+    fn ShortcutReadiness() -> impl IntoElement {
+        crate::theme::install(&Default::default());
+        let open = signal(false);
+        let request = signal(None);
+        let mode = Some(RuntimeMode::FullAccess);
+        toggle_permissions(open, request, false, None, || true);
+        assert!(
+            !open.get_untracked(),
+            "a picker without permission modes stays closed"
+        );
+        toggle_permissions(open, request, false, mode, || false);
+        assert!(
+            !open.get_untracked(),
+            "a picker bound to a replaced session stays closed"
+        );
+        assert!(request.get_untracked().is_none());
+        toggle_permissions(open, request, false, mode, || true);
+        assert!(open.get_untracked());
+        assert_eq!(request.get_untracked().as_deref(), Some("Full access"));
+        view().test_id("checked-shortcut-readiness").h(px(1.0))
+    }
+
+    #[test]
+    fn lane_38_unready_modes_and_replaced_session_prevent_opening() {
+        let mut fixtures = Registry::new();
+        fixtures.register::<ShortcutReadiness>();
+        let mut ui_sets = crate::registries();
+        ui_sets.push(fixtures);
+        let mut app = Headless::start(EngineConfig {
+            ui_sets,
+            ..EngineConfig::new(Root::new::<ShortcutReadiness>(|| ()))
+        })
+        .expect("mount permission shortcut state");
+        app.wait_for("id:checked-shortcut-readiness")
+            .expect("all shortcut state checks ran");
     }
 }
