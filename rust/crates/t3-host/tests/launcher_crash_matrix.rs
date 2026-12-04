@@ -295,7 +295,7 @@ async fn item1_leftover_partial_backup_directory_recovers_without_crash_loop() {
 // uninterrupted run (`LD_PRELOAD` shim), restarted, and the database is checked. Each scenario
 // runs on a disk filesystem and on tmpfs, with the native directory order and with the order
 // forced to ascending and descending names, so that no filesystem's readdir order can hide a
-// failure. Every point is run with a single kill and with extra kills during the recovery.
+// failure, and once more on tmpfs reached through a symbolic link to a parent directory. Every point is run with a single kill and with extra kills during the recovery.
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
@@ -320,6 +320,9 @@ enum Disk {
     Build,
     /// A private directory under `/dev/shm`, asserted to be tmpfs.
     Tmpfs,
+    /// `Tmpfs`, reached through a symbolic link to a parent directory (a home directory that is a
+    /// link, macOS `/var`): the database path and its resolved path differ only in a directory.
+    TmpfsViaLink,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -383,9 +386,23 @@ fn killshim_so() -> &'static Path {
     })
 }
 
+/// The case directory and the path the scenario reaches it by.
 #[cfg(target_os = "linux")]
-fn matrix_case_dir(disk: Disk) -> tempfile::TempDir {
-    match disk {
+fn matrix_case_dir(disk: Disk) -> (tempfile::TempDir, PathBuf) {
+    if matches!(disk, Disk::TmpfsViaLink) {
+        let (dir, real) = matrix_case_dir(Disk::Tmpfs);
+        let real = real.join("real");
+        let linked = dir.path().join("linked");
+        fs::create_dir(&real).unwrap();
+        symlink(&real, &linked).unwrap();
+        assert_ne!(
+            fs::canonicalize(&linked).unwrap(),
+            linked,
+            "the linked case directory must not already be canonical"
+        );
+        return (dir, linked);
+    }
+    let dir = match disk {
         Disk::Build => tempfile::Builder::new()
             .prefix("launcher-matrix-")
             .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
@@ -404,7 +421,10 @@ fn matrix_case_dir(disk: Disk) -> tempfile::TempDir {
             );
             dir
         }
-    }
+        Disk::TmpfsViaLink => unreachable!(),
+    };
+    let root = dir.path().to_path_buf();
+    (dir, root)
 }
 
 /// Runs the launcher driver once, optionally under the shim. `env` is extra shim configuration.
@@ -548,9 +568,9 @@ fn run_kill_matrix(scenario: Scenario, disk: Disk, order: DirOrder, kills: Kills
         .unwrap_or(1usize);
     let mut seen_restore_marker_open = false;
     loop {
-        let case_dir = matrix_case_dir(disk);
-        let base = case_dir.path().join("probe-home");
-        let ev = case_dir.path().join("ev");
+        let (case_dir, root) = matrix_case_dir(disk);
+        let base = root.join("probe-home");
+        let ev = root.join("ev");
         setup_scenario(&base, &ev, scenario);
 
         let kill_log = case_dir.path().join("kill.log");
@@ -693,9 +713,13 @@ fn run_kill_matrix(scenario: Scenario, disk: Disk, order: DirOrder, kills: Kills
 
 #[cfg(target_os = "linux")]
 fn run_scenario_everywhere(scenario: Scenario, min_points: usize) {
-    for disk in [Disk::Build, Disk::Tmpfs] {
+    for disk in [Disk::Build, Disk::Tmpfs, Disk::TmpfsViaLink] {
         for order in [DirOrder::Native, DirOrder::Ascending, DirOrder::Descending] {
             for kills in [Kills::Single, Kills::Double] {
+                // The link changes the paths, not the directory order: one order covers it.
+                if matches!(disk, Disk::TmpfsViaLink) && order != DirOrder::Native {
+                    continue;
+                }
                 // Debugging aid: LAUNCHER_MATRIX_FILTER=Tmpfs/Native runs only the matching rows.
                 let label = format!("{scenario:?}/{disk:?}/{order:?}/{kills:?}");
                 if std::env::var("LAUNCHER_MATRIX_FILTER").is_ok_and(|f| !label.contains(&f)) {

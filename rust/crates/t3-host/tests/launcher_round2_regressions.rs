@@ -1317,6 +1317,96 @@ async fn preflight_runtime_and_backup_guards_kill_all_non_redundant_mutants() {
     );
 }
 
+/// The service home is reached through a symbolic link to a parent directory (a home that was
+/// renamed and linked back, macOS `/var` -> `/private/var`), while the database file itself is a
+/// regular file. The restored `-wal` and `-shm` are the database's own sidecars, not stale ones
+/// beside a database symlink, so the rollback must keep them.
+#[tokio::test]
+async fn restore_through_a_symlinked_parent_directory_keeps_the_restored_sidecars() {
+    let temp = tempfile::tempdir().unwrap();
+    let real_root = temp.path().join("real-root");
+    let linked_root = temp.path().join("linked-root");
+    fs::create_dir(&real_root).unwrap();
+    std::os::unix::fs::symlink(&real_root, &linked_root).unwrap();
+    let uid = current_euid();
+
+    let base = linked_root.join("home");
+    let userdata = base.join("userdata");
+    fs::create_dir_all(&userdata).unwrap();
+    fs::set_permissions(&userdata, fs::Permissions::from_mode(0o700)).unwrap();
+    let db = userdata.join("db.sqlite");
+    fs::write(&db, b"MAIN-OLD").unwrap();
+    fs::write(userdata.join("db.sqlite-wal"), b"WAL-OLD").unwrap();
+    fs::write(userdata.join("db.sqlite-shm"), b"SHM-OLD").unwrap();
+
+    prepare_and_start_trial(
+        &base,
+        &pending_state("dirlink-1", &db),
+        &NativeBackupCopy,
+        &NoopTrial,
+        t3_process::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    fs::write(&db, b"MAIN-MIGRATED").unwrap();
+    fs::write(userdata.join("db.sqlite-wal"), b"WAL-MIGRATED").unwrap();
+    fs::remove_file(userdata.join("db.sqlite-shm")).unwrap();
+
+    restore_database_backup(&base, "dirlink-1", &db, uid).unwrap();
+
+    let real_userdata = real_root.join("home/userdata");
+    for (name, want) in [
+        ("db.sqlite", "MAIN-OLD"),
+        ("db.sqlite-wal", "WAL-OLD"),
+        ("db.sqlite-shm", "SHM-OLD"),
+    ] {
+        assert_eq!(
+            fs::read_to_string(real_userdata.join(name))
+                .unwrap_or_else(|e| format!("ABSENT ({e})")),
+            want,
+            "rollback through a symlinked parent lost {name}"
+        );
+    }
+
+    // A database symlink under the same linked parent still has its stale sidecars removed,
+    // and the sidecars of the file it points to are restored.
+    let target = userdata.join("target.sqlite");
+    fs::write(&target, b"MAIN-OLD").unwrap();
+    fs::write(userdata.join("target.sqlite-wal"), b"WAL-OLD").unwrap();
+    let link = userdata.join("link.sqlite");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    prepare_and_start_trial(
+        &base,
+        &pending_state("dirlink-2", &link),
+        &NativeBackupCopy,
+        &NoopTrial,
+        t3_process::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    fs::write(&target, b"MAIN-MIGRATED").unwrap();
+    fs::write(userdata.join("target.sqlite-wal"), b"WAL-MIGRATED").unwrap();
+    fs::write(userdata.join("link.sqlite-wal"), b"STALE-LINK-WAL").unwrap();
+    fs::write(userdata.join("link.sqlite-shm"), b"STALE-LINK-SHM").unwrap();
+
+    restore_database_backup(&base, "dirlink-2", &link, uid).unwrap();
+
+    assert_eq!(fs::read_to_string(&target).unwrap(), "MAIN-OLD");
+    assert_eq!(
+        fs::read_to_string(userdata.join("target.sqlite-wal")).unwrap(),
+        "WAL-OLD"
+    );
+    assert!(!userdata.join("target.sqlite-shm").exists());
+    assert!(!userdata.join("link.sqlite-wal").exists());
+    assert!(!userdata.join("link.sqlite-shm").exists());
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
 #[tokio::test]
 async fn archive_entry_count_and_size_caps_are_enforced() {
     struct ArchiveHost(Vec<u8>);

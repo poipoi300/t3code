@@ -480,6 +480,15 @@ pub fn restore_database_backup_with_uids(
     sync_directory(&backup)?;
 
     let resolved_db = resolve_database_target_path(db_path)?;
+    // `db_path` with only its directories resolved. It differs from `resolved_db` exactly when
+    // the database file itself is a symbolic link; a symlinked parent directory (a home reached
+    // through a link) names the same files and must not be mistaken for one.
+    let link_parent = db_path
+        .parent()
+        .ok_or(Error::Invalid)
+        .and_then(resolve_canonical_or_missing_path)?;
+    let link_db = link_parent.join(db_path.file_name().ok_or(Error::Invalid)?);
+    let db_is_link = link_db != resolved_db;
     let target_parent = resolved_db.parent().ok_or(Error::Invalid)?;
     ensure_db_parent_directory(target_parent, expected_db_uid)?;
     clean_stale_restore_staging_for_db(&resolved_db, expected_db_uid);
@@ -599,21 +608,18 @@ pub fn restore_database_backup_with_uids(
             fs::remove_file(&dst).map_err(|_| Error::Io)?;
         }
     }
-    if resolved_db != db_path {
+    if db_is_link {
         for suffix in ["-wal", "-shm"] {
-            let link_sidecar = append_path_suffix(db_path, suffix);
+            let link_sidecar = append_path_suffix(&link_db, suffix);
             if link_sidecar.try_exists().unwrap_or(false) {
                 let _ = fs::remove_file(&link_sidecar);
             }
         }
     }
     sync_directory(target_parent)?;
-    if let Some(link_parent) = db_path.parent()
-        && resolved_db != db_path
-        && link_parent != target_parent
-    {
+    if db_is_link && link_parent != target_parent {
         // The removal of stale sidecar links happened in the symlink's own directory.
-        sync_directory(link_parent)?;
+        sync_directory(&link_parent)?;
     }
     Ok(())
 }
