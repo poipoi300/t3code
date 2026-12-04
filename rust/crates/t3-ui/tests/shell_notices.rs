@@ -38,6 +38,7 @@ use t3_ui::{
         tasks::{TaskOwner, watch},
     },
     state::nav::Route,
+    ui::toast::{ThreadToastData, ToastOptions, toast_manager},
 };
 
 const PROBE: &str = "server.probe";
@@ -252,6 +253,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     let fanout_client = client.clone();
     let fanout_server = primary.clone();
     let stored_result = signal(String::new());
+    let storage_writes = signal(0_u64);
     let set_dismissed = platform.clone();
     let snapshot = {
         let platform = platform.clone();
@@ -271,6 +273,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                 };
                 let opened = platform.fake.opened_urls();
                 let opened = if opened.is_empty() { "none".to_owned() } else { opened.join(", ") };
+                storage_writes.set(platform.fake.storage_write_count());
                 stored_result.set(format!(
                     "Count {}, dismissed {}, primary checks {}, secondary checks {}, stars {}, opened {}",
                     decode(sent), decode(dismissed), primary.calls(STARRED).len(),
@@ -299,6 +302,9 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         ))
         .child(text(move || format!("Accepted sends {}", complete.get())))
         .child(text(move || stored_result.get()))
+        .child(text(move || {
+            format!("Storage writes: {}", storage_writes.get())
+        }))
         .child(when(
             move || short_done.get(),
             || text("Short RPC settled".to_owned()),
@@ -328,6 +334,24 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                     )
                 }))
                 .child(control("Inspect storage", snapshot))
+                .child(control("Raise other notice", || {
+                    toast_manager().add(ToastOptions {
+                        title: "Other notice".into(),
+                        timeout: None,
+                        data: ThreadToastData {
+                            expandable_content: Some(Rc::new(|| {
+                                nsh_base::input()
+                                    .test_id("other-notice-input")
+                                    .label(SharedString::from("Other notice details"))
+                                    .w(px(140.0))
+                                    .h(px(28.0))
+                                    .into_element()
+                            })),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    });
+                }))
                 .child(control("Dismiss from another window", move || {
                     let platform = set_dismissed.clone();
                     owner.spawn(async move {
@@ -582,12 +606,26 @@ fn swiping_the_star_prompt_persists_dismissal() {
 }
 
 #[test]
-fn escape_inside_the_star_prompt_persists_dismissal() {
+fn escape_inside_the_star_prompt_persists_dismissal_once() {
     let mut app = start(Forge::StarSucceeds);
     prompt_view(&mut app);
+    press(&mut app, "Inspect storage");
+    let writes_before = storage_write_count(&app);
     app.press_key("Shift+Tab").expect("focus the toast");
     app.press_key("Escape").expect("dismiss the focused toast");
+    app.press_key("Escape").expect("repeat during dismissal");
     assert_dismissed(&mut app);
+    assert_eq!(storage_write_count(&app), writes_before + 1);
+}
+
+fn storage_write_count(app: &Headless) -> u64 {
+    app.screen()
+        .texts()
+        .into_iter()
+        .find_map(|text| text.strip_prefix("Storage writes: "))
+        .expect("storage write count")
+        .parse()
+        .expect("numeric count")
 }
 
 fn text_node(app: &Headless, label: &str) -> LayoutNode {
@@ -831,4 +869,38 @@ fn one_warning_tracks_slow_transport_acknowledgements_across_environments() {
         .expect("next slow group shows a fresh toast");
     press(&mut app, "Finish short RPC");
     gone(&mut app, SLOW);
+}
+
+#[test]
+fn escape_in_an_older_notice_leaves_the_star_prompt_undismissed() {
+    let mut app = start(Forge::StarSucceeds);
+    press(&mut app, "Raise other notice");
+    app.wait_for("Other notice").expect("older notice shown");
+    prompt_view(&mut app);
+    app.press("role:button[Show details]")
+        .expect("expand the older notice");
+    app.type_text("id:other-notice-input", "x")
+        .expect("focus inside the older notice");
+    app.press_key("Escape")
+        .expect("Escape inside the older notice");
+    app.fast_forward(Duration::from_millis(600))
+        .expect("exit transition");
+    let prompt_shown = app.screen().shows(PROMPT);
+    let other_shown = app.screen().shows("Other notice");
+    press(&mut app, "Inspect storage");
+    app.settle();
+    let storage = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|text| text.starts_with("Count "))
+        .map(|text| text.to_string());
+    assert!(
+        prompt_shown
+            && !other_shown
+            && storage
+                .as_deref()
+                .is_some_and(|s| s.contains("dismissed unset")),
+        "star prompt shown={prompt_shown}, other notice shown={other_shown}, storage={storage:?}"
+    );
 }

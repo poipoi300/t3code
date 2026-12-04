@@ -428,6 +428,10 @@ fn escape_reaches_the_page_input_and_only_closes_a_toast_with_focus_inside() {
     app.press("role:button[Raise visible-time toast]")
         .expect("raise toast");
     app.wait_for("Timed notification").expect("toast mounted");
+    app.press_key("Escape").expect("Escape outside the toast");
+    app.fast_forward(Duration::from_millis(600))
+        .expect("allow a dismissal to finish");
+    assert!(app.screen().shows("Timed notification"));
     app.type_text("id:outside-focus", "page")
         .expect("focus page input");
     app.press_key("Escape").expect("input owns Escape");
@@ -467,13 +471,18 @@ fn background_time_does_not_consume_a_visible_notification_timeout() {
 }
 
 #[test]
-fn anchored_copy_feedback_is_tooltip_shaped_and_expires() {
+fn anchored_copy_feedback_stays_after_escape_and_expires() {
     let mut app = start(PHONE);
     clear(&mut app);
     app.press("role:button[Copy anchor]")
         .expect("copy success helper");
     app.wait_for("Copied!").expect("anchored feedback");
-    assert!(!app.screen().shows("Dismiss notification"));
+    assert_eq!(
+        app.screen().matches("role:button[Dismiss notification]"),
+        Ok(false)
+    );
+    app.press_key("Escape").expect("Escape at the copy anchor");
+    assert!(app.screen().shows("Copied!"));
     app.press("role:button[Return to thread]")
         .expect("outside feedback");
     app.run_for(Duration::from_secs(2))
@@ -528,4 +537,35 @@ fn content_slots_are_shown_verbatim_and_key_slots_translated() {
     // Content title, content description and content action label; only the key translates.
     assert_eq!(count("Settings"), 3, "{texts:?}");
     assert_eq!(count("Paramètres"), 1, "{texts:?}");
+}
+
+#[test]
+fn escape_closes_the_focused_older_toast_without_dismissing_the_newer_toast() {
+    let mut app = start(DESKTOP);
+    clear(&mut app);
+    app.press("role:button[Raise visible-time toast]")
+        .expect("raise the older toast");
+    app.wait_for("Timed notification")
+        .expect("older toast mounted");
+    app.press("role:button[Raise action toast]")
+        .expect("raise a newer toast with on_close");
+    app.wait_for("Thread archived")
+        .expect("newer toast mounted");
+    app.press("role:button[Show details]")
+        .expect("expand the older toast's details");
+    app.type_text("id:toast-focus-input", "toast")
+        .expect("focus inside the older toast");
+    app.press_key("Escape")
+        .expect("Escape inside the older toast");
+    let closed_focused = app
+        .wait_for_gone("Timed notification", Duration::from_secs(1))
+        .is_ok();
+    let screen = app.screen();
+    assert!(
+        closed_focused && screen.shows("Thread archived") && screen.shows("Actions: 0"),
+        "Escape closed the wrong toast: focused toast closed={closed_focused}, newer toast shown={}, \
+         newer on_close ran={}",
+        screen.shows("Thread archived"),
+        !screen.shows("Actions: 0"),
+    );
 }

@@ -672,7 +672,6 @@ pub fn toasts(
     let focus = element_ref();
     focus.on_focus_in(move || focused.set(true));
     focus.on_focus_out(move || focused.set(false));
-    let cancel = manager.clone();
     // A portal covers the root; its empty space must pass input through to the app.
     overlay()
         .absolute()
@@ -746,6 +745,27 @@ pub fn toasts(
                     move |item, index| {
                         let manager = manager.clone();
                         let id = item.get_untracked().id;
+                        let focus = element_ref();
+                        let focused = signal(false);
+                        focus.on_focus_in(move || focused.set(true));
+                        focus.on_focus_out(move || focused.set(false));
+                        let dismiss = manager.clone();
+                        effect(move || {
+                            if !focused.get() || item.with(|entry| entry.ending || entry.limited) {
+                                return;
+                            }
+                            let dismiss = dismiss.clone();
+                            // The focus binding also receives Escape while a toast input is editing.
+                            on_key_with(
+                                "escape",
+                                KeyOptions {
+                                    when: nsh_core::keymap::When::Always,
+                                    for_focus: true,
+                                    ..Default::default()
+                                },
+                                move |_| dismiss.dismiss(id),
+                            );
+                        });
                         cleanup(move || {
                             if let Some(mut values) = heights.try_get() {
                                 values.remove(&id);
@@ -770,6 +790,7 @@ pub fn toasts(
                         };
                         // NSH's Toast owns swipe transforms; this wrapper composes the TSX stack transform with them.
                         view()
+                            .element_ref(&focus)
                             .app_class(tw(if is_top(position) {
                                 "absolute top-0 left-0 right-0 origin-top"
                             } else {
@@ -825,30 +846,6 @@ pub fn toasts(
                                     }),
                                 },
                             ))
-                    },
-                ))
-                .child(when(
-                    move || {
-                        focused.get()
-                            && visible.with(|entries| {
-                                entries.iter().any(|entry| !entry.ending && !entry.limited)
-                            })
-                    },
-                    move || {
-                        let cancel = cancel.clone();
-                        overlay()
-                            .size_0()
-                            .pointer_events(nsh_core::PointerEvents::None)
-                            .focusable(false)
-                            .on_cancel(move || {
-                                if let Some(entry) = visible
-                                    .get_untracked()
-                                    .iter()
-                                    .find(|entry| !entry.ending && !entry.limited)
-                                {
-                                    cancel.dismiss(entry.id);
-                                }
-                            })
                     },
                 )),
         )
