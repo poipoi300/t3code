@@ -5,7 +5,9 @@ use std::{rc::Rc, time::Duration};
 use futures::{FutureExt, future::LocalBoxFuture};
 use nsh_core::prelude::*;
 use t3_client::{
+    composition::ClientRuntime,
     navigation::pull_request_links::{parse_pull_request_reference, pull_request_link_project},
+    platform::Platform,
     types::ThreadKey,
     workspace::{
         ProjectKey,
@@ -25,7 +27,7 @@ use t3_contracts::{
 
 use crate::{
     i18n::{Text, Value, t, tr},
-    runtime::{backend::HostClient, rt, tasks::TaskOwner},
+    runtime::{rt, tasks::TaskOwner},
     state::nav::{Route, navigator},
     theme::tw,
     ui::{
@@ -53,8 +55,8 @@ struct DialogCheckout {
     provider: String,
 }
 
-pub(in crate::screens::panel) fn checkout_dialog_for(
-    client: HostClient,
+pub(super) fn checkout_dialog_for<P: Platform + Clone + 'static>(
+    client: ClientRuntime<P>,
     key: ThreadKey,
     project: ProjectKey,
     cwd: String,
@@ -368,6 +370,8 @@ mod thread_panel_parity {
     #[derive(Clone, PartialEq, Props)]
     struct FixtureProps {
         success: bool,
+        hold_lookup: bool,
+        deny_worktree: bool,
     }
 
     #[component]
@@ -406,8 +410,14 @@ mod thread_panel_parity {
                 signal(true),
                 "#17".into(),
                 DialogCheckout {
-                    lookup: Rc::new(|_| {
-                        async { Ok(super::super::thread_panel_parity::detail(2)) }.boxed_local()
+                    lookup: Rc::new(move |_| {
+                        async move {
+                            if props.hold_lookup {
+                                std::future::pending::<()>().await;
+                            }
+                            Ok(super::super::thread_panel_parity::detail(2))
+                        }
+                        .boxed_local()
                     }),
                     submit: Rc::new(move |reference, mode| {
                         assert_eq!(reference, "17");
@@ -417,7 +427,7 @@ mod thread_panel_parity {
                         settle.with(|pending| *pending = Some(send));
                         async { wait.await.expect("settled request") }.boxed_local()
                     }),
-                    can_write: Rc::new(|_| true),
+                    can_write: Rc::new(move |mode| !props.deny_worktree || mode == Mode::Local),
                     on_prepared: Rc::new(|_| {}),
                     term: "pull request",
                     short: "PR",
@@ -430,7 +440,14 @@ mod thread_panel_parity {
     }
 
     fn mount(success: bool) -> Headless {
-        let mut app = Headless::start(EngineConfig {
+        let mut app = mount_with(success, false, false);
+        app.wait_for("text:Fix formatting")
+            .expect("reference resolved");
+        app
+    }
+
+    fn mount_with(success: bool, hold_lookup: bool, deny_worktree: bool) -> Headless {
+        Headless::start(EngineConfig {
             viewport: size(px(800.0), px(600.0)),
             environment: Environment {
                 os: Os::Linux,
@@ -438,12 +455,13 @@ mod thread_panel_parity {
                 ..Default::default()
             },
             ui_sets: crate::registries(),
-            ..EngineConfig::new(Root::new::<Fixture>(move || FixtureProps { success }))
+            ..EngineConfig::new(Root::new::<Fixture>(move || FixtureProps {
+                success,
+                hold_lookup,
+                deny_worktree,
+            }))
         })
-        .expect("mount checkout dialog");
-        app.wait_for("text:Fix formatting")
-            .expect("reference resolved");
-        app
+        .expect("mount checkout dialog")
     }
 
     #[component]
@@ -511,5 +529,49 @@ mod thread_panel_parity {
         app.wait_for("text:Connection lost. The change may not have applied.")
             .expect("unknown outcome");
         assert!(app.screen().shows("Attempts: 1 Some(Local)"));
+    }
+
+    #[test]
+    fn unresolved_reference_keeps_local_disabled_and_refuses_return() {
+        let mut app = mount_with(true, true, false);
+        app.wait_for("text:Resolving pull request...")
+            .expect("lookup is pending");
+        assert!(!app.screen().enabled("role:button[Local]").unwrap());
+        app.submit("id:checkout-pull-request-reference")
+            .expect("press Return");
+        assert!(app.screen().shows("Attempts: 0 None"));
+    }
+
+    #[test]
+    fn write_permission_is_checked_for_return_and_worktree_button() {
+        let mut app = mount_with(true, false, true);
+        app.wait_for("text:Fix formatting")
+            .expect("lookup resolved");
+        assert!(app.screen().enabled("role:button[Local]").unwrap());
+        assert!(!app.screen().enabled("role:button[Worktree]").unwrap());
+        app.submit("id:checkout-pull-request-reference")
+            .expect("press Return despite disabled button");
+        assert!(app.screen().shows("Attempts: 0 None"));
+    }
+
+    #[test]
+    fn dialog_rejects_backdrop_dismissal_while_checkout_is_pending() {
+        let mut app = mount(false);
+        let dialog = "role:dialog[Checkout pull request]";
+        let backdrop = "id:dialog-backdrop";
+        let outside = point(px(8.0), px(8.0));
+        app.press("role:button[Local]")
+            .expect("start local checkout");
+        app.wait_for("text:Preparing local...").expect("in flight");
+        app.press_at(backdrop, outside).expect("attempt to dismiss");
+        app.press_key("f8").expect("settle checkout");
+        app.wait_for("text:Connection lost. The change may not have applied.")
+            .expect("delivery status stays visible");
+        assert!(app.screen().enabled("role:button[Local]").unwrap());
+
+        app.press_at(backdrop, outside)
+            .expect("dismiss after checkout settles");
+        app.wait_for_gone(dialog, nsh_testing::WAIT)
+            .expect("the same dismissal works when the reply is no longer pending");
     }
 }

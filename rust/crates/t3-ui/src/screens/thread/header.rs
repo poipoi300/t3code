@@ -1010,7 +1010,11 @@ mod thread_panel_parity {
         provide_context(PanelHost::new(Default::default(), |_| {}));
         provide_context(HeaderLayout {
             details_inline: true.into(),
-            terminal: None,
+            terminal: Some(TerminalControl {
+                open: false.into(),
+                available: true.into(),
+                on_toggle: Rc::new(|| {}),
+            }),
         });
         let key = ThreadKey {
             environment: EnvironmentId("local".into()),
@@ -1065,7 +1069,7 @@ mod thread_panel_parity {
     }
 
     #[test]
-    fn details_toggle_tooltip_lists_the_effective_shortcut() {
+    fn panel_toggle_tooltips_list_the_effective_shortcuts() {
         let mut app = Headless::start(EngineConfig {
             viewport: size(px(600.0), px(360.0)),
             environment: nsh_core::platform::Environment {
@@ -1077,11 +1081,19 @@ mod thread_panel_parity {
             ..EngineConfig::new(Root::new::<HeaderControls>(|| ()))
         })
         .expect("mount panel controls");
-        app.wait_for("role:button[Toggle thread details panel]")
-            .expect("load header");
-        app.hover("role:button[Toggle thread details panel]")
-            .expect("hover details");
-        app.wait_for("text:Toggle thread details (Ctrl+Shift+B)")
-            .expect("details shortcut in tooltip");
+        for (button, tooltip) in [
+            (
+                "Toggle thread details panel",
+                "Toggle thread details (Ctrl+Shift+B)",
+            ),
+            ("Toggle terminal drawer", "Toggle terminal drawer (Ctrl+J)"),
+            ("Toggle right panel", "Toggle right panel (Ctrl+Alt+B)"),
+        ] {
+            let selector = format!("role:button[{button}]");
+            app.wait_for(&selector).expect("load control");
+            app.hover(&selector).expect("hover control");
+            app.wait_for(&format!("text:{tooltip}"))
+                .expect("shortcut in tooltip");
+        }
     }
 }

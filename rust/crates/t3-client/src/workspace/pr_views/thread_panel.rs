@@ -100,18 +100,40 @@ pub fn thread_rows(thread: &OrchestrationV2ThreadShell) -> Vec<PanelPullRequest>
                 .iter()
                 .filter(|link| link.source != ThreadPullRequestLinkSource::StackDismissed),
         );
-        // Open changes come before unobserved and completed changes. Prefer the last linked
-        // one when their states agree, retaining the wire order for identical dates.
-        links.sort_by(|left, right| {
-            let rank = |state: Option<&ThreadPullRequestSnapshot>| match state.map(|s| &s.state) {
-                Some(PullRequestState::Open) => 0,
-                None => 1,
-                _ => 2,
+        let current = links.iter().enumerate().min_by_key(|(_, link)| {
+            let open = link
+                .snapshot
+                .as_ref()
+                .is_none_or(|snapshot| snapshot.state == PullRequestState::Open);
+            let date = if open {
+                &link.linked_at
+            } else {
+                link.snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.updated_at.as_ref())
+                    .unwrap_or(&link.linked_at)
             };
-            rank(left.snapshot.as_ref())
-                .cmp(&rank(right.snapshot.as_ref()))
-                .then_with(|| right.linked_at.0.cmp(&left.linked_at.0))
+            (
+                !open,
+                std::cmp::Reverse(crate::time::epoch_ms(&date.0).unwrap_or(0)),
+            )
         });
+        if let Some((index, _)) = current {
+            let first = links.remove(index);
+            // Expanded rows keep their existing order until stack-chain ordering is ported.
+            links.sort_by(|left, right| {
+                let rank = |state: Option<&ThreadPullRequestSnapshot>| match state.map(|s| &s.state)
+                {
+                    Some(PullRequestState::Open) => 0,
+                    None => 1,
+                    _ => 2,
+                };
+                rank(left.snapshot.as_ref())
+                    .cmp(&rank(right.snapshot.as_ref()))
+                    .then_with(|| right.linked_at.0.cmp(&left.linked_at.0))
+            });
+            links.insert(0, first);
+        }
     }
     if !links.is_empty() {
         return links
@@ -251,8 +273,12 @@ pub enum ThreadPrWriteError {
 impl From<RpcCallError> for ThreadPrWriteError {
     fn from(error: RpcCallError) -> Self {
         match error {
-            RpcCallError::NotSent(_) | RpcCallError::Interrupted => Self::SessionChanged,
-            RpcCallError::Unknown | RpcCallError::InvalidResponse => Self::DeliveryUnknown,
+            RpcCallError::NotSent(_) => Self::SessionChanged,
+            RpcCallError::Unknown
+            | RpcCallError::Defect
+            | RpcCallError::Interrupted
+            | RpcCallError::InvalidResponse
+            | RpcCallError::Overflow => Self::DeliveryUnknown,
             error => Self::Failed(error.into_client_error()),
         }
     }
@@ -355,8 +381,11 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                 return Err(ThreadPrWriteError::SessionChanged);
             }
             let draft_id = threads.open_project(request.project.clone(), None, None).await?;
+            if !selection_current() {
+                return Err(ThreadPrWriteError::SessionChanged);
+            }
             let key = threads.draft_key(&draft_id).ok_or(ThreadPrWriteError::SessionChanged)?;
-            if !selection_current() || key.environment != request.project.environment {
+            if key.environment != request.project.environment {
                 return Err(ThreadPrWriteError::SessionChanged);
             }
             let thread_id = (request.mode == GitPreparePullRequestThreadMode::Worktree)
@@ -398,6 +427,158 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
 mod thread_panel_parity {
     use super::*;
 
+    fn thread_with(links: Value) -> OrchestrationV2ThreadShell {
+        let mut row =
+            crate::testing::environment::shell(&[("alpha", "Alpha")])["threads"][0].clone();
+        row["pullRequests"] = links;
+        serde_json::from_value(row).expect("thread shell")
+    }
+
+    fn link(number: u64, linked_at: &str, snapshot: Value) -> Value {
+        json!({"host":"github.com","repository":"org/widget","number":number,
+            "url":format!("https://github.com/org/widget/pull/{number}"),
+            "source":"manual","linkedAt":linked_at,"snapshot":snapshot,"stack":null})
+    }
+
+    fn snap(state: &str, updated_at: &str) -> Value {
+        json!({"state":state,"title":"T","headBranch":"h","baseBranch":"main","isDraft":false,
+            "updatedAt":updated_at,"syncedAt":updated_at})
+    }
+
+    /// TS isOpen(): `snapshot === null || state === "open"`; two open links -> newest linkedAt.
+    #[test]
+    fn probe_current_row_treats_unobserved_as_open_like_ts() {
+        let thread = thread_with(json!([
+            link(
+                1,
+                "2026-01-01T00:00:00.000Z",
+                snap("open", "2026-01-01T00:00:00.000Z")
+            ),
+            link(2, "2026-02-01T00:00:00.000Z", Value::Null),
+        ]));
+        let rows = thread_rows(&thread);
+        assert_eq!(rows[0].reference.number, 2, "TS current link is #2");
+    }
+
+    /// TS with no open links: latest by snapshot.updatedAt ?? linkedAt.
+    #[test]
+    fn probe_current_row_without_open_links_uses_latest_update_like_ts() {
+        let thread = thread_with(json!([
+            link(
+                1,
+                "2026-01-01T00:00:00.000Z",
+                snap("merged", "2026-03-01T00:00:00.000Z")
+            ),
+            link(
+                2,
+                "2026-02-01T00:00:00.000Z",
+                snap("closed", "2026-02-01T00:00:00.000Z")
+            ),
+        ]));
+        let rows = thread_rows(&thread);
+        assert_eq!(
+            rows[0].reference.number, 1,
+            "TS current link is #1 (updated 2026-03-01)"
+        );
+    }
+
+    #[test]
+    fn choosing_the_current_row_keeps_the_existing_order_of_other_rows() {
+        let thread = thread_with(json!([
+            link(
+                1,
+                "2026-01-01T00:00:00.000Z",
+                snap("merged", "2026-03-01T00:00:00.000Z")
+            ),
+            link(
+                3,
+                "2026-01-15T00:00:00.000Z",
+                snap("closed", "2026-02-15T00:00:00.000Z")
+            ),
+            link(
+                2,
+                "2026-02-01T00:00:00.000Z",
+                snap("closed", "2026-02-01T00:00:00.000Z")
+            ),
+        ]));
+        let rows = thread_rows(&thread);
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.reference.number)
+                .collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn dismissed_stack_layers_do_not_appear() {
+        let mut dismissed = link(2, "2026-02-01T00:00:00.000Z", Value::Null);
+        dismissed["source"] = json!("stack-dismissed");
+        let rows = thread_rows(&thread_with(json!([
+            link(1, "2026-01-01T00:00:00.000Z", Value::Null),
+            dismissed
+        ])));
+        assert_eq!(
+            rows.iter().map(|r| r.reference.number).collect::<Vec<_>>(),
+            [1]
+        );
+    }
+
+    fn detail_with_state(state: PullRequestState) -> PullRequestDetail {
+        let mut detail: PullRequestDetail = serde_json::from_str(
+            include_str!("../../../../../fixtures/samples/PullRequestDetail.jsonl")
+                .lines()
+                .next()
+                .expect("sample"),
+        )
+        .expect("PR detail");
+        detail.state = state;
+        detail.observed_at = Some(Some(t3_contracts::wire::JsNumber::from_f64(20.0).unwrap()));
+        detail
+    }
+
+    fn checks_at(timestamp: f64) -> PullRequestChecks {
+        serde_json::from_value(json!({
+            "observedAt": timestamp, "state":"open",
+            "checks":[{"name":"CI","status":"success","url":null,"description":null}]
+        }))
+        .expect("checks")
+    }
+
+    #[test]
+    fn stale_checks_cannot_replace_detail_checks_or_state() {
+        let mut detail = detail_with_state(PullRequestState::Closed);
+        let expected = detail.clone();
+        apply_check_result(&mut detail, checks_at(19.0));
+        assert_eq!(detail, expected);
+    }
+
+    #[test]
+    fn newer_checks_update_the_rollup_without_reopening_a_merged_pr() {
+        let mut detail = detail_with_state(PullRequestState::Merged);
+        let checks = checks_at(21.0);
+        let expected = checks.checks.clone();
+        apply_check_result(&mut detail, checks);
+        assert_eq!(detail.state, PullRequestState::Merged);
+        assert_eq!(detail.checks, expected);
+    }
+
+    #[test]
+    fn sent_rpc_failures_have_uncertain_delivery() {
+        for error in [
+            RpcCallError::Interrupted,
+            RpcCallError::Defect,
+            RpcCallError::InvalidResponse,
+            RpcCallError::Overflow,
+            RpcCallError::Unknown,
+        ] {
+            assert_eq!(
+                ThreadPrWriteError::from(error).to_string(),
+                "Connection lost. The change may not have applied."
+            );
+        }
+    }
+
     #[test]
     fn proactive_open_respects_preferences_placement_and_user_choice() {
         assert!(should_open_proactively(true, true, false, false, 4, 4));
@@ -433,6 +614,7 @@ mod checkout_tests {
     use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
 
     const PREPARE: &str = "git.preparePullRequestThread";
+    const ACTION: &str = "pullRequests.runAction";
 
     fn input(mode: GitPreparePullRequestThreadMode) -> GitPreparePullRequestThreadInput {
         let thread_id = (mode == GitPreparePullRequestThreadMode::Worktree)
@@ -452,17 +634,32 @@ mod checkout_tests {
         ClientRuntime<EnvironmentPlatform>,
         SessionEndpoint,
     ) {
+        setup_with_permissions(
+            pool,
+            &[
+                "orchestration:read",
+                "source-control:write",
+                "orchestration:operate",
+            ],
+        )
+    }
+
+    fn setup_with_permissions(
+        pool: &mut LocalPool,
+        permissions: &[&str],
+    ) -> (
+        FakeEnvironment,
+        ClientRuntime<EnvironmentPlatform>,
+        SessionEndpoint,
+    ) {
         let spawner = pool.spawner();
         let spawn: Spawner = Rc::new(move |task| spawner.spawn_local(task).expect("spawn"));
         let fake = FakeEnvironment::at_origin("peer", "http://127.0.0.1:8777", spawn.clone());
-        fake.set_permissions(&[
-            "orchestration:read",
-            "source-control:write",
-            "orchestration:operate",
-        ]);
+        fake.set_permissions(permissions);
         fake.set_shell(shell(&[("alpha", "Alpha")]));
         fake.edit_config(|config| config["settings"]["defaultThreadEnvMode"] = json!("local"));
         fake.register(PREPARE, CallKind::Unary);
+        fake.register(ACTION, CallKind::Unary);
         let client = ClientRuntime::new(
             fake.platform(),
             ClientStore::default(),
@@ -476,6 +673,149 @@ mod checkout_tests {
             .and_then(|client| client.session())
             .expect("session");
         (fake, client, endpoint)
+    }
+
+    #[test]
+    fn handler_defect_after_send_warns_once_for_checkout_ready_and_merge() {
+        for action in [
+            None,
+            Some(PullRequestAction::Ready),
+            Some(PullRequestAction::Merge),
+        ] {
+            let mut pool = LocalPool::new();
+            let (fake, client, endpoint) = setup(&mut pool);
+            let environment = endpoint.environment();
+            let tag = if action.is_some() { ACTION } else { PREPARE };
+            let deferred = fake.defer_reply(tag);
+            let (send, receive) = futures::channel::oneshot::channel();
+            pool.spawner()
+                .spawn_local(async move {
+                    let result = if let Some(action) = action {
+                        let reference = request_reference(
+                            crate::types::ProjectId("project".into()),
+                            "github.com".into(),
+                            "org/widget".into(),
+                            17,
+                        );
+                        let method = (action == PullRequestAction::Merge)
+                            .then_some(PullRequestMergeMethod::Merge);
+                        client
+                            .thread_pr_action(&environment, reference, action, method)
+                            .await
+                            .map(|_| ())
+                    } else {
+                        prepare_on_session(
+                            &endpoint,
+                            input(GitPreparePullRequestThreadMode::Worktree),
+                        )
+                        .await
+                        .map(|_| ())
+                    };
+                    let _ = send.send(result);
+                })
+                .expect("submit");
+            pool.run_until_stalled();
+            assert_eq!(fake.calls(tag).len(), 1, "request reached the handler");
+            drop(deferred);
+            let error = pool
+                .run_until(receive)
+                .unwrap()
+                .expect_err("handler stopped");
+            assert_eq!(
+                error.to_string(),
+                "Connection lost. The change may not have applied."
+            );
+            pool.run_until_stalled();
+            assert_eq!(fake.calls(tag).len(), 1, "must not replay the write");
+        }
+    }
+
+    #[test]
+    fn worktree_writes_also_require_orchestration_operate() {
+        let mut pool = LocalPool::new();
+        let (_, client, endpoint) =
+            setup_with_permissions(&mut pool, &["orchestration:read", "source-control:write"]);
+        let environment = endpoint.environment();
+        assert!(client.thread_pr_can_write(&environment, false));
+        assert!(!client.thread_pr_can_write(&environment, true));
+    }
+
+    #[test]
+    fn confirmed_checkout_cannot_edit_a_promoted_or_retargeted_draft() {
+        for (field, value) in [
+            (
+                "promotedTo",
+                json!({"environmentId":"peer","threadId":"server"}),
+            ),
+            ("environmentId", json!("other")),
+        ] {
+            let mut pool = LocalPool::new();
+            let (fake, client, _) = setup(&mut pool);
+            let deferred = fake.defer_reply(PREPARE);
+            let (send, receive) = futures::channel::oneshot::channel();
+            let write = client.checkout_pull_request_draft(
+                request(GitPreparePullRequestThreadMode::Worktree),
+                || true,
+            );
+            pool.spawner()
+                .spawn_local(async move {
+                    let _ = send.send(write.await);
+                })
+                .unwrap();
+            pool.run_until_stalled();
+            assert_eq!(fake.calls(PREPARE).len(), 1);
+            let drafts = client.composer_drafts();
+            let id = drafts.document().borrow()["draftThreadsByThreadKey"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .next()
+                .unwrap()
+                .to_owned();
+            drafts
+                .update(|doc| {
+                    doc["draftThreadsByThreadKey"][&id][field] = value;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(deferred.send(Ok(checkout_result(true))).is_ok());
+            assert!(matches!(
+                pool.run_until(receive).unwrap(),
+                Err(ThreadPrWriteError::CheckoutWithoutDraft)
+            ));
+            assert!(drafts.view_key(&id).prompt.is_empty());
+            assert_eq!(fake.calls(PREPARE).len(), 1);
+        }
+    }
+
+    #[test]
+    fn checkout_rejects_a_draft_retargeted_during_selection_validation() {
+        let mut pool = LocalPool::new();
+        let (fake, client, _) = setup(&mut pool);
+        checkout_reply(&fake, true);
+        let drafts = client.composer_drafts();
+        let second_check = std::cell::Cell::new(false);
+        let write = client.checkout_pull_request_draft(
+            request(GitPreparePullRequestThreadMode::Worktree),
+            move || {
+                if second_check.replace(true) {
+                    drafts
+                        .update(|doc| {
+                            let sessions = doc["draftThreadsByThreadKey"]
+                                .as_object_mut()
+                                .expect("reserved draft");
+                            sessions.values_mut().next().expect("draft")["environmentId"] =
+                                json!("other");
+                            Ok(())
+                        })
+                        .expect("retarget reserved draft");
+                }
+                true
+            },
+        );
+        let result = pool.run_until(write);
+        assert!(fake.calls(PREPARE).is_empty());
+        assert!(matches!(result, Err(ThreadPrWriteError::SessionChanged)));
     }
 
     #[test]
@@ -587,18 +927,19 @@ mod checkout_tests {
         assert_eq!(drafts.view_key("answer").prompt.as_ref(), "Keep my answer");
     }
 
+    fn checkout_result(worktree: bool) -> Value {
+        json!({
+            "pullRequest": {
+                "number":17, "title":"PR", "url":"https://github.com/org/widget/pull/17",
+                "baseBranch":"main", "headBranch":"feature", "state":"open"
+            },
+            "branch":"feature",
+            "worktreePath":worktree.then_some("/workspace/worktree"),
+        })
+    }
+
     fn checkout_reply(fake: &FakeEnvironment, worktree: bool) {
-        fake.reply(
-            PREPARE,
-            Ok(json!({
-                "pullRequest": {
-                    "number":17, "title":"PR", "url":"https://github.com/org/widget/pull/17",
-                    "baseBranch":"main", "headBranch":"feature", "state":"open"
-                },
-                "branch":"feature",
-                "worktreePath":worktree.then_some("/workspace/worktree"),
-            })),
-        );
+        fake.reply(PREPARE, Ok(checkout_result(worktree)));
     }
 
     #[test]

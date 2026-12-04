@@ -3,7 +3,6 @@
 use std::rc::Rc;
 
 use super::details::pull_requests;
-use crate::runtime::Rt;
 use futures::{StreamExt, future::LocalBoxFuture, stream::LocalBoxStream};
 use nsh_core::prelude::*;
 use t3_client::workspace::branch::branch_trigger_label;
@@ -153,18 +152,16 @@ pub fn branch_toolbar_branch_selector(backend: Rc<dyn BranchSelectorBackend>) ->
             state.set(next);
         }
     });
-    let client = use_context::<Rt>()
-        .and_then(|rt| rt.backend().client())
-        .map(stored);
+    let pr_mount = pull_requests::PullRequestMount::here().map(stored);
     let key = computed(move || state.with(|state| state.key.clone()));
     let in_thread = computed(move || !state.with(|state| shows_branch(state)));
     view()
         .app_class(tw("flex w-full flex-col"))
         .child(when(
             move || state.with(|s| shows_branch(s)),
-            move || branch_picker(backend, state, client),
+            move || branch_picker(backend, state, pr_mount),
         ))
-        .child(client.map(|_| {
+        .child(pr_mount.map(|_| {
             dynamic(move || {
                 let key = key.get()?;
                 let in_thread = in_thread.get();
@@ -205,7 +202,7 @@ fn show_branch_error(error: ClientError, failure_title: &'static str) {
 fn branch_picker(
     backend: Stored<Rc<dyn BranchSelectorBackend>>,
     state: Signal<Rc<BranchSelectorState>>,
-    client: Option<Stored<crate::runtime::backend::HostClient>>,
+    pr_mount: Option<Stored<pull_requests::PullRequestMount>>,
 ) -> impl IntoElement {
     let checkout = signal(None::<(String, u64)>);
     let checkout_open = signal(false);
@@ -221,7 +218,7 @@ fn branch_picker(
     let items = computed(move || {
         state.with(|state| {
             let mut items = picker_items(state);
-            if client.is_some()
+            if pr_mount.is_some()
                 && state.can_change
                 && let Some(reference) = query.with(|query| parse_pull_request_reference(query))
             {
@@ -345,7 +342,7 @@ fn branch_picker(
         }));
     view().child(picker).child(dynamic(move || {
         let (reference, _) = checkout.get()?;
-        let client = client?.get();
+        let pr_mount = pr_mount?.get();
         let (key, project, cwd) = state.with_untracked(|state| {
             Some((
                 state.key.clone()?,
@@ -354,7 +351,7 @@ fn branch_picker(
             ))
         })?;
         Some(untracked(|| {
-            pull_requests::checkout_dialog_for(client, key, project, cwd, reference, checkout_open)
+            (pr_mount.checkout)(key, project, cwd, reference, checkout_open)
         }))
     }))
 }
