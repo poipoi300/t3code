@@ -2427,3 +2427,62 @@ fn child_unwatch_batch_ignores_new_runs_but_checks_the_selection_before_each_wri
         }
     }
 }
+
+#[test]
+fn lane_38_card_metadata_comes_from_the_selected_agent_record_and_session() {
+    let mut fixture = Fixture::new();
+    put_agent(&fixture, |agent| {
+        agent["model"] = json!("older-model");
+    });
+    fixture.client.store().update_thread(
+        &fixture.parent.key,
+        fixture.parent.binding.generation(),
+        |state| {
+            let agents = &mut Rc::make_mut(state.projection.as_mut().expect("live")).subagents;
+            let mut newer = agents[0].clone();
+            newer.id = IdOrIndex::Id(NodeId("newer-task".into()));
+            newer.provider_instance_id = IdOrIndex::Id(
+                t3_contracts::provider_instance::ProviderInstanceId("claude-review".into()),
+            );
+            newer.model = Some("newer-model".into());
+            agents.push(newer);
+            true
+        },
+    );
+    let lineage = fixture.parent.lineage(&fixture.client);
+    let id = lineage
+        .rows
+        .iter()
+        .find(|row| row.target == key("agent"))
+        .and_then(|row| row.agent.as_ref())
+        .expect("matched projected task");
+    let record = fixture
+        .parent
+        .lineage_agent(&fixture.client, id)
+        .expect("card data");
+    assert_eq!(record.model.as_deref(), Some("newer-model"));
+    assert_eq!(
+        crate::thread_views::timeline_events::resolved_id(&record.provider_instance_id),
+        Some("claude-review"),
+    );
+    assert!(
+        fixture
+            .parent
+            .lineage_agent(&fixture.client, &NodeId("missing".into()))
+            .is_none()
+    );
+    fixture.client.store().update_thread(
+        &fixture.parent.key,
+        fixture.parent.binding.generation(),
+        |state| {
+            state.status = SyncStatus::Cached;
+            true
+        },
+    );
+    assert!(fixture.parent.lineage_agent(&fixture.client, id).is_none());
+    fixture
+        .pool
+        .run_until(fixture.client.reconnect(&fixture.parent.key.environment))
+        .expect("replacement session");
+    assert!(fixture.parent.lineage_agent(&fixture.client, id).is_none());
+}

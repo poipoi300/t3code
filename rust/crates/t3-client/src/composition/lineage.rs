@@ -262,6 +262,20 @@ impl BoundThread {
         lineage_filtered(&self.key, &shell, projection.as_deref(), &hidden, hiding)
     }
 
+    /// The projected provider and model data for the exact record represented by a lineage row.
+    pub fn lineage_agent<P: Platform + Clone + 'static>(
+        &self,
+        client: &ClientRuntime<P>,
+        id: &NodeId,
+    ) -> Option<OrchestrationV2Subagent> {
+        let projection = self.projection(client)?;
+        projection
+            .subagents
+            .iter()
+            .rfind(|agent| matches!(&agent.id, IdOrIndex::Id(agent_id) if agent_id == id))
+            .cloned()
+    }
+
     pub async fn titles<P: Platform + Clone + 'static>(
         &self,
         client: &ClientRuntime<P>,
