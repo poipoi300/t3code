@@ -226,6 +226,8 @@ mod sh_routes;
 mod sh_swipe;
 #[path = "ui/sh_titlebar.rs"]
 mod sh_titlebar;
+#[path = "ui/sh_update_everything.rs"]
+mod sh_update_everything;
 #[path = "ui/sh_updates.rs"]
 mod sh_updates;
 #[path = "ui/slice.rs"]

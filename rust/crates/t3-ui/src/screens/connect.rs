@@ -22,6 +22,7 @@ use futures::StreamExt;
 use futures::future::LocalBoxFuture;
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
+use t3_client::composition::outdated_update::OutdatedServer;
 use t3_client::connection::pairing_link::{
     LaunchAddress, PairingLaunch, pairing_link_origin, parse_pairing_url_fields,
     parse_remote_pairing_fields, read_pairing_launch,
@@ -32,6 +33,7 @@ use t3_client::connection::saved_environment::{
 use t3_client::connection::{
     ConnectionDiagnosis, ConnectionFailure, PairingInput, Phase, present_connection_state,
 };
+use t3_client::services::updates::{ServerUpdateStage, ServerUpdateState};
 use t3_client::types::EnvironmentId;
 
 use crate::i18n::{Text, Value, t, tr};
@@ -62,6 +64,37 @@ pub trait ConnectionActions {
     /// What failed on the way to `environment` (`useConnectionDiagnosis`), `None` while it is
     /// connected, off, or has not failed.
     fn diagnosis(&self, environment: &EnvironmentId) -> Option<ConnectionDiagnosis>;
+
+    /// This app's version: what an outdated server updates to. `None` offers no update.
+    fn app_version(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// What an outdated `environment` runs (`describeOutdatedHost`).
+    fn describe_outdated(
+        &self,
+        _environment: &EnvironmentId,
+    ) -> LocalBoxFuture<'static, Result<OutdatedServer, Text>> {
+        Box::pin(async { Err(Text::from("Unable to update this server.")) })
+    }
+
+    /// Updates an outdated `environment` to [`Self::app_version`] and starts it again; answers
+    /// the version it came back on. An empty error is a cancelled update.
+    fn update_outdated(
+        &self,
+        _environment: &EnvironmentId,
+        _from_version: Option<String>,
+    ) -> LocalBoxFuture<'static, Result<String, Text>> {
+        Box::pin(async { Err(Text::from("Unable to update this server.")) })
+    }
+
+    /// `environment`'s server update state, now and on each change.
+    fn update_state(
+        &self,
+        _environment: &EnvironmentId,
+    ) -> futures::stream::LocalBoxStream<'static, ServerUpdateState> {
+        Box::pin(futures::stream::empty())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,11 +151,27 @@ pub fn screen() -> AnyElement {
 pub fn screen_for<P: t3_client::platform::Platform + Clone + 'static>(
     client: Option<t3_client::composition::ClientRuntime<P>>,
 ) -> AnyElement {
-    let actions = stored(
+    screen_with(
         client
             .as_ref()
             .map(|client| crate::runtime::services::connection::actions(client)),
-    );
+    )
+}
+
+/// [`screen_for`] for an app of `version`, the version an outdated saved server updates to.
+pub fn screen_for_version<P: t3_client::platform::Platform + Clone + 'static>(
+    client: Option<t3_client::composition::ClientRuntime<P>>,
+    version: Option<&'static str>,
+) -> AnyElement {
+    screen_with(
+        client.as_ref().map(|client| {
+            crate::runtime::services::connection::actions_for_version(client, version)
+        }),
+    )
+}
+
+fn screen_with(actions: Option<Rc<dyn ConnectionActions>>) -> AnyElement {
+    let actions = stored(actions);
     let page = signal(Page::Reading);
     let nav = navigator();
     let runtime = rt();
@@ -1002,7 +1051,8 @@ fn saved_backend_list_row(
                             retry,
                         ))
                     })
-                })),
+                }))
+                .child(outdated_update_control(entry, actions, owner)),
         )
         .child(dynamic(move || {
             has_actions.then(|| {
@@ -1038,6 +1088,160 @@ fn saved_backend_list_row(
                 })
             })
         }))
+}
+
+/// O06 (`OutdatedServerUpdateAction`): a saved server too old for this app updates from here,
+/// before any session can open. The host reports its version through its descriptor only.
+fn outdated_update_control(
+    entry: Memo<Option<EnvironmentEntry>>,
+    actions: Stored<Option<Rc<dyn ConnectionActions>>>,
+    owner: Stored<Owner>,
+) -> impl IntoElement {
+    let required = computed(move || {
+        entry.with(|entry| {
+            entry
+                .as_ref()
+                .filter(|entry| {
+                    entry
+                        .state
+                        .last_failure
+                        .as_ref()
+                        .is_some_and(|failure| failure.server_update_required)
+                })
+                .map(|entry| (entry.id.clone(), entry.label.clone()))
+        })
+    });
+    dynamic(move || {
+        let (id, label) = required.get()?;
+        let actions = actions.get()?;
+        actions.app_version()?;
+        Some(untracked(move || {
+            outdated_update_row(id, label, actions, owner)
+        }))
+    })
+}
+
+fn outdated_update_row(
+    id: EnvironmentId,
+    label: String,
+    actions: Rc<dyn ConnectionActions>,
+    owner: Stored<Owner>,
+) -> AnyElement {
+    let described = signal(None::<OutdatedServer>);
+    let state = signal(ServerUpdateState::Idle);
+    let pending = signal(false);
+    let describing = actions.describe_outdated(&id);
+    watch(async move {
+        if let Ok(description) = describing.await {
+            described.try_set(Some(description));
+        }
+    });
+    let mut states = actions.update_state(&id);
+    watch(async move {
+        while let Some(next) = states.next().await {
+            state.try_set(next);
+        }
+    });
+    let server_label = tr("{label} server", &[("label", Value::Text(label))]);
+    let press = Rc::new(move || {
+        if pending.get_untracked() {
+            return;
+        }
+        pending.set(true);
+        let from = described.with_untracked(|description| match description {
+            Some(OutdatedServer::Updatable { from } | OutdatedServer::CrossesTrack { from }) => {
+                Some(from.clone())
+            }
+            Some(OutdatedServer::Compatible { version }) => Some(version.clone()),
+            None => None,
+        });
+        let update = actions.update_outdated(&id, from);
+        let server_label = server_label.clone();
+        owner.get().run(|| {
+            watch(async move {
+                let result = update.await;
+                pending.try_set(false);
+                match result {
+                    Ok(version) => {
+                        toast_manager().add(ToastOptions {
+                            variant: ToastVariant::Success,
+                            title: Text::content(tr(
+                                "{label} updated",
+                                &[("label", Value::Text(server_label))],
+                            )),
+                            description: Some(Text::content(tr(
+                                "Reconnected on t3@{version}.",
+                                &[("version", Value::Text(version))],
+                            ))),
+                            ..ToastOptions::default()
+                        });
+                    }
+                    Err(message) if message.resolve().is_empty() => {}
+                    Err(message) => {
+                        toast_manager().add(ToastOptions {
+                            variant: ToastVariant::Error,
+                            title: Text::content(tr(
+                                "{label} update failed",
+                                &[("label", Value::Text(server_label))],
+                            )),
+                            description: Some(message),
+                            ..ToastOptions::default()
+                        });
+                    }
+                }
+            })
+        });
+    });
+    let content =
+        move |(description, state, busy): (Option<OutdatedServer>, ServerUpdateState, bool)| {
+            if matches!(description, Some(OutdatedServer::CrossesTrack { .. })) {
+                return text(t("Switch tracks in About → Update track"))
+                    .app_class(tw("text-xs text-muted-foreground"))
+                    .into_element();
+            }
+            let (status, failed) = match &state {
+                ServerUpdateState::Running { stage, .. } => (
+                    Some(match stage {
+                        ServerUpdateStage::Resuming => t("Restarting…"),
+                        _ => t("Downloading…"),
+                    }),
+                    false,
+                ),
+                ServerUpdateState::Failed { message, .. } => (Some(message.clone()), true),
+                _ => (None, false),
+            };
+            let running = matches!(state, ServerUpdateState::Running { .. });
+            let press = press.clone();
+            view()
+                .app_class(tw("mt-1 flex flex-col items-start gap-1"))
+                .child(status.map(|status| {
+                    let line = text(status);
+                    if failed {
+                        line.role(AccessibilityRole::Alert)
+                            .app_class(tw("text-xs text-destructive"))
+                    } else {
+                        line.app_class(tw("text-xs text-muted-foreground"))
+                    }
+                }))
+                .child((!running).then(|| {
+                    button(
+                        ButtonContent::Label(if failed {
+                            t("Retry update")
+                        } else {
+                            t("Update")
+                        }),
+                        ButtonVariant::Outline,
+                        ButtonSize::Xs,
+                        move || busy,
+                        move || press(),
+                    )
+                }))
+                .into_element()
+        };
+    crate::screens::settings::shell::region(
+        move || (described.get(), state.get(), pending.get()),
+        content,
+    )
 }
 
 #[cfg(test)]
