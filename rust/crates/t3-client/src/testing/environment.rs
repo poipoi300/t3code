@@ -91,6 +91,7 @@ struct State {
     threads: BTreeMap<String, Value>,
     history: BTreeMap<(String, String), Value>,
     config: Option<Value>,
+    descriptor: Option<Value>,
     label: Option<String>,
     permissions: Option<Vec<String>>,
     hold_webhooks_while_offline: Option<bool>,
@@ -236,6 +237,22 @@ impl FakeEnvironment {
     }
 
     /// The session's scopes (default: `orchestration:read`, `orchestration:operate`).
+    /// Changes the descriptor `/.well-known/t3/environment` answers from now on (an older
+    /// server's protocol version, its version); `reset_descriptor` restores the default.
+    pub fn edit_descriptor(&self, edit: impl FnOnce(&mut Value)) {
+        let mut state = self.server.state.borrow_mut();
+        let mut descriptor = state
+            .descriptor
+            .take()
+            .unwrap_or_else(|| descriptor(&self.server.environment));
+        edit(&mut descriptor);
+        state.descriptor = Some(descriptor);
+    }
+
+    pub fn reset_descriptor(&self) {
+        self.server.state.borrow_mut().descriptor = None;
+    }
+
     pub fn set_permissions(&self, scopes: &[&str]) {
         self.server.state.borrow_mut().permissions =
             Some(scopes.iter().map(|scope| (*scope).to_owned()).collect());
@@ -736,7 +753,9 @@ impl Platform for EnvironmentPlatform {
             });
             Ok(match (request.method.as_str(), path.as_str()) {
                 ("GET", "/.well-known/t3/environment") => {
-                    let mut descriptor = descriptor(&server.environment);
+                    let edited = server.state.borrow().descriptor.clone();
+                    let mut descriptor =
+                        edited.unwrap_or_else(|| descriptor(&server.environment));
                     if let Some(label) = &server.state.borrow().label {
                         descriptor["label"] = json!(label);
                     }

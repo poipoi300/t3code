@@ -304,6 +304,9 @@ impl SessionFactory for PlatformSessionFactory {
         }
         .boxed_local()
     }
+    fn drive<'a>(&'a self, session: &'a PlatformSession) -> LocalBoxFuture<'a, ()> {
+        session.run().boxed_local()
+    }
 }
 
 async fn pump(

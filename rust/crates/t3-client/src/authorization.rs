@@ -847,6 +847,11 @@ impl RemoteAuthorization {
             .sessions
             .insert(identity.environment.clone(), identity);
     }
+    /// The session identity this authorization holds for `environment`, if any.
+    pub fn session(&self, environment: &EnvironmentId) -> Option<SessionIdentity> {
+        self.drain_credential_events();
+        self.state.borrow().sessions.get(environment).cloned()
+    }
     pub fn clear_session(&self, environment: &EnvironmentId) {
         let mut state = self.state.borrow_mut();
         state.sessions.remove(environment);

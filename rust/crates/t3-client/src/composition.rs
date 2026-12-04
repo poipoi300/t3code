@@ -11,6 +11,7 @@ mod composer_attachments;
 mod composer_updates;
 pub mod first_run;
 pub mod lineage;
+pub mod outdated_update;
 pub mod project_clones;
 pub mod server_updates;
 mod settings;

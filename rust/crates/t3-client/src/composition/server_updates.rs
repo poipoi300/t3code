@@ -17,6 +17,8 @@ pub struct PreparedServerUpdate {
     binding: SessionBoundAction<()>,
     environment: EnvironmentId,
     input: ServerSelfUpdateInput,
+    /// A remote desktop app that installs its own feed's release.
+    desktop_app: bool,
 }
 
 impl PreparedServerUpdate {
@@ -55,6 +57,13 @@ pub fn crosses_update_track(from: &str, to: &str) -> bool {
     from != to && from != "preview" && to != "preview"
 }
 
+/// A remote desktop app that can update itself from its own feed (`supportsDesktopAppUpdate`).
+pub fn updatable_desktop_app(config: &ServerConfig) -> bool {
+    config.environment.capabilities.server_self_update
+        == Some(ServerSelfUpdateCapability::DesktopManaged)
+        && config.environment.capabilities.desktop_app_update == Some(true)
+}
+
 pub fn managed_server(config: &ServerConfig) -> bool {
     matches!(
         config.environment.capabilities.server_self_update,
@@ -77,6 +86,15 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         id: &EnvironmentId,
         binding: &SessionBoundAction<()>,
     ) -> Result<(SessionEndpoint, Rc<ServerConfig>), ClientError> {
+        self.maintained_config(id, binding, managed_server, "managed server update")
+    }
+    fn maintained_config(
+        &self,
+        id: &EnvironmentId,
+        binding: &SessionBoundAction<()>,
+        updatable: fn(&ServerConfig) -> bool,
+        kind: &'static str,
+    ) -> Result<(SessionEndpoint, Rc<ServerConfig>), ClientError> {
         let endpoint = binding.endpoint(self, Some(&()))?;
         if endpoint.grants_scope(AuthEnvironmentScope::EnvironmentMaintain) != Some(true) {
             return Err(ClientError::PermissionDenied {
@@ -90,8 +108,8 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
             .get(id)
             .and_then(|entry| entry.config.clone())
             .ok_or(ClientError::Disconnected)?;
-        if !managed_server(&config) {
-            return Err(ClientError::Unsupported("managed server update"));
+        if !updatable(&config) {
+            return Err(ClientError::Unsupported(kind));
         }
         Ok((endpoint, config))
     }
@@ -116,6 +134,33 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                 channel: None,
                 target_database_migration: None,
             },
+            desktop_app: false,
+        })
+    }
+    /// A remote desktop app's update ("Desktop app" in Update everything): the host installs
+    /// its own feed's release and relaunches. `version` is the version this client asks for; the
+    /// app may report another. Only a policy that refuses every update applies, as the app picks
+    /// its own track.
+    pub fn prepare_desktop_app_update(
+        &self,
+        id: &EnvironmentId,
+        version: String,
+    ) -> Result<PreparedServerUpdate, ClientError> {
+        let binding = self.bind_action(id, ())?;
+        let (_, config) =
+            self.maintained_config(id, &binding, updatable_desktop_app, "desktop app update")?;
+        if let Some(reason) = managed_update_denial(&config, None) {
+            return Err(refusal(reason));
+        }
+        Ok(PreparedServerUpdate {
+            binding,
+            environment: id.clone(),
+            input: ServerSelfUpdateInput {
+                target_version: version.into(),
+                channel: None,
+                target_database_migration: None,
+            },
+            desktop_app: true,
         })
     }
     pub fn prepare_server_track_switch(
@@ -191,6 +236,7 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                     channel: Some(track),
                     target_database_migration: release.database_migration,
                 },
+                desktop_app: false,
             })
         }
         .boxed_local()
@@ -218,11 +264,21 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
             binding,
             environment,
             input,
+            desktop_app,
         } = update;
-        let (_, config) = self.managed_config(&environment, &binding)?;
-        if let Some(reason) =
+        let denial = if desktop_app {
+            let (_, config) = self.maintained_config(
+                &environment,
+                &binding,
+                updatable_desktop_app,
+                "desktop app update",
+            )?;
+            managed_update_denial(&config, None)
+        } else {
+            let (_, config) = self.managed_config(&environment, &binding)?;
             managed_update_denial(&config, Some(cli_release_channel(&input.target_version.0)))
-        {
+        };
+        if let Some(reason) = denial {
             return Err(refusal(reason));
         }
         let host = super::composer_updates::ComposerUpdateHost {

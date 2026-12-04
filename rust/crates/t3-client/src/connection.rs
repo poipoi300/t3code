@@ -3971,85 +3971,96 @@ impl ConnectionResolver {
                     ));
                 }
             };
-            self.remote
-                .validate_session(identity)
-                .await
-                .map_err(|_| crate::ClientError::Cancelled)?;
-            let result = if descriptor.capabilities.server_self_update_progress == Some(true) {
-                use crate::services::updates::{UpdateStreamEnd, resolve_update_progress_result};
-                let mut stream =
-                    session.subscribe::<WsServerUpdateServerWithProgressRpc>(input.clone());
-                let mut terminal = None;
-                let mut received_progress = false;
-                let mut end = UpdateStreamEnd::Complete;
-                while let Some(event) = stream.next().await {
-                    self.remote
-                        .validate_session(identity)
-                        .await
-                        .map_err(|_| crate::ClientError::Cancelled)?;
-                    match event {
-                        Ok(ServerSelfUpdateProgressEvent::Complete(event)) => {
-                            terminal = Some(event.result)
-                        }
-                        Ok(ServerSelfUpdateProgressEvent::Progress(event)) => {
-                            received_progress = true;
-                            on_stage(match event.stage {
-                                ServerSelfUpdateProgressStage::Downloading => {
-                                    OutdatedHostUpdateStage::Downloading
-                                }
-                                ServerSelfUpdateProgressStage::Installing => {
-                                    OutdatedHostUpdateStage::Installing
-                                }
-                            });
-                        }
-                        Err(crate::ClientError::Disconnected) => {
-                            end = UpdateStreamEnd::TransportHandoff;
-                            break;
-                        }
-                        Err(crate::ClientError::Cancelled) => {
-                            end = UpdateStreamEnd::Cancelled;
-                            break;
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-                resolve_update_progress_result(
-                    &input.target_version.0,
-                    terminal,
-                    end,
-                    if received_progress { accepted() } else { None },
-                )?
-            } else {
-                match session.call::<WsServerUpdateServerRpc>(input.clone()).await {
-                    Ok(result) => result,
-                    Err(crate::ClientError::Disconnected) => {
-                        accepted().ok_or(crate::ClientError::Disconnected)?
-                    }
-                    Err(error) => return Err(error),
-                }
-            };
-            self.remote
-                .validate_session(identity)
-                .await
-                .map_err(|_| crate::ClientError::Cancelled)?;
-            if result.method == M::DesktopApp
-                && let Some(token) = &result.desktop_update_token
-            {
-                match session
-                    .call::<WsServerCommitDesktopUpdateRpc>(DesktopUpdateCommitInput {
-                        request_id: token.clone(),
-                    })
-                    .await
-                {
-                    Ok(_) | Err(crate::ClientError::Disconnected) => {}
-                    Err(error) => return Err(error),
-                }
+            let work = async {
                 self.remote
                     .validate_session(identity)
                     .await
                     .map_err(|_| crate::ClientError::Cancelled)?;
+                let result = if descriptor.capabilities.server_self_update_progress == Some(true) {
+                    use crate::services::updates::{
+                        UpdateStreamEnd, resolve_update_progress_result,
+                    };
+                    let mut stream =
+                        session.subscribe::<WsServerUpdateServerWithProgressRpc>(input.clone());
+                    let mut terminal = None;
+                    let mut received_progress = false;
+                    let mut end = UpdateStreamEnd::Complete;
+                    while let Some(event) = stream.next().await {
+                        self.remote
+                            .validate_session(identity)
+                            .await
+                            .map_err(|_| crate::ClientError::Cancelled)?;
+                        match event {
+                            Ok(ServerSelfUpdateProgressEvent::Complete(event)) => {
+                                terminal = Some(event.result)
+                            }
+                            Ok(ServerSelfUpdateProgressEvent::Progress(event)) => {
+                                received_progress = true;
+                                on_stage(match event.stage {
+                                    ServerSelfUpdateProgressStage::Downloading => {
+                                        OutdatedHostUpdateStage::Downloading
+                                    }
+                                    ServerSelfUpdateProgressStage::Installing => {
+                                        OutdatedHostUpdateStage::Installing
+                                    }
+                                });
+                            }
+                            Err(crate::ClientError::Disconnected) => {
+                                end = UpdateStreamEnd::TransportHandoff;
+                                break;
+                            }
+                            Err(crate::ClientError::Cancelled) => {
+                                end = UpdateStreamEnd::Cancelled;
+                                break;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    resolve_update_progress_result(
+                        &input.target_version.0,
+                        terminal,
+                        end,
+                        if received_progress { accepted() } else { None },
+                    )?
+                } else {
+                    match session.call::<WsServerUpdateServerRpc>(input.clone()).await {
+                        Ok(result) => result,
+                        Err(crate::ClientError::Disconnected) => {
+                            accepted().ok_or(crate::ClientError::Disconnected)?
+                        }
+                        Err(error) => return Err(error),
+                    }
+                };
+                self.remote
+                    .validate_session(identity)
+                    .await
+                    .map_err(|_| crate::ClientError::Cancelled)?;
+                if result.method == M::DesktopApp
+                    && let Some(token) = &result.desktop_update_token
+                {
+                    match session
+                        .call::<WsServerCommitDesktopUpdateRpc>(DesktopUpdateCommitInput {
+                            request_id: token.clone(),
+                        })
+                        .await
+                    {
+                        Ok(_) | Err(crate::ClientError::Disconnected) => {}
+                        Err(error) => return Err(error),
+                    }
+                    self.remote
+                        .validate_session(identity)
+                        .await
+                        .map_err(|_| crate::ClientError::Cancelled)?;
+                }
+                Ok::<_, crate::ClientError>(result)
             }
-            result
+            .boxed_local();
+            // The bare session moves frames only while its driver runs; once the transport
+            // ends, the calls answer `Disconnected` on their own.
+            match select(work, factory.drive(&session)).await {
+                Either::Left((result, _)) => result?,
+                Either::Right(((), work)) => work.await?,
+            }
         };
         on_stage(OutdatedHostUpdateStage::Resuming);
         let mut urls = vec![prepared.http_base_url.clone()];
@@ -4222,6 +4233,12 @@ pub trait SessionFactory {
         &'a self,
         session: &'a Self::Session,
     ) -> LocalBoxFuture<'a, Result<(), ConnectionFailure>>;
+    /// Moves `session`'s frames until its transport ends. A caller that uses a session outside
+    /// a connection driver polls this beside its calls; a session without a driver of its own
+    /// never ends it.
+    fn drive<'a>(&'a self, _session: &'a Self::Session) -> LocalBoxFuture<'a, ()> {
+        futures::future::pending().boxed_local()
+    }
 }
 pub struct EnvironmentConnectionLease<S> {
     pub route_id: String,
