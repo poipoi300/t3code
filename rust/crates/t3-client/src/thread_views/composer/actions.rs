@@ -497,12 +497,15 @@ mod tests {
         (pool, store, runtime, key, session)
     }
 
-    #[test]
-    fn choosing_a_managed_allowed_mode_reenables_the_primary_send_action() {
+    fn managed_composer(
+        approved_thread: bool,
+    ) -> (
+        LocalPool,
+        ClientRuntime<crate::testing::environment::EnvironmentPlatform>,
+        ThreadKey,
+    ) {
         use crate::testing::environment::{self, FakeEnvironment};
         use serde_json::json;
-        use t3_contracts::provider_policy::RuntimeMode;
-
         let mut pool = LocalPool::new();
         let spawner = pool.spawner();
         let spawn: crate::composition::Spawner =
@@ -515,10 +518,11 @@ mod tests {
             });
         });
         server.set_shell(environment::shell(&[("thread", "Thread")]));
-        server.set_thread(
-            "thread",
-            environment::projection("thread", "Thread", json!([]), json!([])),
-        );
+        let mut projection = environment::projection("thread", "Thread", json!([]), json!([]));
+        if approved_thread {
+            projection["thread"]["runtimeMode"] = json!("approval-required");
+        }
+        server.set_thread("thread", projection);
         let runtime = ClientRuntime::new(
             server.platform(),
             crate::ClientStore::default(),
@@ -534,6 +538,13 @@ mod tests {
         runtime.open_thread(&key);
         pool.run_until_stalled();
 
+        (pool, runtime, key)
+    }
+
+    #[test]
+    fn choosing_a_managed_allowed_mode_reenables_the_primary_send_action() {
+        use t3_contracts::provider_policy::RuntimeMode;
+        let (_pool, runtime, key) = managed_composer(false);
         let actions = runtime.composer_primary_actions(&key);
         assert_eq!(
             actions.snapshot().send_disabled_reason.as_deref(),
@@ -544,6 +555,71 @@ mod tests {
             .set_permissions(None, RuntimeMode::ApprovalRequired)
             .unwrap();
         assert_eq!(actions.snapshot().send_disabled_reason, None);
+    }
+
+    #[test]
+    fn a_denied_permission_choice_keeps_the_draft_unchanged() {
+        use t3_contracts::provider_policy::RuntimeMode;
+        let (_pool, runtime, key) = managed_composer(true);
+        let models = runtime.composer_models(&key);
+        let drafts = runtime.composer_drafts();
+        let before = drafts.document().borrow().clone();
+        let result = models.set_permissions(None, RuntimeMode::FullAccess);
+        assert!(
+            matches!(result, Err(ClientError::InvalidPayload(reason)) if reason == "Acme limits threads to Supervised.")
+        );
+        assert_eq!(*drafts.document().borrow(), before);
+    }
+
+    #[test]
+    fn a_denied_draft_permission_blocks_a_turn_but_not_an_active_answer() {
+        use serde_json::json;
+        use t3_contracts::provider_policy::RuntimeMode;
+        let (mut pool, runtime, key) = managed_composer(true);
+        let drafts = runtime.composer_drafts();
+        let id = drafts.thread_draft_key(&key);
+        drafts
+            .update(|document| {
+                super::super::web_models::set_runtime_mode(
+                    document,
+                    &id,
+                    Some(RuntimeMode::FullAccess),
+                );
+                Ok(())
+            })
+            .unwrap();
+        let models = runtime.composer_models(&key);
+        assert!(
+            matches!(models.next_turn_permissions(), Err(ClientError::InvalidPayload(reason)) if reason == "Acme limits threads to Supervised.")
+        );
+        let actions = runtime.composer_primary_actions(&key);
+        assert_eq!(
+            actions.snapshot().send_disabled_reason.as_deref(),
+            Some("Acme limits threads to Supervised.")
+        );
+
+        let store = runtime.store();
+        let generation = store.snapshot().environments[&key.environment].session;
+        let now = crate::testing::environment::NOW;
+        store.update_thread(&key, generation, |thread| {
+            let projection = Rc::make_mut(thread.projection.as_mut().unwrap());
+            projection.runtime_requests.push(serde_json::from_value(json!({
+                "id":"request","nodeId":"node","providerTurnId":null,"nativeRequestRef":null,
+                "kind":"user_input","status":"pending","responseCapability":{"type":"live","providerSessionId":"session"},
+                "createdAt":now,"resolvedAt":null
+            })).unwrap());
+            projection.turn_items.push(serde_json::from_value(json!({
+                "type":"user_input_request","id":"input","threadId":"thread","runId":null,
+                "nodeId":"node","providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,
+                "parentItemId":null,"ordinal":0,"status":"running","title":null,"startedAt":null,"completedAt":null,
+                "updatedAt":now,"requestId":"request","questions":[{"id":"answer","header":"Question","question":"Continue?","options":[]}]
+            })).unwrap());
+            true
+        });
+        pool.run_until_stalled();
+        let active = actions.snapshot();
+        assert!(active.pending_action.is_some());
+        assert_eq!(active.send_disabled_reason, None);
     }
 
     #[test]

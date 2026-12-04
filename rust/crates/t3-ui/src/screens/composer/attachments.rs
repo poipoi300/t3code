@@ -65,8 +65,13 @@ mod tests {
         }
     }
 
+    #[derive(Clone, PartialEq, Props)]
+    struct StagedFixture {
+        preparing: bool,
+    }
+
     #[component]
-    fn StagedAttachments() -> impl IntoElement {
+    fn StagedAttachments(props: StagedFixture) -> impl IntoElement {
         crate::theme::install(&crate::theme::ThemeChoice::default());
         provide_context(FileMediaRuntime(Rc::new(PreviewMedia)));
         let draft = json!({"draftsByThreadKey": {"env:thread": {"files": [
@@ -89,16 +94,53 @@ mod tests {
             "env:thread".into(),
             EnvironmentId("env".into()),
         );
-        composer_attachment_strip(ComposerAttachments::new(client, signal(false)))
+        let state = ComposerAttachments::new(client, signal(false));
+        if props.preparing {
+            view()
+                .child(
+                    nsh_base::button()
+                        .on_press(move || {
+                            state.items.update(|items| {
+                                let table = Rc::make_mut(items)
+                                    .iter_mut()
+                                    .find(|item| item.id == "table")
+                                    .unwrap();
+                                table.upload = UploadState::Preparing;
+                            });
+                        })
+                        .child(text(String::from("Mark preparing"))),
+                )
+                .child(composer_attachment_strip(state))
+                .into_element()
+        } else {
+            composer_attachment_strip(state).into_element()
+        }
     }
 
-    fn mount_staged_attachments() -> Headless {
+    fn mount_staged_attachments_with_status(preparing: bool) -> Headless {
         Headless::start(EngineConfig {
             ui_sets: crate::registries(),
             viewport: size(px(1024.0), px(768.0)),
-            ..EngineConfig::new(Root::of::<StagedAttachments>())
+            ..EngineConfig::new(Root::new::<StagedAttachments>(move || StagedFixture {
+                preparing,
+            }))
         })
         .expect("mount composer attachments")
+    }
+
+    fn mount_staged_attachments() -> Headless {
+        mount_staged_attachments_with_status(false)
+    }
+
+    #[test]
+    fn staged_preview_stays_disabled_while_the_file_is_preparing() {
+        let mut app = mount_staged_attachments_with_status(true);
+        let preview = "role:button[data.csv]";
+        app.wait_for(preview).unwrap();
+        app.press("role:button[Mark preparing]").unwrap();
+        app.wait_for("Preparing").unwrap();
+        assert!(app.press(preview).unwrap_err().contains("disabled"));
+        assert!(!app.screen().matches("role:dialog").unwrap());
     }
 
     #[test]
@@ -500,9 +542,9 @@ impl ComposerAttachments {
         self.intake(Vec::new(), resources);
     }
 
-    pub(super) fn reserve_thread_import(self) -> Option<ThreadImportReservation> {
+    pub(super) fn reserve_thread_import(self) -> Result<ThreadImportReservation, ClientError> {
         if self.disabled.get_untracked() || self.refuses() {
-            return None;
+            return Err(ClientError::Cancelled);
         }
         self.client.with(|client| client.reserve_thread_import())
     }

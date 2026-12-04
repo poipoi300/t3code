@@ -163,3 +163,60 @@ pub(crate) async fn resume_thread<P: Platform + Clone + 'static>(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::environment::{self, FakeEnvironment, NOW};
+    use futures::{executor::LocalPool, task::LocalSpawnExt};
+    use serde_json::json;
+    use std::rc::Rc;
+    use t3_contracts::provider_policy::RuntimeMode;
+
+    #[test]
+    fn resume_dispatches_the_draft_runtime_mode_once_before_continuing() {
+        let mut pool = LocalPool::new();
+        let spawner = pool.spawner();
+        let spawn: crate::composition::Spawner =
+            Rc::new(move |future| spawner.spawn_local(future).unwrap());
+        let server = FakeEnvironment::new("env", spawn.clone());
+        server.set_shell(environment::shell(&[("thread", "Thread")]));
+        let mut projection = environment::projection("thread", "Thread", json!([]), json!([]));
+        projection["runs"] = json!([{
+            "id":"stopped","threadId":"thread","ordinal":1,"providerInstanceId":"codex",
+            "modelSelection":{"instanceId":"codex","model":"gpt-5.4"},"providerThreadId":null,
+            "userMessageId":"original","rootNodeId":null,"activeAttemptId":null,"status":"interrupted",
+            "requestedAt":NOW,"startedAt":NOW,"completedAt":NOW,"checkpointId":null,"contextHandoffId":null
+        }]);
+        server.set_thread("thread", projection);
+        let runtime = ClientRuntime::new(
+            server.platform(),
+            crate::ClientStore::default(),
+            OrchestrationV2CreationSource::Web,
+            spawn,
+        );
+        let key = ThreadKey {
+            environment: crate::types::EnvironmentId("env".into()),
+            thread: crate::types::ThreadId("thread".into()),
+        };
+        pool.run_until(runtime.pair(server.pairing())).unwrap();
+        pool.run_until(runtime.composer_drafts().load()).unwrap();
+        runtime.open_thread(&key);
+        pool.run_until_stalled();
+        runtime
+            .composer_models(&key)
+            .set_permissions(None, RuntimeMode::ApprovalRequired)
+            .unwrap();
+
+        pool.run_until(runtime.resume_thread(&key)).unwrap();
+        let calls = server.calls("orchestration.dispatchCommand");
+        let [mode, continuation] = calls.as_slice() else {
+            panic!("expected one mode change and one continuation: {calls:?}")
+        };
+        assert_eq!(mode["type"], "thread.runtime-mode.set");
+        assert_eq!(mode["runtimeMode"], "approval-required");
+        assert_eq!(mode["threadId"], "thread");
+        assert_eq!(continuation["manualContinuationOfRunId"], "stopped");
+        assert_eq!(continuation["text"], RESUME_TEXT);
+    }
+}

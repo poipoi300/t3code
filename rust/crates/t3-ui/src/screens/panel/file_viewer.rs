@@ -978,6 +978,25 @@ pub type StagedAssetRead = Rc<dyn Fn(usize) -> Result<Vec<u8>, AssetReadError>>;
 
 struct StagedFileViewer(StagedAssetRead);
 
+struct MissingWorkspaceFile;
+
+impl FileReadHandle for MissingWorkspaceFile {
+    fn view(&self) -> FileReadView {
+        FileReadView {
+            missing: true,
+            ..Default::default()
+        }
+    }
+
+    fn changes(&self) -> LocalBoxStream<'static, ()> {
+        futures::stream::empty().boxed_local()
+    }
+
+    fn refresh(&self) {}
+
+    fn observe_mutation(&self, _: Option<&str>) {}
+}
+
 impl FileViewerService for StagedFileViewer {
     fn workspace(&self, _: &ThreadKey) -> Option<FilesWorkspace> {
         None
@@ -992,7 +1011,7 @@ impl FileViewerService for StagedFileViewer {
     }
 
     fn read(&self, _: &EnvironmentId, _: &str, _: &str) -> Rc<dyn FileReadHandle> {
-        unreachable!("a staged attachment has no workspace file")
+        Rc::new(MissingWorkspaceFile)
     }
 
     fn asset_bytes(
@@ -1142,5 +1161,20 @@ mod tests {
             1,
             "an empty file still shows one row"
         );
+    }
+}
+
+#[cfg(test)]
+mod staged_workspace_tests {
+    use super::*;
+
+    #[test]
+    fn staged_viewer_reports_a_missing_workspace_file() {
+        let viewer = StagedFileViewer(Rc::new(|_| Err(AssetReadError::Unavailable)));
+        let handle = viewer.read(&EnvironmentId("env".into()), "/workspace", "data.csv");
+        let result = handle.view();
+        assert!(result.missing);
+        assert!(!result.pending);
+        assert!(result.data.is_none());
     }
 }

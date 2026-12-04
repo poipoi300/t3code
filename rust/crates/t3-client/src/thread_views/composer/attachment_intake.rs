@@ -648,14 +648,21 @@ impl AttachmentSession {
         PROVIDER_SEND_TURN_MAX_ATTACHMENTS.saturating_sub(self.count())
     }
 
-    pub fn reserve_thread_import(&self) -> Option<ThreadImportReservation> {
-        let limit = usize::try_from(self.capabilities().staging_limit()?).ok()?;
-        if !self.0.writable() || self.remaining_slots() == 0 {
-            return None;
+    pub fn reserve_thread_import(&self) -> Result<ThreadImportReservation, ClientError> {
+        if !self.0.writable() {
+            return Err(ClientError::Cancelled);
         }
+        if self.remaining_slots() == 0 {
+            return Err(attachment_limit_error());
+        }
+        let limit = self
+            .capabilities()
+            .staging_limit()
+            .and_then(|limit| usize::try_from(limit).ok())
+            .ok_or(ClientError::Cancelled)?;
         let slots = &self.0.reserved_slots;
         slots.set(slots.get() + 1);
-        Some(ThreadImportReservation {
+        Ok(ThreadImportReservation {
             client: self.clone(),
             limit,
         })
@@ -944,11 +951,7 @@ impl AttachmentSession {
         // A question's answer carries its attachments beside its text, never as chips
         // (ChatComposer's `insertAttachmentReferences`).
         let answer = is_question_attachment_draft_key(&self.0.key);
-        let full = || {
-            ClientError::InvalidPayload(format!(
-                "You can attach up to {PROVIDER_SEND_TURN_MAX_ATTACHMENTS} files per message."
-            ))
-        };
+
         // Slots are reserved before the first read so overlapping picker/paste completions share the limit.
         for source in files {
             let file = source.metadata();
@@ -971,7 +974,7 @@ impl AttachmentSession {
                 && self.count().saturating_sub(claimed_markers.len())
                     >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS
             {
-                error = Some(full());
+                error = Some(attachment_limit_error());
                 continue;
             }
             if kind == FileKind::UnsupportedImage {
@@ -1100,7 +1103,7 @@ impl AttachmentSession {
                             && self.held() + self.0.reserved_slots.get()
                                 >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS
                         {
-                            error = Some(full());
+                            error = Some(attachment_limit_error());
                             continue;
                         }
                         let mut drafts = self.0.drafts.borrow_mut();
@@ -1133,7 +1136,7 @@ impl AttachmentSession {
                                     && web_content::reattach_marker_matches(marker, &attachment)
                             })
                         {
-                            error = Some(full());
+                            error = Some(attachment_limit_error());
                             continue;
                         }
                         let ids = web_content::add_files(
@@ -1523,6 +1526,19 @@ async fn delete_upload(endpoint: &SessionEndpoint, id: &str) -> Result<(), Clien
     Ok(())
 }
 
+fn attachment_limit_error() -> ClientError {
+    ClientError::InvalidPayload(format!(
+        "You can attach up to {PROVIDER_SEND_TURN_MAX_ATTACHMENTS} files per message."
+    ))
+}
+
+fn staged_decoded_len(data: &str) -> Option<usize> {
+    let padding = data.len() - data.trim_end_matches('=').len();
+    (data.len() / 4 * 3)
+        .checked_sub(padding)
+        .filter(|_| padding <= 2)
+}
+
 fn staged_file_data(file: &Value) -> Option<&str> {
     let (header, data) = file["dataUrl"]
         .as_str()?
@@ -1540,11 +1556,8 @@ fn read_staged_file(file: &Value, limit: usize) -> Result<Vec<u8>, AssetReadErro
         return Err(AssetReadError::TooLarge);
     }
     let data = staged_file_data(file).ok_or(AssetReadError::Unavailable)?;
-    let padding = data.len() - data.trim_end_matches('=').len();
-    if padding > 2 {
-        return Err(AssetReadError::Unavailable);
-    }
-    if data.len() / 4 * 3 - padding > limit {
+    let byte_len = staged_decoded_len(data).ok_or(AssetReadError::Unavailable)?;
+    if byte_len > limit {
         return Err(AssetReadError::TooLarge);
     }
     base64::engine::general_purpose::STANDARD
@@ -1697,6 +1710,50 @@ mod tests {
             assert_eq!(client.items().len(), 1);
             assert_eq!(client.remaining_slots(), available - 1);
         });
+    }
+
+    #[test]
+    fn a_transcript_cannot_reserve_a_slot_in_a_full_draft() {
+        let (_, client) = session();
+        client.0.drafts.borrow_mut()["draftsByThreadKey"]["env:thread"]["files"] =
+            json!(vec![json!({}); PROVIDER_SEND_TURN_MAX_ATTACHMENTS]);
+        assert_eq!(client.remaining_slots(), 0);
+        assert!(
+            matches!(client.reserve_thread_import(), Err(ClientError::InvalidPayload(message)) if message == "You can attach up to 100 files per message.")
+        );
+    }
+
+    #[test]
+    fn a_transcript_cannot_reserve_a_slot_in_a_read_only_draft() {
+        struct ReadOnly;
+        impl AttachmentDraftOwner for ReadOnly {
+            fn writable(&self) -> bool {
+                false
+            }
+            fn changed(&self) {}
+        }
+        let (_, client) = session();
+        client.bind_draft_owner(Rc::new(ReadOnly));
+        assert_eq!(client.remaining_slots(), PROVIDER_SEND_TURN_MAX_ATTACHMENTS);
+        assert!(matches!(
+            client.reserve_thread_import(),
+            Err(ClientError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn staged_file_data_requires_the_base64_header() {
+        let file = json!({"dataUrl":"data:x,dGVzdA=="});
+        assert_eq!(read_staged_file(&file, 4), Err(AssetReadError::Unavailable));
+    }
+
+    #[test]
+    fn an_all_padding_data_url_is_refused_without_panicking() {
+        let file = json!({"dataUrl":"data:x;base64,===="});
+        assert_eq!(read_staged_file(&file, 4), Err(AssetReadError::Unavailable));
+        assert_eq!(staged_decoded_len("dGVzdA=="), Some(4));
+        assert_eq!(staged_decoded_len("AAAAA==="), None);
+        assert_eq!(staged_decoded_len("===="), None);
     }
 
     #[test]

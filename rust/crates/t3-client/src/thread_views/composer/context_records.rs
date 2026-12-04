@@ -773,6 +773,119 @@ mod thread_drop_tests {
     }
 
     #[test]
+    fn drag_payload_accepts_64_kib_and_rejects_one_byte_more() {
+        let max = MAX_THREAD_DRAG_PAYLOAD_BYTES;
+        let payload = |length| format!(r#"["env:{}"]"#, "x".repeat(length - r#"["env:"]"#.len()));
+        assert!(parse_thread_drag_payload(&payload(max)).is_some());
+        assert!(parse_thread_drag_payload(&payload(max + 1)).is_none());
+    }
+
+    #[test]
+    fn a_drop_with_an_old_prompt_leaves_the_new_draft_untouched() {
+        let platform = FakePlatform::default();
+        let mut document = json!({"draftsByThreadKey":{"draft":{"prompt":"new edit","cursor":8}}});
+        let before = document.clone();
+        let result = add_dropped_threads(
+            &platform,
+            &mut document,
+            "draft",
+            &key("local", "parent"),
+            &[(key("local", "child"), "Child".into())],
+            &[],
+            &super::super::mobile_content::Insertion {
+                text: "old edit".into(),
+                start: 8,
+                end: 8,
+            },
+        );
+        assert!(matches!(result, Err(ClientError::SessionChanged)));
+        assert_eq!(document, before);
+    }
+
+    #[test]
+    fn transcript_file_refuses_to_write_past_its_budget() {
+        let transcript: t3_contracts::orchestration_v2::OrchestrationV2ThreadTranscript = serde_json::from_value(json!({
+            "title":"Thread","threadId":"source","updatedAt":crate::testing::environment::NOW,"items":[]
+        })).unwrap();
+        let environment = EnvironmentId("local".into());
+        let file = thread_transcript_file(&environment, transcript.clone(), 1024).unwrap();
+        assert!(file.bytes.ends_with(b"\n"));
+        assert!(matches!(
+            thread_transcript_file(&environment, transcript, file.bytes.len() - 1),
+            Err(ClientError::InvalidPayload(_))
+        ));
+    }
+
+    fn paired_source() -> (
+        futures::executor::LocalPool,
+        crate::testing::environment::FakeEnvironment,
+        crate::composition::ClientRuntime<crate::testing::environment::EnvironmentPlatform>,
+    ) {
+        use crate::testing::environment::FakeEnvironment;
+        use futures::task::LocalSpawnExt;
+        let mut pool = futures::executor::LocalPool::new();
+        let spawner = pool.spawner();
+        let spawn: crate::composition::Spawner =
+            Rc::new(move |future| spawner.spawn_local(future).unwrap());
+        let server = FakeEnvironment::new("local", spawn.clone());
+        crate::thread_views::link_request::serve_peer_links(&server);
+        server.set_permissions(&["orchestration:read", "orchestration:operate", "access:read"]);
+        server.edit_config(|config| {
+            config["environment"]["capabilities"]["peerLinks"] = json!(true);
+            config["settings"]["linkedEnvironmentsEnabled"] = json!(true);
+        });
+        let client = crate::composition::ClientRuntime::new(
+            server.platform(),
+            crate::ClientStore::default(),
+            t3_contracts::orchestration_v2::OrchestrationV2CreationSource::Web,
+            spawn,
+        );
+        pool.run_until(client.pair(server.pairing())).unwrap();
+        pool.run_until_stalled();
+        (pool, server, client)
+    }
+
+    #[test]
+    fn expired_peer_links_are_excluded_from_thread_drop_links() {
+        let (mut pool, server, client) = paired_source();
+        let link = |id, status| {
+            json!({
+                "environmentId":id,"label":id,"urls":["https://example.test"],"access":"read-only",
+                "linkedAt":crate::testing::environment::NOW,"expiresAt":crate::testing::environment::NOW,
+                "lastReachedAt":null,"lastError":null,"status":status
+            })
+        };
+        server.reply(
+            "peerLinks.list",
+            Ok(json!({"links":[link("live", "reachable"),link("expired", "expired")]})),
+        );
+        assert_eq!(
+            pool.run_until(client.thread_drop_links(&key("local", "parent"))),
+            vec![EnvironmentId("live".into())]
+        );
+    }
+
+    #[test]
+    fn transcript_for_a_different_thread_is_refused_before_attachment() {
+        let (mut pool, server, client) = paired_source();
+        let path = "/api/orchestration/threads/source/transcript";
+        for id in ["other", "source"] {
+            server.http_reply("GET", path, Ok((200, json!({
+                "title":"Thread","threadId":id,"updatedAt":crate::testing::environment::NOW,"items":[]
+            }))));
+            let result = pool.run_until(client.load_dropped_thread(&key("local", "source"), 1024));
+            if id == "other" {
+                assert!(
+                    matches!(result, Err(ClientError::SessionChanged)),
+                    "{result:?}"
+                );
+            } else {
+                assert!(result.is_ok(), "{result:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_thread_drop_inserts_at_the_caret_and_deduplicates_a_renamed_thread() {
         let platform = FakePlatform::default();
         let destination = key("local", "parent");

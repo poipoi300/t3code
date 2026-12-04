@@ -126,8 +126,9 @@ impl ThreadContextDropTarget {
             while let Some(event) = pending.next().await {
                 match event {
                     DragEvent::Move(next) if active.get_untracked() => {
+                        let route = drag.0.top();
                         let inside = contains(element, next.position).await;
-                        if active.get_untracked() {
+                        if drag.0.top() == route {
                             target.over.set(inside);
                             target.ghost.set(Some(next));
                         }
@@ -337,8 +338,15 @@ pub(crate) fn composer_thread_drop_target<P: t3_client::platform::Platform + Clo
                 let Some(attachments) = attachments.get_untracked() else {
                     return;
                 };
-                let Some(reservation) = attachments.reserve_thread_import() else {
-                    return;
+                let reservation = match attachments.reserve_thread_import() {
+                    Ok(reservation) => reservation,
+                    Err(t3_client::ClientError::InvalidPayload(message)) => {
+                        client
+                            .thread_actions()
+                            .set_local_thread_error(destination.clone(), message);
+                        return;
+                    }
+                    Err(_) => return,
                 };
                 let file = client.load_dropped_thread(&key, reservation.limit).await;
                 if !active() {
@@ -397,7 +405,8 @@ mod tests {
     #[component]
     fn SyntheticThreadDrag() -> impl IntoElement {
         crate::theme::install(&crate::theme::ThemeChoice::default());
-        provide_context(Navigator::new(Route::Thread(thread("destination"))));
+        let navigator = Navigator::new(Route::Thread(thread("destination")));
+        provide_context(navigator);
         let drag = ThreadContextDrag::here().unwrap();
         let on_target = point(px(120.0), px(150.0));
         let off_target = point(px(420.0), px(150.0));
@@ -414,6 +423,10 @@ mod tests {
                     .app_class(tw("flex flex-row items-start gap-2"))
                     .child(control("Move", move || {
                         drag.move_to(on_target, "Dragged thread".into(), 2)
+                    }))
+                    .child(control("Switch away", move || navigator.open(Route::Home)))
+                    .child(control("Switch back", move || {
+                        navigator.open(Route::Thread(thread("destination")))
                     }))
                     .child(control("Drop outside", {
                         let source = source.clone();
@@ -478,38 +491,204 @@ mod tests {
         app.wait_for_gone(ghost, WAIT).unwrap();
     }
 
+    #[test]
+    fn a_move_on_another_route_leaves_the_composer_unhighlighted() {
+        let mut app = Headless::start(EngineConfig {
+            ui_sets: crate::registries(),
+            viewport: size(px(680.0), px(400.0)),
+            ..EngineConfig::new(Root::of::<SyntheticThreadDrag>())
+        })
+        .unwrap();
+        app.wait_for("role:button[Switch away]").unwrap();
+        app.press("role:button[Switch away]").unwrap();
+        app.press("role:button[Move]").unwrap();
+        app.settle();
+        assert!(
+            !app.screen()
+                .matches("id:thread-context-drag-ghost")
+                .unwrap()
+        );
+        assert!(!app.screen().matches("id:thread-context-drop-over").unwrap());
+        app.press("role:button[Switch back]").unwrap();
+        app.press("role:button[Move]").unwrap();
+        app.wait_for("id:thread-context-drag-ghost").unwrap();
+        app.wait_for("id:thread-context-drop-over").unwrap();
+    }
+
     #[component]
-    fn MountedThreadComposer() -> impl IntoElement {
+    fn WindowDragScope() -> impl IntoElement {
+        let origin = Navigator::new(Route::Thread(thread("destination")));
+        let other = Navigator::new(Route::Thread(thread("destination")));
+        let (outgoing, mut received) = mpsc::unbounded();
+        let (unrelated, mut foreign) = mpsc::unbounded();
+        LISTENERS.with_borrow_mut(|listeners| {
+            listeners.push(Listener {
+                id: u64::MAX,
+                window: origin.stack,
+                events: outgoing,
+            });
+            listeners.push(Listener {
+                id: u64::MAX - 1,
+                window: other.stack,
+                events: unrelated,
+            });
+        });
+        ThreadContextDrag(origin).move_to(point(px(2.0), px(3.0)), "Local drag".into(), 1);
+        LISTENERS
+            .with_borrow_mut(|listeners| listeners.retain(|listener| listener.id < u64::MAX - 1));
+        let sender_received = matches!(received.try_recv(), Ok(DragEvent::Move(_)));
+        let foreign_received = foreign.try_recv().is_ok();
+        text(format!(
+            "Origin received: {sender_received}, other received: {foreign_received}"
+        ))
+    }
+
+    #[test]
+    fn a_drag_event_reaches_only_listeners_in_its_window() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<WindowDragScope>())).unwrap();
+        app.wait_for("Origin received: true, other received: false")
+            .unwrap();
+    }
+
+    #[component]
+    fn CoveredTarget() -> impl IntoElement {
+        crate::theme::install(&crate::theme::ThemeChoice::default());
+        provide_context(Navigator::new(Route::Thread(thread("destination"))));
+        let drag = ThreadContextDrag::here().unwrap();
+        let dropped = signal(false);
+        let source = thread_drag_payload(&[thread("source")]).unwrap();
+        let form = element_ref();
+        let surface = ThreadContextDropTarget::attach(form, thread("destination"), move |_| {
+            dropped.set(true);
+        });
+        view()
+            .app_class(tw("relative h-full w-full"))
+            .child(control("Drop on covered target", move || {
+                drag.drop_at(point(px(120.0), px(150.0)), source.clone());
+            }))
+            .child(
+                view()
+                    .element_ref(&form)
+                    .app_class(tw("absolute left-8 top-16 h-48 w-64"))
+                    .child(surface.highlight()),
+            )
+            .child(
+                overlay()
+                    .app_class(tw("absolute left-0 top-12 right-0 bottom-0"))
+                    .child(
+                        view()
+                            .test_id("covering-dialog")
+                            .app_class(tw("h-full w-full bg-background")),
+                    ),
+            )
+            .child(when(dropped, || {
+                text(String::from("Dropped through overlay"))
+            }))
+    }
+
+    // TS drops only when the topmost element under the pointer is inside the target
+    // (`threadContextDrag.ts:65-71`). The NSH pin has no read-only window hit-test, so a drop
+    // still lands through this overlay today. Wiring the sidebar drag source is blocked on one.
+    #[test]
+    #[ignore = "needs NSH window hit-test"]
+    fn a_covering_overlay_blocks_a_thread_drop() {
+        let mut app = Headless::start(EngineConfig {
+            ui_sets: crate::registries(),
+            viewport: size(px(680.0), px(400.0)),
+            ..EngineConfig::new(Root::of::<CoveredTarget>())
+        })
+        .unwrap();
+        app.wait_for("id:covering-dialog").unwrap();
+        app.press("role:button[Drop on covered target]").unwrap();
+        assert!(
+            app.wait_for_within("Dropped through overlay", WAIT)
+                .is_err()
+        );
+    }
+
+    const TRANSCRIPT_PATH: &str = "/api/orchestration/threads/source/transcript";
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum DropCase {
+        Local,
+        Disabled,
+        Loading,
+        Full,
+    }
+
+    const DROP_CASES: [DropCase; 4] = [
+        DropCase::Local,
+        DropCase::Disabled,
+        DropCase::Loading,
+        DropCase::Full,
+    ];
+
+    /// Props must be JS values, so the case travels as its discriminant, its index here.
+    #[derive(Clone, PartialEq, Props)]
+    struct ComposerFixture {
+        case: u16,
+    }
+
+    #[component]
+    fn MountedThreadComposer(props: ComposerFixture) -> impl IntoElement {
         use crate::runtime::{Rt, host::Choice, tasks::TaskOwner};
+        use serde_json::json;
         use std::rc::Rc;
         use t3_client::{
             ClientStore,
             composition::{ClientRuntime, Spawner},
-            testing::environment::{self, FakeEnvironment},
+            testing::environment::{self, FakeEnvironment, NOW},
+            thread_views::{composer::target::ComposerTarget, link_request::serve_peer_links},
         };
-        use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
+        use t3_contracts::{
+            chat_attachment::PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+            orchestration_v2::OrchestrationV2CreationSource,
+        };
 
         crate::theme::install(&crate::theme::ThemeChoice::default());
         let owner = TaskOwner::here();
         let spawn: Spawner = Rc::new(move |future| owner.spawn(future));
         let server = FakeEnvironment::new("machine", spawn.clone());
+        let remote =
+            FakeEnvironment::at_origin("remote", "https://remote.example.test", spawn.clone());
+        let case = DROP_CASES[usize::from(props.case)];
+        serve_peer_links(&server);
+        server.set_permissions(&["orchestration:read", "orchestration:operate", "access:read"]);
+        server.edit_config(|config| {
+            config["environment"]["capabilities"]["peerLinks"] = json!(true);
+            config["environment"]["capabilities"]["fileAttachments"] =
+                json!({"maxUploadBytes": 1024 * 1024});
+            config["settings"]["linkedEnvironmentsEnabled"] = json!(true);
+        });
+        server.reply("peerLinks.list", Ok(json!({"links":[]})));
         server.set_shell(environment::shell(&[
             ("destination", "Destination"),
             ("source", "Child thread"),
         ]));
-        server.set_thread(
-            "destination",
-            environment::projection(
-                "destination",
-                "Destination",
-                serde_json::json!([]),
-                serde_json::json!([]),
-            ),
-        );
+        let mut projection =
+            environment::projection("destination", "Destination", json!([]), json!([]));
+        if case == DropCase::Disabled {
+            projection["runtimeRequests"] = json!([{
+                "id":"request","nodeId":"node","providerTurnId":null,"nativeRequestRef":null,
+                "kind":"user_input","status":"pending","responseCapability":{"type":"live","providerSessionId":"session"},
+                "createdAt":NOW,"resolvedAt":null
+            }]);
+            projection["turnItems"] = json!([{
+                "type":"user_input_request","id":"input","threadId":"destination","runId":null,
+                "nodeId":"node","providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,
+                "parentItemId":null,"ordinal":0,"status":"running","title":null,"startedAt":null,
+                "completedAt":null,"updatedAt":NOW,"requestId":"request","questions":[{
+                    "id":"answer","header":"Question","question":"Choose a scope","allowCustomAnswer":false,
+                    "options":[{"label":"Source only","description":"Use the source","value":"source"}]
+                }]
+            }]);
+        }
+        server.set_thread("destination", projection);
+        let requested = stored(Some(remote.defer_http("GET", TRANSCRIPT_PATH)));
         let key = thread("destination");
         let store = ClientStore::default();
         let client = ClientRuntime::new(
-            server.platform(),
+            server.platform().with_environment(&remote),
             store.clone(),
             OrchestrationV2CreationSource::Web,
             spawn,
@@ -517,12 +696,29 @@ mod tests {
         provide_context(Rt::new(store, Rc::new(client.clone()), Choice::Demo));
         provide_context(Navigator::new(Route::Thread(key.clone())));
         let ready = signal(false);
+        let reservations = stored(Vec::new());
         let starting = client.clone();
         let opening = key.clone();
+        let local_pairing = server.pairing();
+        let remote_pairing = remote.pairing();
         owner.spawn(async move {
-            starting.pair(server.pairing()).await.unwrap();
+            starting.pair(local_pairing).await.unwrap();
+            if case != DropCase::Local {
+                starting.pair(remote_pairing).await.unwrap();
+            }
             starting.composer_drafts().load().await.unwrap();
             starting.open_thread(&opening);
+            if case == DropCase::Full {
+                let attachments = starting
+                    .composer_attachments(&ComposerTarget::Thread(opening))
+                    .unwrap();
+                reservations.with(|held| {
+                    held.extend(
+                        (0..PROVIDER_SEND_TURN_MAX_ATTACHMENTS)
+                            .map(|_| attachments.reserve_thread_import().unwrap()),
+                    );
+                });
+            }
             ready.set(true);
         });
         let drag = ThreadContextDrag::here().unwrap();
@@ -546,41 +742,129 @@ mod tests {
                 );
             }
         });
-        view()
+        let traffic = signal(String::new());
+        let errors = client.thread_actions();
+        let errored = key.clone();
+        let contents = view()
             .app_class(tw("flex h-full w-full flex-col"))
-            .child(when(
-                move || ready.get(),
-                move || {
-                    control("Drop child thread", move || {
-                        owner.spawn(async move {
-                            let bounds = composer.measure().await.unwrap();
-                            let point = point(bounds.page.x + px(140.0), bounds.page.y + px(25.0));
-                            drag.move_to(point, "Child thread".into(), 1);
-                            drag.drop_at(point, thread_drag_payload(&[thread("source")]).unwrap());
-                        });
-                    })
-                },
-            ))
+            .child(when(ready, move || {
+                control("Drop child thread", move || {
+                    owner.spawn(async move {
+                        let bounds = composer.measure().await.unwrap();
+                        let point = point(bounds.page.x + px(140.0), bounds.page.y + px(25.0));
+                        let mut source = thread("source");
+                        if case != DropCase::Local {
+                            source.environment = EnvironmentId("remote".into());
+                        }
+                        drag.move_to(point, "Child thread".into(), 1);
+                        drag.drop_at(point, thread_drag_payload(&[source]).unwrap());
+                    });
+                })
+            }))
+            .child((case != DropCase::Local).then(|| {
+                view()
+                    .child(control("Read drop traffic", move || {
+                        traffic.set(format!(
+                            "Peer reads: {}, sends: {}, error: {}",
+                            server.calls("peerLinks.list").len(),
+                            server.calls("orchestration.dispatchCommand").len(),
+                            errors
+                                .local_thread_error(&errored)
+                                .unwrap_or_else(|| "none".into())
+                        ));
+                    }))
+                    .child(control("Finish transcript request", move || {
+                        requested
+                            .with(Option::take)
+                            .unwrap()
+                            .send(Ok((404, json!({}))))
+                            .unwrap();
+                    }))
+                    .child(text(move || traffic.get()))
+            }))
             .child(view().element_ref(&composer).child(
                 crate::screens::thread::composer::thread_composer(client, key),
             ))
-            .child(when(
-                move || has_context.get(),
-                || text(String::from("Child reference in draft")),
-            ))
+            .child(when(has_context, || {
+                text(String::from("Child reference in draft"))
+            }));
+        crate::ui::toast::toast_provider(contents, crate::ui::toast::Position::TopRight)
     }
 
-    #[test]
-    fn the_thread_composer_turns_a_scoped_drop_into_draft_context() {
+    fn mount_thread_composer(case: DropCase) -> Headless {
         let mut app = Headless::start(EngineConfig {
             ui_sets: crate::registries(),
             viewport: size(px(900.0), px(600.0)),
-            ..EngineConfig::new(Root::of::<MountedThreadComposer>())
+            ..EngineConfig::new(Root::new::<MountedThreadComposer>(move || {
+                ComposerFixture { case: case as u16 }
+            }))
         })
         .unwrap();
         app.wait_for("role:button[Drop child thread]").unwrap();
         app.wait_for("id:thread-context-drop").unwrap();
+        app
+    }
+
+    /// The fake servers' counters are not reactive, so read them again until they match.
+    fn wait_for_traffic(app: &mut Headless, expected: &str) {
+        let deadline = std::time::Instant::now() + WAIT;
+        loop {
+            app.press("role:button[Read drop traffic]").unwrap();
+            if app
+                .wait_for_within(expected, std::time::Duration::from_millis(100))
+                .is_ok()
+            {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "drop traffic never read {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_thread_composer_turns_a_scoped_drop_into_draft_context() {
+        let mut app = mount_thread_composer(DropCase::Local);
         app.press("role:button[Drop child thread]").unwrap();
         app.wait_for("Child reference in draft").unwrap();
+    }
+
+    #[test]
+    fn a_disabled_composer_does_not_start_resolving_a_thread_drop() {
+        let mut app = mount_thread_composer(DropCase::Disabled);
+        app.wait_for("Choose a scope").unwrap();
+        app.press("role:button[Drop child thread]").unwrap();
+        app.settle();
+        wait_for_traffic(&mut app, "Peer reads: 0, sends: 0, error: none");
+    }
+
+    #[test]
+    fn a_transcript_in_flight_blocks_the_mounted_submit_action() {
+        let mut app = mount_thread_composer(DropCase::Loading);
+        app.type_text("id:composer-editor", "Use the thread context")
+            .unwrap();
+        app.press("role:button[Drop child thread]").unwrap();
+        app.settle();
+        wait_for_traffic(&mut app, "Peer reads: 1, sends: 0, error: none");
+        app.press("role:button[Submit message]").unwrap();
+        app.wait_for("Still bringing attached context into this message.")
+            .unwrap();
+        wait_for_traffic(&mut app, "Peer reads: 1, sends: 0, error: none");
+        app.press("role:button[Finish transcript request]").unwrap();
+        app.wait_for("Unable to read the dropped thread").unwrap();
+        app.press("role:button[Submit message]").unwrap();
+        wait_for_traffic(&mut app, "Peer reads: 1, sends: 1, error: none");
+    }
+
+    #[test]
+    fn a_full_composer_explains_why_it_cannot_import_a_thread() {
+        let mut app = mount_thread_composer(DropCase::Full);
+        app.press("role:button[Drop child thread]").unwrap();
+        app.settle();
+        wait_for_traffic(
+            &mut app,
+            "Peer reads: 1, sends: 0, error: You can attach up to 100 files per message.",
+        );
     }
 }

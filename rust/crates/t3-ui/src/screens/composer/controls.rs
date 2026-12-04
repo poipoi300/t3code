@@ -463,7 +463,6 @@ mod tests {
     #[derive(Clone, PartialEq, Props)]
     struct FixtureProps {
         width: f32,
-        wide_actions: bool,
         context: bool,
     }
 
@@ -489,44 +488,40 @@ mod tests {
             disabled: computed(|| false),
             choose: Rc::new(move |mode| current.set(mode)),
         };
+        let host = signal(0.0);
         let permissions = if props.context {
             control.context_chip().into_element()
         } else {
-            control
-                .footer(
-                    computed(move || compact_footer(props.width, props.wide_actions)),
-                    computed(|| false),
-                    None,
-                )
-                .into_element()
+            let (overflow, icon_only) = control.fit(host, computed(|| 160.0), computed(|| false));
+            control.footer(overflow, icon_only, None).into_element()
         };
         view()
             .app_class(tw("flex items-start p-4"))
-            .child(permissions)
+            .child(
+                view()
+                    .w(px(props.width))
+                    .on_layout(move |bounds: &Bounds<Points>| {
+                        host.set(bounds.size.width.0);
+                    })
+                    .child(permissions),
+            )
             .child(text(move || t(runtime_mode_label(&current.get()))))
     }
 
     #[test]
-    fn compact_control_at_the_footer_breakpoints_chooses_permissions() {
-        for (width, wide_actions, compact) in [
-            (619.0, false, true),
-            (620.0, false, false),
-            (779.0, true, true),
-            (780.0, true, false),
-        ] {
+    fn measured_footer_overflow_chooses_permissions() {
+        for (width, compact) in [(191.0, true), (193.0, false), (300.0, false)] {
             let mut app = Headless::start(EngineConfig {
                 ui_sets: crate::registries(),
                 ..EngineConfig::new(Root::new::<PermissionControls>(move || FixtureProps {
                     width,
-                    wide_actions,
                     context: false,
                 }))
             })
             .unwrap();
-            app.wait_for("Auto").unwrap();
             let overflow = "role:button[More composer controls]";
-            assert_eq!(app.screen().matches(overflow).unwrap(), compact);
             if compact {
+                app.wait_for(overflow).unwrap();
                 app.press(overflow).unwrap();
                 app.wait_for("role:menuitemradio[Full access]").unwrap();
                 let _ = app.press("role:menuitemradio[Full access]");
@@ -535,11 +530,9 @@ mod tests {
                 app.wait_for("Supervised").unwrap();
                 assert!(!app.screen().matches(overflow).unwrap());
             } else {
-                assert!(
-                    app.screen()
-                        .matches("role:button[Permissions: Auto]")
-                        .unwrap()
-                );
+                app.wait_for("role:button[Permissions: Auto]").unwrap();
+                app.settle();
+                assert!(!app.screen().matches(overflow).unwrap());
             }
         }
     }
@@ -550,7 +543,6 @@ mod tests {
             ui_sets: crate::registries(),
             ..EngineConfig::new(Root::new::<PermissionControls>(|| FixtureProps {
                 width: 600.0,
-                wide_actions: false,
                 context: true,
             }))
         })
