@@ -572,10 +572,7 @@ mod http_transport {
                 if method == Method::HEAD || length == 0 {
                     return Ok(response(status, headers, Body::empty()));
                 }
-                if offset
-                    .checked_add(length)
-                    .is_none_or(|end| end > 9_007_199_254_740_991)
-                {
+                if !t3_workspace::assets::media_range_is_safe(offset, length) {
                     return Ok((
                         StatusCode::PAYLOAD_TOO_LARGE,
                         "File is too large to preview.",

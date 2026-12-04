@@ -411,3 +411,97 @@ async fn ranged_reads_stay_inside_the_workspace() {
     }
     fixture.close().await;
 }
+
+/// The large-text viewer reads one file through many ranges of one `media-file` URL. The URL
+/// names the file's canonical path, and `resolveAsset` (apps/server/src/assets/AssetAccess.ts)
+/// answers a request only while that path still resolves to itself. A file moved out of the
+/// workspace on the same filesystem keeps its device, inode and single link, so a link planted
+/// at its path, or at a folder above it, between two ranges must end the read.
+#[tokio::test]
+async fn a_read_ends_when_a_link_replaces_the_file_between_two_ranges() {
+    let fixture = Fixture::new().await;
+    let outside = fixture.temp.path().join("moved-out");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::create_dir(fixture.root.join("deep")).unwrap();
+    for (name, moved) in [("swap.txt", "swap.txt"), ("deep/swap.txt", "deep")] {
+        let file = fixture.root.join(name);
+        std::fs::write(&file, b"PUBLIC_HEAD_SECRET_TAIL").unwrap();
+        let asset = url(&fixture, large_text(&file.to_string_lossy())).await;
+        let first = get(&fixture, &asset, &[HeaderValue::from_static("bytes=0-10")]).await;
+        assert_eq!((first.status, &first.body[..]), (206, &b"PUBLIC_HEAD"[..]));
+        let moved_from = fixture.root.join(moved);
+        let moved_to = outside.join(name.replace('/', "-"));
+        std::fs::rename(&moved_from, &moved_to).unwrap();
+        std::os::unix::fs::symlink(&moved_to, &moved_from).unwrap();
+        let second = fixture
+            .http
+            .get(&asset)
+            .header("range", "bytes=11-22")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(second.status(), 404, "{name}");
+        let body = second.bytes().await.unwrap();
+        assert!(
+            !body.windows(6).any(|w| w == b"SECRET"),
+            "{name} served the moved file"
+        );
+    }
+    fixture.close().await;
+}
+
+/// `streamMediaFile` (apps/server/src/assets/MediaFile.ts) refuses a read whose last byte,
+/// `offset + length - 1`, is past `Number.MAX_SAFE_INTEGER`, so the byte at that index is still
+/// served. `assetByteRange` already answers 416 for a range ending past it, which leaves the
+/// whole-file read of a larger file as the only 413. The files are sparse; a filesystem that
+/// cannot hold a file that large skips the check and says so.
+#[tokio::test]
+async fn a_read_may_end_on_the_byte_at_the_largest_safe_integer() {
+    const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+    let fixture = Fixture::new().await;
+    let mut assets = Vec::new();
+    for size in [MAX_SAFE_INTEGER + 1, MAX_SAFE_INTEGER + 2] {
+        let path = fixture.root.join(format!("huge-{size}.bin"));
+        let mut file = std::fs::File::create(&path).unwrap();
+        if let Err(error) = file.set_len(size) {
+            assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge, "{error}");
+            eprintln!("skipped: this filesystem cannot hold a sparse file of 2^53 bytes");
+            fixture.close().await;
+            return;
+        }
+        file.seek(SeekFrom::Start(MAX_SAFE_INTEGER)).unwrap();
+        file.write_all(b"Z").unwrap();
+        drop(file);
+        assets.push(url(&fixture, large_text(&path.to_string_lossy())).await);
+    }
+    let last_safe = format!("bytes={MAX_SAFE_INTEGER}-{MAX_SAFE_INTEGER}");
+    let answer = get(
+        &fixture,
+        &assets[0],
+        &[HeaderValue::from_str(&last_safe).unwrap()],
+    )
+    .await;
+    assert_eq!((answer.status, &answer.body[..]), (206, &b"Z"[..]));
+    assert_eq!(
+        answer.content_range,
+        Some(format!(
+            "bytes {MAX_SAFE_INTEGER}-{MAX_SAFE_INTEGER}/{}",
+            MAX_SAFE_INTEGER + 1
+        ))
+    );
+    // (asset, range, status): the whole of each file, and a range ending past the safe integer.
+    for (asset, range, status) in [
+        (&assets[0], None, 200),
+        (&assets[1], None, 413),
+        (&assets[1], Some(format!("bytes={MAX_SAFE_INTEGER}-")), 416),
+    ] {
+        let mut request = fixture.http.get(asset);
+        if let Some(range) = &range {
+            request = request.header("range", range);
+        }
+        // Only the status is read; the 200 would stream petabytes of zeros.
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), status, "{asset} {range:?}");
+    }
+    fixture.close().await;
+}

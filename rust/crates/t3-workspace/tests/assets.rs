@@ -961,3 +961,205 @@ async fn media_urls_refuse_provider_session_snapshots() {
             .is_err()
     );
 }
+
+/// Every grant follows links only when its URL is issued, as `resolveAsset` in
+/// apps/server/src/assets/AssetAccess.ts re-checks the canonical path on every request. Moving a
+/// granted file, or a folder above it, out to another folder on the same filesystem keeps its
+/// device, inode and single link, so only the path check stops a link planted where it was.
+/// Attachments are checked for the file alone: the configured attachments folder may itself be
+/// an alias, which `attachment_file` resolves once by design.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_granted_path_swapped_for_a_link_after_issuance_serves_nothing() {
+    let temp = tempfile::tempdir().expect("test fixture");
+    let root = fs::canonicalize(temp.path()).expect("test fixture");
+    let service = service(&root);
+    let project = root.join("project");
+    let outside = root.join("outside");
+    fs::create_dir_all(&outside).expect("test fixture");
+    fs::create_dir(&service.attachments_dir).expect("test fixture");
+    let media = |path: &str| AssetResource::MediaFile {
+        thread_id: ThreadId("thread".into()),
+        path: Text(project.join(path).to_string_lossy().into()),
+        disposition: Some(DownloadDisposition::Attachment),
+        host_only: None,
+    };
+    let favicon = || AssetResource::ProjectFavicon {
+        cwd: Text(project.to_string_lossy().into()),
+        path: None,
+    };
+    let attachment = attachments::create_id("thread", None).expect("id");
+    put(&root, &format!("attachments/{attachment}.png"), "attached");
+    let external_leaf = root.join("icons-leaf/favicon.svg");
+    let external_folder = root.join("icons-folder/favicon.svg");
+    /// (label, resource, project favicon path, the name the URL asks for, the path moved out)
+    type Case<'a> = (
+        &'a str,
+        AssetResource,
+        Option<String>,
+        Option<&'a str>,
+        PathBuf,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            "media file",
+            media("large.txt"),
+            None,
+            None,
+            project.join("large.txt"),
+        ),
+        (
+            "media folder",
+            media("deep/large.txt"),
+            None,
+            None,
+            project.join("deep"),
+        ),
+        (
+            "workspace file",
+            workspace("p.png"),
+            None,
+            None,
+            project.join("p.png"),
+        ),
+        (
+            "workspace folder",
+            workspace("img/p.png"),
+            None,
+            None,
+            project.join("img"),
+        ),
+        (
+            "html dependency file",
+            workspace("site/index.html"),
+            None,
+            Some("app.js"),
+            project.join("site/app.js"),
+        ),
+        (
+            "html dependency folder",
+            workspace("site/index.html"),
+            None,
+            Some("lib/dep.js"),
+            project.join("site/lib"),
+        ),
+        (
+            "favicon file",
+            favicon(),
+            Some("icons/a.svg".into()),
+            None,
+            project.join("icons/a.svg"),
+        ),
+        (
+            "favicon folder",
+            favicon(),
+            Some("icons2/b.svg".into()),
+            None,
+            project.join("icons2"),
+        ),
+        (
+            "external favicon file",
+            favicon(),
+            Some(external_leaf.to_string_lossy().into()),
+            None,
+            external_leaf.clone(),
+        ),
+        (
+            "external favicon folder",
+            favicon(),
+            Some(external_folder.to_string_lossy().into()),
+            None,
+            root.join("icons-folder"),
+        ),
+        (
+            "attachment file",
+            AssetResource::Attachment {
+                attachment_id: Text(attachment.clone()),
+                file_name: None,
+                mime_type: None,
+                disposition: Some(AssetDisposition::Inline),
+                render_intent: None,
+            },
+            None,
+            None,
+            service.attachments_dir.join(format!("{attachment}.png")),
+        ),
+    ];
+    for path in [
+        "large.txt",
+        "deep/large.txt",
+        "p.png",
+        "img/p.png",
+        "site/index.html",
+        "site/app.js",
+        "site/lib/dep.js",
+        "icons/a.svg",
+        "icons2/b.svg",
+    ] {
+        put(&project, path, "PUBLIC_HEAD_SECRET_TAIL");
+    }
+    put(&root, "icons-leaf/favicon.svg", "<svg/>");
+    put(&root, "icons-folder/favicon.svg", "<svg/>");
+    let mut followed = Vec::new();
+    for (index, (label, resource, favicon_path, asked, moved)) in cases.into_iter().enumerate() {
+        let context = AssetContext {
+            workspace_root: Some(&project),
+            project_favicon_path: favicon_path.as_deref(),
+            ..Default::default()
+        };
+        let issued = service
+            .issue_url(resource, context, 100)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        let (token, name) = url_parts(&issued.relative_url.0);
+        let name = asked.unwrap_or(name);
+        // The control: the grant answers until the swap.
+        assert!(
+            service
+                .resolve(token, name, 101)
+                .await
+                .expect("resolve")
+                .is_some(),
+            "{label} before the swap"
+        );
+        let moved_to = outside.join(index.to_string());
+        fs::rename(&moved, &moved_to).expect("move out");
+        std::os::unix::fs::symlink(&moved_to, &moved).expect("plant link");
+        if service
+            .resolve(token, name, 102)
+            .await
+            .expect("resolve")
+            .is_some()
+        {
+            followed.push(label);
+        }
+    }
+    assert!(
+        followed.is_empty(),
+        "followed a link planted after issuance: {followed:?}"
+    );
+}
+
+/// `streamMediaFile` checks the last byte a range reads, `offset + length - 1`, against
+/// `Number.MAX_SAFE_INTEGER`, so the byte at that index is still readable.
+#[test]
+fn a_media_range_may_end_on_the_largest_safe_integer() {
+    const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+    for (offset, length, safe) in [
+        (0, 1, true),
+        (0, 0, false),
+        (MAX_SAFE_INTEGER, 1, true),
+        (MAX_SAFE_INTEGER, 2, false),
+        (MAX_SAFE_INTEGER + 1, 1, false),
+        (0, MAX_SAFE_INTEGER + 1, true),
+        (0, MAX_SAFE_INTEGER + 2, false),
+        (u64::MAX, 1, false),
+        (1, u64::MAX, false),
+    ] {
+        assert_eq!(
+            media_range_is_safe(offset, length),
+            safe,
+            "{offset} + {length}"
+        );
+    }
+}

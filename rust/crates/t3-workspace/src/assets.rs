@@ -772,9 +772,14 @@ impl AssetAccess {
                 if decoded.as_deref() != Some(&basename(&path)) {
                     return Ok(None);
                 }
-                let Some(path) = self.canonical_file(&path) else {
+                // Links are followed only when the URL is issued: the signed path is already
+                // canonical, so a path that now resolves anywhere else had a link swapped in.
+                let Some(canonical) = self.canonical_file(&path) else {
                     return Ok(None);
                 };
+                if canonical != path {
+                    return Ok(None);
+                }
                 let mime = if download == Some(true) {
                     Some("application/octet-stream")
                 } else {
@@ -1020,6 +1025,16 @@ fn file_identity(path: &Path) -> Result<FileIdentity> {
     let (device, inode, _) = crate::scoped::identity(&file)?;
     Ok(FileIdentity { device, inode })
 }
+/// Whether `length` bytes from `offset` can be read, as `streamMediaFile` in
+/// apps/server/src/assets/MediaFile.ts decides: the range is not empty and its last byte, the
+/// inclusive end `offset + length - 1`, is at most `Number.MAX_SAFE_INTEGER`.
+pub fn media_range_is_safe(offset: u64, length: u64) -> bool {
+    const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+    length > 0
+        && offset
+            .checked_add(length - 1)
+            .is_some_and(|last| last <= MAX_SAFE_INTEGER)
+}
 pub struct OpenMediaFile {
     pub file: File,
     pub identity: FileIdentity,
@@ -1057,11 +1072,7 @@ impl OpenMediaFile {
         }))
     }
     pub fn read_range(&mut self, offset: u64, length: u64) -> Result<Vec<u8>> {
-        if length == 0
-            || offset
-                .checked_add(length)
-                .is_none_or(|end| end > 9_007_199_254_740_991)
-        {
+        if !media_range_is_safe(offset, length) {
             return Err(Error::Invalid("invalid media range".into()));
         }
         self.file
