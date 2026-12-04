@@ -782,6 +782,28 @@ mod tests {
         assert!(image_paths(&long, false).is_empty());
     }
 
+    /// A wide GFM table header over `rows` one-cell rows: `to_html` pads each row to the header's
+    /// width, `rows²` cells in all.
+    fn padded_gfm_table(rows: usize) -> String {
+        format!(
+            "![ok](/work/ok.png)\n\n{}\n{}\n{}",
+            "|a".repeat(rows),
+            "|-".repeat(rows),
+            "b\n".repeat(rows),
+        )
+    }
+
+    #[test]
+    fn a_padded_table_is_refused_before_it_is_built() {
+        // 96 KB, within `MAX_REPLY_BYTES`, that pads to 256 million cells: the table budget must
+        // refuse it from the markdown tree, before the HTML or its parse is built. Built first,
+        // it took over 20 minutes; the bounded reader fails this in seconds instead.
+        let reply = padded_gfm_table(16_000);
+        assert!((90 * 1024..=MAX_REPLY_BYTES).contains(&reply.len()));
+        let (paths, _) = read_within(&reply, TABLE_READ_LIMIT);
+        assert!(paths.is_empty());
+    }
+
     #[test]
     fn oversized_tables_do_not_exhaust_memory_and_keep_outside_images() {
         // 48 KB HTML table with colspan=64 and empty rows (previously OOM-killed at 6 GB).
@@ -790,20 +812,15 @@ mod tests {
             "<td colspan=64>x</td>".repeat(1_300),
             "<tr></tr>\n".repeat(3_900),
         );
-        assert_eq!(image_paths(&html, false), ["/work/ok.png"]);
+        assert_eq!(read_within(&html, TABLE_READ_LIMIT).0, ["/work/ok.png"]);
 
         // 24 KB and 96 KB GFM tables with wide headers and short body rows: the guest page reader
         // degrades the table without OOM and keeps the outside image, while `image_paths` refuses
         // the reply fail-closed before `to_html` can pad phantom `<td>` cells into O(cols × rows).
         for n in [4_000usize, 16_000usize] {
-            let gfm = format!(
-                "![ok](/work/ok.png)\n\n{}\n{}\n{}",
-                "|a".repeat(n),
-                "|-".repeat(n),
-                "b\n".repeat(n),
-            );
+            let gfm = padded_gfm_table(n);
             assert_eq!(page::image_sources(&gfm, false), ["/work/ok.png"]);
-            assert!(image_paths(&gfm, false).is_empty());
+            assert!(read_within(&gfm, TABLE_READ_LIMIT).0.is_empty());
         }
 
         // Round 3 Finding 1 (`B3_trick_500`): a 1-column table followed by a heading and a
@@ -819,12 +836,7 @@ mod tests {
         while trick.len() + block.len() <= MAX_REPLY_BYTES {
             trick.push_str(&block);
         }
-        let (paths, cost) = read_with_cost(&trick);
-        assert!(paths.is_empty());
-        assert!(
-            cost < std::time::Duration::from_secs(5),
-            "evasion multi-table reply took too long: {cost:?}"
-        );
+        assert!(read_within(&trick, TABLE_READ_LIMIT).0.is_empty());
 
         // UI table-cap parity: an image inside a table past the UI's 2,000-cell cap is degraded
         // to text by the guest page and must not be authorised, while an outside image still is.
@@ -835,7 +847,10 @@ mod tests {
             "|x".repeat(49),
             "b\n".repeat(49),
         );
-        assert_eq!(image_paths(&medium_table, false), ["/work/outside.png"]);
+        assert_eq!(
+            read_within(&medium_table, TABLE_READ_LIMIT).0,
+            ["/work/outside.png"]
+        );
     }
 
     #[test]
@@ -900,24 +915,73 @@ mod tests {
         }
     }
 
+    /// The CPU time a table reply may take on the reader thread.
+    const TABLE_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+    /// The CPU time any other reply here may take: the slowest shapes cost a few seconds in a
+    /// debug build.
+    const READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// The CPU time the thread at `/proc/<task>` has spent, from its scheduler statistics (in
+    /// nanoseconds); `None` where the kernel does not keep them.
+    fn task_cpu_time(task: &std::path::Path) -> Option<std::time::Duration> {
+        let stats =
+            std::fs::read_to_string(std::path::Path::new("/proc").join(task).join("schedstat"))
+                .ok()?;
+        let nanos = stats.split_whitespace().next()?.parse().ok()?;
+        Some(std::time::Duration::from_nanos(nanos))
+    }
+
     /// What `image_paths` reads from `reply`, and the CPU time it took on the reader thread that
     /// does it: `image_paths` only waits on that thread, so its own caller's CPU time would be
     /// about nothing. CPU time, not wall-clock time: other tests and builds cannot inflate it.
-    fn read_with_cost(reply: &str) -> (Vec<String>, std::time::Duration) {
+    ///
+    /// The test thread watches the reader and fails as soon as it has spent `limit`, so a reply
+    /// that would take minutes fails in seconds. Where the kernel shows no thread's CPU time it
+    /// watches the wall clock instead, at four times `limit`. A reader that ran past the limit is
+    /// left running until the test process ends.
+    fn read_within(reply: &str, limit: std::time::Duration) -> (Vec<String>, std::time::Duration) {
         assert!(
             reply.len() <= MAX_REPLY_BYTES,
             "image_paths would not read it"
         );
-        in_reader_thread(|| {
-            let t0 = thread_cpu_time();
-            let paths = shown_paths(reply, false);
-            (paths, thread_cpu_time() - t0)
-        })
-        .expect("the reader runs")
+        let reply = reply.to_owned();
+        let (task_sender, task) = std::sync::mpsc::channel();
+        let reader = std::thread::Builder::new()
+            .stack_size(PARSE_STACK_BYTES)
+            .spawn(move || {
+                let _ = task_sender.send(std::fs::read_link("/proc/thread-self").ok());
+                let t0 = thread_cpu_time();
+                let paths = shown_paths(&reply, false);
+                (paths, thread_cpu_time() - t0)
+            })
+            .expect("the reader starts");
+        let task = task.recv().expect("the reader names its thread");
+        let started = std::time::Instant::now();
+        while !reader.is_finished() {
+            let spent = task.as_deref().and_then(task_cpu_time);
+            match spent {
+                Some(spent) => assert!(
+                    spent < limit,
+                    "the reader spent {spent:?} of CPU, past its {limit:?}, and is still reading"
+                ),
+                None => assert!(
+                    started.elapsed() < limit * 4,
+                    "the reader is still reading after {:?}",
+                    started.elapsed()
+                ),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let (paths, cost) = reader.join().expect("the reader finished");
+        assert!(
+            cost < limit,
+            "the reader spent {cost:?}, past its {limit:?}"
+        );
+        (paths, cost)
     }
 
     fn parse_cost(reply: &str) -> std::time::Duration {
-        read_with_cost(reply).1
+        read_within(reply, READ_LIMIT).1
     }
 
     #[test]
@@ -954,6 +1018,40 @@ mod tests {
         assert!(
             cost > std::time::Duration::from_millis(10),
             "the cost of reading a 10,000-level list was only {cost:?}: the wrong thread was timed"
+        );
+        #[cfg(target_os = "linux")]
+        assert_the_clock_counts_only_the_calling_threads_work();
+    }
+
+    /// The clock is the calling thread's own: neither the wall clock, which runs on while the
+    /// thread sleeps, nor the process's, which other threads' work adds to.
+    #[cfg(target_os = "linux")]
+    fn assert_the_clock_counts_only_the_calling_threads_work() {
+        let spin = std::time::Duration::from_millis(300);
+        let t0 = thread_cpu_time();
+        std::thread::sleep(spin);
+        let slept = thread_cpu_time() - t0;
+        assert!(
+            slept < spin / 3,
+            "sleeping {spin:?} cost {slept:?}: the clock is not the thread's CPU time"
+        );
+        // A sibling works for 300 ms of its own CPU (or ten seconds, on a clock that never moves)
+        // while this thread waits for it.
+        let t0 = thread_cpu_time();
+        std::thread::spawn(move || {
+            let start = thread_cpu_time();
+            let wall = std::time::Instant::now();
+            let mut sum = 0_u64;
+            while thread_cpu_time() - start < spin && wall.elapsed() < spin * 33 {
+                sum = std::hint::black_box(sum.wrapping_add(1));
+            }
+        })
+        .join()
+        .expect("the sibling spins");
+        let waited = thread_cpu_time() - t0;
+        assert!(
+            waited < spin / 3,
+            "waiting on a sibling's {spin:?} of work cost {waited:?}: the clock counts other threads"
         );
     }
 
