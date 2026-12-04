@@ -698,7 +698,7 @@ impl Platform for EnvironmentPlatform {
             };
             let scripted = {
                 let mut state = server.state.borrow_mut();
-                if path.starts_with("/api/voice/") {
+                if path.starts_with("/api/voice/") || path == "/api/auth/websocket-ticket/media" {
                     let parsed = serde_json::from_slice::<Value>(&request.body).ok();
                     state.http_calls.push((
                         request.method.clone(),

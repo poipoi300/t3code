@@ -214,6 +214,9 @@ pub enum StreamEnd {
     Failed(String),
     /// The hub refused the ticket; mint a new one and run again.
     Unauthorized,
+    /// The hub refused the input socket by name (an HTTP 401 or 403 upgrade, or a 1008 or 4401
+    /// close). A new ticket fixes an expired one but not a connection that may only watch.
+    InputRefused,
 }
 
 type Notify = Rc<dyn Fn(&StreamState)>;
@@ -341,7 +344,7 @@ impl<P: Platform + Clone + 'static> DeviceStream<P> {
             StreamEnd::Failed(message) => {
                 core.shared.borrow_mut().session.fail(message.clone());
             }
-            StreamEnd::Unauthorized => {
+            StreamEnd::Unauthorized | StreamEnd::InputRefused => {
                 core.shared.borrow_mut().session.status = StreamStatus::Unauthorized;
             }
         }
@@ -658,7 +661,7 @@ impl<P: Platform + Clone + 'static> Core<P> {
             self.emit();
             if !retry {
                 return match self.shared.borrow().session.status.clone() {
-                    StreamStatus::Unauthorized => StreamEnd::Unauthorized,
+                    StreamStatus::Unauthorized => StreamEnd::InputRefused,
                     StreamStatus::Failed(message) => StreamEnd::Failed(message),
                     _ => StreamEnd::Stopped,
                 };

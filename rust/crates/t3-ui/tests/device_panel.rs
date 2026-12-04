@@ -60,6 +60,7 @@ enum Scenario {
     FoldError,
     BadImage,
     InputDown,
+    InputRefused,
 }
 
 impl Scenario {
@@ -75,6 +76,7 @@ impl Scenario {
                 | Self::FoldError
                 | Self::BadImage
                 | Self::InputDown
+                | Self::InputRefused
         )
     }
 
@@ -150,6 +152,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         15 => Scenario::FoldError,
         16 => Scenario::BadImage,
         17 => Scenario::InputDown,
+        18 => Scenario::InputRefused,
         _ => panic!("unknown fixture"),
     };
     t3_ui::theme::install(&Default::default());
@@ -164,6 +167,9 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     host_server.set_permissions(scenario.grants());
     let ok = state(true, true, false);
     let verified = signal(false);
+    // InputRefused: the input attempts have reached their bound, and the screenshots by then.
+    let bounded = signal(false);
+    let shots_at_bound = stored(0_usize);
     let key = stored(ThreadKey {
         environment: EnvironmentId("host".into()),
         thread: ThreadId("thread".into()),
@@ -325,11 +331,37 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         Scenario::InputDown => {
             // Frames keep coming, but no input socket ever opens.
             host_server.stream_snapshot(STATE, vec![state(true, true, true)]);
-            for _ in 0..60 {
+            for _ in 0..120 {
                 host_server.hub().push_still(HubReply::Body(png()));
             }
             let platform = host_server.platform().fake;
             on_key("f7", move |_| platform.advance(300));
+        }
+        Scenario::InputRefused => {
+            // An operator's grant, but the hub refuses every input socket by its status while the
+            // screenshots (under the same ticket) keep coming: the connection may only watch.
+            host_server.stream_snapshot(STATE, vec![state(true, true, true)]);
+            let hub = host_server.hub();
+            for _ in 0..200 {
+                hub.push_still(HubReply::Body(png()));
+            }
+            for _ in 0..12 {
+                hub.push_socket_error(t3_client::platform::PlatformError::SocketHandshakeClosed {
+                    close: t3_client::platform::SocketClose {
+                        code: 1006,
+                        reason: String::new(),
+                    },
+                    http_status: Some(403),
+                });
+            }
+            let platform = host_server.platform().fake;
+            on_key("f7", move |_| platform.advance(300));
+            on_key("f6", move |_| {
+                if hub.socket_urls().len() >= 4 {
+                    let _ = shots_at_bound.replace(hub.screenshot_requests());
+                    bounded.set(true);
+                }
+            });
         }
         Scenario::Tools => {
             host_server.stream_snapshot(STATE, vec![state(true, true, true)]);
@@ -484,7 +516,27 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                     "{} screenshots",
                     hub.screenshot_requests()
                 );
-                assert!(hub.socket_urls().len() >= 3, "the input socket is retried");
+                // Attempts at 0, 1, 3, 7 and 15 s: an unexplained failure is retried past the
+                // bound on refusals, backing off.
+                assert_eq!(hub.socket_urls().len(), 5, "the input socket is retried");
+            }
+            Scenario::InputRefused => {
+                let hub = host_server.hub();
+                // The first socket and one for each of three renewed tickets, then none.
+                assert_eq!(hub.socket_urls().len(), 4, "{:?}", hub.socket_urls());
+                assert_eq!(
+                    host_server
+                        .http_calls("POST", "/api/auth/websocket-ticket/media")
+                        .len(),
+                    4,
+                    "the watch-only mirror minted another ticket"
+                );
+                assert!(
+                    hub.screenshot_requests() >= shots_at_bound.get() + 15,
+                    "the picture stopped at {} screenshots ({} at the bound)",
+                    hub.screenshot_requests(),
+                    shots_at_bound.get()
+                );
             }
             Scenario::BadImage => {
                 assert_eq!(host_server.hub().screenshot_requests(), 1);
@@ -597,6 +649,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                     .child(text("Mount device panel"))
             }))
             .child(when(verified, || text("Verified device requests")))
+            .child(when(bounded, || text("Input attempts reached the bound")))
             .child(when(
                 move || panel.with(|p| p.is_open),
                 move || {
@@ -1021,7 +1074,7 @@ fn a_failing_input_socket_keeps_the_mirror_streaming() {
     app.wait_for("id:device-image").expect("first frame");
     app.wait_for("Input disconnected (input socket refused), reconnecting…")
         .expect("the input banner over the picture");
-    for _ in 0..15 {
+    for _ in 0..55 {
         app.press_key("f7").expect("advance the hub clock");
         app.next_change(std::time::Duration::from_millis(100))
             .expect("apply the step");
@@ -1032,5 +1085,43 @@ fn a_failing_input_socket_keeps_the_mirror_streaming() {
         );
         assert_eq!(app.screen().matches("id:device-image"), Ok(true));
     }
+    verify(&mut app);
+}
+
+/// A connection the hub will not let operate (its input socket refused by status while the
+/// screenshots under the same ticket succeed) renews its ticket a bounded number of times, then
+/// watches on under the last ticket without the input socket or the reconnecting banner.
+#[test]
+fn a_refused_input_socket_stops_renewing_and_keeps_the_picture() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = app(Scenario::InputRefused);
+    app.wait_for("id:device-image").expect("first frame");
+    // Each renewal waits a second of real time; the fake clock drives the picture.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !app.screen().shows("Input attempts reached the bound") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the input socket was not tried four times"
+        );
+        app.press_key("f7").expect("advance the hub clock");
+        app.press_key("f6").expect("check the attempts");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // Long enough for two more renewals, if any were coming.
+    for _ in 0..25 {
+        app.press_key("f7").expect("advance the hub clock");
+        app.next_change(std::time::Duration::from_millis(100))
+            .expect("apply the step");
+    }
+    std::thread::sleep(std::time::Duration::from_millis(2_500));
+    app.press_key("f7").expect("advance the hub clock");
+    app.settle();
+    assert_eq!(app.screen().matches("id:device-image"), Ok(true));
+    let texts = app.screen().texts();
+    assert!(
+        !texts.iter().any(|text| text.contains("reconnecting")),
+        "a banner promised a reconnect: {texts:?}"
+    );
+    assert!(!app.screen().shows("Device hub access was refused"));
     verify(&mut app);
 }

@@ -16,7 +16,7 @@ use t3_client::{
 use t3_contracts::device::DeviceSummary;
 
 /// A hub that refuses a fresh ticket this many times in a row without a frame is not coming back
-/// on its own.
+/// on its own. The same bound applies, counted apart, to input sockets refused before one connects.
 const MAX_TICKET_RENEWALS: u32 = 3;
 const RENEWAL_DELAY: Duration = Duration::from_secs(1);
 
@@ -28,6 +28,8 @@ pub(super) struct Mirror {
     pub hub: Signal<Option<Sensitive<DeviceHubAccess>>>,
     /// Why the stream could not even start (the hub would not give access).
     pub unavailable: Signal<Option<String>>,
+    /// The hub kept refusing the input socket, so the mirror only watches until a reconnect.
+    pub watch_only: Signal<bool>,
     /// Bump to reconnect.
     pub revision: Signal<u32>,
     sender: Stored<Option<InputSender>>,
@@ -40,6 +42,7 @@ impl Mirror {
             state: signal_with(None, SignalEquals::Never),
             hub: signal_with(None, SignalEquals::Never),
             unavailable: signal(None),
+            watch_only: signal(false),
             revision: signal(0),
             sender: stored(None),
             decode_failure: stored(None),
@@ -103,33 +106,49 @@ pub(super) fn start<P: Platform + Clone + 'static>(
         let _ = mirror.decode_failure.replace(None);
         mirror.state.set(None);
         mirror.unavailable.set(None);
+        mirror.watch_only.set(false);
         let access = access.clone();
         let device = device.clone();
         let task = watch(async move {
             let renewals = std::rc::Rc::new(std::cell::Cell::new(0_u32));
+            let input_refusals = std::rc::Rc::new(std::cell::Cell::new(0_u32));
+            // A ticket the hub still shows the picture under, kept when only the input was refused.
+            let mut kept = None;
             loop {
                 let selected = untracked(|| panel.selected()).then(|| panel.thread.get());
                 let service = panel.service.get();
-                let hub = match service
-                    .hub_access(&access, selected.as_ref(), &device.host_id)
-                    .await
-                {
-                    Ok(hub) => hub,
-                    Err(error) => {
-                        mirror.unavailable.set(Some(error.to_string()));
-                        return;
-                    }
+                let hub = match kept.take() {
+                    Some(hub) => hub,
+                    None => match service
+                        .hub_access(&access, selected.as_ref(), &device.host_id)
+                        .await
+                    {
+                        Ok(hub) => hub,
+                        Err(error) => {
+                            mirror.unavailable.set(Some(error.to_string()));
+                            return;
+                        }
+                    },
                 };
                 mirror.hub.set(Some(hub.clone()));
-                let stream = service.stream(&access, hub, &device, simlock);
+                let mut stream_access = access.clone();
+                if untracked(|| mirror.watch_only.get()) {
+                    stream_access.can_operate = false;
+                }
+                let stream = service.stream(&stream_access, hub.clone(), &device, simlock);
                 let _ = mirror.decode_failure.replace(Some(stream.decode_failure()));
                 let streamed = stream
                     .run(&mut receiver, {
                         let renewals = renewals.clone();
+                        let input_refusals = input_refusals.clone();
                         move |state| {
                             // A frame proves the ticket worked: the next refusal starts a new count.
                             if state.has_frame {
                                 renewals.set(0);
+                            }
+                            // Only a connected input socket proves the connection may operate.
+                            if state.input.connected {
+                                input_refusals.set(0);
                             }
                             mirror.state.set(Some(state.clone()));
                         }
@@ -146,6 +165,17 @@ pub(super) fn start<P: Platform + Clone + 'static>(
                             return;
                         }
                         timer(RENEWAL_DELAY).await;
+                    }
+                    StreamEnd::InputRefused => {
+                        input_refusals.set(input_refusals.get() + 1);
+                        if input_refusals.get() > MAX_TICKET_RENEWALS {
+                            // A new ticket cannot grant a permission the connection lacks: watch on
+                            // under this one, without the input socket, until the user reconnects.
+                            mirror.watch_only.set(true);
+                            kept = Some(hub);
+                        } else {
+                            timer(RENEWAL_DELAY).await;
+                        }
                     }
                     StreamEnd::Failed(_) | StreamEnd::Stopped => return,
                 }

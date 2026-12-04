@@ -636,7 +636,8 @@ fn a_rejected_upgrade_or_expired_ticket_asks_for_new_access() {
         h.platform.hub.push_socket_error(refused(Some(status)));
         h.platform.hub.push_still(HubReply::Hang);
         h.settle();
-        assert_eq!(h.ended(), Some(StreamEnd::Unauthorized), "{status}");
+        assert_eq!(h.ended(), Some(StreamEnd::InputRefused), "{status}");
+        assert_eq!(h.last().status, StreamStatus::Unauthorized);
     }
     // A browser cannot see why an upgrade failed. The screenshot carries the same ticket and
     // says so by its status.
@@ -685,7 +686,7 @@ fn a_closed_input_socket_that_names_a_refusal_asks_for_new_access() {
         h.settle();
         socket.close(code, "");
         h.settle();
-        assert_eq!(h.ended(), Some(StreamEnd::Unauthorized), "{code}");
+        assert_eq!(h.ended(), Some(StreamEnd::InputRefused), "{code}");
     }
 }
 

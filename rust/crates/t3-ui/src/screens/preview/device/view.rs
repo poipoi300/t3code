@@ -208,6 +208,7 @@ pub(super) fn stream_view<P: Platform + Clone + 'static>(
                     when(
                         move || {
                             can_operate
+                                && !mirror.watch_only.get()
                                 && mirror.streaming()
                                 && !mirror.input_connected()
                         },
