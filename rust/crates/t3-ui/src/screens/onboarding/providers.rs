@@ -598,29 +598,26 @@ fn codex_card<P: Platform + Clone + 'static>(
                             return;
                         }
                         busy.set(true);
-                        let (service, env, id, opener) = (
-                            service.clone(),
-                            env.clone(),
-                            sign_in.clone(),
-                            opener.clone(),
-                        );
+                        // Bound to the session live at the press, as Settings' sign-in: one
+                        // still on the existing CLI turns managed setup on within that binding.
+                        let setup = if managed {
+                            service.sign_in_page(&env, sign_in.clone(), None)
+                        } else {
+                            service.managed_sign_in_page(&env, sign_in.clone())
+                        };
+                        let opener = opener.clone();
                         let (abort, registration) = futures::future::AbortHandle::new_pair();
                         state.get().cancel_sign_in.replace(Some(abort));
                         state.get().tasks.spawn(async move {
-                            let setup = async {
-                                if !managed {
-                                    service
-                                        .enable_provider(&env, &id, Some(CodexSetupMode::Managed))
-                                        .await?;
-                                }
-                                service.sign_in_page(&env, id, None).await
-                            };
                             if let Ok(page) =
                                 futures::future::Abortable::new(setup, registration).await
                             {
                                 busy.set(false);
                                 match page {
                                     Ok(page) => opener.open(page),
+                                    // A lost or refused write is said as every other write.
+                                    Err(error)
+                                        if crate::ui::toast::report_interrupted_write(&error) => {}
                                     Err(error) => {
                                         show_error("Could not start sign-in".into(), error)
                                     }
@@ -668,6 +665,8 @@ fn enable<P: Platform + Clone + 'static>(
                 .enable_provider(&env, &id, existing_cli.then_some(CodexSetupMode::Existing))
                 .await
             {
+                // As WelcomePage's changeMode, a lost or refused write is said as every other.
+                Err(error) if crate::ui::toast::report_interrupted_write(&error) => {}
                 Err(error) => show_error(
                     if existing_cli {
                         "Could not save Codex setup".into()

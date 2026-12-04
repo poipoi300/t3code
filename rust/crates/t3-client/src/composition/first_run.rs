@@ -517,6 +517,26 @@ impl<P: Platform + Clone + 'static> FirstRun<P> {
         id: t3_contracts::provider_instance::ProviderInstanceId,
         method: Option<t3_contracts::base_schemas::TrimmedNonEmptyString>,
     ) -> futures::future::LocalBoxFuture<'static, Result<String, ClientError>> {
+        self.bound_sign_in_page(environment, id, method, false)
+    }
+
+    /// `sign_in_page` for a provider still on the existing CLI: managed setup is turned on
+    /// first, within the same binding. A reconnect before the sign-in starts refuses it.
+    pub fn managed_sign_in_page(
+        &self,
+        environment: &EnvironmentId,
+        id: t3_contracts::provider_instance::ProviderInstanceId,
+    ) -> futures::future::LocalBoxFuture<'static, Result<String, ClientError>> {
+        self.bound_sign_in_page(environment, id, None, true)
+    }
+
+    fn bound_sign_in_page(
+        &self,
+        environment: &EnvironmentId,
+        id: t3_contracts::provider_instance::ProviderInstanceId,
+        method: Option<t3_contracts::base_schemas::TrimmedNonEmptyString>,
+        turn_on_managed: bool,
+    ) -> futures::future::LocalBoxFuture<'static, Result<String, ClientError>> {
         use t3_contracts::{
             base_schemas::TrimmedNonEmptyString,
             provider_setup::*,
@@ -532,6 +552,14 @@ impl<P: Platform + Clone + 'static> FirstRun<P> {
         let (this, environment) = (self.clone(), environment.clone());
         async move {
             let sessions = sessions?;
+            if turn_on_managed {
+                // Saved on the bound session. Not raced against a replacement: a save whose
+                // reply was lost may have applied. Its provider refresh is best effort; a
+                // reconnect during it is refused as the managed runtime is prepared.
+                sessions.check()?;
+                this.enable_provider(&environment, &id, Some(CodexSetupMode::Managed))
+                    .await?;
+            }
             let endpoint = this
                 .prepare_managed_codex(&environment, &id, &sessions, &mut |_| {})
                 .await?;

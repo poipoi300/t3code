@@ -38,6 +38,13 @@ enum Scenario {
     ImportPendingScan,
     ImportSingleScan,
     ImportTruncatedEmptyScan,
+    /// Codex on managed setup on this computer, its runtime installed, its sign-in start and
+    /// setup changes held.
+    CodexManaged,
+    /// As `CodexManaged`, with the runtime's install state never answered.
+    CodexManagedInstallHeld,
+    /// Codex on the existing CLI on this computer, its provider refresh held.
+    CodexExistingCli,
 }
 
 pub(super) struct Probe {
@@ -48,6 +55,8 @@ pub(super) struct Probe {
     stack_depth: Cell<usize>,
     _scan: Option<futures::channel::oneshot::Sender<Result<serde_json::Value, serde_json::Value>>>,
     pub(super) location: Cell<Option<UrlState>>,
+    /// Replies and streams the scenario holds open.
+    pub(super) held: RefCell<Vec<Box<dyn std::any::Any>>>,
 }
 
 struct WelcomeHistory {
@@ -147,7 +156,16 @@ fn Setup() -> impl IntoElement {
         })
     });
     let store = ClientStore::default();
-    let server = FakeEnvironment::new("env", spawner.clone());
+    let codex = matches!(
+        scenario,
+        Scenario::CodexManaged | Scenario::CodexManagedInstallHeld | Scenario::CodexExistingCli
+    );
+    // ChatGPT sign-in runs through this computer only for a loopback server.
+    let server = if codex {
+        FakeEnvironment::at_origin("env", "http://localhost:3499", spawner.clone())
+    } else {
+        FakeEnvironment::new("env", spawner.clone())
+    };
     let imports = matches!(
         scenario,
         Scenario::Import
@@ -215,6 +233,12 @@ fn Setup() -> impl IntoElement {
             .expect("object")
             .remove("managedPolicy");
     });
+    // After the defaults above, which it replaces.
+    let held = if codex {
+        script_codex(&server, scenario)
+    } else {
+        Vec::new()
+    };
     let mut empty = shell(&[]);
     if matches!(
         scenario,
@@ -247,6 +271,7 @@ fn Setup() -> impl IntoElement {
         stack_depth: Cell::new(0),
         _scan: scan,
         location: Cell::new(None),
+        held: RefCell::new(held),
     });
     let inspected = probe.clone();
     spawn(async move {
@@ -344,6 +369,97 @@ fn Setup() -> impl IntoElement {
             ));
         }))
         .into_element()
+}
+
+pub(super) const AUTH_START: &str = "provider.auth.start";
+pub(super) const REFRESH: &str = "server.refreshProviders";
+pub(super) const UPDATE_SETTINGS: &str = "server.updateSettings";
+
+/// One Codex that can sign in with ChatGPT, on managed setup unless `CodexExistingCli`.
+fn script_codex(server: &FakeEnvironment, scenario: Scenario) -> Vec<Box<dyn std::any::Any>> {
+    use serde_json::json;
+    use t3_client::testing::CallKind;
+    server.set_permissions(&[
+        "orchestration:read",
+        "orchestration:operate",
+        "providers:manage",
+        "settings:write",
+        "terminal:read",
+        "terminal:operate",
+    ]);
+    let managed = scenario != Scenario::CodexExistingCli;
+    server.edit_config(move |config| {
+        config["environment"]["platform"]["os"] = json!("linux");
+        config["providers"] = json!([{
+            "instanceId":"codex","driver":"codex","displayName":"Fixture Codex","enabled":true,
+            "installed":true,"version":"1.0.0","status":"warning",
+            "auth":{"status":"unauthenticated"},"checkedAt":"2026-11-21T00:00:00.000Z",
+            "setup":{"canAuthenticate":true,"canInstall":false},
+            "models":[],"slashCommands":[],"skills":[]
+        }]);
+        if managed {
+            config["settings"]["providerInstances"]["codex"] = json!({
+                "driver":"codex","enabled":true,"config":{"setupMode":"managed"}
+            });
+        }
+    });
+    for (method, kind) in [
+        ("provider.auth.subscribe", CallKind::Stream),
+        ("provider.install.subscribe", CallKind::Stream),
+        (AUTH_START, CallKind::Unary),
+        (REFRESH, CallKind::Unary),
+        (UPDATE_SETTINGS, CallKind::Unary),
+    ] {
+        server.register(method, kind);
+    }
+    let mut held: Vec<Box<dyn std::any::Any>> = Vec::new();
+    let idle = json!({
+        "instanceId":"codex","phase":"idle","flowId":null,"authorizationUrl":null,
+        "expiresAt":null,"message":null,"interaction":null,"methods":[
+            {"id":"chatgpt","name":"Sign in with ChatGPT","description":null,"type":"agent"}
+        ]
+    });
+    let installed = json!({
+        "driver":"codex","phase":"idle","operationId":null,"downloadedBytes":3000,
+        "totalBytes":3000,"version":"1.0.0","installedVersion":"1.0.0","canRemove":false,
+        "message":null
+    });
+    for _ in 0..16 {
+        server.stream_snapshot("provider.auth.subscribe", vec![idle.clone()]);
+        if scenario == Scenario::CodexManagedInstallHeld {
+            held.push(Box::new(
+                server.stream_updates("provider.install.subscribe"),
+            ));
+        } else {
+            server.stream_snapshot("provider.install.subscribe", vec![installed.clone()]);
+        }
+    }
+    let saved = serde_json::to_value(t3_contracts::settings::ServerSettings::default())
+        .expect("settings reply");
+    for _ in 0..4 {
+        held.push(Box::new(server.defer_reply(AUTH_START)));
+        // Managed setup is already saved: a setup change (Use existing CLI) is held.
+        if managed {
+            held.push(Box::new(server.defer_reply(UPDATE_SETTINGS)));
+        } else {
+            server.reply(UPDATE_SETTINGS, Ok(saved.clone()));
+        }
+        if managed {
+            server.reply(REFRESH, Ok(json!({"providers":[]})));
+        } else {
+            held.push(Box::new(server.defer_reply(REFRESH)));
+        }
+    }
+    held
+}
+
+pub(super) fn launch_codex(managed: bool, install_held: bool) -> (Headless, Controls) {
+    let scenario = match (managed, install_held) {
+        (false, _) => Scenario::CodexExistingCli,
+        (true, false) => Scenario::CodexManaged,
+        (true, true) => Scenario::CodexManagedInstallHeld,
+    };
+    launch(Route::Welcome, scenario, false)
 }
 
 pub(super) fn open(route: Route) -> Headless {

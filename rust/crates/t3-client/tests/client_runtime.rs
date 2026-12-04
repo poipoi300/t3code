@@ -1988,6 +1988,12 @@ fn a_managed_sign_in_asked_before_a_reconnect_sends_nothing() {
         seen.borrow_mut().push(request.tag.clone());
         None
     }));
+    // Allowed to manage providers, so only the session binding refuses it.
+    harness.server().state.borrow_mut().permissions = Some(vec![
+        "orchestration:read".into(),
+        "orchestration:operate".into(),
+        "providers:manage".into(),
+    ]);
     let client = runtime(&harness);
     let id = harness
         .run(client.pair(PairingInput {
@@ -2009,6 +2015,76 @@ fn a_managed_sign_in_asked_before_a_reconnect_sends_nothing() {
     let sent = calls.borrow();
     assert!(
         !sent.iter().any(|tag| tag.starts_with("provider.")),
+        "{sent:?}"
+    );
+}
+
+/// A sign-in that turns managed setup on first is bound as it is asked for: once that session
+/// is replaced, not even the setup is saved.
+#[test]
+fn a_sign_in_turning_on_managed_setup_asked_before_a_reconnect_saves_nothing() {
+    use futures::{FutureExt, StreamExt};
+    use serde_json::json;
+    use std::{cell::RefCell, rc::Rc};
+    use t3_contracts::{
+        provider_instance::ProviderInstanceId,
+        rpc::{RpcMethod, WsServerUpdateSettingsRpc, WsSubscribeServerConfigRpc},
+    };
+    use t3_rpc::HandlerOutput;
+    let mut harness = Harness::new(ENV);
+    let calls = Rc::new(RefCell::new(Vec::<String>::new()));
+    let seen = calls.clone();
+    // Codex on the existing CLI, able to sign in with ChatGPT.
+    let mut served = config(ENV);
+    served["settings"] =
+        serde_json::to_value(t3_contracts::settings::ServerSettings::default()).unwrap();
+    served["providers"] = json!([{"instanceId":"codex","driver":"codex","enabled":true,
+        "installed":true,"version":"1.0.0","status":"warning","auth":{"status":"unauthenticated"},
+        "checkedAt":"2026-08-23T00:00:00.000Z","setup":{"canAuthenticate":true,"canInstall":false},
+        "models":[],"slashCommands":[],"skills":[]}]);
+    {
+        let mut server = harness.server().state.borrow_mut();
+        server.permissions = Some(vec![
+            "orchestration:read".into(),
+            "orchestration:operate".into(),
+            "providers:manage".into(),
+            "settings:write".into(),
+        ]);
+        server.extra_rpc = Some(Rc::new(move |request| {
+            seen.borrow_mut().push(request.tag.clone());
+            (request.tag == WsSubscribeServerConfigRpc::TAG).then(|| {
+                let snapshot = json!({"version":1,"type":"snapshot","config":served.clone()});
+                HandlerOutput::Stream(
+                    futures::stream::once(async move { Ok(vec![snapshot]) })
+                        .chain(futures::stream::pending())
+                        .boxed_local(),
+                )
+            })
+        }));
+    }
+    let client = runtime(&harness);
+    let id = harness
+        .run(client.pair(PairingInput {
+            pairing_url: Some("http://127.0.0.1/pair#token=pairing-token".into()),
+            ..PairingInput::default()
+        }))
+        .unwrap();
+    harness.settle();
+    let page = client
+        .first_run()
+        .managed_sign_in_page(&id, ProviderInstanceId("codex".into()));
+    harness.run(client.reconnect(&id)).unwrap();
+    harness.settle();
+    let result = harness.run(page.map(|result| result.map(drop)));
+    assert!(
+        matches!(result, Err(t3_client::ClientError::SessionChanged)),
+        "{result:?}"
+    );
+    let sent = calls.borrow();
+    assert!(
+        !sent
+            .iter()
+            .any(|tag| tag.starts_with("provider.") || tag == WsServerUpdateSettingsRpc::TAG),
         "{sent:?}"
     );
 }
