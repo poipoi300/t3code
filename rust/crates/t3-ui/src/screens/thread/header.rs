@@ -24,6 +24,7 @@ use crate::ui::badge;
 use crate::ui::button::{ButtonContent, ButtonSize, ButtonVariant, button};
 use crate::ui::icon::{Icon, icon_with_class};
 use crate::ui::menu::{self, MenuOptions};
+use crate::ui::panel::PanelLayout;
 use crate::ui::toast::{self, ToastOptions};
 use crate::ui::toggle::{Content, Size, Variant, toggle};
 use crate::ui::tooltip::{TooltipOptions, tooltip, tooltip_create_handle};
@@ -867,37 +868,41 @@ pub fn panel_layout_controls(key: ThreadKey, has_project: Memo<bool>) -> impl In
         ))
 }
 
-/// The panel host places this control beside the workspace toggles while the panel is open.
+/// The panel host places this control beside the workspace toggles for an open inline pane.
 pub fn right_panel_maximize_control(host: PanelHost, key: ThreadKey) -> impl IntoElement {
     let panel = host.panel(key.clone());
     let key = stored(key);
-    when(
-        move || panel.with(|panel| panel.is_open),
-        move || {
-            dynamic(move || {
-                let maximized = panel.with(|panel| panel.maximized == Some(true));
-                let (label, glyph) = if maximized {
-                    ("Restore panel size", Icon::Minimize2)
-                } else {
-                    ("Maximize panel", Icon::Maximize2)
-                };
-                untracked(|| {
-                    panel_toggle(
-                        glyph,
-                        label,
-                        (label, label, None),
-                        move || panel.with(|panel| panel.maximized == Some(true)),
-                        || false,
-                        move || {
-                            if panel.with_untracked(|panel| panel.is_open) {
-                                host.apply(&key.get(), Action::Maximize(!maximized));
-                            }
-                        },
-                    )
-                })
+    let visible = move || {
+        panel.with(|panel| {
+            panel.is_open
+                && PanelLayout::of(window().width.0, panel.maximized == Some(true))
+                    == PanelLayout::Inline
+        })
+    };
+    when(visible, move || {
+        dynamic(move || {
+            let maximized = panel.with(|panel| panel.maximized == Some(true));
+            let (label, glyph) = if maximized {
+                ("Restore panel size", Icon::Minimize2)
+            } else {
+                ("Maximize panel", Icon::Maximize2)
+            };
+            untracked(|| {
+                panel_toggle(
+                    glyph,
+                    label,
+                    (label, label, None),
+                    move || panel.with(|panel| panel.maximized == Some(true)),
+                    || false,
+                    move || {
+                        if untracked(visible) {
+                            host.apply(&key.get(), Action::Maximize(!maximized));
+                        }
+                    },
+                )
             })
-        },
-    )
+        })
+    })
 }
 
 fn panel_toggle(
@@ -1046,7 +1051,7 @@ mod thread_panel_parity {
     #[test]
     fn maximize_control_restores_size_and_is_inert_when_closed() {
         let mut app = Headless::start(EngineConfig {
-            viewport: size(px(600.0), px(360.0)),
+            viewport: size(px(1200.0), px(360.0)),
             ui_sets: crate::registries(),
             ..EngineConfig::new(Root::new::<MaximizeControl>(|| ()))
         })

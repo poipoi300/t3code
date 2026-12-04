@@ -1,10 +1,13 @@
 use super::*;
 use crate::{
     runtime::{Rt, host::Choice},
-    screens::panel::{Action, workspace_panel_host},
-    state::nav::{Route, navigator},
+    screens::panel::{Action, PanelStore, workspace_panel_host},
+    state::{
+        nav::{Route, navigator},
+        url::{Location, UrlClient, UrlRequest, UrlSnapshot, UrlState},
+    },
 };
-use futures::FutureExt;
+use futures::{FutureExt, channel::mpsc, future::LocalBoxFuture};
 use nsh_engine::{EngineConfig, Root};
 use nsh_testing::{Headless, WAIT};
 use serde_json::{Value, json};
@@ -18,6 +21,7 @@ use t3_client::{
         environment::{FakeEnvironment, projection, shell},
     },
     types::{EnvironmentId, SyncAction, ThreadId},
+    view_logic::shell::diff_state::Selection,
 };
 use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
 
@@ -29,6 +33,7 @@ const RESTORE: &str = "role:button[Restore panel size]";
 #[derive(Clone, PartialEq, Props)]
 struct FixtureProps {
     width: f32,
+    phone: bool,
     linked: u64,
     enabled: bool,
     embedded: bool,
@@ -37,6 +42,9 @@ struct FixtureProps {
     files: u64,
     lines: u64,
     git: bool,
+    legacy_link_only: bool,
+    record_diff_effects: bool,
+    restore_panel_record: bool,
 }
 
 fn pr(number: u64) -> Value {
@@ -63,9 +71,9 @@ fn shell_with_links(links: &[u64]) -> Value {
     shell
 }
 
-fn install_shell(store: &ClientStore, key: &ThreadKey, links: &[u64]) {
+fn install_shell(store: &ClientStore, key: &ThreadKey, value: Value) {
     let session = store.snapshot().environments[&key.environment].session;
-    let snapshot = serde_json::from_value(shell_with_links(links)).expect("fixture shell");
+    let snapshot = serde_json::from_value(value).expect("fixture shell");
     assert_eq!(
         store.update_shell(&key.environment, session, |shell| {
             shell.snapshot = Some(Rc::new(snapshot));
@@ -108,6 +116,27 @@ fn install_run(
         }),
         SyncAction::Applied,
     );
+}
+
+const THREAD_URL: &str = "/env/thread?filter=one%20two#anchor";
+const DIFF_URL: &str = "/env/thread?filter=one%20two&diff=true#anchor";
+
+struct RecordingUrl(Signal<Option<String>>);
+
+impl UrlClient for RecordingUrl {
+    fn watch(&self) -> LocalBoxStream<'static, UrlSnapshot> {
+        futures::stream::pending().boxed_local()
+    }
+
+    fn navigate(
+        &self,
+        request: UrlRequest,
+    ) -> LocalBoxFuture<'static, Result<(), crate::i18n::Text>> {
+        if let UrlRequest::Replace(path) = request {
+            self.0.set(Some(path));
+        }
+        futures::future::ready(Ok(())).boxed_local()
+    }
 }
 
 #[component]
@@ -184,10 +213,28 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         install_shell(
             &store,
             &key,
-            &links[..usize::try_from(props.linked).unwrap()],
+            shell_with_links(&links[..usize::try_from(props.linked).unwrap()]),
         );
         ready.set(true);
     }
+
+    let repository_status = props.legacy_link_only.then(|| {
+        let (sender, receiver) = mpsc::unbounded();
+        on_key("f8", move |_| {
+            sender.unbounded_send(Some(true)).expect("repository watch")
+        });
+        stored(Some(receiver))
+    });
+    let settings = client.composer_preferences();
+    on_key("shift+f6", move |_| {
+        let settings = settings.clone();
+        owner.spawn(async move {
+            settings
+                .update(|settings| settings.proactive_panels_enabled = false)
+                .await
+                .expect("disable proactive panels");
+        });
+    });
 
     let update = store.clone();
     let config_key = key.clone();
@@ -230,18 +277,87 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     });
     let updates = store.clone();
     let relink_key = key.clone();
-    on_key("f9", move |_| install_shell(&updates, &relink_key, &[18]));
+    on_key("f9", move |_| {
+        let mut replacement = shell_with_links(&[18]);
+        if props.legacy_link_only {
+            replacement["threads"][0]["pullRequests"] = json!([]);
+        }
+        install_shell(&updates, &relink_key, replacement);
+    });
+    let updates = store.clone();
+    let reload_key = key.clone();
+    on_key("shift+f9", move |_| {
+        let session = updates.snapshot().environments[&reload_key.environment].session;
+        assert_eq!(
+            updates.update_thread(&reload_key, session, |thread| {
+                thread.projection = None;
+                true
+            }),
+            SyncAction::Applied
+        );
+        install_shell(&updates, &reload_key, shell_with_links(&[]));
+    });
 
     let rt = Rt::new(store, Rc::new(client.clone()), Choice::Client);
     let report = signal(String::new());
+    let url_replacement = signal(None::<String>);
+    let observed_scope = signal(String::new());
     let route = if props.embedded {
         Route::Home
     } else {
         Route::Thread(key.clone())
     };
     let tree = crate::app::app_tree(rt, route, move || {
+        let saved = props
+            .restore_panel_record
+            .then(|| stored(PanelStore::default().encode().expect("empty panel record")));
+        if let Some(saved) = saved {
+            provide_context(PanelHost::new(PanelStore::default(), move |change| {
+                saved.replace(change.state.encode().expect("persist panel change"));
+            }));
+        }
+        let nav = navigator();
+        if props.record_diff_effects {
+            UrlState::install(
+                Location::parse(THREAD_URL),
+                nav,
+                Rc::new(RecordingUrl(url_replacement)),
+            );
+            let diff = client.diff_panel();
+            let scope_key = key.clone();
+            let saved_diff = diff.clone();
+            on_key("shift+f4", move |_| {
+                super::super::diff::run(owner, saved_diff.select_scope(&scope_key, "unstaged"));
+            });
+            let scope_key = key.clone();
+            on_key("shift+f8", move |_| {
+                let label = match diff.selection(&scope_key) {
+                    Selection::Branch { .. } => "branch",
+                    Selection::Unstaged => "unstaged",
+                    _ => "other",
+                };
+                observed_scope.set(format!("Diff scope is {label}"));
+            });
+        }
         crate::app::provide_client_services(&client);
+        if let Some(repository_status) = repository_status {
+            let mut inputs = use_context::<Inputs>().expect("bound preferences");
+            inputs.repository = Rc::new(move |_| {
+                repository_status
+                    .replace(None)
+                    .expect("one active repository watch")
+                    .boxed_local()
+            });
+            provide_context(inputs);
+        }
         let host = workspace_panel_host();
+        if let Some(saved) = saved {
+            on_key("shift+f5", move |_| {
+                assert_eq!(nav.top(), Route::Home, "restore with workspace unmounted");
+                host.state
+                    .set(PanelStore::decode(&saved.get()).expect("restore saved panel record"));
+            });
+        }
         if props.embedded {
             observe(host, key.clone(), true);
         }
@@ -290,6 +406,16 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         .flex_1()
         .child(tree)
         .child(text(move || report.get()))
+        .child(
+            props
+                .record_diff_effects
+                .then(|| text(move || observed_scope.get())),
+        )
+        .child(
+            props
+                .record_diff_effects
+                .then(|| text(move || url_replacement.get().unwrap_or_default())),
+        )
 }
 
 fn mount(props: FixtureProps) -> Headless {
@@ -304,7 +430,11 @@ fn mount(props: FixtureProps) -> Headless {
         ),
         environment: nsh_core::platform::Environment {
             os: nsh_core::platform::Os::Linux,
-            idiom: nsh_core::platform::Idiom::Desktop,
+            idiom: if props.phone {
+                nsh_core::platform::Idiom::Phone
+            } else {
+                nsh_core::platform::Idiom::Desktop
+            },
             reduce_motion: true,
             ..Default::default()
         },
@@ -374,6 +504,33 @@ fn mounted_workspace_maximizes_restores_and_removes_the_closed_control() {
             .matches("text:/ panel=closed maximized=false /")
             .unwrap()
     );
+}
+
+#[test]
+fn workspace_hides_maximize_in_desktop_and_phone_sheets() {
+    for (width, phone) in [(820.0, false), (390.0, true)] {
+        let mut app = mount(FixtureProps {
+            width,
+            phone,
+            ..Default::default()
+        });
+        key(&mut app, "f1");
+        app.wait_for("id:thread-workspace-canvas")
+            .expect("thread workspace");
+        key(&mut app, "f4");
+        assert_panel(&mut app, "files");
+        app.wait_for("id:workspace-panel-popup")
+            .expect("Files panel is visible");
+        assert!(app.settle());
+        assert!(
+            !app.screen().matches(MAXIMIZE).unwrap(),
+            "maximize is hidden at {width}px"
+        );
+        assert!(
+            !app.screen().matches(RESTORE).unwrap(),
+            "restore is hidden at {width}px"
+        );
+    }
 }
 
 #[test]
@@ -520,6 +677,138 @@ fn completed_diff_waits_for_git_and_meets_the_web_thresholds() {
 }
 
 #[test]
+fn completed_diff_stays_closed_in_embedded_chat_and_plan_sheet() {
+    for (embedded, width) in [(true, 1440.0), (false, 820.0)] {
+        let mut app = mount(FixtureProps {
+            enabled: true,
+            embedded,
+            width,
+            git: true,
+            files: 3,
+            lines: 50,
+            ..Default::default()
+        });
+        key(&mut app, "f1");
+        app.wait_for(r"text:/ preferences=Some\(true\) /")
+            .expect("setting hydrated");
+        key(&mut app, "f2");
+        key(&mut app, "f8");
+        key(&mut app, "f7");
+        assert!(app.settle());
+        assert_panel(&mut app, "closed");
+    }
+}
+
+#[test]
+fn known_linked_pr_takes_precedence_over_a_later_completed_diff() {
+    let mut app = mount(FixtureProps {
+        enabled: true,
+        git: true,
+        files: 3,
+        lines: 50,
+        ..Default::default()
+    });
+    key(&mut app, "f1");
+    key(&mut app, "f3");
+    key(&mut app, "f9");
+    assert_panel(&mut app, "PR 18");
+    key(&mut app, "f5");
+    assert_panel(&mut app, "closed");
+    key(&mut app, "f2");
+    key(&mut app, "f8");
+    key(&mut app, "f7");
+    assert!(app.settle());
+    assert_panel(&mut app, "closed");
+}
+
+#[test]
+fn proactive_diff_opens_branch_scope_and_marks_the_thread_url() {
+    let mut app = mount(FixtureProps {
+        enabled: true,
+        git: true,
+        files: 3,
+        lines: 50,
+        record_diff_effects: true,
+        ..Default::default()
+    });
+    key(&mut app, "f1");
+    app.wait_for("id:thread-workspace-canvas")
+        .expect("thread workspace");
+    key(&mut app, "shift+f4");
+    key(&mut app, "shift+f8");
+    app.wait_for("text:Diff scope is unstaged")
+        .expect("previous diff selection");
+    key(&mut app, "f2");
+    key(&mut app, "f8");
+    key(&mut app, "f7");
+    assert_panel(&mut app, "diff");
+    key(&mut app, "shift+f8");
+    assert!(app.screen().shows("Diff scope is branch"));
+    assert!(app.screen().shows(DIFF_URL));
+}
+
+#[test]
+fn pending_legacy_pr_preserves_the_diff_when_capabilities_rule_out_pr_detail() {
+    let mut app = mount(FixtureProps {
+        enabled: true,
+        legacy_link_only: true,
+        reject_pr_detail: true,
+        files: 3,
+        lines: 50,
+        ..Default::default()
+    });
+    key(&mut app, "f1");
+    app.wait_for("id:thread-workspace-canvas")
+        .expect("thread workspace before capabilities");
+    key(&mut app, "f2");
+    key(&mut app, "f9");
+    key(&mut app, "f8");
+    key(&mut app, "f7");
+    assert_panel(&mut app, "closed");
+    key(&mut app, "f3");
+    assert_panel(&mut app, "diff");
+}
+
+#[test]
+fn turning_proactive_panels_off_blocks_a_diff_with_live_git_status() {
+    let mut app = mount(FixtureProps {
+        enabled: true,
+        git: true,
+        files: 3,
+        lines: 50,
+        ..Default::default()
+    });
+    key(&mut app, "f1");
+    app.wait_for(r"text:/ preferences=Some\(true\) /")
+        .expect("enabled and watching Git");
+    key(&mut app, "f2");
+    key(&mut app, "f8");
+    key(&mut app, "shift+f6");
+    app.wait_for(r"text:/ preferences=Some\(false\) /")
+        .expect("turned off while watching Git");
+    key(&mut app, "f7");
+    assert!(app.settle());
+    assert_panel(&mut app, "closed");
+}
+
+#[test]
+fn selected_pr_follows_a_replacement_across_a_missing_detail_projection() {
+    let mut app = mount(FixtureProps {
+        linked: 1,
+        ..Default::default()
+    });
+    key(&mut app, "f1");
+    key(&mut app, "f3");
+    key(&mut app, "f10");
+    assert_panel(&mut app, "PR 17");
+    key(&mut app, "f2");
+    key(&mut app, "shift+f9");
+    assert_panel(&mut app, "PR 17");
+    key(&mut app, "f9");
+    assert_panel(&mut app, "PR 18");
+}
+
+#[test]
 fn revisiting_a_thread_offers_the_diff_that_completed_while_away() {
     let mut app = mount(FixtureProps {
         enabled: true,
@@ -544,10 +833,11 @@ fn revisiting_a_thread_offers_the_diff_that_completed_while_away() {
 }
 
 #[test]
-fn a_later_manual_close_refuses_the_diff_and_records_the_offer() {
+fn a_declined_diff_stays_closed_after_restoring_the_saved_panel_record() {
     let mut app = mount(FixtureProps {
         enabled: true,
         git: true,
+        restore_panel_record: true,
         files: 3,
         lines: 50,
         ..Default::default()
@@ -564,6 +854,17 @@ fn a_later_manual_close_refuses_the_diff_and_records_the_offer() {
     app.wait_for("text:/ panel=closed maximized=false turn=run$/")
         .expect("declined completion recorded");
     key(&mut app, "f12");
+    app.wait_for_gone("id:thread-workspace-canvas", WAIT)
+        .expect("workspace unmounted before restoring");
+    key(&mut app, "shift+f5");
     key(&mut app, "f12");
+    app.wait_for("id:thread-workspace-canvas")
+        .expect("workspace remounted");
+    assert!(app.settle());
     assert_panel(&mut app, "closed");
+    assert!(
+        app.screen()
+            .matches("text:/ panel=closed maximized=false turn=run$/")
+            .unwrap()
+    );
 }
