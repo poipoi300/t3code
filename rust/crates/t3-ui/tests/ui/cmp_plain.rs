@@ -354,6 +354,31 @@ fn ComposerFixture(props: FixtureProps) -> impl IntoElement {
                     }
                 }))
         });
+    let stash_race_controls = (props.attachment_mode.as_deref() == Some("stash-race")).then(|| {
+        let server = server.clone();
+        let held = stored(None);
+        let stash_key = t3_client::thread_views::composer::stash_service::storage_key();
+        view()
+            .child(
+                nsh_base::button()
+                    .test_id("hold-stash")
+                    .on_press(move || {
+                        held.replace(Some(server.defer_read(stash_key.clone())));
+                    })
+                    .child(text("Hold stash storage read")),
+            )
+            .child(
+                nsh_base::button()
+                    .test_id("release-stash")
+                    .on_press(move || {
+                        held.replace(None)
+                            .expect("the read is held")
+                            .send(None)
+                            .expect("the stash reached storage");
+                    })
+                    .child(text("Release stash storage read")),
+            )
+    });
     let question_controls = question_updates.map(|updates| {
         let pending = updates.clone();
         view()
@@ -433,6 +458,7 @@ fn ComposerFixture(props: FixtureProps) -> impl IntoElement {
         }))
         .child(attachment_controls)
         .child(stash_shortcut_probe)
+        .child(stash_race_controls)
         .child(question_controls)
         .child(tail)
         .child(dynamic(move || {
@@ -1071,6 +1097,45 @@ fn stash_with_an_image_parks_the_draft_and_restores_its_attachment() {
     app.wait_for(preview).expect("image restored");
     app.wait_for("Client draft \"Keep this image for later\"")
         .expect("prompt restored");
+}
+
+#[test]
+fn editing_during_stash_shows_progress_and_a_retry_notice_through_the_shortcut() {
+    let image = picked_file(
+        "parked.gif",
+        "image/gif",
+        b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;".to_vec(),
+    );
+    let mut app = review_picker(Some("stash-race"), vec![image]);
+    let preview = "role:button[Preview parked.gif]";
+    let busy = "role:button[Updating stash…]";
+    let saved = "role:button[Stashed prompts: 1. Open stash.]";
+    app.wait_for(preview).expect("image mounted");
+    app.type_text("id:composer-editor", "Parked").unwrap();
+    app.wait_for(r#"Client draft "Parked""#).unwrap();
+
+    app.press("id:hold-stash").unwrap();
+    press_stash_shortcut(&mut app);
+    app.wait_for(busy).expect("the stash shows progress");
+    assert!(app.screen().shows("Updating stash…"));
+    assert!(!app.screen().enabled(busy).unwrap());
+    assert!(app.screen().matches(preview).unwrap());
+
+    app.type_text("id:composer-editor", " edited").unwrap();
+    app.wait_for(r#"Client draft "Parked edited""#).unwrap();
+    press_stash_shortcut(&mut app);
+    app.press("id:release-stash").unwrap();
+    app.wait_for("The composer or stash changed while the prompt was being saved. Stash again.")
+        .expect("the actual save shortcut reports that the attempt was interrupted");
+    app.wait_for_gone(busy, Duration::from_secs(5)).unwrap();
+    assert!(!app.screen().shows("cancelled"));
+    assert!(!app.screen().matches(saved).unwrap());
+    assert!(app.screen().shows(r#"Client draft "Parked edited""#));
+    assert!(app.screen().matches(preview).unwrap());
+
+    press_stash_shortcut(&mut app);
+    app.wait_for(saved).expect("the user can stash again");
+    app.wait_for_gone(preview, Duration::from_secs(5)).unwrap();
 }
 
 #[test]

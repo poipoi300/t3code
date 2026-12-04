@@ -260,14 +260,34 @@ fn stash_completion(
 fn stash_save_completion(
     result: Result<t3_client::thread_views::composer::stash_service::StashCompletion, ClientError>,
 ) -> crate::screens::composer::stash::StashResult {
-    use crate::screens::composer::stash::{MenuRequest, StashCompletion};
-    if matches!(result, Err(ClientError::Cancelled)) {
-        return Ok(StashCompletion {
-            notices: Vec::new(),
+    use crate::screens::composer::stash::{MenuRequest, StashCompletion, StashNotice};
+    use crate::ui::toast::Variant;
+    use t3_client::platform::PlatformError;
+
+    match result {
+        Err(ClientError::Cancelled) => Ok(StashCompletion {
+            notices: vec![StashNotice {
+                variant: Variant::Info,
+                title: "Could not stash this prompt".into(),
+                description: Some("The composer or stash changed while the prompt was being saved. Stash again.".into()),
+            }],
             menu: MenuRequest::Keep,
-        });
+        }),
+        Err(ClientError::Platform(PlatformError::Storage(_))) => Err(StashNotice {
+            variant: Variant::Error,
+            title: "Could not stash this prompt".into(),
+            description: Some(
+                "Browser storage rejected the write, so the composer was left as-is. Free up site data and try again.".into(),
+            ),
+        }),
+        rejection @ Err(ClientError::Rejected { .. }) => stash_completion(rejection),
+        Err(_) => Err(StashNotice {
+            variant: Variant::Error,
+            title: "Could not stash this prompt".into(),
+            description: None,
+        }),
+        Ok(result) => stash_completion(Ok(result)),
     }
-    stash_completion(result)
 }
 impl<P: Platform + Clone + 'static> crate::screens::composer::stash::PromptStashClient
     for StashBinding<P>
@@ -308,10 +328,13 @@ impl<P: Platform + Clone + 'static> crate::screens::composer::stash::PromptStash
         crate::screens::composer::stash::StashNotice,
     > {
         use futures::FutureExt;
-        self.0
-            .restore(id)
-            .map(|future| future.map(stash_completion).boxed_local())
-            .map_err(stash_error)
+        match self.0.restore(id) {
+            Ok(restore) => Ok(restore.map(stash_completion).boxed_local()),
+            Err(ClientError::Cancelled) => {
+                Ok(futures::future::ready(stash_completion(Ok(Default::default()))).boxed_local())
+            }
+            Err(error) => Err(stash_error(error)),
+        }
     }
     fn delete(
         &self,
@@ -790,14 +813,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_interrupted_stash_save_leaves_the_drawer_and_toasts_alone() {
+    fn an_interrupted_stash_save_leaves_the_drawer_and_shows_an_info_toast() {
         use crate::screens::composer::stash::MenuRequest;
 
         let Ok(completion) = stash_save_completion(Err(ClientError::Cancelled)) else {
             panic!("a cancelled save should not show an error toast");
         };
-        assert!(completion.notices.is_empty());
         assert!(matches!(completion.menu, MenuRequest::Keep));
+        assert_eq!(completion.notices.len(), 1);
+        assert_eq!(
+            completion.notices[0].variant,
+            crate::ui::toast::Variant::Info
+        );
     }
 
     #[test]
@@ -807,7 +834,89 @@ mod tests {
             panic!("a storage error should still produce a notice");
         };
         assert_eq!(notice.variant, crate::ui::toast::Variant::Error);
-        assert_eq!(notice.title.resolve().to_string(), "host storage failed");
+        assert_eq!(
+            notice.title.resolve().to_string(),
+            "Could not stash this prompt"
+        );
+        assert_eq!(
+            notice
+                .description
+                .expect("storage recovery instructions")
+                .resolve()
+                .to_string(),
+            "Browser storage rejected the write, so the composer was left as-is. Free up site data and try again."
+        );
+    }
+
+    #[test]
+    fn an_entry_restored_in_another_window_is_quiet_from_the_drawer_and_shortcut() {
+        use crate::screens::composer::stash::MenuRequest;
+        use futures::{executor::LocalPool, task::LocalSpawnExt};
+        use t3_client::{
+            ClientStore,
+            testing::FakePlatform,
+            thread_views::composer::target::ComposerTarget,
+            types::{EnvironmentId, ThreadId},
+        };
+        use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
+
+        for shortcut in [false, true] {
+            let mut pool = LocalPool::new();
+            let platform = FakePlatform::default();
+            let spawner = pool.spawner();
+            let make_window = |name: &str| {
+                let spawner = spawner.clone();
+                let runtime = ClientRuntime::new(
+                    platform.clone(),
+                    ClientStore::default(),
+                    OrchestrationV2CreationSource::Web,
+                    Rc::new(move |future| spawner.spawn_local(future).expect("spawn client task")),
+                );
+                let key = ThreadKey {
+                    environment: EnvironmentId("env".into()),
+                    thread: ThreadId(name.into()),
+                };
+                let binding = prompt_stash(&runtime, ComposerTarget::Thread(key.clone()));
+                (runtime, key, binding)
+            };
+            let (first, first_key, first_stash) = make_window("first");
+            pool.run_until_stalled();
+
+            first
+                .composer_drafts()
+                .set_prompt(&first_key, "Parked".into(), 6)
+                .expect("seed the first editor");
+            assert!(pool.run_until(first_stash.stash_current()).is_ok());
+            let (second, second_key, second_stash) = make_window("second");
+            pool.run_until_stalled();
+            let id = first_stash.snapshot().entries[0].id.clone();
+            let stale_restore = if shortcut {
+                first_stash.stash_current()
+            } else {
+                first_stash
+                    .restore(id.clone())
+                    .unwrap_or_else(|_| panic!("first drawer should have captured the entry"))
+            };
+            let Ok(restore) = second_stash.restore(id.clone()) else {
+                panic!("second drawer should have captured the entry");
+            };
+            assert!(pool.run_until(restore).is_ok());
+            let Ok(completion) = pool.run_until(stale_restore) else {
+                panic!("a stale restore should finish without an error toast");
+            };
+            assert!(completion.notices.is_empty());
+            assert_eq!(completion.menu, MenuRequest::Keep);
+            assert!(first.composer_drafts().view(&first_key).prompt.is_empty());
+            assert_eq!(
+                &*second.composer_drafts().view(&second_key).prompt,
+                "Parked"
+            );
+            assert!(first_stash.snapshot().entries.is_empty());
+            let Ok(restore) = first_stash.restore(id) else {
+                panic!("a row click queued before the drawer refreshed should stay quiet");
+            };
+            assert!(pool.run_until(restore).is_ok());
+        }
     }
 
     #[test]

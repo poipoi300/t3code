@@ -71,6 +71,7 @@ pub struct PromptStash {
     pub state: Signal<StashSnapshot>,
     pub menu_open: Signal<bool>,
     pulse: Signal<bool>,
+    saving: Signal<bool>,
     client: Stored<Rc<dyn PromptStashClient>>,
     owner: Owner,
     expand_composer: Stored<Rc<dyn Fn()>>,
@@ -104,6 +105,7 @@ impl PromptStash {
             state,
             menu_open: signal(false),
             pulse,
+            saving: signal(false),
             client: stored(client),
             owner: Owner::current(),
             expand_composer: stored(Rc::new(expand_composer)),
@@ -116,15 +118,22 @@ impl PromptStash {
             self.toggle_menu();
             return;
         }
-        if !self.state.with(|state| state.can_stash) {
+        if self.saving.get_untracked() || !self.state.with(|state| state.can_stash) {
             return;
         }
+        self.saving.set(true);
         let client = self.client.get();
         self.owner.run(move || {
             watch(async move {
-                show_result(self, client.stash_current().await);
+                let result = client.stash_current().await;
+                self.saving.set(false);
+                show_result(self, result);
             })
         });
+    }
+
+    pub(crate) fn badge_visible(self) -> bool {
+        self.saving.get() || self.state.with(|state| !state.entries.is_empty())
     }
 
     fn open_menu(self) {
@@ -215,7 +224,7 @@ fn show_result(stash: PromptStash, result: StashResult) {
 /// Port of apps/web/src/components/chat/ComposerStashBadge.tsx ComposerStashBadge.
 pub fn composer_stash_badge(stash: PromptStash) -> impl IntoElement {
     let count = computed(move || stash.state.with(|state| state.entries.len()));
-    let shown = computed(move || count.get() > 0);
+    let shown = computed(move || stash.badge_visible());
     let hovered = signal(false);
     dynamic(move || {
         shown.get().then(|| untracked(|| {
@@ -225,16 +234,22 @@ pub fn composer_stash_badge(stash: PromptStash) -> impl IntoElement {
             .pointer_events(move || if stash.menu_open.get() { PointerEvents::None } else { PointerEvents::Auto })
             .child(banner::root(banner::Props {density:banner::Density::Comfortable,width:banner::Width::Content,..Default::default()}, move |context| {
                 banner::row_button(context,banner::Layout::Inline,
-                    move || UiText::content(tr("Stashed prompts: {count}. Open stash.", &[("count",Value::Int(count.get() as i64))])),
-                    || false,
+                    move || {
+                        if stash.saving.get() {
+                            "Updating stash…".into()
+                        } else {
+                            UiText::content(tr("Stashed prompts: {count}. Open stash.", &[("count",Value::Int(count.get() as i64))]))
+                        }
+                    },
+                    move || stash.saving.get(),
                     move || stash.toggle_menu(),
                     move |row| banner::RowSlots {
                         icon: Some(banner::lucide_icon(row,Icon::Bookmark).into_element()),
-                        content: Some(banner::content(row,text(move || crate::i18n::ts("Stash"))
+                        content: Some(banner::content(row,text(move || if stash.saving.get() { crate::i18n::ts("Updating stash…") } else { crate::i18n::ts("Stash") })
                             .app_class(tw("transition-colors duration-200 motion-reduce:transition-none"))
                             .text_color(move || if stash.pulse.get() || stash.menu_open.get() || hovered.get() {palette().foreground} else {palette().muted_foreground})
                             .hover(|s|s.text_color(palette().foreground))).into_element()),
-                        actions: Some(banner::actions(row,banner::count(text(move || SharedString::from(crate::i18n::formats().decimal(count.get() as f64)))
+                        actions: Some(banner::actions(row,banner::count(text(move || if stash.saving.get() { SharedString::default() } else { SharedString::from(crate::i18n::formats().decimal(count.get() as f64)) })
                             .text_color(move || if stash.pulse.get() {palette().primary} else {palette().muted_foreground}))).into_element()),
                     })
             })).into_element()

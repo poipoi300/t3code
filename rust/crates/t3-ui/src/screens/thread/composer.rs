@@ -905,9 +905,7 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
     };
     let question_shown = computed(move || pending.get().is_some());
     let banner_attached = computed(move || {
-        !shelf_items.with(Vec::is_empty)
-            || question_shown.get()
-            || stash.state.with(|state| !state.entries.is_empty())
+        !shelf_items.with(Vec::is_empty) || question_shown.get() || stash.badge_visible()
     });
 
     // CMP-SEND: the client's dispatch with the captured draft's context and attachments.
