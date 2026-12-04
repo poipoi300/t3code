@@ -624,27 +624,68 @@ fn an_oversized_socket_message_closes_the_socket_and_reconnects() {
 
 #[test]
 fn a_rejected_upgrade_or_expired_ticket_asks_for_new_access() {
-    for error in [
-        PlatformError::SocketHandshakeClosed {
-            close: SocketClose {
-                code: 1006,
-                reason: String::new(),
-            },
-            http_status: Some(401),
+    let refused = |http_status| PlatformError::SocketHandshakeClosed {
+        close: SocketClose {
+            code: 1006,
+            reason: String::new(),
         },
-        PlatformError::SocketHandshakeClosed {
-            close: SocketClose {
-                code: 1006,
-                reason: String::new(),
-            },
-            http_status: None,
-        },
-    ] {
+        http_status,
+    };
+    for status in [401, 403] {
         let mut h = Harness::start(DevicePlatform::Android);
-        h.platform.hub.push_socket_error(error);
+        h.platform.hub.push_socket_error(refused(Some(status)));
         h.platform.hub.push_still(HubReply::Hang);
         h.settle();
-        assert_eq!(h.ended(), Some(StreamEnd::Unauthorized));
+        assert_eq!(h.ended(), Some(StreamEnd::Unauthorized), "{status}");
+    }
+    // A browser cannot see why an upgrade failed. The screenshot carries the same ticket and
+    // says so by its status.
+    let mut h = Harness::start(DevicePlatform::Android);
+    h.platform.hub.push_socket_error(refused(None));
+    h.platform.hub.push_still(HubReply::Status(401));
+    h.settle();
+    assert_eq!(h.ended(), Some(StreamEnd::Unauthorized));
+}
+
+#[test]
+fn an_abnormal_input_close_under_a_ticket_reconnects_only_the_input() {
+    for platform in [DevicePlatform::Android, DevicePlatform::Ios] {
+        let mut h = Harness::start(platform.clone());
+        let (first, second) = (HubSocket::default(), HubSocket::default());
+        h.platform.hub.push_socket(first.clone());
+        h.platform.hub.push_socket(second.clone());
+        for _ in 0..8 {
+            h.platform.hub.push_still(HubReply::Body(png(100, 200)));
+        }
+        h.settle();
+        first.close(1006, "");
+        h.settle();
+        let state = h.last();
+        assert_eq!(state.status, StreamStatus::Streaming, "{platform:?}");
+        assert!(!state.input.connected);
+        assert_eq!(state.input.detail.as_deref(), Some("input socket refused"));
+        assert!(h.ended().is_none(), "{platform:?}");
+        h.advance(1_000);
+        if platform == DevicePlatform::Ios {
+            second.push(Frame::Binary(vec![0x83]));
+            h.settle();
+        }
+        assert!(h.last().input.connected, "{platform:?}");
+        assert_eq!(h.platform.hub.socket_urls().len(), 2);
+    }
+}
+
+#[test]
+fn a_closed_input_socket_that_names_a_refusal_asks_for_new_access() {
+    for code in [1008, 4401] {
+        let mut h = Harness::start(DevicePlatform::Android);
+        let socket = HubSocket::default();
+        h.platform.hub.push_socket(socket.clone());
+        h.platform.hub.push_still(HubReply::Body(png(100, 200)));
+        h.settle();
+        socket.close(code, "");
+        h.settle();
+        assert_eq!(h.ended(), Some(StreamEnd::Unauthorized), "{code}");
     }
 }
 
@@ -967,4 +1008,41 @@ fn a_decode_failure_ends_a_watch_only_stream() {
     platform.base.advance(2_000);
     fx.pool.run_until_stalled();
     assert_eq!(platform.hub.screenshot_requests(), shots_before);
+}
+
+/// R2-8. The Android input socket (`video=0`) carries no picture. TypeScript's `connectAndroid(true)`
+/// only reports input as disconnected when it fails and leaves the video state alone, so a hub
+/// whose input socket keeps failing still streams at the polling rate.
+#[test]
+fn a_failing_input_socket_leaves_the_picture_streaming() {
+    let mut h = Harness::start(DevicePlatform::Android);
+    // No socket is scripted: every attempt fails before it opens.
+    for _ in 0..40 {
+        h.platform.hub.push_still(HubReply::Body(png(100, 200)));
+    }
+    h.settle();
+    assert_eq!(h.last().status, StreamStatus::Streaming);
+    let before = h.platform.hub.screenshot_requests();
+    for _ in 0..20 {
+        h.advance(250);
+    }
+    let state = h.last();
+    assert_eq!(state.status, StreamStatus::Streaming, "{:?}", state.detail);
+    assert!(!state.input.connected);
+    assert_eq!(state.input.detail.as_deref(), Some("input socket refused"));
+    assert!(h.ended().is_none());
+    assert!(
+        h.states
+            .borrow()
+            .iter()
+            .skip_while(|state| state.status != StreamStatus::Streaming)
+            .all(|state| state.status == StreamStatus::Streaming),
+        "the picture went back to connecting"
+    );
+    // One screenshot every 250 ms between requests, as with a working socket.
+    assert_eq!(h.platform.hub.screenshot_requests() - before, 20);
+    assert!(
+        h.platform.hub.socket_urls().len() >= 5,
+        "the input socket is retried"
+    );
 }

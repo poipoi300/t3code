@@ -59,6 +59,7 @@ enum Scenario {
     FoldOk,
     FoldError,
     BadImage,
+    InputDown,
 }
 
 impl Scenario {
@@ -73,6 +74,7 @@ impl Scenario {
                 | Self::FoldOk
                 | Self::FoldError
                 | Self::BadImage
+                | Self::InputDown
         )
     }
 
@@ -147,6 +149,7 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         14 => Scenario::FoldOk,
         15 => Scenario::FoldError,
         16 => Scenario::BadImage,
+        17 => Scenario::InputDown,
         _ => panic!("unknown fixture"),
     };
     t3_ui::theme::install(&Default::default());
@@ -319,6 +322,15 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             let platform = host_server.platform().fake;
             on_key("f7", move |_| platform.advance(300));
         }
+        Scenario::InputDown => {
+            // Frames keep coming, but no input socket ever opens.
+            host_server.stream_snapshot(STATE, vec![state(true, true, true)]);
+            for _ in 0..60 {
+                host_server.hub().push_still(HubReply::Body(png()));
+            }
+            let platform = host_server.platform().fake;
+            on_key("f7", move |_| platform.advance(300));
+        }
         Scenario::Tools => {
             host_server.stream_snapshot(STATE, vec![state(true, true, true)]);
             host_server.reply("device.detail", Ok(detail(false)));
@@ -463,6 +475,16 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                     .filter(|request| request.method == "GET" && request.url.contains("/api/fold"))
                     .count();
                 assert_eq!(reads, 1, "each frame must leave the fold read in place");
+            }
+            Scenario::InputDown => {
+                let hub = host_server.hub();
+                // About one screenshot per 300 ms step: polling never restarted.
+                assert!(
+                    hub.screenshot_requests() >= 12,
+                    "{} screenshots",
+                    hub.screenshot_requests()
+                );
+                assert!(hub.socket_urls().len() >= 3, "the input socket is retried");
             }
             Scenario::BadImage => {
                 assert_eq!(host_server.hub().screenshot_requests(), 1);
@@ -987,5 +1009,28 @@ fn a_decode_failure_ends_the_stream_and_offers_reconnect() {
         .expect("retry control");
     app.press_key("f7")
         .expect("advance past the screenshot interval");
+    verify(&mut app);
+}
+
+/// R2-8: a hub whose input socket keeps failing still mirrors the screen at the polling rate, with
+/// the input banner over it, as `DeviceStreamView.tsx` shows an input-only socket's failure.
+#[test]
+fn a_failing_input_socket_keeps_the_mirror_streaming() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = app(Scenario::InputDown);
+    app.wait_for("id:device-image").expect("first frame");
+    app.wait_for("Input disconnected (input socket refused), reconnecting…")
+        .expect("the input banner over the picture");
+    for _ in 0..15 {
+        app.press_key("f7").expect("advance the hub clock");
+        app.next_change(std::time::Duration::from_millis(100))
+            .expect("apply the step");
+        assert_eq!(
+            app.screen().matches("Connecting video…"),
+            Ok(false),
+            "the picture went back to connecting"
+        );
+        assert_eq!(app.screen().matches("id:device-image"), Ok(true));
+    }
     verify(&mut app);
 }

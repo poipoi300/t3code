@@ -622,11 +622,16 @@ impl<P: Platform + Clone + 'static> Core<P> {
                 }
                 Err(_) => (SocketClose::ABNORMAL, String::new()),
             };
-            let ticket = self.target.access.query.contains_key("wsTicket");
+            // TypeScript reads an abnormal close (1006) under a ticket as a refused ticket, because
+            // a browser hides the upgrade's status, and so restarts the picture with the input.
+            // Here every screenshot carries the same ticket through the hub's same check and
+            // reports a refusal by its status, and a refused upgrade whose status the platform
+            // sees arrives as 1008. An abnormal close is then a down input socket: input
+            // reconnects and the picture streams on.
             let retry = self.shared.borrow_mut().session.input_closed(
                 token,
                 close.code,
-                ticket,
+                false,
                 &close.reason,
             );
             self.shared.borrow_mut().duo.clear(None);
