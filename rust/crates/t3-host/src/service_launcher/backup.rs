@@ -262,6 +262,16 @@ pub(crate) fn remove_leftover(path: &Path) -> Result<()> {
     removed.map_err(|_| Error::Io)
 }
 
+/// Removes a stale `-wal` or `-shm` without following a symbolic link, so a link whose target
+/// is gone is removed too. Absent is fine; a directory in its place is refused.
+fn remove_stale_sidecar(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(Error::Io),
+        Ok(_) => fs::remove_file(path).map_err(|_| Error::Io),
+    }
+}
+
 /// Publishes a fully built `<id>.partial` as `<id>`. Every file in it was already fsynced.
 /// The directory entries are flushed first, then one `rename` makes the backup appear, then
 /// the parent is flushed so the rename is durable. Before the rename there is no `<id>`; after
@@ -603,16 +613,21 @@ pub fn restore_database_backup_with_uids(
             }
         }
     }
-    for dst in absent_dsts {
-        if dst.try_exists().map_err(|_| Error::Io)? {
-            fs::remove_file(&dst).map_err(|_| Error::Io)?;
-        }
+    for dst in &absent_dsts {
+        remove_stale_sidecar(dst)?;
     }
     if db_is_link {
+        // The files this restore owns: the database the link points at and its sidecars. A link
+        // named after one of them (`db.sqlite -> db.sqlite-wal`) shares that name with its own
+        // stale sidecar, which must never be cleared.
+        let restored: Vec<PathBuf> = DB_SUFFIXES
+            .iter()
+            .map(|suffix| append_path_suffix(&resolved_db, suffix))
+            .collect();
         for suffix in ["-wal", "-shm"] {
             let link_sidecar = append_path_suffix(&link_db, suffix);
-            if link_sidecar.try_exists().unwrap_or(false) {
-                let _ = fs::remove_file(&link_sidecar);
+            if !restored.contains(&link_sidecar) {
+                remove_stale_sidecar(&link_sidecar)?;
             }
         }
     }

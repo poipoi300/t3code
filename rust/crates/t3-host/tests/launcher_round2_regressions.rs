@@ -1407,6 +1407,98 @@ async fn restore_through_a_symlinked_parent_directory_keeps_the_restored_sidecar
     );
 }
 
+/// A stale `-wal` or `-shm` can be a symbolic link whose target is gone. It is still a stale
+/// sidecar: the rollback removes it, beside a regular database and beside a database symlink.
+#[tokio::test]
+async fn restore_removes_stale_sidecars_that_are_dangling_links() {
+    let temp = tempfile::tempdir().unwrap();
+    let uid = current_euid();
+    let base = temp.path().join("home");
+    let userdata = base.join("userdata");
+    fs::create_dir_all(&userdata).unwrap();
+    fs::set_permissions(&userdata, fs::Permissions::from_mode(0o700)).unwrap();
+    let db = userdata.join("db.sqlite");
+    fs::write(&db, b"MAIN-OLD").unwrap();
+    let target = userdata.join("target.sqlite");
+    fs::write(&target, b"LINKED-OLD").unwrap();
+    let link = userdata.join("link.sqlite");
+    std::os::unix::fs::symlink("target.sqlite", &link).unwrap();
+
+    for (id, path) in [("dangling-1", &db), ("dangling-2", &link)] {
+        prepare_and_start_trial(
+            &base,
+            &pending_state(id, path),
+            &NativeBackupCopy,
+            &NoopTrial,
+            t3_process::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    }
+    let stale = [
+        "db.sqlite-wal",
+        "db.sqlite-shm",
+        "target.sqlite-wal",
+        "target.sqlite-shm",
+        "link.sqlite-wal",
+        "link.sqlite-shm",
+    ];
+    for name in stale {
+        std::os::unix::fs::symlink("missing-sidecar", userdata.join(name)).unwrap();
+    }
+
+    restore_database_backup(&base, "dangling-1", &db, uid).unwrap();
+    restore_database_backup(&base, "dangling-2", &link, uid).unwrap();
+
+    assert_eq!(fs::read_to_string(&db).unwrap(), "MAIN-OLD");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "LINKED-OLD");
+    let remaining: Vec<_> = stale
+        .into_iter()
+        .filter(|name| fs::symlink_metadata(userdata.join(name)).is_ok())
+        .collect();
+    assert!(
+        remaining.is_empty(),
+        "stale dangling sidecars remain: {remaining:?}"
+    );
+}
+
+/// A database symlink can point at a file whose name is the link's own sidecar name
+/// (`db.sqlite -> db.sqlite-wal`). Clearing the stale sidecars beside the link must never
+/// delete the database the rollback just restored.
+#[tokio::test]
+async fn a_database_link_to_its_own_sidecar_name_keeps_the_restored_database() {
+    let temp = tempfile::tempdir().unwrap();
+    let uid = current_euid();
+    let base = temp.path().join("home");
+    let userdata = base.join("userdata");
+    fs::create_dir_all(&userdata).unwrap();
+    fs::set_permissions(&userdata, fs::Permissions::from_mode(0o700)).unwrap();
+    let link = userdata.join("db.sqlite");
+    let target = userdata.join("db.sqlite-wal");
+    fs::write(&target, b"MAIN-OLD").unwrap();
+    std::os::unix::fs::symlink("db.sqlite-wal", &link).unwrap();
+
+    prepare_and_start_trial(
+        &base,
+        &pending_state("own-sidecar-1", &link),
+        &NativeBackupCopy,
+        &NoopTrial,
+        t3_process::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    fs::write(&target, b"MAIN-MIGRATED").unwrap();
+    fs::write(userdata.join("db.sqlite-shm"), b"STALE-LINK-SHM").unwrap();
+
+    restore_database_backup(&base, "own-sidecar-1", &link, uid).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(&target).unwrap_or_else(|e| format!("ABSENT ({e})")),
+        "MAIN-OLD"
+    );
+    assert!(fs::symlink_metadata(userdata.join("db.sqlite-shm")).is_err());
+}
+
 #[tokio::test]
 async fn archive_entry_count_and_size_caps_are_enforced() {
     struct ArchiveHost(Vec<u8>);
