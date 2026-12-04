@@ -375,6 +375,7 @@ impl<P: Platform + Clone + 'static> BrowserPreview<P> {
             .unwrap_or(&profile_id);
         // A device setting can outlive a server or be used on a different environment.
         // Report the custom partitions to the same socket that will open the tab.
+        // The report sets the server default, so the tab's profile goes only in the open request.
         if selected != DEFAULT_BROWSER_PROFILE_ID
             && matches!(
                 self.runtime
@@ -383,7 +384,7 @@ impl<P: Platform + Clone + 'static> BrowserPreview<P> {
                 BrowserCompatibility::Available(_)
             )
         {
-            let _ = report_profiles(&endpoint, &settings, catalog, selected.clone()).await;
+            let _ = report_profiles(&endpoint, &settings, catalog, profile_id.clone()).await;
         }
         let input = apply_defaults(
             input,
@@ -560,6 +561,115 @@ impl From<RpcCallError> for BrowserCommandError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reopen_keeps_the_reported_device_default_profile() {
+        use crate::{
+            ClientStore,
+            composition::Spawner,
+            persistence::Record,
+            platform::{Storage, StorageArea, StorageKey, StorageWrite},
+            testing::{CallKind, environment::FakeEnvironment},
+            types::{EnvironmentId, ThreadId},
+        };
+        use futures::{executor::LocalPool, task::LocalSpawnExt};
+        use serde_json::{Value, json};
+        use std::rc::Rc;
+        use t3_contracts::{
+            orchestration_v2::OrchestrationV2CreationSource,
+            rpc::{RpcMethod, WsPreviewReportProfilesRpc},
+        };
+
+        const URL: &str = "https://example.test/";
+        const REPORT: &str = WsPreviewReportProfilesRpc::TAG;
+        const OPEN: &str = WsPreviewOpenRpc::TAG;
+        let mut pool = LocalPool::new();
+        let spawner = pool.spawner();
+        let spawn: Spawner = Rc::new(move |future| spawner.spawn_local(future).unwrap());
+        let host = FakeEnvironment::new("host", spawn.clone());
+        host.set_permissions(&["orchestration:read", "preview:operate"]);
+        host.edit_config(|config| {
+            config["environment"]["capabilities"]["serverBrowser"] = json!(true);
+        });
+        host.register(REPORT, CallKind::Unary);
+        host.register(OPEN, CallKind::Unary);
+        let platform = host.platform();
+        let key = StorageKey::new("client-settings", None, "t3code:client-settings:v1");
+        let settings: t3_contracts::settings::ClientSettingsSchema =
+            serde_json::from_value(json!({
+                "browserDefaultProfileId": "default",
+                "browserProfiles": [{"id": "work", "name": "Work", "kind": "persistent"}]
+            }))
+            .unwrap();
+        let record = Record::new(&key.namespace, None, &key.record, 1, settings);
+        pool.run_until(platform.write(
+            StorageArea::Ordinary,
+            vec![StorageWrite {
+                key: key.clone(),
+                value: Some(serde_json::to_vec(&record).unwrap()),
+            }],
+        ))
+        .unwrap();
+        let client = ClientRuntime::new(
+            platform,
+            ClientStore::default(),
+            OrchestrationV2CreationSource::Web,
+            spawn,
+        );
+        pool.run_until(client.pair(host.pairing())).unwrap();
+        pool.run_until_stalled();
+        let preview = client.browser_preview(ThreadKey {
+            environment: EnvironmentId("host".into()),
+            thread: ThreadId("thread".into()),
+        });
+        let report_start = host.calls(REPORT).len();
+        for profile in ["work", "incognito"] {
+            let snapshot: PreviewSessionSnapshot = serde_json::from_value(json!({
+                "threadId": "thread", "tabId": "closed",
+                "navStatus": {"_tag": "Success", "url": URL, "title": "Page"},
+                "canGoBack": false, "canGoForward": false,
+                "updatedAt": "2026-12-03T00:00:00Z", "profileId": profile
+            }))
+            .unwrap();
+            host.reply(REPORT, Ok(Value::Null));
+            host.reply(OPEN, Ok(serde_json::to_value(&snapshot).unwrap()));
+            pool.run_until(preview.reopen(&snapshot)).unwrap();
+        }
+        let reports = host.calls(REPORT);
+        assert_eq!(
+            host.calls(OPEN)
+                .iter()
+                .map(|open| open["profileId"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["work", "incognito"],
+        );
+        assert!(
+            !reports[report_start..].is_empty(),
+            "reopen reports the custom catalog"
+        );
+        assert!(
+            reports[report_start..]
+                .iter()
+                .all(|report| report["defaultProfileId"] == "default"),
+            "a reopen changed the reported default: {:?}",
+            &reports[report_start..]
+        );
+
+        host.reply(
+            OPEN,
+            Ok(json!({
+                "threadId": "thread", "tabId": "new", "navStatus": {"_tag": "Idle"},
+                "canGoBack": false, "canGoForward": false, "updatedAt": "2026-12-03T00:00:00Z"
+            })),
+        );
+        pool.run_until(preview.open(URL.into())).unwrap();
+        assert_eq!(host.calls(OPEN).last().unwrap()["profileId"], "default");
+        assert_eq!(
+            host.calls(REPORT),
+            reports,
+            "normal open with the built-in default adds no profile report"
+        );
+    }
 
     #[test]
     fn reopening_a_browser_preserves_its_address_viewport_and_profile() {

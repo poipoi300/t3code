@@ -7,11 +7,14 @@ use t3_client::{
     ClientError,
     composition::ClientRuntime,
     platform::Platform,
+    rpc::RpcCallError,
     types::EnvironmentId,
     view_logic::shell::keybindings::{UpdateToast, UpdateToastController},
     workspace::project_ops::editor::{PreferredEditorError, open_in_preferred_editor},
 };
-use t3_contracts::{auth::AuthEnvironmentScope, server::ServerConfig};
+use t3_contracts::{
+    auth::AuthEnvironmentScope, rpc::WsShellOpenInEditorError, server::ServerConfig,
+};
 
 use crate::{
     i18n::Text,
@@ -140,7 +143,7 @@ fn config_warning<P: Platform + Clone + 'static>(
             if let Err(error) = open.await {
                 let error: PreferredEditorError = error;
                 let description = match error {
-                    PreferredEditorError::Rpc(error) => error.into_client_error().to_string(),
+                    PreferredEditorError::Rpc(error) => editor_rpc_description(error),
                     error => error.to_string(),
                 };
                 toast_manager().add(stacked_thread_toast(ToastOptions {
@@ -168,4 +171,91 @@ fn config_warning<P: Platform + Clone + 'static>(
         },
         ..ToastOptions::default()
     }));
+}
+
+fn editor_rpc_description(error: RpcCallError) -> String {
+    if let RpcCallError::Rejected(rejections) = &error
+        && let Some(rejection) = rejections.iter().find_map(|value| {
+            serde_json::from_value::<WsShellOpenInEditorError>(value.clone()).ok()
+        })
+    {
+        return match rejection {
+            WsShellOpenInEditorError::EnvironmentAuthorizationError(error) => error.message,
+            WsShellOpenInEditorError::ExternalLauncherError(error) => launcher_description(*error),
+        };
+    }
+    error.into_client_error().to_string()
+}
+
+fn launcher_description(error: t3_contracts::editor::ExternalLauncherError) -> String {
+    use t3_contracts::editor::{
+        ExternalLauncherBrowserSpawnError, ExternalLauncherCommandNotFoundError,
+        ExternalLauncherEditorSpawnError, ExternalLauncherError,
+        ExternalLauncherUnknownEditorError, ExternalLauncherUnsupportedEditorError,
+        ExternalLauncherUnsupportedTargetError,
+    };
+
+    match error {
+        ExternalLauncherError::UnknownEditor(
+            ExternalLauncherUnknownEditorError::ExternalLauncherUnknownEditorError { editor },
+        ) => format!("Unknown editor: {editor}"),
+        ExternalLauncherError::UnsupportedEditor(
+            ExternalLauncherUnsupportedEditorError::ExternalLauncherUnsupportedEditorError {
+                editor,
+            },
+        ) => format!("Unsupported editor: {}", editor_wire_id(editor)),
+        ExternalLauncherError::CommandNotFound(
+            ExternalLauncherCommandNotFoundError::ExternalLauncherCommandNotFoundError {
+                command,
+                ..
+            },
+        ) => format!("Editor command not found: {command}"),
+        ExternalLauncherError::UnsupportedTarget(
+            ExternalLauncherUnsupportedTargetError::ExternalLauncherUnsupportedTargetError {
+                editor,
+            },
+        ) => format!(
+            "{} cannot open a path containing line breaks or double quotes",
+            editor_wire_id(editor)
+        ),
+        ExternalLauncherError::BrowserSpawn(
+            ExternalLauncherBrowserSpawnError::ExternalLauncherBrowserSpawnError {
+                command,
+                args,
+                target,
+                ..
+            },
+        ) => {
+            let command_line = std::iter::once(command)
+                .chain(args)
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("Failed to launch browser target '{target}' with '{command_line}'")
+        }
+        ExternalLauncherError::EditorSpawn(
+            ExternalLauncherEditorSpawnError::ExternalLauncherEditorSpawnError {
+                command,
+                args,
+                editor,
+                target,
+                ..
+            },
+        ) => {
+            let command_line = std::iter::once(command)
+                .chain(args)
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!(
+                "Failed to launch '{target}' in {} with '{command_line}'",
+                editor_wire_id(editor)
+            )
+        }
+    }
+}
+
+fn editor_wire_id(editor: t3_contracts::editor::EditorId) -> String {
+    match serde_json::to_value(editor) {
+        Ok(serde_json::Value::String(id)) => id,
+        _ => format!("{editor:?}"),
+    }
 }

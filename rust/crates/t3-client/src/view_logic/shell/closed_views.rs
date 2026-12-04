@@ -351,13 +351,70 @@ mod tests {
         recent.remember(
             "browser".into(),
             ClosedView::Browser {
-                thread_ref,
+                thread_ref: thread_ref.clone(),
                 snapshot,
+            },
+        );
+        recent.remember(
+            "panel".into(),
+            ClosedView::PanelTab {
+                thread_ref,
+                surface: Surface::singleton("diff").unwrap(),
             },
         );
         recent.restore_older(older);
         assert_eq!(recent.entries.len(), 20);
-        assert_eq!(recent.entries.first().unwrap().id, "browser");
-        assert_eq!(recent.entries.last().unwrap().id, "1");
+        assert_eq!(recent.entries[0].id, "panel");
+        assert_eq!(recent.entries[1].id, "browser");
+        assert_eq!(recent.entries.last().unwrap().id, "2");
+    }
+    fn diff_tab(environment: &str) -> ClosedView {
+        ClosedView::PanelTab {
+            thread_ref: ScopedThreadRef {
+                environment_id: EnvironmentId(environment.into()),
+                thread_id: ThreadId("thread".into()),
+            },
+            surface: Surface::singleton("diff").unwrap(),
+        }
+    }
+
+    #[test]
+    fn remember_replaces_a_reclosed_tab_and_keeps_other_environments() {
+        let mut history = ClosedViews::default();
+        history.remember("original".into(), diff_tab("env"));
+        history.remember("other".into(), diff_tab("other"));
+        history.remember("reclosed".into(), diff_tab("env"));
+        assert_eq!(
+            history
+                .entries
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["reclosed", "other"]
+        );
+    }
+
+    #[test]
+    fn unavailable_owners_are_skipped_only_if_their_shell_is_live() {
+        let mut history = ClosedViews::default();
+        history.remember("older".into(), diff_tab("connected"));
+        history.remember("newer".into(), diff_tab("unavailable"));
+        let panel = Panel::default();
+
+        for (shell_live, expected) in [(true, Some("older")), (false, None)] {
+            let plan = plan_next_reopen(&history.entries, |entry| {
+                let available = entry.id == "older";
+                OwnerState {
+                    environment_known: true,
+                    catalog_ready: true,
+                    owner_exists: available,
+                    side_chat_exists: true,
+                    shell_live: available || shell_live,
+                    panel: &panel,
+                }
+            });
+            assert_eq!(plan.restore.map(|entry| entry.id.as_str()), expected);
+            assert!(plan.drop.is_empty(), "a missing owner remains in history");
+        }
     }
 }

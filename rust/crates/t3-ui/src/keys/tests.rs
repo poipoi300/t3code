@@ -9,6 +9,7 @@ use t3_client::{
     composition::{ClientRuntime, Spawner},
     testing::{CallKind, environment::FakeEnvironment},
     types::{EnvironmentId, ThreadId, ThreadKey},
+    view_logic::shell::keybindings::{KeyEvent as ShortcutEvent, Modifiers},
 };
 use t3_contracts::{
     orchestration_v2::OrchestrationV2CreationSource,
@@ -17,9 +18,10 @@ use t3_contracts::{
 
 use crate::{
     i18n::Text,
-    keys::bindings::bindings_host,
+    keys::bindings::{DispatchEvent, bindings_host},
     runtime::{Rt, demo::DemoBackend, host::Choice, tasks::TaskOwner},
     screens::{
+        palette::{OpenDetail, command_palette, open_command_palette, palette_controller},
         panel::{
             Action, PanelRegistry, right_panel_tabs, workspace_panel_history, workspace_panel_host,
         },
@@ -53,7 +55,7 @@ impl UrlClient for RejectedNavigation {
     }
 }
 
-struct PendingReopenNavigation(Signal<bool>, Signal<bool>);
+struct PendingReopenNavigation(Signal<Option<usize>>, Signal<bool>);
 
 impl UrlClient for PendingReopenNavigation {
     fn watch(&self) -> futures::stream::LocalBoxStream<'static, UrlSnapshot> {
@@ -68,7 +70,8 @@ impl UrlClient for PendingReopenNavigation {
             self.1.set(true);
             Box::pin(async { Ok(()) })
         } else {
-            self.0.set(true);
+            let entries = workspace_panel_history().with_untracked(|history| history.entries.len());
+            self.0.set(Some(entries));
             Box::pin(futures::future::pending())
         }
     }
@@ -84,16 +87,16 @@ fn ReopenRejectedProbe() -> impl IntoElement {
 
 #[component]
 fn ReopenSupersededProbe() -> impl IntoElement {
-    let started = signal(false);
+    let started = signal(None);
     let superseded = signal(false);
     let url = Rc::new(PendingReopenNavigation(started, superseded));
     toast_provider(
         view()
             .child(render_reopen_probe(Some(url)))
-            .child(when(
-                move || started.get(),
-                || text(SharedString::from("Reopen pending")),
-            ))
+            .child(text(move || match started.get() {
+                Some(entries) => format!("Reopen pending, {entries} closed entries"),
+                None => String::new(),
+            }))
             .child(when(
                 move || superseded.get(),
                 || text(SharedString::from("Later navigation started")),
@@ -127,6 +130,26 @@ fn render_reopen_probe(url_client: Option<Rc<dyn UrlClient>>) -> impl IntoElemen
     host.apply(&key, Action::CloseAll);
     let panel = host.panel(key);
     let keys = super::install(Panels::new(), signal(None));
+    on_key("f6", move |_| {
+        let mut event = DispatchEvent {
+            key: ShortcutEvent {
+                key: "t".into(),
+                modifiers: Modifiers {
+                    ctrl: !apple_keys(),
+                    meta: apple_keys(),
+                    shift: true,
+                    ..Default::default()
+                },
+                event_type: Some("keydown".into()),
+                repeat: true,
+                ..Default::default()
+            },
+            default_prevented: false,
+            propagation_stopped: false,
+            inside_confirmation: false,
+        };
+        assert!(keys.dispatch(&mut event));
+    });
     view()
         .child(bindings_host(keys))
         .child(text(move || format!("{:?}", nav.top())))
@@ -151,6 +174,148 @@ fn reopen_shortcut_restores_the_active_tab_first_and_resumes_its_route() {
     app.press_key("mod+shift+t").unwrap();
     assert!(app.screen().shows("PullRequests"));
     assert!(app.screen().shows("diff"));
+}
+
+#[test]
+fn a_held_reopen_shortcut_does_not_restore_a_view() {
+    let mut ui_sets = crate::registries();
+    let mut fixtures = Registry::new();
+    fixtures.register::<ReopenProbe>();
+    ui_sets.push(fixtures);
+    let mut app = Headless::start(EngineConfig {
+        ui_sets,
+        ..EngineConfig::new(Root::of::<ReopenProbe>())
+    })
+    .unwrap();
+    app.first_render().unwrap();
+    // The driver sends a complete keystroke, so inject its repeated keydown into the mounted dispatcher.
+    app.press_key("f6").unwrap();
+    assert!(app.screen().shows("Home"));
+    app.press_key("mod+shift+t").unwrap();
+    app.wait_for("text:PullRequests").unwrap();
+}
+
+#[component]
+fn PaletteReopenProbe() -> impl IntoElement {
+    crate::theme::install(&Default::default());
+    let content = render_reopen_probe(None);
+    let palette = palette_controller();
+    on_key("f7", move |_| open_command_palette(OpenDetail::default()));
+    on_key("f8", move |_| palette.close());
+    command_palette(view().child(content).child(when(
+        move || !palette.is_open(),
+        || text(SharedString::from("Palette closed")),
+    )))
+}
+
+#[test]
+fn reopening_is_blocked_while_the_command_palette_is_open() {
+    let mut ui_sets = crate::registries();
+    let mut fixtures = Registry::new();
+    fixtures.register::<PaletteReopenProbe>();
+    ui_sets.push(fixtures);
+    let mut app = Headless::start(EngineConfig {
+        ui_sets,
+        ..EngineConfig::new(Root::of::<PaletteReopenProbe>())
+    })
+    .unwrap();
+    app.first_render().unwrap();
+    app.press_key("f7").unwrap();
+    app.wait_for("id:command-palette").unwrap();
+    app.press_key("mod+shift+t").unwrap();
+    app.press_key("f8").unwrap();
+    app.wait_for("text:Palette closed").unwrap();
+    assert!(app.screen().shows("Home"));
+    app.press_key("mod+shift+t").unwrap();
+    app.wait_for("text:PullRequests").unwrap();
+}
+
+#[component]
+fn HydratingReopenProbe() -> impl IntoElement {
+    use t3_client::{platform::StorageKey, view_logic::shell::closed_views::STORAGE_KEY};
+
+    let store = ClientStore::default();
+    let tasks = TaskOwner::here();
+    let run: Spawner = Rc::new(move |future| tasks.spawn(future));
+    let server = FakeEnvironment::new("history", run.clone());
+    let key = StorageKey::new("preferences", None, STORAGE_KEY);
+    let load = stored(Some(server.defer_read(key)));
+    let client = ClientRuntime::new(
+        server.platform(),
+        store.clone(),
+        OrchestrationV2CreationSource::Web,
+        run,
+    );
+    let runtime = Rt::new(store, Rc::new(client.clone()), Choice::Client);
+    let nav = Navigator::new(Route::Home);
+    provide_context(runtime);
+    provide_context(nav);
+    let thread = ThreadKey {
+        environment: EnvironmentId("pull-requests-panel".into()),
+        thread: ThreadId("pull-requests-panel".into()),
+    };
+    let host = workspace_panel_host();
+    host.apply(&thread, Action::Open("device".into()));
+    host.apply(&thread, Action::Open("diff".into()));
+    host.apply(&thread, Action::CloseAll);
+    let history = workspace_panel_history();
+    let keys = super::bindings::Keybindings::attach(
+        runtime.store.store(),
+        runtime.environments_signal(),
+        signal(None),
+    );
+    super::reopen::install(keys, nav, runtime, Some((client, server.platform())));
+    on_key("f7", move |_| {
+        let record = json!({"version": 2, "state": {"entries": [{
+            "id": "saved", "kind": "panel-tab",
+            "threadRef": {"environmentId": "pull-requests-panel", "threadId": "pull-requests-panel"},
+            "surface": {"id": "pull-requests", "kind": "pull-requests"}
+        }]}});
+        load.with(Option::take)
+            .unwrap()
+            .send(Some(serde_json::to_vec(&record).unwrap()))
+            .unwrap();
+    });
+    view()
+        .child(bindings_host(keys))
+        .child(text(move || format!("{:?}", nav.top())))
+        .child(text(move || {
+            history.with(|history| {
+                use t3_client::view_logic::shell::closed_views::ClosedView;
+                let views = history
+                    .entries
+                    .iter()
+                    .filter_map(|entry| match &entry.view {
+                        ClosedView::PanelTab { surface, .. } => Some(surface.kind()),
+                        ClosedView::Browser { .. } => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("Closed tabs: {views}")
+            })
+        }))
+}
+
+#[test]
+fn reopening_waits_for_the_saved_history_to_load() {
+    let mut ui_sets = crate::registries();
+    let mut fixtures = Registry::new();
+    fixtures.register::<HydratingReopenProbe>();
+    ui_sets.push(fixtures);
+    let mut app = Headless::start(EngineConfig {
+        ui_sets,
+        ..EngineConfig::new(Root::of::<HydratingReopenProbe>())
+    })
+    .unwrap();
+    app.first_render().unwrap();
+    app.wait_for("text:Closed tabs: diff, device").unwrap();
+    app.press_key("mod+shift+t").unwrap();
+    assert!(app.screen().shows("Home"));
+    app.press_key("f7").unwrap();
+    app.wait_for("text:Closed tabs: diff, device, pull-requests")
+        .unwrap();
+    app.press_key("mod+shift+t").unwrap();
+    app.wait_for("text:PullRequests").unwrap();
 }
 
 #[test]
@@ -184,7 +349,8 @@ fn reopen_superseded_navigation_is_silent_and_releases_the_queue() {
     .unwrap();
     app.first_render().unwrap();
     app.press_key("mod+shift+t").unwrap();
-    app.wait_for("text:Reopen pending").unwrap();
+    app.wait_for("text:Reopen pending, 1 closed entries")
+        .unwrap();
     app.press_key("f8").unwrap();
     app.wait_for("text:Later navigation started").unwrap();
     assert!(!app.screen().shows("Could not reopen view"));
@@ -322,14 +488,32 @@ fn failed_close_keeps_history_and_failed_reopen_defers_without_toasting() {
 
 #[component]
 fn KeybindingNoticeProbe() -> impl IntoElement {
+    render_keybinding_notice_probe(true, &["vscode"])
+}
+
+#[component]
+fn ReadOnlyKeybindingNoticeProbe() -> impl IntoElement {
+    render_keybinding_notice_probe(false, &["vscode"])
+}
+
+#[component]
+fn NoEditorKeybindingNoticeProbe() -> impl IntoElement {
+    render_keybinding_notice_probe(true, &[])
+}
+
+fn render_keybinding_notice_probe(can_operate: bool, editors: &[&str]) -> impl IntoElement {
+    let path = "/workspace/keybindings.json";
     let tasks = TaskOwner::here();
     let run: Spawner = Rc::new(move |future| tasks.spawn(future));
     let server = FakeEnvironment::new("keys", run.clone());
     let environment = EnvironmentId("keys".into());
+    if !can_operate {
+        server.set_permissions(&["orchestration:read"]);
+    }
     server.edit_config(|config| {
         config["keybindings"] = json!([]);
-        config["keybindingsConfigPath"] = json!("/workspace/keybindings.json");
-        config["availableEditors"] = json!(["vscode"]);
+        config["keybindingsConfigPath"] = json!(path);
+        config["availableEditors"] = json!(editors);
     });
     let updates = server.stream_updates(WsSubscribeServerConfigRpc::TAG);
     let mut config: serde_json::Value = serde_json::from_str(
@@ -342,15 +526,15 @@ fn KeybindingNoticeProbe() -> impl IntoElement {
     config["environment"]["environmentId"] = json!("keys");
     config["keybindings"] = json!([]);
     config["issues"] = json!([]);
-    config["keybindingsConfigPath"] = json!("/workspace/keybindings.json");
-    config["availableEditors"] = json!(["vscode"]);
+    config["keybindingsConfigPath"] = json!(path);
+    config["availableEditors"] = json!(editors);
     updates
         .unbounded_send(json!({"version": 1, "type": "snapshot", "config": config}))
         .unwrap();
     server.register(WsShellOpenInEditorRpc::TAG, CallKind::Unary);
     server.reply(
         WsShellOpenInEditorRpc::TAG,
-        Err(json!({"_tag": "OpenError", "message": "Editor unavailable"})),
+        Err(json!({"_tag": "ExternalLauncherCommandNotFoundError", "editor": "vscode", "command": "code"})),
     );
     let store = ClientStore::default();
     let client = ClientRuntime::new(
@@ -455,6 +639,33 @@ fn unchanged_keybindings_reload_and_warning_uses_the_host_editor() {
     app.press("role:button[Open keybindings.json]").unwrap();
     app.wait_for("text:Unable to open keybindings file")
         .unwrap();
+    assert!(app.screen().shows("Editor command not found: code"));
     app.press_key("f9").unwrap();
     app.wait_for("text:Editor request checked").unwrap();
+}
+
+#[test]
+fn the_keybindings_file_button_requires_scope_and_available_editors() {
+    let mut ui_sets = crate::registries();
+    let mut fixtures = Registry::new();
+    fixtures.register::<ReadOnlyKeybindingNoticeProbe>();
+    fixtures.register::<NoEditorKeybindingNoticeProbe>();
+    ui_sets.push(fixtures);
+    for (reason, root) in [
+        ("read-only", Root::of::<ReadOnlyKeybindingNoticeProbe>()),
+        ("no editors", Root::of::<NoEditorKeybindingNoticeProbe>()),
+    ] {
+        let mut app = Headless::start(EngineConfig {
+            ui_sets: ui_sets.clone(),
+            ..EngineConfig::new(root)
+        })
+        .unwrap();
+        app.wait_for("text:Config loaded").unwrap();
+        app.press("id:reload-invalid").unwrap();
+        app.wait_for("text:Invalid keybindings configuration")
+            .unwrap();
+        let action = "role:button[Open keybindings.json]";
+        assert!(app.screen().matches(action).unwrap(), "{reason}");
+        assert!(!app.screen().enabled(action).unwrap(), "{reason}");
+    }
 }

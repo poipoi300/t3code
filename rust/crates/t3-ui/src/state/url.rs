@@ -566,4 +566,72 @@ mod awaited_tests {
         app.press("id:supersede").unwrap();
         app.wait_for("text:Superseded").unwrap();
     }
+    struct EndingNavigation {
+        end: RefCell<Option<oneshot::Receiver<()>>>,
+        started: Signal<bool>,
+    }
+
+    impl UrlClient for EndingNavigation {
+        fn watch(&self) -> LocalBoxStream<'static, UrlSnapshot> {
+            futures::stream::once(self.end.borrow_mut().take().unwrap())
+                .filter_map(|_| futures::future::ready(None))
+                .boxed_local()
+        }
+
+        fn navigate(&self, _: UrlRequest) -> LocalBoxFuture<'static, Result<(), Text>> {
+            self.started.set(true);
+            futures::future::pending().boxed_local()
+        }
+    }
+
+    #[component]
+    fn EndingUrlStream() -> impl IntoElement {
+        let (end, stream) = oneshot::channel();
+        let end = stored(Some(end));
+        let started = signal(false);
+        let cancelled = signal(false);
+        let urls = UrlState::install(
+            Location::parse("/"),
+            Navigator::new(Route::Home),
+            Rc::new(EndingNavigation {
+                end: RefCell::new(Some(stream)),
+                started,
+            }),
+        );
+        let request = urls.request_awaitable(UrlRequest::Push("/pull-requests".into()));
+        crate::runtime::tasks::watch(async move {
+            cancelled.set(matches!(
+                request.await,
+                Err(AwaitedNavigationError::Cancelled)
+            ));
+        });
+        on_key("f5", move |_| {
+            end.with(Option::take).unwrap().send(()).unwrap()
+        });
+        view()
+            .child(when(
+                move || started.get(),
+                || text(t("Pending navigation")),
+            ))
+            .child(when(
+                move || cancelled.get(),
+                || text(t("Navigation cancelled")),
+            ))
+    }
+
+    #[test]
+    fn ending_the_url_stream_cancels_an_in_flight_awaited_request() {
+        let mut ui_sets = crate::registries();
+        let mut probes = Registry::new();
+        probes.register::<EndingUrlStream>();
+        ui_sets.push(probes);
+        let mut app = nsh_testing::Headless::start(EngineConfig {
+            ui_sets,
+            ..EngineConfig::new(Root::of::<EndingUrlStream>())
+        })
+        .unwrap();
+        app.wait_for("text:Pending navigation").unwrap();
+        app.press_key("f5").unwrap();
+        app.wait_for("text:Navigation cancelled").unwrap();
+    }
 }
