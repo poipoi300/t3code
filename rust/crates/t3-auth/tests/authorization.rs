@@ -68,13 +68,12 @@ fn every_typescript_rpc_scope_matches_the_checked_in_source() {
     }
     // TypeScript's table exactly; the Rust-only methods are declared beside it.
     let rust_only = t3_contracts::rpc::RUST_ONLY_METHODS;
-    let expected: std::collections::BTreeMap<_, _> = RPC_REQUIRED_SCOPES
-        .iter()
+    let expected: std::collections::BTreeMap<_, _> = rpc_required_scopes()
         .filter(|(m, _)| !rust_only.contains(m))
-        .map(|(m, s)| (m.to_string(), scope_name(*s)))
+        .map(|(m, s)| (m.to_string(), scope_name(s)))
         .collect();
     assert_eq!(actual, expected);
-    assert_eq!(RPC_REQUIRED_SCOPES.len(), 220 + rust_only.len());
+    assert_eq!(rpc_required_scopes().count(), 220 + rust_only.len());
     let http = std::fs::read_to_string(root.join("apps/server/src/auth/http.ts")).unwrap();
     let contracts =
         std::fs::read_to_string(root.join("packages/contracts/src/environmentHttp.ts")).unwrap();
@@ -102,9 +101,8 @@ fn static_sensitive_scopes_and_unknown_method_errors() {
             format!("RPC method {method} has no declared authorization scope.")
         );
     }
-    for (method, scope) in RPC_REQUIRED_SCOPES {
-        let parsed = *scope;
-        assert_eq!(required_scope_for_rpc_method(method).unwrap(), parsed);
+    for (method, scope) in rpc_required_scopes() {
+        assert_eq!(required_scope_for_rpc_method(method).unwrap(), scope);
     }
     for m in ["terminal.observe", "subscribeTerminalMetadata"] {
         assert_eq!(required_scope_for_rpc_method(m).unwrap(), S::TerminalRead);
@@ -432,5 +430,73 @@ fn thread_and_asset_guards_preserve_all_dynamic_requirements() {
         vec![S::ReviewWrite],
     ] {
         assert!(validate_delegation(STANDARD_SCOPES, &bad).is_err());
+    }
+}
+
+const EVERY_SCOPE: [S; 17] = [
+    S::OrchestrationRead,
+    S::OrchestrationOperate,
+    S::SettingsWrite,
+    S::ProvidersManage,
+    S::EnvironmentMaintain,
+    S::PreviewOperate,
+    S::DiagnosticsRead,
+    S::TerminalRead,
+    S::TerminalOperate,
+    S::FilesystemRead,
+    S::FilesystemWrite,
+    S::ReviewWrite,
+    S::SourceControlWrite,
+    S::AccessRead,
+    S::AccessWrite,
+    S::RelayRead,
+    S::RelayWrite,
+];
+
+/// `server.checkSecretSource` reads a secret through a configured provider, so it needs
+/// `settings:write` (`clientRpcPermissions.ts`). Nothing else grants it.
+#[test]
+fn a_secret_source_check_needs_settings_write_and_nothing_else_grants_it() {
+    let method = "server.checkSecretSource";
+    let input = payload::<WsServerCheckSecretSourceRpc>(
+        json!({"source": {"provider": "vault", "reference": "op://vault/item/field"}}),
+    );
+    assert_eq!(
+        required_scope_for_rpc_method(method).unwrap(),
+        S::SettingsWrite
+    );
+    assert_eq!(
+        required_scopes_for_rpc_call(method, &input).unwrap(),
+        vec![S::SettingsWrite]
+    );
+    let without: Vec<S> = EVERY_SCOPE
+        .into_iter()
+        .filter(|scope| *scope != S::SettingsWrite)
+        .collect();
+    assert!(matches!(
+        authorize_rpc(&without, method, &input),
+        Err(Error::Authorization(e)) if e.required_permission.as_deref() == Some("settings:write")
+    ));
+    authorize_rpc(&[S::SettingsWrite], method, &input).unwrap();
+}
+
+/// TypeScript's `RPC_REQUIRED_SCOPES` spreads `CLIENT_GUARDED_RPC_SCOPES` into the server's own
+/// entries, so a guarded method's scope is written in one place. A second copy here would be
+/// dead: `required_scopes_for_rpc_call` answers guarded methods from the guarded table first.
+#[test]
+fn a_client_guarded_method_declares_its_scope_only_in_the_guarded_table() {
+    let copies: Vec<&str> = t3_contracts::client_rpc_permissions::CLIENT_GUARDED_RPC_SCOPES
+        .iter()
+        .map(|tag| tag.tag())
+        .filter(|tag| SERVER_RPC_REQUIRED_SCOPES.iter().any(|(m, _)| m == tag))
+        .collect();
+    assert_eq!(copies, Vec::<&str>::new());
+    for tag in t3_contracts::client_rpc_permissions::CLIENT_GUARDED_RPC_SCOPES {
+        assert_eq!(
+            required_scope_for_rpc_method(tag.tag()).unwrap(),
+            tag.scope(),
+            "{}",
+            tag.tag()
+        );
     }
 }

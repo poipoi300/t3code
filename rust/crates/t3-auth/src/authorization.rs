@@ -8,7 +8,7 @@ use t3_contracts::auth::{
 mod payloads;
 #[path = "rpc_scopes.rs"]
 mod table;
-pub use table::RPC_REQUIRED_SCOPES;
+pub use table::{SERVER_RPC_REQUIRED_SCOPES, rpc_required_scopes};
 pub const CONNECT_DEVICE_HTTP_REQUIRED_SCOPES: &[(&str, &str, Scope)] = &[
     (
         "POST",
