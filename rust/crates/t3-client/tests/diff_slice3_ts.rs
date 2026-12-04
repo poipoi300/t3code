@@ -338,3 +338,118 @@ fn tool_call_whitespace_keeps_the_webs_repeated_line_alignment() {
         assert_eq!(&json!(actual), expected, "{patch}");
     }
 }
+
+/// Hunks the exact jsdiff-order search gives up on fall back to imara's linear-space Myers. The
+/// budget is shared across the preview, so a costly first hunk sends every later hunk there too.
+/// Both searches find a shortest edit script, so the counts must still be TypeScript's.
+#[test]
+fn tool_call_whitespace_fallback_hunks_match_the_typescript_counts() {
+    // A small linear congruential generator: the same lines on every run.
+    let mut seed = 0x2545_f491_u32;
+    let mut coin = move || {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (seed >> 16) & 1 == 1
+    };
+    let hunk = |start: usize, old: &[String], new: &[String]| {
+        let mut hunk = format!("@@ -{start},{} +{start},{} @@\n", old.len(), new.len());
+        for line in old {
+            hunk.push_str(&format!("-{line}\n"));
+        }
+        for line in new {
+            hunk.push_str(&format!("+{line}\n"));
+        }
+        hunk
+    };
+    let unrelated = |n: usize| (vec!["a".to_owned(); n], vec!["b".to_owned(); n]);
+    let file = "diff --git a/a.ts b/a.ts\n";
+
+    // 1. A costly hunk spends the budget; the hunks after it are cheap but use the fallback.
+    let (old, new) = unrelated(2_000);
+    let mut spent_first = format!("{file}{}", hunk(1, &old, &new));
+    spent_first.push_str("@@ -3000,3 +3000,3 @@\n-a\n-b \n-a\n+b\n+a \n+b\n");
+    let old: Vec<String> = (0..600)
+        .map(|i| {
+            if i % 3 == 0 {
+                format!("keep{i} ")
+            } else {
+                format!("old{i}")
+            }
+        })
+        .collect();
+    let new: Vec<String> = (0..600)
+        .map(|i| {
+            if i % 3 == 0 {
+                format!("\tkeep{i}")
+            } else {
+                format!("new{i}")
+            }
+        })
+        .collect();
+    spent_first.push_str(&hunk(4_000, &old, &new));
+
+    // 2. Two random two-letter sides: many shortest scripts, so the search must pick one of them.
+    let random = |n: usize, space: &str, coin: &mut dyn FnMut() -> bool| {
+        (0..n)
+            .map(|_| format!("{}{space}", if coin() { "x" } else { "y" }))
+            .collect::<Vec<_>>()
+    };
+    let old = random(1_500, " \t", &mut coin);
+    let new = random(1_500, "", &mut coin);
+    let random_sides = format!("{file}{}", hunk(1, &old, &new));
+
+    // 3. A repeating block shifted by a few lines, with whitespace-only edits on every line.
+    let old: Vec<String> = (0..2_400).map(|i| format!("row{}", i % 40)).collect();
+    let new: Vec<String> = (7..2_407)
+        .map(|i| format!(" row{} ", (i * 7) % 40))
+        .collect();
+    let shifted = format!("{file}{}", hunk(10, &old, &new));
+
+    // 4. The fallback keeps a final line that has no newline.
+    let (old, new) = unrelated(1_000);
+    let mut no_newline = format!("{file}{}", hunk(1, &old, &new));
+    no_newline.push_str(
+        "@@ -2000,2 +2000,2 @@\n-tail \n-end\n+tail\n+end\n\\ No newline at end of file\n",
+    );
+
+    let patches = [spent_first, random_sides, shifted, no_newline];
+    let expected = oracle(
+        r#"
+        import { getRenderablePatch } from "./src/lib/diffRendering";
+        const patches = JSON.parse(process.env.T3_DIFF_ORACLE);
+        console.log(JSON.stringify(patches.map((patch) => {
+            const file = getRenderablePatch(patch, "fallback", { ignoreWhitespace: true }).files[0];
+            return {
+                additions: file.hunks.reduce((sum, hunk) => sum + hunk.additionLines, 0),
+                deletions: file.hunks.reduce((sum, hunk) => sum + hunk.deletionLines, 0),
+                lines: file.hunks.map((hunk) => [
+                    hunk.deletionStart, hunk.deletionCount, hunk.additionStart, hunk.additionCount
+                ]),
+            };
+        })));
+        "#,
+        json!(patches),
+    );
+    let actual = patches.map(|patch| {
+        let Some(RenderablePatch::Files(files)) = renderable_patch(&Rc::from(patch.as_str()))
+        else {
+            panic!("a recorded file patch");
+        };
+        let filtered = files.without_tool_whitespace();
+        assert_eq!(filtered.files.len(), 1);
+        let file = &filtered.files[0];
+        let lines = file
+            .hunk_lines
+            .iter()
+            .map(|hunk| {
+                [
+                    hunk.old_start,
+                    hunk.old_lines,
+                    hunk.new_start,
+                    hunk.new_lines,
+                ]
+            })
+            .collect::<Vec<_>>();
+        json!({"additions":file.additions, "deletions":file.deletions, "lines":lines})
+    });
+    assert_eq!(json!(actual), expected);
+}
