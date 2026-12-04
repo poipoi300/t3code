@@ -16,22 +16,16 @@ use t3_client::{
     },
     types::EnvironmentId,
 };
-use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
+use t3_contracts::{
+    base_schemas::NodeId,
+    orchestration_v2::{
+        OrchestrationV2CreationSource, OrchestrationV2Subagent, OrchestrationV2TurnItemStatus,
+    },
+    orchestration_v2_id_table::IdOrIndex,
+    wire::WireDateTime,
+};
 
 static FIXTURE: Mutex<()> = Mutex::new(());
-fn probe_edit_agents(
-    store: &ClientStore,
-    edit: impl FnOnce(&mut Vec<t3_contracts::orchestration_v2::OrchestrationV2Subagent>),
-) {
-    let key = key("local", "fork");
-    let session = store.snapshot().environments[&key.environment].session;
-    store.update_thread(&key, session, |state| {
-        let projection = Rc::make_mut(state.projection.as_mut().expect("fork projection"));
-        edit(&mut projection.subagents);
-        state.sequence += 1;
-        true
-    });
-}
 const PARENT_INPUT: &str = "id:composer-editor";
 const CHILD_INPUT: &str = "label:Side chat message";
 const OUTSIDE_INPUT: &str = "label:Outside side chat";
@@ -63,6 +57,95 @@ fn agent(remote: bool) -> Json {
         a["remoteChild"] = json!({"environmentId":"remote","threadId":"agent","label":MACHINE});
     }
     a
+}
+
+fn edit_workflow_agents(store: &ClientStore, edit: impl FnOnce(&mut Vec<OrchestrationV2Subagent>)) {
+    let key = key("local", "fork");
+    let session = store.snapshot().environments[&key.environment].session;
+    store.update_thread(&key, session, |state| {
+        let projection = Rc::make_mut(state.projection.as_mut().expect("fork projection"));
+        edit(&mut projection.subagents);
+        state.sequence += 1;
+        true
+    });
+}
+
+fn workflow_update_keys(store: &ClientStore) {
+    let store_for_progress = store.clone();
+    on_key("ctrl+alt+f1", move |_| {
+        edit_workflow_agents(&store_for_progress, |agents| {
+            workflow_coordinator(agents).progress = Some(Some("Workflow progress updated".into()));
+        });
+    });
+    let store_for_model = store.clone();
+    on_key("ctrl+alt+f2", move |_| {
+        edit_workflow_agents(&store_for_model, |agents| {
+            let coordinator = workflow_coordinator(agents);
+            coordinator.model = Some("renamed-model".into());
+            if let Some(Some(selection)) = &mut coordinator.model_selection {
+                selection.model = "renamed-model".into();
+            }
+        });
+    });
+    let store_for_completion = store.clone();
+    on_key("ctrl+alt+f3", move |_| {
+        edit_workflow_agents(&store_for_completion, |agents| {
+            for agent in agents.iter_mut().filter(|agent| {
+                agent.status == OrchestrationV2TurnItemStatus::Running
+                    || agent.status == OrchestrationV2TurnItemStatus::Waiting
+            }) {
+                agent.status = OrchestrationV2TurnItemStatus::Completed;
+                agent.completed_at = Some(WireDateTime(NOW.into()));
+                agent.result = Some("Final verdict".into());
+            }
+        });
+    });
+    let store_for_second_agent = store.clone();
+    on_key("ctrl+alt+f4", move |_| {
+        edit_workflow_agents(&store_for_second_agent, |agents| {
+            let mut second = workflow_coordinator(agents).clone();
+            second.id = IdOrIndex::Id(NodeId("second-agent".into()));
+            second.child_thread_id = Some(IdOrIndex::Id(ThreadId("second-child".into())));
+            let workflow = second
+                .workflow
+                .as_mut()
+                .and_then(Option::as_mut)
+                .expect("second workflow");
+            workflow.name = Some(Some(t3_contracts::base_schemas::TrimmedNonEmptyString(
+                "Second workflow".into(),
+            )));
+            workflow.agents.clear();
+            workflow.phases.clear();
+            agents.push(second);
+        });
+        let environment = EnvironmentId("local".into());
+        let session = store_for_second_agent.snapshot().environments[&environment].session;
+        store_for_second_agent.update_shell(&environment, session, |shell| {
+            let shell = Rc::make_mut(shell.snapshot.as_mut().expect("shell"));
+            let mut child = shell
+                .threads
+                .iter()
+                .find(|row| row.id.0 == "active-child")
+                .expect("coordinator child")
+                .clone();
+            child.id = ThreadId("second-child".into());
+            shell.threads.push(child);
+            true
+        });
+    });
+    let store_for_waiting = store.clone();
+    on_key("ctrl+alt+f6", move |_| {
+        edit_workflow_agents(&store_for_waiting, |agents| {
+            workflow_coordinator(agents).status = OrchestrationV2TurnItemStatus::Waiting;
+        });
+    });
+}
+
+fn workflow_coordinator(agents: &mut [OrchestrationV2Subagent]) -> &mut OrchestrationV2Subagent {
+    agents
+        .iter_mut()
+        .find(|agent| matches!(&agent.id, IdOrIndex::Id(id) if id.0 == "active-agent"))
+        .expect("coordinator")
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PropEnum)]
@@ -708,7 +791,7 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
         let store = client.store().clone();
         let s1 = store.clone();
         on_key("ctrl+shift+f9", move |_| {
-            probe_edit_agents(&s1, |agents| {
+            edit_workflow_agents(&s1, |agents| {
                 for agent in agents.iter_mut() {
                     if matches!(&agent.id, t3_contracts::orchestration_v2_id_table::IdOrIndex::Id(id) if id.0 == "active-agent")
                     {
@@ -723,7 +806,7 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
         });
         let s2 = store.clone();
         on_key("ctrl+shift+f10", move |_| {
-            probe_edit_agents(&s2, |agents| {
+            edit_workflow_agents(&s2, |agents| {
                 agents.retain(|agent| !matches!(&agent.id, t3_contracts::orchestration_v2_id_table::IdOrIndex::Id(id) if id.0 == "active-agent"))
             });
             let environment = EnvironmentId("local".into());
@@ -735,6 +818,9 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
                 true
             });
         });
+    }
+    if props.case == WorkflowPhases {
+        workflow_update_keys(client.store());
     }
     let active = computed(move || nav.top() == Route::Thread(key("local", "fork")));
     let show_lineage = signal(true);
@@ -2975,4 +3061,174 @@ fn lane_38_archived_provider_subagent_shows_the_bar_instead_of_the_composer() {
     app.wait_for("id:provider-subagent-bar")
         .expect("archived provider-native child bar");
     assert_eq!(app.screen().matches(PARENT_INPUT), Ok(false));
+}
+
+#[test]
+fn lane_38_completed_workflow_survives_progress_model_and_waiting_updates() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(WorkflowPhases);
+    app.wait_for("role:button[Review workflow]")
+        .expect("running coordinator");
+    app.press_key("ctrl+alt+f1").expect("update progress");
+    app.press_key("ctrl+alt+f2").expect("update model");
+    app.press_key("ctrl+alt+f6").expect("mark waiting");
+    app.wait_for("text:Waiting")
+        .expect("waiting update reached the row");
+    app.press_key("ctrl+alt+f3")
+        .expect("complete after live updates");
+    open_completed_workflows(&mut app, &["Review workflow"]);
+}
+
+#[test]
+fn lane_38_workflow_can_complete_immediately_after_progress() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(WorkflowPhases);
+    app.wait_for("role:button[Review workflow]")
+        .expect("running coordinator");
+    app.press_key("ctrl+alt+f1").expect("update progress");
+    app.press_key("ctrl+alt+f3")
+        .expect("complete after progress");
+    open_completed_workflows(&mut app, &["Review workflow"]);
+}
+
+#[test]
+fn lane_38_completed_workflow_dismisses_its_open_card() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(WorkflowPhases);
+    app.hover("role:button[Review workflow]")
+        .expect("hover coordinator");
+    app.wait_for("label:Inspecting the changes")
+        .expect("initial card");
+    app.press_key("ctrl+alt+f1").expect("update progress");
+    app.wait_for("label:Workflow progress updated")
+        .expect("updated card");
+    app.press_key("ctrl+alt+f2").expect("update model");
+    app.wait_for("text:renamed-model · Review Claude")
+        .expect("updated model");
+    app.press_key("ctrl+alt+f6").expect("mark waiting");
+    app.wait_for("text:Waiting").expect("waiting status");
+    app.press_key("ctrl+alt+f3")
+        .expect("complete with open card");
+    app.wait_for_gone("id:subagent-hover-card", WAIT)
+        .expect("card closed");
+    open_completed_workflows(&mut app, &["Review workflow"]);
+    app.hover("role:button[Review workflow]")
+        .expect("hover completed row");
+    app.wait_for("label:Final verdict")
+        .expect("completed card shows the result");
+}
+
+#[test]
+fn lane_38_workflow_removed_after_a_status_update_loses_its_row_and_card() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(WorkflowPhases);
+    app.hover("role:button[Review workflow]")
+        .expect("hover coordinator");
+    app.wait_for("id:subagent-hover-card").expect("card");
+    app.press_key("ctrl+alt+f6").expect("mark waiting");
+    app.wait_for("text:Waiting")
+        .expect("waiting update reached the row");
+    app.press_key("ctrl+shift+f10")
+        .expect("remove waiting coordinator");
+    app.wait_for_gone("role:button[Review workflow]", WAIT)
+        .expect("row removed");
+    app.wait_for_gone("id:subagent-hover-card", WAIT)
+        .expect("card closed");
+    app.press("role:button[Previous agents]")
+        .expect("show previous agents");
+    assert_eq!(
+        app.screen().matches("role:button[Review workflow]"),
+        Ok(false)
+    );
+}
+
+#[test]
+fn lane_38_two_workflows_can_complete_in_one_projection_update() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(WorkflowPhases);
+    app.wait_for("role:button[Review workflow]")
+        .expect("first coordinator");
+    app.press_key("ctrl+alt+f4").expect("add second workflow");
+    app.wait_for("role:button[Second workflow]")
+        .expect("second coordinator");
+    app.press_key("ctrl+alt+f1").expect("update first workflow");
+    app.press_key("ctrl+alt+f6")
+        .expect("mark first workflow waiting");
+    app.wait_for("text:Waiting")
+        .expect("waiting update reached the row");
+    app.press_key("ctrl+alt+f3")
+        .expect("complete both workflows");
+    open_completed_workflows(&mut app, &["Review workflow", "Second workflow"]);
+}
+
+fn open_completed_workflows(app: &mut Headless, titles: &[&str]) {
+    for title in titles {
+        app.wait_for_gone(&format!("role:button[{title}]"), WAIT)
+            .expect("completed workflow left the active list");
+    }
+    app.press("role:button[Previous agents]")
+        .expect("show previous agents");
+    for title in titles {
+        app.wait_for(&format!("role:button[{title}]"))
+            .expect("completed workflow appears among previous agents");
+    }
+}
+
+#[test]
+fn lane_38_permission_shortcut_on_delete_side_chat_keeps_both_menus_closed() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(PermissionShortcut);
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("open side chat");
+    app.wait_for(CHILD_INPUT).expect("side composer");
+    app.type_text(CHILD_INPUT, "draft")
+        .expect("focus side composer");
+    app.press_key("shift+tab").expect("move to pane header");
+    app.press_key("shift+tab")
+        .expect("move to Delete side chat");
+    app.press_key("ctrl+shift+a")
+        .expect("invoke permissions from the header");
+    assert_eq!(app.screen().count("role:menu"), Ok(0));
+    app.press_key("space").expect("activate Delete side chat");
+    app.wait_for("text:This permanently clears its conversation history.")
+        .expect("Delete side chat held keyboard focus");
+}
+
+#[test]
+fn lane_38_main_permission_shortcut_works_after_focus_leaves_the_side_pane() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(PermissionShortcut);
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("open side chat");
+    app.wait_for(CHILD_INPUT).expect("side composer");
+    app.type_text(CHILD_INPUT, "side draft")
+        .expect("focus side composer");
+    app.type_text(OUTSIDE_INPUT, "outside draft")
+        .expect("leave the pane");
+    app.press_key("ctrl+shift+a")
+        .expect("invoke the main binding");
+    app.wait_for("role:menu").expect("main menu opens");
+    assert_eq!(
+        app.screen().matches("id:side-chat-permissions-popup"),
+        Ok(false)
+    );
+}
+
+#[test]
+fn lane_38_permissions_menu_previews_the_managed_policy_denial() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(ManagedPermissions);
+    app.press(&format!("role:button[{SIDE}]"))
+        .expect("open side chat");
+    app.wait_for(CHILD_INPUT).expect("side composer");
+    app.type_text(CHILD_INPUT, "draft")
+        .expect("focus side composer");
+    app.press_key("ctrl+shift+a")
+        .expect("open the permissions menu");
+    app.wait_for("id:side-chat-permissions-popup >> text:Supervised")
+        .expect("enabled permission focused");
+    app.hover("id:side-chat-permissions-popup >> label:Full access")
+        .expect("preview the disabled mode");
+    app.wait_for("id:side-chat-permissions-popup >> text:Acme limits threads to Supervised.")
+        .expect("the menu itself explains the denial");
 }

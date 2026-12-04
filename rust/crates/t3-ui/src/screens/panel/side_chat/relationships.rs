@@ -3,7 +3,6 @@ use crate::{
     screens::thread::subagents::relationship_subagent_card, ui::popover::thread_details_hover_card,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use t3_client::composition::lineage::Lineage;
 use t3_client::thread_views::{
     threads::{
         subagent_display::format_subagent_display_title,
@@ -151,7 +150,6 @@ pub(super) fn relationship_list<P: Platform + Clone + 'static>(
                     || data.can_detach && !data.rows.is_empty()
             })
     });
-    let track_projection = move || projection.with(|_| ());
     let active_rows = computed(move || {
         visible.with(|data| {
             data.rows
@@ -172,6 +170,46 @@ pub(super) fn relationship_list<P: Platform + Clone + 'static>(
                 .collect::<Vec<_>>()
         })
     });
+
+    // Prepare row data here, where the store inputs outlive both keyed lists.
+    // A completion can dispose an active row in the same update that changes its workflow.
+    let groups = computed(move || visible.with(|data| workflow_rows(&data.agents)));
+    let can_stop = computed(move || {
+        rt().environments_signal().with(|_| ());
+        actions
+            .origin
+            .with(|origin| c.with(|client| origin.can_operate(client)))
+    });
+    let agent_rows = move |rows: &[RelatedThread], limit: usize| {
+        projection.with(|_| ());
+        let origin = actions.origin.get();
+        let client = c.get();
+        let can_stop = can_stop.get();
+        visible.with(|data| {
+            groups.with(|groups| {
+                rows.iter()
+                    .take(limit)
+                    .map(|row| {
+                        let id = row.agent.as_ref();
+                        let agent = id.and_then(|id| {
+                            data.agents.iter().find(|agent| agent.id == id.0).cloned()
+                        });
+                        let projected = id
+                            .and_then(|id| origin.lineage_agent(&client, id))
+                            .map(Rc::new);
+                        let workflow = id.and_then(|id| groups.get(&id.0).cloned());
+                        AgentRow {
+                            row: row.clone(),
+                            agent,
+                            projected,
+                            workflow,
+                            can_stop,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+    };
 
     view()
         .app_class(tw("flex flex-col px-2"))
@@ -325,24 +363,9 @@ pub(super) fn relationship_list<P: Platform + Clone + 'static>(
                         panel
                     }))
                     .child(each(
-                        move || {
-                            active_rows.with(|rows| {
-                                rows.iter()
-                                    .take(active_limit.get())
-                                    .cloned()
-                                    .collect::<Vec<_>>()
-                            })
-                        },
-                        |row: &RelatedThread| {
-                            (
-                                row.target.environment.0.clone(),
-                                row.target.thread.0.clone(),
-                                row.kind as u8,
-                            )
-                        },
-                        move |row, _| {
-                            agent_row(c, actions, host, row, visible, controls, track_projection)
-                        },
+                        move || active_rows.with(|rows| agent_rows(rows, active_limit.get())),
+                        AgentRow::key,
+                        move |row, _| agent_row(c, actions, host, row, controls),
                     ))
                     .child(dynamic(move || {
                         show_more(active_rows.with(Vec::len), active_limit)
@@ -364,31 +387,11 @@ pub(super) fn relationship_list<P: Platform + Clone + 'static>(
                             view()
                                 .child(each(
                                     move || {
-                                        previous_rows.with(|rows| {
-                                            rows.iter()
-                                                .take(previous_limit.get())
-                                                .cloned()
-                                                .collect::<Vec<_>>()
-                                        })
+                                        previous_rows
+                                            .with(|rows| agent_rows(rows, previous_limit.get()))
                                     },
-                                    |row: &RelatedThread| {
-                                        (
-                                            row.target.environment.0.clone(),
-                                            row.target.thread.0.clone(),
-                                            row.kind as u8,
-                                        )
-                                    },
-                                    move |row, _| {
-                                        agent_row(
-                                            c,
-                                            actions,
-                                            host,
-                                            row,
-                                            visible,
-                                            controls,
-                                            track_projection,
-                                        )
-                                    },
+                                    AgentRow::key,
+                                    move |row, _| agent_row(c, actions, host, row, controls),
                                 ))
                                 .child(dynamic(move || {
                                     show_more(previous_rows.with(Vec::len), previous_limit)
@@ -666,29 +669,37 @@ fn relation_row<P: Platform + Clone + 'static>(
         .into_element()
 }
 
+#[derive(Clone, PartialEq)]
+struct AgentRow {
+    row: RelatedThread,
+    agent: Option<RuntimeSubagent>,
+    projected: Option<Rc<OrchestrationV2Subagent>>,
+    workflow: Option<Rc<WorkflowRows>>,
+    can_stop: bool,
+}
+
+impl AgentRow {
+    fn key(&self) -> (String, String, u8) {
+        (
+            self.row.target.environment.0.clone(),
+            self.row.target.thread.0.clone(),
+            self.row.kind as u8,
+        )
+    }
+}
+
 fn agent_row<P: Platform + Clone + 'static>(
     c: Stored<ClientRuntime<P>>,
     actions: Actions,
     host: PanelHost,
-    row: ReadSignal<RelatedThread>,
-    data: Memo<Lineage>,
+    item: ReadSignal<AgentRow>,
     controls: RowControls,
-    track_projection: impl Fn() + Copy + 'static,
 ) -> AnyElement {
-    let row = computed(move || row.get());
+    let row = computed(move || item.with(|item| item.row.clone()));
     let id = computed(move || row.with(|row| row.agent.clone()));
     let has_agent = computed(move || id.with(Option::is_some));
-    let agent = computed(move || {
-        let id = id.get()?;
-        data.with(|data| data.agents.iter().find(|agent| agent.id == id.0).cloned())
-    });
-    let projected = computed(move || {
-        track_projection();
-        let id = id.get()?;
-        actions
-            .origin
-            .with(|origin| c.with(|client| origin.lineage_agent(client, &id).map(Rc::new)))
-    });
+    let agent = computed(move || item.with(|item| item.agent.clone()));
+    let projected = computed(move || item.with(|item| item.projected.clone()));
     let projected_present = computed(move || projected.with(Option::is_some));
     let label = computed(move || row.with(|row| format_subagent_display_title(&row.title)));
     let environment = row.with_untracked(|row| row.target.environment.clone());
@@ -712,51 +723,14 @@ fn agent_row<P: Platform + Clone + 'static>(
                 .is_some_and(|agent| agent.kind == RuntimeSubagentKind::Workflow)
         })
     });
-    let stop = computed(move || row.with(|row| row.stop.clone()));
-    let can_stop = computed(move || {
-        rt().environments_signal().with(|_| ());
-        actions
-            .origin
-            .with(|origin| c.with(|client| origin.can_operate(client)))
-    });
+    let stop = computed(move || item.with(|item| (item.row.stop.clone(), item.can_stop)));
     let open = move || {
         id.with(|id| {
             id.as_ref()
                 .is_some_and(|id| controls.workflow_open.with(|rows| rows.contains(id)))
         })
     };
-    let groups = computed(move || {
-        let id = id.get()?;
-        if !workflow.get() {
-            return None;
-        }
-        data.with(|data| {
-            let groups = derive_workflow_groups(&data.agents, |time| {
-                t3_client::time::epoch_ms(&time.0).unwrap_or_default()
-            });
-            let group = groups.into_iter().find(|group| group.workflow.id == id.0)?;
-            let phases = group
-                .phases
-                .iter()
-                .filter(|phase| !phase.members.is_empty())
-                .map(|phase| PhaseRow {
-                    index: phase.index,
-                    title: phase.title.clone(),
-                    running: phase.state == WorkflowPhaseState::Running,
-                    status: phase_status(phase),
-                    settled: phase.settled_count,
-                    timing: phase_timing(phase),
-                    members: phase
-                        .members
-                        .iter()
-                        .map(|member| (*member).clone())
-                        .collect(),
-                })
-                .collect();
-            let members = group.unphased_members.into_iter().cloned().collect();
-            Some((phases, members))
-        })
-    });
+    let groups = computed(move || item.with(|item| item.workflow.clone()));
     view()
         .app_class(tw("flex min-w-0 flex-col"))
         .child(
@@ -773,8 +747,7 @@ fn agent_row<P: Platform + Clone + 'static>(
                     })
                 }))
                 .child(dynamic(move || {
-                    let stop = stop.get();
-                    let enabled = can_stop.get();
+                    let (stop, enabled) = stop.get();
                     untracked(|| stop_button(c, actions, controls, stop, enabled, label))
                 }))
                 .child(when(
@@ -811,9 +784,9 @@ fn agent_row<P: Platform + Clone + 'static>(
                 .app_class(tw("flex flex-col ps-6"))
                 .child(when(
                     move || {
-                        groups.with(|groups: &Option<(Vec<PhaseRow>, Vec<RuntimeSubagent>)>| {
-                            groups.as_ref().is_some_and(|(phases, members)| {
-                                phases.is_empty() && members.is_empty()
+                        groups.with(|groups| {
+                            groups.as_ref().is_some_and(|group| {
+                                group.phases.is_empty() && group.members.is_empty()
                             })
                         })
                     },
@@ -827,7 +800,7 @@ fn agent_row<P: Platform + Clone + 'static>(
                         groups.with(|groups| {
                             groups
                                 .as_ref()
-                                .map_or_else(Vec::new, |(phases, _)| phases.clone())
+                                .map_or_else(Vec::new, |group| group.phases.clone())
                         })
                     },
                     |phase: &PhaseRow| phase.index,
@@ -848,7 +821,7 @@ fn agent_row<P: Platform + Clone + 'static>(
                         groups.with(|groups| {
                             groups
                                 .as_ref()
-                                .map_or_else(Vec::new, |(_, members)| members.clone())
+                                .map_or_else(Vec::new, |group| group.members.clone())
                         })
                     },
                     |member: &RuntimeSubagent| member.id.clone(),
@@ -1019,6 +992,45 @@ fn phase_timing(phase: &WorkflowPhase<'_>) -> AgentTiming {
         started_at,
         completed_at,
     }
+}
+
+#[derive(PartialEq)]
+struct WorkflowRows {
+    phases: Vec<PhaseRow>,
+    members: Vec<RuntimeSubagent>,
+}
+
+fn workflow_rows(agents: &[RuntimeSubagent]) -> BTreeMap<String, Rc<WorkflowRows>> {
+    derive_workflow_groups(agents, |time| {
+        t3_client::time::epoch_ms(&time.0).unwrap_or_default()
+    })
+    .into_iter()
+    .map(|group| {
+        let phases = group
+            .phases
+            .iter()
+            .filter(|phase| !phase.members.is_empty())
+            .map(|phase| PhaseRow {
+                index: phase.index,
+                title: phase.title.clone(),
+                running: phase.state == WorkflowPhaseState::Running,
+                status: phase_status(phase),
+                settled: phase.settled_count,
+                timing: phase_timing(phase),
+                members: phase
+                    .members
+                    .iter()
+                    .map(|member| (*member).clone())
+                    .collect(),
+            })
+            .collect();
+        let members = group.unphased_members.into_iter().cloned().collect();
+        (
+            group.workflow.id.clone(),
+            Rc::new(WorkflowRows { phases, members }),
+        )
+    })
+    .collect()
 }
 
 #[derive(Clone, PartialEq)]
