@@ -2194,15 +2194,16 @@ pub fn settings_select(
 pub(super) fn folded_settings_section(
     id: &'static str,
     title: Text,
-    summary: Option<String>,
+    summary: Option<Memo<String>>,
     children: impl IntoElement,
 ) -> impl IntoElement {
     use crate::ui::collapsible::{CollapsibleHandle, collapsible_panel, collapsible_trigger};
 
     let context = use_settings();
     let open = signal(false);
+    let is_target = computed(move || context.target_id() == id);
     effect(move || {
-        if context.target_id() == id {
+        if is_target.get() {
             open.set(true);
         }
     });
@@ -2242,7 +2243,7 @@ pub(super) fn folded_settings_section(
                         )
                         .child(text(move || name.resolve()).app_class(tw("shrink-0 text-sm font-medium")))
                         .child(summary.map(|summary| {
-                            text(summary).number_of_lines(1u32).app_class(tw("min-w-0 truncate text-xs text-muted-foreground"))
+                            text(move || summary.get()).number_of_lines(1u32).app_class(tw("min-w-0 truncate text-xs text-muted-foreground"))
                         })),
                     "flex min-h-11 w-full min-w-0 flex-row items-center rounded-md px-3 py-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:px-4",
                 ))
@@ -2830,5 +2831,249 @@ mod outcome_tests {
             ),
             (Ok(true), Ok(false))
         );
+    }
+}
+
+#[cfg(test)]
+mod search_reveal_tests {
+    use super::*;
+    use futures::FutureExt;
+    use nsh_core::time::Clock;
+    use nsh_engine::{EngineConfig, Root};
+    use nsh_testing::Headless;
+    use std::time::{Duration, SystemTime};
+
+    #[component]
+    fn RevealHarness() -> impl IntoElement {
+        crate::theme::install(&Default::default());
+        let page = SettingsPage::General;
+        let hash = signal(String::new());
+        let context = SettingsContext::new(
+            page,
+            None,
+            SettingsLocation {
+                urls: None,
+                nav: Navigator::new(Route::Settings(page)),
+                local_search: signal(SettingsScopeSearch::default()),
+                local_hash: hash,
+            },
+        );
+        provide_context(context);
+        let visible = signal(false);
+        let frame_passed = signal(false);
+        on_key("ctrl+shift+a", move |_| {
+            hash.set("delayed".into());
+            spawn(async move {
+                next_frame().await;
+                next_frame().await;
+                frame_passed.set(true);
+            });
+        });
+        on_key("ctrl+shift+b", move |_| visible.set(true));
+        on_key("ctrl+shift+c", move |_| {
+            let frame = next_frame();
+            spawn(async move {
+                frame.await;
+                hash.set("section".into());
+            });
+            hash.set("delayed".into());
+        });
+        on_key("ctrl+shift+d", move |_| hash.set("section".into()));
+        let target = SearchTarget::new(context, "delayed", None);
+        let highlighted = target.highlighted;
+        view()
+            .app_class(tw("flex h-full flex-col"))
+            .child(text(move || format!("Requested anchor [{}]", hash.get())))
+            .child(text(move || format!("Highlighted {}", highlighted.get())))
+            .child(text(move || format!("Frame passed {}", frame_passed.get())))
+            .child(settings_page_container(
+                view()
+                    .child(when(
+                        move || visible.get(),
+                        move || {
+                            view()
+                                .test_id("delayed")
+                                .h(px(44.0))
+                                .focusable(true)
+                                .element_ref(&target.element)
+                                .on_layout(target.on_layout())
+                                .child(text("Delayed anchor"))
+                        },
+                    ))
+                    .child(view().h(px(600.0)))
+                    .child(settings_section(
+                        "section",
+                        Text::from("Section header"),
+                        view().h(px(440.0)),
+                    ))
+                    .child(view().h(px(600.0))),
+            ))
+    }
+
+    struct PendingClear;
+
+    impl crate::state::url::UrlClient for PendingClear {
+        fn watch(&self) -> LocalBoxStream<'static, crate::state::url::UrlSnapshot> {
+            futures::stream::pending().boxed_local()
+        }
+
+        fn navigate(&self, _: UrlRequest) -> LocalBoxFuture<'static, Result<(), Text>> {
+            futures::future::ready(Ok(())).boxed_local()
+        }
+    }
+
+    #[component]
+    fn PendingFoldHarness() -> impl IntoElement {
+        use crate::state::url::Location;
+
+        crate::theme::install(&Default::default());
+        let page = SettingsPage::General;
+        let nav = Navigator::new(Route::Settings(page));
+        let urls = UrlState::install(
+            Location::resolve("/settings/general#fold", None),
+            nav,
+            Rc::new(PendingClear),
+        );
+        let context = SettingsContext::new(
+            page,
+            None,
+            SettingsLocation {
+                urls: Some(urls),
+                nav,
+                local_search: signal(SettingsScopeSearch::default()),
+                local_hash: signal(String::new()),
+            },
+        );
+        provide_context(context);
+        on_key("ctrl+shift+e", move |_| {
+            context.search_fallbacks.set((1, vec![("other", "fold")]));
+        });
+        view()
+            .child(text(move || {
+                format!("Pending anchor [{}]", context.requested_target_id())
+            }))
+            .child(text(move || {
+                format!(
+                    "Fallback registration {}",
+                    context.search_fallbacks.with(|(id, _)| *id)
+                )
+            }))
+            .child(folded_settings_section(
+                "fold",
+                Text::from("Fold"),
+                None,
+                text("Fold details"),
+            ))
+    }
+
+    #[test]
+    fn a_pending_fold_request_does_not_reopen_after_a_fallback_update() {
+        let mut app = Headless::start(EngineConfig {
+            ui_sets: crate::registries(),
+            clock: Clock::manual(SystemTime::UNIX_EPOCH),
+            ..EngineConfig::new(Root::of::<PendingFoldHarness>())
+        })
+        .expect("mount pending fold");
+        app.wait_for("Fold details")
+            .expect("request opened the disclosure");
+        app.press("role:button[Fold]").expect("user closes it");
+        app.wait_for_gone("Fold details", Duration::from_secs(3))
+            .expect("disclosure closed");
+        app.wait_for("Pending anchor [fold]")
+            .expect("host has not acknowledged the clear");
+        app.press_key("ctrl+shift+e")
+            .expect("republish the fallback table");
+        app.wait_for("Fallback registration 1")
+            .expect("fallback updated");
+        app.settle();
+        assert_eq!(app.screen().matches("Fold details"), Ok(false));
+    }
+
+    fn start() -> Headless {
+        let mut config = EngineConfig {
+            ui_sets: crate::registries(),
+            viewport: size(px(840.0), px(340.0)),
+            clock: Clock::manual(SystemTime::UNIX_EPOCH),
+            ..EngineConfig::new(Root::of::<RevealHarness>())
+        };
+        config.environment.os = nsh_core::platform::Os::Linux;
+        let mut app = Headless::start(config).expect("mounted search targets");
+        app.wait_for("Requested anchor []")
+            .expect("search fixture is mounted");
+        app
+    }
+
+    #[test]
+    fn a_target_waits_for_its_first_layout_then_highlights_and_clears() {
+        let mut app = start();
+        app.press_key("ctrl+shift+a")
+            .expect("request an unlaid-out target");
+        app.wait_for("Frame passed true")
+            .expect("reveal had time to run before layout");
+        app.wait_for("Requested anchor [delayed]")
+            .expect("request is pending");
+        app.press_key("ctrl+shift+b")
+            .expect("mount the requested target");
+        app.wait_for("Highlighted true")
+            .expect("reveal highlights the anchor");
+        app.wait_for("Requested anchor []")
+            .expect("reveal consumes the request");
+        let target = app.screen().id("id:delayed").expect("anchor mounted");
+        assert!(
+            app.screen().commands().iter().any(|(id, command)| {
+                *id == target && matches!(command, nsh_core::Command::Focus)
+            })
+        );
+    }
+
+    #[test]
+    fn a_target_superseded_before_the_frame_never_steals_focus() {
+        let mut app = start();
+        app.press_key("ctrl+shift+b").expect("mount both anchors");
+        app.wait_for("Delayed anchor")
+            .expect("first anchor laid out");
+        let stale = app.screen().id("id:delayed").expect("old anchor");
+        app.clear_commands();
+        app.press_key("ctrl+shift+c")
+            .expect("supersede the first request on the next frame");
+        app.wait_until("new section has focus", Duration::from_secs(3), |screen| {
+            screen.id("id:section").is_ok_and(|section| {
+                screen.commands().iter().any(|(id, command)| {
+                    *id == section && matches!(command, nsh_core::Command::Focus)
+                })
+            })
+        })
+        .expect("the newer target wins");
+        assert!(
+            !app.screen().commands().iter().any(|(id, command)| {
+                *id == stale && matches!(command, nsh_core::Command::Focus)
+            })
+        );
+    }
+
+    #[test]
+    fn section_search_centers_the_header() {
+        let mut app = start();
+        app.press_key("ctrl+shift+d")
+            .expect("jump to a tall section");
+        app.wait_until("the header is centered", Duration::from_secs(3), |screen| {
+            let (Ok(header), Ok(page)) = (
+                screen.id("Section header"),
+                screen.id("id:settings-page-content"),
+            ) else {
+                return false;
+            };
+            let nodes = screen.layout_nodes();
+            let center = |id| {
+                nodes
+                    .iter()
+                    .find(|node| node.id == id)
+                    .map(|node| node.bounds.origin.y.0 + node.bounds.size.height.0 * 0.5)
+            };
+            center(header)
+                .zip(center(page))
+                .is_some_and(|(header, page)| (header - page).abs() < 8.0)
+        })
+        .expect("center uses the header rather than the section's full height");
     }
 }

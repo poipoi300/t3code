@@ -182,10 +182,10 @@ pub(crate) fn integer_field(
         label,
         input_label,
         min,
-        max,
+        max: configured_max,
         step,
     } = props;
-    let max = max.unwrap_or(9_007_199_254_740_991);
+    let max = configured_max.unwrap_or(9_007_199_254_740_991);
     let initial = untracked(&value);
     let saved = computed(value);
     let committed = signal(initial);
@@ -248,7 +248,40 @@ pub(crate) fn integer_field(
         submit(Some(value));
     };
     let input = element_ref();
-    input.on_focus_out(move || submit(untracked(number)));
+    let focused = signal(false);
+    input.on_focus_in(move || focused.set(true));
+    input.on_focus_out(move || {
+        focused.set(false);
+        submit(untracked(number));
+    });
+    effect(move || {
+        if !focused.get() {
+            return;
+        }
+        let options = KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            for_focus: true,
+            repeat: true,
+            ..Default::default()
+        };
+        for (key, change) in [
+            ("up", step as f64),
+            ("down", -(step as f64)),
+            ("shift+up", 10.0),
+            ("shift+down", -10.0),
+            ("alt+up", 0.1),
+            ("alt+down", -0.1),
+        ] {
+            on_key_with(key, options, move |_| {
+                let value = untracked(number).map_or(0.0, |base| base + change);
+                submit(Some(value));
+            });
+        }
+        on_key_with("home", options, move |_| submit(Some(min as f64)));
+        if let Some(max) = configured_max {
+            on_key_with("end", options, move |_| submit(Some(max as f64)));
+        }
+    });
     let stepper = move |up: bool| {
         let key = if up {
             "Increase {label}"
@@ -307,11 +340,6 @@ pub(crate) fn integer_field(
                 .on_change(move |text: &str| draft.set(text.to_owned()))
                 .on_submit(move |_: &str| submit(untracked(number)))
                 .submit_behavior(SubmitBehavior::Submit)
-                .on_key_down(move |event: &nsh_core::KeyEvent| match event.key.as_ref() {
-                    "ArrowUp" => adjust(true),
-                    "ArrowDown" => adjust(false),
-                    _ => {}
-                })
                 .text_color(move || palette().foreground)
                 .app_class(crate::theme::tw("min-w-0 flex-1 bg-transparent text-center text-sm tabular-nums outline-none")),
         )

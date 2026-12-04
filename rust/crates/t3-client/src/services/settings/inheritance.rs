@@ -398,7 +398,7 @@ pub fn row_inheritance(view: &SettingsScopeView, keys: &[&str]) -> Option<RowInh
         ));
     }
     let all = &view.all_environments;
-    let chains: Vec<InheritanceChain> = view
+    let mut chains: Vec<InheritanceChain> = view
         .targets
         .iter()
         .filter_map(|target| {
@@ -465,15 +465,8 @@ pub fn row_inheritance(view: &SettingsScopeView, keys: &[&str]) -> Option<RowInh
         ids.dedup();
         ids.len() > 1
     };
-    let target = view.target();
-    let primary_index = chains
-        .iter()
-        .position(|chain| target.is_some_and(|target| chain.matches(target)))
-        .unwrap_or(0);
-    let mut ordered = chains.clone();
-    if multiple && !ordered.is_empty() {
-        let first = ordered.remove(primary_index.min(ordered.len() - 1));
-        ordered.insert(0, first);
+    if multiple && let Some(primary) = view.target() {
+        prioritize_chain(&mut chains, primary);
     }
     let resolution = |chain: &InheritanceChain, target_settings: Vec<Value>| {
         (
@@ -498,7 +491,7 @@ pub fn row_inheritance(view: &SettingsScopeView, keys: &[&str]) -> Option<RowInh
             .unwrap_or_default()
     };
     let mut groups: Vec<Vec<InheritanceChain>> = Vec::new();
-    for chain in ordered {
+    for chain in chains {
         let found = multiple.then(|| {
             groups.iter().position(|group| {
                 group.first().is_some_and(|first| {
@@ -522,6 +515,12 @@ pub fn row_inheritance(view: &SettingsScopeView, keys: &[&str]) -> Option<RowInh
         multiple_environments: multiple,
         overriding,
     })
+}
+
+fn prioritize_chain(chains: &mut [InheritanceChain], primary: &ScopedSettingsTarget) {
+    if let Some(index) = chains.iter().position(|chain| chain.matches(primary)) {
+        chains[..=index].rotate_right(1);
+    }
 }
 
 /// `isManagedSettingPath`.
@@ -720,6 +719,27 @@ mod tests {
         assert_eq!(marker.groups.len(), 2);
         let inherited: Vec<_> = marker.groups[0].iter().map(|c| c.id.as_str()).collect();
         assert_eq!(inherited, ["a:p1", "b:p2"]);
+    }
+
+    #[test]
+    fn the_primary_chain_uses_the_selected_checkout_on_a_shared_environment() {
+        let mut scope = view(
+            SettingsScopeSearch {
+                project: Some("app".into()),
+                ..Default::default()
+            },
+            json!({}),
+            None,
+        );
+        let mut sibling = scope.targets[0].clone();
+        sibling.project_id = Some(ProjectId("other-p1".into()));
+        scope.targets.push(sibling);
+        let marker = row_inheritance(&scope, &["responseStreamingMode"]).expect("marker");
+        let mut chains: Vec<_> = marker.groups.into_iter().flatten().collect();
+        chains.reverse();
+        assert_eq!(chains.first().expect("first chain").id, "a:other-p1");
+        prioritize_chain(&mut chains, scope.target().expect("selected checkout"));
+        assert_eq!(chains.first().expect("first chain").id, "a:p1");
     }
 
     #[test]

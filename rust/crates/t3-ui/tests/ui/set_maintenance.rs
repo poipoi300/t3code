@@ -5,7 +5,7 @@ use nsh_core::prelude::*;
 use nsh_engine::{EngineConfig, Root};
 use nsh_testing::Headless;
 use serde_json::json;
-use std::rc::Rc;
+use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 use t3_client::{
     ClientStore,
     composition::{ClientRuntime, Spawner},
@@ -34,6 +34,7 @@ struct FixtureProps {
     peer_cleanup: bool,
     relay_and_fast_checkout: bool,
     fold_link: bool,
+    interval_replies: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -48,6 +49,7 @@ pub(super) enum Gate {
     MixedUnsupported,
     RelayAndFastCheckout,
     FoldLink,
+    IntervalReplies,
 }
 
 struct TestUrls;
@@ -167,7 +169,17 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         }]);
         report["counts"]["kept"] = json!(1);
     }
+    if props.fold_link {
+        server.reply("server.runStorageCleanup", Ok(report.clone()));
+        report["finishedAt"] = json!("2026-11-21T13:01:00Z");
+        report["entries"][0]["reason"] = json!("New report kept the log.");
+        report["counts"]["kept"] = json!(2);
+    }
     server.reply("server.runStorageCleanup", Ok(report));
+    let reply_status = signal(String::new());
+    if props.interval_replies {
+        script_interval_replies(&server, reply_status);
+    }
     let other = FakeEnvironment::at_origin("other", "https://other.test", spawner.clone());
     let mut platform = server.platform();
     if props.mixed {
@@ -267,16 +279,84 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             calls.set("No settings writes".into());
         }
     });
-    view()
+    let content = view()
         .flex_1()
         .child(text(move || calls.get()))
+        .child(text(move || reply_status.get()))
         .child(text(
             move || if paired.get() { "Paired fixture" } else { "" },
         ))
         .child(when(
             move || paired.get(),
             move || untracked(|| shell::screen_for(page, &client)),
-        ))
+        ));
+    if props.interval_replies {
+        t3_ui::ui::toast::toast_provider(content, t3_ui::ui::toast::Position::TopRight)
+            .into_element()
+    } else {
+        content.into_element()
+    }
+}
+
+fn script_interval_replies(server: &FakeEnvironment, status: Signal<String>) {
+    const UPDATE: &str = "server.updateSettings";
+    let replies = Rc::new(RefCell::new(
+        (0..4)
+            .map(|_| server.defer_reply(UPDATE))
+            .collect::<VecDeque<_>>(),
+    ));
+    let mut initial = serde_json::Value::Null;
+    server.edit_config(|config| initial = config.clone());
+    let config = Rc::new(RefCell::new(initial));
+    let updates = server.stream_updates("subscribeServerConfig");
+    updates
+        .unbounded_send(json!({"version": 1, "type": "snapshot", "config": &*config.borrow()}))
+        .expect("initial server config");
+    let answered = stored(0_usize);
+    for (shortcut, accepted) in [("ctrl+shift+e", true), ("ctrl+shift+f", false)] {
+        let (server, config, replies, updates) = (
+            server.clone(),
+            config.clone(),
+            replies.clone(),
+            updates.clone(),
+        );
+        on_key(shortcut, move |_| {
+            let index = answered.get();
+            let calls = server.calls(UPDATE);
+            let patch = calls[index]["patch"]
+                .as_object()
+                .expect("pending settings patch");
+            let reply = replies.borrow_mut().pop_front().expect("scripted reply");
+            if accepted {
+                let mut config = config.borrow_mut();
+                for (key, value) in patch {
+                    config["settings"][key] = value.clone();
+                }
+                reply
+                    .send(Ok(config["settings"].clone()))
+                    .expect("acknowledge the write");
+                updates
+                    .unbounded_send(json!({"version": 1, "type": "snapshot", "config": &*config}))
+                    .expect("broadcast saved settings");
+            } else {
+                reply
+                    .send(Err(json!({
+                        "_tag": "ServerSettingsError", "settingsPath": "/fixture/settings.json",
+                        "operation": "write-file", "message": "Disk is read-only",
+                    })))
+                    .expect("reject the write");
+            }
+            answered.replace(index + 1);
+            status.set(format!("Answered {} settings writes", index + 1));
+        });
+    }
+    let server = server.clone();
+    on_key("ctrl+shift+w", move |_| {
+        status.set(format!(
+            "Observed {} settings writes",
+            server.calls(UPDATE).len()
+        ));
+    });
 }
 
 fn start(window: (f32, f32), maintain: bool, cleanup: bool) -> Headless {
@@ -312,6 +392,7 @@ pub(super) fn start_gate(
             peer_cleanup: gate == Gate::MixedRetention,
             relay_and_fast_checkout: gate == Gate::RelayAndFastCheckout,
             fold_link: gate == Gate::FoldLink,
+            interval_replies: gate == Gate::IntervalReplies,
         }))
     };
     config.environment.idiom = if window == PHONE {
@@ -319,6 +400,7 @@ pub(super) fn start_gate(
     } else {
         nsh_core::platform::Idiom::Desktop
     };
+    config.environment.os = nsh_core::platform::Os::Linux;
     let mut app = Headless::start(config).expect("mounted settings route");
     app.wait_for("Paired fixture")
         .expect("writable fixture is paired");
@@ -659,4 +741,181 @@ fn the_last_run_is_a_searchable_fold() {
         .expect("close the results");
     app.wait_for_gone(result, std::time::Duration::from_secs(3))
         .expect("the fold can close after a jump");
+}
+
+const GIT_INTERVAL: &str = "role:spinbutton[Git fetch interval in seconds]";
+const ACTIVE_INTERVAL: &str = "role:spinbutton[Active host power interval in seconds]";
+const IDLE_INTERVAL: &str = "role:spinbutton[Idle host power interval in seconds]";
+
+fn draft_interval(app: &mut Headless, field: &str, draft: &str) {
+    app.clear(field).expect("clear the interval");
+    app.type_text(field, draft).expect("enter a draft");
+}
+
+fn expect_interval_write(app: &mut Headless, key: &str, millis: i64) {
+    app.press_key("ctrl+shift+p").expect("observe the save");
+    app.wait_for(&format!("text:/\"{key}\":{millis}([,}}])/"))
+        .expect("the interval patch reached the server");
+}
+
+#[test]
+fn interval_keys_commit_native_linux_edits() {
+    let mut app = start(DESKTOP, true, true);
+    open_intervals(&mut app);
+    draft_interval(&mut app, GIT_INTERVAL, "45");
+    app.press_key("up").expect("step an edited input");
+    expect_interval_write(&mut app, "automaticGitFetchInterval", 50_000);
+    draft_interval(&mut app, GIT_INTERVAL, "45");
+    app.press_key("shift+up").expect("large step");
+    expect_interval_write(&mut app, "automaticGitFetchInterval", 55_000);
+    draft_interval(&mut app, GIT_INTERVAL, "45");
+    app.press_key("down").expect("step down");
+    expect_interval_write(&mut app, "automaticGitFetchInterval", 40_000);
+    draft_interval(&mut app, GIT_INTERVAL, "45");
+    app.press_key("shift+down").expect("large step down");
+    expect_interval_write(&mut app, "automaticGitFetchInterval", 35_000);
+    draft_interval(&mut app, ACTIVE_INTERVAL, "1");
+    app.press_key("up").expect("step from the typed value");
+    expect_interval_write(&mut app, "hostPowerMonitorActiveInterval", 6_000);
+    draft_interval(&mut app, ACTIVE_INTERVAL, "60");
+    app.press_key("home").expect("jump to the minimum");
+    expect_interval_write(&mut app, "hostPowerMonitorActiveInterval", 5_000);
+}
+
+#[test]
+fn an_interval_commits_on_blur_and_rounds_half_up() {
+    let mut app = start(DESKTOP, true, true);
+    open_intervals(&mut app);
+    draft_interval(&mut app, GIT_INTERVAL, "45.5");
+    app.press_key("tab").expect("leave the interval");
+    expect_interval_write(&mut app, "automaticGitFetchInterval", 46_000);
+    draft_interval(&mut app, ACTIVE_INTERVAL, "67");
+    app.type_text(IDLE_INTERVAL, "")
+        .expect("move pointer focus to the other field");
+    expect_interval_write(&mut app, "hostPowerMonitorActiveInterval", 67_000);
+}
+
+#[test]
+fn click_stepping_clamps_the_draft_first_and_idle_has_a_five_second_minimum() {
+    let mut app = start(DESKTOP, true, true);
+    open_intervals(&mut app);
+    draft_interval(&mut app, ACTIVE_INTERVAL, "1");
+    app.press("role:button[Increase active host power interval]")
+        .expect("step from the bound");
+    expect_interval_write(&mut app, "hostPowerMonitorActiveInterval", 10_000);
+    draft_interval(&mut app, IDLE_INTERVAL, "1");
+    app.press_key("enter").expect("commit idle below its bound");
+    expect_interval_write(&mut app, "hostPowerMonitorIdleInterval", 5_000);
+}
+
+#[test]
+fn the_last_run_stays_open_when_the_report_changes() {
+    let mut app = start_gate(DESKTOP, true, true, false, Gate::FoldLink);
+    app.press("role:button[Delete now]").expect("run cleanup");
+    app.wait_for("id:storage-cleanup-last-run >> text:0 removed, 1 kept")
+        .expect("summary survives while folded");
+    app.press("role:button[Last run]")
+        .expect("open the results");
+    app.wait_for("text:/^Recent log retained/")
+        .expect("first report");
+    app.press("role:button[Delete now]")
+        .expect("run cleanup again");
+    app.wait_for("text:/^New report kept the log/")
+        .expect("new report is visible without reopening");
+    app.wait_for("id:storage-cleanup-last-run >> text:0 removed, 2 kept")
+        .expect("summary updates in the open disclosure");
+}
+
+fn start_interval_replies() -> Headless {
+    let mut app = start_gate(DESKTOP, true, true, false, Gate::IntervalReplies);
+    open_intervals(&mut app);
+    app
+}
+
+#[test]
+fn a_saved_interval_follows_the_server_and_an_unchanged_commit_does_not_write_again() {
+    let mut app = start_interval_replies();
+    draft_interval(&mut app, ACTIVE_INTERVAL, "65");
+    app.press_key("tab").expect("save on blur");
+    expect_interval_write(&mut app, "hostPowerMonitorActiveInterval", 65_000);
+    app.press_key("ctrl+shift+e")
+        .expect("acknowledge and broadcast the interval");
+    app.wait_for("Answered 1 settings writes")
+        .expect("first write answered");
+    app.press("role:button[Done]").expect("close the editor");
+    app.press("role:button[Configure advanced background activity]")
+        .expect("reopen saved profile");
+    app.wait_for("role:dialog[Background Activity]")
+        .expect("reopened editor");
+    assert_eq!(
+        app.screen()
+            .input_text(ACTIVE_INTERVAL)
+            .expect("saved field"),
+        Some("65")
+    );
+    draft_interval(&mut app, ACTIVE_INTERVAL, "65");
+    app.press_key("enter").expect("commit the unchanged value");
+    app.press_key("ctrl+shift+w")
+        .expect("count settings writes");
+    app.wait_for("Observed 1 settings writes")
+        .expect("no duplicate write");
+}
+
+#[test]
+fn a_stale_refusal_leaves_a_newer_commit_of_the_same_number_visible() {
+    let mut app = start_interval_replies();
+    for value in ["65", "70", "65"] {
+        draft_interval(&mut app, ACTIVE_INTERVAL, value);
+        app.press_key("enter").expect("commit the draft");
+    }
+    expect_interval_write(&mut app, "hostPowerMonitorActiveInterval", 65_000);
+    app.press_key("ctrl+shift+f")
+        .expect("reject the first write");
+    app.wait_for("Setting not saved")
+        .expect("first refusal was handled");
+    assert_eq!(
+        app.screen()
+            .input_text(ACTIVE_INTERVAL)
+            .expect("optimistic field"),
+        Some("65")
+    );
+}
+
+#[test]
+fn a_refused_commit_preserves_a_new_uncommitted_draft() {
+    let mut app = start_interval_replies();
+    draft_interval(&mut app, ACTIVE_INTERVAL, "65");
+    app.press_key("enter").expect("commit the draft");
+    expect_interval_write(&mut app, "hostPowerMonitorActiveInterval", 65_000);
+    draft_interval(&mut app, ACTIVE_INTERVAL, "77");
+    app.press_key("ctrl+shift+f")
+        .expect("reject the pending write");
+    app.wait_for("Setting not saved")
+        .expect("refusal was handled");
+    assert_eq!(
+        app.screen()
+            .input_text(ACTIVE_INTERVAL)
+            .expect("unsaved draft"),
+        Some("77")
+    );
+    app.press_key("tab")
+        .expect("commit the newer draft on blur");
+    expect_interval_write(&mut app, "hostPowerMonitorActiveInterval", 77_000);
+}
+
+#[test]
+fn small_steps_round_back_and_end_has_no_configured_maximum() {
+    let mut app = start(DESKTOP, true, true);
+    open_intervals(&mut app);
+    draft_interval(&mut app, ACTIVE_INTERVAL, "60");
+    for key in ["alt+up", "alt+down", "end"] {
+        app.press_key(key).expect("press a non-writing key");
+        assert_eq!(
+            app.screen().input_text(ACTIVE_INTERVAL).expect("field"),
+            Some("60")
+        );
+    }
+    app.press_key("ctrl+shift+p").expect("observe writes");
+    app.wait_for("No settings writes")
+        .expect("all three keys preserve the interval");
 }

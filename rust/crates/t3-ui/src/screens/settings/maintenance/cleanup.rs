@@ -185,75 +185,91 @@ pub(super) fn section(context: SettingsContext, machines: Stored<Vec<Live>>) -> 
                 )
             }),
     );
+    let reports = computed(move || {
+        machines.with(|machines| {
+            machines
+                .iter()
+                .filter_map(|machine| match machine.report.get() {
+                    LastRun::Ready(Some(report)) => {
+                        Some((machine.machine.get().scope_label, report))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    let last_run = when(
+        move || !reports.with(Vec::is_empty),
+        move || {
+            let summary =
+                computed(move || reports.with(|reports| last_run_summary(context, reports)));
+            folded_settings_section(
+                "storage-cleanup-last-run",
+                Text::from("Last run"),
+                Some(summary),
+                region(
+                    move || reports.get(),
+                    |reports| {
+                        view().children(
+                            reports
+                                .into_iter()
+                                .map(|(label, report)| results(label, &report)),
+                        )
+                    },
+                ),
+            )
+        },
+    );
     settings_section(
         "storage-cleanup",
         Text::from("Cleanup"),
-        view().child(rows).child(region(
-            move || {
-                machines.with(|m| {
-                    m.iter()
-                        .filter_map(|m| match m.report.get() {
-                            LastRun::Ready(Some(r)) => Some((m.machine.get().scope_label, r)),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                })
-            },
-            move |reports| {
-                (!reports.is_empty()).then(|| {
-                    let summaries = reports
-                        .iter()
-                        .map(|(label, r)| {
-                            let c = &r.counts;
-                            let mut s = tr(
-                                "{removed} removed, {kept} kept",
-                                &[
-                                    ("removed", Value::Int(number(&c.removed) as i64)),
-                                    ("kept", Value::Int(number(&c.kept) as i64)),
-                                ],
-                            );
-                            if number(&c.failed) > 0. {
-                                s.push_str(&tr(
-                                    ", {count} failed",
-                                    &[("count", Value::Int(number(&c.failed) as i64))],
-                                ));
-                            }
-                            (label.clone(), s)
-                        })
-                        .collect::<Vec<_>>();
-                    let count = context.view().map_or(0, |v| v.selected.connected.len());
-                    let summary = if count <= 1 {
-                        summaries[0].1.clone()
-                    } else if count == summaries.len()
-                        && summaries.iter().all(|e| e.1 == summaries[0].1)
-                    {
-                        tr(
-                            "{counts} on every machine",
-                            &[("counts", Value::Text(summaries[0].1.clone()))],
-                        )
-                    } else {
-                        summaries
-                            .iter()
-                            .map(|(label, s)| format!("{label}: {s}"))
-                            .collect::<Vec<_>>()
-                            .join(" · ")
-                    };
-                    let result_list = view().children(
-                        reports
-                            .into_iter()
-                            .map(|(label, report)| results(label, &report)),
-                    );
-                    folded_settings_section(
-                        "storage-cleanup-last-run",
-                        Text::from("Last run"),
-                        Some(summary),
-                        result_list,
-                    )
-                })
-            },
-        )),
+        view().child(rows).child(last_run),
     )
     .into_element()
+}
+
+fn last_run_summary(
+    context: SettingsContext,
+    reports: &[(String, Rc<StorageCleanupReport>)],
+) -> String {
+    let summaries: Vec<_> = reports
+        .iter()
+        .map(|(label, report)| {
+            let counts = &report.counts;
+            let mut summary = tr(
+                "{removed} removed, {kept} kept",
+                &[
+                    ("removed", Value::Int(number(&counts.removed) as i64)),
+                    ("kept", Value::Int(number(&counts.kept) as i64)),
+                ],
+            );
+            if number(&counts.failed) > 0. {
+                summary.push_str(&tr(
+                    ", {count} failed",
+                    &[("count", Value::Int(number(&counts.failed) as i64))],
+                ));
+            }
+            (label, summary)
+        })
+        .collect();
+    let Some((_, first)) = summaries.first() else {
+        return String::new();
+    };
+    let count = context.view().map_or(0, |v| v.selected.connected.len());
+    if count <= 1 {
+        first.clone()
+    } else if count == summaries.len() && summaries.iter().all(|(_, summary)| summary == first) {
+        tr(
+            "{counts} on every machine",
+            &[("counts", Value::Text(first.clone()))],
+        )
+    } else {
+        summaries
+            .iter()
+            .map(|(label, summary)| format!("{label}: {summary}"))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
 }
 fn results(label: String, report: &StorageCleanupReport) -> AnyElement {
     let mut list = view();
