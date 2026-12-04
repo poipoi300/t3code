@@ -144,24 +144,33 @@ fn grid(header: Option<Vec<String>>, rows: Vec<Vec<String>>, first_row: usize) -
                     .into_element()
             }));
         let list = virtual_list(count, move |at| {
+            // A cell shows other rows as the list recycles it: everything reads its position.
             let rows = rows.clone();
-            let index = at.index();
             view()
-                .app_class(tw(&cn([
-                    Some("flex min-h-[29px] border-b border-border/60"),
-                    (index % 2 == 1).then_some("bg-muted/30"),
-                ])))
+                .app_class(move || {
+                    Some(tw(&cn([
+                        Some("flex min-h-[29px] border-b border-border/60"),
+                        (at.index() % 2 == 1).then_some("bg-muted/30"),
+                    ])))
+                })
                 .child(
-                    text(crate::i18n::formats().decimal((first_row + index + 1) as f64))
+                    text(move || crate::i18n::formats().decimal((first_row + at.index() + 1) as f64))
                         .app_class(tw("relative z-1 w-14 shrink-0 border-r border-border bg-background px-2 py-1.5 text-right font-normal text-muted-foreground tabular-nums select-none")),
                 )
                 .children((0..columns).map(move |column| {
-                    text(rows.get(index).and_then(|row| row.get(column)).cloned().unwrap_or_default())
-                        .w(px(COLUMN_WIDTH))
-                        .app_class(tw("shrink-0 border-r border-border/40 px-3 py-1.5 tabular-nums"))
-                        .into_element()
+                    let rows = rows.clone();
+                    text(move || {
+                        rows.get(at.index())
+                            .and_then(|row| row.get(column))
+                            .cloned()
+                            .unwrap_or_default()
+                    })
+                    .w(px(COLUMN_WIDTH))
+                    .app_class(tw("shrink-0 border-r border-border/40 px-3 py-1.5 tabular-nums"))
+                    .into_element()
                 }))
-        });
+        })
+        .test_id("table-rows");
         scroll()
             .horizontal()
             .app_class(tw("relative min-h-0 flex-1"))

@@ -1331,6 +1331,287 @@ fn a_wide_table_names_unnamed_columns_by_letter_and_points_to_the_source() {
         .expect("the next column by its letter");
 }
 
+/// The numbers a recycled list shows, read from texts starting with `prefix` and `width` digits
+/// long, and from its digit-only row numbers (with group separators).
+fn shown(app: &Headless, prefix: &str, width: usize) -> (Vec<usize>, Vec<usize>) {
+    let texts = app.screen().texts();
+    let mut rows: Vec<usize> = texts
+        .iter()
+        .filter_map(|t| t.strip_prefix(prefix)?.get(..width)?.parse().ok())
+        .collect();
+    let mut numbers: Vec<usize> = texts
+        .iter()
+        .filter(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || c == ','))
+        .filter_map(|t| t.replace(',', "").parse().ok())
+        .collect();
+    rows.sort_unstable();
+    numbers.sort_unstable();
+    (rows, numbers)
+}
+
+/// Settles until the rows shown are one run with no gaps, at least `least` long, and each is
+/// labelled with its number (`row + offset`); returns that run.
+fn settled_run(
+    app: &mut Headless,
+    prefix: &str,
+    width: usize,
+    offset: usize,
+    least: usize,
+) -> std::ops::RangeInclusive<usize> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        app.settle();
+        let (rows, numbers) = shown(app, prefix, width);
+        let run = rows.first().copied().unwrap_or(0)..=rows.last().copied().unwrap_or(0);
+        let whole = rows.len() >= least
+            && rows.windows(2).all(|w| w[1] == w[0] + 1)
+            && rows.iter().map(|r| r + offset).collect::<Vec<_>>() == numbers;
+        if whole {
+            return run;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "rows never settled into one labelled run: rows {rows:?}, numbers {numbers:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// fileLineReveal centres a revealed line in the viewport. Line 80 ends its 40-line chunk, so a
+/// chunk opened at the top of the view would leave it out of sight.
+#[test]
+fn a_line_revealed_in_a_small_file_is_centred() {
+    for viewport in [DESKTOP, PHONE] {
+        let mut app = start_large(
+            viewport,
+            LargeInput {
+                path: "small.log",
+                bytes: numbered(5_000),
+                line: Some(80.0),
+                ..LargeInput::default()
+            },
+        );
+        app.wait_for("text:/line 0000079 x+/")
+            .expect("the revealed line");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            app.settle();
+            let nodes = app.screen().layout_nodes();
+            let list = nodes
+                .iter()
+                .find(|node| node.test_id.as_deref() == Some("source-rows"))
+                .map(|node| node.bounds);
+            let line = nodes
+                .iter()
+                .find(|node| {
+                    node.text
+                        .as_ref()
+                        .is_some_and(|text| text.text.text.starts_with("line 0000079 "))
+                })
+                .map(|node| node.bounds);
+            if let (Some(list), Some(line)) = (list, line) {
+                let middle = |b: Bounds<Points>| b.origin.y.0 + b.size.height.0 / 2.0;
+                let off = (middle(line) - middle(list)).abs();
+                if off <= line.size.height.0 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "line 80 is {off} points from the middle of the view at {viewport:?}"
+                );
+            } else {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no source list or line 80 at {viewport:?}"
+                );
+            }
+        }
+    }
+}
+
+/// VirtualTablePreview's rows follow the scroll: a list cell shown for another row reads that
+/// row's page and number. The pages come from the ranges already read, so scrolling reads none.
+#[test]
+fn scrolling_a_large_file_shows_the_rows_scrolled_to_and_reads_no_range() {
+    let asked = crate::files_2::RangesAsked::default();
+    let mut app = start_large(
+        DESKTOP,
+        LargeInput {
+            path: "logs/big.log",
+            bytes: numbered(40_000),
+            line: Some(1.0),
+            asked: asked.clone(),
+            again: Some(39_990.0),
+            ..LargeInput::default()
+        },
+    );
+    app.wait_for("text:/^40,000 lines · [^I]/")
+        .expect("every line indexed");
+    let first = settled_run(&mut app, "line ", 7, 1, 10);
+    assert_eq!(*first.start(), 0, "the file opens at its first line");
+    // The ranges read cover the file once, each starting where the last ended; the last may
+    // ask past the end.
+    let read = {
+        let asked = asked.lock().unwrap();
+        let mut next = 0;
+        for (_, start, end) in asked.iter() {
+            assert!(
+                *start == next && next < 40_000 * 64,
+                "ranges asked: {asked:?}"
+            );
+            next = end + 1;
+        }
+        assert!(next >= 40_000 * 64, "ranges asked: {asked:?}");
+        asked.len()
+    };
+    app.scroll("id:large-text-rows", px(2_000.0))
+        .expect("scroll down");
+    let down = settled_run(&mut app, "line ", 7, 1, 10);
+    assert!(*down.start() > 40, "two thousand points down: {down:?}");
+    app.scroll("id:large-text-rows", px(6_000.0))
+        .expect("scroll further");
+    let further = settled_run(&mut app, "line ", 7, 1, 10);
+    assert!(
+        *further.start() > *down.end() + 32,
+        "past the next page: {further:?} after {down:?}"
+    );
+    app.scroll("id:large-text-rows", px(-8_000.0))
+        .expect("scroll back");
+    let back = settled_run(&mut app, "line ", 7, 1, 10);
+    assert_eq!(*back.start(), 0, "back at the first line: {back:?}");
+    // Up from a line revealed near the end.
+    app.press("role:button[Reveal again]").expect("reveal");
+    app.wait_for("text:/^line 0039989 x+$/")
+        .expect("the revealed line");
+    app.scroll("id:large-text-rows", px(-2_000.0))
+        .expect("scroll up");
+    let up = settled_run(&mut app, "line ", 7, 1, 10);
+    assert!(
+        *up.start() > 39_800 && *up.end() < 39_989,
+        "the lines before the revealed one: {up:?}"
+    );
+    assert_eq!(
+        asked.lock().unwrap().len(),
+        read,
+        "scrolling read a range again"
+    );
+}
+
+/// DelimitedTablePreview's rows follow the scroll as the large table's do.
+#[test]
+fn scrolling_a_table_shows_the_records_scrolled_to() {
+    let mut csv = b"name,qty\n".to_vec();
+    for row in 0..3_000 {
+        csv.extend_from_slice(format!("item-{row:06},q{row}\n").as_bytes());
+    }
+    let mut app = start_large(
+        DESKTOP,
+        LargeInput {
+            path: "items.csv",
+            bytes: csv,
+            ..LargeInput::default()
+        },
+    );
+    app.wait_for("text:item-000000").expect("the table");
+    let first = settled_run(&mut app, "item-", 6, 1, 10);
+    assert_eq!(*first.start(), 0);
+    app.scroll("id:table-rows", px(3_000.0))
+        .expect("scroll down");
+    let down = settled_run(&mut app, "item-", 6, 1, 10);
+    assert!(*down.start() > 40, "three thousand points down: {down:?}");
+    app.scroll("id:table-rows", px(-3_000.0))
+        .expect("scroll back");
+    let back = settled_run(&mut app, "item-", 6, 1, 10);
+    assert_eq!(*back.start(), 0, "back at the first record: {back:?}");
+}
+
+/// CRC-32 (IEEE), as ZIP stores it.
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0_u32;
+    for byte in bytes {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & 0_u32.wrapping_sub(crc & 1));
+        }
+    }
+    !crc
+}
+
+/// A stored ZIP of `count` text files named `e-0000.txt` and on, each saying which it is.
+fn zip_of_named_files(count: usize) -> Vec<u8> {
+    let mut local = Vec::new();
+    let mut central = Vec::new();
+    for at in 0..count {
+        let name = format!("e-{at:04}.txt");
+        let data = format!("contents of entry {at:04}");
+        // CRC-32, then the stored and the original size.
+        let mut sums = crc32(data.as_bytes()).to_le_bytes().to_vec();
+        sums.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        sums.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        let offset = local.len() as u32;
+        local.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+        local.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        local.extend_from_slice(&sums);
+        local.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        local.extend_from_slice(&[0, 0]);
+        local.extend_from_slice(name.as_bytes());
+        local.extend_from_slice(data.as_bytes());
+        central.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+        central.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        central.extend_from_slice(&sums);
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&[0; 12]); // extra, comment, disk, attributes
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let mut bytes = local;
+    let central_at = bytes.len() as u32;
+    bytes.extend_from_slice(&central);
+    bytes.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+    bytes.extend_from_slice(&[0, 0, 0, 0]);
+    bytes.extend_from_slice(&(count as u16).to_le_bytes());
+    bytes.extend_from_slice(&(count as u16).to_le_bytes());
+    bytes.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&central_at.to_le_bytes());
+    bytes.extend_from_slice(&[0, 0]);
+    bytes
+}
+
+#[component]
+fn WideArchiveCase() -> impl IntoElement {
+    surface_fixture(asset_case("many.zip", zip_of_named_files(400)))
+}
+
+/// The archive's entry rows follow the scroll, and a row scrolled to opens its own entry.
+#[test]
+fn scrolling_an_archive_shows_the_entries_scrolled_to() {
+    let mut app = start_root(DESKTOP, Root::of::<WideArchiveCase>());
+    app.wait_for("role:button[e-0000.txt]")
+        .expect("the archive");
+    app.scroll("id:archive-entries", px(4_000.0))
+        .expect("scroll down");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let entries = loop {
+        app.settle();
+        let (entries, _) = shown(&app, "e-", 4);
+        if entries.len() >= 10 && entries.windows(2).all(|w| w[1] == w[0] + 1) {
+            break entries;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "entries never settled into one run: {entries:?}"
+        );
+    };
+    assert!(entries[0] > 40, "four thousand points down: {entries:?}");
+    let at = entries[entries.len() / 2];
+    app.press(&format!("role:button[e-{at:04}.txt]"))
+        .expect("a row scrolled to");
+    app.wait_for(&format!("text:/contents of entry {at:04}/"))
+        .expect("its own entry");
+    app.wait_for("role:button[Back to archive]")
+        .expect("inside the entry");
+}
+
 static CRUMB_FOLDERS: std::sync::LazyLock<crate::files_1::FolderListings> =
     std::sync::LazyLock::new(Default::default);
 

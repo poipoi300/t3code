@@ -1238,6 +1238,8 @@ fn folder_contents_menu(menus: CrumbMenus, label: String, root: String) -> impl 
 
 /// Lines per code chunk, as TL-BLOCKS-1 splits fences.
 const CHUNK_LINES: usize = 40;
+/// `code_chunk_row`'s padding above a file's first chunk and below its last (0.8rem).
+const CHUNK_EDGE_PADDING: f32 = 12.8;
 
 /// Splits `text` into the tokenizer's chunks once per read (never per frame).
 pub fn file_code_chunks(language: &str, text: &str) -> Vec<CodeChunk> {
@@ -1294,21 +1296,65 @@ pub(super) fn read_only_source_preview(
             move || vec![reveal.get()],
             |reveal| *reveal,
             move |reveal, _| {
+                // The chunk holding the line, and the line's place in it (0-based).
+                let target = reveal.get_untracked().map(|(line, _)| {
+                    let line = line_number(preview::clamp_file_line(&data.0.contents, line)) - 1;
+                    let index = (line / CHUNK_LINES).min(count.saturating_sub(1));
+                    (index, line - index * CHUNK_LINES)
+                });
+                let list = element_ref();
+                let viewport = signal(None::<f32>);
+                // The target chunk's top padding and the height of one of its lines.
+                let line_box = signal(None::<(f32, f32)>);
+                if let Some((index, within)) = target {
+                    // fileLineReveal's centred scroll, once both are laid out. The list opens at
+                    // the chunk first, so the chunk is laid out to be measured.
+                    let centred = Rc::new(std::cell::Cell::new(false));
+                    effect(move || {
+                        let (Some(viewport), Some((top, line))) = (viewport.get(), line_box.get())
+                        else {
+                            return;
+                        };
+                        if centred.replace(true) {
+                            return;
+                        }
+                        let offset = (viewport - line) / 2.0 - top - within as f32 * line;
+                        list.scroll_to_index(index as u32, Percentage(0.0), px(offset), false);
+                    });
+                }
                 let chunks = chunks.clone();
                 let state = state.clone();
                 let mut rows = virtual_list(count, move |at| {
                     let chunks = chunks.clone();
                     let chunk = computed(move || chunks.get(at.index()).cloned());
                     let highlighted = highlighted_chunk(chunk, computed(|| false), state.clone());
-                    code_chunk_row(chunk, highlighted, wrapped)
+                    view()
+                        .on_layout(move |bounds: &Bounds<Points>| {
+                            if target.is_none_or(|(index, _)| index != at.index()) {
+                                return;
+                            }
+                            let Some(chunk) = chunk.get_untracked() else {
+                                return;
+                            };
+                            let lines = chunk.text.lines().count().max(1) as f32;
+                            let top = if chunk.first { CHUNK_EDGE_PADDING } else { 0.0 };
+                            let bottom = if chunk.last { CHUNK_EDGE_PADDING } else { 0.0 };
+                            let line = (bounds.size.height.0 - top - bottom) / lines;
+                            if line > 0.0 {
+                                line_box.set(Some((top, line)));
+                            }
+                        })
+                        .child(code_chunk_row(chunk, highlighted, wrapped))
                 });
-                if let Some((line, _)) = reveal.get_untracked() {
-                    let line = preview::clamp_file_line(&data.0.contents, line);
-                    rows = rows.initial_scroll_index(
-                        ((line_number(line) - 1) / CHUNK_LINES).min(count.saturating_sub(1)),
-                    );
+                if let Some((index, _)) = target {
+                    rows = rows.initial_scroll_index(index);
                 }
-                rows.app_class(tw("min-h-0 flex-1 bg-(--code-background)"))
+                rows.element_ref(&list)
+                    .test_id("source-rows")
+                    .on_layout(move |bounds: &Bounds<Points>| {
+                        viewport.set(Some(bounds.size.height.0));
+                    })
+                    .app_class(tw("min-h-0 flex-1 bg-(--code-background)"))
             },
         ))
 }
@@ -1742,11 +1788,12 @@ fn large_text_rows(
     });
     let columns = computed(move || meta.get().map_or(1, |m| m.columns.max(1)));
     virtual_list(count, move |at| {
-        let index = at.index() + usize::from(table);
-        let page = index / large_text::PREVIEW_PAGE_ROWS;
+        // A cell shows other rows as the list recycles it: everything reads its position.
+        let index = computed(move || at.index() + usize::from(table));
         {
             let request = request.clone();
             effect(move || {
+                let page = index.get() / large_text::PREVIEW_PAGE_ROWS;
                 let _ = (meta.get(), pages_read.get());
                 untracked(|| request(page));
             });
@@ -1755,10 +1802,12 @@ fn large_text_rows(
             let pages = pages.clone();
             computed(move || {
                 pages_read.get();
-                pages.borrow().row(index)
+                pages.borrow().row(index.get())
             })
         };
-        let number = text(crate::i18n::formats().decimal(index as f64 + f64::from(u8::from(!table))))
+        let number = text(move || {
+            crate::i18n::formats().decimal(index.get() as f64 + f64::from(u8::from(!table)))
+        })
             .app_class(tw("w-14 shrink-0 select-none border-r border-border bg-background px-2 py-0.5 text-right text-muted-foreground tabular-nums"));
         let cells = dynamic(move || {
             let cells = row.get().unwrap_or_default();

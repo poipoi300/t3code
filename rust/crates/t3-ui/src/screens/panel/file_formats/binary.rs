@@ -253,32 +253,43 @@ fn archive_view(archive: Arc<Archive>, len: usize) -> impl IntoElement {
                     return asset_failure(t("This folder is empty.")).into_element();
                 }
                 virtual_list(rows.len(), move |at| {
-                    let row = &rows[at.index()];
-                    let path = row.path.clone();
-                    let directory = row.directory;
-                    let index = row.index;
-                    let label = row_label(row);
+                    // A cell shows other rows as the list recycles it, so its button is made
+                    // again for each row it shows (a button's name is fixed when it is made).
+                    let rows = rows.clone();
                     view()
                         .app_class(tw("flex items-center gap-2 border-b border-border/60 px-2 text-xs"))
-                        .child(button(
-                            ButtonContent::Custom {
-                                label: label.clone(),
-                                child: text(label).app_class(tw("truncate")).into_element(),
-                            },
-                            ButtonVariant::Ghost,
-                            ButtonSize::Sm,
-                            || false,
-                            move || {
-                                if directory {
-                                    folder.set(format!("{path}/"));
-                                } else {
-                                    selected.set(index);
-                                }
-                            },
-                        ))
-                        .child(text(format_attachment_size(row.size as u64))
-                            .app_class(tw("ml-auto shrink-0 px-2 text-muted-foreground")))
+                        .child(dynamic(move || {
+                            let row = rows.get(at.index())?.clone();
+                            Some(untracked(move || {
+                                let path = row.path.clone();
+                                let directory = row.directory;
+                                let index = row.index;
+                                let label = row_label(&row);
+                                view()
+                                    .app_class(tw("flex min-w-0 flex-1 items-center gap-2"))
+                                    .child(button(
+                                        ButtonContent::Custom {
+                                            label: label.clone(),
+                                            child: text(label).app_class(tw("truncate")).into_element(),
+                                        },
+                                        ButtonVariant::Ghost,
+                                        ButtonSize::Sm,
+                                        || false,
+                                        move || {
+                                            if directory {
+                                                folder.set(format!("{path}/"));
+                                            } else {
+                                                selected.set(index);
+                                            }
+                                        },
+                                    ))
+                                    .child(text(format_attachment_size(row.size as u64))
+                                        .app_class(tw("ml-auto shrink-0 px-2 text-muted-foreground")))
+                                    .into_element()
+                            }))
+                        }))
                 })
+                .test_id("archive-entries")
                 .label(t("Archive entries"))
                 .app_class(tw("min-h-0 flex-1"))
                 .into_element()
