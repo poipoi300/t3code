@@ -1,5 +1,6 @@
 use super::*;
 use crate::i18n::{Value, tr};
+use crate::screens::settings::shell::folded_settings_section;
 use t3_client::{
     navigation::ignored_selection::format_bytes,
     services::settings::maintenance::{has_rules, number},
@@ -200,7 +201,6 @@ pub(super) fn section(context: SettingsContext, machines: Stored<Vec<Live>>) -> 
             },
             move |reports| {
                 (!reports.is_empty()).then(|| {
-                    let open = signal(false);
                     let summaries = reports
                         .iter()
                         .map(|(label, r)| {
@@ -238,28 +238,17 @@ pub(super) fn section(context: SettingsContext, machines: Stored<Vec<Live>>) -> 
                             .collect::<Vec<_>>()
                             .join(" · ")
                     };
-                    let reports = stored(reports);
-                    view()
-                        .child(button(
-                            ButtonContent::Label(t("Last run")),
-                            ButtonVariant::Ghost,
-                            ButtonSize::Sm,
-                            || false,
-                            move || open.update(|v| *v = !*v),
-                        ))
-                        .child(text(summary).app_class(tw("text-xs text-muted-foreground")))
-                        .child(region(
-                            move || open.get(),
-                            move |show| {
-                                show.then(|| {
-                                    let mut list = view();
-                                    for (label, r) in reports.get() {
-                                        list = list.child(results(label, &r));
-                                    }
-                                    list
-                                })
-                            },
-                        ))
+                    let result_list = view().children(
+                        reports
+                            .into_iter()
+                            .map(|(label, report)| results(label, &report)),
+                    );
+                    folded_settings_section(
+                        "storage-cleanup-last-run",
+                        Text::from("Last run"),
+                        Some(summary),
+                        result_list,
+                    )
                 })
             },
         )),

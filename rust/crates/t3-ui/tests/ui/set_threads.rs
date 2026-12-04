@@ -159,3 +159,29 @@ fn the_text_generation_picker_offers_only_text_generation_models() {
         "a model that can't write text is offered"
     );
 }
+
+#[test]
+fn resetting_a_project_override_restores_the_environment_workspace() {
+    let mut app = start_connected_with(
+        TALL,
+        SettingsPage::Threads,
+        Remote::default(),
+        ReviewFixture::ProjectInheritance,
+    );
+    app.press("role:button[Project scope: All projects]")
+        .expect("scope menu");
+    app.press("role:menuitemradio[Project]")
+        .expect("select Project");
+    app.wait_for("id:new-threads >> label:/^Overridden for this project/")
+        .expect("project inheritance marker");
+    app.wait_for("id:new-threads >> text:Current checkout")
+        .expect("project's workspace");
+    app.press("id:new-threads >> role:button[Reset Workspace to default]")
+        .expect("reset the override");
+    app.press_key("ctrl+shift+i")
+        .expect("server confirms the clear");
+    app.wait_for("id:new-threads >> text:New worktree")
+        .expect("environment's workspace restored");
+    app.wait_for("id:new-threads >> label:/^Inherited from /")
+        .expect("environment inheritance marker");
+}

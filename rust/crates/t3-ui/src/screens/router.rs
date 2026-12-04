@@ -5,7 +5,7 @@ use nsh_core::prelude::*;
 
 use super::{
     add_project, agent, archived, connect, guest, home, new_thread, not_found, onboarding,
-    project_link, pull_requests, search, settings, thread, usage,
+    project_link, pull_requests, settings, thread, usage,
 };
 use crate::state::nav::{Route, ThreadPanel};
 use crate::state::url::UrlState;
@@ -34,7 +34,6 @@ pub fn screen(route: &Route) -> AnyElement {
         Route::PullRequests => pull_requests::list::screen(),
         Route::Usage => usage::screen(),
         Route::Archived => archived::screen(),
-        Route::Search => search::screen(),
         Route::Settings(page) => settings::shell::screen(*page),
         Route::Welcome => onboarding::welcome::screen(),
         Route::Pair | Route::Connect => connect::screen(),

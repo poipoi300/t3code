@@ -163,7 +163,6 @@ pub enum Route {
     PullRequests,
     Usage,
     Archived,
-    Search,
     Settings(SettingsPage),
     Welcome,
     Pair,
@@ -218,7 +217,6 @@ fn needs_sign_in(route: &Route) -> bool {
         | Route::PullRequests
         | Route::Usage
         | Route::Archived
-        | Route::Search
         | Route::Settings(_)
         | Route::Welcome => true,
         Route::ProjectLink(_)
@@ -473,7 +471,7 @@ pub fn path_for(route: &Route) -> Option<String> {
         Route::ApproveAgent => "/approve-agent".into(),
         Route::Guest => "/guest".into(),
         Route::NotFound(path) => path.clone(),
-        Route::AddProject | Route::Search | Route::Archived | Route::ThreadPanel(_, _) => {
+        Route::AddProject | Route::Archived | Route::ThreadPanel(_, _) => {
             return None;
         }
     })
@@ -660,7 +658,6 @@ impl Route {
     pub fn stack_key(&self) -> String {
         match self {
             Self::AddProject => "@add-project".into(),
-            Self::Search => "@search".into(),
             Self::Archived => "@archived".into(),
             Self::ThreadPanel(key, panel) => format!(
                 "@panel/{}/{}/{}",

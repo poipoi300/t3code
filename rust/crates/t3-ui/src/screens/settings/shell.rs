@@ -36,7 +36,7 @@ use t3_client::services::settings::{
 };
 use t3_contracts::settings::{ClientSettingsSchema, ServerSettings};
 
-use super::search::{NavSearch, settings_search_field, settings_search_results};
+use super::search::{NavSearch, SearchTarget, settings_search_field, settings_search_results};
 use crate::i18n::{Text, t, tr};
 use crate::runtime::Shared;
 use crate::state::nav::{Navigator, Route, SettingsPage, navigator};
@@ -1409,39 +1409,6 @@ pub fn settings_page_container(children: impl IntoElement) -> impl IntoElement {
         )
 }
 
-/// `useSettingsSearchTarget`: when a search jump names this anchor, scroll it to the middle,
-/// focus it and mark it until it loses focus (the web's pulse ends on blur; this is static).
-fn search_target(context: SettingsContext, id: &'static str) -> (ElementRef, Signal<bool>) {
-    let target = element_ref();
-    let highlighted = signal(false);
-    if !id.is_empty() {
-        target.on_focus_out(move || highlighted.set(false));
-    }
-    let _ = context;
-    (target, highlighted)
-}
-
-fn reveal_if_target(
-    context: SettingsContext,
-    id: &'static str,
-    target: ElementRef,
-    highlighted: Signal<bool>,
-) {
-    if id.is_empty() || untracked(|| context.target_id()) != id {
-        return;
-    }
-    target.reveal(
-        nsh_core::RevealOptions::default()
-            .vertical(nsh_core::ScrollAlignment::Center)
-            .animated(!reduce_motion()),
-    );
-    target.focus();
-    if !reduce_motion() {
-        highlighted.set(true);
-    }
-    context.clear_target();
-}
-
 /// `SettingsSection` (grouped variant) with its `SettingsGroup`.
 pub fn settings_section(
     id: &'static str,
@@ -1449,12 +1416,14 @@ pub fn settings_section(
     children: impl IntoElement,
 ) -> impl IntoElement {
     let context = use_settings();
-    let (target, highlighted) = search_target(context, id);
+    let header = element_ref();
+    let target = SearchTarget::new(context, id, Some(header));
+    let highlighted = target.highlighted;
     view()
         .test_id(id)
-        .element_ref(&target)
+        .element_ref(&target.element)
         .focusable(!id.is_empty())
-        .on_layout(move |_: &Bounds<Points>| reveal_if_target(context, id, target, highlighted))
+        .on_layout(target.on_layout())
         .app_class(move || {
             Some(tw(&cn([
                 Some("flex flex-col gap-2.5 rounded-xl outline-none"),
@@ -1463,6 +1432,7 @@ pub fn settings_section(
         })
         .child(
             view()
+                .element_ref(&header)
                 .app_class(tw("flex min-h-7 flex-row items-start justify-between gap-4 px-3 sm:px-4"))
                 .child(
                     view().app_class(tw("flex min-w-0 flex-row items-center gap-1")).child(
@@ -1591,8 +1561,7 @@ impl RowReset {
     }
 }
 
-/// `SettingsRow`. The administrator lock (`managedPolicy`) and the inheritance marker are not
-/// ported yet (see the SET-SHELL hand-off).
+/// `SettingsRow` with its scope, administrator lock and inheritance marker.
 pub fn settings_row(props: SettingsRowProps) -> impl IntoElement {
     let context = use_settings();
     let SettingsRowProps {
@@ -1679,14 +1648,15 @@ pub fn settings_row(props: SettingsRowProps) -> impl IntoElement {
     });
     let reset = reset.map(Rc::new);
     let title_text = title.clone();
-    let (target, highlighted) = search_target(context, id);
+    let target = SearchTarget::new(context, id, None);
+    let highlighted = target.highlighted;
     let has_children = children.is_some();
     let children = children.map(Rc::new);
     view()
         .test_id(id)
-        .element_ref(&target)
+        .element_ref(&target.element)
         .focusable(!id.is_empty())
-        .on_layout(move |_: &Bounds<Points>| reveal_if_target(context, id, target, highlighted))
+        .on_layout(target.on_layout())
         .app_class(move || {
             Some(tw(&cn([
                 Some("rounded-xl px-3 sm:px-4 outline-none"),
@@ -2218,6 +2188,72 @@ pub fn settings_select(
                 on_change(next.to_string());
             }
         }))
+}
+
+/// An inside-header `FoldedSettingsSection` with an optional summary.
+pub(super) fn folded_settings_section(
+    id: &'static str,
+    title: Text,
+    summary: Option<String>,
+    children: impl IntoElement,
+) -> impl IntoElement {
+    use crate::ui::collapsible::{CollapsibleHandle, collapsible_panel, collapsible_trigger};
+
+    let context = use_settings();
+    let open = signal(false);
+    effect(move || {
+        if context.target_id() == id {
+            open.set(true);
+        }
+    });
+    let handle = CollapsibleHandle::controlled(move || open.get(), || false, move |v| open.set(v));
+    let header = element_ref();
+    let target = SearchTarget::new(context, id, Some(header));
+    let highlighted = target.highlighted;
+    let name = title.clone();
+    view()
+        .test_id(id)
+        .element_ref(&target.element)
+        .focusable(true)
+        .on_layout(target.on_layout())
+        .app_class(move || {
+            Some(tw(&cn([
+                Some("rounded-xl outline-none"),
+                highlighted.get().then_some("ring-2 ring-primary/40"),
+            ])))
+        })
+        .child(settings_group(
+            view()
+                .element_ref(&header)
+                .child(collapsible_trigger(
+                    handle,
+                    title,
+                    view()
+                        .app_class(tw("flex min-w-0 flex-row items-center gap-2"))
+                        .child(
+                            view()
+                                .inline_style(move || {
+                                    nsh_core::element::Style::from(
+                                        nsh_core::element::StyleRefinement::default()
+                                            .rotate(deg(if open.get() { 90.0 } else { 0.0 })),
+                                    )
+                                })
+                                .child(icon_with_class(Icon::ChevronRight, "size-4 shrink-0 text-muted-foreground")),
+                        )
+                        .child(text(move || name.resolve()).app_class(tw("shrink-0 text-sm font-medium")))
+                        .child(summary.map(|summary| {
+                            text(summary).number_of_lines(1u32).app_class(tw("min-w-0 truncate text-xs text-muted-foreground"))
+                        })),
+                    "flex min-h-11 w-full min-w-0 flex-row items-center rounded-md px-3 py-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:px-4",
+                ))
+                .child(collapsible_panel(
+                    handle,
+                    !reduce_motion(),
+                    view()
+                        .app_class(tw("border-t border-border/50"))
+                        .child(children),
+                )),
+        ))
 }
 
 /// Port of AdvancedSettings.tsx: power-user rows folded at the end of a section. A search jump

@@ -271,6 +271,7 @@ pub enum ReviewFixture {
     ScopedSettingsLostReply,
     /// Codex also offers a model that can't write text (`supportsTextGeneration: false`).
     ImageModel,
+    ProjectInheritance,
 }
 
 #[derive(Clone, PartialEq, Props)]
@@ -328,6 +329,39 @@ fn Connected(props: ConnectedProps) -> impl IntoElement {
                 serde_json::json!({"organization": "Acme", "lockedSettings": ["snoozeLimitedThreads"]});
         }
     });
+    if props.review == ReviewFixture::ProjectInheritance as usize {
+        use serde_json::json;
+        server.set_shell(t3_client::testing::environment::shell(&[]));
+        let mut initial_config = serde_json::Value::Null;
+        server.edit_config(|config| {
+            let settings = &mut config["settings"];
+            settings["defaultThreadEnvMode"] = json!("worktree");
+            settings["projectSettingsOverrides"] =
+                json!({"project": {"defaultThreadEnvMode": "local"}});
+            initial_config = config.clone();
+        });
+        let mut updated_config = initial_config.clone();
+        updated_config["settings"]["projectSettingsOverrides"] = json!({});
+        server.reply(
+            "server.updateSettings",
+            Ok(updated_config["settings"].clone()),
+        );
+        let updates = server.stream_updates("subscribeServerConfig");
+        updates
+            .unbounded_send(json!({"version": 1, "type": "snapshot", "config": initial_config}))
+            .expect("initial server config");
+        let server = server.clone();
+        on_key("ctrl+shift+i", move |_| {
+            let writes = server.calls("server.updateSettings");
+            assert_eq!(
+                writes.as_slice(),
+                &[json!({"patch": {"projectSettingsOverrides": {"project": null}}})]
+            );
+            updates
+                .unbounded_send(json!({"version": 1, "type": "snapshot", "config": updated_config}))
+                .expect("broadcast the cleared override");
+        });
+    }
     let mut platform = server.platform();
     let mut extra = None;
     if props.review == ReviewFixture::WorktreeCleanup as usize {

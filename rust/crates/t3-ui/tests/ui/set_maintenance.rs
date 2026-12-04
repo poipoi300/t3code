@@ -1,6 +1,6 @@
 //! Mounted Maintenance settings over a paired environment.
 use crate::support::{DESKTOP, PHONE};
-use futures::FutureExt;
+use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::LocalBoxStream};
 use nsh_core::prelude::*;
 use nsh_engine::{EngineConfig, Root};
 use nsh_testing::Headless;
@@ -14,7 +14,10 @@ use t3_client::{
 use t3_ui::{
     runtime::{Rt, host::Choice},
     screens::settings::shell,
-    state::nav::{Navigator, Route, SettingsPage},
+    state::{
+        nav::{Navigator, Route, SettingsPage},
+        url::{Location, UrlClient, UrlRequest, UrlSnapshot, UrlState},
+    },
     theme,
 };
 
@@ -30,6 +33,7 @@ struct FixtureProps {
     mixed: bool,
     peer_cleanup: bool,
     relay_and_fast_checkout: bool,
+    fold_link: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -43,6 +47,19 @@ pub(super) enum Gate {
     MixedRetention,
     MixedUnsupported,
     RelayAndFastCheckout,
+    FoldLink,
+}
+
+struct TestUrls;
+
+impl UrlClient for TestUrls {
+    fn watch(&self) -> LocalBoxStream<'static, UrlSnapshot> {
+        futures::stream::pending().boxed_local()
+    }
+
+    fn navigate(&self, _: UrlRequest) -> LocalBoxFuture<'static, Result<(), t3_ui::i18n::Text>> {
+        async { Ok(()) }.boxed_local()
+    }
 }
 
 #[component]
@@ -53,7 +70,22 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     } else {
         SettingsPage::Maintenance
     };
-    provide_context(Navigator::new(Route::Settings(page)));
+    let nav = Navigator::new(Route::Settings(page));
+    provide_context(nav);
+    if props.fold_link {
+        let urls = UrlState::install(
+            Location::resolve("/settings/maintenance", None),
+            nav,
+            Rc::new(TestUrls),
+        );
+        provide_context(urls);
+        on_key("ctrl+shift+k", move |_| {
+            urls.accept(
+                Location::resolve("/settings/maintenance#storage-cleanup-last-run", None),
+                nav,
+            );
+        });
+    }
     let owner = Owner::current();
     let spawner: Spawner = Rc::new(move |future| {
         owner.run(|| {
@@ -124,10 +156,18 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     server.register("server.getStorageCleanupReport", CallKind::Stream);
     server.stream_snapshot("server.getStorageCleanupReport", vec![json!(null)]);
     server.register("server.runStorageCleanup", CallKind::Unary);
-    server.reply("server.runStorageCleanup", Ok(json!({
+    let mut report = json!({
         "trigger":"manual","startedAt":"2026-11-21T12:00:00Z","finishedAt":"2026-11-21T12:01:00Z",
         "entries":[],"counts":{"removed":0,"kept":0,"failed":0},"omittedCount":0
-    })));
+    });
+    if props.fold_link {
+        report["entries"] = json!([{
+            "kind": "logs", "outcome": "kept", "reason": "Recent log retained.",
+            "path": "/logs/recent.log", "threadId": null, "threadTitle": null
+        }]);
+        report["counts"]["kept"] = json!(1);
+    }
+    server.reply("server.runStorageCleanup", Ok(report));
     let other = FakeEnvironment::at_origin("other", "https://other.test", spawner.clone());
     let mut platform = server.platform();
     if props.mixed {
@@ -271,6 +311,7 @@ pub(super) fn start_gate(
             mixed: matches!(gate, Gate::MixedRetention | Gate::MixedUnsupported),
             peer_cleanup: gate == Gate::MixedRetention,
             relay_and_fast_checkout: gate == Gate::RelayAndFastCheckout,
+            fold_link: gate == Gate::FoldLink,
         }))
     };
     config.environment.idiom = if window == PHONE {
@@ -501,4 +542,121 @@ fn manual_cleanup_requires_run_capability_rules_and_write_access() {
             app.wait_for("Reclaims 0 cleanups 0").unwrap();
         }
     }
+}
+
+#[test]
+fn git_fetch_search_reveals_background_activity_on_maintenance() {
+    for window in [DESKTOP, PHONE] {
+        let mut app = start(window, true, true);
+        app.wait_for("role:combobox[Background activity profile]")
+            .expect("Maintenance");
+        app.scroll("id:settings-page-content", px(1000.0))
+            .expect("scroll below Background activity");
+        if window == PHONE {
+            app.press("role:button[Search settings]")
+                .expect("open compact search");
+        }
+        app.type_text("role:combobox[Search settings]", "git fetch interval")
+            .expect("search");
+        app.wait_for("role:option[Git fetch interval]")
+            .expect("search result");
+        app.clear_commands();
+        app.press("role:option[Git fetch interval]")
+            .expect("reveal result");
+        super::set_search::expect_reveal(&mut app, "id:background-activity");
+        open_intervals(&mut app);
+        app.wait_for("label:Git fetch interval in seconds")
+            .expect("editable interval");
+    }
+}
+
+fn open_intervals(app: &mut Headless) {
+    app.press("role:combobox[Background activity profile]")
+        .expect("open profiles");
+    app.press("role:option[Advanced]")
+        .expect("open interval settings");
+    app.wait_for("role:dialog[Background Activity]")
+        .expect("interval dialog");
+}
+
+#[test]
+fn interval_fields_use_the_typescript_bounds_and_ignore_empty_or_invalid_input() {
+    let mut app = start(DESKTOP, true, true);
+    open_intervals(&mut app);
+    assert!(
+        !app.screen()
+            .enabled("role:button[Decrease Git fetch interval]")
+            .expect("Git fetch cannot go below zero")
+    );
+    for (label, key, expected) in [
+        ("Git fetch interval", "automaticGitFetchInterval", 5_000),
+        (
+            "provider health interval",
+            "providerHealthRefreshInterval",
+            930_000,
+        ),
+        (
+            "active host power interval",
+            "hostPowerMonitorActiveInterval",
+            65_000,
+        ),
+        (
+            "idle host power interval",
+            "hostPowerMonitorIdleInterval",
+            630_000,
+        ),
+    ] {
+        app.press(&format!("role:button[Increase {label}]"))
+            .expect("step up");
+        app.press_key("ctrl+shift+p").expect("observe the step");
+        app.wait_for(&format!("text:/\"{key}\":{expected}/"))
+            .expect("the TypeScript step");
+    }
+    let mut app = start(DESKTOP, true, true);
+    open_intervals(&mut app);
+    let field = "role:spinbutton[Active host power interval in seconds]";
+    for invalid in ["", "abc", "NaN"] {
+        app.clear(field).expect("clear the interval");
+        if !invalid.is_empty() {
+            app.type_text(field, invalid).expect("try an invalid input");
+        }
+        app.press_key("enter").expect("commit the invalid input");
+        assert_eq!(
+            app.screen().input_text(field).expect("number field"),
+            Some("60")
+        );
+    }
+    app.press_key("ctrl+shift+p").expect("observe writes");
+    app.wait_for("No settings writes")
+        .expect("invalid input does not write");
+    app.clear(field).expect("clear for a valid edit");
+    app.type_text(field, "1").expect("type below the minimum");
+    app.press_key("enter").expect("commit the numeric input");
+    app.press_key("ctrl+shift+p").expect("observe the write");
+    app.wait_for(r#"text:/"hostPowerMonitorActiveInterval":5000/"#)
+        .expect("minimum is five seconds");
+    app.clear(field).expect("clear for another edit");
+    app.type_text(field, "99999999999999999")
+        .expect("type above the maximum");
+    app.press_key("enter").expect("commit the numeric input");
+    app.press_key("ctrl+shift+p").expect("observe the write");
+    app.wait_for(r#"text:/"hostPowerMonitorActiveInterval":9007199254740991000/"#)
+        .expect("NumberField defaults to Number.MAX_SAFE_INTEGER");
+}
+
+#[test]
+fn the_last_run_is_a_searchable_fold() {
+    let mut app = start_gate(DESKTOP, true, true, false, Gate::FoldLink);
+    app.press("role:button[Delete now]").expect("run cleanup");
+    app.wait_for("id:storage-cleanup-last-run >> role:button[Last run]")
+        .expect("anchored disclosure");
+    let result = "text:/^Recent log retained/";
+    assert!(!app.screen().matches(result).expect("valid result selector"));
+    app.press_key("ctrl+shift+k")
+        .expect("jump to the fold's anchor");
+    app.wait_for(result).expect("the jump opened the fold");
+    app.press("role:button[Last run]")
+        .expect("close the results");
+    app.wait_for_gone(result, std::time::Duration::from_secs(3))
+        .expect("the fold can close after a jump");
 }

@@ -10,11 +10,70 @@ use t3_client::services::settings::search::{
     settings_section_label,
 };
 
-use super::shell::section_icon;
+use super::shell::{SettingsContext, section_icon};
 use crate::i18n::{Text, t};
+use crate::runtime::tasks::TaskOwner;
 use crate::theme::{Scope, cn, palette, tw, tw_with};
 use crate::ui::icon::{Icon, icon};
 use crate::ui::kbd::{Variant as KbdVariant, kbd};
+
+/// A settings anchor may already be laid out when the requested hash changes.
+pub(super) struct SearchTarget {
+    pub element: ElementRef,
+    pub highlighted: Signal<bool>,
+    laid_out: Option<Signal<bool>>,
+}
+
+impl SearchTarget {
+    pub fn new(context: SettingsContext, id: &'static str, scroll_to: Option<ElementRef>) -> Self {
+        let element = element_ref();
+        let highlighted = signal(false);
+        let laid_out = (!id.is_empty()).then(|| {
+            let ready = signal(false);
+            element.on_focus_out(move || highlighted.set(false));
+            let scroll_to = scroll_to.unwrap_or(element);
+            let tasks = TaskOwner::here();
+            effect(move || {
+                if context.target_id() != id || !ready.get() {
+                    return;
+                }
+                tasks.spawn(async move {
+                    next_frame().await;
+                    // Another jump or a page fallback can win before this frame arrives.
+                    if context.target_id() != id || element.node().is_none() {
+                        return;
+                    }
+                    let animate = !reduce_motion();
+                    scroll_to.reveal(
+                        nsh_core::RevealOptions::default()
+                            .vertical(nsh_core::ScrollAlignment::Center)
+                            .animated(animate),
+                    );
+                    element.focus();
+                    highlighted.set(animate);
+                    context.clear_target();
+                });
+            });
+            ready
+        });
+        Self {
+            element,
+            highlighted,
+            laid_out,
+        }
+    }
+
+    pub fn on_layout(&self) -> impl Fn(&Bounds<Points>) + 'static {
+        let ready = self.laid_out;
+        move |_| {
+            if let Some(ready) = ready
+                && !ready.get_untracked()
+            {
+                ready.set(true);
+            }
+        }
+    }
+}
 
 /// The nav's search state (`query`, `activeResultIndex`, `compactSearchOpen`).
 #[derive(Clone, Copy)]

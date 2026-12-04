@@ -86,8 +86,6 @@ mod misc_mcp;
 mod misc_new;
 #[path = "ui/misc_not_found.rs"]
 mod misc_not_found;
-#[path = "ui/misc_search.rs"]
-mod misc_search;
 #[path = "ui/misc_slow_rpc.rs"]
 mod misc_slow_rpc;
 #[path = "ui/misc_star.rs"]

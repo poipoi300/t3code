@@ -27,7 +27,6 @@ pub(crate) mod project_clone_toasts;
 pub mod project_link;
 pub mod pull_requests;
 pub mod router;
-pub mod search;
 pub mod server_update;
 pub mod settings;
 pub mod share_inbox;

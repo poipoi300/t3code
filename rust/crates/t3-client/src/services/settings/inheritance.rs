@@ -12,7 +12,7 @@ use super::{
     service::SettingsScopeView,
 };
 use serde_json::Value;
-use t3_contracts::managed_policy::ManagedPolicySummary;
+use t3_contracts::{base_schemas::ProjectId, managed_policy::ManagedPolicySummary};
 
 /// What a value or label shows: an English key (with arguments) or content (a model, a name).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,6 +247,7 @@ pub struct OverridingProject {
 pub struct InheritanceChain {
     pub id: String,
     pub environment_id: String,
+    project_id: Option<ProjectId>,
     pub target_label: String,
     /// "Laptop · repo/app": primary label, address and the checkout's last two path segments.
     pub label: String,
@@ -257,6 +258,10 @@ pub struct InheritanceChain {
 }
 
 impl InheritanceChain {
+    fn matches(&self, target: &ScopedSettingsTarget) -> bool {
+        self.environment_id == target.environment_id.0 && self.project_id == target.project_id
+    }
+
     pub fn winning(&self) -> Option<&InheritanceLayer> {
         self.layers.iter().find(|layer| layer.effective)
     }
@@ -435,6 +440,7 @@ pub fn row_inheritance(view: &SettingsScopeView, keys: &[&str]) -> Option<RowInh
                     target.project_id.as_ref().map_or("", |p| p.0.as_str())
                 ),
                 environment_id: target.environment_id.0.clone(),
+                project_id: target.project_id.clone(),
                 target_label: target.label.clone(),
                 label: join(&[&primary, &tail]),
                 machine_label: join(&[&primary, &secondary]),
@@ -462,13 +468,7 @@ pub fn row_inheritance(view: &SettingsScopeView, keys: &[&str]) -> Option<RowInh
     let target = view.target();
     let primary_index = chains
         .iter()
-        .position(|c| {
-            target.is_some_and(|t| {
-                c.environment_id == t.environment_id.0
-                    && c.id
-                        .ends_with(t.project_id.as_ref().map_or("", |p| p.0.as_str()))
-            })
-        })
+        .position(|chain| target.is_some_and(|target| chain.matches(target)))
         .unwrap_or(0);
     let mut ordered = chains.clone();
     if multiple && !ordered.is_empty() {
@@ -489,12 +489,7 @@ pub fn row_inheritance(view: &SettingsScopeView, keys: &[&str]) -> Option<RowInh
     let settings_of = |chain: &InheritanceChain| {
         view.targets
             .iter()
-            .find(|t| {
-                t.environment_id.0 == chain.environment_id
-                    && chain
-                        .id
-                        .ends_with(t.project_id.as_ref().map_or("", |p| p.0.as_str()))
-            })
+            .find(|target| chain.matches(target))
             .map(|t| {
                 keys.iter()
                     .map(|k| t.json.get(*k).cloned().unwrap_or(Value::Null))
@@ -698,6 +693,33 @@ mod tests {
         let layers = &marker.groups[0][0].layers;
         assert_eq!(layers[0].key, LayerKey::Project);
         assert_eq!(layers.last().map(|l| l.key), Some(LayerKey::BuiltIn));
+    }
+
+    #[test]
+    fn inheritance_groups_compare_every_key_on_the_exact_checkout() {
+        use std::rc::Rc;
+
+        let mut view = view(
+            SettingsScopeSearch {
+                project: Some("app".into()),
+                ..Default::default()
+            },
+            json!({}),
+            None,
+        );
+        let mut extra = view.targets[0].clone();
+        extra.project_id = Some(ProjectId("other-p1".into()));
+        Rc::make_mut(&mut extra.json)["sidebarAutoSettleAfterDays"] = json!(3);
+        view.targets.insert(1, extra);
+
+        let marker = row_inheritance(
+            &view,
+            &["responseStreamingMode", "sidebarAutoSettleAfterDays"],
+        )
+        .expect("marker");
+        assert_eq!(marker.groups.len(), 2);
+        let inherited: Vec<_> = marker.groups[0].iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(inherited, ["a:p1", "b:p2"]);
     }
 
     #[test]

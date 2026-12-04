@@ -127,9 +127,10 @@ fn advanced(c: SettingsContext) -> AnyElement {
             )
         })));
 
-    for (key, title, label, desc, min, step) in [
+    for (key, title, label, input_label, desc, min, step) in [
         (
             "automaticGitFetchInterval",
+            "Git fetch interval",
             "Git fetch interval",
             "Git fetch interval in seconds",
             "Refresh remote branch status in the background.",
@@ -139,6 +140,7 @@ fn advanced(c: SettingsContext) -> AnyElement {
         (
             "providerHealthRefreshInterval",
             "Provider health interval",
+            "provider health interval",
             "Provider health interval in seconds",
             "Refresh provider availability, versions, and auth state. Model catalog updates follow Provider update checks.",
             0,
@@ -147,6 +149,7 @@ fn advanced(c: SettingsContext) -> AnyElement {
         (
             "hostPowerMonitorActiveInterval",
             "Host power monitor",
+            "active host power interval",
             "Active host power interval in seconds",
             "Poll host power state while clients are active.",
             5,
@@ -155,6 +158,7 @@ fn advanced(c: SettingsContext) -> AnyElement {
         (
             "hostPowerMonitorIdleInterval",
             "Idle host monitor",
+            "idle host power interval",
             "Idle host power interval in seconds",
             "Poll host power state when no foreground client is active.",
             5,
@@ -164,7 +168,19 @@ fn advanced(c: SettingsContext) -> AnyElement {
         panel = panel.child(settings_row(
             SettingsRowProps::titled("", Text::from(title))
                 .description(move || Text::from(desc))
-                .control(move || interval(c, key, label, min, step)),
+                .control(move || {
+                    interval(
+                        c,
+                        key,
+                        crate::ui::input::IntegerFieldProps {
+                            label,
+                            input_label,
+                            min,
+                            max: None,
+                            step,
+                        },
+                    )
+                }),
         ));
     }
     for (key, label) in [
@@ -210,75 +226,16 @@ fn write_override(
 fn interval(
     c: SettingsContext,
     key: &'static str,
-    label: &'static str,
-    min: i64,
-    step: i64,
-) -> AnyElement {
-    let saved = computed(move || {
-        (policy(c).values[key].as_f64().unwrap_or_default() / 1000.).round() as i64
-    });
-    let draft = signal(String::new());
-    let submitted = signal(None::<i64>);
-    effect(move || {
-        draft.set(saved.get().to_string());
-        submitted.set(None);
-    });
-    let commit = move || {
-        let Some(n) = draft.with_untracked(|v| v.parse::<f64>().ok().filter(|n| n.is_finite()))
-        else {
-            draft.set(saved.get_untracked().to_string());
-            return;
-        };
-        let n = (n.round() as i64).max(min);
-        draft.set(n.to_string());
-        if submitted.get_untracked().unwrap_or(saved.get_untracked()) == n {
-            return;
-        }
-        submitted.set(Some(n));
-        write_override(c, key, json!(n.saturating_mul(1000)), move || {
-            if submitted.try_get() == Some(Some(n)) {
-                submitted.set(None);
-                draft.set(saved.get_untracked().to_string());
-            }
-        });
-    };
-    let input = element_ref();
-    input.on_focus_out(commit);
-    let adjust = move |up: bool| {
-        let n = draft.with_untracked(|v| v.parse::<i64>().unwrap_or(saved.get_untracked()));
-        draft.set(
-            n.saturating_add(if up { step } else { -step })
-                .max(min)
-                .to_string(),
-        );
-        commit();
-    };
+    props: crate::ui::input::IntegerFieldProps,
+) -> impl IntoElement {
     view()
         .app_class(tw("flex flex-row items-center gap-2"))
-        .child(button(
-            ButtonContent::Label(t("−")),
-            ButtonVariant::Ghost,
-            ButtonSize::Xs,
-            || false,
-            move || adjust(false),
-        ))
-        .child(
-            crate::ui::input::editable_input()
-                .element_ref(&input)
-                .label(t(label))
-                .keyboard_type(KeyboardType::Number)
-                .value(move || draft.get())
-                .on_change(move |v: &str| draft.set(v.to_string()))
-                .on_submit(move |_: &str| commit())
-                .app_class(tw("w-16 text-right")),
-        )
-        .child(button(
-            ButtonContent::Label(t("+")),
-            ButtonVariant::Ghost,
-            ButtonSize::Xs,
-            || false,
-            move || adjust(true),
+        .child(crate::ui::input::integer_field(
+            props,
+            move || (policy(c).values[key].as_f64().unwrap_or_default() / 1000.).round() as i64,
+            move |seconds, failed| {
+                write_override(c, key, json!(seconds.saturating_mul(1000)), failed);
+            },
         ))
         .child(text(t("seconds")).app_class(tw("text-xs text-muted-foreground")))
-        .into_element()
 }
