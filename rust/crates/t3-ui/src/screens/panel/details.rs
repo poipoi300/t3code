@@ -2,6 +2,7 @@
 
 mod open_in_picker;
 mod project_scripts;
+pub(super) mod pull_requests;
 mod servers;
 mod usage;
 
@@ -418,6 +419,13 @@ pub(super) fn thread_details_panel_with_activity(
         }
     });
 
+    let pull_request_thread = stored(key.clone());
+    let pull_request_targets = pull_requests::targets(key.clone());
+    let show_linked_prs = computed(move || {
+        visible("branch")
+            && (!has_branch || !located.get())
+            && pull_request_targets.with(|targets| !targets.is_empty())
+    });
     let workspace = view()
         .app_class(move || {
             Some(tw(if show.with(|s| s.workspace()) {
@@ -463,14 +471,16 @@ pub(super) fn thread_details_panel_with_activity(
                 })),
         ));
     // Hidden slots keep their element (the slot is built once by its owner) but leave the layout.
-    let version_control_section = (has_branch || has_git).then(|| {
+    let version_control_section = {
         view()
             .app_class(move || {
-                Some(tw(if show.with(|s| s.branch || s.git) {
-                    ""
-                } else {
-                    "hidden"
-                }))
+                Some(tw(
+                    if show.with(|s| s.branch || s.git) || show_linked_prs.get() {
+                        ""
+                    } else {
+                        "hidden"
+                    },
+                ))
             })
             .child(thread_details_section(
                 Text::from("Version Control"),
@@ -490,6 +500,16 @@ pub(super) fn thread_details_panel_with_activity(
                             })
                             .child(branch)
                     }))
+                    .child(when(
+                        move || show_linked_prs.get(),
+                        move || {
+                            pull_requests::rows(
+                                pull_request_thread.get(),
+                                pull_request_targets,
+                                true,
+                            )
+                        },
+                    ))
                     .child(version_control.git_actions.map(|git| {
                         view()
                             .app_class(move || {
@@ -498,7 +518,7 @@ pub(super) fn thread_details_panel_with_activity(
                             .child(git)
                     })),
             ))
-    });
+    };
     let menu_open = signal(false);
     let context_menu_open = signal(false);
     let items_runtime = details.get();
@@ -592,7 +612,7 @@ pub(super) fn thread_details_panel_with_activity(
         // Shown only when no section has content, so an emptied card can be refilled.
         .child(items_runtime.clone().map(|runtime| {
             when(
-                move || !show.with(|s| s.any()),
+                move || !show.with(|s| s.any()) && !show_linked_prs.get(),
                 move || choose_what_to_show(runtime.clone(), menu_open, owner),
             )
         }));

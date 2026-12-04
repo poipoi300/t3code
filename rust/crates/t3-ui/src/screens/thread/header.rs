@@ -11,6 +11,7 @@ use t3_contracts::orchestration_project::OrchestrationProjectShell;
 use t3_contracts::orchestration_v2::AppThreadLineageRelationshipToParent;
 
 use crate::i18n::{Text as I18nText, Value, t, tr};
+use crate::keys::bindings::Keybindings;
 use crate::runtime::{Shared, rt};
 use crate::screens::panel::{Action, PanelHost};
 use crate::screens::sidebar::actions::{self, ThreadActionMenu};
@@ -793,7 +794,11 @@ pub fn panel_layout_controls(key: ThreadKey, has_project: Memo<bool>) -> impl In
         .child(panel_toggle(
             Icon::SquareMenu,
             "Toggle thread details panel",
-            "Toggle thread details",
+            (
+                "Toggle thread details",
+                "Toggle thread details",
+                Some("threadPanel.toggle"),
+            ),
             move || {
                 host.is_some_and(|host| {
                     layout.with(|layout| {
@@ -813,7 +818,11 @@ pub fn panel_layout_controls(key: ThreadKey, has_project: Memo<bool>) -> impl In
         .child(panel_toggle(
             Icon::PanelBottom,
             "Toggle terminal drawer",
-            "Terminal drawer is unavailable",
+            (
+                "Toggle terminal drawer",
+                "Terminal drawer is unavailable",
+                Some("terminal.toggle"),
+            ),
             move || {
                 layout.with(|l| {
                     l.as_ref()
@@ -841,7 +850,11 @@ pub fn panel_layout_controls(key: ThreadKey, has_project: Memo<bool>) -> impl In
         .child(panel_toggle(
             Icon::PanelRight,
             "Toggle right panel",
-            "Right panel is unavailable",
+            (
+                "Toggle right panel",
+                "Right panel is unavailable",
+                Some("rightPanel.toggle"),
+            ),
             move || panel.is_some_and(|panel| panel.with(|p| p.is_open)),
             move || host.is_none() || !has_project.get(),
             move || {
@@ -854,15 +867,50 @@ pub fn panel_layout_controls(key: ThreadKey, has_project: Memo<bool>) -> impl In
         ))
 }
 
+/// The panel host places this control beside the workspace toggles while the panel is open.
+pub fn right_panel_maximize_control(host: PanelHost, key: ThreadKey) -> impl IntoElement {
+    let panel = host.panel(key.clone());
+    let key = stored(key);
+    when(
+        move || panel.with(|panel| panel.is_open),
+        move || {
+            dynamic(move || {
+                let maximized = panel.with(|panel| panel.maximized == Some(true));
+                let (label, glyph) = if maximized {
+                    ("Restore panel size", Icon::Minimize2)
+                } else {
+                    ("Maximize panel", Icon::Maximize2)
+                };
+                untracked(|| {
+                    panel_toggle(
+                        glyph,
+                        label,
+                        (label, label, None),
+                        move || panel.with(|panel| panel.maximized == Some(true)),
+                        || false,
+                        move || {
+                            if panel.with_untracked(|panel| panel.is_open) {
+                                host.apply(&key.get(), Action::Maximize(!maximized));
+                            }
+                        },
+                    )
+                })
+            })
+        },
+    )
+}
+
 fn panel_toggle(
     glyph: Icon,
     label: &'static str,
-    hint: &'static str,
+    copy: (&'static str, &'static str, Option<&'static str>),
     pressed: impl Fn() -> bool + 'static,
     disabled: impl Fn() -> bool + 'static,
     on_toggle: impl Fn() + 'static,
 ) -> impl IntoElement {
     let handle = tooltip_create_handle();
+    let keys = use_context::<Keybindings>();
+    let (hint, unavailable, command) = copy;
     let disabled = Rc::new(disabled);
     let disabled_read = disabled.clone();
     let disabled_event = disabled.clone();
@@ -875,14 +923,23 @@ fn panel_toggle(
                 ..Default::default()
             },
             text(move || {
-                I18nText::from(if disabled() {
-                    hint
-                } else if glyph == Icon::SquareMenu {
-                    "Toggle thread details"
+                if disabled() {
+                    return I18nText::from(unavailable).resolve();
+                }
+                let shortcut =
+                    keys.and_then(|keys| command.and_then(|command| keys.shortcut_label(command)));
+                if let Some(shortcut) = shortcut {
+                    tr(
+                        "{label} ({shortcut})",
+                        &[
+                            ("label", Value::Text(t(hint))),
+                            ("shortcut", Value::Text(shortcut)),
+                        ],
+                    )
+                    .into()
                 } else {
-                    label
-                })
-                .resolve()
+                    I18nText::from(hint).resolve()
+                }
             }),
         ))
         .child(toggle(
@@ -932,5 +989,99 @@ mod tests {
                 crate::state::nav::ThreadPanel::Files
             )
         ]));
+    }
+}
+
+#[cfg(test)]
+mod thread_panel_parity {
+    use super::*;
+    use nsh_engine::{EngineConfig, Root};
+    use nsh_testing::Headless;
+
+    #[component]
+    fn HeaderControls() -> impl IntoElement {
+        crate::theme::install(&Default::default());
+        let keybindings = Keybindings::attach(
+            t3_client::ClientStore::default(),
+            signal(Vec::new()),
+            signal(None),
+        );
+        provide_context(keybindings);
+        provide_context(PanelHost::new(Default::default(), |_| {}));
+        provide_context(HeaderLayout {
+            details_inline: true.into(),
+            terminal: None,
+        });
+        let key = ThreadKey {
+            environment: EnvironmentId("local".into()),
+            thread: t3_client::types::ThreadId("thread".into()),
+        };
+        panel_layout_controls(key, computed(|| true))
+    }
+
+    #[component]
+    fn MaximizeControl() -> impl IntoElement {
+        crate::theme::install(&Default::default());
+        let host = PanelHost::new(Default::default(), |_| {});
+        let key = ThreadKey {
+            environment: EnvironmentId("local".into()),
+            thread: t3_client::types::ThreadId("thread".into()),
+        };
+        let target = stored(key.clone());
+        view()
+            .child(button(
+                ButtonContent::Label(t("Toggle test panel")),
+                ButtonVariant::Ghost,
+                ButtonSize::Sm,
+                || false,
+                move || host.apply(&target.get(), Action::ToggleVisibility),
+            ))
+            .child(right_panel_maximize_control(host, key))
+    }
+
+    #[test]
+    fn maximize_control_restores_size_and_is_inert_when_closed() {
+        let mut app = Headless::start(EngineConfig {
+            viewport: size(px(600.0), px(360.0)),
+            ui_sets: crate::registries(),
+            ..EngineConfig::new(Root::new::<MaximizeControl>(|| ()))
+        })
+        .expect("mount maximize control");
+        app.wait_for("role:button[Toggle test panel]")
+            .expect("load toggle");
+        assert!(!app.screen().matches("role:button[Maximize panel]").unwrap());
+        app.press("role:button[Toggle test panel]").expect("open");
+        app.wait_for("role:button[Maximize panel]")
+            .expect("show maximize");
+        app.press("role:button[Maximize panel]").expect("maximize");
+        app.wait_for("role:button[Restore panel size]")
+            .expect("show restore");
+        app.press("role:button[Restore panel size]")
+            .expect("restore");
+        app.wait_for("role:button[Maximize panel]")
+            .expect("show maximize");
+        app.press("role:button[Toggle test panel]").expect("close");
+        assert!(!app.screen().matches("role:button[Maximize panel]").unwrap());
+    }
+
+    #[test]
+    fn details_toggle_tooltip_lists_the_effective_shortcut() {
+        let mut app = Headless::start(EngineConfig {
+            viewport: size(px(600.0), px(360.0)),
+            environment: nsh_core::platform::Environment {
+                os: nsh_core::platform::Os::Linux,
+                idiom: nsh_core::platform::Idiom::Desktop,
+                ..Default::default()
+            },
+            ui_sets: crate::registries(),
+            ..EngineConfig::new(Root::new::<HeaderControls>(|| ()))
+        })
+        .expect("mount panel controls");
+        app.wait_for("role:button[Toggle thread details panel]")
+            .expect("load header");
+        app.hover("role:button[Toggle thread details panel]")
+            .expect("hover details");
+        app.wait_for("text:Toggle thread details (Ctrl+Shift+B)")
+            .expect("details shortcut in tooltip");
     }
 }

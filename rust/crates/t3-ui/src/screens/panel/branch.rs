@@ -2,11 +2,13 @@
 
 use std::rc::Rc;
 
+use super::details::pull_requests;
+use crate::runtime::Rt;
 use futures::{StreamExt, future::LocalBoxFuture, stream::LocalBoxStream};
 use nsh_core::prelude::*;
-use t3_client::ClientError;
 use t3_client::workspace::branch::branch_trigger_label;
 pub use t3_client::workspace::git_panel::branches::{BranchItem, BranchSelectorState};
+use t3_client::{ClientError, navigation::pull_request_links::parse_pull_request_reference};
 
 use crate::i18n::{Text, Value, t, tr};
 use crate::runtime::tasks::TaskOwner;
@@ -41,6 +43,7 @@ pub trait BranchSelectorBackend {
 enum PickerItem {
     Ref(BranchItem),
     Create(String),
+    Checkout(String),
 }
 
 /// `ThreadDetailsPanel`'s `show.branch` (`offersGit && isGitRepo`); ChatView treats a checkout
@@ -150,10 +153,26 @@ pub fn branch_toolbar_branch_selector(backend: Rc<dyn BranchSelectorBackend>) ->
             state.set(next);
         }
     });
-    view().app_class(tw("flex w-full flex-col")).child(when(
-        move || state.with(|s| shows_branch(s)),
-        move || branch_picker(backend, state),
-    ))
+    let client = use_context::<Rt>()
+        .and_then(|rt| rt.backend().client())
+        .map(stored);
+    let key = computed(move || state.with(|state| state.key.clone()));
+    let in_thread = computed(move || !state.with(|state| shows_branch(state)));
+    view()
+        .app_class(tw("flex w-full flex-col"))
+        .child(when(
+            move || state.with(|s| shows_branch(s)),
+            move || branch_picker(backend, state, client),
+        ))
+        .child(client.map(|_| {
+            dynamic(move || {
+                let key = key.get()?;
+                let in_thread = in_thread.get();
+                Some(untracked(|| {
+                    pull_requests::rows(key.clone(), pull_requests::targets(key), in_thread)
+                }))
+            })
+        }))
 }
 
 fn show_branch_error(error: ClientError, failure_title: &'static str) {
@@ -186,7 +205,10 @@ fn show_branch_error(error: ClientError, failure_title: &'static str) {
 fn branch_picker(
     backend: Stored<Rc<dyn BranchSelectorBackend>>,
     state: Signal<Rc<BranchSelectorState>>,
+    client: Option<Stored<crate::runtime::backend::HostClient>>,
 ) -> impl IntoElement {
+    let checkout = signal(None::<(String, u64)>);
+    let checkout_open = signal(false);
     let open = signal(false);
     // The picker closes as a choice starts; the work runs under the picker's own owner.
     let tasks = TaskOwner::here();
@@ -196,9 +218,28 @@ fn branch_picker(
     let search = element_ref();
     let label = computed(move || state.with(|s| trigger_label(s)));
     let disabled = computed(move || state.with(|s| initial_load_pending(s) || s.pending));
-    let items = computed(move || state.with(|s| picker_items(s)));
+    let items = computed(move || {
+        state.with(|state| {
+            let mut items = picker_items(state);
+            if client.is_some()
+                && state.can_change
+                && let Some(reference) = query.with(|query| parse_pull_request_reference(query))
+            {
+                items.insert(0, PickerItem::Checkout(reference));
+            }
+            items
+        })
+    });
     let select = move |item: PickerItem| {
         open.set(false);
+        if let PickerItem::Checkout(reference) = item {
+            checkout.update(|current| {
+                let revision = current.as_ref().map_or(0, |(_, revision)| revision + 1);
+                *current = Some((reference, revision));
+            });
+            checkout_open.set(true);
+            return;
+        }
         let backend = backend.get();
         tasks.spawn(async move {
             let result = match item {
@@ -210,6 +251,7 @@ fn branch_picker(
                     .create_ref(name)
                     .await
                     .map_err(|e| (e, "Failed to create and switch ref.")),
+                PickerItem::Checkout(_) => return,
             };
             if let Err((error, title)) = result {
                 show_branch_error(error, title);
@@ -232,7 +274,7 @@ fn branch_picker(
     };
     // UI-COMBOBOX's slots are not ported; native Popover supplies outside/Escape/back dismissal.
     // NSH Combobox only supports an inline input trigger, unlike the source's select row.
-    nsh_base::popover()
+    let picker = nsh_base::popover()
         .open(move || Some(open.get() && !disabled.get()))
         .on_open_change(move |event: &nsh_base::PopoverEvent| {
             if let nsh_base::PopoverEvent::OpenChange(next, _) = event {
@@ -300,7 +342,21 @@ fn branch_picker(
                     )
                     .into_element()
             })
+        }));
+    view().child(picker).child(dynamic(move || {
+        let (reference, _) = checkout.get()?;
+        let client = client?.get();
+        let (key, project, cwd) = state.with_untracked(|state| {
+            Some((
+                state.key.clone()?,
+                state.project.clone()?,
+                state.checkout_root.clone()?,
+            ))
+        })?;
+        Some(untracked(|| {
+            pull_requests::checkout_dialog_for(client, key, project, cwd, reference, checkout_open)
         }))
+    }))
 }
 
 /// Port of ui/combobox.tsx ComboboxStatus.
@@ -316,6 +372,19 @@ fn picker_row(
     select: impl Fn(PickerItem) + Copy + 'static,
 ) -> impl IntoElement {
     match item.clone() {
+        PickerItem::Checkout(reference) => {
+            let label = t("Checkout pull request");
+            combobox_item(
+                label.clone(),
+                false,
+                view()
+                    .app_class(tw("flex flex-col items-start"))
+                    .child(text(label))
+                    .child(text(reference).app_class(tw("text-xs text-muted-foreground")))
+                    .into_element(),
+                move || select(item.clone()),
+            )
+        }
         PickerItem::Create(name) => combobox_item(
             tr(
                 "Create new ref \"{name}\"",
