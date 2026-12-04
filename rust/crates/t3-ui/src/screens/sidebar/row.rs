@@ -1004,6 +1004,7 @@ pub fn sidebar_thread_row(
     let dispatch = super::actions::SidebarActionDispatch::new(nav, tasks, interactions);
     let focused = signal(false);
     let row_node = element_ref();
+    let drag = use_context::<super::drag::Drag>();
     if let Some(interactions) = interactions {
         interactions.install_row_keys(focused, key);
     }
@@ -1276,6 +1277,11 @@ pub fn sidebar_thread_row(
                     selected: is_selected.get(),
                     current: active().then_some(nsh_core::AccessibilityCurrent::Page),
                     ..Default::default()
+                })
+                .on_touch(move |event: &nsh_core::TouchEvent| {
+                    if let Some(drag) = drag {
+                        drag.row_touch(event, row_node, || key.get_untracked(), title);
+                    }
                 })
                 .on_press(move |event: &PressEvent| {
                     let Some(key) = key.get_untracked() else {

@@ -2,10 +2,14 @@
 
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc, time::Duration};
 
-use nsh_core::{TouchEvent, TouchPhase, element::desktop::current_window, prelude::*};
+use nsh_core::{PointerType, TouchEvent, TouchPhase, element::desktop::current_window, prelude::*};
+use t3_client::types::ThreadKey;
+
+use super::selection::{self, Interactions};
 
 use crate::{
-    runtime::tasks::TaskOwner,
+    screens::composer::thread_drag::{ThreadContextDrag, thread_drag_payload},
+    state::nav::Navigator,
     theme::{palette, tw},
     ui::icon::{Icon, icon},
 };
@@ -22,8 +26,15 @@ type DropHandler = Rc<dyn Fn(String, String)>;
 type Targets = Vec<(String, Bounds<Points>)>;
 
 #[derive(Clone)]
+struct Source {
+    key: ThreadKey,
+    title: String,
+    row: Option<ElementRef>,
+}
+
+#[derive(Clone)]
 struct Gesture {
-    source: String,
+    source: Source,
     point: Point<Points>,
     dragging: bool,
 }
@@ -33,21 +44,26 @@ pub(super) struct Drag {
     nodes: Stored<Nodes>,
     sequence: Stored<u64>,
     generation: Stored<u64>,
-    candidate: Stored<Option<String>>,
+    candidate: Stored<Option<Source>>,
     gesture: Stored<Option<Gesture>>,
     viewport: ElementRef,
+    viewport_bounds: Stored<Option<Bounds<Points>>>,
+    outside: Signal<bool>,
     held: Signal<bool>,
     active: Signal<bool>,
     over: Signal<Option<String>>,
     can_drop: Stored<CanDrop>,
     drop: Stored<DropHandler>,
-    tasks: TaskOwner,
+    interactions: Interactions,
+    nav: Navigator,
+    context_drag: Option<ThreadContextDrag>,
 }
 
 impl Drag {
     pub fn new(
         viewport: ElementRef,
-        tasks: TaskOwner,
+        interactions: Interactions,
+        nav: Navigator,
         can_drop: impl Fn(&str, &str) -> bool + 'static,
         drop: impl Fn(String, String) + 'static,
     ) -> Self {
@@ -58,13 +74,21 @@ impl Drag {
             candidate: stored(None),
             gesture: stored(None),
             viewport,
+            viewport_bounds: stored(None),
+            outside: signal(false),
             held: signal(false),
             active: signal(false),
             over: signal(None),
             can_drop: stored(Rc::new(can_drop) as CanDrop),
             drop: stored(Rc::new(drop) as DropHandler),
-            tasks,
+            interactions,
+            nav,
+            context_drag: ThreadContextDrag::here(),
         }
+    }
+
+    pub fn can_drag_context(self) -> bool {
+        self.context_drag.is_some()
     }
 
     pub fn attach(self, key: Memo<Option<String>>, node: ElementRef, min_height: Memo<u32>) {
@@ -95,7 +119,7 @@ impl Drag {
     }
 
     pub fn active(self) -> bool {
-        self.active.get()
+        self.active.get() && !self.outside.get()
     }
 
     pub fn over(self, key: &str) -> bool {
@@ -112,21 +136,30 @@ impl Drag {
         self.held.set(false);
         self.active.set(false);
         self.over.set(None);
+        self.viewport_bounds.replace(None);
+        if self.outside.get_untracked() {
+            self.outside.set(false);
+            if let Some(drag) = self.context_drag {
+                drag.end();
+            }
+        }
         self.gesture.replace(None)
     }
 
-    async fn measure(self) -> Option<(Bounds<Points>, Targets)> {
+    async fn measure_viewport(self) -> Option<Bounds<Points>> {
+        self.viewport.measure().await.map(|viewport| Bounds {
+            origin: viewport.page,
+            size: viewport.frame.size,
+        })
+    }
+
+    async fn measure_targets(self, viewport: Bounds<Points>) -> Targets {
         let nodes = self.nodes.get();
         let pending = nodes
             .borrow()
             .iter()
             .map(|(key, node)| (key.clone(), node.min_height, node.element.measure()))
             .collect::<Vec<_>>();
-        let viewport = self.viewport.measure().await?;
-        let viewport = Bounds {
-            origin: viewport.page,
-            size: viewport.frame.size,
-        };
         let mut targets = vec![];
         for (key, min_height, response) in pending {
             if let Some(node) = response.await {
@@ -142,37 +175,68 @@ impl Drag {
                 }
             }
         }
-        Some((viewport, targets))
+        targets
+    }
+
+    fn move_context(self, viewport: Bounds<Points>, source: &Source, point: Point<Points>) {
+        let Some(drag) = self.context_drag else {
+            return;
+        };
+        let outside = outside_horizontally(viewport, point);
+        if outside != self.outside.get_untracked() {
+            self.outside.set(outside);
+            self.over.set(None);
+            if !outside {
+                drag.end();
+            }
+        }
+        if outside {
+            let (threads, _) = self.interactions.targets(&source.key);
+            drag.move_to(point, source.title.clone(), threads.len());
+        }
     }
 
     async fn track(self, generation: u64) {
         let can_drop = self.can_drop.get();
-        let mut hover = None;
-        while self.generation.get() == generation && self.active.get_untracked() {
-            if let Some((viewport, targets)) = self.measure().await {
-                if self.generation.get() != generation || !self.active.get_untracked() {
+        let current = || self.generation.get() == generation && self.active.get_untracked();
+        let Some(viewport) = self.measure_viewport().await else {
+            return;
+        };
+        if !current() {
+            return;
+        }
+        self.viewport_bounds.replace(Some(viewport));
+        if let Some(gesture) = self.gesture.get() {
+            self.move_context(viewport, &gesture.source, gesture.point);
+        }
+        while current() {
+            if !self.outside.get_untracked() {
+                let targets = self.measure_targets(viewport).await;
+                if !current() {
                     return;
                 }
                 let Some(gesture) = self.gesture.get() else {
                     return;
                 };
-                let target = hit(&targets, &gesture.source, gesture.point, can_drop.as_ref());
-                if target != hover {
-                    hover = target;
-                    self.over.set(hover.clone());
-                }
-                let speed = edge_scroll(viewport, gesture.point);
-                if speed != 0.0 {
-                    let pos = self.viewport.measure_scroll_position().await;
-                    if let Some(pos) = pos.filter(|_| {
-                        self.generation.get() == generation && self.active.get_untracked()
-                    }) {
-                        self.viewport.scroll_to_index(
-                            pos.index,
-                            percentage(0.0),
-                            -pos.offset + px(speed),
-                            false,
-                        );
+                if !self.outside.get_untracked() {
+                    let source = selection::row_key(&gesture.source.key);
+                    let hover = hit(&targets, &source, gesture.point, can_drop.as_ref());
+                    if self.over.get_untracked() != hover {
+                        self.over.set(hover);
+                    }
+                    let speed = edge_scroll(viewport, gesture.point);
+                    if speed != 0.0 {
+                        let pos = self.viewport.measure_scroll_position().await;
+                        if let Some(pos) =
+                            pos.filter(|_| current() && !self.outside.get_untracked())
+                        {
+                            self.viewport.scroll_to_index(
+                                pos.index,
+                                percentage(0.0),
+                                -pos.offset + px(speed),
+                                false,
+                            );
+                        }
                     }
                 }
             }
@@ -181,13 +245,24 @@ impl Drag {
     }
 
     pub fn cancel_on_interrupt(self) {
-        let previous = stored((window(), lifecycle()));
+        let snapshot = move || {
+            (
+                window(),
+                lifecycle(),
+                self.nav.top(),
+                self.context_drag.map(ThreadContextDrag::cancellation),
+            )
+        };
+        let previous = stored(snapshot());
         effect(move || {
-            let next = (window(), lifecycle());
-            if previous.replace(next) != next {
+            let next = snapshot();
+            if previous.replace(next.clone()) != next {
                 self.clear();
             }
         });
+        if let Some(drag) = self.context_drag {
+            cleanup(move || drag.end());
+        }
         current_window().on_focus_change(move |focused| {
             if !focused {
                 self.clear();
@@ -207,7 +282,7 @@ impl Drag {
         });
     }
 
-    // The grip identifies the row in its touch event. The list claims the same
+    // The row or its grip supplies the source in its touch event. The list claims the same
     // event afterwards, so it keeps the gesture when scrolling recycles the row.
     pub fn listen(self, list: VirtualList) -> VirtualList {
         list.claim_touches(
@@ -240,52 +315,111 @@ impl Drag {
             }
         })
         .on_responder_move(move |event: &ResponderEvent| {
-            let start = self.gesture.with(|gesture| {
-                let Some(gesture) = gesture else {
-                    return false;
-                };
+            let movement = self.gesture.with(|slot| {
+                let gesture = slot.as_mut()?;
                 gesture.point = event.page;
-                if gesture.dragging || !drag_started(event.gesture.delta) {
-                    return false;
+                if gesture.dragging {
+                    let viewport = self.viewport_bounds.get()?;
+                    Some((false, Some(viewport), gesture.source.clone()))
+                } else if drag_started(event.gesture.delta) {
+                    gesture.dragging = true;
+                    Some((true, None, gesture.source.clone()))
+                } else {
+                    None
                 }
-                gesture.dragging = true;
-                true
             });
-            if start {
-                self.active.set(true);
-                let generation = self.generation.get();
-                self.tasks.spawn(self.track(generation));
+            if let Some((start, viewport, source)) = movement {
+                if start {
+                    if let Some(row) = source.row {
+                        row.cancel_press();
+                    }
+                    self.active.set(true);
+                    let generation = self.generation.get();
+                    self.interactions.tasks.spawn(self.track(generation));
+                } else if let Some(viewport) = viewport {
+                    self.move_context(viewport, &source, event.page);
+                }
             }
         })
         .on_responder_release(move |event: &ResponderEvent| {
             let Some(gesture) = self.finish().filter(|gesture| gesture.dragging) else {
                 return;
             };
-            let point = event.page;
+            let position = event.page;
             let generation = self.generation.get();
-            self.tasks.spawn(async move {
-                let Some((_, targets)) = self.measure().await else {
+            self.interactions.tasks.spawn(async move {
+                let Some(viewport) = self.measure_viewport().await else {
                     return;
                 };
+                if self.generation.get() != generation {
+                    return;
+                }
+                if outside_horizontally(viewport, position) {
+                    if let Some(drag) = self.context_drag {
+                        let (threads, _) = self.interactions.targets(&gesture.source.key);
+                        if let Some(payload) = thread_drag_payload(&threads) {
+                            drag.drop_at(position, payload);
+                        }
+                    }
+                    return;
+                }
+                let source = selection::row_key(&gesture.source.key);
+                let targets = self.measure_targets(viewport).await;
                 if self.generation.get() == generation
-                    && let Some(over) = hit(
-                        &targets,
-                        &gesture.source,
-                        point,
-                        self.can_drop.get().as_ref(),
-                    )
+                    && let Some(over) =
+                        hit(&targets, &source, position, self.can_drop.get().as_ref())
                 {
-                    self.drop.get()(gesture.source, over);
+                    self.drop.get()(source, over);
                 }
             });
         })
         .on_responder_terminate(move |_: &ResponderEvent| self.clear())
     }
 
-    pub fn grip(self, key: Memo<Option<String>>) -> impl IntoElement {
+    pub fn row_touch(
+        self,
+        event: &TouchEvent,
+        row: ElementRef,
+        key: impl FnOnce() -> Option<ThreadKey>,
+        title: impl FnOnce() -> String,
+    ) {
+        if self.can_drag_context()
+            && event
+                .points
+                .first()
+                .is_some_and(|point| point.pointer_type != PointerType::Touch)
+        {
+            self.arm(event, Some(row), key, title);
+        }
+    }
+
+    fn arm(
+        self,
+        event: &TouchEvent,
+        row: Option<ElementRef>,
+        key: impl FnOnce() -> Option<ThreadKey>,
+        title: impl FnOnce() -> String,
+    ) {
+        if event.phase == TouchPhase::Start && event.points.len() == 1 {
+            self.candidate.replace(key().map(|key| {
+                let title = title();
+                let title = title.trim();
+                Source {
+                    key,
+                    title: if title.is_empty() { "Thread" } else { title }.into(),
+                    row,
+                }
+            }));
+        }
+    }
+
+    pub fn grip(self, key: Memo<Option<ThreadKey>>, title: Memo<String>) -> impl IntoElement {
         let id = format!(
             "sidebar-drag-grip-{}",
-            key.get_untracked().unwrap_or_default()
+            key.get_untracked()
+                .as_ref()
+                .map(selection::row_key)
+                .unwrap_or_default()
         );
         // Claiming the whole row would steal touch scrolling and long-press
         // menus from the virtual list. The handle is pointer-only; row menus
@@ -296,12 +430,14 @@ impl Drag {
             .hit_slop(EdgeInsets::all(px(6.0)))
             .app_class(tw("flex w-6 shrink-0 cursor-grab items-center justify-center self-stretch text-sidebar-muted-foreground/60 hover:text-sidebar-foreground"))
             .on_touch(move |event: &TouchEvent| {
-                if event.phase == TouchPhase::Start && event.points.len() == 1 {
-                    self.candidate.replace(key.get_untracked());
-                }
+                self.arm(event, None, || key.get_untracked(), || title.get_untracked());
             })
             .child(icon(Icon::GripVertical, 13.0, move || palette().muted_foreground))
     }
+}
+
+fn outside_horizontally(viewport: Bounds<Points>, point: Point<Points>) -> bool {
+    point.x < viewport.origin.x || point.x > viewport.origin.x + viewport.size.width
 }
 
 fn drag_started(delta: Point<Points>) -> bool {

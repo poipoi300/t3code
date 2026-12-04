@@ -161,11 +161,15 @@ pub fn app_tree(runtime: Rt, route: Route, provide_services: impl FnOnce()) -> A
     provide_context(runtime);
     let nav = Navigator::new(route);
     provide_context(nav);
+    let thread_drag = crate::screens::composer::thread_drag::ThreadContextDrag::install(nav);
     provide_services();
-    theme::with_saved_theme(move || themed_tree(nav))
+    theme::with_saved_theme(move || themed_tree(nav, thread_drag))
 }
 
-fn themed_tree(nav: Navigator) -> AnyElement {
+fn themed_tree(
+    nav: Navigator,
+    thread_drag: crate::screens::composer::thread_drag::ThreadContextDrag,
+) -> AnyElement {
     provide_context(theme::text_view_parts());
     let panels = Panels::new();
     provide_context(panels);
@@ -228,6 +232,7 @@ fn themed_tree(nav: Navigator) -> AnyElement {
         .child(crate::screens::local_backend::overlay())
         // ThreadNotificationCoordinator, started once from the app root (hidden, effects only).
         .child(crate::screens::notifications::thread_notifications())
+        .child(thread_drag.window_ghost())
         .into_element();
     crate::screens::star_prompt::monitor_input(crate::ui::toast::toast_provider(
         crate::ui::toast::anchored_toast_provider(crate::keys::bindings::keyboard_events(

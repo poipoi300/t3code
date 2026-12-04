@@ -1459,8 +1459,7 @@ fn thread_composer_with_sender<P: Platform + Clone + 'static>(
         .child(branch_confirmation)
         .child(view().app_class(tw("relative")).child(main))
         .child(reset_dialog)
-        .child(drop_target.highlight())
-        .child(drop_target.ghost());
+        .child(drop_target.highlight());
     if let Some(keys) = keys {
         keys.context.focus_within(form_ref, "composerFocus");
         form_ref.on_focus_in(move || composer_focused.set(true));

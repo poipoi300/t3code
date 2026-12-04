@@ -1002,7 +1002,8 @@ pub fn sidebar() -> impl IntoElement {
     };
     let drag = drag::Drag::new(
         list_ref,
-        interactions.tasks,
+        interactions,
+        nav,
         move |source, destination| {
             make_drop(source, destination)
                 .zip(client.get())
@@ -1032,11 +1033,13 @@ pub fn sidebar() -> impl IntoElement {
             });
         },
     );
+    provide_context(drag);
     drag.cancel_on_interrupt();
     effect(move || {
-        if !drag_enabled.get() {
-            drag.clear();
-        }
+        // Search swaps the rows in place, so any pending source is gone.
+        searching.get();
+        grouped.get();
+        untracked(|| drag.clear());
     });
     let list = virtual_list(count, move |at| {
         // The list can move a cell to another shelf while its old row is resolving a memo.
@@ -1103,8 +1106,13 @@ pub fn sidebar() -> impl IntoElement {
             })
         });
         let node = element_ref();
-        let source_key = computed(move || {
-            data.with(|row| row.as_ref().map(|row| selection::row_key(&row.item.key)))
+        let source_key = computed(move || item.with(|row| row.as_ref().map(|row| row.key.clone())));
+        let source_title = computed(move || {
+            item.with(|row| {
+                row.as_ref()
+                    .map(|row| row.title.clone())
+                    .unwrap_or_default()
+            })
         });
         let drop_key = computed(move || {
             if !drag_enabled.get() {
@@ -1216,17 +1224,18 @@ pub fn sidebar() -> impl IntoElement {
                         )
                         .child(when(
                             move || {
-                                drag_enabled.get()
-                                    && data.with(|row| {
-                                        row.as_ref().is_some_and(|row| {
-                                            row.source.section != Section::Working
-                                                && client.get().is_some_and(|client| {
-                                                    client.can_drag_thread(&row.item.key)
-                                                })
-                                        })
-                                    })
+                                drag.can_drag_context()
+                                    || (drag_enabled.get()
+                                        && data.with(|row| {
+                                            row.as_ref().is_some_and(|row| {
+                                                row.source.section != Section::Working
+                                                    && client.get().is_some_and(|client| {
+                                                        client.can_drag_thread(&row.item.key)
+                                                    })
+                                            })
+                                        }))
                             },
-                            move || drag.grip(source_key),
+                            move || drag.grip(source_key, source_title),
                         ))
                         .into_element()
                 }),
