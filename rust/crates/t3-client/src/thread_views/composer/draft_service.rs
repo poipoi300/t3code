@@ -459,6 +459,12 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
         })
     }
 
+    pub(super) fn saved_stash_draft(&self, id: &str) -> Option<Value> {
+        self.baseline.borrow().state()["draftsByThreadKey"]
+            .get(id)
+            .cloned()
+    }
+
     /// Stage removal of the saved draft content in the same transaction as the stash.
     /// Hold the draft writer through the commit and in-memory edit so a local flush cannot
     /// put the old draft back. The storage condition covers writes from other windows.
@@ -467,6 +473,7 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
     pub(super) async fn prepare_stash_cleanup(
         &self,
         id: &str,
+        expected_draft: Option<&Value>,
     ) -> Result<
         (
             futures::lock::MutexGuard<'_, ()>,
@@ -489,7 +496,7 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
             .unwrap_or_else(empty)
             .migrate_web(&now)?;
         let saved = stored.state()["draftsByThreadKey"].get(id);
-        if saved != self.baseline.borrow().state()["draftsByThreadKey"].get(id) {
+        if saved != expected_draft {
             return Err(ClientError::Cancelled);
         }
 

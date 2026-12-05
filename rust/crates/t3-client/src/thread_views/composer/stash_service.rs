@@ -427,13 +427,16 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
                     .map_or(&[][..], Vec::as_slice),
             )
             .await;
+            // A reload between attempts can advance the draft baseline while keeping this edit.
+            let expected_draft = drafts.saved_stash_draft(&key);
             let mut retry = true;
             let mut revision = captured.revision;
             let (stash, outcome, draft_writer, cleanup, mut before_write) =
                 loop {
                     let stored = read(&this.platform).await?;
-                    let (draft_writer, mut transaction, cleanup) =
-                        drafts.prepare_stash_cleanup(&key).await?;
+                    let (draft_writer, mut transaction, cleanup) = drafts
+                        .prepare_stash_cleanup(&key, expected_draft.as_ref())
+                        .await?;
                     if !this.snapshot().can_stash || this.key()? != key {
                         return Err(ClientError::Cancelled);
                     }

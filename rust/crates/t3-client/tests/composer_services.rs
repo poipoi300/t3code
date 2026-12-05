@@ -3417,3 +3417,146 @@ fn a_failed_stash_flush_keeps_an_unsaved_mode_change_made_before_the_write() {
         StashDraftEdit::ModeBeforeWrite,
     );
 }
+
+#[test]
+fn a_stash_retry_preserves_a_newer_saved_draft_for_another_thread() {
+    use t3_client::thread_views::composer::target::ComposerTarget;
+    let mut h = Harness::new("env");
+    let first = stash_runtime(&h);
+    let target = window_thread("a");
+    let other_thread = window_thread("b");
+    let stash = first.prompt_stash(ComposerTarget::Thread(target.clone()));
+    h.settle();
+    seed_window_draft(&first, "a");
+    seed_window_draft(&first, "b");
+    let drafts = first.composer_drafts();
+    flush_window_drafts(&mut h, &drafts);
+    let second = stash_runtime(&h);
+    h.settle();
+    let second_drafts = second.composer_drafts();
+
+    let release_first = h.platform.fake.defer_transaction();
+    let operation = stash.stash_current();
+    let (finish, mut result) = futures::channel::oneshot::channel();
+    h.spawn(async move {
+        finish.send(operation.await).unwrap();
+    });
+    h.settle();
+    assert!(result.try_recv().unwrap().is_none());
+    second_drafts
+        .set_prompt(&other_thread, "Remote B while held".into(), 0)
+        .unwrap();
+    flush_window_drafts(&mut h, &second_drafts);
+    assert_eq!(
+        saved_window_draft(&h, "env:b").unwrap()["prompt"],
+        "Remote B while held"
+    );
+    let release_retry = h.platform.fake.defer_transaction();
+    release_first.send(()).unwrap();
+    h.settle();
+    assert!(
+        result.try_recv().unwrap().is_none(),
+        "retry transaction is held"
+    );
+    assert_eq!(
+        saved_window_draft(&h, "env:a").unwrap()["prompt"],
+        "Window a"
+    );
+    assert!(stash.snapshot().entries.is_empty());
+    release_retry.send(()).unwrap();
+    h.settle();
+    result
+        .try_recv()
+        .unwrap()
+        .expect("retry completed")
+        .unwrap();
+    let reloaded = stash_runtime(&h);
+    h.settle();
+    let reopened = reloaded.composer_drafts();
+    assert_eq!(stash.snapshot().entries.len(), 1);
+    assert_eq!(stash.snapshot().entries[0].prompt, "Window a");
+    assert_eq!(stash_image_keys(&h).len(), 1);
+    for service in [&drafts, &reopened] {
+        assert_eq!(&*service.view(&target).prompt, "");
+        assert_eq!(&*service.view(&other_thread).prompt, "Remote B while held");
+    }
+}
+
+#[test]
+fn a_stash_retry_cancels_after_a_reload_of_a_newer_same_thread_draft() {
+    use t3_client::thread_views::composer::{stash_service, target::ComposerTarget};
+
+    let mut h = Harness::new("env");
+    let held_read = Rc::new(std::cell::RefCell::new(None));
+    let local = t3_client::composition::ClientRuntime::new(
+        RefusingWrites {
+            inner: h.platform.clone(),
+            namespace: Default::default(),
+            held_read: held_read.clone(),
+            held_yield: Default::default(),
+        },
+        t3_client::ClientStore::default(),
+        t3_contracts::orchestration_v2::OrchestrationV2CreationSource::Web,
+        h.spawner(),
+    );
+    let thread = window_thread("a");
+    let stash = local.prompt_stash(ComposerTarget::Thread(thread.clone()));
+    let drafts = local.composer_drafts();
+    h.settle();
+    drafts
+        .set_prompt(&thread, "Previously saved".into(), 0)
+        .unwrap();
+    let flush = drafts.clone();
+    h.run(async move { flush.flush().await }).unwrap();
+    let other = stash_runtime(&h);
+    h.settle();
+    let other_drafts = other.composer_drafts();
+    drafts
+        .set_prompt(&thread, "My unsaved draft".into(), 0)
+        .unwrap();
+
+    let release = h.platform.fake.defer_transaction();
+    let operation = stash.stash_current();
+    let (finish, mut result) = futures::channel::oneshot::channel();
+    h.spawn(async move {
+        finish.send(operation.await).unwrap();
+    });
+    h.settle();
+    assert!(result.try_recv().unwrap().is_none());
+    other_drafts
+        .set_prompt(&thread, "New remote draft".into(), 0)
+        .unwrap();
+    flush_window_drafts(&mut h, &other_drafts);
+
+    let (release_retry, wait) = futures::channel::oneshot::channel();
+    held_read.replace(Some((stash_service::storage_key(), wait)));
+    release.send(()).unwrap();
+    h.settle();
+    assert!(
+        held_read.borrow().is_none(),
+        "retry is waiting for the stash read"
+    );
+    assert!(result.try_recv().unwrap().is_none());
+    let load = drafts.clone();
+    h.run(async move { load.load().await }).unwrap();
+    assert_eq!(&*drafts.view(&thread).prompt, "My unsaved draft");
+    assert_eq!(
+        saved_window_draft(&h, "env:a").unwrap()["prompt"],
+        "New remote draft"
+    );
+
+    release_retry.send(()).unwrap();
+    h.settle();
+    let outcome = result.try_recv().unwrap().expect("operation completed");
+    assert!(
+        matches!(outcome, Err(t3_client::ClientError::Cancelled)),
+        "{outcome:?}"
+    );
+    assert!(stash.snapshot().entries.is_empty());
+    assert!(stash_image_keys(&h).is_empty());
+    assert_eq!(&*drafts.view(&thread).prompt, "My unsaved draft");
+    assert_eq!(
+        saved_window_draft(&h, "env:a").unwrap()["prompt"],
+        "New remote draft"
+    );
+}
