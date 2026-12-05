@@ -729,6 +729,7 @@ fn backdrop_surface(state: DialogState, variant: Variant) -> nsh_core::element::
             "dialog-backdrop"
         })
         .accessible(false)
+        .focusable(false)
         .window_drag(false)
         .on_press(move || {
             if !state.alert {

@@ -323,11 +323,8 @@ fn a_second_press_before_the_wizard_moves_on_does_not_import_twice() {
     let mut app = start(Case::Imports);
     open_wizard(&mut app);
     app.wait_for("12 cookies").expect("cookie count");
-    // The configure step's sixth stop is Import (the screen does not report the focus; the
-    // finished import below proves the Returns pressed it).
-    for _ in 0..6 {
-        app.press_key("tab").expect("move the focus");
-    }
+    app.press_key("shift+tab")
+        .expect("focus Import, the last control in the wizard");
     app.press_keys(&["Return", "Return"])
         .expect("press Import twice, typed ahead");
     app.wait_for("Imported 3 cookies").expect("done step");

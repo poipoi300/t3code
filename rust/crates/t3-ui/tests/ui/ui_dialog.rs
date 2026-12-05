@@ -624,6 +624,27 @@ fn escape_and_backdrop_dismiss_a_dialog_and_it_can_reopen() {
 }
 
 #[test]
+fn tab_wraps_inside_the_dialog_and_the_backdrop_only_dismisses_on_pointer_press() {
+    let mut app = start::<Flow>(DESKTOP);
+    app.press("role:button[Open retry]").expect("open");
+    app.wait_for("Import failed").expect("popup");
+    app.press_key("tab").expect("move from Cancel to Close");
+    app.press_key("tab")
+        .expect("wrap from Close to Enable retry");
+    app.press_key("enter").expect("activate Enable retry");
+    assert!(
+        app.screen().shows("dialog open"),
+        "Enter after wrapping keeps the dialog open"
+    );
+    assert_eq!(app.screen().enabled("role:button[Try again]"), Ok(true));
+
+    app.press_at("id:dialog-backdrop", point(px(2.0), px(2.0)))
+        .expect("outside press");
+    gone(&mut app, "role:dialog");
+    app.wait_for("dialog closed").expect("backdrop closes");
+}
+
+#[test]
 fn alerts_reject_backdrop_dismissal_but_allow_escape_and_explicit_cancel() {
     let mut app = start::<AlertFlow>(DESKTOP);
     app.press("role:button[Open confirmation]").expect("open");
