@@ -536,6 +536,16 @@ impl PageFrame {
     }
 }
 
+/// TS HtmlRenderFrame: the timeline row is pinned while the page's image is shown over it, and
+/// released when the viewer closes or goes.
+fn pin_while_shown(images: Signal<Option<HtmlRenderImageRequest>>) {
+    if let Some(pin) = use_context::<super::mcp::FullscreenPin>() {
+        let id = super::mcp::next_frame_id();
+        effect(move || pin.set(id, images.with(Option::is_some)));
+        cleanup(move || pin.set(id, false));
+    }
+}
+
 pub(crate) fn html_document_with(
     src: &str,
     page: HtmlRenderReference,
@@ -556,12 +566,8 @@ pub(crate) fn html_document_with(
         images,
         shortcuts: controls.shortcuts.clone(),
     };
-    // TS HtmlRenderFrame: the timeline row is pinned while the page's image is shown over it,
-    // and released when the viewer closes or goes.
-    if let (Some(images), Some(pin)) = (images, use_context::<super::mcp::FullscreenPin>()) {
-        let id = super::mcp::next_frame_id();
-        effect(move || pin.set(id, images.with(Option::is_some)));
-        cleanup(move || pin.set(id, false));
+    if let Some(images) = images {
+        pin_while_shown(images);
     }
     let content = frame.content;
     let zoom = controls.zoom;
@@ -1030,6 +1036,56 @@ mod tests {
         .expect("fit");
         app.press_key("right").expect("step");
         app.wait_for("Small (2/2)").expect("next image");
+    }
+
+    #[component]
+    fn PinnedImage() -> impl IntoElement {
+        let pin = super::super::mcp::FullscreenPin::provide();
+        let images = signal(None::<HtmlRenderImageRequest>);
+        let mounted = signal(true);
+        let control = |label: &'static str, action: Box<dyn Fn()>| {
+            nsh_base::button()
+                .accessibility_label(Some(SharedString::from(label)))
+                .on_press(move || action())
+                .child(text(label))
+        };
+        view()
+            .child(control(
+                "Show",
+                Box::new(move || {
+                    images.set(Some(HtmlRenderImageRequest {
+                        images: vec![
+                            t3_client::thread_views::html_render_controls::HtmlRenderImage {
+                                src: PNG.into(),
+                                name: "Chart".into(),
+                            },
+                        ],
+                        index: 0,
+                    }));
+                }),
+            ))
+            .child(control("Hide", Box::new(move || images.set(None))))
+            .child(control("Remove page", Box::new(move || mounted.set(false))))
+            .child(when(mounted, move || {
+                pin_while_shown(images);
+                view()
+            }))
+            .child(text(move || format!("pinned {}", pin.held())))
+    }
+
+    #[test]
+    fn a_page_image_pins_the_timeline_only_while_it_is_shown() {
+        let mut app = start::<PinnedImage>();
+        app.wait_for("pinned false").expect("unpinned");
+        app.press("role:button[Show]").expect("show");
+        app.wait_for("pinned true").expect("pinned by the image");
+        app.press("role:button[Hide]").expect("hide");
+        app.wait_for("pinned false").expect("released on close");
+        app.press("role:button[Show]").expect("show again");
+        app.wait_for("pinned true").expect("pinned again");
+        app.press("role:button[Remove page]").expect("remove");
+        app.wait_for("pinned false")
+            .expect("released with the page");
     }
 
     #[test]
