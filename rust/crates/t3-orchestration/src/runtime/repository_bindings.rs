@@ -25,7 +25,7 @@ use std::{
 /// F4), and the version changes with it. Version 2 adds `aliases` (lane 46).
 const VERSION: u64 = 2;
 /// Version 1 kept a copy of the record under every spelling a folder was saved with. It is read
-/// as records without aliases, which answers every lookup as version 1 did. Those copies cannot be
+/// as records without aliases, preserving exact-spelling lookup on upgrade. Those copies cannot be
 /// turned into aliases: a copy does not say where its spelling pointed when it was saved, and
 /// treating a retargeted link as an alias would accept its new target. So a link spelling whose
 /// version 1 copy went stale keeps it until the folder is trusted again under that spelling.
@@ -36,9 +36,10 @@ const FIRST_VERSION: u64 = 1;
 /// on the same state directory, and every write re-reads it under an exclusive lock and replaces
 /// it atomically (re-review 4 L2).
 ///
-/// A folder's record is saved under its canonical path. An absolute, structurally canonical
-/// spelling through a link is saved as an alias naming the path it resolved to then, so a later
-/// save for that folder reaches it. A lookup checks the given spelling before the canonical path.
+/// A folder's record is saved under its canonical path. Equivalent spellings through a link
+/// share a lexically normalized alias pointing to the path it resolved to when saved. A lookup
+/// checks the given spelling and the canonical folder before inferring a match from the
+/// normalized spelling.
 /// An alias takes precedence over a record at the same key, so replacing a link with a folder
 /// preserves its history even through a fresh spelling until the folder is saved again. Aliases
 /// point directly to records, keeping them tied to the original folder's history.
@@ -59,9 +60,9 @@ fn failure(detail: impl Into<String>) -> Error {
     }
 }
 
-/// A scope's spelling as given and its canonical path.
 struct Keys {
     given: String,
+    normalized: Option<String>,
     canonical: String,
 }
 
@@ -71,8 +72,17 @@ fn keys(scope: &Path) -> Result<Keys> {
             .map(str::to_owned)
             .ok_or_else(|| failure("Folder paths must be valid Unicode."))
     };
+    let given = text(scope)?;
+    // A parent component can cross a symlink. Keep that spelling exact.
+    let normalized = if scope.components().any(|part| part == Component::ParentDir) {
+        None
+    } else {
+        let absolute = std::path::absolute(scope)?;
+        Some(text(&absolute.components().collect::<PathBuf>())?)
+    };
     Ok(Keys {
-        given: text(scope)?,
+        given,
+        normalized,
         canonical: text(&canonicalize_missing(scope)?)?,
     })
 }
@@ -88,8 +98,7 @@ struct BindingFile {
     version: u64,
     bindings: BTreeMap<String, Value>,
     aliases: BTreeMap<String, String>,
-    // Keep noncanonical spellings verbatim, including V1 copies. Collapsing them onto another
-    // spelling could replace a different historical record.
+    // V1 copies and exact spellings containing a parent component.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     legacy_bindings: BTreeMap<String, Value>,
 }
@@ -117,18 +126,36 @@ impl BindingFile {
     fn get(&self, keys: &Keys) -> Option<Value> {
         self.at_spelling(&keys.given)
             .or_else(|| self.at_spelling(&keys.canonical))
+            .or_else(|| {
+                keys.normalized
+                    .as_deref()
+                    .filter(|spelling| *spelling != keys.given)
+                    .and_then(|spelling| self.at_spelling(spelling))
+            })
             .cloned()
     }
 
     fn put(&mut self, keys: Keys, binding: Value) {
-        self.aliases.remove(&keys.canonical);
-        if keys.given != keys.canonical {
-            if structurally_canonical(&keys.given) {
-                // Other aliases can still point to the record at this spelling.
-                self.aliases.insert(keys.given, keys.canonical.clone());
-            } else {
-                self.legacy_bindings.insert(keys.given, binding.clone());
+        let canonical = Path::new(&keys.canonical);
+        let normalized = keys.normalized.as_deref().map(Path::new);
+        let equivalent = |spelling: &str| {
+            let path = Path::new(spelling);
+            path == canonical || normalized == Some(path)
+        };
+        // Older files can contain raw aliases and exact copies. Explicit trust supersedes
+        // equivalent spellings, including stale aliases at the resolved folder's own path.
+        self.aliases
+            .retain(|spelling, _| spelling != &keys.given && !equivalent(spelling));
+        self.legacy_bindings
+            .retain(|spelling, _| !equivalent(spelling));
+        if let Some(normalized) = keys.normalized {
+            // An exact relative V1 key has no absolute equivalent in the maps above.
+            self.legacy_bindings.remove(&keys.given);
+            if normalized != keys.canonical {
+                self.aliases.insert(normalized, keys.canonical.clone());
             }
+        } else {
+            self.legacy_bindings.insert(keys.given, binding.clone());
         }
         self.bindings.insert(keys.canonical, binding);
     }
@@ -253,11 +280,20 @@ fn read(path: &Path) -> Result<BindingFile> {
     if let Some(key) = entries
         .bindings
         .keys()
-        .chain(entries.aliases.keys())
         .find(|key| !structurally_canonical(key))
     {
         return Err(failure(format!(
-            "The repository bindings file contains a noncanonical binding or alias key {key:?}."
+            "The repository bindings file contains a noncanonical binding key {key:?}."
+        )));
+    }
+    // Earlier V2 writers used raw alias keys. Keep their exact spelling on read.
+    if let Some(key) = entries
+        .aliases
+        .keys()
+        .find(|key| !Path::new(key).is_absolute())
+    {
+        return Err(failure(format!(
+            "The repository bindings file contains an alias key that is not absolute: {key:?}."
         )));
     }
     if let Some(key) = entries
@@ -605,17 +641,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn noncanonical_alias_key_refuses_reads_and_writes() -> Result<()> {
+    async fn relative_or_empty_alias_key_refuses_reads_and_writes() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
-        let separator = std::path::MAIN_SEPARATOR;
         let root_text = root.to_str().unwrap();
-        for alias in [
-            "relative".to_owned(),
-            format!("{root_text}{separator}."),
-            format!("{root_text}{separator}..{separator}folder"),
-            format!("{root_text}{separator}{separator}folder"),
-        ] {
+        for alias in ["relative", ""] {
             let bytes = json!({
                 "version": 2, "bindings": { root_text: {"repository": null} },
                 "aliases": { alias: root_text },
@@ -628,28 +658,178 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_noncanonical_spelling_keeps_its_own_record() -> Result<()> {
+    async fn equivalent_spellings_share_the_latest_trust() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let folder = root.join("folder");
+        std::fs::create_dir(&folder)?;
+        let path = root.join("bindings.json");
+        let store = FileRepositoryBindings::new(path.clone());
+        store.put(&folder.join("."), json!("first")).await?;
+        store.put(&folder, json!("trusted")).await?;
+        for spelling in [folder.clone(), folder.join("."), folder.join("")] {
+            assert_eq!(store.get(&spelling).await?, Some(json!("trusted")));
+        }
+        let file: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        assert_eq!(
+            file["bindings"],
+            json!({folder.to_str().unwrap(): "trusted"})
+        );
+        assert_eq!(file["aliases"], json!({}));
+        assert!(file.get("legacy_bindings").is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dotted_save_through_a_link_protects_the_replaced_folder() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
         let original = root.join("original");
-        let replacement = root.join("replacement");
-        let link = root.join("link");
+        let replaced = root.join("replaced");
+        let fresh = root.join("fresh");
         std::fs::create_dir(&original)?;
-        std::fs::create_dir(&replacement)?;
-        std::os::unix::fs::symlink(&original, &link)?;
-        let spelling = link.join(".");
+        std::os::unix::fs::symlink(&original, &replaced)?;
         let path = root.join("bindings.json");
         let store = FileRepositoryBindings::new(path.clone());
-        store.put(&link, json!("original")).await?;
-        std::fs::remove_file(&link)?;
-        std::os::unix::fs::symlink(&replacement, &link)?;
-        store.put(&spelling, json!("replacement")).await?;
-
+        store.put(&replaced.join("."), json!("original")).await?;
         let file: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-        assert_eq!(file["aliases"], json!({link.to_str().unwrap(): original}));
-        assert_eq!(store.get(&link).await?, Some(json!("original")));
-        assert_eq!(store.get(&spelling).await?, Some(json!("replacement")));
-        assert_eq!(store.get(&replacement).await?, Some(json!("replacement")));
+        assert_eq!(
+            file["aliases"],
+            json!({replaced.to_str().unwrap(): original})
+        );
+        assert!(file.get("legacy_bindings").is_none());
+
+        std::fs::remove_file(&replaced)?;
+        std::fs::create_dir(&replaced)?;
+        std::os::unix::fs::symlink(&replaced, &fresh)?;
+        for spelling in [replaced.clone(), replaced.join("."), fresh.clone()] {
+            assert_eq!(store.get(&spelling).await?, Some(json!("original")));
+        }
+
+        store.put(&fresh.join("."), json!("trusted")).await?;
+        for spelling in [
+            replaced.clone(),
+            replaced.join("."),
+            fresh.clone(),
+            fresh.join("."),
+        ] {
+            assert_eq!(store.get(&spelling).await?, Some(json!("trusted")));
+        }
+        assert_eq!(store.get(&original).await?, Some(json!("original")));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unseen_spelling_prefers_the_resolved_folders_saved_record() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let parent = root.join("parent");
+        let child = parent.join("child");
+        let unseen = root.join("unseen");
+        let link = root.join("link");
+        std::fs::create_dir_all(&child)?;
+        std::fs::create_dir(&unseen)?;
+        std::os::unix::fs::symlink(&parent, &link)?;
+        let store = FileRepositoryBindings::new(root.join("bindings.json"));
+        store.put(&child, json!("child history")).await?;
+        store.put(&link, json!("parent history")).await?;
+
+        std::fs::remove_file(&link)?;
+        std::os::unix::fs::symlink(&child, &link)?;
+        let dotted = link.join(".");
+        assert_eq!(store.get(&dotted).await?, Some(json!("child history")));
+        assert_eq!(store.get(&link).await?, Some(json!("parent history")));
+
+        std::fs::remove_file(&link)?;
+        std::os::unix::fs::symlink(&unseen, &link)?;
+        assert_eq!(store.get(&dotted).await?, Some(json!("parent history")));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dotted_trust_clears_the_resolved_folders_former_alias() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let original = root.join("original");
+        let replaced = root.join("replaced");
+        let fresh = root.join("fresh");
+        std::fs::create_dir(&original)?;
+        std::os::unix::fs::symlink(&original, &replaced)?;
+        let store = FileRepositoryBindings::new(root.join("bindings.json"));
+        store.put(&replaced, json!("original")).await?;
+        std::fs::remove_file(&replaced)?;
+        std::fs::create_dir(&replaced)?;
+        std::os::unix::fs::symlink(&replaced, &fresh)?;
+
+        store.put(&fresh.join("."), json!("trusted")).await?;
+        assert_eq!(store.get(&replaced).await?, Some(json!("trusted")));
+        assert_eq!(store.get(&fresh).await?, Some(json!("trusted")));
+        assert_eq!(store.get(&original).await?, Some(json!("original")));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_parent_spelling_refreshes_only_its_exact_history() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let other = root.join("other");
+        std::fs::create_dir_all(other.join("child"))?;
+        std::os::unix::fs::symlink(other.join("child"), root.join("link"))?;
+        let spelling = root.join("link/..");
+        let store = FileRepositoryBindings::new(root.join("bindings.json"));
+        store.put(&root, json!("root")).await?;
+        store.put(&spelling, json!("first")).await?;
+        store.put(&spelling, json!("trusted")).await?;
+        store.put(&other, json!("newer for the plain path")).await?;
+        assert_eq!(store.get(&spelling).await?, Some(json!("trusted")));
+        assert_eq!(store.get(&root).await?, Some(json!("root")));
+        assert_eq!(
+            store.get(&other).await?,
+            Some(json!("newer for the plain path"))
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn explicit_trust_supersedes_an_equivalent_v1_copy() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path().canonicalize()?.join("folder");
+        std::fs::create_dir(&folder)?;
+        let dotted = folder.join(".");
+        let path = temp.path().join("bindings.json");
+        let bytes = serde_json::to_vec(&json!({"version": 1, "bindings": {
+            dotted.to_str().unwrap(): "copied", folder.to_str().unwrap(): "canonical",
+        }}))?;
+        std::fs::write(&path, bytes)?;
+        let store = FileRepositoryBindings::new(path);
+        assert_eq!(store.get(&dotted).await?, Some(json!("copied")));
+        store.put(&folder, json!("trusted")).await?;
+        assert_eq!(store.get(&dotted).await?, Some(json!("trusted")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explicitly_trusting_a_relative_v1_spelling_refreshes_it() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let folder = std::env::current_dir()?.canonicalize()?;
+        let path = temp.path().join("bindings.json");
+        let bytes = serde_json::to_vec(&json!({"version": 1, "bindings": {
+            ".": "legacy spelling", folder.to_str().unwrap(): "canonical",
+        }}))?;
+        std::fs::write(&path, bytes)?;
+        let store = FileRepositoryBindings::new(path.clone());
+        let spelling = Path::new(".");
+        assert_eq!(store.get(spelling).await?, Some(json!("legacy spelling")));
+        store.put(spelling, json!("trusted")).await?;
+        assert_eq!(store.get(spelling).await?, Some(json!("trusted")));
+        assert_eq!(store.get(&folder).await?, Some(json!("trusted")));
+        let file: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        assert!(file.get("legacy_bindings").is_none());
         Ok(())
     }
 

@@ -1,0 +1,10 @@
+{
+  "version": 2,
+  "bindings": {
+    "/fixture-root/a": "saved",
+    "/fixture-root/unrelated": "unrelated"
+  },
+  "aliases": {
+    "/fixture-root/a/": "/fixture-root/a"
+  }
+}
