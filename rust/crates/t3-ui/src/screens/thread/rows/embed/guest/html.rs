@@ -1118,6 +1118,23 @@ mod tests {
             .expect("the close button kept focus");
     }
 
+    #[test]
+    fn stepping_the_gallery_keeps_focus_on_the_button_the_viewport_blurred_to() {
+        let mut app = start_gallery();
+        app.wait_for("Open gallery").expect("the page");
+        app.press("role:button[Open gallery]").expect("open");
+        app.wait_for("Wide (1/3)").expect("the first slide");
+        app.press("id:zoomable-viewport").expect("focus and zoom");
+        app.press_key("0").expect("fit");
+        app.press_key("shift+tab").expect("focus Previous media");
+        app.press_key("right").expect("step from Previous media");
+        app.wait_for("Small (2/3)").expect("the second slide");
+        app.press_key("enter")
+            .expect("activate the still-focused Previous media button");
+        app.wait_for("Wide (1/3)")
+            .expect("Previous media kept focus across the slide change");
+    }
+
     #[component]
     fn PinnedImage() -> impl IntoElement {
         let pin = super::super::mcp::FullscreenPin::provide();
