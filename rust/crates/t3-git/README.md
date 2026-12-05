@@ -134,13 +134,14 @@ names the changed path. Descendant submodules and nested worktrees remain leaves
 of their containing scope and may have their own bindings.
 
 The identity also records the volume and file id (Windows: volume serial number and
-file index read from a handle on the entry itself; POSIX: device and inode) of the
+file index read from a handle on the entry itself, POSIX: device and inode) of the
 top-level `.git` entry, the Git directory and the common directory, and every marker
-carries its entry's id. So a `.git` replaced at the same path (moved aside and
-re-created, or overwritten by an extracted archive) refuses as a changed repository,
-in-process and after a restart. Ordinary Git use keeps these ids: `gc`, `repack`,
-fetches, commits and config writes change files inside `.git`, not the directories
-themselves, and Git rewrites a worktree's `.git`/`gitdir` pointer files in place
+carries its entry's id. Where available, the identity includes the entry's birth
+time at native precision. That distinguishes a replacement whose inode was reused,
+both in-process and after a restart. On filesystems without a birth time, a
+replacement can still match if its file id is reused. Ordinary Git operations
+such as `gc`, `repack`, fetches, commits and config writes keep the directories
+in place. Git also rewrites a worktree's `.git`/`gitdir` pointer files in place
 (`git worktree repair`; reasoned from Git's `write_file`, not tested here).
 What also changes them, and so refuses until the repository is trusted again: a
 `.git` deleted and re-created, a restore from backup or re-clone into the folder,
@@ -149,7 +150,7 @@ configuration, hooks or attributes are not detected; an agent that can write the
 real `.git` can still choose its filters (the conceded residual). On ReFS the
 64-bit file index may not be unique.
 
-Saved bindings are versioned (`REPOSITORY_BINDING_VERSION`, now 2). A record of any
+Saved bindings are versioned (`REPOSITORY_BINDING_VERSION`, now 3). A record of any
 other version, including one saved before file ids existed, decodes but is refused
 by `with_repository_binding` with `RepositoryChanged` asking to trust the
 repository again; it is never rebound silently. `rebind_repository` is the only way

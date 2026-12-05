@@ -4,11 +4,11 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
+    time::SystemTime,
 };
 
-/// The saved shape of [`RepositoryBinding`]. Version 2 added the file ids; a record of any other
-/// version is refused (re-review 4 F4), never rebound.
-pub const REPOSITORY_BINDING_VERSION: u32 = 2;
+/// The saved shape of [`RepositoryBinding`]. Version 3 adds birth times to the file ids.
+pub const REPOSITORY_BINDING_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RepositoryBinding {
@@ -32,12 +32,14 @@ pub struct RepositoryIds {
 }
 
 /// A file's volume and file id (Windows: volume serial number and file index, from a handle
-/// opened on the entry itself; POSIX: device and inode). A replacement at the same path changes
-/// it; an in-place edit keeps it.
+/// opened on the entry itself; POSIX: device and inode), with its birth time when available.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileId {
     pub device: u64,
     pub inode: u64,
+    // Unix seconds and nanoseconds distinguish recycled inodes without tracking edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    birth_time: Option<(i64, u32)>,
 }
 
 impl FileId {
@@ -52,6 +54,11 @@ impl FileId {
     }
 }
 
+fn birth_time(time: SystemTime) -> (i64, u32) {
+    let time = filetime::FileTime::from_system_time(time);
+    (time.unix_seconds(), time.nanoseconds())
+}
+
 fn file_id(path: &Path) -> std::io::Result<FileId> {
     #[cfg(unix)]
     {
@@ -60,6 +67,7 @@ fn file_id(path: &Path) -> std::io::Result<FileId> {
         Ok(FileId {
             device: metadata.dev(),
             inode: metadata.ino(),
+            birth_time: metadata.created().ok().map(birth_time),
         })
     }
     #[cfg(windows)]
@@ -80,6 +88,10 @@ fn file_id(path: &Path) -> std::io::Result<FileId> {
         Ok(FileId {
             device: metadata.dev(),
             inode: metadata.ino(),
+            birth_time: metadata
+                .created()
+                .ok()
+                .map(|time| birth_time(time.into_std())),
         })
     }
 }

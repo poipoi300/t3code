@@ -456,6 +456,31 @@ fn refused_as_changed<T>(result: &Result<T, t3_git::GitError>) -> bool {
 }
 
 #[tokio::test]
+async fn a_saved_binding_refuses_a_reused_file_id() -> TestResult {
+    let repo = Repository::new().await?;
+    let identity = repo.git.bind_repository().await?.expect("repository");
+    let mut saved = serde_json::to_value(&identity)?;
+    let birth = identity
+        .git_dir
+        .metadata()?
+        .created()
+        .ok()
+        .map(filetime::FileTime::from_system_time);
+    // Simulate a replacement with the same paths and file IDs, within the same second.
+    let (seconds, nanos) = birth.map_or((0, 0), |time| (time.unix_seconds(), time.nanoseconds()));
+    for entry in ["git_entry", "git_dir", "common_dir"] {
+        saved["ids"][entry]["birth_time"] = serde_json::json!([seconds, nanos ^ 1]);
+    }
+    let result = repo
+        .git
+        .clone()
+        .with_repository_binding(serde_json::from_value(saved)?)
+        .await;
+    assert!(refused_as_changed(&result), "{:?}", result.map(|_| ()));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_git_directory_replaced_at_the_same_path_is_refused_in_process() -> TestResult {
     let repo = Repository::new().await?;
     repo.write("f", "real\n")?;
@@ -532,8 +557,7 @@ async fn fresh_process_capture_with_a_saved_binding() -> TestResult {
     Ok(())
 }
 
-/// A binding saved before identities carried file ids cannot prove the repository is the same
-/// one: it is refused with the typed error, never silently rebound.
+/// Old bindings cannot prove the repository is the same one and require explicit trust.
 #[tokio::test]
 async fn a_binding_saved_in_the_earlier_format_is_refused_not_rebound() -> TestResult {
     let repo = Repository::new().await?;
@@ -545,15 +569,25 @@ async fn a_binding_saved_in_the_earlier_format_is_refused_not_rebound() -> TestR
         "git_dir": identity.git_dir,
         "common_dir": identity.common_dir,
     });
-    let result = repo
-        .git
-        .clone()
-        .with_repository_binding(serde_json::from_value(earlier)?)
-        .await;
-    let Err(t3_git::GitError::RepositoryChanged { detail, .. }) = result else {
-        panic!("expected a refusal, got {:?}", result.map(|_| ()));
-    };
-    assert!(detail.contains("earlier version"), "{detail}");
+    let mut version_two = serde_json::to_value(&identity)?;
+    version_two["version"] = serde_json::json!(2);
+    for entry in ["git_entry", "git_dir", "common_dir"] {
+        version_two["ids"][entry]
+            .as_object_mut()
+            .expect("file identity")
+            .remove("birth_time");
+    }
+    for saved in [earlier, version_two] {
+        let result = repo
+            .git
+            .clone()
+            .with_repository_binding(serde_json::from_value(saved)?)
+            .await;
+        let Err(t3_git::GitError::RepositoryChanged { detail, .. }) = result else {
+            panic!("expected a refusal, got {:?}", result.map(|_| ()));
+        };
+        assert!(detail.contains("earlier version"), "{detail}");
+    }
     Ok(())
 }
 
