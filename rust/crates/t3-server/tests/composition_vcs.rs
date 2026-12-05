@@ -997,7 +997,7 @@ async fn initialising_through_the_server_trusts_the_new_repository() {
     let refreshed = ok(s.call("vcs.refreshStatus", json!({"cwd": key})).await);
     assert_eq!(refreshed["isRepo"], true, "{refreshed}");
     let record = saved_record(s.home(), &folder);
-    assert_eq!(record["repository"]["version"], 2, "{record}");
+    assert_eq!(record["repository"]["version"], 3, "{record}");
     s.socket.close(None).await.unwrap();
     s.runtime.take().unwrap().shutdown().await.unwrap();
 }
@@ -1018,7 +1018,7 @@ async fn a_worktree_created_through_the_server_is_recorded_as_trusted() {
         .await);
     let worktree = PathBuf::from(created["worktree"]["path"].as_str().unwrap());
     let record = saved_record(s.home(), &worktree);
-    assert_eq!(record["repository"]["version"], 2, "{record}");
+    assert_eq!(record["repository"]["version"], 3, "{record}");
     let refreshed = ok(s
         .call(
             "vcs.refreshStatus",

@@ -199,7 +199,7 @@ fn assert_trusted_clone(base: &Path, destination: &Path) {
     )
     .unwrap();
     let binding = &records["bindings"][destination.to_string_lossy().as_ref()]["repository"];
-    assert_eq!(binding["version"], 2, "{binding}");
+    assert_eq!(binding["version"], 3, "{binding}");
     assert_eq!(
         Path::new(binding["git_dir"].as_str().unwrap()),
         destination.join(".git").canonicalize().unwrap()
