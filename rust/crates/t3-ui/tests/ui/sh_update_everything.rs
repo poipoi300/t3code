@@ -437,6 +437,8 @@ enum RunScenario {
     OneFails,
     Cancel,
     Unreachable,
+    /// Two update controls (the sidebar's and a second mount) share one run.
+    TwoControls,
 }
 
 #[derive(Clone, PartialEq, Props)]
@@ -478,6 +480,7 @@ fn RunFixture(props: RunProps) -> impl IntoElement {
         RunScenario::OneFails,
         RunScenario::Cancel,
         RunScenario::Unreachable,
+        RunScenario::TwoControls,
     ][props.scenario];
     let spawn_client = spawner();
     let alpha = FakeEnvironment::new("alpha", spawn_client.clone());
@@ -570,6 +573,13 @@ fn RunFixture(props: RunProps) -> impl IntoElement {
         }
     });
     let wire = (alpha.clone(), beta.clone(), gamma.clone());
+    let counted = alpha.clone();
+    on_key("ctrl+shift+k", move |_| {
+        seen.set(format!(
+            "provider updates {}",
+            counted.calls(PROVIDER_UPDATE).len()
+        ))
+    });
     on_key("ctrl+shift+z", move |_| {
         let (alpha, beta, gamma) = &wire;
         for server in [alpha, beta, gamma] {
@@ -702,6 +712,8 @@ fn RunFixture(props: RunProps) -> impl IntoElement {
             }
         }
     });
+    let second = (scenario == RunScenario::TwoControls)
+        .then(|| t3_ui::screens::update_everything::sidebar_update_control(&client, Some("1.1.0")));
     toast_provider(
         view()
             .flex_1()
@@ -709,6 +721,7 @@ fn RunFixture(props: RunProps) -> impl IntoElement {
                 &client,
                 Some("1.1.0"),
             ))
+            .child(second)
             .child(text(move || seen.get()))
             .child(text(move || stages.get())),
         Position::TopRight,
@@ -779,6 +792,41 @@ fn update_everything_updates_providers_then_every_server() {
     app.press_key("ctrl+shift+i").expect("inspect");
     app.wait_for("alpha 1 beta 1 desktop ")
         .expect("each server once");
+}
+
+/// Two confirmation dialogs open at once (two mounts of the control) start one run between them.
+#[test]
+fn two_confirmations_start_one_run() {
+    let mut app = run_app(RunScenario::TwoControls);
+    app.wait_for("label:Update 2 servers and 1 provider >> nth=1")
+        .expect("both controls offer everything");
+    app.press("id:sidebar-update-button >> nth=0")
+        .expect("first review");
+    app.wait_for("role:alertdialog")
+        .expect("first confirmation");
+    app.press("id:sidebar-update-button >> nth=1")
+        .expect("second review");
+    assert_eq!(app.screen().count("role:alertdialog"), Ok(2));
+    app.press("role:alertdialog >> role:button[Update] >> nth=0")
+        .expect("first confirm");
+    app.settle();
+    app.press("role:alertdialog >> role:button[Update]")
+        .expect("second confirm");
+    app.settle();
+    for _ in 0..50 {
+        app.press_key("ctrl+shift+n").expect("inspect order");
+        if app.screen().shows("Providers first") {
+            break;
+        }
+        app.wait(std::time::Duration::from_millis(100))
+            .expect("provider update sent");
+    }
+    app.wait_for("Providers first").expect("one run started");
+    app.settle();
+    app.press_key("ctrl+shift+k")
+        .expect("count provider updates");
+    app.wait_for("provider updates 1")
+        .expect("the second confirmation started nothing");
 }
 
 #[test]
