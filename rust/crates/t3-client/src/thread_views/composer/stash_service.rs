@@ -429,7 +429,7 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
             .await;
             let mut retry = true;
             let mut revision = captured.revision;
-            let (stash, outcome, draft_writer, cleanup) =
+            let (stash, outcome, draft_writer, cleanup, mut before_write) =
                 loop {
                     let stored = read(&this.platform).await?;
                     let (draft_writer, mut transaction, cleanup) =
@@ -441,6 +441,7 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
                     if drafts.view_key(&key).revision != revision {
                         return Err(ClientError::Cancelled);
                     }
+                    let before_write = drafts.document().borrow().clone();
                     let mut stash = Stash {
                         entries: stored.entries.clone(),
                     };
@@ -472,13 +473,14 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
                             retry = false;
                         }
                         Some(error) => return Err(error),
-                        None => break (stash, outcome, draft_writer, cleanup),
+                        None => break (stash, outcome, draft_writer, cleanup, before_write),
                     }
                 };
             this.state.publish(stash.entries);
             this.state.revision.set(this.state.revision.get() + 1);
+            clear_stashed_content(&mut before_write, &key, &raw);
             let cleared = drafts
-                .stash_cleanup_committed(&key, cleanup)
+                .stash_cleanup_committed(&key, cleanup, &before_write)
                 .and_then(|()| {
                     drafts.update(|document| {
                         clear_stashed_content(document, &key, &raw);

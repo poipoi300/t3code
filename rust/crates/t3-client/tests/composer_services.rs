@@ -3030,3 +3030,390 @@ fn a_draft_another_window_saves_after_a_stash_reaches_this_window() {
     h.run(async move { load.load().await }).unwrap();
     assert_eq!(&*drafts.view(&thread).prompt, "From b");
 }
+
+type WindowDrafts = ComposerDraftService<fake_server::TestPlatform>;
+
+fn saved_window_draft(h: &Harness, id: &str) -> Option<serde_json::Value> {
+    let bytes = futures::executor::block_on(
+        h.platform
+            .get(StorageArea::Ordinary, storage_key(DraftFormat::Web)),
+    )
+    .unwrap()?;
+    SavedDraftDocument::decode_web(&bytes).unwrap().state()["draftsByThreadKey"]
+        .get(id)
+        .cloned()
+}
+
+fn flush_window_drafts(h: &mut Harness, drafts: &Rc<WindowDrafts>) {
+    let drafts = drafts.clone();
+    h.run(async move { drafts.flush().await }).unwrap();
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SavedStashDraft {
+    ModeOnly,
+    ReopenedTextWithMode,
+    TextOnly,
+    NeverSaved,
+    FullDraft,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum StashDraftEdit {
+    None,
+    TextDuringWrite,
+    FullDraftDuringWrite,
+    ModeBeforeWrite,
+}
+
+fn set_stash_draft_content(drafts: &WindowDrafts, id: &str) -> String {
+    use t3_client::thread_views::composer::web_content;
+
+    drafts
+        .update(|document| {
+            let image = draft_image(id, &format!("{id}.gif"), STASH_GIF.into());
+            web_content::add_images(document, "env:a", &[image], false);
+            let file = json!({
+                "id":id,"type":"file","name":format!("{id}.txt"),"sizeBytes":1,
+                "mimeType":"text/plain","file":"memory","uploadedAttachmentId":format!("asset-{id}"),
+                "uploadEnvironmentId":"env"
+            });
+            web_content::add_files(document, "env:a", &[file], false, false);
+            let draft = &mut document["draftsByThreadKey"]["env:a"];
+            draft["threadContexts"] = json!([
+                {"version":1,"kind":"thread","contextId":format!("thread_{id}"),
+                 "label":id,"title":id,"threadId":id,"environmentId":"env"}
+            ]);
+            draft["replyTo"] = json!({
+                "version":1,"kind":"response","contextId":format!("response_{id}"),
+                "label":id,"itemId":id,"citation":{"version":1,"environmentId":"env",
+                    "threadId":"a","messageId":id,"text":"quote","start":0,"end":5,
+                    "prefix":"","suffix":""}
+            });
+            draft["interactionMode"] = json!("plan");
+            Ok(())
+        })
+        .unwrap();
+    let prompt = format!(
+        "{id} [Context](t3-context://v1/thread/thread_{id}) [File](t3-context://v1/file/file_{id}) end"
+    );
+    drafts
+        .set_prompt(&window_thread("a"), prompt.clone(), 2)
+        .unwrap();
+    prompt
+}
+
+fn check_remote_draft_after_failed_stash_flush(seed: SavedStashDraft, edit: StashDraftEdit) {
+    use t3_client::thread_views::composer::{target::ComposerTarget, web_models};
+    use t3_contracts::provider_policy::RuntimeMode;
+
+    let mut h = Harness::new("env");
+    let mut window = stash_runtime(&h);
+    h.settle();
+    let thread = window_thread("a");
+    let drafts = window.composer_drafts();
+    let keeps_mode = matches!(
+        seed,
+        SavedStashDraft::ModeOnly
+            | SavedStashDraft::ReopenedTextWithMode
+            | SavedStashDraft::FullDraft
+    );
+    let set_mode = |drafts: &WindowDrafts, mode| {
+        drafts
+            .update(|document| {
+                web_models::set_runtime_mode(document, "env:a", Some(mode));
+                Ok(())
+            })
+            .unwrap();
+    };
+    if keeps_mode {
+        set_mode(&drafts, RuntimeMode::FullAccess);
+    }
+    match seed {
+        SavedStashDraft::TextOnly | SavedStashDraft::ReopenedTextWithMode => {
+            drafts.set_prompt(&thread, "Saved text".into(), 4).unwrap();
+        }
+        SavedStashDraft::FullDraft => {
+            set_stash_draft_content(&drafts, "before");
+        }
+        SavedStashDraft::ModeOnly | SavedStashDraft::NeverSaved => {}
+    }
+    if !matches!(seed, SavedStashDraft::NeverSaved) {
+        flush_window_drafts(&mut h, &drafts);
+    }
+    if matches!(seed, SavedStashDraft::ReopenedTextWithMode) {
+        window = stash_runtime(&h);
+        h.settle();
+    }
+
+    let stash = window.prompt_stash(ComposerTarget::Thread(thread.clone()));
+    let drafts = window.composer_drafts();
+    h.settle();
+    let parked = if matches!(seed, SavedStashDraft::FullDraft) {
+        drafts.view(&thread).prompt.to_string()
+    } else {
+        drafts
+            .set_prompt(&thread, "Prompt to stash".into(), 6)
+            .unwrap();
+        "Prompt to stash".into()
+    };
+    if matches!(edit, StashDraftEdit::ModeBeforeWrite) {
+        set_mode(&drafts, RuntimeMode::ApprovalRequired);
+    }
+
+    let release = h.platform.fake.defer_transaction();
+    let operation = stash.stash_current();
+    let (finish, mut result) = futures::channel::oneshot::channel();
+    h.spawn(async move { finish.send(operation.await).unwrap() });
+    h.settle();
+    assert!(result.try_recv().unwrap().is_none());
+    let retained_prompt = match edit {
+        StashDraftEdit::None | StashDraftEdit::ModeBeforeWrite => String::new(),
+        StashDraftEdit::TextDuringWrite => {
+            drafts
+                .set_prompt(&thread, "Typed during stash".into(), 5)
+                .unwrap();
+            "Typed during stash".to_owned()
+        }
+        StashDraftEdit::FullDraftDuringWrite => {
+            set_mode(&drafts, RuntimeMode::ApprovalRequired);
+            set_stash_draft_content(&drafts, "later")
+        }
+    };
+    let queued_load = matches!(seed, SavedStashDraft::NeverSaved).then(|| {
+        let drafts = drafts.clone();
+        let (finish, mut result) = futures::channel::oneshot::channel();
+        h.spawn(async move { finish.send(drafts.load().await).unwrap() });
+        h.settle();
+        assert!(
+            result.try_recv().unwrap().is_none(),
+            "load waits for the stash writer"
+        );
+        result
+    });
+
+    h.platform.fake.fail_next_read("current");
+    release.send(()).unwrap();
+    h.settle();
+    let completion = result
+        .try_recv()
+        .unwrap()
+        .expect("stash completed")
+        .unwrap();
+    if let Some(mut result) = queued_load {
+        result
+            .try_recv()
+            .unwrap()
+            .expect("queued load completed")
+            .unwrap();
+    }
+    assert!(completion.notices.iter().any(|notice| {
+        notice.title == "Prompt stashed, but the composer draft could not be saved"
+    }));
+    assert_eq!(stash.snapshot().entries[0].prompt, parked);
+    let committed = saved_window_draft(&h, "env:a");
+    if keeps_mode {
+        let committed = committed.unwrap();
+        assert_eq!(committed["prompt"], "");
+        assert_eq!(committed["runtimeMode"], "full-access");
+        assert_eq!(committed["cursor"], 0);
+        assert_eq!(committed["attachments"], json!([]));
+        for field in ["files", "threadContexts"] {
+            assert!(
+                committed[field].as_array().is_none_or(Vec::is_empty),
+                "{field}"
+            );
+        }
+        assert!(committed["replyTo"].is_null());
+    } else {
+        assert!(committed.is_none(), "cleanup leaves no saved row");
+    }
+
+    let other = stash_runtime(&h);
+    h.settle();
+    let other_drafts = other.composer_drafts();
+    other_drafts
+        .set_prompt(&thread, "Other window".into(), 4)
+        .unwrap();
+    flush_window_drafts(&mut h, &other_drafts);
+    assert_eq!(
+        saved_window_draft(&h, "env:a").unwrap()["prompt"],
+        "Other window"
+    );
+    h.platform
+        .fake
+        .emit(t3_client::platform::PlatformEvent::StorageChanged(
+            storage_key(DraftFormat::Web),
+        ));
+    h.settle();
+    let live = drafts.view(&thread);
+    h.advance(500);
+    let saved = saved_window_draft(&h, "env:a");
+    let expected = match edit {
+        StashDraftEdit::None => "Other window",
+        _ => &retained_prompt,
+    };
+    let saved_prompt = saved.as_ref().and_then(|draft| draft["prompt"].as_str());
+    assert_eq!(
+        (&*live.prompt, saved_prompt),
+        (expected, Some(expected)),
+        "{seed:?}, {edit:?}"
+    );
+    let saved = saved.unwrap();
+    match edit {
+        StashDraftEdit::None => assert_eq!(live.cursor, 4),
+        StashDraftEdit::TextDuringWrite => assert_eq!(saved["cursor"], 5),
+        StashDraftEdit::ModeBeforeWrite => assert_eq!(saved["runtimeMode"], "approval-required"),
+        StashDraftEdit::FullDraftDuringWrite => {
+            assert_eq!(saved["cursor"], 2);
+            assert_eq!(saved["attachments"][0]["id"], "later");
+            assert_eq!(saved["files"][0]["id"], "later");
+            assert_eq!(saved["threadContexts"][0]["contextId"], "thread_later");
+            assert_eq!(saved["replyTo"]["contextId"], "response_later");
+            assert_eq!(saved["runtimeMode"], "approval-required");
+            assert_eq!(saved["interactionMode"], "plan");
+        }
+    }
+}
+
+#[test]
+fn a_failed_stash_flush_keeps_a_remote_edit_to_a_mode_only_draft() {
+    check_remote_draft_after_failed_stash_flush(SavedStashDraft::ModeOnly, StashDraftEdit::None);
+}
+
+#[test]
+fn a_failed_stash_flush_keeps_a_remote_edit_to_a_reopened_draft() {
+    check_remote_draft_after_failed_stash_flush(
+        SavedStashDraft::ReopenedTextWithMode,
+        StashDraftEdit::None,
+    );
+}
+
+#[test]
+fn a_failed_stash_flush_keeps_a_remote_draft_when_cleanup_removed_the_saved_row() {
+    check_remote_draft_after_failed_stash_flush(SavedStashDraft::TextOnly, StashDraftEdit::None);
+}
+
+#[test]
+fn a_queued_reload_after_a_failed_stash_flush_keeps_a_later_save_for_a_never_saved_draft() {
+    check_remote_draft_after_failed_stash_flush(SavedStashDraft::NeverSaved, StashDraftEdit::None);
+}
+
+#[test]
+fn a_failed_stash_flush_keeps_text_typed_during_the_write() {
+    check_remote_draft_after_failed_stash_flush(
+        SavedStashDraft::ReopenedTextWithMode,
+        StashDraftEdit::TextDuringWrite,
+    );
+}
+
+#[test]
+fn a_failed_stash_flush_keeps_a_remote_edit_after_stashing_a_full_draft() {
+    check_remote_draft_after_failed_stash_flush(SavedStashDraft::FullDraft, StashDraftEdit::None);
+}
+
+#[test]
+fn a_failed_stash_flush_keeps_a_session_image_added_during_the_write() {
+    use t3_client::thread_views::composer::{target::ComposerTarget, web_content, web_models};
+    use t3_contracts::provider_policy::{ProviderInteractionMode, RuntimeMode};
+
+    let mut h = Harness::new("env");
+    let window = stash_runtime(&h);
+    let thread = window_thread("a");
+    let stash = window.prompt_stash(ComposerTarget::Thread(thread.clone()));
+    let drafts = window.composer_drafts();
+    h.settle();
+    drafts.set_prompt(&thread, "Park this".into(), 0).unwrap();
+    drafts
+        .update(|document| {
+            web_models::set_runtime_mode(document, "env:a", Some(RuntimeMode::FullAccess));
+            Ok(())
+        })
+        .unwrap();
+    flush_window_drafts(&mut h, &drafts);
+
+    let release = h.platform.fake.defer_transaction();
+    let operation = stash.stash_current();
+    let (finish, mut result) = futures::channel::oneshot::channel();
+    h.spawn(async move { finish.send(operation.await).unwrap() });
+    h.settle();
+    assert!(result.try_recv().unwrap().is_none());
+    drafts
+        .update(|document| {
+            let image = json!({
+                "id": "late", "type": "image", "name": "late.gif", "mimeType": "image/gif",
+                "sizeBytes": 1, "fileUri": "late", "previewUrl": "blob:late"
+            });
+            web_content::add_images(document, "env:a", &[image], false);
+            Ok(())
+        })
+        .unwrap();
+    h.platform
+        .fake
+        .push_host(Err(t3_client::platform::PlatformError::Unsupported(
+            "Image bytes unavailable".into(),
+        )));
+    h.platform.fake.fail_next_read("current");
+    release.send(()).unwrap();
+    h.settle();
+    let completion = result
+        .try_recv()
+        .unwrap()
+        .expect("stash completed")
+        .unwrap();
+    assert!(completion.notices.iter().any(|notice| {
+        notice.title == "Prompt stashed, but the composer draft could not be saved"
+    }));
+    assert!(stash.snapshot().entries[0].attachments.is_empty());
+    assert_eq!(
+        saved_window_draft(&h, "env:a").unwrap()["attachments"],
+        json!([])
+    );
+
+    let other = stash_runtime(&h);
+    h.settle();
+    let other_drafts = other.composer_drafts();
+    other_drafts
+        .update(|document| {
+            web_models::set_interaction_mode(
+                document,
+                "env:a",
+                Some(ProviderInteractionMode::Plan),
+            );
+            Ok(())
+        })
+        .unwrap();
+    flush_window_drafts(&mut h, &other_drafts);
+    assert_eq!(
+        saved_window_draft(&h, "env:a").unwrap()["interactionMode"],
+        "plan"
+    );
+    h.platform
+        .fake
+        .emit(t3_client::platform::PlatformEvent::StorageChanged(
+            storage_key(DraftFormat::Web),
+        ));
+    h.settle();
+
+    // The image's live preview is available even though there are no bytes to persist.
+    assert_eq!(
+        drafts.document().borrow()["draftsByThreadKey"]["env:a"]["images"][0]["id"],
+        "late"
+    );
+}
+
+#[test]
+fn a_failed_stash_flush_keeps_draft_fields_edited_during_the_write() {
+    check_remote_draft_after_failed_stash_flush(
+        SavedStashDraft::FullDraft,
+        StashDraftEdit::FullDraftDuringWrite,
+    );
+}
+
+#[test]
+fn a_failed_stash_flush_keeps_an_unsaved_mode_change_made_before_the_write() {
+    check_remote_draft_after_failed_stash_flush(
+        SavedStashDraft::ModeOnly,
+        StashDraftEdit::ModeBeforeWrite,
+    );
+}

@@ -136,8 +136,17 @@ impl<P: Platform + 'static> super::attachment_intake::AttachmentDraftOwner
     }
 }
 
-/// The draft a stash cleanup writes, if it writes one.
+/// The normalized saved row remaining after a stash.
 pub(super) struct StashCleanup(Option<Value>);
+
+fn replace_stash_draft_row(state: &mut Value, id: &str, row: Option<Value>) {
+    if let Some(drafts) = state["draftsByThreadKey"].as_object_mut() {
+        match row {
+            Some(row) => drafts.insert(id.to_owned(), row),
+            None => drafts.remove(id),
+        };
+    }
+}
 
 impl<P: Platform + 'static> ComposerDraftService<P> {
     pub fn new(platform: Rc<P>) -> Self {
@@ -472,14 +481,13 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
             .platform
             .get(StorageArea::Ordinary, key.clone())
             .await?;
+        let now = crate::time::iso_from_epoch_ms(self.platform.now_epoch_ms());
         let stored = expected
             .as_deref()
             .map(SavedDraftDocument::decode_web)
             .transpose()?
             .unwrap_or_else(empty)
-            .migrate_web(&crate::time::iso_from_epoch_ms(
-                self.platform.now_epoch_ms(),
-            ))?;
+            .migrate_web(&now)?;
         let saved = stored.state()["draftsByThreadKey"].get(id);
         if saved != self.baseline.borrow().state()["draftsByThreadKey"].get(id) {
             return Err(ClientError::Cancelled);
@@ -508,7 +516,11 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
                 draft.insert("cursor".into(), json!(0));
             }
             let cleared = stored.replace_current_web_state(state)?;
-            cleanup = StashCleanup(Some(cleared.state()["draftsByThreadKey"][id].clone()));
+            cleanup = StashCleanup(
+                cleared.migrate_web(&now)?.state()["draftsByThreadKey"]
+                    .get(id)
+                    .cloned(),
+            );
             transaction.ordinary.push(StorageWrite {
                 key,
                 value: Some(cleared.encode_web_record()?),
@@ -517,22 +529,31 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
         Ok((guard, transaction, cleanup))
     }
 
-    /// Records that storage now holds the cleared draft, so the next flush compares this
-    /// window's edits with what storage holds rather than with the draft before the stash.
+    /// Use the cleared live capture when it represents the committed row. Hydration can add
+    /// fields the capture never held, which would make a reload mistake cleanup for an edit.
     pub(super) fn stash_cleanup_committed(
         &self,
         id: &str,
-        cleanup: StashCleanup,
+        StashCleanup(saved): StashCleanup,
+        cleared_capture: &Value,
     ) -> Result<(), ClientError> {
-        let Some(draft) = cleanup.0 else {
-            return Ok(());
+        let projected = web_drafts::normalize_state(
+            &web_drafts::partialize_state(cleared_capture, &Default::default()),
+            &crate::time::iso_from_epoch_ms(self.platform.now_epoch_ms()),
+            false,
+        );
+        let live = if projected["draftsByThreadKey"].get(id) == saved.as_ref() {
+            cleared_capture["draftsByThreadKey"].get(id).cloned()
+        } else {
+            saved
+                .as_ref()
+                .map(|draft| web_drafts::hydrate_stored(id, draft))
         };
         let mut state = self.baseline.borrow().state().clone();
-        state["draftsByThreadKey"][id] = draft.clone();
+        replace_stash_draft_row(&mut state, id, saved);
         let next = self.baseline.borrow().replace_current_web_state(state)?;
         *self.baseline.borrow_mut() = next;
-        self.baseline_live.borrow_mut()["draftsByThreadKey"][id] =
-            web_drafts::hydrate_stored(id, &draft);
+        replace_stash_draft_row(&mut self.baseline_live.borrow_mut(), id, live);
         Ok(())
     }
 
