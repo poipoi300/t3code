@@ -4,8 +4,9 @@
 //! The page chose every address it sends. TS hands each to an `<img>` in the app's own page; here
 //! the app draws the image itself, so it draws only an inline image's own bytes, and only a
 //! bounded still raster (the file viewer's check). It never fetches an address a page chose: a
-//! web image shows the dialog's failure state, as an image TS could not load does. Zoom and pan
-//! (`ZoomableImage`) and the media actions are not ported here.
+//! web image shows the dialog's failure state, as an image TS could not load does. The image zooms
+//! and pans (`ZoomableImage`: `crate::screens::preview::zoom`). The media actions are not ported
+//! here.
 
 use nsh_core::prelude::*;
 use t3_client::{
@@ -108,10 +109,13 @@ fn gallery(
     };
     let shown = images.clone();
     let captioned = images.clone();
+    let zoom = crate::screens::preview::zoom::ZoomHandle::default();
+    let pan = zoom.clone();
     view()
         .app_class(tw("relative items-center gap-2"))
         .on_key_down(move |event: &nsh_core::KeyEvent| {
-            if count <= 1 {
+            // TS: a zoomed image pans with the arrows before the gallery steps.
+            if pan.pan(event.key.as_ref()) || count <= 1 {
                 return;
             }
             match event.key.as_ref() {
@@ -144,7 +148,8 @@ fn gallery(
                 .child(navigation(Icon::ChevronLeft, "Previous media", -1))
                 .child(dynamic(move || {
                     let image = shown[position.get()].clone();
-                    Some(untracked(|| picture(&image.src, &image.name)))
+                    let zoom = zoom.clone();
+                    Some(untracked(|| picture(&image.src, &image.name, zoom)))
                 }))
                 .child(navigation(Icon::ChevronRight, "Next media", 1)),
         )
@@ -161,7 +166,7 @@ fn gallery(
         )
 }
 
-fn picture(src: &str, name: &str) -> AnyElement {
+fn picture(src: &str, name: &str, zoom: crate::screens::preview::zoom::ZoomHandle) -> AnyElement {
     let Some((data, (width, height))) = drawable_image(src) else {
         // TS: `w-[min(var(--media-width),32rem)]`, `h-48`.
         return view()
@@ -176,20 +181,14 @@ fn picture(src: &str, name: &str) -> AnyElement {
             )))
             .into_element();
     };
-    let (width, height) = (width as f32, height as f32);
-    let fit = move || {
-        let window = window();
-        1.0_f32
-            .min(window.width.0 * 0.92 / width)
-            .min(window.height.0 * 0.86 / height)
-    };
-    image(nsh_core::element::ImageSrc::from(data))
-        .role(AccessibilityRole::Image)
-        .label(SharedString::from(name.to_owned()))
-        .w(move || px(width * fit()))
-        .h(move || px(height * fit()))
-        .app_class(tw("rounded-lg border border-border/70"))
-        .into_element()
+    crate::screens::preview::zoom::zoomable_image(
+        data,
+        name.to_owned(),
+        Some((width, height)),
+        false,
+        zoom,
+    )
+    .into_element()
 }
 
 #[cfg(test)]

@@ -8,3 +8,4 @@ pub mod media;
 pub mod mini_player;
 pub mod pane;
 pub mod stream;
+pub(crate) mod zoom;

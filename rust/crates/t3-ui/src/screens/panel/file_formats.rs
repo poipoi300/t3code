@@ -22,7 +22,7 @@ mod helper_tests;
 #[cfg(test)]
 mod hostile;
 mod image;
-pub(crate) use image::{COPY_UNDECODABLE, clipboard_png, raster_info};
+pub(crate) use image::{COPY_UNDECODABLE, bounded_size, clipboard_png, raster_info};
 mod isolate;
 mod media;
 mod notebook;

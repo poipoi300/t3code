@@ -940,21 +940,25 @@ pub fn composer_attachment_file_list(state: ComposerAttachments) -> impl IntoEle
     })
 }
 
-/// PRV-4 supplies the full gallery; this retains Dialog's outside-press/Escape/focus lifecycle.
+/// PRV-4 supplies the full gallery; this retains Dialog's outside-press/Escape/focus lifecycle. The
+/// image zooms and pans as TS's `ZoomableImage` does (`crate::screens::preview::zoom`).
 pub fn composer_image_preview_dialog(state: ComposerAttachments) -> impl IntoElement {
     dialog(state.preview_open, move |dialog_state| {
         dialog_popup(dialog_state, PopupOptions::default(), move || {
             let Some(item) = state.preview.get() else {
                 return view().into_element();
             };
-            view()
-                .role(AccessibilityRole::Image)
-                .label(SharedString::from(item.name.clone()))
-                .child(composer_image_thumbnail(
-                    &item,
-                    "max-h-96 max-w-full object-contain",
-                ))
-                .into_element()
+            let Some(src) = item.preview.clone() else {
+                return composer_image_fallback().into_element();
+            };
+            crate::screens::preview::zoom::zoomable_image(
+                src,
+                item.name.clone(),
+                None,
+                item.mime.split(';').next() == Some("image/svg+xml"),
+                crate::screens::preview::zoom::ZoomHandle::default(),
+            )
+            .into_element()
         })
     })
 }

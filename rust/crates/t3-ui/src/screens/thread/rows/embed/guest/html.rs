@@ -924,6 +924,114 @@ mod tests {
             .child(super::super::image::page_image_dialog(request))
     }
 
+    /// A PNG `width` × 10, all one grey: bounded, and wide enough to pan once zoomed.
+    fn wide_png(width: u32) -> String {
+        let mut out = Vec::new();
+        let mut encoder = png::Encoder::new(&mut out, width, 10);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .and_then(|mut writer| writer.write_image_data(&vec![128; width as usize * 10]))
+            .expect("png");
+        t3_client::workspace::project_files::assets::preview_data_url("image/png", &out)
+    }
+
+    #[component]
+    fn WideImageDialog() -> impl IntoElement {
+        let request = signal(None::<HtmlRenderImageRequest>);
+        let wide = wide_png(4000);
+        view()
+            .child(
+                nsh_base::button()
+                    .accessibility_label(Some(SharedString::from("Open gallery")))
+                    .on_press(move || {
+                        request.set(Some(HtmlRenderImageRequest {
+                            images: vec![
+                                t3_client::thread_views::html_render_controls::HtmlRenderImage {
+                                    src: wide.clone(),
+                                    name: "Wide".into(),
+                                },
+                                t3_client::thread_views::html_render_controls::HtmlRenderImage {
+                                    src: PNG.into(),
+                                    name: "Small".into(),
+                                },
+                            ],
+                            index: 0,
+                        }))
+                    })
+                    .child(text("Open gallery")),
+            )
+            .child(super::super::image::page_image_dialog(request))
+    }
+
+    fn bounds_of(app: &Headless, id: &str) -> Bounds<Points> {
+        app.screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|node| node.test_id.as_deref() == Some(id))
+            .unwrap_or_else(|| panic!("{id} mounted"))
+            .bounds
+    }
+
+    #[test]
+    fn a_gallery_image_zooms_where_clicked_pans_with_the_arrows_and_fits_again() {
+        let mut app = Headless::start(EngineConfig {
+            ui_sets: vec![{
+                let mut registry = Registry::new();
+                registry.register::<WideImageDialog>();
+                registry
+            }],
+            viewport: size(px(1280.0), px(800.0)),
+            environment: nsh_core::platform::Environment {
+                os: nsh_core::platform::Os::Linux,
+                idiom: nsh_core::platform::Idiom::Desktop,
+                ..Default::default()
+            },
+            ..EngineConfig::new(Root::of::<WideImageDialog>())
+        })
+        .expect("probe starts");
+        app.wait_for("Open gallery").expect("the page");
+        app.press("role:button[Open gallery]").expect("open");
+        app.wait_for("Wide (1/2)").expect("the wide image");
+        app.wait_for("id:zoomable-image").expect("drawn");
+        let fitted = bounds_of(&app, "zoomable-image").size.width.0;
+        assert!(fitted < 1280.0, "fitted to the window: {fitted}");
+        // A click zooms to 200% at the point clicked.
+        app.press("id:zoomable-viewport").expect("click");
+
+        app.wait_until("zoomed", std::time::Duration::from_secs(5), |screen| {
+            screen.layout_nodes().iter().any(|node| {
+                node.test_id.as_deref() == Some("zoomable-image")
+                    && (node.bounds.size.width.0 - fitted * 2.0).abs() < 2.0
+            })
+        })
+        .expect("200%");
+        // The arrows pan a zoomed image instead of stepping the gallery: it moves left in its
+        // viewport (the click focused it).
+        let before = bounds_of(&app, "zoomable-image").origin.x.0;
+        app.press_key("right").expect("pan");
+        app.wait_until("panned", std::time::Duration::from_secs(5), |screen| {
+            screen.layout_nodes().iter().any(|node| {
+                node.test_id.as_deref() == Some("zoomable-image")
+                    && node.bounds.origin.x.0 < before - 1.0
+            })
+        })
+        .expect("panned");
+        assert!(app.screen().shows("Wide (1/2)"), "the gallery stayed");
+        // `0` fits again; then the arrows step the gallery.
+        app.press_key("0").expect("fit");
+        app.wait_until("fitted", std::time::Duration::from_secs(5), |screen| {
+            screen.layout_nodes().iter().any(|node| {
+                node.test_id.as_deref() == Some("zoomable-image")
+                    && (node.bounds.size.width.0 - fitted).abs() < 2.0
+            })
+        })
+        .expect("fit");
+        app.press_key("right").expect("step");
+        app.wait_for("Small (2/2)").expect("next image");
+    }
+
     #[test]
     fn a_page_gallery_steps_through_its_images_and_never_fetches_a_web_address() {
         let mut app = start::<ImageDialog>();

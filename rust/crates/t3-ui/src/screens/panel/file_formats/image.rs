@@ -97,7 +97,7 @@ fn jpeg_png(jpeg: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     Some(out)
 }
 
-pub(super) fn bounded_size(width: u32, height: u32) -> bool {
+pub(crate) fn bounded_size(width: u32, height: u32) -> bool {
     width > 0
         && height > 0
         && width <= MAX_SIDE
