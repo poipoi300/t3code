@@ -1090,9 +1090,9 @@ fn saved_backend_list_row(
         }))
 }
 
-/// O06 (`OutdatedServerUpdateAction`): a saved server too old for this app updates from here,
-/// before any session can open. The host reports its version through its descriptor only.
-fn outdated_update_control(
+/// `OutdatedServerUpdateAction` for both saved-environment lists. The host reports its version
+/// through its descriptor before a session can open.
+pub(super) fn outdated_update_control(
     entry: Memo<Option<EnvironmentEntry>>,
     actions: Stored<Option<Rc<dyn ConnectionActions>>>,
     owner: Stored<Owner>,

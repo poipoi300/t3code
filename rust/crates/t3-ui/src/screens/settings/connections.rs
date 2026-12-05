@@ -2,7 +2,8 @@
 use super::shell::{region, settings_page_container, settings_section};
 use crate::{
     i18n::{Text, Value, t, tr},
-    runtime::{rt, tasks::TaskOwner},
+    runtime::{rt, services::connection, tasks::TaskOwner},
+    screens::connect::{ConnectionActions, outdated_update_control},
     theme::tw,
     ui::{
         button::{ButtonContent, ButtonSize, ButtonVariant, button},
@@ -159,6 +160,10 @@ pub(super) fn saved(entry: &EnvironmentEntry) -> bool {
 pub fn screen() -> AnyElement {
     let rt = rt();
     let services = rt.backend().connection_settings().map(stored);
+    let actions = stored(
+        use_context::<Rc<dyn ConnectionActions>>()
+            .or_else(|| rt.backend().client().as_ref().map(connection::actions)),
+    );
     let form = signal(None);
     let relay_tick = signal(0u64);
     if let Some(s) = services {
@@ -181,7 +186,7 @@ pub fn screen() -> AnyElement {
                 .collect::<Vec<_>>()
         },
         |e| e.id.clone(),
-        move |row, _| saved_environment(row, services, form, relay_tick),
+        move |row, _| saved_environment(row, services, actions, form, relay_tick),
     );
     let empty = region(
         move || {
@@ -271,12 +276,15 @@ type PairForm = Signal<Option<Option<(EnvironmentId, String)>>>;
 fn saved_environment(
     row: ReadSignal<EnvironmentEntry>,
     services: Option<Services>,
+    actions: Stored<Option<Rc<dyn ConnectionActions>>>,
     form: PairForm,
     relay_tick: Signal<u64>,
 ) -> AnyElement {
     let routes_open = signal(false);
     let permissions_open = signal(false);
     let details_open = signal(false);
+    let outdated_entry = computed(move || Some(row.get()));
+    let owner = stored(Owner::current());
     let commands = Commands {
         tasks: TaskOwner::here(),
         busy: signal(false),
@@ -422,6 +430,7 @@ fn saved_environment(
                                         .app_class(tw("truncate text-xs text-muted-foreground")),
                                 ),
                         )
+                        .child(outdated_update_control(outdated_entry, actions, owner))
                         .child(switch_control)
                         .child(services.map(|s| {
                             environment_menu(s, id, host, commands, relay_managed, routes_open, mcp)

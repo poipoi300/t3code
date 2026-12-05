@@ -1126,6 +1126,7 @@ fn an_unreachable_server_is_skipped_and_the_rest_update() {
 #[derive(Clone, PartialEq, Props)]
 struct OutdatedProps {
     crosses: bool,
+    settings: bool,
 }
 
 #[component]
@@ -1195,26 +1196,38 @@ fn OutdatedFixture(props: OutdatedProps) -> impl IntoElement {
             paired: true,
         },
     );
-    provide_context(Navigator::new(Route::Pair));
+    use t3_ui::state::nav::SettingsPage;
+    provide_context(Navigator::new(if props.settings {
+        Route::Settings(SettingsPage::Connections)
+    } else {
+        Route::Pair
+    }));
+    let screen = if props.settings {
+        provide_context(t3_ui::runtime::services::connection::actions_for_version(
+            &client,
+            Some("1.1.0"),
+        ));
+        t3_ui::screens::settings::shell::screen_for(SettingsPage::Connections, &client)
+    } else {
+        t3_ui::screens::connect::screen_for_version(Some(client), Some("1.1.0"))
+    };
     toast_provider(
         view()
             .w_full()
             .h_full()
-            .child(t3_ui::screens::connect::screen_for_version(
-                Some(client),
-                Some("1.1.0"),
-            ))
+            .child(screen)
             .child(text(move || seen.get())),
         Position::TopRight,
     )
 }
 
-fn outdated(crosses: bool) -> Headless {
+fn outdated(crosses: bool, settings: bool) -> Headless {
     let mut config = EngineConfig {
         ui_sets: t3_ui::registries(),
         viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
         ..EngineConfig::new(Root::new::<OutdatedFixture>(move || OutdatedProps {
             crosses,
+            settings,
         }))
     };
     config.environment.idiom = nsh_core::platform::Idiom::Desktop;
@@ -1224,7 +1237,7 @@ fn outdated(crosses: bool) -> Headless {
 
 #[test]
 fn an_outdated_server_updates_from_the_connect_screen() {
-    let mut app = outdated(false);
+    let mut app = outdated(false, false);
     app.wait_for("role:button[Update]")
         .expect("pre-pair update offered");
     app.press_key("ctrl+shift+i").expect("inspect");
@@ -1244,9 +1257,49 @@ fn an_outdated_server_updates_from_the_connect_screen() {
 
 #[test]
 fn an_outdated_server_on_the_other_track_is_left_to_a_track_switch() {
-    let mut app = outdated(true);
+    let mut app = outdated(true, false);
     app.wait_for("Switch tracks in About → Update track")
         .expect("track note");
+    assert_eq!(app.screen().count("role:button[Update]"), Ok(0));
+    app.press_key("ctrl+shift+i").expect("inspect");
+    app.wait_for("0 update calls, required true")
+        .expect("nothing sent");
+}
+
+#[test]
+fn an_outdated_saved_server_updates_from_connection_settings() {
+    let mut app = outdated(false, true);
+    app.wait_for("text:/Client not supported$/")
+        .expect("outdated saved server");
+    let update = "role:button[Update]";
+    app.wait_for(update)
+        .expect("settings offers the same update");
+    app.press_key("ctrl+shift+i")
+        .expect("inspect before pressing Update");
+    app.wait_for("0 update calls, required true")
+        .expect("nothing sent before the press");
+    app.press(update).expect("update the saved server");
+    app.press_key("ctrl+shift+i")
+        .expect("inspect after pressing Update");
+    app.wait_for("1 update calls, required true")
+        .expect("one request before the server returns");
+    app.wait_for("Restarting…").expect("handed to the server");
+    app.press_key("ctrl+shift+r")
+        .expect("server comes back compatible");
+    app.press_key("ctrl+shift+a").expect("poll again");
+    app.wait_for("Fake host server updated").expect("success");
+    assert!(app.screen().shows("Reconnected on t3@1.1.0."));
+    assert_eq!(app.screen().count(update), Ok(0));
+    app.press_key("ctrl+shift+i").expect("inspect");
+    app.wait_for("1 update calls, required false")
+        .expect("one update, then connected");
+}
+
+#[test]
+fn connection_settings_refuses_an_outdated_server_on_the_other_track() {
+    let mut app = outdated(true, true);
+    app.wait_for("Switch tracks in About → Update track")
+        .expect("the same track refusal as Connect");
     assert_eq!(app.screen().count("role:button[Update]"), Ok(0));
     app.press_key("ctrl+shift+i").expect("inspect");
     app.wait_for("0 update calls, required true")
