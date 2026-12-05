@@ -149,8 +149,13 @@ async fn clone_invalidation_discards_missing_and_unborn_ref_caches() -> TestResu
         let input = serde_json::from_value(json!({"cwd":target}))?;
         assert!(git.list_branches(&input).await?.refs.is_empty());
         if unborn {
-            // Keep the old entry alive even on filesystems without birth times.
-            std::fs::rename(target.join(".git"), repo.temp.path().join("unborn.git"))?;
+            let entry = target.join(".git");
+            if common::stable_fixture_birth_time(&entry)?.is_some() {
+                std::fs::remove_dir_all(entry)?;
+            } else {
+                // Keep the old inode live when the filesystem has no stable birth time.
+                std::fs::rename(entry, repo.temp.path().join("unborn.git"))?;
+            }
         }
         repo.command(&[
             "clone",

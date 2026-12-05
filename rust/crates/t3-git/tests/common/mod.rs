@@ -3,6 +3,18 @@ use std::path::Path;
 use t3_git::{ExecuteOptions, Git, OutputMode};
 
 pub type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+pub fn stable_fixture_birth_time(path: &Path) -> std::io::Result<Option<(i64, u32)>> {
+    #[cfg(target_os = "linux")]
+    if i128::from(rustix::fs::statfs(path)?.f_type) == 0x794c_7630 {
+        return Ok(None);
+    }
+    Ok(path.metadata()?.created().ok().map(|time| {
+        let time = filetime::FileTime::from_system_time(time);
+        (time.unix_seconds(), time.nanoseconds())
+    }))
+}
+
 pub struct Repository {
     pub temp: tempfile::TempDir,
     pub git: Git,

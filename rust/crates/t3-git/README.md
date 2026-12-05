@@ -136,24 +136,32 @@ of their containing scope and may have their own bindings.
 The identity also records the volume and file id (Windows: volume serial number and
 file index read from a handle on the entry itself, POSIX: device and inode) of the
 top-level `.git` entry, the Git directory and the common directory, and every marker
-carries its entry's id. Where available, the identity includes the entry's birth
-time at native precision. That distinguishes a replacement whose inode was reused,
-both in-process and after a restart. On filesystems without a birth time, a
-replacement can still match if its file id is reused. Ordinary Git operations
-such as `gc`, `repack`, fetches, commits and config writes keep the directories
-in place. Git also rewrites a worktree's `.git`/`gitdir` pointer files in place
-(`git worktree repair`; reasoned from Git's `write_file`, not tested here).
-What also changes them, and so refuses until the repository is trusted again: a
-`.git` deleted and re-created, a restore from backup or re-clone into the folder,
-and moving the repository to another volume. In-place edits of the real repository's
-configuration, hooks or attributes are not detected; an agent that can write the
-real `.git` can still choose its filters (the conceded residual). On ReFS the
-64-bit file index may not be unique.
+carries its entry's id. The identity uses birth time at native precision where
+the filesystem provides a stable value.
+
+| Linux filesystem | How a recreated entry is detected | Remaining risk |
+| --- | --- | --- |
+| ext4 with birth time, XFS v5, btrfs, tmpfs with birth time | Device and inode, plus birth time when the inode is recycled. | A recycled inode with the same reported birth timestamp can still match, for example within one filesystem clock tick. |
+| Overlayfs | Device and inode. A copy-up can replace the reported birth time while keeping the device and inode. | A recycled file ID can still match. A mount that changes the reported device or inode on copy-up can still require re-trust. |
+| Filesystems without birth time, such as ext4 with 128-byte inodes, XFS v4, and some FUSE or NFS mounts | Device and inode. | A recycled file ID can still match. |
+
+Ordinary Git operations such as `gc`, `repack`, fetches, commits and config
+writes keep the directories in place. Git also rewrites a worktree's
+`.git`/`gitdir` pointer files in place during `git worktree repair`. A replacement
+detected by the identity check requires explicit trust again. Examples include
+deleting and re-creating `.git`, restoring from backup, re-cloning into the
+folder, and moving the repository to another volume. Tools that rewrite birth
+times on macOS or Windows can also trigger re-trust. On ReFS the 64-bit file
+index may be non-unique. In-place edits of the real repository's configuration,
+hooks or attributes retain its identity. An agent that can write the real
+`.git` can still choose its filters.
 
 Saved bindings are versioned (`REPOSITORY_BINDING_VERSION`, now 3). A record of any
 other version, including one saved before file ids existed, decodes but is refused
 by `with_repository_binding` with `RepositoryChanged` asking to trust the
-repository again; it is never rebound silently. `rebind_repository` is the only way
+repository again; it is never rebound silently. A version 3 binding that already
+recorded an overlayfs birth time also requires re-trust once because the recorded
+identity differs. `rebind_repository` is the only way
 to replace an in-process identity: it is for the user's explicit "trust this
 repository" and for a repository the server itself just created in the folder (a
 clone, a recreated worktree). `bind_repository` keeps refusing a changed repository.

@@ -459,24 +459,36 @@ fn refused_as_changed<T>(result: &Result<T, t3_git::GitError>) -> bool {
 async fn a_saved_binding_refuses_a_reused_file_id() -> TestResult {
     let repo = Repository::new().await?;
     let identity = repo.git.bind_repository().await?.expect("repository");
-    let mut saved = serde_json::to_value(&identity)?;
-    let birth = identity
-        .git_dir
-        .metadata()?
-        .created()
-        .ok()
-        .map(filetime::FileTime::from_system_time);
-    // Simulate a replacement with the same paths and file IDs, within the same second.
-    let (seconds, nanos) = birth.map_or((0, 0), |time| (time.unix_seconds(), time.nanoseconds()));
+    let saved = serde_json::to_value(&identity)?;
+    let birth = common::stable_fixture_birth_time(&identity.git_dir)?;
     for entry in ["git_entry", "git_dir", "common_dir"] {
-        saved["ids"][entry]["birth_time"] = serde_json::json!([seconds, nanos ^ 1]);
+        assert_eq!(
+            saved["ids"][entry].get("birth_time"),
+            birth.map(|value| serde_json::json!(value)).as_ref(),
+            "{entry}",
+        );
     }
-    let result = repo
-        .git
-        .clone()
-        .with_repository_binding(serde_json::from_value(saved)?)
-        .await;
-    assert!(refused_as_changed(&result), "{:?}", result.map(|_| ()));
+    let Some((seconds, nanos)) = birth else {
+        eprintln!(
+            "Skipping birth-time comparison: the fixture filesystem has no stable birth time"
+        );
+        return Ok(());
+    };
+    // Simulate a replacement with the same paths and file IDs, within the same second.
+    for entry in ["git_entry", "git_dir", "common_dir"] {
+        let mut stale = saved.clone();
+        stale["ids"][entry]["birth_time"] = serde_json::json!([seconds, nanos ^ 1]);
+        let result = repo
+            .git
+            .clone()
+            .with_repository_binding(serde_json::from_value(stale)?)
+            .await;
+        assert!(
+            refused_as_changed(&result),
+            "{entry}: {:?}",
+            result.map(|_| ())
+        );
+    }
     Ok(())
 }
 
@@ -509,8 +521,20 @@ async fn a_git_directory_replaced_at_the_same_path_is_refused_after_a_restart() 
     repo.commit("real").await?;
     let saved = serde_json::to_string(&repo.git.bind_repository().await?.expect("repository"))?;
     let marker = replace_git_directory_at_the_same_path(&repo).await?;
-    let home = repo.temp.path().join("home");
-    let output = std::process::Command::new(std::env::current_exe()?)
+    let output = fresh_process_capture(repo.root(), &repo.temp.path().join("home"), &saved)?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("child: repository changed"), "{stdout}");
+    assert!(!marker.exists(), "the replaced repository's filter ran");
+    Ok(())
+}
+
+fn fresh_process_capture(
+    scope: &std::path::Path,
+    home: &std::path::Path,
+    saved: &str,
+) -> std::io::Result<std::process::Output> {
+    std::process::Command::new(std::env::current_exe()?)
         .args([
             "--exact",
             "fresh_process_capture_with_a_saved_binding",
@@ -518,19 +542,57 @@ async fn a_git_directory_replaced_at_the_same_path_is_refused_after_a_restart() 
             "--nocapture",
             "--test-threads=1",
         ])
-        .env(CHILD_SCOPE, repo.root())
-        .env(CHILD_BINDING, &saved)
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env("XDG_CONFIG_HOME", &home)
+        .env(CHILD_SCOPE, scope)
+        .env(CHILD_BINDING, saved)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", home)
         .env("GIT_CONFIG_GLOBAL", home.join("no-global-config"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_ATTR_NOSYSTEM", "1")
-        .output()?;
+        .output()
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires T3_PROBE_REPO on an overlayfs mount with a lower-layer repository"]
+async fn overlay_copy_up_keeps_binding() -> TestResult {
+    use std::os::unix::fs::MetadataExt;
+
+    let scope = std::path::PathBuf::from(std::env::var("T3_PROBE_REPO")?);
+    let git = t3_git::Git::new(&scope);
+    let binding = git.bind_repository().await?.expect("repository");
+    let saved = serde_json::to_string(&binding)?;
+    let before = binding.git_dir.metadata()?;
+    git.execute(
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "copy up",
+        ],
+        ExecuteOptions::default(),
+    )
+    .await?;
+    let after = binding.git_dir.metadata()?;
+    assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+    assert_ne!(
+        after.created()?,
+        before.created()?,
+        "fixture did not copy up"
+    );
+
+    assert_eq!(git.bind_repository().await?, Some(binding));
+
+    let home = tempfile::tempdir()?;
+    let output = fresh_process_capture(&scope, home.path(), &saved)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{stdout}");
-    assert!(stdout.contains("child: repository changed"), "{stdout}");
-    assert!(!marker.exists(), "the replaced repository's filter ran");
+    assert!(stdout.contains("child: bound, capture Ok("), "{stdout}");
     Ok(())
 }
 
@@ -577,7 +639,9 @@ async fn a_binding_saved_in_the_earlier_format_is_refused_not_rebound() -> TestR
             .expect("file identity")
             .remove("birth_time");
     }
-    for saved in [earlier, version_two] {
+    let mut missing_ids = earlier.clone();
+    missing_ids["version"] = serde_json::json!(identity.version);
+    for saved in [earlier, version_two, missing_ids] {
         let result = repo
             .git
             .clone()

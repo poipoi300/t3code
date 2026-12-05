@@ -63,11 +63,35 @@ fn file_id(path: &Path) -> std::io::Result<FileId> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        #[cfg(target_os = "linux")]
+        let entry = std::fs::File::from(rustix::fs::open(
+            path,
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?);
+        #[cfg(target_os = "linux")]
+        let metadata = entry.metadata()?;
+        #[cfg(not(target_os = "linux"))]
         let metadata = std::fs::symlink_metadata(path)?;
+
+        let created = metadata.created().ok();
+        #[cfg(target_os = "linux")]
+        let created = {
+            const OVERLAYFS_SUPER_MAGIC: i128 = 0x794c_7630;
+            // Copy-up can change birth time on the same inode. Query the filesystem
+            // of the entry itself, including when the entry is a symlink.
+            if created.is_some()
+                && i128::from(rustix::fs::fstatfs(&entry)?.f_type) == OVERLAYFS_SUPER_MAGIC
+            {
+                None
+            } else {
+                created
+            }
+        };
         Ok(FileId {
             device: metadata.dev(),
             inode: metadata.ino(),
-            birth_time: metadata.created().ok().map(birth_time),
+            birth_time: created.map(birth_time),
         })
     }
     #[cfg(windows)]
@@ -749,5 +773,26 @@ impl Git {
             .entry(root.identity.top_level.clone())
             .or_insert(root);
         Ok(Some(binding))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::file_id;
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    #[test]
+    fn file_id_uses_the_symlink_entry() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let target = temp.path().join("target");
+        let link = temp.path().join("link");
+        std::fs::write(&target, "")?;
+        symlink(&target, &link)?;
+
+        let id = file_id(&link)?;
+        let metadata = link.symlink_metadata()?;
+        assert_eq!((id.device, id.inode), (metadata.dev(), metadata.ino()));
+        assert_ne!(id, file_id(&target)?);
+        Ok(())
     }
 }
