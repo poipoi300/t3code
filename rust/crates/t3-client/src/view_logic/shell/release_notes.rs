@@ -122,13 +122,15 @@ pub fn release_history_url(repository: Option<&str>) -> String {
 }
 
 /// `getDesktopUpdateReleaseUrl`: the release's tag page, or `None` without a version. The
-/// version comes from the update feed, so one longer than [`MAX_RELEASE_NOTE_LABEL_BYTES`] or
-/// holding a control or invisible character names no release; what is kept is percent-encoded
-/// (`encodeURIComponent`) into one path segment.
+/// version comes from the update feed, so one longer than [`MAX_RELEASE_NOTE_LABEL_BYTES`] as
+/// sent, or holding a control, invisible or line-separating character once trimmed, names no
+/// release; what is kept is percent-encoded (`encodeURIComponent`) into one path segment.
 pub fn release_url(version: Option<&str>, repository: Option<&str>) -> Option<String> {
-    let version = version.map(str::trim).filter(|v| !v.is_empty())?;
-    if version.len() > MAX_RELEASE_NOTE_LABEL_BYTES
-        || version.chars().any(|c| unsafe_char(c, false))
+    let version = version.filter(|v| v.len() <= MAX_RELEASE_NOTE_LABEL_BYTES)?;
+    let version = Some(version.trim()).filter(|v| !v.is_empty())?;
+    if version
+        .chars()
+        .any(|c| unsafe_char(c, false) || matches!(c, '\u{2028}' | '\u{2029}'))
     {
         return None;
     }
@@ -160,6 +162,26 @@ fn count(number: &WireNumber) -> u64 {
 /// ([`crate::view_logic::is_invisible_format`]), and controls other than a line break.
 fn unsafe_char(c: char, keep_newlines: bool) -> bool {
     crate::view_logic::is_invisible_format(c) || (c.is_control() && !(keep_newlines && c == '\n'))
+}
+
+/// Text a Markdown parser decoded from a note that [`bound_text`] already filtered: an entity
+/// such as `&#x202e;` decodes into a character that filter removes from the source, so it is
+/// removed again here, with the same rules and no length bound.
+pub fn strip_decoded(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| {
+            let c = if matches!(c, '\r' | '\u{2028}' | '\u{2029}') {
+                '\n'
+            } else {
+                c
+            };
+            if unsafe_char(c, true) {
+                c.is_control().then_some(' ')
+            } else {
+                Some(c)
+            }
+        })
+        .collect()
 }
 
 /// `text` with unsafe characters removed (controls become spaces) and cut to `limit` bytes at a
@@ -613,6 +635,25 @@ mod tests {
             "abcd e f"
         );
         assert_eq!(bound_text("a\u{2028}b\u{2029}c", 100, true), "a\nb\nc");
+    }
+
+    #[test]
+    fn a_release_link_bounds_the_version_as_the_feed_sent_it() {
+        // Padding does not stretch the 64-byte bound: the feed's string is measured whole.
+        let padded = format!("{}1.2.0", " ".repeat(5 * 1024 * 1024));
+        assert_eq!(release_url(Some(&padded), None), None);
+        let view = release_notes(&state(vec![note(&padded, &["a"], 1.0)], 0.0), None).unwrap();
+        assert_eq!(view.notes[0].release_url, None);
+        // A line or paragraph separator inside a version names no release.
+        for separated in ["1.\u{2028}2.0", "1.\u{2029}2.0"] {
+            assert_eq!(release_url(Some(separated), None), None, "{separated:?}");
+        }
+        // Surrounding whitespace within the bound is trimmed, as `getDesktopUpdateReleaseUrl`
+        // trims it.
+        assert_eq!(
+            release_url(Some("\t1.2.0\n"), None).as_deref(),
+            Some("https://github.com/pingdotgg/t3code/releases/tag/v1.2.0")
+        );
     }
 
     #[test]

@@ -293,7 +293,9 @@ fn block_depth(blocks: &[Block]) -> usize {
 }
 
 /// A link leaves its text, an image its alt text and a footnote reference its label as written
-/// (the note's footnotes are dropped). Nothing in a note loads or opens.
+/// (the note's footnotes are dropped). Nothing in a note loads or opens, and text the parser
+/// decoded from entities loses the characters the note filter removes
+/// ([`strip_decoded`](t3_client::view_logic::shell::release_notes::strip_decoded)).
 fn guard_inlines(inlines: &mut Vec<Inline>) {
     let mut out = Vec::with_capacity(inlines.len());
     for mut inline in std::mem::take(inlines) {
@@ -329,6 +331,13 @@ fn guard_inlines(inlines: &mut Vec<Inline>) {
             _ => {}
         }
         out.push(inline);
+    }
+    for inline in &mut out {
+        if let Inline::Text { text } | Inline::Keyboard { text } | Inline::Code { code: text } =
+            inline
+        {
+            *text = t3_client::view_logic::shell::release_notes::strip_decoded(text);
+        }
     }
     *inlines = out;
 }
@@ -597,6 +606,59 @@ mod tests {
             | Inline::Small { content } => opens_anything(content),
             _ => false,
         })
+    }
+
+    fn shown_text(inlines: &[Inline], out: &mut String) {
+        for inline in inlines {
+            match inline {
+                Inline::Text { text } | Inline::Keyboard { text } => out.push_str(text),
+                Inline::Code { code } => out.push_str(code),
+                Inline::Strong { content }
+                | Inline::Emphasis { content }
+                | Inline::Strikethrough { content }
+                | Inline::Underline { content }
+                | Inline::Highlight { content, .. }
+                | Inline::Superscript { content }
+                | Inline::Subscript { content }
+                | Inline::Small { content }
+                | Inline::Link { content, .. } => shown_text(content, out),
+                _ => {}
+            }
+        }
+    }
+
+    /// The note filter runs on the Markdown source, so an entity must not decode into a
+    /// character that filter removes.
+    #[test]
+    fn an_entity_cannot_bring_back_a_hidden_character() {
+        for source in [
+            "a&#x202e;b",
+            "a&#8238;b",
+            "a&NoBreak;b",
+            "a&shy;b",
+            "a&#x200b;b",
+            "a&#xfeff;b",
+            "a&#x2028;b",
+            "*a&#x202e;b*",
+            "[a&#x202e;b](https://example.com)",
+            "![a&#x202e;b](https://example.com/i.png)",
+            "a&#7;b",
+        ] {
+            let document = guarded_note_document(source).expect("shallow");
+            let mut shown = String::new();
+            shown_text(&inlines(&document), &mut shown);
+            assert!(
+                !shown.chars().any(|c| matches!(
+                    c,
+                    '\u{202e}' | '\u{2060}' | '\u{ad}' | '\u{200b}' | '\u{feff}' | '\u{2028}'
+                ) || (c.is_control() && c != '\n')),
+                "{source:?} shows {shown:?}"
+            );
+            assert!(
+                shown.starts_with('a') && shown.ends_with('b'),
+                "{source:?} shows {shown:?}"
+            );
+        }
     }
 
     /// The review's probe links, and the web links TypeScript strips all the same
