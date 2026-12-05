@@ -1857,6 +1857,35 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replaced_link_is_refused_through_a_fresh_spelling() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let home = root.join("home");
+        std::fs::create_dir(&home)?;
+        std::fs::create_dir(root.join("original"))?;
+        let link = root.join("scope");
+        symlink("original", &link)?;
+        let file = root.join("bindings.json");
+        let backend = || {
+            GitCheckpointBackend::new(isolated_git(&home))
+                .with_repository_bindings(bindings_at(file.clone()))
+        };
+        backend().bind_scope(link.clone(), false).await?;
+        std::fs::remove_file(&link)?;
+        std::fs::create_dir(&link)?;
+        agent_git(&home, &link, &["init", "--quiet", "--template="])?;
+        refused_as_changed(backend().is_repository(link).await);
+
+        let fresh = root.join("fresh");
+        symlink("scope", &fresh)?;
+        refused_as_changed(backend().is_repository(fresh).await);
+        Ok(())
+    }
+
     fn project_thread(project: &str, worktree: &Path) -> Result<OrchestrationV2AppThread> {
         let mut thread: OrchestrationV2AppThread = serde_json::from_str(
             include_str!("../../../../fixtures/samples/OrchestrationV2AppThread.jsonl")

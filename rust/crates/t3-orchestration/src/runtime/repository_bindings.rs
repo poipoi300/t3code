@@ -1,15 +1,24 @@
 //! The file the server keeps each scope's repository binding in (t3-git H-1).
+//!
+//! History is unbounded. A missing folder or deleted link can return with a different
+//! repository, so its saved history still matters. More saved spellings increase the cost
+//! of decoding and rewriting the whole file under the shared lock.
 use crate::{
     api::RepositoryBindingStore,
     error::{Error, Result},
     ports::checkpoints_forks::checkpoint_restore_safety::canonicalize_missing,
 };
 use async_trait::async_trait;
-use serde_json::{Value, json};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, MapAccess, SeqAccess, Visitor},
+};
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
+    fmt,
     io::Write,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 /// The file format's version; a binding's content changes with t3-git's identity (re-review 4
@@ -30,9 +39,10 @@ const FIRST_VERSION: u64 = 1;
 /// A folder's record is saved under its canonical path. A spelling that is not canonical (one
 /// through a link, such as a symlinked home or temp folder) is saved as an alias naming the
 /// canonical path it resolved to then, so a later save under any spelling of that folder reaches
-/// it (lane 46). A lookup tries the spelling's alias, then a record saved under the spelling
-/// itself, then its canonical path (L1). The first two come first so a folder swapped for a link,
-/// or a link retargeted, still finds the binding that refuses it.
+/// it (lane 46). A lookup checks the given spelling before the canonical path. At each key
+/// an alias takes precedence over the record stored there, so replacing a link with a folder
+/// preserves its history even through a fresh spelling. An alias points directly to a record,
+/// which keeps aliases of a formerly canonical folder tied to that folder's history.
 pub struct FileRepositoryBindings {
     path: PathBuf,
 }
@@ -68,20 +78,40 @@ fn keys(scope: &Path) -> Result<Keys> {
     })
 }
 
-#[derive(Default, serde::Deserialize, serde::Serialize)]
+#[derive(Deserialize)]
+struct FileVersion {
+    version: u64,
+}
+
+#[derive(Serialize)]
+struct BindingFile {
+    version: u64,
+    #[serde(flatten)]
+    entries: Entries,
+}
+
+#[derive(Default, Deserialize, Serialize)]
 struct Entries {
     bindings: BTreeMap<String, Value>,
-    #[serde(default)]
     aliases: BTreeMap<String, String>,
+    // V1 saved verbatim spellings even when they were lexically noncanonical. Keep these
+    // exact keys on upgrade so a spelling can still find its original refusal.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    legacy_bindings: BTreeMap<String, Value>,
 }
 
 impl Entries {
-    fn get(&self, keys: &Keys) -> Option<Value> {
+    fn at_spelling(&self, spelling: &str) -> Option<&Value> {
         self.aliases
-            .get(&keys.given)
+            .get(spelling)
             .and_then(|folder| self.bindings.get(folder))
-            .or_else(|| self.bindings.get(&keys.given))
-            .or_else(|| self.bindings.get(&keys.canonical))
+            .or_else(|| self.bindings.get(spelling))
+            .or_else(|| self.legacy_bindings.get(spelling))
+    }
+
+    fn get(&self, keys: &Keys) -> Option<Value> {
+        self.at_spelling(&keys.given)
+            .or_else(|| self.at_spelling(&keys.canonical))
             .cloned()
     }
 
@@ -97,6 +127,85 @@ impl Entries {
     }
 }
 
+/// Compare the raw spelling to its components. Path equality ignores redundant separators
+/// and some dot components. A previously canonical path can now be missing or be a link.
+fn structurally_canonical(key: &str) -> bool {
+    let path = Path::new(key);
+    path.is_absolute()
+        && !path.components().any(|part| part == Component::ParentDir)
+        && path.components().collect::<PathBuf>().as_os_str() == path.as_os_str()
+}
+
+/// V2 binding records are opaque JSON, including arrays and nested objects. Check keys
+/// during deserialization, before a JSON object can discard a repeated field.
+struct UniqueJson(Value);
+
+impl<'de> Deserialize<'de> for UniqueJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct JsonVisitor;
+
+        impl<'de> Visitor<'de> for JsonVisitor {
+            type Value = UniqueJson;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("JSON with unique object keys")
+            }
+
+            fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueJson(Value::Null))
+            }
+
+            fn visit_bool<E: de::Error>(self, value: bool) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueJson(value.into()))
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueJson(value.into()))
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueJson(value.into()))
+            }
+
+            fn visit_f64<E: de::Error>(self, value: f64) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueJson(value.into()))
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueJson(value.into()))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut values = Vec::new();
+                while let Some(UniqueJson(value)) = seq.next_element()? {
+                    values.push(value);
+                }
+                Ok(UniqueJson(Value::Array(values)))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut values = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if values.contains_key(&key) {
+                        return Err(de::Error::custom(format!("duplicate key {key:?}")));
+                    }
+                    let UniqueJson(value) = map.next_value()?;
+                    values.insert(key, value);
+                }
+                Ok(UniqueJson(Value::Object(values)))
+            }
+        }
+
+        deserializer.deserialize_any(JsonVisitor)
+    }
+}
+
 fn read(path: &Path) -> Result<Entries> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -105,22 +214,48 @@ fn read(path: &Path) -> Result<Entries> {
         }
         Err(error) => return Err(error.into()),
     };
-    let file: Value = serde_json::from_slice(&bytes)?;
-    if file["version"] == json!(FIRST_VERSION) {
+    // Decode the version without collapsing duplicate version fields. A v2 file with a
+    // second version field must never get sent to the legacy decoder.
+    let FileVersion { version } = serde_json::from_slice(&bytes)?;
+    if version == FIRST_VERSION {
+        let file: Value = serde_json::from_slice(&bytes)?;
+        let bindings: BTreeMap<String, Value> = serde_json::from_value(file["bindings"].clone())?;
+        let (bindings, legacy_bindings) = bindings
+            .into_iter()
+            .partition(|(key, _)| structurally_canonical(key));
         return Ok(Entries {
-            bindings: serde_json::from_value(file["bindings"].clone())?,
-            aliases: BTreeMap::new(),
+            bindings,
+            legacy_bindings,
+            ..Entries::default()
         });
     }
-    if file["version"] != json!(VERSION) {
+    if version != VERSION {
         return Err(failure(format!(
-            "The repository bindings file has version {}, which this version of T3 Code cannot \
+            "The repository bindings file has version {version}, which this version of T3 Code cannot \
              read. Update T3 Code rather than deleting the file: without it, every folder's \
-             current repository would be trusted again.",
-            file["version"]
+             current repository would be trusted again."
         )));
     }
+    let UniqueJson(file) = serde_json::from_slice(&bytes)?;
     let entries: Entries = serde_json::from_value(file)?;
+    if let Some(key) = entries
+        .bindings
+        .keys()
+        .find(|key| !structurally_canonical(key))
+    {
+        return Err(failure(format!(
+            "The repository bindings file contains a noncanonical binding key {key:?}."
+        )));
+    }
+    if let Some(key) = entries
+        .legacy_bindings
+        .keys()
+        .find(|key| structurally_canonical(key))
+    {
+        return Err(failure(format!(
+            "The repository bindings file contains a canonical key {key:?} among legacy spellings."
+        )));
+    }
     // Written together, so an alias without its record means the file was damaged. Answering
     // the spelling's current target instead would follow a retargeted link.
     if let Some(spelling) = entries
@@ -178,11 +313,10 @@ impl RepositoryBindingStore for FileRepositoryBindings {
                 entries.put(keys, binding);
                 let temporary = path.with_extension("json.tmp");
                 let mut file = std::fs::File::create(&temporary)?;
-                file.write_all(&serde_json::to_vec_pretty(&json!({
-                    "version": VERSION,
-                    "bindings": entries.bindings,
-                    "aliases": entries.aliases,
-                }))?)?;
+                file.write_all(&serde_json::to_vec_pretty(&BindingFile {
+                    version: VERSION,
+                    entries,
+                })?)?;
                 file.sync_all()?;
                 drop(file);
                 std::fs::rename(&temporary, &path)?;
@@ -281,7 +415,7 @@ mod tests {
         assert_eq!(store.get(&link).await?, Some(json!("own")));
 
         // A real folder replaced by a link.
-        let folder = temp.path().join("folder");
+        let folder = temp.path().canonicalize()?.join("folder");
         std::fs::create_dir(&folder)?;
         store.put(&folder, json!("folder")).await?;
         let through = temp.path().join("through");
@@ -385,6 +519,160 @@ mod tests {
         )?;
         assert!(store.get(&folder).await.is_err());
         assert!(store.put(&folder, json!("x")).await.is_err());
+        Ok(())
+    }
+
+    async fn assert_malformed_refused(bytes: &str, scope: &Path, path: &Path) -> Result<()> {
+        std::fs::write(path, bytes)?;
+        let store = FileRepositoryBindings::new(path.to_path_buf());
+        let read = store.get(scope).await;
+        let write = store.put(scope, json!("replacement")).await;
+        assert!(
+            read.is_err() && write.is_err(),
+            "{bytes}: {read:?}, {write:?}"
+        );
+        assert_eq!(std::fs::read(path)?, bytes.as_bytes());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn duplicate_alias_keys_refuse_reads_and_writes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let alias = json!(root.join("link"));
+        let (first, second) = (json!(root.join("first")), json!(root.join("second")));
+        let bytes = format!(
+            r#"{{"version":2,"bindings":{{{first}:"old",{second}:"new"}},"aliases":{{{alias}:{first},{alias}:{second}}}}}"#
+        );
+        assert_malformed_refused(&bytes, &root.join("link"), &root.join("bindings.json")).await
+    }
+
+    #[tokio::test]
+    async fn duplicate_binding_keys_refuse_reads_and_writes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let key = json!(root);
+        let bytes = format!(
+            r#"{{"version":2,"bindings":{{{key}:"old",{key}:"replacement"}},"aliases":{{}}}}"#
+        );
+        assert_malformed_refused(&bytes, &root, &root.join("bindings.json")).await
+    }
+
+    #[tokio::test]
+    async fn duplicate_top_level_keys_refuse_reads_and_writes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("bindings.json");
+        for bytes in [
+            r#"{"version":2,"version":2,"bindings":{},"aliases":{}}"#,
+            r#"{"version":2,"version":1,"bindings":{},"aliases":{}}"#,
+            r#"{"version":2,"bindings":{},"aliases":{},"extra":1,"extra":2}"#,
+        ] {
+            assert_malformed_refused(bytes, temp.path(), &file).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn duplicate_nested_keys_refuse_reads_and_writes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let key = json!(root);
+        let bytes = format!(
+            r#"{{"version":2,"bindings":{{{key}:{{"path":[{{"repository":null,"\u0072epository":{{}}}}]}}}},"aliases":{{}}}}"#
+        );
+        assert_malformed_refused(&bytes, &root, &root.join("bindings.json")).await
+    }
+
+    #[tokio::test]
+    async fn noncanonical_binding_key_refuses_reads_and_writes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let separator = std::path::MAIN_SEPARATOR;
+        let root_text = root.to_str().unwrap();
+        for key in [
+            format!("{root_text}{separator}."),
+            format!("{root_text}{separator}.{separator}folder"),
+            format!("{root_text}{separator}..{separator}folder"),
+            format!("{root_text}{separator}{separator}folder"),
+            "relative".to_owned(),
+        ] {
+            let bytes = json!({
+                "version": 2, "bindings": { key: {"repository": null} }, "aliases": {},
+            })
+            .to_string();
+            assert_malformed_refused(&bytes, &root, &root.join("bindings.json")).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn canonical_legacy_key_refuses_reads_and_writes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let bytes = json!({
+            "version": 2, "bindings": {}, "aliases": {},
+            "legacy_bindings": { root.to_str().unwrap(): {"repository": null} },
+        })
+        .to_string();
+        assert_malformed_refused(&bytes, &root, &root.join("bindings.json")).await
+    }
+
+    #[tokio::test]
+    async fn missing_alias_map_refuses_reads_and_writes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        assert_malformed_refused(
+            r#"{"version":2,"bindings":{}}"#,
+            temp.path(),
+            &temp.path().join("bindings.json"),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn missing_version_refuses_reads_and_writes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        assert_malformed_refused(
+            r#"{"bindings":{},"aliases":{}}"#,
+            temp.path(),
+            &temp.path().join("bindings.json"),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_saved_canonical_key_may_now_be_missing() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path().join("formerly-present");
+        std::fs::create_dir(&folder)?;
+        let store = FileRepositoryBindings::new(temp.path().join("bindings.json"));
+        store.put(&folder, json!("history")).await?;
+        std::fs::remove_dir(&folder)?;
+        store.put(temp.path(), json!("separate")).await?;
+        assert_eq!(store.get(&folder).await?, Some(json!("history")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn noncanonical_first_format_spellings_survive_an_upgrade() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let folder = std::env::current_dir()?.canonicalize()?;
+        let spelling = Path::new(".");
+        let separate = temp.path().join("separate");
+        let file = temp.path().join("bindings.json");
+        let legacy = json!({"version": 1, "bindings": {
+            ".": "legacy spelling",
+            folder.to_str().unwrap(): "canonical",
+        }});
+        let bytes = serde_json::to_vec(&legacy)?;
+        std::fs::write(&file, &bytes)?;
+        let store = FileRepositoryBindings::new(file.clone());
+        assert_eq!(store.get(spelling).await?, Some(json!("legacy spelling")));
+        assert_eq!(store.get(&folder).await?, Some(json!("canonical")));
+        assert_eq!(std::fs::read(&file)?, bytes);
+        store.put(&separate, json!("separate")).await?;
+        assert_eq!(store.get(spelling).await?, Some(json!("legacy spelling")));
+        assert_eq!(store.get(&folder).await?, Some(json!("canonical")));
+        assert_eq!(store.get(&separate).await?, Some(json!("separate")));
         Ok(())
     }
 
