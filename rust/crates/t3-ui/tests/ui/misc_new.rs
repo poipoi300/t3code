@@ -889,3 +889,164 @@ fn draft_cancel_is_silent_and_a_double_press_reports_one_setup_failure() {
         Ok(1)
     );
 }
+
+#[component]
+fn DraftStashFixture() -> impl IntoElement {
+    use serde_json::json;
+    use t3_client::{
+        ClientStore,
+        composition::{ClientRuntime, Spawner},
+        testing::environment::FakeEnvironment,
+        thread_views::composer::target::ComposerTarget,
+        types::ThreadId,
+    };
+    use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
+    use t3_ui::{
+        keys::bindings::{Keybindings, keyboard_events},
+        runtime::{
+            Rt, backend::Unavailable, host::Choice, services::navigation::new_thread_runtime,
+        },
+        ui::toast::{Position, toast_provider},
+    };
+
+    const ID: &str = "draft-stash-id";
+    theme::install(&Default::default());
+    let store = ClientStore::default();
+    provide_context(Rt::new(
+        store.clone(),
+        Rc::new(Unavailable("fixture".into())),
+        Choice::Demo,
+    ));
+    provide_context(Navigator::new(Route::Draft(ID.into())));
+    let keys = Keybindings::attach(store.clone(), signal(vec![]), signal(None));
+    provide_context(keys);
+    let owner = Owner::current();
+    let spawner: Spawner = Rc::new(move |future| {
+        owner.run(|| {
+            spawn(future);
+        });
+    });
+    let server = FakeEnvironment::new("env", spawner.clone());
+    let runtime = ClientRuntime::new(
+        server.platform(),
+        store,
+        OrchestrationV2CreationSource::Web,
+        spawner,
+    );
+    provide_context(new_thread_runtime(&runtime));
+
+    let draft_prompt = signal(String::new());
+    let drafts = runtime.composer_drafts();
+    let mut changes = drafts.changes();
+    spawn(async move {
+        while changes.next().await.is_some() {
+            draft_prompt.set(drafts.view_key(ID).prompt.to_string());
+        }
+    });
+    let ready = signal(false);
+    spawn(async move {
+        let drafts = runtime.composer_drafts();
+        drafts.load().await.expect("load drafts");
+        let thread = ThreadKey {
+            environment: EnvironmentId("env".into()),
+            thread: ThreadId("existing".into()),
+        };
+        let stash = runtime.prompt_stash(ComposerTarget::Thread(thread.clone()));
+        let mut changes = stash.changes();
+        while !stash.snapshot().can_stash {
+            changes.next().await.expect("stash loaded");
+        }
+        drafts
+            .set_prompt(&thread, "From a thread".into(), 13)
+            .expect("type in the thread draft");
+        stash.stash_current().await.expect("stash from the thread");
+
+        // An existing unpromoted draft may have content but no logical-project mapping.
+        drafts
+            .update(|document| {
+                document["draftThreadsByThreadKey"][ID] = json!({
+                    "threadId": "reserved", "environmentId": "env", "projectId": "project",
+                    "createdAt": "2025-01-01T00:00:00.000Z"
+                });
+                Ok(())
+            })
+            .expect("seed draft session");
+        drafts
+            .set_prompt_key(ID, "Existing draft".into(), 14)
+            .expect("seed prompt");
+        drafts.flush().await.expect("save draft");
+        ready.set(true);
+    });
+    keyboard_events(
+        keys,
+        view().w_full().h_full().child(toast_provider(
+            view()
+                .w_full()
+                .h_full()
+                .child(dynamic(move || {
+                    ready
+                        .get()
+                        .then(|| untracked(|| new_thread::screen(Some(ID))))
+                }))
+                .child(text(move || {
+                    format!("Draft contents {:?}", draft_prompt.get())
+                })),
+            Position::TopRight,
+        )),
+    )
+}
+
+fn draft_stash_app() -> Headless {
+    let mut config = EngineConfig {
+        ui_sets: t3_ui::registries(),
+        viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
+        ..EngineConfig::new(Root::of::<DraftStashFixture>())
+    };
+    config.environment.os = nsh_core::platform::Os::Linux;
+    config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    Headless::start(config).expect("new-thread stash harness")
+}
+
+#[test]
+fn new_thread_stash_badge_shows_shared_entries_and_restores_into_the_draft() {
+    let mut app = draft_stash_app();
+    let editor = "id:composer-editor";
+    let badge = "role:button[Stashed prompts: 1. Open stash.]";
+    app.wait_for(editor).expect("draft is mounted");
+    app.wait_for(r#"Draft contents "Existing draft""#)
+        .expect("draft contents loaded");
+    app.wait_for(badge)
+        .expect("thread's stash entry is visible");
+    app.press(badge).expect("open the shared stash");
+    app.press("role:button[Restore stashed prompt: From a thread]")
+        .expect("restore into the new thread");
+    app.wait_for_gone(badge, std::time::Duration::from_secs(5))
+        .expect("shared entry consumed");
+    app.wait_for(r#"Draft contents "Existing draft\n\nFrom a thread""#)
+        .expect("restore appends to the draft");
+    assert!(!app.screen().matches("role:button[Close stash]").unwrap());
+}
+
+#[test]
+fn new_thread_stash_shortcut_parks_the_editor_and_restores_it_again() {
+    let mut app = draft_stash_app();
+    let editor = "id:composer-editor";
+    let one = "role:button[Stashed prompts: 1. Open stash.]";
+    let two = "role:button[Stashed prompts: 2. Open stash.]";
+    app.wait_for(editor).expect("draft is mounted");
+    app.type_text(editor, "").expect("focus the draft editor");
+    app.press_key("mod+s").expect("stash the draft");
+    app.wait_for(two).expect("editing shortcut parks the draft");
+    app.wait_for(r#"Draft contents """#)
+        .expect("stashing clears the draft");
+
+    app.press_key("mod+s")
+        .expect("open the stash from the empty draft");
+    app.wait_for("role:button[Close stash]")
+        .expect("shortcut opens the drawer");
+    app.press_key("enter")
+        .expect("restore the highlighted prompt");
+    app.wait_for(one).expect("the entry is consumed");
+    app.wait_for(r#"Draft contents "Existing draft""#)
+        .expect("keyboard restore fills the draft again");
+}

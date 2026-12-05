@@ -565,6 +565,14 @@ impl<P: Platform + Clone + 'static> ui_new::NewThreadClient for NewThreadBinding
     ) -> Option<t3_client::thread_views::composer::attachment_intake::AttachmentSession> {
         self.0.attachments(id)
     }
+    fn prompt_stash(
+        &self,
+        id: &str,
+    ) -> Option<Rc<dyn crate::screens::composer::stash::PromptStashClient>> {
+        Some(Rc::new(super::composer::StashBinding(
+            self.0.prompt_stash(id),
+        )))
+    }
     fn model_picker(
         &self,
         id: &str,

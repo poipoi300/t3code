@@ -213,8 +213,8 @@ pub fn suggestion_results(
     }
 }
 
-struct StashBinding<P: Platform + Clone + 'static>(
-    t3_client::thread_views::composer::stash_service::PromptStashSession<P>,
+pub(super) struct StashBinding<P: Platform + Clone + 'static>(
+    pub(super) t3_client::thread_views::composer::stash_service::PromptStashSession<P>,
 );
 pub fn prompt_stash<P: Platform + Clone + 'static>(
     runtime: &ClientRuntime<P>,

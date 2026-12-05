@@ -355,6 +355,43 @@ impl Keybindings {
         })
     }
 
+    /// Forward a shortcut owned by the focused rich editor to its shell command.
+    pub(crate) fn dispatch_editor_shortcut(
+        self,
+        command: &str,
+        editor: &nsh_base::rich_editor::state::KeyEvent,
+    ) -> bool {
+        let key = KeyEvent {
+            key: editor.key.clone(),
+            code: editor.code.clone(),
+            modifiers: Modifiers {
+                meta: editor.meta,
+                ctrl: editor.ctrl,
+                alt: editor.alt,
+                shift: editor.shift,
+            },
+            event_type: Some("keydown".into()),
+            editable_focus: true,
+            ..Default::default()
+        };
+        let matches = self.rules.with(|rules| {
+            keybindings::resolve_shortcut_command(
+                &key,
+                rules,
+                shortcut_platform(),
+                &self.context.read(),
+            )
+            .is_some_and(|resolved| resolved.0 == command)
+        });
+        matches
+            && self.dispatch(&mut DispatchEvent {
+                key,
+                default_prevented: false,
+                propagation_stopped: false,
+                inside_confirmation: crate::ui::confirm::is_confirm_dialog_active(),
+            })
+    }
+
     /// Invoke a registered command handler directly (used by palette actions).
     pub fn dispatch_command(self, command: &str) -> bool {
         let mut event = DispatchEvent {

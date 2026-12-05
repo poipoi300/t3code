@@ -12,6 +12,7 @@ use t3_client::workspace::ProjectKey;
 use t3_contracts::worktree_setup::WorktreeSetupSnapshot;
 
 use crate::i18n::{Text, t};
+use crate::keys::bindings::{Keybindings, Phase, Scope};
 use crate::runtime::tasks::TaskOwner;
 use crate::screens::composer::attachments::{
     ComposerAttachments, composer_attach_button, composer_attachment_strip, left_out_files_toast,
@@ -19,19 +20,23 @@ use crate::screens::composer::attachments::{
 };
 use crate::screens::composer::controls::draft_context_permissions;
 use crate::screens::composer::editor::{
-    ComposerEditor, ComposerPasteDroppedCallback, ComposerPasteFoldCallback,
-    ComposerPromptEditorProps, ComposerResolvers, ComposerSubmitCallback, EditorMode,
-    composer_prompt_editor_tiptap,
+    ComposerCommandKeyCallback, ComposerEditor, ComposerPasteDroppedCallback,
+    ComposerPasteFoldCallback, ComposerPromptEditorProps, ComposerResolvers,
+    ComposerSubmitCallback, EditorMode, composer_prompt_editor_tiptap,
 };
 use crate::screens::composer::model_picker::{PickerProps, provider_model_picker};
 use crate::screens::composer::send::{
     PrimaryActionState, PrimaryActionsProps, composer_primary_actions,
+};
+use crate::screens::composer::stash::{
+    PromptStash, PromptStashClient, StashMenuProps, composer_stash_badge, composer_stash_menu,
 };
 use crate::screens::thread::rows::worktree_setup::{
     SetupActions, WorktreeSetupRow, worktree_setup_card,
 };
 use crate::state::nav::{Route, navigator};
 use crate::theme::{palette, tw};
+use crate::ui::alert::composer_banner;
 use crate::ui::button::{ButtonContent, ButtonSize, ButtonVariant, button};
 use crate::ui::icon::{Icon, icon};
 use crate::ui::popover::{PopoverOptions, popover, popover_create_handle};
@@ -164,6 +169,9 @@ pub trait NewThreadClient {
         .boxed_local()
     }
     fn attachments(&self, draft: &str) -> Option<AttachmentSession>;
+    fn prompt_stash(&self, _draft: &str) -> Option<Rc<dyn PromptStashClient>> {
+        None
+    }
     fn model_picker(&self, draft: &str) -> Option<PickerProps>;
     fn link_action(
         &self,
@@ -555,6 +563,12 @@ fn draft_chat_view(
         });
     });
     let key_submit = submit.clone();
+    let keys = use_context::<Keybindings>();
+    let stash_shortcut = keys.map(|keys| {
+        ComposerCommandKeyCallback::new(move |event, _| {
+            keys.dispatch_editor_shortcut("composer.stash", event)
+        })
+    });
     let editor_ui = composer_prompt_editor_tiptap(
         editor.clone(),
         ComposerPromptEditorProps {
@@ -567,6 +581,7 @@ fn draft_chat_view(
                 key_submit(ComposerDispatchMode::Auto);
                 true
             }))),
+            on_command_key_down: Prop::new(stash_shortcut),
             on_paste_dropped: Prop::new(Some(ComposerPasteDroppedCallback::new(move || {
                 left_out_text_toast(attachments);
             }))),
@@ -610,10 +625,13 @@ fn draft_chat_view(
         move || permissions_editor.focus(),
     );
     if let Some(attachments) = attachments {
+        let attach_editor = editor.clone();
         footer = footer.child(
             view()
                 .app_class(tw("me-2"))
-                .child(composer_attach_button(attachments, move || editor.focus())),
+                .child(composer_attach_button(attachments, move || {
+                    attach_editor.focus()
+                })),
         );
     }
     if let Some(props) = client.get().model_picker(&initial.id) {
@@ -643,6 +661,62 @@ fn draft_chat_view(
             ))
             .child(composer_primary_actions(actions)),
     );
+    let mut body = view().app_class(tw("relative px-4 pb-2 pt-3.5 sm:pt-4"));
+    let mut dock = None;
+    if let Some(stash_client) = client.get().prompt_stash(&initial.id) {
+        let stash = PromptStash::attach(stash_client, move || editor.focus());
+        let anchor = element_ref();
+        let composer_focused = signal(false);
+        let composer_width = signal(0.0);
+        anchor.on_focus_in(move || composer_focused.set(true));
+        anchor.on_focus_out(move || composer_focused.set(false));
+        let prompt = computed(move || draft(current).map(|value| value.prompt.clone()));
+        let prompt_revision = signal(0_u64);
+        effect(move || {
+            prompt.get();
+            prompt_revision.update(|revision| *revision += 1);
+        });
+        let shortcut_label = signal(None);
+        if let Some(keys) = keys {
+            effect(move || {
+                keys.rules.get();
+                shortcut_label.set(
+                    keys.shortcut_label("composer.stash")
+                        .map(SharedString::from),
+                );
+            });
+            keys.register(
+                Scope {
+                    phase: Phase::Capture,
+                    ..Default::default()
+                }
+                .command("composer.stash", move |event| {
+                    event.claim();
+                    stash.stash_current();
+                    true
+                }),
+            );
+        }
+        body = body
+            .element_ref(&anchor)
+            .on_layout(move |bounds: &Bounds<Points>| composer_width.set(bounds.size.width.0))
+            .child(composer_stash_menu(
+                stash,
+                StashMenuProps {
+                    anchor,
+                    composer_focused,
+                    composer_menu_open: signal(false),
+                    prompt_revision,
+                    shortcut_label,
+                    composer_width,
+                },
+            ));
+        dock = Some(composer_banner::dock(
+            composer_banner::AttachmentProps::default(),
+            move || stash.badge_visible(),
+            composer_stash_badge(stash),
+        ));
+    }
     // ComposerSurface before glass becomes a layer, after outline the host border; isolate is dropped.
     let mut main = view().app_class(tw("rounded-2xl"));
     if let Some(attachments) = attachments {
@@ -705,10 +779,11 @@ fn draft_chat_view(
         })
     });
     let surface = view().app_class(tw("relative mx-auto w-full max-w-(--chat-content-max-width)"))
+        .child(dock)
         .child(view().app_class(tw("pointer-events-none absolute inset-0 z-0 rounded-2xl bg-card/80 dark:bg-surface-raised/80")))
         .child(view().app_class(tw("relative z-10 w-full rounded-2xl shadow-[0_1px_2px_rgb(0_0_0/5%)] dark:shadow-none border border-black/8 dark:border-white/5"))
             .child(view().app_class(tw("group relative z-10 rounded-2xl p-px"))
-                .child(main.child(view().app_class(tw("relative px-4 pb-2 pt-3.5 sm:pt-4")).child(editor_ui)).child(footer))));
+                .child(main.child(body.child(editor_ui)).child(footer))));
     // ChatView's max-height media query reads window height; native scrolling replaces overscroll hints.
     view()
         .app_class(tw("relative flex min-h-0 flex-1 flex-col bg-background"))
